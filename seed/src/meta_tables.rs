@@ -2201,8 +2201,8 @@ pub fn ast_type_to_meta_col_type(ty: &AstType) -> MetaColType {
             "InstanceDeclAst" => MetaColType::InstanceDeclAst,
             "ValueDeclAst" => MetaColType::ValueDeclAst,
             "ExprAst" => MetaColType::ExprAst,
-        "ExprPattern" => MetaColType::ExprPattern,
-        "ExprTemplate" => MetaColType::ExprTemplate,
+            "ExprPattern" => MetaColType::ExprPattern,
+            "ExprTemplate" => MetaColType::ExprTemplate,
             other => MetaColType::Named(other.to_string()),
         },
         AstType::App(head, arg, _) => {

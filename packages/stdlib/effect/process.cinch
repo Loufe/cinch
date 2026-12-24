@@ -75,31 +75,32 @@
 -- Module scheme (design/base-library.md): `Effect.*` is the effect
 -- system's vocabulary.
 
+import data/string as string
 import algebra/arithmetic
 import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/path
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/path (Path, to-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 
-export ProcessError, ProcessNotFound, ProcessPermissionDenied, ProcessInvalidArgument, ProcessIoError
+export Error, NotFound, PermissionDenied, InvalidArgument, IoError
 export Command (..), command, command-with-env
-export process-run
-export process-args
+export run
+export args
 export Child (..), child-handle, Stream, Stdout, Stderr
-export process-spawn, child-write-stdin, child-close-stdin, child-read, child-wait, child-close, child-pid, child-kill
+export spawn, child-write-stdin, child-close-stdin, child-read, child-wait, child-close, child-pid, child-kill
 
 
 -- What went wrong before the child's own exit code could exist.
-data ProcessError
-  | ProcessNotFound: ProcessError
-  | ProcessPermissionDenied: ProcessError
-  | ProcessInvalidArgument: ProcessError
-  | ProcessIoError: ProcessError
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | InvalidArgument: Error
+  | IoError: Error
 
 -- A program with its arguments and its environment additions
 -- (`KEY=VALUE` pairs, added to this process's own environment).
@@ -136,9 +137,9 @@ buf-from-bytes b = buf-fill (buf-new) b 0
 
 -- `i` walks the buffer, so each read is in bounds.
 buf-fill: I64 -> Bytes -> Nat -> [IO] I64
-buf-fill h b i = case i < bytes-len b of
+buf-fill h b i = case i < len b of
   False -> h
-  True -> case buf-push h (nat-to-i64 (bytes-get b i)) of
+  True -> case buf-push h (to-i64 (get b i)) of
     _ -> buf-fill h b (i + 1)
 
 -- A word buffer's contents as a fresh `Bytes` value, or `None` when
@@ -149,46 +150,46 @@ buf-to-bytes: I64 -> [IO] Option Bytes
 buf-to-bytes h = do
   n <- buf-len h
   case 0 <= n of
-    True -> buf-copy (bytes-new (nat-from-i64 n)) h 0
+    True -> buf-copy (new (from-i64 n)) h 0
     False -> None
 
 -- Each byte read back is `0..=255` or a negated error code.
 buf-copy: Bytes -> I64 -> Nat -> [IO] Option Bytes
-buf-copy b h i = case i < bytes-len b of
+buf-copy b h i = case i < len b of
   False -> Some b
   True -> do
-    v <- buf-get h (nat-to-i64 i)
+    v <- buf-get h (to-i64 i)
     case 0 <= v && v <= 255 of
-      True -> case bytes-set b i (nat-from-i64 v) of
+      True -> case set b i (from-i64 v) of
         _ -> buf-copy b h (i + 1)
       False -> None
 
 path-buf: Path -> [IO] I64
-path-buf p = buf-from-bytes (string-to-bytes (path-to-string p))
+path-buf p = buf-from-bytes (to-bytes (to-string p))
 
 -- The negated error code as the named vocabulary.
-proc-error-code: I64 -> ProcessError
+proc-error-code: I64 -> Error
 proc-error-code c = case c of
-  -1 -> ProcessNotFound
-  -2 -> ProcessPermissionDenied
-  -6 -> ProcessInvalidArgument
-  _ -> ProcessIoError
+  -1 -> NotFound
+  -2 -> PermissionDenied
+  -6 -> InvalidArgument
+  _ -> IoError
 
 u64-to-nat: U64 -> Nat
 u64-to-nat w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    add (mul hi 4294967296) lo
 
 nat-to-u64: Nat -> U64
-nat-to-u64 n = case checked-nat-to-i64 n of
+nat-to-u64 n = case checked-to-i64 n of
   Some i -> if lt-i64 i 0 then 0 else wrapping-i64-to-u64 i
   None ->
-    let hi = nat-div n 4294967296 in
-    let lo = nat-rem n 4294967296 in
-    case (checked-nat-to-i64 hi, checked-nat-to-i64 lo) of
+    let hi = div n 4294967296 in
+    let lo = rem n 4294967296 in
+    case (checked-to-i64 hi, checked-to-i64 lo) of
       (Some h, Some l) ->
         if gt-i64 h 4294967295 then max-bound-u64
         else if lt-i64 h 0 then 0
@@ -198,8 +199,8 @@ nat-to-u64 n = case checked-nat-to-i64 n of
 
 -- Run `cmd` with `input` on its stdin: the child's exit code and
 -- its captured stdout (raw bytes), or the named error.
-process-run: Command -> String -> [IO] Result ProcessError (U64, Bytes)
-process-run cmd input = case cmd of
+run: Command -> String -> [IO] Result Error (U64, Bytes)
+run cmd input = case cmd of
   Command prog args env -> do
     ph <- path-buf prog
     h <- raw-proc-new ph
@@ -208,11 +209,11 @@ process-run cmd input = case cmd of
       True -> process-started h args env input
       False -> Err (proc-error-code h)
 
-process-started: I64 -> List String -> List (String, String) -> String -> [IO] Result ProcessError (U64, Bytes)
+process-started: I64 -> List String -> List (String, String) -> String -> [IO] Result Error (U64, Bytes)
 process-started h args env input = case add-args h args of
   0 -> case add-env h env of
     0 -> do
-      ib <- buf-from-bytes (string-to-bytes input)
+      ib <- buf-from-bytes (to-bytes input)
       case raw-proc-stdin h ib of
         0 -> case buf-free ib of
           _ -> case raw-proc-run h of
@@ -224,13 +225,13 @@ process-started h args env input = case add-args h args of
   c -> process-fail h c
 
 -- Free the handle and report the negated code.
-process-fail: I64 -> I64 -> [IO] Result ProcessError (U64, Bytes)
+process-fail: I64 -> I64 -> [IO] Result Error (U64, Bytes)
 process-fail h c = case raw-proc-free h of
   _ -> Err (proc-error-code c)
 
 -- Drain the stdout pipe to its end, reap the child and release the
 -- handle (the one-shot shape).
-process-collect: I64 -> [IO] Result ProcessError (U64, Bytes)
+process-collect: I64 -> [IO] Result Error (U64, Bytes)
 process-collect h = do
   out <- buf-new
   case raw-proc-read-out h out of
@@ -244,7 +245,7 @@ process-collect h = do
               _ -> case buf-free out of
                 _ -> case r of
                   Some bs -> Ok (wrapping-i64-to-u64 e, bs)
-                  None -> Err ProcessIoError
+                  None -> Err IoError
           False -> case buf-free out of
             _ -> process-fail h e
       False -> case buf-free out of
@@ -256,7 +257,7 @@ add-args: I64 -> List String -> [IO] I64
 add-args h args = case args of
   Nil -> 0
   Cons a more -> do
-    ab <- buf-from-bytes (string-to-bytes a)
+    ab <- buf-from-bytes (to-bytes a)
     case raw-proc-arg h ab of
       0 -> case buf-free ab of
         _ -> add-args h more
@@ -269,7 +270,7 @@ add-env h kvs = case kvs of
   Nil -> 0
   Cons kv rest -> case kv of
     (k, v) -> do
-      eb <- buf-from-bytes (string-to-bytes (string-concat k (string-concat "=" v)))
+      eb <- buf-from-bytes (to-bytes (string/concat k (string/concat "=" v)))
       case raw-proc-env h eb of
         0 -> case buf-free eb of
           _ -> add-env h rest
@@ -309,20 +310,20 @@ foreign import ccall "cinch.runtime.processArg" raw-arg: (i < arg-count) => (i: 
 -- `process-args` is an effectful computation, so it takes the `Unit`
 -- an effectful value always takes in this tree (`main :: Unit ->{IO
 -- r} Int`'s shape): `process-args ()`.
-process-args: [IO] Result ProcessError (List String)
-process-args = case arg-count == 0 of
+args: [IO] Result Error (List String)
+args = case arg-count == 0 of
   True -> Ok Nil
   False -> args-down (arg-count - 1) Nil
 
 -- The words `1 ..= i` consed from the last one down, so the list
 -- comes out ascending without a reverse. (Word 0 is the program
 -- name, which the surface excludes.) `i` stays below the count.
-args-down: (i < arg-count) => (i: Nat) -> List String -> [IO] Result ProcessError (List String)
+args-down: (i < arg-count) => (i: Nat) -> List String -> [IO] Result Error (List String)
 args-down i acc = case i == 0 of
   True -> Ok acc
-  False -> case string-from-bytes (raw-arg i) of
+  False -> case from-bytes (raw-arg i) of
     Some s -> args-down (i - 1) (Cons s acc)
-    None -> Err ProcessInvalidArgument
+    None -> Err InvalidArgument
 
 -- ---------------------------------------------------------------------------
 -- The live child (the piped ABI)
@@ -360,21 +361,21 @@ foreign import ccall "cinch.runtime.processKill" raw-process-kill: I64 -> I64 ->
 -- The boundary code as the named vocabulary (the constructors the
 -- one-shot words use; only the sign of the code differs, and the
 -- piped units carry the positive one).
-pipe-error-code: I64 -> ProcessError
+pipe-error-code: I64 -> Error
 pipe-error-code c = case c of
-  1 -> ProcessNotFound
-  2 -> ProcessPermissionDenied
-  6 -> ProcessInvalidArgument
-  _ -> ProcessIoError
+  1 -> NotFound
+  2 -> PermissionDenied
+  6 -> InvalidArgument
+  _ -> IoError
 
 -- Start `cmd` with its three stdio pipes, running in `dir` (`None`
 -- inherits this process's own directory): the live child, or the
 -- named error. The child inherits this process's environment plus
 -- `cmd`'s additions.
-process-spawn: Option Path -> Command -> [IO] Result ProcessError Child
-process-spawn dir cmd = case cmd of
+spawn: Option Path -> Command -> [IO] Result Error Child
+spawn dir cmd = case cmd of
   Command prog args env ->
-    let program = string-to-bytes (path-to-string prog) in
+    let program = to-bytes (to-string prog) in
     let argument-words = nul-words args in
     let directory = dir-bytes dir in
     let env-words = nul-words (key-value-words env) in
@@ -386,15 +387,15 @@ process-spawn dir cmd = case cmd of
 -- boundary's "inherit this process's directory").
 dir-bytes: Option Path -> Bytes
 dir-bytes dir = case dir of
-  None -> bytes-new 0
-  Some p -> string-to-bytes (path-to-string p)
+  None -> new 0
+  Some p -> to-bytes (to-string p)
 
 -- The environment additions as `KEY=VALUE` words.
 key-value-words: List (String, String) -> List String
 key-value-words kvs = case kvs of
   Nil -> Nil
   Cons kv rest -> case kv of
-    (k, v) -> Cons (string-concat k (string-concat "=" v)) (key-value-words rest)
+    (k, v) -> Cons (string/concat k (string/concat "=" v)) (key-value-words rest)
 
 -- A list of words as one NUL-separated `Bytes` buffer (the encoding
 -- the runtime's `cinch_process_spawn` documents: one word per
@@ -407,19 +408,19 @@ nul-words xs = words-from 0 xs
 -- made once, at the end of the list, sized to the words and their
 -- separators, and the result's refinement (`i <= bytes-len out`) is
 -- the bound each copy and separator proves.
-words-from: (i: Nat) -> List String -> { out: Bytes | i <= bytes-len out }
+words-from: (i: Nat) -> List String -> { out: Bytes | i <= len out }
 words-from i xs = case xs of
-  Nil -> bytes-new i
+  Nil -> new i
   Cons s rest ->
-    let src = string-to-bytes s in
-    let out = words-from (i + bytes-len src + 1) rest in
-    let u = bytes-copy-range out src i 0 (bytes-len src) in
-    case bytes-set out (i + bytes-len src) 0 of
+    let src = to-bytes s in
+    let out = words-from (i + len src + 1) rest in
+    let u = copy-range out src i 0 (len src) in
+    case set out (i + len src) 0 of
       _ -> out
 
 -- Write `bs` to the child's stdin: the byte count, or the named
 -- error.
-child-write-stdin: Child -> Bytes -> [IO] Result ProcessError U64
+child-write-stdin: Child -> Bytes -> [IO] Result Error U64
 child-write-stdin c bs = case c of
   Child h -> case raw-process-write-stdin h bs of
     Err e -> Err (pipe-error-code e)
@@ -427,7 +428,7 @@ child-write-stdin c bs = case c of
 
 -- Close the child's stdin, which is how it sees the end of its
 -- input: the unit, or the named error.
-child-close-stdin: Child -> [IO] Result ProcessError Unit
+child-close-stdin: Child -> [IO] Result Error Unit
 child-close-stdin c = case c of
   Child h -> case raw-process-close-stdin h of
     Err e -> Err (pipe-error-code e)
@@ -436,7 +437,7 @@ child-close-stdin c = case c of
 -- Read up to `max` bytes of one of the child's output pipes: `Ok` of
 -- what one platform call produced (empty at that pipe's end), or the
 -- named error.
-child-read: Child -> Stream -> U64 -> [IO] Result ProcessError Bytes
+child-read: Child -> Stream -> U64 -> [IO] Result Error Bytes
 child-read c s max = case c of
   Child h -> case raw-process-read h (stream-word s) (u64-to-nat max) of
     Err e -> Err (pipe-error-code e)
@@ -450,7 +451,7 @@ stream-word s = case s of
 
 -- Wait for the child: its exit code (128 + the signal number for a
 -- signal death, the shell convention), or the named error.
-child-wait: Child -> [IO] Result ProcessError U64
+child-wait: Child -> [IO] Result Error U64
 child-wait c = case c of
   Child h -> case raw-process-wait h of
     Err e -> Err (pipe-error-code e)
@@ -459,26 +460,26 @@ child-wait c = case c of
 -- Close the child: a child no wait reaped is killed and reaped
 -- first, and the handle is gone afterwards (a second close is the
 -- named error).
-child-close: Child -> [IO] Result ProcessError Unit
+child-close: Child -> [IO] Result Error Unit
 child-close c = case c of
   Child h -> case raw-process-close h of
     Err e -> Err (pipe-error-code e)
     Ok u -> Ok u
 
 -- | Return the OS process ID of a live child process.
-child-pid: Child -> [IO] Result ProcessError U64
+child-pid: Child -> [IO] Result Error U64
 child-pid c = case c of
   Child h -> case raw-process-pid h of
     Err e -> Err (pipe-error-code e)
     Ok pid -> case checked-i64-to-u64 pid of
       Some p -> Ok p
-      None -> Err ProcessIoError
+      None -> Err IoError
 
 -- | Send a POSIX signal number (e.g. `9` for SIGKILL, `15` for SIGTERM) to a live child process.
-child-kill: Child -> U64 -> [IO] Result ProcessError Unit
+child-kill: Child -> U64 -> [IO] Result Error Unit
 child-kill c sig = case c of
   Child h -> case checked-u64-to-i64 sig of
-    None -> Err ProcessInvalidArgument
+    None -> Err InvalidArgument
     Some s -> case raw-process-kill h s of
       Err e -> Err (pipe-error-code e)
       Ok u -> Ok u

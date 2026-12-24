@@ -6,20 +6,25 @@
 -- A plan is not a certificate. Its goals must all pass the existing strict LRAT
 -- checker before the owner of TvMemory can install a chronological range effect.
 
+import data/list as list
+import data/char as char
+import data/string as string
+import data/nat as nat
+import data/bytes as bytes
 import algebra/semigroup
 import cinch/interface (sha256-hex)
 import cinch/core/ops (CoreDefinition)
 import cinch/core-body (dense-definition-document)
 import cinch/document (canonical-bytes)
 import data/bool
-import data/bytes (bytes-new, bytes-len, bytes-store-le64, bytes-copy-range, bytes-compare)
-import data/char (is-ascii-digit, char-code)
+import data/bytes (new, len, store-le64, copy-range, compare)
+import data/char (is-ascii-digit, code)
 import data/list (lookup, reverse)
 import data/machine
-import data/nat (saturating-sub, nat-rem)
+import data/nat (saturating-sub, rem)
 import data/option (Option, None, Some)
 import data/result (Result, Ok, Err)
-import data/string (string-compare, string-length, string-concat, string-concat-all, string-to-bytes, string-from-bytes, unpack, pack)
+import data/string (length, concat, concat-all, to-bytes, from-bytes, unpack, pack)
 import text/scan (string-split-on, string-starts-with)
 import text/show (nat-to-string)
 
@@ -125,13 +130,13 @@ vector-space: Char -> Bool
 vector-space c = c == ' ' || c == '\t' || c == '\r' || c == '\n'
 vector-punctuation: Char -> Bool
 vector-punctuation c = c == ',' || c == '[' || c == ']' || c == '<' || c == '>' || c == '=' || c == '(' || c == ')' || c == ':'
-vector-flush: List Char -> List String -> List String
+vector-flush: list/List Char -> list/List String -> list/List String
 vector-flush word acc = case word of [] -> acc; other -> pack (reverse word) : acc
-vector-lex-comment: List Char -> List String -> List String
+vector-lex-comment: list/List Char -> list/List String -> list/List String
 vector-lex-comment chars acc = case chars of
   [] -> reverse acc
   c : rest -> if c == '\n' then vector-lex rest [] acc else vector-lex-comment rest acc
-vector-lex: List Char -> List Char -> List String -> List String
+vector-lex: list/List Char -> list/List Char -> list/List String -> list/List String
 vector-lex chars word acc = case chars of
   [] -> reverse (vector-flush word acc)
   c : rest ->
@@ -139,30 +144,30 @@ vector-lex chars word acc = case chars of
     else if vector-space c then vector-lex rest [] (vector-flush word acc)
     else if vector-punctuation c then vector-lex rest [] (pack [c] : vector-flush word acc)
     else vector-lex rest (c : word) acc
-vector-label-tokens: List String -> List String
+vector-label-tokens: list/List String -> list/List String
 vector-label-tokens toks = case toks of
-  name : ":" : rest -> string-concat "%" name : ":" : vector-label-tokens rest
+  name : ":" : rest -> concat "%" name : ":" : vector-label-tokens rest
   tok : rest -> tok : vector-label-tokens rest
   [] -> []
-vector-tokens: String -> List String
+vector-tokens: String -> list/List String
 vector-tokens source = vector-label-tokens (vector-lex (unpack source) [] [])
 
-vector-value-used: String -> List (String, String) -> Bool
+vector-value-used: String -> list/List (String, String) -> Bool
 vector-value-used name bindings = any (\pair -> case pair of (key, value) -> name == value) bindings
 vector-argument: String -> Bool
 vector-argument name = name == "%0" || name == "%1" || name == "%2"
 vector-name-start: Char -> Bool
 vector-name-start c =
-  let code = char-code c in
+  let code = char/code c in
   (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
     || c == '-' || c == '$' || c == '.' || c == '_'
-vector-name-tail: List Char -> Bool
+vector-name-tail: list/List Char -> Bool
 vector-name-tail chars = foldr (\c acc -> (vector-name-start c || is-ascii-digit c) && acc) True chars
 vector-local-name: String -> Bool
 vector-local-name name = case unpack name of
   prefix : c : rest -> prefix == '%' && vector-name-start c && vector-name-tail rest
   other -> False
-vector-alpha: List String -> List String -> List (String, String) -> Bool
+vector-alpha: list/List String -> list/List String -> list/List (String, String) -> Bool
 vector-alpha expected actual names = case (expected, actual) of
   ([], []) -> True
   (e : es, a : ats) ->
@@ -174,20 +179,20 @@ vector-alpha expected actual names = case (expected, actual) of
     else e == a && vector-alpha es ats names
   other -> False
 
-vector-nat-digits: List Char -> Nat -> Option Nat
+vector-nat-digits: list/List Char -> Nat -> Option Nat
 vector-nat-digits chars value = case chars of
   [] -> Some value
   c : rest -> if is-ascii-digit c && value <= 100000 then
-    vector-nat-digits rest (value * 10 + saturating-sub (char-code c) 48)
+    vector-nat-digits rest (value * 10 + saturating-sub (char/code c) 48)
     else None
-vector-threshold-token: List String -> Option Nat
+vector-threshold-token: list/List String -> Option Nat
 vector-threshold-token toks = case toks of
   name : "=" : "icmp" : "ult" : "i64" : "%1" : "," : number : rest ->
     case unpack number of [] -> None; chars -> vector-nat-digits chars 0
   other -> None
 
 vector-key-setup: String
-vector-key-setup = string-concat-all [
+vector-key-setup = concat-all [
   "%k0 = trunc i32 %2 to i8\n",
   "%r1 = lshr i32 %2, 8\n%k1 = trunc i32 %r1 to i8\n",
   "%r2 = lshr i32 %2, 16\n%k2 = trunc i32 %r2 to i8\n",
@@ -198,20 +203,20 @@ vector-key-setup = string-concat-all [
   "%q3 = insertelement <4 x i8> %q2, i8 %k3, i64 3\n",
   "%word = bitcast <4 x i8> %q3 to i32\n"]
 vector-opening: Nat -> String
-vector-opening threshold = string-concat-all [
+vector-opening threshold = concat-all [
   "%small = icmp ult i64 %1, ", nat-to-string threshold,
   "\nbr i1 %small, label %ret0, label %setup\nret0:\nret i64 0\nsetup:\n",
   vector-key-setup]
 vector-fixed-type: Nat -> String
-vector-fixed-type width = string-concat-all ["<", nat-to-string width, " x i8>"]
+vector-fixed-type width = concat-all ["<", nat-to-string width, " x i8>"]
 vector-word-count: Nat -> Nat
 vector-word-count width = case width of 16 -> 4; 32 -> 8; 64 -> 16; 128 -> 32; other -> 0
 vector-fixed-body: Nat -> Nat -> String
 vector-fixed-body width threshold =
-  let words = string-concat-all ["<", nat-to-string (vector-word-count width), " x i32>"]
+  let words = concat-all ["<", nat-to-string (vector-word-count width), " x i32>"]
       bytes = vector-fixed-type width
       n = nat-to-string width
-  in string-concat-all [vector-opening threshold,
+  in concat-all [vector-opening threshold,
     "%seed = insertelement ", words, " poison, i32 %word, i64 0\n",
     "%words = shufflevector ", words, " %seed, ", words, " poison, ", words, " zeroinitializer\n",
     "%mask = bitcast ", words, " %words to ", bytes, "\n",
@@ -223,7 +228,7 @@ vector-fixed-body width threshold =
     "%new = xor ", bytes, " %old, %mask\nstore ", bytes, " %new, ptr %pointer, align 1\n",
     "%next = add i64 %idx, ", n, "\nbr label %loop\ndone:\nret i64 %limit\n"]
 vector-scalable-body: Nat -> String
-vector-scalable-body threshold = string-concat-all [vector-opening threshold,
+vector-scalable-body threshold = concat-all [vector-opening threshold,
   "%seed = insertelement <vscale x 4 x i32> poison, i32 %word, i64 0\n",
   "%words = shufflevector <vscale x 4 x i32> %seed, <vscale x 4 x i32> poison, <vscale x 4 x i32> zeroinitializer\n",
   "%mask = bitcast <vscale x 4 x i32> %words to <vscale x 16 x i8>\n",
@@ -250,39 +255,39 @@ vector-scalable-body threshold = string-concat-all [vector-opening threshold,
 
 vector-context-valid-for: String -> VectorContext -> Bool
 vector-context-valid-for semantic-tag context = context.vector-word-bits == 64
-  && string-length (context.vector-target-triple) > 0 && string-length (context.vector-data-layout) > 0
-  && string-length (context.vector-selected-payload) > 0 && context.vector-vscale-public
-  && (vector-semantic-domain-is-raw semantic-tag || string-length (context.vector-memory-domain-identity) > 0)
+  && string/length (context.vector-target-triple) > 0 && string/length (context.vector-data-layout) > 0
+  && string/length (context.vector-selected-payload) > 0 && context.vector-vscale-public
+  && (vector-semantic-domain-is-raw semantic-tag || string/length (context.vector-memory-domain-identity) > 0)
   && (case context.vector-vl-mode of OrdinaryVl -> not (context.vector-has-sm-body); StreamingVl -> context.vector-has-sm-body)
-vector-frame-size: List Bytes -> Nat
-vector-frame-size fields = foldr (\field acc -> 8 + bytes-len field + acc) 0 fields
-vector-write-frames: Bytes -> Nat -> List Bytes -> Result String Bytes
+vector-frame-size: list/List Bytes -> Nat
+vector-frame-size fields = foldr (\field acc -> 8 + len field + acc) 0 fields
+vector-write-frames: Bytes -> Nat -> list/List Bytes -> Result String Bytes
 vector-write-frames output offset fields = case fields of
-  [] -> if offset == bytes-len output then Ok output else Err "vector binding frame length mismatch"
+  [] -> if offset == len output then Ok output else Err "vector binding frame length mismatch"
   field : rest ->
-    let count = bytes-len field in
-    if offset + 8 + count <= bytes-len output then
-      let _ = bytes-store-le64 output offset (wrapping-i64-to-u64 (nat-to-i64 count)) in
-      let _ = bytes-copy-range output field (offset + 8) 0 count in
+    let count = len field in
+    if offset + 8 + count <= len output then
+      let _ = store-le64 output offset (wrapping-i64-to-u64 (nat/to-i64 count)) in
+      let _ = copy-range output field (offset + 8) 0 count in
       vector-write-frames output (offset + 8 + count) rest
     else Err "vector binding frame exceeds allocated bytes"
-vector-bind-fields: List Bytes -> Result String String
+vector-bind-fields: list/List Bytes -> Result String String
 vector-bind-fields fields =
-  let output = bytes-new (vector-frame-size fields) in
+  let output = bytes/new (vector-frame-size fields) in
   case vector-write-frames output 0 fields of Err error -> Err error; Ok bytes -> Ok (sha256-hex bytes)
 vector-context-binding: String -> VectorContext -> String -> String -> Result String (String, String)
 vector-context-binding semantic-tag context body policy =
-  if not (vector-context-valid-for semantic-tag context) || string-length body == 0 then Err "unbound vector proof context or body"
+  if not (vector-context-valid-for semantic-tag context) || string/length body == 0 then Err "unbound vector proof context or body"
   else
-    let source = string-to-bytes body in
+    let source = to-bytes body in
     let fields = [
-      string-to-bytes semantic-tag, source,
-      string-to-bytes (context.vector-target-triple), string-to-bytes (context.vector-data-layout),
-      string-to-bytes (if context.vector-little-endian then "little" else "big"),
-      string-to-bytes "64", string-to-bytes "64,64,32", string-to-bytes "64",
-      string-to-bytes (if context.vector-has-sm-body then "true" else "false"),
-      string-to-bytes policy, string-to-bytes (context.vector-selected-payload),
-      string-to-bytes "vscale:1:16", string-to-bytes
+      to-bytes semantic-tag, source,
+      to-bytes (context.vector-target-triple), to-bytes (context.vector-data-layout),
+      to-bytes (if context.vector-little-endian then "little" else "big"),
+      to-bytes "64", to-bytes "64,64,32", to-bytes "64",
+      to-bytes (if context.vector-has-sm-body then "true" else "false"),
+      to-bytes policy, to-bytes (context.vector-selected-payload),
+      to-bytes "vscale:1:16", to-bytes
         (if vector-semantic-domain-is-raw semantic-tag then vector-raw-memory-identity else context.vector-memory-domain-identity)] in
     case vector-bind-fields fields of
       Err error -> Err error
@@ -291,12 +296,12 @@ vector-make-plan: String -> VectorContext -> String -> Nat -> Nat -> Bool -> Res
 vector-make-plan semantic-tag context body width threshold scalable =
   let streaming = (case context.vector-vl-mode of OrdinaryVl -> "false"; StreamingVl -> "true") in
   let policy = (case scalable of
-        True -> string-concat-all ["scalable:", nat-to-string threshold, ":", streaming]
-        False -> string-concat-all ["fixed:", nat-to-string width, ":", nat-to-string threshold]) in
+        True -> concat-all ["scalable:", nat-to-string threshold, ":", streaming]
+        False -> concat-all ["fixed:", nat-to-string width, ":", nat-to-string threshold]) in
   case vector-context-binding semantic-tag context body policy of
     Err error -> Err error
     Ok (digest, binding) -> Ok (CheckedVectorPlan context digest binding width threshold scalable)
-vector-fixed-plan: String -> VectorContext -> String -> List String -> Nat -> List Nat -> Result String VectorPlan
+vector-fixed-plan: String -> VectorContext -> String -> list/List String -> Nat -> list/List Nat -> Result String VectorPlan
 vector-fixed-plan semantic-tag context body actual threshold widths = case widths of
   [] -> Err "unsupported LLVM vector CFG: every live instruction must match the checked prefix language"
   width : rest -> if vector-alpha (vector-tokens (vector-fixed-body width threshold)) actual [] then
@@ -371,7 +376,7 @@ at-most: VectorExpr -> VectorExpr -> VectorExpr
 at-most a b = VCmp "ule" 64 a b
 aligned-four: VectorExpr -> VectorExpr
 aligned-four at = equal (VBin "and" 64 at (VBv 64 3)) zero
-all: List VectorExpr -> VectorExpr
+all: list/List VectorExpr -> VectorExpr
 all expressions = case expressions of [] -> VBool True; e : rest -> VAnd e (all rest)
 byte-equal: VectorExpr -> VectorExpr -> VectorExpr
 byte-equal a b = VCmp "eq" 8 a b
@@ -437,10 +442,10 @@ vector-raw-plan-processed raw = case raw of CheckedRawVectorPlan plan -> vector-
 #[diverges]
 vector-threshold-u64: Nat -> U64
 vector-threshold-u64 n =
-  if n <= 9223372036854775807 then wrapping-i64-to-u64 (nat-to-i64 n)
+  if n <= 9223372036854775807 then wrapping-i64-to-u64 (nat/to-i64 n)
   else if n < 18446744073709551616 then
     wrapping-add-u64 9223372036854775808 (vector-threshold-u64 (saturating-sub n 9223372036854775808))
-  else vector-threshold-u64 (nat-rem n 18446744073709551616)
+  else vector-threshold-u64 (nat/rem n 18446744073709551616)
 
 vector-common: VectorGoalDomain -> VectorPlan -> VectorExpr
 vector-common domain plan = all [
@@ -473,7 +478,7 @@ vector-store-byte domain context start count remaining loaded before =
 vector-goal: VectorPlan -> String -> VectorExpr -> VectorExpr -> VectorGoal
 vector-goal plan kind pre claim = CheckedVectorGoal (vector-plan-binding plan) kind pre claim
 
-vector-store-goals: VectorGoalDomain -> VectorPlan -> VectorExpr -> String -> VectorExpr -> VectorExpr -> Option VectorExpr -> VectorExpr -> VectorExpr -> List VectorGoal
+vector-store-goals: VectorGoalDomain -> VectorPlan -> VectorExpr -> String -> VectorExpr -> VectorExpr -> Option VectorExpr -> VectorExpr -> VectorExpr -> list/List VectorGoal
 vector-store-goals domain plan pre name start count remaining loaded chronological =
   let active = VAnd (less lane count) (case remaining of None -> VBool True; Some rem -> less lane rem) in
   let offset = plus start lane
@@ -481,23 +486,23 @@ vector-store-goals domain plan pre name start count remaining loaded chronologic
       address = plus pointer lane
       watched-address = vector-watch-address domain
       store-pre = all [pre, active]
-  in [vector-goal plan (string-concat name ".bounds") store-pre
+  in [vector-goal plan (concat name ".bounds") store-pre
      (case domain of
        PhysicalVectorGoals -> all [less offset length, less offset capacity, at-most pointer address, at-most base address]
        RawModularVectorGoals -> all [less offset length, equal (minus address base) offset]),
-   vector-goal plan (string-concat name ".load-store-alias")
+   vector-goal plan (concat name ".load-store-alias")
      (all [store-pre, equal watched-address address])
      (all [equal (plus (plus base start) lane) watched-address,
        equal (vector-watch-offset domain) offset]),
-   vector-goal plan (string-concat name ".read-snapshot")
+   vector-goal plan (concat name ".read-snapshot")
      (all [store-pre, equal watched-address address]) (byte-equal loaded chronological),
-   vector-goal plan (string-concat name ".mask-key-byte")
+   vector-goal plan (concat name ".mask-key-byte")
      (all [store-pre, equal watched-address address])
      (case plan of
        CheckedVectorPlan context digest binding width threshold scalable ->
          byte-equal (vector-mask-byte context lane) (vector-key-byte key (vector-watch-offset domain)))]
 
-vector-fixed-goals: VectorGoalDomain -> VectorPlan -> VectorContext -> List VectorGoal
+vector-fixed-goals: VectorGoalDomain -> VectorPlan -> VectorContext -> list/List VectorGoal
 vector-fixed-goals domain plan context =
   let count = vector-lane-count plan in
   let limit = vector-limit plan in
@@ -522,7 +527,7 @@ vector-fixed-goals domain plan context =
      (all [equal index limit, at-most limit length, byte-equal before (prefix-byte domain limit)])]
   <> vector-store-goals domain plan step-pre "fixed.store" index count None before before
 
-vector-scalable-goals: VectorGoalDomain -> VectorPlan -> VectorContext -> List VectorGoal
+vector-scalable-goals: VectorGoalDomain -> VectorPlan -> VectorContext -> list/List VectorGoal
 vector-scalable-goals domain plan context =
   let count = vector-lane-count plan in
   let stride = VBin "shl" 64 count (VBv 64 2) in
@@ -584,11 +589,11 @@ vector-scalable-goals domain plan context =
   <> vector-store-goals domain plan step-pre "scalable.store3" off3 count None before b2
   <> vector-store-goals domain plan tail-step-pre "scalable.masked-store" index count (Some rem) before before
 
-vector-plan-goals: VectorPlan -> List VectorGoal
+vector-plan-goals: VectorPlan -> list/List VectorGoal
 vector-plan-goals = vector-goals-for PhysicalVectorGoals
-vector-raw-plan-goals: RawVectorPlan -> List VectorGoal
+vector-raw-plan-goals: RawVectorPlan -> list/List VectorGoal
 vector-raw-plan-goals raw = case raw of CheckedRawVectorPlan plan -> vector-goals-for RawModularVectorGoals plan
-vector-goals-for: VectorGoalDomain -> VectorPlan -> List VectorGoal
+vector-goals-for: VectorGoalDomain -> VectorPlan -> list/List VectorGoal
 vector-goals-for domain plan = case plan of
   CheckedVectorPlan context digest binding width threshold scalable ->
     let processed = vector-plan-processed plan
@@ -608,9 +613,9 @@ vector-goals-for domain plan = case plan of
 -- store offset, key byte order, VL, masked-tail bound, progress and return.
 vector-plan-fixture: Bool -> Nat -> String
 vector-plan-fixture scalable width = if scalable then vector-scalable-body 64 else vector-fixed-body width width
-vector-plan-fixture-rejections: List String
+vector-plan-fixture-rejections: list/List String
 vector-plan-fixture-rejections = [
-  string-concat (vector-fixed-body 32 32) "store i8 0, ptr null, align 1\n",
+  concat (vector-fixed-body 32 32) "store i8 0, ptr null, align 1\n",
   vector-replace-one "store <vscale x 16 x i8> %xor1, ptr %ptr1" "store <vscale x 16 x i8> %xor1, ptr %ptr0" (vector-scalable-body 64),
   vector-replace-one "i8 %k2, i64 2" "i8 %k1, i64 2" (vector-scalable-body 64),
   vector-replace-one "%vl = shl i64 %scale, 4" "%vl = shl i64 %scale, 5" (vector-scalable-body 64),
@@ -619,12 +624,12 @@ vector-plan-fixture-rejections = [
   vector-replace-one "ret i64 %limit" "ret i64 %1" (vector-fixed-body 32 32),
   vector-replace-one "%off1 = add i64 %off0, %vl" "%off1 = add i64 %off0, %stride" (vector-scalable-body 64),
   vector-replace-one "i64 0, i64 %rem" "i64 1, i64 %rem" (vector-scalable-body 64),
-  string-concat (vector-fixed-body 32 32) "%hidden = call i64 @unrecognized()"]
+  concat (vector-fixed-body 32 32) "%hidden = call i64 @unrecognized()"]
 vector-replace-one: String -> String -> String -> String
 vector-replace-one old new source = case string-split-on old source of
   [] -> source
   first : [] -> source
-  first : rest -> string-concat-all [first, new, string-join rest old]
+  first : rest -> concat-all [first, new, join rest old]
 
 -- Core cutpoint interface. These are UNTRUSTED semantic inputs, not checked
 -- Core summaries. The adapter must obtain before/after states by evaluating
@@ -725,24 +730,24 @@ prefix-model-state model state = all [
   byte-equal (state.prefix-byte) (prefix-model-range-byte model (state.prefix-index))]
 vector-prefix-bind: PrefixModel -> VectorContext -> String -> String -> Result String String
 vector-prefix-bind model context source site =
-  if string-length site == 0 then Err "Core prefix cutpoint needs a source site"
-  else case vector-context-binding (prefix-model-semantic-tag model) context source (string-concat "core-prefix:" site) of
+  if string/length site == 0 then Err "Core prefix cutpoint needs a source site"
+  else case vector-context-binding (prefix-model-semantic-tag model) context source (concat "core-prefix:" site) of
     Err error -> Err error
     Ok (digest, binding) -> Ok binding
-vector-prefix-entry-goals: VectorContext -> String -> String -> VectorExpr -> PrefixDomain -> PrefixState -> Result String (List VectorGoal)
+vector-prefix-entry-goals: VectorContext -> String -> String -> VectorExpr -> PrefixDomain -> PrefixState -> Result String (list/List VectorGoal)
 vector-prefix-entry-goals context source site path domain state =
   prefix-model-entry-goals (PhysicalPrefixModel domain) context source site path state
-prefix-model-entry-goals: PrefixModel -> VectorContext -> String -> String -> VectorExpr -> PrefixState -> Result String (List VectorGoal)
+prefix-model-entry-goals: PrefixModel -> VectorContext -> String -> String -> VectorExpr -> PrefixState -> Result String (list/List VectorGoal)
 prefix-model-entry-goals model context source site path state =
   case vector-prefix-bind model context source site of
     Err error -> Err error
     Ok binding -> Ok [CheckedVectorGoal binding "core-prefix.entry"
       (VAnd (prefix-model-condition model) path)
       (all [equal (state.prefix-index) (prefix-model-start model), prefix-model-state model state])]
-vector-prefix-step-goals: VectorContext -> String -> PrefixDomain -> PrefixStep -> Result String (List VectorGoal)
+vector-prefix-step-goals: VectorContext -> String -> PrefixDomain -> PrefixStep -> Result String (list/List VectorGoal)
 vector-prefix-step-goals context source domain step =
   prefix-model-step-goals (PhysicalPrefixModel domain) context source step
-prefix-model-step-goals: PrefixModel -> VectorContext -> String -> PrefixStep -> Result String (List VectorGoal)
+prefix-model-step-goals: PrefixModel -> VectorContext -> String -> PrefixStep -> Result String (list/List VectorGoal)
 prefix-model-step-goals model context source step =
   case vector-prefix-bind model context source (step.prefix-site) of
     Err error -> Err error
@@ -759,10 +764,10 @@ prefix-model-step-goals model context source step =
           (all [pre, VOr (less (prefix-model-watch model) (prefix-model-start model))
             (VNot (less (prefix-model-watch model) (after.prefix-index)))])
           (byte-equal (after.prefix-byte) (before.prefix-byte))]
-vector-prefix-transfer-goals: VectorContext -> String -> PrefixDomain -> PrefixStep -> Nat -> Nat -> Result String (List VectorGoal)
+vector-prefix-transfer-goals: VectorContext -> String -> PrefixDomain -> PrefixStep -> Nat -> Nat -> Result String (list/List VectorGoal)
 vector-prefix-transfer-goals context source domain step from-stage to-stage =
   prefix-model-transfer-goals (PhysicalPrefixModel domain) context source step from-stage to-stage
-prefix-model-transfer-goals: PrefixModel -> VectorContext -> String -> PrefixStep -> Nat -> Nat -> Result String (List VectorGoal)
+prefix-model-transfer-goals: PrefixModel -> VectorContext -> String -> PrefixStep -> Nat -> Nat -> Result String (list/List VectorGoal)
 prefix-model-transfer-goals model context source step from-stage to-stage =
   -- Stage transfers preserve bytes while decreasing their source-bound stage.
   if not (to-stage < from-stage) then Err "Core prefix transfer does not decrease its cutpoint stage"
@@ -775,10 +780,10 @@ prefix-model-transfer-goals model context source step from-stage to-stage =
       in Ok [CheckedVectorGoal binding "core-prefix.transfer" pre
         (all [equal (before.prefix-index) (after.prefix-index),
           byte-equal (before.prefix-byte) (after.prefix-byte), prefix-model-state model after])]
-vector-prefix-exit-goals: VectorContext -> String -> String -> VectorExpr -> PrefixDomain -> PrefixState -> Option VectorExpr -> Option VectorExpr -> Result String (List VectorGoal)
+vector-prefix-exit-goals: VectorContext -> String -> String -> VectorExpr -> PrefixDomain -> PrefixState -> Option VectorExpr -> Option VectorExpr -> Result String (list/List VectorGoal)
 vector-prefix-exit-goals context source site path domain state result-key result-count =
   prefix-model-exit-goals (PhysicalPrefixModel domain) context source site path state result-key result-count
-prefix-model-exit-goals: PrefixModel -> VectorContext -> String -> String -> VectorExpr -> PrefixState -> Option VectorExpr -> Option VectorExpr -> Result String (List VectorGoal)
+prefix-model-exit-goals: PrefixModel -> VectorContext -> String -> String -> VectorExpr -> PrefixState -> Option VectorExpr -> Option VectorExpr -> Result String (list/List VectorGoal)
 prefix-model-exit-goals model context source site path state result-key result-count =
   case vector-prefix-bind model context source site of
     Err error -> Err error
@@ -820,31 +825,31 @@ data PrefixRecursion = {
   prefix-recursion-step: PrefixStep,
 }
 data PrefixBody memory = {
-  prefix-body-steps: List (PrefixRecursion, memory),
-  prefix-body-transfers: List (PrefixTransfer, memory),
-  prefix-body-exits: List (PrefixExit, memory),
+  prefix-body-steps: list/List (PrefixRecursion, memory),
+  prefix-body-transfers: list/List (PrefixTransfer, memory),
+  prefix-body-exits: list/List (PrefixExit, memory),
 
 }
 vector-core-source: CoreDefinition -> Result String String
-vector-core-source definition = case string-from-bytes (canonical-bytes (dense-definition-document definition)) of
+vector-core-source definition = case from-bytes (canonical-bytes (dense-definition-document definition)) of
   None -> Err "canonical checked-Core body was not UTF-8"
   Some source -> Ok source
-vector-core-dependency-fields: List PrefixDependency -> Result String (List Bytes)
+vector-core-dependency-fields: list/List PrefixDependency -> Result String (list/List Bytes)
 vector-core-dependency-fields dependencies = case dependencies of
   [] -> Ok []
   dependency : rest ->
-    if string-length (dependency.prefix-dependency-binding) == 0 then Err "unbound Core prefix dependency"
+    if string/length (dependency.prefix-dependency-binding) == 0 then Err "unbound Core prefix dependency"
     else case vector-core-dependency-fields rest of
       Err error -> Err error
       Ok more -> Ok (
         canonical-bytes (dense-definition-document (dependency.prefix-dependency-definition))
-        : string-to-bytes (nat-to-string (dependency.prefix-dependency-stage))
-        : string-to-bytes (dependency.prefix-dependency-binding) : more)
-vector-core-has-dependency: PrefixTransfer -> List PrefixDependency -> Bool
+        : to-bytes (nat-to-string (dependency.prefix-dependency-stage))
+        : to-bytes (dependency.prefix-dependency-binding) : more)
+vector-core-has-dependency: PrefixTransfer -> list/List PrefixDependency -> Bool
 vector-core-has-dependency transfer dependencies = any (\dependency ->
     transfer.prefix-transfer-stage == dependency.prefix-dependency-stage
       && (transfer.prefix-transfer-binding) == (dependency.prefix-dependency-binding)
-      && bytes-compare
+      && compare
         (canonical-bytes (dense-definition-document (transfer.prefix-transfer-definition)))
         (canonical-bytes (dense-definition-document (dependency.prefix-dependency-definition))) == 0) dependencies
 vector-prefix-same-state: PrefixState -> PrefixState -> VectorExpr
@@ -853,11 +858,11 @@ vector-prefix-same-state a b = all [
   equal (a.prefix-remaining) (b.prefix-remaining),
   VCmp "eq" 32 (a.prefix-current-key) (b.prefix-current-key),
   byte-equal (a.prefix-byte) (b.prefix-byte)]
-vector-core-steps: VectorContext -> String -> String -> PrefixModel -> PrefixState -> List PrefixStep -> Result String (List VectorGoal)
+vector-core-steps: VectorContext -> String -> String -> PrefixModel -> PrefixState -> list/List PrefixStep -> Result String (list/List VectorGoal)
 vector-core-steps context source stamp model root steps = case steps of
   [] -> Ok []
   step : rest ->
-    let bound-step = PrefixStep (string-concat-all [stamp, ":", step.prefix-site]) (step.prefix-path) (step.prefix-before) (step.prefix-after) in
+    let bound-step = PrefixStep (concat-all [stamp, ":", step.prefix-site]) (step.prefix-path) (step.prefix-before) (step.prefix-after) in
     case prefix-model-step-goals model context source bound-step of
       Err error -> Err error
       Ok goals -> case vector-core-steps context source stamp model root rest of
@@ -868,14 +873,14 @@ vector-core-steps context source stamp model root steps = case steps of
             CheckedVectorGoal binding "core-prefix.actual-step-input"
               (all [prefix-model-condition model, prefix-model-state model root, step.prefix-path])
               (vector-prefix-same-state root (step.prefix-before)) : goals <> more)
-vector-core-transfers: VectorContext -> String -> String -> Nat -> List PrefixDependency -> PrefixModel -> PrefixState -> List PrefixTransfer -> Result String (List VectorGoal)
+vector-core-transfers: VectorContext -> String -> String -> Nat -> list/List PrefixDependency -> PrefixModel -> PrefixState -> list/List PrefixTransfer -> Result String (list/List VectorGoal)
 vector-core-transfers context source stamp proof-stage dependencies model root transfers = case transfers of
   [] -> Ok []
   transfer : rest ->
     if not (vector-core-has-dependency transfer dependencies) then Err "Core prefix transfer lacks exact-body bound lower-stage evidence"
     else
       let step = transfer.prefix-transfer-step
-          bound-step = PrefixStep (string-concat-all [stamp, ":", step.prefix-site]) (step.prefix-path) (step.prefix-before) (step.prefix-after)
+          bound-step = PrefixStep (concat-all [stamp, ":", step.prefix-site]) (step.prefix-path) (step.prefix-before) (step.prefix-after)
       in case prefix-model-transfer-goals model context source bound-step proof-stage (transfer.prefix-transfer-stage) of
         Err error -> Err error
         Ok goals -> case vector-core-transfers context source stamp proof-stage dependencies model root rest of
@@ -886,11 +891,11 @@ vector-core-transfers context source stamp proof-stage dependencies model root t
               CheckedVectorGoal binding "core-prefix.actual-transfer-input"
                 (all [prefix-model-condition model, prefix-model-state model root, step.prefix-path])
                 (vector-prefix-same-state root (step.prefix-before)) : goals <> more)
-vector-core-exits: VectorContext -> String -> String -> PrefixModel -> PrefixState -> List PrefixExit -> Result String (List VectorGoal)
+vector-core-exits: VectorContext -> String -> String -> PrefixModel -> PrefixState -> list/List PrefixExit -> Result String (list/List VectorGoal)
 vector-core-exits context source stamp model root exits = case exits of
   [] -> Ok []
   exit : rest ->
-    let site = string-concat-all [stamp, ":", exit.prefix-exit-site] in
+    let site = concat-all [stamp, ":", exit.prefix-exit-site] in
     case prefix-model-exit-goals model context source site (exit.prefix-exit-path) (exit.prefix-exit-state)
       (exit.prefix-exit-result-key) (exit.prefix-exit-result-count) of
       Err error -> Err error
@@ -902,24 +907,24 @@ vector-core-exits context source stamp model root exits = case exits of
             CheckedVectorGoal binding "core-prefix.actual-exit-preservation"
               (all [prefix-model-condition model, prefix-model-state model root, exit.prefix-exit-path])
               (prefix-model-state model (exit.prefix-exit-state)) : goals <> more)
-vector-core-step-paths: List PrefixStep -> VectorExpr
+vector-core-step-paths: list/List PrefixStep -> VectorExpr
 vector-core-step-paths steps = foldr (\step acc -> VOr (step.prefix-path) acc) (VBool False) steps
-vector-core-transfer-paths: List PrefixTransfer -> VectorExpr
+vector-core-transfer-paths: list/List PrefixTransfer -> VectorExpr
 vector-core-transfer-paths transfers = foldr (\transfer acc -> VOr ((transfer.prefix-transfer-step).prefix-path) acc) (VBool False) transfers
-vector-core-exit-paths: List PrefixExit -> VectorExpr
+vector-core-exit-paths: list/List PrefixExit -> VectorExpr
 vector-core-exit-paths exits = foldr (\exit acc -> VOr (exit.prefix-exit-path) acc) (VBool False) exits
 
-vector-core-recursion-inputs: forall m. List (PrefixRecursion, m) -> List PrefixRecursion
-vector-core-recursion-inputs paths = map (\pair -> case pair of (path, memory) -> path) paths
-vector-core-transfer-inputs: forall m. List (PrefixTransfer, m) -> List PrefixTransfer
-vector-core-transfer-inputs paths = map (\pair -> case pair of (path, memory) -> path) paths
-vector-core-exit-inputs: forall m. List (PrefixExit, m) -> List PrefixExit
-vector-core-exit-inputs paths = map (\pair -> case pair of (path, memory) -> path) paths
-vector-core-recursive-steps: Bytes -> List PrefixRecursion -> Result String (List PrefixStep)
+vector-core-recursion-inputs: forall m. list/List (PrefixRecursion, m) -> list/List PrefixRecursion
+vector-core-recursion-inputs paths = list/map (\pair -> case pair of (path, memory) -> path) paths
+vector-core-transfer-inputs: forall m. list/List (PrefixTransfer, m) -> list/List PrefixTransfer
+vector-core-transfer-inputs paths = list/map (\pair -> case pair of (path, memory) -> path) paths
+vector-core-exit-inputs: forall m. list/List (PrefixExit, m) -> list/List PrefixExit
+vector-core-exit-inputs paths = list/map (\pair -> case pair of (path, memory) -> path) paths
+vector-core-recursive-steps: Bytes -> list/List PrefixRecursion -> Result String (list/List PrefixStep)
 vector-core-recursive-steps expected recursions = case recursions of
   [] -> Ok []
   recursion : rest ->
-    if bytes-compare expected
+    if compare expected
       (canonical-bytes (dense-definition-document (recursion.prefix-recursion-definition))) /= 0 then
       Err "recursive cutpoint is not the actual authenticated checked-Core body"
     else case vector-core-recursive-steps expected rest of
@@ -938,7 +943,7 @@ vector-core-recursive-steps expected recursions = case recursions of
 -- cutpoint. Dependencies are UNTRUSTED descriptors here: the adapter must
 -- match each to already sealed strict KernelCert evidence. Only that adapter
 -- may admit the guarded smaller-remaining IH or mint memory-effect authority.
-vector-core-prefix-goals-with-validated-inputs: forall d c m g. PrefixModel -> VectorContext -> CoreDefinition -> c -> Nat -> List PrefixDependency -> d -> PrefixState -> PrefixState -> (CoreDefinition -> c -> d -> PrefixState -> m -> g -> Result String (PrefixBody m, g)) -> m -> g -> Result String (List VectorGoal, PrefixBody m, g)
+vector-core-prefix-goals-with-validated-inputs: forall d c m g. PrefixModel -> VectorContext -> CoreDefinition -> c -> Nat -> list/List PrefixDependency -> d -> PrefixState -> PrefixState -> (CoreDefinition -> c -> d -> PrefixState -> m -> g -> Result String (PrefixBody m, g)) -> m -> g -> Result String (list/List VectorGoal, PrefixBody m, g)
 vector-core-prefix-goals-with-validated-inputs model context definition closure proof-stage dependencies domain entry root lower memory graph =
   case vector-core-source definition of
     Err error -> Err error
@@ -947,7 +952,7 @@ vector-core-prefix-goals-with-validated-inputs model context definition closure 
       Ok fields -> case vector-bind-fields fields of
         Err error -> Err error
         Ok dependency-hash ->
-          let stamp = string-concat-all ["stage:", nat-to-string proof-stage, ":dependencies:", dependency-hash] in
+          let stamp = concat-all ["stage:", nat-to-string proof-stage, ":dependencies:", dependency-hash] in
           case lower definition closure domain root memory graph of
             Err error -> Err error
             Ok (body, graph1) -> case vector-core-recursive-steps (canonical-bytes (dense-definition-document definition)) (vector-core-recursion-inputs (body.prefix-body-steps)) of
@@ -955,7 +960,7 @@ vector-core-prefix-goals-with-validated-inputs model context definition closure 
               Ok steps ->
                 let transfers = vector-core-transfer-inputs (body.prefix-body-transfers)
                     exits = vector-core-exit-inputs (body.prefix-body-exits)
-                in case prefix-model-entry-goals model context source (string-concat stamp ":entry") (VBool True) entry of
+                in case prefix-model-entry-goals model context source (concat stamp ":entry") (VBool True) entry of
                   Err error -> Err error
                   Ok entry-goals -> case vector-core-steps context source stamp model root steps of
                     Err error -> Err error
@@ -963,7 +968,7 @@ vector-core-prefix-goals-with-validated-inputs model context definition closure 
                       Err error -> Err error
                       Ok transfer-goals -> case vector-core-exits context source stamp model root exits of
                         Err error -> Err error
-                        Ok exit-goals -> case vector-prefix-bind model context source (string-concat stamp ":coverage") of
+                        Ok exit-goals -> case vector-prefix-bind model context source (concat stamp ":coverage") of
                           Err error -> Err error
                           Ok binding -> Ok (
                             CheckedVectorGoal binding "core-prefix.actual-path-coverage"
@@ -1004,30 +1009,30 @@ vector-prefix-span-requirement context domain =
 -- key: in-place writes invalidate snapshots, not the live allocation span.
 vector-span-instantiation-key: String -> Bytes -> Result String String
 vector-span-instantiation-key proof-binding provenance =
-  if string-length proof-binding == 0 || bytes-len provenance == 0 then Err "physical span cache requires proof and authenticated provenance"
+  if string/length proof-binding == 0 || len provenance == 0 then Err "physical span cache requires proof and authenticated provenance"
   else vector-bind-fields [
-    string-to-bytes "cinch-vector-span-instantiation@1;physical-live-span",
-    string-to-bytes proof-binding, provenance]
+    to-bytes "cinch-vector-span-instantiation@1;physical-live-span",
+    to-bytes proof-binding, provenance]
 vector-span-snapshot-key: String -> Bytes -> Result String String
 vector-span-snapshot-key instantiation-key content-epoch =
-  if string-length instantiation-key == 0 || bytes-len content-epoch == 0 then Err "byte snapshot cache requires live-span instantiation and content epoch"
+  if string/length instantiation-key == 0 || len content-epoch == 0 then Err "byte snapshot cache requires live-span instantiation and content epoch"
   else vector-bind-fields [
-    string-to-bytes "cinch-vector-span-snapshot@1;content-epoch",
-    string-to-bytes instantiation-key, content-epoch]
+    to-bytes "cinch-vector-span-snapshot@1;content-epoch",
+    to-bytes instantiation-key, content-epoch]
 
 -- Universal certificate parameters, not fixture values. The graph adapter
 -- must check each binding is an independent actual parameter of this width.
 -- initial is deliberately NOT in this list: it is the SAME incoming memory
 -- family's arbitrary read at the address below, never a fresh unrelated byte
 -- or a concrete prior-write snapshot specialized as a reusable heap theorem.
-vector-plan-universal-parameters: VectorPlan -> List (String, Nat)
+vector-plan-universal-parameters: VectorPlan -> list/List (String, Nat)
 vector-plan-universal-parameters plan = [
   ("base", 64), ("len", 64), ("cap", 64), ("watch", 64),
   ("index", 64), ("lane", 64), ("key", 32)]
   <> (if vector-plan-scalable plan then [("vscale", 64)] else [])
 vector-plan-initial-read-address: VectorPlan -> VectorExpr
 vector-plan-initial-read-address plan = plus base watched
-vector-raw-plan-universal-parameters: RawVectorPlan -> List (String, Nat)
+vector-raw-plan-universal-parameters: RawVectorPlan -> list/List (String, Nat)
 vector-raw-plan-universal-parameters raw = case raw of
   CheckedRawVectorPlan plan ->
     [("base", 64), ("len", 64), ("watch", 64), ("index", 64), ("lane", 64), ("key", 32)]
@@ -1043,7 +1048,7 @@ vector-raw-plan-initial-read-address raw = watched
 -- A concrete heap snapshot may instantiate a certificate only AFTER it has
 -- been established over this universal memory family. Passing validation
 -- still grants no authority: all actual path goals need strict KernelCert.
-vector-core-prefix-goals: forall c m g. VectorContext -> CoreDefinition -> c -> Nat -> List PrefixDependency -> PrefixDomain -> PrefixState -> PrefixState -> (VectorContext -> CoreDefinition -> c -> List PrefixDependency -> PrefixDomain -> PrefixState -> PrefixState -> m -> g -> Result String Unit) -> (CoreDefinition -> c -> PrefixDomain -> PrefixState -> m -> g -> Result String (PrefixBody m, g)) -> m -> g -> Result String (List VectorGoal, PrefixBody m, g)
+vector-core-prefix-goals: forall c m g. VectorContext -> CoreDefinition -> c -> Nat -> list/List PrefixDependency -> PrefixDomain -> PrefixState -> PrefixState -> (VectorContext -> CoreDefinition -> c -> list/List PrefixDependency -> PrefixDomain -> PrefixState -> PrefixState -> m -> g -> Result String Unit) -> (CoreDefinition -> c -> PrefixDomain -> PrefixState -> m -> g -> Result String (PrefixBody m, g)) -> m -> g -> Result String (list/List VectorGoal, PrefixBody m, g)
 vector-core-prefix-goals context definition closure proof-stage dependencies domain entry root validate lower memory graph =
   if not (vector-context-valid-for vector-physical-domain-tag context) then Err "unbound universal Core prefix context"
   else case validate context definition closure dependencies domain entry root memory graph of
@@ -1053,7 +1058,7 @@ vector-core-prefix-goals context definition closure proof-stage dependencies dom
 -- Raw and physical dependency receipts are not interchangeable. validate must
 -- authenticate RAW smaller-rank/lower-stage receipts in the retained closure.
 -- This helper assumes neither a live span nor a nonwrapping base address.
-vector-core-raw-prefix-goals: forall c m g. VectorContext -> CoreDefinition -> c -> Nat -> List PrefixDependency -> RawPrefixDomain -> PrefixState -> PrefixState -> (VectorContext -> CoreDefinition -> c -> List PrefixDependency -> RawPrefixDomain -> PrefixState -> PrefixState -> m -> g -> Result String Unit) -> (CoreDefinition -> c -> RawPrefixDomain -> PrefixState -> m -> g -> Result String (PrefixBody m, g)) -> m -> g -> Result String (List VectorGoal, PrefixBody m, g)
+vector-core-raw-prefix-goals: forall c m g. VectorContext -> CoreDefinition -> c -> Nat -> list/List PrefixDependency -> RawPrefixDomain -> PrefixState -> PrefixState -> (VectorContext -> CoreDefinition -> c -> list/List PrefixDependency -> RawPrefixDomain -> PrefixState -> PrefixState -> m -> g -> Result String Unit) -> (CoreDefinition -> c -> RawPrefixDomain -> PrefixState -> m -> g -> Result String (PrefixBody m, g)) -> m -> g -> Result String (list/List VectorGoal, PrefixBody m, g)
 vector-core-raw-prefix-goals context definition closure proof-stage dependencies domain entry root validate lower memory graph =
   if not (vector-context-valid-for vector-raw-domain-tag context) then Err "unbound universal raw Core prefix context"
   else case validate context definition closure dependencies domain entry root memory graph of
@@ -1064,15 +1069,15 @@ vector-core-raw-prefix-goals context definition closure proof-stage dependencies
 -- from the actual checked primitive plan, never infer them from an ISA/name.
 vector-selected-primitive-payload: String -> String -> Nat -> String -> Nat -> String -> Bool -> String -> Result String String
 vector-selected-primitive-payload unit identity body-index family required-isa features streaming trust-id =
-  if string-length unit == 0 || string-length identity == 0 || not (family == "llvm") then
+  if string/length unit == 0 || string/length identity == 0 || not (family == "llvm") then
     Err "vector payload requires an actual checked LLVM primitive plan"
   else vector-bind-fields [
-    string-to-bytes "cinch-selected-vector-primitive@1",
-    string-to-bytes unit, string-to-bytes identity, string-to-bytes (nat-to-string body-index),
-    string-to-bytes family,
-    string-to-bytes "i64:signed,i64:unsigned,i32:unsigned->i64:unsigned;effectful",
-    string-to-bytes (nat-to-string required-isa), string-to-bytes features,
-    string-to-bytes (if streaming then "true" else "false"), string-to-bytes trust-id]
+    to-bytes "cinch-selected-vector-primitive@1",
+    to-bytes unit, to-bytes identity, to-bytes (nat-to-string body-index),
+    to-bytes family,
+    to-bytes "i64:signed,i64:unsigned,i32:unsigned->i64:unsigned;effectful",
+    to-bytes (nat-to-string required-isa), to-bytes features,
+    to-bytes (if streaming then "true" else "false"), to-bytes trust-id]
 
 -- Canonical application expression for the sealed raw lemma. The adapter
 -- binds initial to a read of its incoming chronological memory, watch to the

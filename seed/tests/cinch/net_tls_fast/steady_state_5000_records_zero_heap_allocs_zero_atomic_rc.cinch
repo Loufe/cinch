@@ -1,12 +1,14 @@
 
-import crypto/tls
+import crypto/tls (CipherSuite, Aes128GcmSha256, Chacha20Poly1305Sha256)
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
 import data/result
 import engine/types
-import net/tls/fast
+import net/tls/fast (
+  record-ok, record-addr, record-len, tls-fast-record-type, Conn, conn-from-keys, fast-conn-destroy,
+  fast-conn-is-valid, fast-conn-seal-in-place, fast-conn-open-in-place)
 import prim/atomic
 
 #[no-alloc]
@@ -30,7 +32,7 @@ verify-payload addr i len seed = do
         else eq-u32 0 1
 
 #[no-alloc]
-hot-loop: TlsFastConn -> I64 -> U32 -> U32 -> [MVar] U32
+hot-loop: Conn -> I64 -> U32 -> U32 -> [MVar] U32
 hot-loop conn rec-addr i total = do
   case ge-u32 i total of
     True -> total
@@ -39,29 +41,29 @@ hot-loop conn rec-addr i total = do
       let seed = wrapping-u32-to-u8 i
       let body-addr = wrapping-add-i64 rec-addr 5
       _ <- write-payload body-addr 0 plen seed
-      wire-len <- tls-fast-conn-seal-in-place conn rec-addr plen 23
+      wire-len <- fast-conn-seal-in-place conn rec-addr plen 23
       case ne-u32 wire-len 278 of
         True -> 0
         False -> do
-          opened <- tls-fast-conn-open-in-place conn rec-addr wire-len
-          vok <- if not (tls-fast-record-ok opened) then eq-u32 0 1
-            else if ne-u32 (tls-fast-record-len opened) plen then eq-u32 0 1
+          opened <- fast-conn-open-in-place conn rec-addr wire-len
+          vok <- if not (record-ok opened) then eq-u32 0 1
+            else if ne-u32 (record-len opened) plen then eq-u32 0 1
             else if ne-u8 (tls-fast-record-type opened) 23 then eq-u32 0 1
-            else verify-payload (tls-fast-record-addr opened) 0 plen seed
+            else verify-payload (record-addr opened) 0 plen seed
           if not vok then 0
             else hot-loop conn rec-addr (wrapping-add-u32 i 1) total
 
-run-suite5000: TlsCipherSuite -> Bytes -> Bytes -> I64 -> [IO, MVar] Int
+run-suite5000: CipherSuite -> Bytes -> Bytes -> I64 -> [IO, MVar] Int
 run-suite5000 suite key iv rec-addr = do
-  conn <- tls-fast-conn-from-keys suite key iv key iv
-  case not (tls-fast-conn-is-valid conn) of
+  conn <- conn-from-keys suite key iv key iv
+  case not (fast-conn-is-valid conn) of
     True -> 10
     False -> do
       _ <- engine-thread-counters-reset
       done <- hot-loop conn rec-addr 0 5000
       allocs <- engine-thread-alloc-count
       rcs <- engine-thread-atomic-rc-count
-      _ <- tls-fast-conn-destroy conn
+      _ <- fast-conn-destroy conn
       if ne-u32 done 5000 then 11
         else if ne-u64 allocs 0 then 12
         else if ne-u64 rcs 0 then 13
@@ -74,11 +76,11 @@ main = do
     True -> 99
     False -> do
       let rec-addr = wrapping-u64-to-i64 dma
-      let key16 = bytes-from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
-      let key32 = bytes-from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]
-      let iv12 = bytes-from-u8s [0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xa0,0xb0,0xc0]
-      r1 <- run-suite5000 TlsAes128GcmSha256 key16 iv12 rec-addr
-      r2 <- run-suite5000 TlsChacha20Poly1305Sha256 key32 iv12 rec-addr
+      let key16 = from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
+      let key32 = from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]
+      let iv12 = from-u8s [0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xa0,0xb0,0xc0]
+      r1 <- run-suite5000 Aes128GcmSha256 key16 iv12 rec-addr
+      r2 <- run-suite5000 Chacha20Poly1305Sha256 key32 iv12 rec-addr
       _ <- engine-dma-free dma 4096
       if r1 /= 0 then r1
         else if r2 /= 0 then r2 + 20

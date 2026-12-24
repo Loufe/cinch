@@ -126,14 +126,14 @@ fn bytes_lit(s: &str) -> String {
         .chunks(100)
         .map(|c| {
             let nums: Vec<String> = c.iter().map(|b| b.to_string()).collect();
-            format!("bytes-from-list [{}]", nums.join(", "))
+            format!("bytes/from-list [{}]", nums.join(", "))
         })
         .collect();
     format!("(chunk-bytes [{}])", chunks.join(", "))
 }
 
 fn string_lit(s: &str) -> String {
-    format!("(case string-from-bytes {} of Some s -> s; None -> empty-string)", bytes_lit(s))
+    format!("(case string/from-bytes {} of Some s -> s; None -> string/empty)", bytes_lit(s))
 }
 
 /// The byte helpers the generated literals need.

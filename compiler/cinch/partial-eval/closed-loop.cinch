@@ -2,6 +2,9 @@
 -- The regular specializer requires monomorphic definitions. A structural
 -- Nonempty witness has no callable methods, so when it is only forwarded
 -- to identical recursive calls the closed worker can omit it entirely.
+import data/hash-map as hash-map
+import data/bool as bool
+import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
 import cinch/core/syntax (CProved, CRefine, CForget, CCast, CDischarge, CArgument, CPrimitive, CRequire, CLet, CIf, CPVar, CPConstructor, CGuard, CorePattern, core-type, CAlternative, CAlternativesEnd, CApply, CApplyEff, CCase, CEGiven, CENonempty, CInt, CLocal, CQualifiedUse, CUse, CoreEvidence, CoreTerm)
@@ -12,20 +15,20 @@ import cinch/partial-eval/domain (pe-is-discardable-local-type, pe-spine, pe-typ
 import cinch/type (mono, scheme-body, scheme-params, scheme-requirements)
 import cinch/type/subst (same-shape, substitute-rigid-types)
 import cinch/type/syntax (URigid, UType)
-import data/hash-map (HashMap, hash-map-insert, hash-map-lookup, hash-map-empty)
-import data/list (list-length, map)
+import data/hash-map (HashMap, empty)
+import data/list (length-nat, map)
 
 export same-actuals, select-arm, loop-candidate, close-loop, consume-callback, propagate-aliases, remove-tail-alias
 
 loop-candidate: CoreDefinition -> Bool
 loop-candidate d = case (d.givens, d.private-types, d.clauses) of
-  (givens, [], [CoreClause _ pats body]) | list-length givens <= 1 ->
-    (list-length givens == 1 || pe-mentions-global d.name body)
-      && list-length pats > 1 && list-length (scheme-params d.scheme) > 0
-      && not (pe-has-usage-arrow (scheme-body d.scheme)) && pe-term-nodes body <= pe-max-spec-nodes
+  (givens, [], [CoreClause _ pats body]) | length-nat givens <= 1 ->
+    (length-nat givens == 1 || pe-mentions-global d.name body)
+      && length-nat pats > 1 && length-nat (scheme-params d.scheme) > 0
+      && bool/not (pe-has-usage-arrow (scheme-body d.scheme)) && pe-term-nodes body <= pe-max-spec-nodes
   _ -> False
 
-substitution: List (Nat, UType) -> List UType -> Option (List (Nat, UType))
+substitution: list/List (Nat, UType) -> list/List UType -> Option (list/List (Nat, UType))
 substitution openings actuals = case (openings, actuals) of
   ([], []) -> Some []
   ((_, URigid id _ _ _) : rest, ty : more) -> case substitution rest more of
@@ -33,7 +36,7 @@ substitution openings actuals = case (openings, actuals) of
     None -> None
   _ -> None
 
-same-actuals: List UType -> List UType -> Bool
+same-actuals: list/List UType -> list/List UType -> Bool
 same-actuals xs ys = case (xs, ys) of
   ([], []) -> True
   (x : rest, y : more) -> same-shape x y && same-actuals rest more
@@ -42,7 +45,7 @@ same-actuals xs ys = case (xs, ys) of
 -- Refuse unsupported binding and evidence forms. In particular a
 -- polymorphically recursive edge cannot target the monomorphic worker.
 #[diverges]
-close-body: String -> Option String -> List UType -> String -> CoreTerm -> Option CoreTerm
+close-body: String -> Option String -> list/List UType -> String -> CoreTerm -> Option CoreTerm
 close-body original witness actuals target term =
   let go = close-body original witness actuals target in
   case term of
@@ -59,7 +62,7 @@ close-body original witness actuals target term =
       _ -> None
     -- map-term-types has already substituted the binder scheme. Retain
     -- both strict child computations in order, even for an unused result.
-    CLet sp ty id name sc rhs body | list-length (scheme-params sc) == 0 && list-length (scheme-requirements sc) == 0 ->
+    CLet sp ty id name sc rhs body | length-nat (scheme-params sc) == 0 && length-nat (scheme-requirements sc) == 0 ->
       case (go rhs, go body) of
         (Some r, Some b) -> Some (CLet sp ty id name sc r b)
         _ -> None
@@ -75,16 +78,16 @@ close-body original witness actuals target term =
     CUse _ _ _ "constructor" _ -> Some term
     _ -> None
 
-close-loop: CoreDefinition -> String -> UType -> List UType -> List CoreEvidence -> Nat -> Option CoreDefinition
+close-loop: CoreDefinition -> String -> UType -> list/List UType -> list/List CoreEvidence -> Nat -> Option CoreDefinition
 close-loop d target ty actuals evidence arity =
-  if not (pe-types-closed actuals) || pe-has-usage-arrow ty then None
+  if bool/not (pe-types-closed actuals) || pe-has-usage-arrow ty then None
   else
     let witness = case (d.givens, evidence) of
           ([], []) -> Some None
           ([given], [CENonempty _ _]) -> Some (Some given.symbol)
           _ -> None
     in case (witness, d.clauses, substitution d.openings actuals) of
-      (Some forwarded, [CoreClause sp pats body], Some pairs) | list-length pats == arity ->
+      (Some forwarded, [CoreClause sp pats body], Some pairs) | length-nat pats == arity ->
         let subst = substitute-rigid-types pairs in
         case close-body d.name forwarded actuals target (map-term-types subst body) of
           Some closed -> Some (CoreDefinition d.s target (mono ty) [] [] []
@@ -94,7 +97,7 @@ close-loop d target ty actuals evidence arity =
 
 -- Match only flat constructor alternatives. The field lets keep computed
 -- arguments strict, in source order, even when the arm ignores a field.
-bind-fields: List CorePattern -> List CoreTerm -> CoreTerm -> Option CoreTerm
+bind-fields: list/List CorePattern -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
 bind-fields patterns values body = case (patterns, values) of
   ([], []) -> Some body
   (CPVar sp ty id name : ps, value : vs) -> case bind-fields ps vs body of
@@ -102,7 +105,7 @@ bind-fields patterns values body = case (patterns, values) of
     None -> None
   _ -> None
 
-select-arm: String -> List CoreTerm -> CoreTerm -> Option CoreTerm
+select-arm: String -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
 select-arm name args alts = case alts of
   CAlternative _ (CPConstructor _ _ ctor _ _ fields) body rest ->
     if ctor /= name then select-arm name args rest
@@ -172,14 +175,14 @@ consume-callback callback off term = case term of
 -- every temporary. Leave binding removal to the regular liveness pass.
 propagate-aliases: HashMap Nat CoreTerm -> CoreTerm -> CoreTerm
 propagate-aliases env term = case term of
-  CLocal _ _ id _ [] -> case hash-map-lookup id env of
+  CLocal _ _ id _ [] -> case hash-map/lookup id env of
     Some value -> value
     None -> term
   CLet sp ty id name sc rhs body ->
     let value = propagate-aliases env rhs
         next = case value of
           CLocal _ t _ _ [] | pe-is-discardable-local-type t && same-shape t (scheme-body sc) ->
-            hash-map-insert id value env
+            hash-map/insert id value env
           _ -> env
     in CLet sp ty id name sc value (propagate-aliases next body)
   CProved sp ty ev b -> CProved sp ty ev (propagate-aliases env b)
@@ -204,7 +207,7 @@ remove-tail-alias: CoreTerm -> CoreTerm
 remove-tail-alias term = case term of
   CLet _ _ id _ sc value body -> case (value, scheme-params sc, scheme-requirements sc) of
     (CLocal _ ty _ _ [], [], []) | pe-is-discardable-local-type ty && same-shape ty (scheme-body sc) ->
-      let copy = propagate-aliases (hash-map-insert id value hash-map-empty) body
+      let copy = propagate-aliases (hash-map/insert id value empty) body
       in if term-uses-id id copy then term else copy
     _ -> term
   _ -> term

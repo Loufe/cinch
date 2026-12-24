@@ -2,164 +2,171 @@
 -- Selector matches use the open-element path. Unedited tokens are copied
 -- directly from their source spans, with no detour through a DOM serializer.
 
-import data/bytes
-import data/bytes-builder
-import data/list
+import text/html/tokenizer as tokenizer
+import data/bytes-builder as bytes-builder
+import data/bytes as bytes
+import data/bool as bool
+import data/string as string
+import data/bytes hiding (len, new)
+import data/bytes-builder (BytesBuilder, with-capacity, push-u8, push-bytes, push-bytes-slice)
+import data/list hiding (append)
 import data/machine
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map, from)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import text/html/document
 import text/html/selector
-import text/html/tokenizer
+import text/html/tokenizer (
+  Token, StartTag, EndTag, Characters, SourceText, Null, CommentToken, DocumentType, End, Mode, Data,
+  RawText, stream-script-token, text-span, ascii-lower)
 
-export HtmlRewriteError, InvalidRewriteSelector, UnsupportedRewriteSelector
-export HtmlRule, html-element-rule, HtmlContent, HtmlPlainText, HtmlMarkup
-export html-text-rule, html-comment-rule, html-doctype-rule, html-end-tag-rule
-export HtmlEdit, HtmlRename, HtmlSetAttribute, HtmlRemoveAttribute, HtmlRemove, HtmlRemoveChildren
-export HtmlBefore, HtmlPrepend, HtmlAppend, HtmlAfter, HtmlReplace, HtmlSetInner
-export HtmlRewriter, html-rewriter, html-rewriter-feed, html-rewriter-finish, html-rewrite
+export RewriteError, InvalidRewriteSelector, UnsupportedRewriteSelector
+export HtmlRule, element-rule, Content, PlainText, Markup
+export text-rule, comment-rule, doctype-rule, end-tag-rule
+export Edit, Rename, SetAttribute, RemoveAttribute, Remove, RemoveChildren
+export Before, Prepend, Append, After, Replace, SetInner
+export Rewriter, rewriter, feed, finish, html-rewrite
 
 -- | A rewrite selector was invalid or relies on DOM-only relationships.
-data HtmlRewriteError
-  | InvalidRewriteSelector: HtmlSelectorError -> HtmlRewriteError
-  | UnsupportedRewriteSelector: HtmlRewriteError
+data RewriteError
+  | InvalidRewriteSelector: SelectorError -> RewriteError
+  | UnsupportedRewriteSelector: RewriteError
 
 -- | A selector and its ordered element edits.
 data HtmlRule
-  | ElementRule: HtmlSelector -> List HtmlEdit -> HtmlRule
-  | TextRule: HtmlSelector -> (String -> Option HtmlContent) -> HtmlRule
-  | CommentRule: (String -> Option HtmlContent) -> HtmlRule
-  | DoctypeRule: (HtmlDoctype -> Option HtmlContent) -> HtmlRule
-  | EndTagRule: HtmlSelector -> (String -> Option HtmlContent) -> HtmlRule
+  | ElementRule: Selector -> List Edit -> HtmlRule
+  | TextRule: Selector -> (String -> Option Content) -> HtmlRule
+  | CommentRule: (String -> Option Content) -> HtmlRule
+  | DoctypeRule: (HtmlDoctype -> Option Content) -> HtmlRule
+  | EndTagRule: Selector -> (String -> Option Content) -> HtmlRule
 
 -- | Insertion content interpreted as text or markup.
-data HtmlContent
-  | HtmlPlainText: String -> HtmlContent
-  | HtmlMarkup: String -> HtmlContent
+data Content
+  | PlainText: String -> Content
+  | Markup: String -> Content
 
 -- | Edit applied to an element as it enters the stream.
-data HtmlEdit
-  | HtmlRename: String -> HtmlEdit
-  | HtmlSetAttribute: String -> String -> HtmlEdit
-  | HtmlRemoveAttribute: String -> HtmlEdit
-  | HtmlRemove: HtmlEdit
-  | HtmlRemoveChildren: HtmlEdit
-  | HtmlBefore: HtmlContent -> HtmlEdit
-  | HtmlPrepend: HtmlContent -> HtmlEdit
-  | HtmlAppend: HtmlContent -> HtmlEdit
-  | HtmlAfter: HtmlContent -> HtmlEdit
-  | HtmlReplace: HtmlContent -> HtmlEdit
-  | HtmlSetInner: HtmlContent -> HtmlEdit
+data Edit
+  | Rename: String -> Edit
+  | SetAttribute: String -> String -> Edit
+  | RemoveAttribute: String -> Edit
+  | Remove: Edit
+  | RemoveChildren: Edit
+  | Before: Content -> Edit
+  | Prepend: Content -> Edit
+  | Append: Content -> Edit
+  | After: Content -> Edit
+  | Replace: Content -> Edit
+  | SetInner: Content -> Edit
 
 -- | The compiled rules, open stack, script escape state and undecided suffix.
-data HtmlRewriter
-  | Rewriter: List HtmlRule -> List OpenElement -> U8 -> Bytes -> HtmlRewriter
+data Rewriter
+  | Rewriter: List HtmlRule -> List OpenElement -> U8 -> Bytes -> Rewriter
 
 -- | Original node, tokenizer state, edited name, suppressed-content flags and closing output.
 data OpenElement
-  | OpenElement: HtmlNode -> HtmlMode -> String -> Bool -> Bool -> List HtmlContent -> List HtmlContent -> OpenElement
+  | OpenElement: Node -> Mode -> String -> Bool -> Bool -> List Content -> List Content -> OpenElement
 
 -- | Name, attributes, whether markup changed, before/prepend/append/after,
 -- replacement, and whether to suppress descendants.
 data Edits
-  | Edits: String -> List (String, String) -> Bool -> List HtmlContent -> List HtmlContent ->
-    List HtmlContent -> List HtmlContent -> Option HtmlContent -> Bool -> Bool -> Edits
+  | Edits: String -> List (String, String) -> Bool -> List Content -> List Content ->
+    List Content -> List Content -> Option Content -> Bool -> Bool -> Edits
 
 -- | Parse a selector and require Wireform's streaming-compatible subset.
-html-element-rule: String -> List HtmlEdit -> Result HtmlRewriteError HtmlRule
-html-element-rule source edits = selected-rule source (\selector -> ElementRule selector edits)
+element-rule: String -> List Edit -> Result RewriteError HtmlRule
+element-rule source edits = selected-rule source (\selector -> ElementRule selector edits)
 
 -- | Rewrite text chunks within matching elements. A callback can preserve the source by returning None.
-html-text-rule: String -> (String -> Option HtmlContent) -> Result HtmlRewriteError HtmlRule
-html-text-rule source callback = selected-rule source (\selector -> TextRule selector callback)
+text-rule: String -> (String -> Option Content) -> Result RewriteError HtmlRule
+text-rule source callback = selected-rule source (\selector -> TextRule selector callback)
 
 -- | Rewrite comment tokens using their decoded contents.
-html-comment-rule: (String -> Option HtmlContent) -> HtmlRule
-html-comment-rule callback = CommentRule callback
+comment-rule: (String -> Option Content) -> HtmlRule
+comment-rule callback = CommentRule callback
 
 -- | Rewrite doctype tokens using the parsed name and identifiers.
-html-doctype-rule: (HtmlDoctype -> Option HtmlContent) -> HtmlRule
-html-doctype-rule callback = DoctypeRule callback
+doctype-rule: (HtmlDoctype -> Option Content) -> HtmlRule
+doctype-rule callback = DoctypeRule callback
 
 -- | Rewrite the original closing tag of a matched open element.
-html-end-tag-rule: String -> (String -> Option HtmlContent) -> Result HtmlRewriteError HtmlRule
-html-end-tag-rule source callback = selected-rule source (\selector -> EndTagRule selector callback)
+end-tag-rule: String -> (String -> Option Content) -> Result RewriteError HtmlRule
+end-tag-rule source callback = selected-rule source (\selector -> EndTagRule selector callback)
 
 -- | All selector-driven handlers use the same streaming grammar.
-selected-rule: String -> (HtmlSelector -> HtmlRule) -> Result HtmlRewriteError HtmlRule
-selected-rule source build = case html-parse-selector source of
+selected-rule: String -> (Selector -> HtmlRule) -> Result RewriteError HtmlRule
+selected-rule source build = case parse-selector source of
   Err error -> Err (InvalidRewriteSelector error)
   Ok selector ->
-    if html-stream-selector selector then Ok (build selector)
+    if stream-selector selector then Ok (build selector)
     else Err UnsupportedRewriteSelector
 
 -- | Start a rewriter with an ordered list of rules.
-html-rewriter: List HtmlRule -> HtmlRewriter
-html-rewriter rules = Rewriter rules Nil 0 (bytes-new 0)
+rewriter: List HtmlRule -> Rewriter
+rewriter rules = Rewriter rules Nil 0 (bytes/new 0)
 
 -- | Rewrite a complete input using its original byte spans.
 html-rewrite: List HtmlRule -> Bytes -> Bytes
 html-rewrite rules b = case rules of
-  Nil -> html-slice b 0 (bytes-len-i64 b)
-  _ -> case rewrite-from rules Nil b 0 0 True (bb-with-capacity (bytes-len-i64 b)) of
+  Nil -> tokenizer/slice b 0 (len-i64 b)
+  _ -> case rewrite-from rules Nil b 0 0 True (with-capacity (len-i64 b)) of
     (_, _, _, output) -> output
 
 -- | Feed a chunk and obtain the complete output available so far.
-html-rewriter-feed: HtmlRewriter -> Bytes -> (Bytes, HtmlRewriter)
-html-rewriter-feed rewriter chunk = case rewriter of
+feed: Rewriter -> Bytes -> (Bytes, Rewriter)
+feed rewriter chunk = case rewriter of
   Rewriter rules stack script pending ->
-    let b = if bytes-len-i64 pending == 0 then chunk
-            else bb-finish (bb-push-bytes (bb-push-bytes (bb-new ()) pending) chunk) in
-    case rewrite-from rules stack b 0 script False (bb-with-capacity (bytes-len-i64 b)) of
+    let b = if len-i64 pending == 0 then chunk
+            else bytes-builder/finish (push-bytes (push-bytes (bytes-builder/new ()) pending) chunk) in
+    case rewrite-from rules stack b 0 script False (with-capacity (len-i64 b)) of
       (after, state, rest, output) -> (output, Rewriter rules after state rest)
 
 -- | Finish the stream, emitting the final token and pending insertions.
-html-rewriter-finish: HtmlRewriter -> Bytes
-html-rewriter-finish rewriter = case rewriter of
-  Rewriter rules stack script pending -> case rewrite-from rules stack pending 0 script True (bb-new ()) of
+finish: Rewriter -> Bytes
+finish rewriter = case rewriter of
+  Rewriter rules stack script pending -> case rewrite-from rules stack pending 0 script True (bytes-builder/new ()) of
     (_, _, _, output) -> output
 
 -- | Read the nearest open element's tokenizer mode.
-current-mode: List OpenElement -> HtmlMode
+current-mode: List OpenElement -> Mode
 current-mode stack = case stack of
   Cons (OpenElement _ mode _ _ _ _ _) _ -> mode
-  Nil -> HtmlData
+  Nil -> Data
 
 -- | Walk a complete token sequence and retain the final undecided token across chunks.
 #[diverges]
 rewrite-from: List HtmlRule -> List OpenElement -> Bytes -> I64 -> U8 -> Bool -> BytesBuilder %1 -> (List OpenElement, U8, Bytes, Bytes)
 rewrite-from rules stack b at script final builder =
-  let len = bytes-len-i64 b in
+  let len = len-i64 b in
   if at >= len then
-    if final then (Nil, 0, bytes-new 0, bb-finish (finish-open stack builder))
-    else (stack, script, bytes-new 0, bb-finish builder)
+    if final then (Nil, 0, bytes/new 0, bytes-builder/finish (finish-open stack builder))
+    else (stack, script, bytes/new 0, bytes-builder/finish builder)
   else case rewrite-next b at (current-mode stack) script final of
     (token, after, state) ->
-      if not final && (after <= at || (after == len && hold-token b at token)) then
-        (stack, script, html-slice b at len, bb-finish builder)
+      if bool/not final && (after <= at || (after == len && hold-token b at token)) then
+        (stack, script, tokenizer/slice b at len, bytes-builder/finish builder)
       else case token of
-        HtmlEnd ->
+        End ->
           let out = copy-span b at len stack builder in
-          if final then (Nil, 0, bytes-new 0, bb-finish (finish-open stack out))
-          else (stack, script, bytes-new 0, bb-finish out)
+          if final then (Nil, 0, bytes/new 0, bytes-builder/finish (finish-open stack out))
+          else (stack, script, bytes/new 0, bytes-builder/finish out)
         _ -> case rewrite-token rules stack b at after token builder of
           (frames, out) -> rewrite-from rules frames b after state final out
 
 -- | Keep script escape state when a chunk ends inside the element.
-rewrite-next: Bytes -> I64 -> HtmlMode -> U8 -> Bool -> (HtmlToken, I64, U8)
+rewrite-next: Bytes -> I64 -> Mode -> U8 -> Bool -> (Token, I64, U8)
 rewrite-next b at mode script final = case mode of
-  HtmlRawText "script" -> html-stream-script-token b at script final
-  _ -> case html-token b at mode of (token, after) -> (token, after, 0)
+  RawText "script" -> stream-script-token b at script final
+  _ -> case tokenizer/token b at mode of (token, after) -> (token, after, 0)
 
 -- | An ordinary text run is safe to emit before more bytes arrive.
-hold-token: Bytes -> I64 -> HtmlToken -> Bool
+hold-token: Bytes -> I64 -> Token -> Bool
 hold-token b at token = case token of
-  HtmlSourceText _ _ ->
-    if 0 <= at && at < bytes-len-i64 b then
-      let c = bytes-get-u8-at b at in eq-u8 c 60 || eq-u8 c 38
+  SourceText _ _ ->
+    if 0 <= at && at < len-i64 b then
+      let c = get-u8-at b at in eq-u8 c 60 || eq-u8 c 38
     else False
-  HtmlNull -> False
+  Null -> False
   _ -> True
 
 -- | Suppressed status includes an edited ancestor that removes its contents.
@@ -171,23 +178,23 @@ suppressed stack = case stack of
 -- | Bulk-copy original markup when the current context is visible.
 copy-span: Bytes -> I64 -> I64 -> List OpenElement -> BytesBuilder %1 -> BytesBuilder
 copy-span b at end stack builder =
-  if suppressed stack then builder else bb-push-bytes-slice builder b at (wrapping-sub-i64 end at)
+  if suppressed stack then builder else push-bytes-slice builder b at (wrapping-sub-i64 end at)
 
 -- | Dispatch start and end events, passing other original bytes through.
-rewrite-token: List HtmlRule -> List OpenElement -> Bytes -> I64 -> I64 -> HtmlToken -> BytesBuilder %1 -> (List OpenElement, BytesBuilder)
+rewrite-token: List HtmlRule -> List OpenElement -> Bytes -> I64 -> I64 -> Token -> BytesBuilder %1 -> (List OpenElement, BytesBuilder)
 rewrite-token rules stack b at end token builder = case token of
-  HtmlStartTag name attrs self -> rewrite-open rules stack b at end name attrs self builder
-  HtmlEndTag name ->
+  StartTag name attrs self -> rewrite-open rules stack b at end name attrs self builder
+  EndTag name ->
     if matching-open stack name then rewrite-close rules stack b at end name builder
     else (stack, copy-span b at end stack builder)
   _ ->
     if suppressed stack then (stack, builder)
     else case event-edits rules stack b token None of
-      Some replacement -> (stack, bb-push-bytes builder (content-bytes replacement))
-      None -> (stack, bb-push-bytes-slice builder b at (wrapping-sub-i64 end at))
+      Some replacement -> (stack, push-bytes builder (content-bytes replacement))
+      None -> (stack, push-bytes-slice builder b at (wrapping-sub-i64 end at))
 
 -- | Apply each matching event callback, retaining the last explicit replacement.
-event-edits: List HtmlRule -> List OpenElement -> Bytes -> HtmlToken -> Option HtmlContent -> Option HtmlContent
+event-edits: List HtmlRule -> List OpenElement -> Bytes -> Token -> Option Content -> Option Content
 event-edits rules stack b token previous = case rules of
   Nil -> previous
   Cons rule rest ->
@@ -195,27 +202,27 @@ event-edits rules stack b token previous = case rules of
     event-edits rest stack b token (case selected of None -> previous; Some _ -> selected)
 
 -- | Decode a text interval only when a text callback will observe it.
-event-edit: HtmlRule -> List OpenElement -> Bytes -> HtmlToken -> Option HtmlContent
+event-edit: HtmlRule -> List OpenElement -> Bytes -> Token -> Option Content
 event-edit rule stack b token = case rule of
   TextRule selector callback -> case token of
-    HtmlSourceText from end ->
-      if matches-context selector (path stack) then callback (html-text-span b from end) else None
-    HtmlCharacters value -> if matches-context selector (path stack) then callback value else None
+    SourceText from end ->
+      if matches-context selector (path stack) then callback (text-span b from end) else None
+    Characters value -> if matches-context selector (path stack) then callback value else None
     _ -> None
-  CommentRule callback -> case token of HtmlCommentToken value -> callback value; _ -> None
+  CommentRule callback -> case token of CommentToken value -> callback value; _ -> None
   DoctypeRule callback -> case token of
-    HtmlDocumentType name public system _ -> callback (Doctype name public system)
+    DocumentType name public system _ -> callback (Doctype name public system)
     _ -> None
   EndTagRule selector callback -> case token of
-    HtmlEndTag tag -> if html-match-path selector (path stack) then callback tag else None
+    EndTag tag -> if match-path selector (path stack) then callback tag else None
     _ -> None
   ElementRule _ _ -> None
 
 -- | A text callback remains active throughout a matched element's descendants.
-matches-context: HtmlSelector -> List HtmlNode -> Bool
+matches-context: Selector -> List Node -> Bool
 matches-context selector nodes = case nodes of
   Nil -> False
-  Cons _ rest -> html-match-path selector nodes || matches-context selector rest
+  Cons _ rest -> match-path selector nodes || matches-context selector rest
 
 -- | Match an open element by its original tag, even if the output was renamed.
 matching-open: List OpenElement -> String -> Bool
@@ -224,46 +231,46 @@ matching-open stack name = case stack of
   Cons (OpenElement node _ _ _ _ _ _) rest -> tag-of node == name || matching-open rest name
 
 -- | Extract the tag from an original start-token view.
-tag-of: HtmlNode -> String
+tag-of: Node -> String
 tag-of node = case node of HtmlElement name _ _ _ -> name; _ -> ""
 
 -- | Present an open path in nearest-first order to the selector matcher.
-path: List OpenElement -> List HtmlNode
+path: List OpenElement -> List Node
 path stack = case stack of
   Nil -> Nil
   Cons (OpenElement node _ _ _ _ _ _) rest -> Cons node (path rest)
 
 -- | Fold the registered selector handlers in registration order.
-apply-rules: List HtmlRule -> HtmlNode -> List OpenElement -> Edits -> Edits
+apply-rules: List HtmlRule -> Node -> List OpenElement -> Edits -> Edits
 apply-rules rules node stack edits = case rules of
   Nil -> edits
   Cons (ElementRule selector operations) rest ->
-    let state = if html-match-path selector (Cons node (path stack)) then apply-edits operations edits else edits in
+    let state = if match-path selector (Cons node (path stack)) then apply-edits operations edits else edits in
     apply-rules rest node stack state
   Cons _ rest -> apply-rules rest node stack edits
 
 -- | Apply the remaining operations within a rule.
-apply-edits: List HtmlEdit -> Edits -> Edits
+apply-edits: List Edit -> Edits -> Edits
 apply-edits edits state = case edits of
   Nil -> state
   Cons edit rest -> apply-edits rest (apply-edit edit state)
 
 -- | Update the element and its edit queues.
-apply-edit: HtmlEdit -> Edits -> Edits
+apply-edit: Edit -> Edits -> Edits
 apply-edit edit state = case state of
   Edits name attrs changed before prepend append after replacement remove suppress ->
     case edit of
-      HtmlRename new -> Edits new attrs True before prepend append after replacement remove suppress
-      HtmlSetAttribute key value -> Edits name (set-attribute attrs (html-ascii-lower key) value) True before prepend append after replacement remove suppress
-      HtmlRemoveAttribute key -> Edits name (remove-attribute attrs (html-ascii-lower key)) True before prepend append after replacement remove suppress
-      HtmlRemove -> Edits name attrs changed before prepend append after None True True
-      HtmlRemoveChildren -> Edits name attrs changed before prepend append after None remove True
-      HtmlBefore content -> Edits name attrs changed (Cons content before) prepend append after replacement remove suppress
-      HtmlPrepend content -> Edits name attrs changed before (Cons content prepend) append after replacement remove suppress
-      HtmlAppend content -> Edits name attrs changed before prepend (Cons content append) after replacement remove suppress
-      HtmlAfter content -> Edits name attrs changed before prepend append (Cons content after) replacement remove suppress
-      HtmlReplace content -> Edits name attrs changed before prepend append after (Some content) True True
-      HtmlSetInner content -> Edits name attrs changed before prepend append after (Some content) remove True
+      Rename new -> Edits new attrs True before prepend append after replacement remove suppress
+      SetAttribute key value -> Edits name (set-attribute attrs (ascii-lower key) value) True before prepend append after replacement remove suppress
+      RemoveAttribute key -> Edits name (remove-attribute attrs (ascii-lower key)) True before prepend append after replacement remove suppress
+      Remove -> Edits name attrs changed before prepend append after None True True
+      RemoveChildren -> Edits name attrs changed before prepend append after None remove True
+      Before content -> Edits name attrs changed (Cons content before) prepend append after replacement remove suppress
+      Prepend content -> Edits name attrs changed before (Cons content prepend) append after replacement remove suppress
+      Append content -> Edits name attrs changed before prepend (Cons content append) after replacement remove suppress
+      After content -> Edits name attrs changed before prepend append (Cons content after) replacement remove suppress
+      Replace content -> Edits name attrs changed before prepend append after (Some content) True True
+      SetInner content -> Edits name attrs changed before prepend append after (Some content) remove True
 
 -- | Replace an existing attribute in place or append a new one.
 set-attribute: List (String, String) -> String -> String -> List (String, String)
@@ -280,64 +287,64 @@ remove-attribute attrs name = case attrs of
   Cons (key, value) rest -> if name == key then rest else Cons (key, value) (remove-attribute rest name)
 
 -- | Insert user content using the selected text or markup context.
-content-bytes: HtmlContent -> Bytes
+content-bytes: Content -> Bytes
 content-bytes content = case content of
-  HtmlMarkup text -> string-to-bytes text
-  HtmlPlainText text -> html-serialize-node (HtmlText text HtmlNodesEnd)
+  Markup text -> to-bytes text
+  PlainText text -> serialize-node (HtmlText text HtmlNodesEnd)
 
 -- | Emit a queue of insertions in execution order.
-emit-contents: List HtmlContent -> BytesBuilder %1 -> BytesBuilder
+emit-contents: List Content -> BytesBuilder %1 -> BytesBuilder
 emit-contents items builder = case items of
   Nil -> builder
-  Cons item rest -> emit-contents rest (bb-push-bytes builder (content-bytes item))
+  Cons item rest -> emit-contents rest (push-bytes builder (content-bytes item))
 
 -- | Emit an optional replacement.
-emit-replacement: Option HtmlContent -> BytesBuilder %1 -> BytesBuilder
+emit-replacement: Option Content -> BytesBuilder %1 -> BytesBuilder
 emit-replacement content builder = case content of
-  Some value -> bb-push-bytes builder (content-bytes value)
+  Some value -> push-bytes builder (content-bytes value)
   None -> builder
 
 -- | Emit the opening portion of an edited element.
 emit-start: String -> List (String, String) -> Bool -> BytesBuilder %1 -> BytesBuilder
 emit-start name attrs self builder =
-  let open = bb-push-bytes builder (string-to-bytes (string-concat "<" name)) in
+  let open = push-bytes builder (to-bytes (string/concat "<" name)) in
   let with-attributes = emit-attributes attrs open in
-  if self then bb-push-bytes with-attributes (string-to-bytes "/>") else bb-push-u8 with-attributes 62
+  if self then push-bytes with-attributes (to-bytes "/>") else push-u8 with-attributes 62
 
 -- | Encode attribute names and escape double-quoted attribute values.
 emit-attributes: List (String, String) -> BytesBuilder %1 -> BytesBuilder
 emit-attributes attrs builder = case attrs of
   Nil -> builder
   Cons (name, value) rest ->
-    let raw = string-to-bytes (string-concat-all [" ", name, "=\""]) in
-    let prefix = bb-push-bytes builder raw in
-    let escaped = bb-push-bytes prefix (html-escape-attribute-bytes value) in
-    emit-attributes rest (bb-push-u8 escaped 34)
+    let raw = to-bytes (concat-all [" ", name, "=\""]) in
+    let prefix = push-bytes builder raw in
+    let escaped = push-bytes prefix (escape-attribute-bytes value) in
+    emit-attributes rest (push-u8 escaped 34)
 
 -- | Process a start event, saving the original identity and pending closing edits.
 rewrite-open: List HtmlRule -> List OpenElement -> Bytes -> I64 -> I64 -> String -> List (String, String) -> Bool -> BytesBuilder %1 -> (List OpenElement, BytesBuilder)
 rewrite-open rules stack b at end name attrs self builder =
   let node = HtmlElement name attrs HtmlNodesEnd HtmlNodesEnd in
-  let closed = self || html-void-element name in
+  let closed = self || void-element name in
   if suppressed stack then
-    (if closed then stack else Cons (OpenElement node (html-element-mode name) name True True Nil Nil) stack, builder)
+    (if closed then stack else Cons (OpenElement node (element-mode name) name True True Nil Nil) stack, builder)
   else case apply-rules rules node stack (Edits name attrs False Nil Nil Nil Nil None False False) of
     Edits output-name attributes changed before prepend append after replacement removed hide-children ->
       let prefix = emit-contents (reverse before) builder in
       let opened = if removed then prefix else if changed then emit-start output-name attributes self prefix
-                   else bb-push-bytes-slice prefix b at (wrapping-sub-i64 end at) in
+                   else push-bytes-slice prefix b at (wrapping-sub-i64 end at) in
       let content = if removed then emit-replacement replacement opened
                     else emit-replacement replacement (emit-contents prepend opened) in
       if closed then
         (stack, emit-contents after (if removed then content else emit-contents (reverse append) content))
       else
-        (Cons (OpenElement node (html-element-mode name) output-name removed hide-children
+        (Cons (OpenElement node (element-mode name) output-name removed hide-children
                 (if removed then Nil else reverse append) after) stack, content)
 
 -- | Close the matched frame and emit saved append/after edits.
 rewrite-close: List HtmlRule -> List OpenElement -> Bytes -> I64 -> I64 -> String -> BytesBuilder %1 -> (List OpenElement, BytesBuilder)
 rewrite-close rules stack b at end name builder = case stack of
-  Nil -> (Nil, bb-push-bytes-slice builder b at (wrapping-sub-i64 end at))
+  Nil -> (Nil, push-bytes-slice builder b at (wrapping-sub-i64 end at))
   Cons (OpenElement node _ edited removed _ append after) rest ->
     let close-content = emit-contents append builder in
     if tag-of node == name then
@@ -349,11 +356,11 @@ rewrite-close rules stack b at end name builder = case stack of
 -- | Emit a closing tag using callback edits, the renamed tag, or its source bytes.
 emit-end: List HtmlRule -> List OpenElement -> Bytes -> I64 -> I64 -> String -> String -> BytesBuilder %1 -> BytesBuilder
 emit-end rules stack b at end original edited builder =
-  case event-edits rules stack b (HtmlEndTag original) None of
-    Some value -> bb-push-bytes builder (content-bytes value)
+  case event-edits rules stack b (EndTag original) None of
+    Some value -> push-bytes builder (content-bytes value)
     None ->
-      if edited == original then bb-push-bytes-slice builder b at (wrapping-sub-i64 end at)
-      else bb-push-bytes builder (string-to-bytes (string-concat-all ["</", edited, ">"]))
+      if edited == original then push-bytes-slice builder b at (wrapping-sub-i64 end at)
+      else push-bytes builder (to-bytes (concat-all ["</", edited, ">"]))
 
 -- | Flush insertions for elements implicitly terminated by EOF.
 finish-open: List OpenElement -> BytesBuilder %1 -> BytesBuilder

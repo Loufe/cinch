@@ -5,116 +5,117 @@
 -- offset and diagnostic through StreamEncodingError. Read/write failures are
 -- sticky and never replay already consumed input or accepted output.
 
-import effect/stream
+import effect/stream as stream
+import effect/stream (ByteReader, ByteWriter, StreamError, EncodingError, read, reader-from-bytes, write-all)
 import text/ascii85
 import data/bytes
 import data/machine (max-bound-u64, u32-to-nat, wrapping-add-u64, wrapping-i64-to-u64, wrapping-shr-u64, wrapping-u64-to-u32)
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export Ascii85Writer, ascii85-writer, ascii85-write, ascii85-finish, ascii85-writer-sink
-export ascii85-reader
+export Writer, writer, write, finish, writer-sink
+export reader
 
 -- | An explicitly advanced encoding continuation and its underlying sink.
-data Ascii85Writer
+data Writer
   -- | Private active state; construction snapshots pending input into a machine word.
-  | ActiveWriter: Ascii85Encoder -> ByteWriter -> Ascii85Writer
+  | ActiveWriter: Encoder -> ByteWriter -> Writer
   -- | Private terminal failure; subsequent operations return it without touching the sink.
-  | FailedWriter: StreamError -> ByteWriter -> Ascii85Writer
+  | FailedWriter: StreamError -> ByteWriter -> Writer
 
 -- | Begin encoding to a sink. Finish before inspecting the complete encoded output.
-ascii85-writer: ByteWriter -> Ascii85Writer
-ascii85-writer sink = ActiveWriter ascii85-encoder sink
+writer: ByteWriter -> Writer
+writer sink = ActiveWriter encoder sink
 
 -- | Observe the advanced underlying sink, including after a failed write.
-ascii85-writer-sink: Ascii85Writer -> ByteWriter
-ascii85-writer-sink writer = case writer of
+writer-sink: Writer -> ByteWriter
+writer-sink writer = case writer of
   ActiveWriter state sink -> sink
   FailedWriter error sink -> sink
 
 -- | Accept all input, writing complete quanta and retaining at most three bytes.
 -- Short underlying writes are retried; any failure is retained in the next handle.
-ascii85-write: Ascii85Writer -> Bytes -> [IO] (Result StreamError Nat, Ascii85Writer)
-ascii85-write writer input = case writer of
+write: Writer -> Bytes -> [IO] (Result StreamError Nat, Writer)
+write writer input = case writer of
   FailedWriter error sink -> (Err error, writer)
-  ActiveWriter state sink -> case ascii85-encoder-feed state input of
-    (out, next) -> case stream-write-all sink out of
+  ActiveWriter state sink -> case encoder-feed state input of
+    (out, next) -> case write-all sink out of
       (Err error, advanced) -> (Err error, FailedWriter error advanced)
-      (Ok count, advanced) -> (Ok (bytes-len input), ActiveWriter next advanced)
+      (Ok count, advanced) -> (Ok (len input), ActiveWriter next advanced)
 
 -- | Flush a final short quantum and return the underlying sink on either outcome.
 -- The returned sink can be inspected, flushed, closed or used for later unencoded data.
-ascii85-finish: Ascii85Writer -> [IO] (Result StreamError Unit, ByteWriter)
-ascii85-finish writer = case writer of
+finish: Writer -> [IO] (Result StreamError Unit, ByteWriter)
+finish writer = case writer of
   FailedWriter error sink -> (Err error, sink)
-  ActiveWriter state sink -> case stream-write-all sink (ascii85-encoder-finish state) of
+  ActiveWriter state sink -> case write-all sink (encoder-finish state) of
     (Err error, advanced) -> (Err error, advanced)
     (Ok count, advanced) -> (Ok (), advanced)
 
 -- | Snapshot a private buffer interval so returned chunks cannot mutate pending output.
 part: Bytes -> Nat -> Nat -> Bytes
 part b start end =
-  if start <= end && end <= bytes-len b then
-    let out = bytes-new (end - start) in
-    let copied = bytes-copy-range out b 0 start (end - start) in out
-  else bytes-new 0
+  if start <= end && end <= len b then
+    let out = new (end - start) in
+    let copied = copy-range out b 0 start (end - start) in out
+  else new 0
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
 -- | Convert U64 to Nat exactly.
 u64-to-nat-exact: U64 -> Nat
 u64-to-nat-exact w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    add (mul hi 4294967296) lo
 
 -- | Preserve a terminal source or decoding failure across later read requests.
 #[diverges]
 failed-reader: StreamError -> ByteReader
-failed-reader error = stream-reader (\n -> (Err error, failed-reader error))
+failed-reader error = stream/reader (\n -> (Err error, failed-reader error))
 
 -- | Convert precise codec errors to the stream protocol's encoding failure vocabulary.
-stream-error: Ascii85Error -> StreamError
-stream-error error = StreamEncodingError "ascii85" (nat-to-u64-clamped (ascii85-error-offset error)) (ascii85-error-message error)
+stream-error: Error -> StreamError
+stream-error error = EncodingError "ascii85" (nat-to-u64-clamped (error-offset error)) (error-message error)
 
 -- | Wrap a reader as a decoding source. Zero reads do not advance either source.
 -- The adapter reads bounded 4096-byte input chunks and retains decoded surplus.
-ascii85-reader: ByteReader -> ByteReader
-ascii85-reader source = decoding-reader source ascii85-decoder (bytes-new 0)
+reader: ByteReader -> ByteReader
+reader source = decoding-reader source decoder (new 0)
 
 -- | Retain the advanced source, incomplete quantum and decoded surplus in one continuation.
-decoding-reader: ByteReader -> Ascii85Decoder -> Bytes -> ByteReader
-decoding-reader source state pending = stream-reader (\n -> read-decoded source state pending (u64-to-nat-exact n))
+decoding-reader: ByteReader -> Decoder -> Bytes -> ByteReader
+decoding-reader source state pending = stream/reader (\n -> read-decoded source state pending (u64-to-nat-exact n))
 
 -- | Return only the requested prefix, or fetch until output, an error or genuine EOF exists.
 #[diverges]
-read-decoded: ByteReader -> Ascii85Decoder -> Bytes -> Nat -> [IO] (Result StreamError Bytes, ByteReader)
+read-decoded: ByteReader -> Decoder -> Bytes -> Nat -> [IO] (Result StreamError Bytes, ByteReader)
 read-decoded source state pending n =
-  if n == 0 then (Ok (bytes-new 0), decoding-reader source state pending)
-  else if bytes-len pending > 0 then
-    let take = if n < bytes-len pending then n else bytes-len pending in
+  if n == 0 then (Ok (new 0), decoding-reader source state pending)
+  else if len pending > 0 then
+    let take = if n < len pending then n else len pending in
     let out = part pending 0 take in
-    let rest = part pending take (bytes-len pending) in
+    let rest = part pending take (len pending) in
     (Ok out, decoding-reader source state rest)
-  else case stream-read source 4096 of
+  else case read source 4096 of
     (Err error, advanced) -> (Err error, failed-reader error)
     (Ok input, advanced) ->
-      if bytes-len input == 0 then case ascii85-decoder-finish state of
+      if len input == 0 then case decoder-finish state of
         Err error -> let failure = stream-error error in (Err failure, failed-reader failure)
-        Ok tail -> stream-read (reader-from-bytes tail) (nat-to-u64-clamped n)
-      else case ascii85-decoder-feed state input of
+        Ok tail -> read (reader-from-bytes tail) (nat-to-u64-clamped n)
+      else case decoder-feed state input of
         Err error -> let failure = stream-error error in (Err failure, failed-reader failure)
         Ok pair -> case pair of
           (out, next) -> read-decoded advanced next out n

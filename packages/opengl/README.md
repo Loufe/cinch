@@ -6,11 +6,11 @@ Generated directly from Khronos `glcorearb.h` by [`cinch-gfx-gen`](../../tools/g
 
 | Feature | OpenGL C Pain Point | `cinch/opengl` Solution |
 | --- | --- | --- |
-| Phantom shader stages | Attaching wrong shader enum / mixing handles | `GlShader r VertexStage`, `GlShader r FragmentStage`, `ShaderStage` typeclass |
-| Phantom buffer targets | Binding VBO to EBO slot | `GlBuffer r ArrayBuffer`, `GlBuffer r ElementArrayBuffer`, `BufferTarget` typeclass |
-| Typed uniform locations | Uploading `Vec2` to a `Vec4` uniform | `GlUniform F32`, `GlUniform Vec2`, `GlUniform Vec4` |
+| Phantom shader stages | Attaching wrong shader enum / mixing handles | `Shader r VertexStage`, `Shader r FragmentStage`, `ShaderStage` typeclass |
+| Phantom buffer targets | Binding VBO to EBO slot | `Buffer r ArrayBuffer`, `Buffer r ElementArrayBuffer`, `BufferTarget` typeclass |
+| Typed uniform locations | Uploading `Vec2` to a `Vec4` uniform | `Uniform F32`, `Uniform Vec2`, `Uniform Vec4` |
 | Haskell-style `StateVar` | Scattered `glEnable`/`glIsEnabled`/`glClearColor` | `clear-color`, `viewport-var`, `blend-enabled`, `depth-test-enabled` |
-| Region-scoped handles | Leaking GL object IDs across context destruction | `Region`-indexed `#[repr(transparent)]` handles (`GlProgram r`, `GlTexture r t`) |
+| Region-scoped handles | Leaking GL object IDs across context destruction | `Region`-indexed `#[repr(transparent)]` handles (`Program r`, `Texture r t`) |
 | Direct C ABI bindings | Hand-writing FFI prototypes | 28 `foreign import ccall` functions + 100 enums parsed from `glcorearb.h` |
 
 ## Regenerate
@@ -35,5 +35,5 @@ cargo run --manifest-path tools/gfx-gen/Cargo.toml -- opengl --gl-header /usr/in
 clang -c packages/opengl/native/egl_headless.c -o /tmp/egl_headless.o
 cd packages/opengl/examples
 cinch pkg install
-cinch run --native-object /tmp/egl_headless.o ./HeadlessClear.cinch
+cinch run --native-object /tmp/egl_headless.o ./headless-clear.cinch
 ```

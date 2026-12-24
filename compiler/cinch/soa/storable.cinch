@@ -18,6 +18,8 @@
 --   * `DenseCol idx a` wraps `ArrayList a` with compile-time `ArenaIndex idx`
 --     safety for GC/RC-managed columns (`String`, `UType`, `Option UType`).
 
+import text/lex as lex
+import data/bytes as bytes
 import algebra/arithmetic
 import data/array-list (
   ArrayList, arraylist-empty, arraylist-with-capacity, arraylist-length,
@@ -25,10 +27,10 @@ import data/array-list (
 )
 import data/bool
 import data/bytes (
-  bytes-new, bytes-len, bytes-len-i64, bytes-copy-range,
-  bytes-get-u8-at, bytes-set-u8-at,
-  bytes-load-le32, bytes-store-le32,
-  bytes-load-le64, bytes-store-le64
+  new, len, len-i64, copy-range,
+  get-u8-at, set-u8-at,
+  load-le32, store-le32,
+  load-le64, store-le64
 )
 import data/machine (
   eq-u64, ne-u64, lt-u64, le-u64, gt-u64,
@@ -39,9 +41,9 @@ import data/machine (
   u32-to-u64, wrapping-u64-to-u32,
   eq-u8, eq-u32
 )
-import data/nat (nat-from-i64, nat-to-i64)
+import data/nat (from-i64, to-i64)
 import data/option (Option, None, Some)
-import text/lex (span-start, span-end, span-line, span-col)
+import text/lex (span-start, span-end, span-col)
 import text/lex/token (Span)
 import cinch/soa/index (
   SymId, sym-id-raw,
@@ -119,11 +121,11 @@ signature Storable a
 -- Safe guarded low-level byte accessors (total even if called directly).
 safe-load-u8: Bytes -> I64 -> U8
 safe-load-u8 buf off =
-  if 0 <= off && off < bytes-len-i64 buf then bytes-get-u8-at buf off else 0
+  if 0 <= off && off < len-i64 buf then get-u8-at buf off else 0
 
 safe-store-u8: Bytes -> I64 -> U8 -> Unit
 safe-store-u8 buf off v =
-  if 0 <= off && off < bytes-len-i64 buf then bytes-set-u8-at buf off v else ()
+  if 0 <= off && off < len-i64 buf then set-u8-at buf off v else ()
 
 safe-load-u16-le: Bytes -> I64 -> U16
 safe-load-u16-le buf off =
@@ -142,29 +144,29 @@ safe-store-u16-le buf off v =
 safe-load-u32-le: Bytes -> I64 -> U32
 safe-load-u32-le buf off =
   if 0 <= off then
-    let off-n = nat-from-i64 off
-    in if off-n + 4 <= bytes-len buf then bytes-load-le32 buf off-n else 0
+    let off-n = from-i64 off
+    in if off-n + 4 <= bytes/len buf then load-le32 buf off-n else 0
   else 0
 
 safe-store-u32-le: Bytes -> I64 -> U32 -> Unit
 safe-store-u32-le buf off v =
   if 0 <= off then
-    let off-n = nat-from-i64 off
-    in if off-n + 4 <= bytes-len buf then bytes-store-le32 buf off-n v else ()
+    let off-n = from-i64 off
+    in if off-n + 4 <= bytes/len buf then store-le32 buf off-n v else ()
   else ()
 
 safe-load-u64-le: Bytes -> I64 -> U64
 safe-load-u64-le buf off =
   if 0 <= off then
-    let off-n = nat-from-i64 off
-    in if off-n + 8 <= bytes-len buf then bytes-load-le64 buf off-n else 0
+    let off-n = from-i64 off
+    in if off-n + 8 <= bytes/len buf then load-le64 buf off-n else 0
   else 0
 
 safe-store-u64-le: Bytes -> I64 -> U64 -> Unit
 safe-store-u64-le buf off v =
   if 0 <= off then
-    let off-n = nat-from-i64 off
-    in if off-n + 8 <= bytes-len buf then bytes-store-le64 buf off-n v else ()
+    let off-n = from-i64 off
+    in if off-n + 8 <= bytes/len buf then store-le64 buf off-n v else ()
   else ()
 
 instance Storable_U8: Storable U8
@@ -259,7 +261,7 @@ compact-span-from: Span -> CompactSpan
 compact-span-from sp = CompactSpan {
   cspan-start = wrapping-u64-to-u32 (span-start sp),
   cspan-end = wrapping-u64-to-u32 (span-end sp),
-  cspan-line = wrapping-u64-to-u32 (span-line sp),
+  cspan-line = wrapping-u64-to-u32 (lex/span-line sp),
   cspan-col = wrapping-u64-to-u32 (span-col sp),
 }
 
@@ -296,7 +298,7 @@ instance Storable_Span: Storable Span
     let
       u0 = safe-store-u64-le buf off (span-start sp)
       u1 = safe-store-u64-le buf (wrapping-add-i64 off 8) (span-end sp)
-      u2 = safe-store-u64-le buf (wrapping-add-i64 off 16) (span-line sp)
+      u2 = safe-store-u64-le buf (wrapping-add-i64 off 16) (lex/span-line sp)
       u3 = safe-store-u64-le buf (wrapping-add-i64 off 24) (span-col sp)
     in u3
 
@@ -312,8 +314,8 @@ data PackedCol idx a
 
 alloc-bytes-u64: U64 -> Bytes
 alloc-bytes-u64 n = case checked-u64-to-i64 n of
-  Some ni -> if 0 <= ni then bytes-new (nat-from-i64 ni) else bytes-new 0
-  None -> bytes-new 0
+  Some ni -> if 0 <= ni then new (from-i64 ni) else new 0
+  None -> new 0
 
 copy-bytes-u64: Bytes -> Bytes -> U64 -> U64 -> U64 -> Unit
 copy-bytes-u64 dst src di si n =
@@ -322,11 +324,11 @@ copy-bytes-u64 dst src di si n =
     (Some di-i, Some si-i, Some n-i) ->
       if 0 <= di-i && 0 <= si-i && 0 < n-i then
         let
-          ndi = nat-from-i64 di-i
-          nsi = nat-from-i64 si-i
-          nn = nat-from-i64 n-i
-        in if ndi + nn <= bytes-len dst && nsi + nn <= bytes-len src then
-          bytes-copy-range dst src ndi nsi nn
+          ndi = from-i64 di-i
+          nsi = from-i64 si-i
+          nn = from-i64 n-i
+        in if ndi + nn <= bytes/len dst && nsi + nn <= bytes/len src then
+          copy-range dst src ndi nsi nn
         else ()
       else ()
     _ -> ()
@@ -337,7 +339,7 @@ grow-pcol-cap cap need =
   in if lt-u64 doubled need then need else doubled
 
 pcol-empty: forall idx a. PackedCol idx a
-pcol-empty = MkPackedCol (bytes-new 0) 0 0 0
+pcol-empty = MkPackedCol (new 0) 0 0 0
 
 pcol-with-capacity: forall idx a. Storable a => U64 -> PackedCol idx a
 pcol-with-capacity cap =

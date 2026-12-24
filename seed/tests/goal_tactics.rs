@@ -92,8 +92,8 @@ fn tactics_preserve_bootstrap_value_identity_across_aliases_and_shadowing() {
 
 #[test]
 fn arithmetic_tactics_keep_opaque_measure_goals_in_the_facts_scope() {
-    for (fact, plan) in [("i < string-length name", "assumption"),
-                         ("i + 1 <= string-length name", "linear")] {
+    for (fact, plan) in [("i < string/length name", "assumption"),
+                         ("i + 1 <= string/length name", "linear")] {
         checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("goal_tactics", "arithmetic_tactics_keep_opaque_measure_goals_in_the_facts_scope"), &[("_n_fact", &(fact).to_string()), ("_n_plan", &(plan).to_string())]));
     }
     refuses(common::cinch_corpus::source("goal_tactics", "arithmetic_tactics_keep_opaque_measure_goals_in_the_facts_scope_2"), "could not prove");
@@ -214,7 +214,7 @@ fn pattern_guards_carry_proofs_like_if_statements() {
     // Positive: every guard form (`case` and multi-equation, positive branch
     // and negated fallthrough, compound `&&`/`||`, variable/scrutinee/renamed/
     // swapped binders, constructor/tuple patterns, chained guards, and
-    // dependent `nat-rem`) carries flow-sensitive proofs just like `if`.
+    // dependent `nat/rem`) carries flow-sensitive proofs just like `if`.
     checks(common::cinch_corpus::source("goal_tactics", "pattern_guards_carry_proofs_like_if_statements"));
 
     // Negative 1: insufficient guard (`w >= 0` does not prove `NonZero w`).

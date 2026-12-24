@@ -116,6 +116,9 @@ Pure `Eq` rules respect effect order. If a callback mutates a byte buffer, inter
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+import data/bytes as bytes
+
 map-l: (a -> b) -> List a -> List b
 map-l f xs = case xs of
   Nil -> Nil
@@ -135,12 +138,12 @@ map-map f g xs = map-pair f g xs
 
 trace-run: Nat
 trace-run =
-  let log = bytes-new 1
-      bump m = bytes-set log 0 (nat-rem (nat-add (nat-mul (bytes-get log 0) 4) m) 256)
+  let log = bytes/new 1
+      bump m = bytes/set log 0 (nat/rem (nat/add (nat/mul (bytes/get log 0) 4) m) 256)
       g x = let _ = bump 1 in wrapping-add-u32 x 2
       f x = let _ = bump 2 in wrapping-add-u32 x 1
       _ = map-l f (map-l g [1, 2])
-  in bytes-get log 0
+  in bytes/get log 0
 
 main: Int
 main = if trace-run == 90 then 0 else 1

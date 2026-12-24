@@ -269,6 +269,8 @@ cinch: exhausted: heap (100010 bytes)
 
 <!-- cinch:run exit=0 stdout="42 7\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 
@@ -280,14 +282,14 @@ release p = case p of
   Permit budget -> budget
 
 line: Int -> Int -> String
-line a b = string-concat-all [int-to-string a, " ", int-to-string b, "\n"]
+line a b = string/concat-all [int-to-string a, " ", int-to-string b, "\n"]
 
 main: [IO r] Int
 main = do
   let total = handle ask + 2 with Ask
         ask resume k -> k 40
       granted = release (Permit 7)
-  written <- ioWrite (string-to-bytes (line total granted))
+  written <- ioWrite (string/to-bytes (line total granted))
   0
 ```
 
@@ -338,7 +340,7 @@ Multiplicity checking inspects all syntactic branches regardless of constant con
 
 <details><summary>Answer to exercise 2</summary>
 
-`describe p = case p of Permit budget -> string-concat "permit " (int-to-string budget)`. Because `describe` takes `Permit %1`, the permit is consumed when `describe` is called, and the compiler prevents the caller from passing that same `Permit` to `release` afterward.
+`describe p = case p of Permit budget -> string/concat "permit " (int-to-string budget)`. Because `describe` takes `Permit %1`, the permit is consumed when `describe` is called, and the compiler prevents the caller from passing that same `Permit` to `release` afterward.
 
 </details>
 

@@ -5354,6 +5354,10 @@ pub struct Program {
     pub imported_dictionaries: std::collections::BTreeMap<String, ImportedDictionaryAbi>,
     /// Fixed dictionary prefixes read by separately compiled projections.
     pub imported_families: std::collections::BTreeMap<String, crate::specialize::MethodFamily>,
+    /// Target-IR `prim` plans carried by linked `.cpk` package optimisations so
+    /// saturated direct calls can emit local `alwaysinline` target-IR workers
+    /// without polluting this build's own `prims` manifest.
+    pub imported_prims: Vec<PrimPlan>,
     /// Module names owned by external `.cpk` package objects in this build:
     /// `lambda_set` treats units in these modules as external boundaries fed by
     /// `imported_lss` rather than peeking at their checked bodies.
@@ -5559,6 +5563,7 @@ impl Program {
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
             imported_families: Default::default(),
+            imported_prims: Vec::new(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
@@ -5621,6 +5626,7 @@ impl Program {
             imported_units: self.imported_units.clone(),
             imported_dictionaries: self.imported_dictionaries.clone(),
             imported_families: self.imported_families.clone(),
+            imported_prims: self.imported_prims.clone(),
             external_modules: self.external_modules.clone(),
             lent_entries: self.lent_entries.clone(),
             private_modules: self.private_modules.clone(),
@@ -9669,10 +9675,10 @@ fn split_chain(e: &Core) -> (Vec<ChainStage>, Core) {
     loop {
         let stage = match &cur {
             Core::App(h, args) if args.len() == 2 => match &**h {
-                Core::Global(g, v) if is_unit(g, ".prod-map") => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-map") => {
                     Some(ChainStage { map: true, arg: args[0].clone(), head: g.clone(), classes: v.clone() })
                 }
-                Core::Global(g, v) if is_unit(g, ".prod-take") => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-take-step") => {
                     Some(ChainStage { map: false, arg: args[0].clone(), head: g.clone(), classes: v.clone() })
                 }
                 _ => None,
@@ -9697,10 +9703,10 @@ struct ChainStage {
     classes: Vec<Class>,
 }
 
-/// Whether a unit is the prelude unit named by `suffix`, in any
+/// Whether a unit is the library definition `identity`, in any
 /// representation copy.
-fn is_unit(g: &GlobalId, suffix: &str) -> bool {
-    crate::repr::base_unit(&g.symbol()).ends_with(suffix)
+fn is_unit(g: &GlobalId, identity: &str) -> bool {
+    crate::repr::base_unit(&g.symbol()) == identity
 }
 
 /// The class at `i` of a producer library unit's vector: `prod-map` and
@@ -9765,10 +9771,10 @@ impl<'a> Driver<'a> {
     fn fuse(&mut self, e: &Core) -> Option<Core> {
         let (is_fold, head, head_classes, args) = match e {
             Core::App(h, args) => match &**h {
-                Core::Global(g, v) if is_unit(g, ".prod-fold") && args.len() == 3 => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-fold") && args.len() == 3 => {
                     (true, g.clone(), v.clone(), args.clone())
                 }
-                Core::Global(g, v) if is_unit(g, ".prod-map") && args.len() == 2 => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-map") && args.len() == 2 => {
                     (false, g.clone(), v.clone(), args.clone())
                 }
                 _ => return None,
@@ -10088,7 +10094,7 @@ impl<'a> Driver<'a> {
         let c = Self::resolve_alias(cond, aliases);
         match c {
             Core::App(h, args) => match &**h {
-                Core::Global(g, _) if g.as_str().ends_with(".not") && args.len() == 1 => {
+                Core::Global(g, _) if g.as_str() == "data/bool.not" && args.len() == 1 => {
                     let mut inner = Vec::new();
                     Self::decompose_guard(&args[0], aliases, &mut inner);
                     for mut g in inner {
@@ -12662,6 +12668,7 @@ mod tests {
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
             imported_families: Default::default(),
+            imported_prims: Vec::new(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
@@ -12743,6 +12750,7 @@ mod tests {
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
             imported_families: Default::default(),
+            imported_prims: Vec::new(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),

@@ -7,7 +7,7 @@ use serde_json::Value;
 /// Render code units with their explicit machine carrier.
 fn units(values: &Value) -> String {
     format!(
-        "([{}] :: List U16)",
+        "([{}]: List U16)",
         values
             .as_array()
             .unwrap()
@@ -71,15 +71,15 @@ fn utf16_matches_scalar_and_surrogate_reference_vectors() {
         serde_json::from_str(include_str!("fixtures/go-stdlib-vectors.json")).unwrap();
     let mut checks = Vec::new();
     for row in data["utf16"]["scalars"].as_array().unwrap() {
-        let value = format!("({} :: I64)", row["value"]);
+        let value = format!("({}: I64)", row["value"]);
         let length = row["length"].as_i64().unwrap();
         checks.push(format!(
-            "(case utf16-rune-length {value} of None -> {}; Some n -> n == {})",
+            "(case utf16/rune-length {value} of None -> {}; Some n -> n == {})",
             if length < 0 { "True" } else { "False" },
             length.max(0)
         ));
         checks.push(format!(
-            "utf16-is-surrogate {value} == {}",
+            "utf16/is-surrogate {value} == {}",
             if row["surrogate"].as_bool().unwrap() {
                 "True"
             } else {
@@ -87,30 +87,30 @@ fn utf16_matches_scalar_and_surrogate_reference_vectors() {
             }
         ));
         checks.push(format!(
-            "(case utf16-encode-rune {value} of (a,b) -> equal [a,b] {})",
+            "(case utf16/encode-rune {value} of (a,b) -> equal [a,b] {})",
             units(&row["pair"])
         ));
         checks.push(format!(
-            "equal (utf16-encode [{value}]) {}",
+            "equal (utf16/encode [{value}]) {}",
             units(&row["encoded"])
         ));
         checks.push(format!(
-            "equal (utf16-append-rune [65,55296] {value}) (Cons 65 (Cons 55296 {}))",
+            "equal (utf16/append-rune [65,55296] {value}) (Cons 65 (Cons 55296 {}))",
             units(&row["encoded"])
         ));
     }
     for row in data["utf16"]["pairs"].as_array().unwrap() {
         checks.push(format!(
-            "eq-i64 (utf16-decode-rune ({} :: I64) ({} :: I64)) ({} :: I64)",
+            "eq-i64 (utf16/decode-rune ({}: I64) ({}: I64)) ({}: I64)",
             row["high"], row["low"], row["decoded"]
         ));
     }
     checks.push(
-        "(case utf16-rune-length (-9223372036854775808 :: I64) of None -> True; Some n -> False)"
+        "(case utf16/rune-length (-9223372036854775808: I64) of None -> True; Some n -> False)"
             .into(),
     );
     checks.push(
-        "(case utf16-rune-length (9223372036854775807 :: I64) of None -> True; Some n -> False)"
+        "(case utf16/rune-length (9223372036854775807: I64) of None -> True; Some n -> False)"
             .into(),
     );
     run_checks(checks);
@@ -126,14 +126,14 @@ fn utf16_byte_codecs_match_text_and_reject_odd_lengths() {
         let values = units(&row["units"]);
         let expected = row["decoded_hex"].as_str().unwrap();
         checks.push(format!(
-            "hex-encode (string-to-bytes (pack (utf16-decode {values}))) == \"{expected}\""
+            "hex/encode (string/to-bytes (pack (utf16/decode {values}))) == \"{expected}\""
         ));
         for order in ["LittleEndian", "BigEndian"] {
             checks.push(format!(
                 "decode-hex {order} (wire {order} {values}) == \"{expected}\""
             ));
-            checks.push(format!("roundtrip {order} (pack (utf16-decode {values}))"));
-            checks.push(format!("eq-i64 (bytes-compare (utf16-encode-bytes {order} (pack (utf16-decode {values}))) (wire {order} {})) 0", units(&row["normalized_units"])));
+            checks.push(format!("roundtrip {order} (pack (utf16/decode {values}))"));
+            checks.push(format!("eq-i64 (bytes/compare (utf16/encode-bytes {order} (pack (utf16/decode {values}))) (wire {order} {})) 0", units(&row["normalized_units"])));
         }
     }
     checks.push("ascii-lengths 0".into());

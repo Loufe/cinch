@@ -1,3 +1,5 @@
+import data/hash-map as hash-map
+import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/runtime-ir/accumulator (accumulator-loop)
 import cinch/runtime-ir/loop-release (release-loop-roots)
@@ -19,11 +21,11 @@ import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
 import text/lex/token (Span)
-import data/array
+import data/array as data-array
 import cinch/borrow (any-borrowed)
 import cinch/ownership (term-uses-id, arm-has-reuse-alloc)
 import cinch/document
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap)
 import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, allocate-loop-arguments, argument-words, arguments, arity, arm-plan, base, call, case-dispatch, cat, class-bindings, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-parameters, definition-rigids, definition-uses-ev, definition-value-dependencies, emit-lines, entry, ev-specialized-name, exposed-worker, flat-pattern-fields, fresh, given-bindings, given-roots, given-types, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-is-singleton, load-loop-arguments, local, loop-metadata, padding-words, program-arch, program-borrow-modes, program-has-view-proxies, proof-stage-arities, recursive-call, refuse, resolve-view-proxy, row-guarded, runtime-givens, runtime-parameters, scheme-supported, source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, symbol, tail-worker-name, take-parameter-root, value-llvm, value-llvms, value-parameters, wide-type, with-representations, word-aliases-unused, word-class, word-type, WorkerBinding, worker-binding, worker-definition, worker-linkage, worker-open, writer-program, ww-plan, term-can-yield, term-uses-ev)
 import cinch/runtime-ir/llvm (arm-has-heap-reuse-alloc, all-i64-llvms, best-discriminating-pos, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, description-escaped, drop-unused-reset-fields, dup-used-reset-fields, fields-are-dead, final-result, fvals-as-borrowed, group-strings-by-byte, group-strings-by-len, load-reset-fields, local-function-value, nat-switch-entries, niche-word-literal, regular-constructor, request-data, runtime-source-bindings, scoped-partial-name, shape-description, single-ctor-fields, storage-fields, string-bytes, typed-words, val-code, value-live-in-body, wide-code, word-codes)
 import cinch/runtime-ir/ownership (term-fields, borrowed-local-word, call-spine, collect-string-arms, collect-tag-groups, constructor-call-context, drop-locals, emit-niche-encode, emit-niche-pack, erased-constructor-call, is-bare-value-local, is-string-type, reset-partition-fields, stamp-reuse-header, store-reuse-words, tag-group-switch-entries, term-types, typed-arguments, typed-call, typed-call-kind, typed-values, wide-refusal, writer-type-is-non-nullary-unique, typed-self-tail-call)
@@ -39,10 +41,10 @@ import cinch/runtime-ir/expr (evidences, expr-hooks, expression, expressions)
 
 export constructor-worker, cpr-worker, cpr-ww-worker, csr-worker, ev-worker, global-tail-clauses, lambda-worker, proof-worker-stages-named, self-loop-return, source-tail-clauses, tail-borrow-operands, tail-result, trmc-loop-worker-borrowed, worker, worker-clauses, worker-clauses-arena, worker-clauses-sret, ww-worker
 
-worker-clauses: List CoreDefinition -> List Local -> List Local -> Nat -> List CoreClause -> Writer -> Writer
+worker-clauses: list/List CoreDefinition -> list/List Local -> list/List Local -> Nat -> list/List CoreClause -> Writer -> Writer
 worker-clauses definitions prefix roots offset clauses w =
   worker-clauses-arena definitions prefix roots offset None clauses w
-worker-clauses-arena: List CoreDefinition -> List Local -> List Local -> Nat -> Option String -> List CoreClause -> Writer -> Writer
+worker-clauses-arena: list/List CoreDefinition -> list/List Local -> list/List Local -> Nat -> Option String -> list/List CoreClause -> Writer -> Writer
 worker-clauses-arena definitions prefix roots offset arena-handle clauses w =
   let eval-clause = \arm-ls w0 fail-lbl body ->
         let ret-llvm = value-llvm (w0.context) (core-type body)
@@ -56,7 +58,7 @@ worker-clauses-arena definitions prefix roots offset arena-handle clauses w =
   in case dtree-compile-clauses eval-clause prefix w offset clauses of
     Some compiled -> compiled
     None -> worker-clauses-arena-linear definitions prefix roots offset arena-handle clauses w
-worker-clauses-arena-linear: List CoreDefinition -> List Local -> List Local -> Nat -> Option String -> List CoreClause -> Writer -> Writer
+worker-clauses-arena-linear: list/List CoreDefinition -> list/List Local -> list/List Local -> Nat -> Option String -> list/List CoreClause -> Writer -> Writer
 worker-clauses-arena-linear definitions prefix roots offset arena-handle clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
@@ -88,22 +90,22 @@ ev-adapt-given: (UType -> UType) -> CoreGiven -> CoreGiven
 ev-adapt-given subst given = case given of
   CoreGiven sp name ty -> CoreGiven sp name (subst ty)
 
-ev-worker: List CoreDefinition -> String -> List Nat -> List UType -> Writer -> Writer
+ev-worker: list/List CoreDefinition -> String -> list/List Nat -> list/List UType -> Writer -> Writer
 ev-worker definitions name classes actuals w = case worker-definition name w of
   None -> refuse w (Span 0 0 1 1) "demanded polymorphic effect definition is absent"
   Some d ->
     let bpairs = ev-bound-pairs (scheme-params (d.scheme)) actuals in
     let rpairs = ev-opening-rigid-pairs (scheme-params (d.scheme)) (d.openings) actuals in
     let subst ty = substitute-rigid-types rpairs (substitute-bound bpairs ty) in
-    let openings = map (ev-adapt-opening subst) (d.openings) in
-    let givens = map (ev-adapt-given subst) (d.givens) in
+    let openings = list/map (ev-adapt-opening subst) (d.openings) in
+    let givens = list/map (ev-adapt-given subst) (d.givens) in
     let specialized = CoreDefinition (d.s) (d.name) (d.scheme) openings givens (d.private-types) (ev-subst-clauses subst (d.clauses)) in
     worker-named definitions classes (Some (ev-specialized-name name classes actuals)) w specialized
-thin-borrow-owned-wrapper: CoreDefinition -> List Nat -> List UType -> List Bool -> Writer -> Writer
+thin-borrow-owned-wrapper: CoreDefinition -> list/List Nat -> list/List UType -> list/List Bool -> Writer -> Writer
 thin-borrow-owned-wrapper d classes types mask w =
   let name = specialized-name (d.name) classes
       bname = cat [name, "#b"]
-      arity = list-length types
+      arity = length-nat types
       result = definition-result-llvm (w.context) d
       args = value-parameters arity 0
       call-args = typed-values (value-llvms (w.context) types) args
@@ -114,9 +116,9 @@ thin-borrow-owned-wrapper d classes types mask w =
     (called, res) ->
       let dropped = drop-borrowed-params types args mask called in
       line (insn-parts dropped ["  ret ", result, " ", res]) "}"
-worker: List CoreDefinition -> List Nat -> Writer -> CoreDefinition -> Writer
+worker: list/List CoreDefinition -> list/List Nat -> Writer -> CoreDefinition -> Writer
 worker definitions classes w d = worker-named definitions classes None w d
-worker-named: List CoreDefinition -> List Nat -> Option String -> Writer -> CoreDefinition -> Writer
+worker-named: list/List CoreDefinition -> list/List Nat -> Option String -> Writer -> CoreDefinition -> Writer
 worker-named definitions classes override-name w d = case d of
   CoreDefinition sp name sc openings givens private clauses -> case class-bindings (scheme-params sc) classes of
     None -> refuse w sp "definition needs first-order runtime representation specialization"
@@ -128,10 +130,10 @@ worker-named definitions classes override-name w d = case d of
           (CoreClause at patterns body) : rest ->
             let context = runtime-givens scoped d in
             let dependencies = definition-value-dependencies scoped d in
-            let hidden = list-length dependencies in
-            let index-offset = hidden + list-length context in
+            let hidden = length-nat dependencies in
+            let index-offset = hidden + length-nat context in
             let indices = opening-value-types openings in
-            let offset = index-offset + list-length indices in
+            let offset = index-offset + length-nat indices in
             let prefix = worker-self-values scoped d dependencies <> given-bindings context hidden <> runtime-index-locals indices index-offset <> self-binding scoped d classes in
             let parameters = runtime-parameters patterns in
             let roots = capture-roots (value-field-types dependencies) 0 <> given-roots context hidden <> runtime-index-locals indices index-offset <> parameter-roots parameters offset in
@@ -143,38 +145,38 @@ worker-named definitions classes override-name w d = case d of
             -- worker when self-tail-recursive, or an ordinary worker otherwise.
             let non-word = definition-has-non-word (scoped.context) d types in
             let is-trmc-override = (case override-name of None -> True; Some _ -> False) in
-            let trmc-ok = is-trmc-override && not non-word && not uses-ev && offset == 0 && trmc-worker-eligible scoped d classes patterns types (list-length parameters) in
-            case (if wide-code classes || val-code classes || non-word || uses-ev then None else hash-map-lookup name ((writer-program scoped).tail-groups)) of
+            let trmc-ok = is-trmc-override && not non-word && not uses-ev && offset == 0 && trmc-worker-eligible scoped d classes patterns types (length-nat parameters) in
+            case (if wide-code classes || val-code classes || non-word || uses-ev then None else hash-map/lookup name ((writer-program scoped).tail-groups)) of
               Some (group, width) ->
-                if trmc-ok && list-length parameters == width && tail-group-singleton group (hash-map-to-list ((writer-program scoped).tail-groups)) then
-                  trmc-loop-worker definitions d classes prefix roots types (list-length parameters) True scoped
-                else global-tail-worker definitions d classes prefix roots scoped group width (list-length parameters)
+                if trmc-ok && length-nat parameters == width && tail-group-singleton group (hash-map/to-list ((writer-program scoped).tail-groups)) then
+                  trmc-loop-worker definitions d classes prefix roots types (length-nat parameters) True scoped
+                else global-tail-worker definitions d classes prefix roots scoped group width (length-nat parameters)
               None ->
                 let thin-borrow-mask =
                       if is-trmc-override && offset == 0 && not non-word && not uses-ev && not (wide-code classes) && not (val-code classes) && name /= "main" && list-is-singleton (proof-stage-arities patterns offset) && not (worker-uses-arena name scoped) && def-isa-mask (writer-program scoped) definitions d == 0 && (case scoped.globals.source-trace of None -> True; Some _ -> False) then
-                        (case hash-map-lookup name (program-borrow-modes (writer-program scoped)) of
+                        (case hash-map/lookup name (program-borrow-modes (writer-program scoped)) of
                           Some mask | borrow-mask-any mask -> Some mask
                           other -> None)
                       else None in
                 case thin-borrow-mask of
                   Some mask -> thin-borrow-owned-wrapper d classes types mask scoped
                   None -> if trmc-ok then
-                      trmc-loop-worker definitions d classes prefix roots types (list-length parameters) False scoped
+                      trmc-loop-worker definitions d classes prefix roots types (length-nat parameters) False scoped
                     else if offset == 0 && list-is-singleton (proof-stage-arities patterns offset)
-                      && (if uses-ev then is-trmc-override && not non-word && def-isa-mask (writer-program scoped) definitions d == 0 && effect-loop-safe name (list-length parameters) d.clauses
-                          else self-tail-present name classes (list-length parameters) d.clauses) then
-                      if not non-word then self-loop-worker definitions classes d prefix roots types (list-length parameters) scoped
+                      && (if uses-ev then is-trmc-override && not non-word && def-isa-mask (writer-program scoped) definitions d == 0 && effect-loop-safe name (length-nat parameters) d.clauses
+                          else self-tail-present name classes (length-nat parameters) d.clauses) then
+                      if not non-word then self-loop-worker definitions classes d prefix roots types (length-nat parameters) scoped
                       else if value-signature (scoped.context) d types then
                         (case start-value-loop d base-name classes types scoped of
                           (looped, ctx) -> line (global-tail-clauses definitions (LoopMarker : prefix) roots 0 ctx (d.clauses) looped) "}")
                       else proof-worker-stages-named definitions classes base-name d prefix roots offset types (proof-stage-arities patterns offset) 0 scoped
-                    else case (if is-trmc-override && not non-word && not uses-ev && offset == 0 && list-length classes == 0 && not (worker-uses-arena name scoped) then accumulator-loop definitions d False scoped else None) of
+                    else case (if is-trmc-override && not non-word && not uses-ev && offset == 0 && length-nat classes == 0 && not (worker-uses-arena name scoped) then accumulator-loop definitions d False scoped else None) of
                       Some (ready, pat, clauses) ->
                         line (self-loop-clauses definitions name [] ["i64", "i64"] "i64" (LoopMarker : prefix) (roots <> parameter-roots [pat] 1) clauses ready) "}"
                       None -> proof-worker-stages-named definitions classes base-name d prefix roots offset types (proof-stage-arities patterns offset) 0 scoped
           [] -> refuse scoped sp "runtime definition has no checked equations"
 -- | Check whether any clause contains a direct saturated self-tail call with the same class vector.
-self-loop-worker: List CoreDefinition -> List Nat -> CoreDefinition -> List Local -> List Local -> List UType -> Nat -> Writer -> Writer
+self-loop-worker: list/List CoreDefinition -> list/List Nat -> CoreDefinition -> list/List Local -> list/List Local -> list/List UType -> Nat -> Writer -> Writer
 self-loop-worker definitions classes d prefix roots types arity w =
   let name = specialized-name (d.name) classes
       loop-name = cat [name, "#loop"]
@@ -182,7 +184,7 @@ self-loop-worker definitions classes d prefix roots types arity w =
       param-llvms = value-llvms (w.context) (take-types arity types)
       params = value-parameters arity 0
       typed = typed-values param-llvms params
-      init-typed = typed-values param-llvms (map (\word -> word <> ".initial") params)
+      init-typed = typed-values param-llvms (list/map (\word -> word <> ".initial") params)
       isa-mask = def-isa-mask (writer-program w) definitions d
   in if isa-mask /= 0 then
     let hw-loop = cat [name, "$mv_hw_", nat-to-string isa-mask] in
@@ -227,7 +229,7 @@ self-loop-worker definitions classes d prefix roots types arity w =
 
 -- The site pointer and trip count belong to this activation. A nested
 -- handler or a different fiber cannot overwrite the outer loop's count.
-record-loop-trip: List Local -> CoreTerm -> Writer -> Writer
+record-loop-trip: list/List Local -> CoreTerm -> Writer -> Writer
 record-loop-trip locals callee w = case locals of
   LoopMarker : (EvFunction _ _) : _ -> case callee of
     CUse sp _ _ _ _ -> case register-site sp w of
@@ -246,7 +248,7 @@ record-loop-trip locals callee w = case locals of
   _ : rest -> record-loop-trip rest callee w
   [] -> w
 
-self-loop-clauses: List CoreDefinition -> String -> List Nat -> List String -> String -> List Local -> List Local -> List CoreClause -> Writer -> Writer
+self-loop-clauses: list/List CoreDefinition -> String -> list/List Nat -> list/List String -> String -> list/List Local -> list/List Local -> list/List CoreClause -> Writer -> Writer
 self-loop-clauses definitions self classes param-llvms result prefix roots clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
@@ -260,7 +262,7 @@ self-loop-clauses definitions self classes param-llvms result prefix roots claus
             done = self-loop-result definitions self classes param-llvms result locals roots matched failed prepared in
         self-loop-clauses definitions self classes param-llvms result prefix roots rest (line-label done failed)
 #[diverges]
-self-loop-result: List CoreDefinition -> String -> List Nat -> List String -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
+self-loop-result: list/List CoreDefinition -> String -> list/List Nat -> list/List String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
 self-loop-result definitions self classes param-llvms result locals roots w failed term = case term of
   CIf sp ty test yes no -> case expression definitions locals w test of
     (tested, condition) ->
@@ -272,11 +274,11 @@ self-loop-result definitions self classes param-llvms result locals roots w fail
     self-loop-result definitions self classes param-llvms result locals roots w failed body
     else (case expression definitions locals w condition of
       (ready, value) -> self-loop-result definitions self classes param-llvms result locals roots (continue-if ready value failed) failed body)
-  CCase _ _ value arms | term-uses-ev term && loop-path self (list-length param-llvms) term && word-type (w.context) (core-type value) ->
+  CCase _ _ value arms | term-uses-ev term && loop-path self (length-nat param-llvms) term && word-type (w.context) (core-type value) ->
     (case expression definitions locals w value of
       (ready, word) -> self-loop-arms definitions self classes param-llvms result locals ((Discard (core-type value) word) : roots) ready word arms)
-  CLet sp ty id name sc rhs body | term-can-yield rhs && loop-path self (list-length param-llvms) term && word-type (w.context) (scheme-body sc) ->
-    (case (scheme-params sc, self-loop-call-args self classes (list-length param-llvms) w body) of
+  CLet sp ty id name sc rhs body | term-can-yield rhs && loop-path self (length-nat param-llvms) term && word-type (w.context) (scheme-body sc) ->
+    (case (scheme-params sc, self-loop-call-args self classes (length-nat param-llvms) w body) of
       ([], Some args) ->
         let active = EvFunction result (ev-root-pairs roots) : locals in
         case ev-let-yielding True (expr-hooks ()) definitions active w sp id (scheme-body sc) rhs body of
@@ -307,7 +309,7 @@ self-loop-result definitions self classes param-llvms result locals roots w fail
   CDischarge sp ty ev _ body -> self-loop-result definitions self classes param-llvms result locals roots w failed body
   CForget sp ty body -> self-loop-result definitions self classes param-llvms result locals roots w failed body
   CCast sp ty body -> self-loop-result definitions self classes param-llvms result locals roots w failed body
-  other -> case self-loop-call-args self classes (list-length param-llvms) w term of
+  other -> case self-loop-call-args self classes (length-nat param-llvms) w term of
     Some args -> case tail-operands definitions locals roots [] w args of
       (evaluated, values, remaining) ->
         let ready = release-loop-roots remaining evaluated in
@@ -315,7 +317,7 @@ self-loop-result definitions self classes param-llvms result locals roots w fail
     None -> self-loop-return definitions result locals roots w failed term
 -- Bindings borrow the scrutinee. Keep it live across failed patterns,
 -- and release it with the other roots on return, suspension or transfer.
-self-loop-arms: List CoreDefinition -> String -> List Nat -> List String -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
+self-loop-arms: list/List CoreDefinition -> String -> list/List Nat -> list/List String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
 self-loop-arms definitions self classes param-llvms result locals roots w word arms = case arms of
   CAlternative _ pat body rest ->
     let (one, failed) = fresh w "nextloopalt" in
@@ -325,7 +327,7 @@ self-loop-arms definitions self classes param-llvms result locals roots w word a
         in self-loop-arms definitions self classes param-llvms result locals roots (line-label done failed) word rest
   _ -> line w "  unreachable"
 
-self-loop-return: List CoreDefinition -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
+self-loop-return: list/List CoreDefinition -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
 self-loop-return definitions result locals roots w failed body =
   -- The exit can own more roots than the loop header. Preserve the loop
   -- marker when updating them so an abort emits the accumulated trips.
@@ -333,7 +335,7 @@ self-loop-return definitions result locals roots w failed body =
   case (worker-result (expr-hooks ())) definitions active roots w failed body of
     (done, word) -> insn4 done "  ret " result " " word
 -- | Companion CPR unboxed product analysis and lowering ({ i64, i64 }, { i128, i128 }, etc.).
-csr-worker: List CoreDefinition -> String -> List Nat -> Writer -> Writer
+csr-worker: list/List CoreDefinition -> String -> list/List Nat -> Writer -> Writer
 csr-worker definitions name classes w = case worker-definition name w of
   None -> refuse w (Span 0 0 1 1) "CSR worker definition is absent"
   Some d -> case class-bindings (scheme-params (d.scheme)) classes of
@@ -351,11 +353,11 @@ csr-worker definitions name classes w = case worker-definition name w of
                   prefix = self-binding scoped d classes
                   agg-ty = csr-agg-type (plan.csr-niche) (plan.csr-words)
                   csr-name = cat [specialized-name name classes, "#csr"]
-                  params = typed-arguments (typed-values (value-llvms (scoped.context) types) (value-parameters (list-length parameters) 0))
+                  params = typed-arguments (typed-values (value-llvms (scoped.context) types) (value-parameters (length-nat parameters) 0))
                   started = line (line scoped (cat ["define private ", agg-ty, " ", symbol csr-name, "(", join params, ")", llvm-hint scoped name, worker-open scoped])) "entry:"
               in line (csr-clauses definitions name plan (symbol csr-name) agg-ty prefix roots (d.clauses) started) "}"
             [] -> refuse scoped (Span 0 0 1 1) "CSR worker has no clauses"
-csr-clauses: List CoreDefinition -> String -> CsrPlan -> String -> String -> List Local -> List Local -> List CoreClause -> Writer -> Writer
+csr-clauses: list/List CoreDefinition -> String -> CsrPlan -> String -> String -> list/List Local -> list/List Local -> list/List CoreClause -> Writer -> Writer
 csr-clauses definitions self-name plan self agg-ty prefix roots clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
@@ -364,17 +366,17 @@ csr-clauses definitions self-name plan self agg-ty prefix roots clauses w = case
       (matched, bindings, rebuilt) ->
         let done = csr-result definitions self-name plan self agg-ty (bindings <> prefix) roots matched failed rebuilt in
         csr-clauses definitions self-name plan self agg-ty prefix roots rest (line-label done failed)
-csr-fold-csr-case: List CoreDefinition -> String -> CsrPlan -> String -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> CoreTerm -> Option Writer
+csr-fold-csr-case: list/List CoreDefinition -> String -> CsrPlan -> String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> CoreTerm -> Option Writer
 csr-fold-csr-case definitions self-name plan self agg-ty locals roots w failed value alternatives =
   case call-spine value [] of
     Some (name, actuals, args) -> if args-have-frame-borrowed locals args then None else case worker-definition name w of
-      Some d | list-length args == list-length (definition-parameters d) ->
+      Some d | length-nat args == length-nat (definition-parameters d) ->
         (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
           Some classes -> case csr-plan w d classes of
             None -> None
             Some (CsrPlan arm0 arm1 words packed) ->
-              (case (fold-alternatives alternatives (arm0.csr-ctor) (list-length (arm0.csr-classes)),
-                     fold-alternatives alternatives (arm1.csr-ctor) (list-length (arm1.csr-classes))) of
+              (case (fold-alternatives alternatives (arm0.csr-ctor) (length-nat (arm0.csr-classes)),
+                     fold-alternatives alternatives (arm1.csr-ctor) (length-nat (arm1.csr-classes))) of
                 (FoldCase f0 b0, FoldCase f1 b1) | not (row-guarded b0) && not (row-guarded b1) ->
                   let c-agg-ty = csr-agg-type packed words
                       csr-sym = symbol (cat [specialized-name name classes, "#csr"])
@@ -386,10 +388,10 @@ csr-fold-csr-case definitions self-name plan self agg-ty locals roots w failed v
                         let (w3, l0) = fresh w2 "ccsra." in
                         let (w4, l1) = fresh w3 "ccsrb." in
                         let branched = (line-label (insn6 w4 "  br i1 " is0 ", label %" l0 ", label %" l1) l0) in
-                        case csr-emit-extract-words branched c-agg-ty agg (list-length (arm0.csr-classes)) 0 of
+                        case csr-emit-extract-words branched c-agg-ty agg (length-nat (arm0.csr-classes)) 0 of
                           (e0, w0s) ->
                             let done0 = csr-result definitions self-name plan self agg-ty (fold-field-locals f0 w0s <> locals) (fold-field-roots f0 (arm0.csr-classes) w0s <> roots) e0 failed b0 in
-                            case csr-emit-extract-words (line-label done0 l1) c-agg-ty agg (list-length (arm1.csr-classes)) 0 of
+                            case csr-emit-extract-words (line-label done0 l1) c-agg-ty agg (length-nat (arm1.csr-classes)) 0 of
                               (e1, w1s) ->
                                 Some (csr-result definitions self-name plan self agg-ty (fold-field-locals f1 w1s <> locals) (fold-field-roots f1 (arm1.csr-classes) w1s <> roots) e1 failed b1))
                 other -> None)
@@ -397,7 +399,7 @@ csr-fold-csr-case definitions self-name plan self agg-ty locals roots w failed v
       other -> None
     None -> None
 #[diverges]
-csr-result: List CoreDefinition -> String -> CsrPlan -> String -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
+csr-result: list/List CoreDefinition -> String -> CsrPlan -> String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
 csr-result definitions self-name plan self agg-ty locals roots w failed input = let term = remove-tail-alias (late-case locals w input) in case term of
   CIf sp ty test yes no -> case expression definitions locals w test of
     (tested, condition) ->
@@ -448,7 +450,7 @@ csr-result definitions self-name plan self agg-ty locals roots w failed input = 
         None -> line (refuse w (Span 0 0 1 1) "CSR worker nullary leaf disagrees with sum constructor") "  unreachable"
       other2 -> case call-spine term [] of
         Some (g, actuals, args) -> (case worker-definition g w of
-          Some gd | list-length args == list-length (definition-parameters gd) ->
+          Some gd | length-nat args == length-nat (definition-parameters gd) ->
             (case source-scheme-classes (w.context) (scheme-params (gd.scheme)) actuals of
               Some gclasses -> (case csr-plan w gd gclasses of
                 Some gplan | csr-plan-eq plan gplan ->
@@ -471,7 +473,7 @@ csr-result definitions self-name plan self agg-ty locals roots w failed input = 
               None -> line (refuse w (Span 0 0 1 1) "CSR worker tail call needs specialization") "  unreachable")
           other3 -> line (refuse w (Span 0 0 1 1) "CSR worker leaf disagrees with sum constructor") "  unreachable")
         None -> line (refuse w (Span 0 0 1 1) "CSR worker leaf disagrees with sum constructor") "  unreachable"
-csr-case-chain: List CoreDefinition -> String -> CsrPlan -> String -> String -> List Local -> List Local -> Writer -> UType -> String -> Bool -> CoreTerm -> Writer
+csr-case-chain: list/List CoreDefinition -> String -> CsrPlan -> String -> String -> list/List Local -> list/List Local -> Writer -> UType -> String -> Bool -> CoreTerm -> Writer
 csr-case-chain definitions self-name plan self agg-ty locals roots w ty value drop-scrut alts = case alts of
   CAlternativesEnd end -> line w "  unreachable"
   CAlternative sp pattern body rest ->
@@ -485,7 +487,7 @@ csr-case-chain definitions self-name plan self agg-ty locals roots w ty value dr
 -- | Tier 4 direct unboxed product-parameter worker-wrapper (`#ww`):
 -- unpacks 1..=3 non-wide field uniform single-constructor product parameters
 -- into scalar registers when callers pass saturated constructor arguments.
-ww-worker: List CoreDefinition -> String -> List Nat -> Writer -> Writer
+ww-worker: list/List CoreDefinition -> String -> list/List Nat -> Writer -> Writer
 ww-worker definitions name classes w = case worker-definition name w of
   None -> refuse w (Span 0 0 1 1) "WW worker definition is absent"
   Some d -> case class-bindings (scheme-params (d.scheme)) classes of
@@ -497,7 +499,7 @@ ww-worker definitions name classes w = case worker-definition name w of
           None -> refuse scoped (Span 0 0 1 1) "WW worker lost its checked product plan"
           Some (wparams, inner-body) ->
             let fllvms = ww-param-llvms wparams in
-            let total = list-length fllvms in
+            let total = length-nat fllvms in
             let params = typed-arguments (typed-values fllvms (value-parameters total 0)) in
             let ww-name = cat [specialized-name name classes, "#ww"] in
             let res-llvm = definition-result-llvm (scoped.context) d in
@@ -506,7 +508,7 @@ ww-worker definitions name classes w = case worker-definition name w of
             let started = runtime-source-bindings blocs (line (line scoped (cat ["define private ", res-llvm, " ", symbol ww-name, "(", join params, ")", llvm-hint scoped name, worker-open scoped])) "entry:") in
             case (worker-result (expr-hooks ())) definitions (blocs <> prefix) broots started "wwfail" inner-body of
               (done, res) -> line (insn4 done "  ret " res-llvm " " res) "}"
-cpr-ww-worker: List CoreDefinition -> String -> List Nat -> Writer -> Writer
+cpr-ww-worker: list/List CoreDefinition -> String -> list/List Nat -> Writer -> Writer
 cpr-ww-worker definitions name classes w = case worker-definition name w of
   None -> refuse w (Span 0 0 1 1) "CPR-WW worker definition is absent"
   Some d -> case class-bindings (scheme-params (d.scheme)) classes of
@@ -517,7 +519,7 @@ cpr-ww-worker definitions name classes w = case worker-definition name w of
         case (cpr-plan scoped d classes, ww-plan scoped d classes) of
           (Some (ctor, fclasses, fllvms), Some (wparams, inner-body)) ->
             let param-llvms = ww-param-llvms wparams in
-            let total = list-length param-llvms in
+            let total = length-nat param-llvms in
             let params = typed-arguments (typed-values param-llvms (value-parameters total 0)) in
             let agg-ty = cpr-agg-type fllvms in
             let cpr-ww-name = cat [specialized-name name classes, "#cprww"] in
@@ -528,7 +530,7 @@ cpr-ww-worker definitions name classes w = case worker-definition name w of
             let done = cpr-result definitions ctor fllvms agg-ty (blocs <> prefix) broots w1 failed inner-body in
             line (line (line-label done failed) "  unreachable") "}"
           other -> refuse scoped (Span 0 0 1 1) "CPR-WW worker lost its checked product plan"
-cpr-worker: List CoreDefinition -> String -> List Nat -> Writer -> Writer
+cpr-worker: list/List CoreDefinition -> String -> list/List Nat -> Writer -> Writer
 cpr-worker definitions name classes w = case worker-definition name w of
   None -> refuse w (Span 0 0 1 1) "CPR worker definition is absent"
   Some d -> case class-bindings (scheme-params (d.scheme)) classes of
@@ -546,11 +548,11 @@ cpr-worker definitions name classes w = case worker-definition name w of
                   prefix = self-binding scoped d classes
                   agg-ty = cpr-agg-type fllvms
                   cpr-name = cat [specialized-name name classes, "#cpr"]
-                  params = typed-arguments (typed-values (value-llvms (scoped.context) types) (value-parameters (list-length parameters) 0))
+                  params = typed-arguments (typed-values (value-llvms (scoped.context) types) (value-parameters (length-nat parameters) 0))
                   started = line (line scoped (cat ["define private ", agg-ty, " ", symbol cpr-name, "(", join params, ")", llvm-hint scoped name, worker-open scoped])) "entry:"
               in line (cpr-clauses definitions ctor fllvms agg-ty prefix roots (d.clauses) started) "}"
             [] -> refuse scoped (Span 0 0 1 1) "CPR worker has no clauses"
-cpr-clauses: List CoreDefinition -> String -> List String -> String -> List Local -> List Local -> List CoreClause -> Writer -> Writer
+cpr-clauses: list/List CoreDefinition -> String -> list/List String -> String -> list/List Local -> list/List Local -> list/List CoreClause -> Writer -> Writer
 cpr-clauses definitions ctor fllvms agg-ty prefix roots clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
@@ -560,7 +562,7 @@ cpr-clauses definitions ctor fllvms agg-ty prefix roots clauses w = case clauses
         let done = cpr-result definitions ctor fllvms agg-ty (bindings <> prefix) roots matched failed rebuilt in
         cpr-clauses definitions ctor fllvms agg-ty prefix roots rest (line-label done failed)
 #[diverges]
-cpr-result: List CoreDefinition -> String -> List String -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
+cpr-result: list/List CoreDefinition -> String -> list/List String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
 cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term = remove-tail-alias (late-case locals w input) in case term of
   CIf sp ty test yes no -> case expression definitions locals w test of
     (tested, condition) ->
@@ -613,7 +615,7 @@ cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term
     other -> line (refuse w (Span 0 0 1 1) "CPR worker leaf disagrees with product constructor") "  unreachable"
 -- Evaluate projection before resetting the cell. The match has already
 -- loaded its scalar field, so the projection and let bindings own no roots.
-pair-return: List CoreDefinition -> List Local -> List Local -> Writer -> UType -> String -> CorePattern -> CoreTerm -> Option Writer
+pair-return: list/List CoreDefinition -> list/List Local -> list/List Local -> Writer -> UType -> String -> CorePattern -> CoreTerm -> Option Writer
 pair-return definitions locals roots w ty value pat term = case term of
   CLet _ _ id _ sc rhs body | wide-type (w.context) (scheme-body sc) ->
     (case expression definitions locals w rhs of
@@ -632,7 +634,7 @@ pair-return definitions locals roots w ty value pat term = case term of
     other -> None
   other -> None
 
-cpr-case-chain: List CoreDefinition -> String -> List String -> String -> List Local -> List Local -> Writer -> UType -> String -> Bool -> CoreTerm -> Writer
+cpr-case-chain: list/List CoreDefinition -> String -> list/List String -> String -> list/List Local -> list/List Local -> Writer -> UType -> String -> Bool -> CoreTerm -> Writer
 cpr-case-chain definitions ctor fllvms agg-ty locals roots w ty value drop-scrut alts = case alts of
   CAlternativesEnd end -> line w "  unreachable"
   CAlternative sp pattern body rest ->
@@ -646,7 +648,7 @@ cpr-case-chain definitions ctor fllvms agg-ty locals roots w ty value drop-scrut
               None -> cpr-result definitions ctor fllvms agg-ty (bindings <> locals) owned matched failed rebuilt
         in cpr-case-chain definitions ctor fllvms agg-ty locals roots (line-label done failed) ty value drop-scrut rest
   other -> line (refuse w (Span 0 0 1 1) "malformed case alternative spine in CPR worker") "  unreachable"
-worker-clauses-sret: List CoreDefinition -> List Local -> List Local -> Nat -> Nat -> Nat -> List CoreClause -> Writer -> Writer
+worker-clauses-sret: list/List CoreDefinition -> list/List Local -> list/List Local -> Nat -> Nat -> Nat -> list/List CoreClause -> Writer -> Writer
 worker-clauses-sret definitions prefix roots offset sz al clauses w =
   let eval-sret = \arm-ls w0 fail-lbl body ->
         let body-locals = (EvFunction "void" (ev-root-pairs roots)) : arm-ls
@@ -655,7 +657,7 @@ worker-clauses-sret definitions prefix roots offset sz al clauses w =
   in case dtree-compile-clauses eval-sret prefix w offset clauses of
     Some compiled -> compiled
     None -> worker-clauses-sret-linear definitions prefix roots offset sz al clauses w
-worker-clauses-sret-linear: List CoreDefinition -> List Local -> List Local -> Nat -> Nat -> Nat -> List CoreClause -> Writer -> Writer
+worker-clauses-sret-linear: list/List CoreDefinition -> list/List Local -> list/List Local -> Nat -> Nat -> Nat -> list/List CoreClause -> Writer -> Writer
 worker-clauses-sret-linear definitions prefix roots offset sz al clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
@@ -669,7 +671,7 @@ worker-clauses-sret-linear definitions prefix roots offset sz al clauses w = cas
           in case rest of
             [] | irref -> returned
             other -> worker-clauses-sret-linear definitions prefix roots offset sz al rest (line-label returned failed)
-proof-worker-stages-named: List CoreDefinition -> List Nat -> String -> CoreDefinition -> List Local -> List Local -> Nat -> List UType -> List Nat -> Nat -> Writer -> Writer
+proof-worker-stages-named: list/List CoreDefinition -> list/List Nat -> String -> CoreDefinition -> list/List Local -> list/List Local -> Nat -> list/List UType -> list/List Nat -> Nat -> Writer -> Writer
 proof-worker-stages-named definitions classes base-name d prefix roots offset types arities rung w = case arities of
   [] -> refuse w (Span 0 0 1 1) "runtime function has no checked proof stage"
   count : rest ->
@@ -721,7 +723,7 @@ proof-worker-stages-named definitions classes base-name d prefix roots offset ty
           case closure-with (Span 0 0 1 1) (proof-stage-name base-name (rung + 1)) next-classes ret-class (take-types count types) (value-parameters count 0) started of
           (ready, result) -> let returned = line (insn2 ready "  ret i64 " result) "}" in
             proof-worker-stages-named definitions classes base-name d prefix roots offset types rest (rung + 1) returned)
-constructor-worker: String -> List Nat -> Writer -> Writer
+constructor-worker: String -> list/List Nat -> Writer -> Writer
 constructor-worker name classes w = case constructor name (writer-program w) of
   Some (owner, tag, c) -> case data-declaration owner (writer-program w) of
     Some d | unboxed-owner owner w -> let worker = specialized-name name classes in
@@ -732,7 +734,7 @@ constructor-worker name classes w = case constructor name (writer-program w) of
         Some (NicheNullary cn sentinel) ->
           (line (insn2 (line (line w (cat ["define ", worker-linkage w worker, "i64 ", symbol worker, "()", worker-open w])) "entry:") "  ret i64 " (niche-word-literal False sentinel)) "}")
         Some (NichePacked cn mask tag-word pfields) ->
-          let count = list-length pfields
+          let count = length-nat pfields
               values = value-parameters count 0
               typed = typed-values (value-llvms (w.context) (core-constructor-fields c)) values
               started = (line (line w (cat ["define ", worker-linkage w worker, "i64 ", symbol worker, "(", join (typed-arguments typed), ")", worker-open w])) "entry:")
@@ -748,7 +750,7 @@ constructor-worker name classes w = case constructor name (writer-program w) of
         RuntimeContext datas bounds rigids queue inlining ->
           let scoped = with-representations bounds rigids w
               fields = core-constructor-fields c
-              count = list-length fields
+              count = length-nat fields
               values = value-parameters count 0
               typed = typed-values (value-param-llvms context fields) values
           in if regular-constructor d c then
@@ -768,15 +770,15 @@ constructor-worker name classes w = case constructor name (writer-program w) of
       None -> refuse w (Span 0 0 1 1) "constructor worker needs representation specialization"
     None -> refuse w (Span 0 0 1 1) "constructor worker has no defining data"
   None -> refuse w (Span 0 0 1 1) "constructor worker has no checked constructor"
-lambda-worker: List CoreDefinition -> String -> List (Nat, Nat) -> List (Nat, Nat) -> List Local -> List CorePattern -> CoreTerm -> Writer -> Writer
+lambda-worker: list/List CoreDefinition -> String -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> list/List Local -> list/List CorePattern -> CoreTerm -> Writer -> Writer
 lambda-worker definitions name bounds rigids saved parameters body w =
   let scoped = with-representations bounds rigids w in
   if not (word-type (scoped.context) (core-type body)) then refuse scoped (Span 0 0 1 1) "lambda result needs a checked runtime representation" else
     let types = capture-types saved in
-    let offset = list-length types in
+    let offset = length-nat types in
     let is-erased = (case parameters of [p] | erased-pattern p -> True; other -> False) in
     let param-types = if is-erased then types else types <> pattern-types parameters in
-    let base-params = typed-arguments (typed-values (value-param-llvms (scoped.context) param-types) (value-parameters (list-length param-types) 0)) in
+    let base-params = typed-arguments (typed-values (value-param-llvms (scoped.context) param-types) (value-parameters (length-nat param-types) 0)) in
     let sret-opt = value-sret-info (scoped.context) (core-type body) in
     let ret-llvm = (case sret-opt of Some info -> "void"; None -> value-llvm (scoped.context) (core-type body)) in
     let full-params = (case sret-opt of Some (sret-attr, sz, al) -> (cat [sret-attr, " %sret"]) : base-params; None -> base-params) in
@@ -797,14 +799,14 @@ lambda-worker definitions name bounds rigids saved parameters body w =
           line (worker-clauses-sret definitions bound-captures roots offset sz al [CoreClause (Span 0 0 1 1) parameters body] started) "}"
         None ->
           line (worker-clauses definitions bound-captures roots offset [CoreClause (Span 0 0 1 1) parameters body] started) "}"
-transfer-tail-call: List CoreDefinition -> List Local -> List Local -> List Local -> Nat -> Writer -> String -> List CoreTerm -> Writer
+transfer-tail-call: list/List CoreDefinition -> list/List Local -> list/List Local -> list/List Local -> Nat -> Writer -> String -> list/List CoreTerm -> Writer
 transfer-tail-call definitions locals roots saved width w callee args = transfer-tail-prefix definitions locals roots saved width w callee [] args None []
 
 -- | Transfer checked evidence before positional arguments, retaining all values
 -- until this frame's roots have been released. Captures remain the local worker prefix.
 -- Once preceding arguments have been evaluated, the last call operand
 -- can consume a frame owner directly. Saved captures are read afterwards.
-tail-operands: List CoreDefinition -> List Local -> List Local -> List Local -> Writer -> List CoreTerm -> (Writer, List String, List Local)
+tail-operands: list/List CoreDefinition -> list/List Local -> list/List Local -> list/List Local -> Writer -> list/List CoreTerm -> (Writer, list/List String, list/List Local)
 tail-operands definitions locals roots saved w args = case args of
   [] -> (w, [], roots)
   arg : rest -> case saved of
@@ -840,7 +842,7 @@ tail-operands definitions locals roots saved w args = case args of
     other -> case expression definitions locals w arg of
       (ready, value) -> case tail-operands definitions locals roots saved ready rest of
         (done, values, remaining) -> (done, value : values, remaining)
-tail-borrow-operands: List CoreDefinition -> List CoreTerm -> List Local -> List Local -> Writer -> List CoreTerm -> List Bool -> (Writer, List String, List Local)
+tail-borrow-operands: list/List CoreDefinition -> list/List CoreTerm -> list/List Local -> list/List Local -> Writer -> list/List CoreTerm -> list/List Bool -> (Writer, list/List String, list/List Local)
 tail-borrow-operands definitions before locals roots w args mask = case args of
   [] -> (w, [], roots)
   arg : rest -> case mask of
@@ -873,14 +875,14 @@ tail-borrow-operands definitions before locals roots w args mask = case args of
     [] -> case expression definitions locals w arg of
       (ready, value) -> case tail-borrow-operands definitions (arg : before) locals roots ready rest [] of
         (done, values, remaining) -> (done, value : values, remaining)
-transfer-tail-prefix: List CoreDefinition -> List Local -> List Local -> List Local -> Nat -> Writer -> String -> List String -> List CoreTerm -> Option (String, String) -> List Bool -> Writer
+transfer-tail-prefix: list/List CoreDefinition -> list/List Local -> list/List Local -> list/List Local -> Nat -> Writer -> String -> list/List String -> list/List CoreTerm -> Option (String, String) -> list/List Bool -> Writer
 transfer-tail-prefix definitions locals roots saved width w callee prefix args loop mask =
   let evaled = if any-borrowed mask then tail-borrow-operands definitions [] locals roots w args mask
         else tail-operands definitions locals roots saved w args in
   case evaled of
     (evaluated, values, remaining) -> case capture-values saved evaluated of
       (copied, captures) ->
-        let count = list-length prefix + list-length values in
+        let count = length-nat prefix + length-nat values in
         if count <= width then
           let passed = captures <> prefix <> values <> padding-words (width - count)
               ready = case loop of
@@ -898,11 +900,11 @@ transfer-tail-prefix definitions locals roots saved width w callee prefix args l
 
 -- Destructure local product and sum workers directly in tail position.
 -- A call that crosses an object boundary keeps the checked public ABI.
-tail-fold-result-case: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> String -> CoreTerm -> CoreTerm -> Option Writer
+tail-fold-result-case: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> CoreTerm -> CoreTerm -> Option Writer
 tail-fold-result-case definitions locals roots context w failed value alternatives =
   case call-spine value [] of
     Some (name, actuals, args) -> if args-have-frame-borrowed locals args then None else case worker-binding name w of
-      Some (WorkerBinding d uses-ev _) | list-length args == list-length (definition-parameters d) ->
+      Some (WorkerBinding d uses-ev _) | length-nat args == length-nat (definition-parameters d) ->
         (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
           Some classes -> case csr-plan w d classes of
             None -> case alternatives of
@@ -920,8 +922,8 @@ tail-fold-result-case definitions locals roots context w failed value alternativ
                   other -> None)
               other -> None
             Some (CsrPlan arm0 arm1 words packed) ->
-              (case (fold-alternatives alternatives (arm0.csr-ctor) (list-length (arm0.csr-classes)),
-                     fold-alternatives alternatives (arm1.csr-ctor) (list-length (arm1.csr-classes))) of
+              (case (fold-alternatives alternatives (arm0.csr-ctor) (length-nat (arm0.csr-classes)),
+                     fold-alternatives alternatives (arm1.csr-ctor) (length-nat (arm1.csr-classes))) of
                 (FoldCase f0 b0, FoldCase f1 b1) | not (row-guarded b0) && not (row-guarded b1) ->
                   let agg-ty = csr-agg-type packed words
                       csr-sym = symbol (cat [specialized-name name classes, "#csr"])
@@ -933,10 +935,10 @@ tail-fold-result-case definitions locals roots context w failed value alternativ
                         let (w3, l0) = fresh w2 "tcsra." in
                         let (w4, l1) = fresh w3 "tcsrb." in
                         let branched = (line-label (insn6 w4 "  br i1 " is0 ", label %" l0 ", label %" l1) l0) in
-                        case csr-emit-extract-words branched agg-ty agg (list-length (arm0.csr-classes)) 0 of
+                        case csr-emit-extract-words branched agg-ty agg (length-nat (arm0.csr-classes)) 0 of
                           (e0, w0s) ->
                             let done0 = tail-result definitions (fold-field-locals f0 w0s <> locals) (fold-field-roots f0 (arm0.csr-classes) w0s <> roots) context e0 failed b0 in
-                            case csr-emit-extract-words (line-label done0 l1) agg-ty agg (list-length (arm1.csr-classes)) 0 of
+                            case csr-emit-extract-words (line-label done0 l1) agg-ty agg (length-nat (arm1.csr-classes)) 0 of
                               (e1, w1s) ->
                                 Some (tail-result definitions (fold-field-locals f1 w1s <> locals) (fold-field-roots f1 (arm1.csr-classes) w1s <> roots) context e1 failed b1))
                 other -> None)
@@ -948,7 +950,7 @@ tail-fold-result-case definitions locals roots context w failed value alternativ
 -- when a single-clause self-loop immediately destructures a 1..=3 raw-field
 -- uniform single-constructor product parameter `pi` and every self-tail call
 -- passes `Ctor a1..ak` at `pi`, unpack the accumulator into scalar loop slots.
-try-unboxed-acc-tail-worker: List CoreDefinition -> CoreDefinition -> List Nat -> List Local -> Writer -> Nat -> Option (String, String) -> Option Writer
+try-unboxed-acc-tail-worker: list/List CoreDefinition -> CoreDefinition -> list/List Nat -> list/List Local -> Writer -> Nat -> Option (String, String) -> Option Writer
 try-unboxed-acc-tail-worker definitions d classes prefix w arity loop =
   if arity > 6 then None
   else case d.clauses of
@@ -959,9 +961,9 @@ try-unboxed-acc-tail-worker definitions d classes prefix w arity loop =
             Some (pi, pty0) | not (term-uses-id sid arm-body) ->
               (case (constructor cname (writer-program w), flat-pattern-fields cfields 0) of
                 (Some (owner, 0, ctor), Some flat) ->
-                  let k = list-length flat in
+                  let k = length-nat flat in
                   (case data-declaration owner (writer-program w) of
-                    Some dd | k >= 1 && k <= 3 && list-is-singleton (core-data-constructors dd) && list-length (core-constructor-fields ctor) == k ->
+                    Some dd | k >= 1 && k <= 3 && list-is-singleton (core-data-constructors dd) && length-nat (core-constructor-fields ctor) == k ->
                       let uniform = (case core-data-layout dd of UniformData -> True; other -> False) in
                       if uniform && all-raw-flat (w.context) flat && term-has-unboxed-self-tail (d.name) classes arity pi cname k w arm-body then
                         let name = specialized-name (d.name) classes in
@@ -970,7 +972,7 @@ try-unboxed-acc-tail-worker definitions d classes prefix w arity loop =
                         let new-width = arity + (k - 1) in
                         let entry-args = value-parameters arity 0 in
                         let loop-args = value-parameters new-width 0 in
-                        let init-params = map (\word -> word <> ".initial") loop-args in
+                        let init-params = list/map (\word -> word <> ".initial") loop-args in
                         let acc-word = cat ["%arg", nat-to-string pi] in
                         let w0 = line (line w (cat ["define ", worker-linkage w name, "i64 ", symbol name, "(", join (argument-words entry-args), ")", hint, worker-open w])) "entry:" in
                         let (w1, ptr-reg) = fresh w0 "%uptr" in
@@ -1000,7 +1002,7 @@ try-unboxed-acc-tail-worker definitions d classes prefix w arity loop =
 -- CCase scrutinee call and never referenced in the case alternatives (e.g.
 -- `case array-set arr idx val of ...` so `cinch_array_set_inplace` sees rc=1).
 #[diverges]
-tail-result: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> String -> CoreTerm -> Writer
+tail-result: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> CoreTerm -> Writer
 tail-result definitions locals roots context w failed input = let term = remove-tail-alias (late-case locals w input) in case term of
   CIf sp ty test yes no -> case expression definitions locals w test of
     (tested, condition) ->
@@ -1066,7 +1068,7 @@ tail-result definitions locals roots context w failed input = let term = remove-
     Some (word, remaining) -> finish-result context (drop-locals remaining w) word
     None -> tail-result definitions locals roots context w failed body
   other -> case context of
-    ValueTail self classes types _ _ -> case self-loop-call-args self classes (list-length types) w term of
+    ValueTail self classes types _ _ -> case self-loop-call-args self classes (length-nat types) w term of
       Some args -> case tail-operands definitions locals roots [] w args of
         (evaluated, values, remaining) -> advance-value-loop types values remaining evaluated
       None -> tail-return-ctx definitions locals roots context w failed term
@@ -1099,10 +1101,10 @@ tail-result definitions locals roots context w failed input = let term = remove-
             let callee = case loop of Some (sym, _) -> sym; None -> "" in
             transfer-tail-prefix definitions locals roots [] arity w callee [] args loop mask
           None -> tail-return-ctx definitions locals roots context w failed term)
-tail-return: List CoreDefinition -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
+tail-return: list/List CoreDefinition -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
 tail-return definitions locals roots w failed body = case (worker-result (expr-hooks ())) definitions locals roots w failed body of
   (done, word) -> insn2 done "  ret i64 " word
-tail-return-ctx: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> String -> CoreTerm -> Writer
+tail-return-ctx: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> CoreTerm -> Writer
 tail-return-ctx definitions locals roots context w failed body = case (worker-result (expr-hooks ())) definitions locals roots w failed body of
   (done, word) -> finish-result context done word
 
@@ -1116,7 +1118,7 @@ finish-result context w value = case context of
 -- Tail Recursion Modulo Cons (TRMC; Bour, Bas, Scherer POPL 2023;
 -- Leijen & Lorenzen ICFP 2023)
 -- ---------------------------------------------------------------------------
-emit-trmc-reset-reuse: List CoreDefinition -> List Local -> List Local -> String -> List Nat -> Nat -> Option (String, String) -> List Bool -> String -> String -> Writer -> UType -> String -> String -> Bool -> Nat -> BlockShape -> List (Option Nat, UType, String) -> String -> CoreTerm -> Writer
+emit-trmc-reset-reuse: list/List CoreDefinition -> list/List Local -> list/List Local -> String -> list/List Nat -> Nat -> Option (String, String) -> list/List Bool -> String -> String -> Writer -> UType -> String -> String -> Bool -> Nat -> BlockShape -> list/List (Option Nat, UType, String) -> String -> CoreTerm -> Writer
 emit-trmc-reset-reuse definitions locals roots self-name self-classes arity loop mask root-slot hole-slot w ty value pointer is-uniq old-arity old-desc fvals missed body =
   case reset-partition-fields body fvals of
     (used-locals, unused-fields) ->
@@ -1139,7 +1141,7 @@ emit-trmc-reset-reuse definitions locals roots self-name self-classes arity loop
             joined = (insn-parts (line-label after-shared join-l) ["  ", tok, " = phi i64 [ ", value, ", %", uniq-l, " ], [ 0, %", shared-l, " ]"])
             next-ctx = TrmcTail self-name self-classes arity loop mask root-slot hole-slot (Some (tok, False, old-arity, old-desc, fvals))
         in tail-result definitions next-locals next-roots next-ctx joined missed body
-tail-sink-trmc-branch: List CoreDefinition -> List Local -> List (Option Nat, UType, Nat) -> List Local -> TailContext -> Writer -> UType -> String -> String -> Nat -> BlockShape -> List (Option Nat, UType, String) -> String -> CoreTerm -> Writer
+tail-sink-trmc-branch: list/List CoreDefinition -> list/List Local -> list/List (Option Nat, UType, Nat) -> list/List Local -> TailContext -> Writer -> UType -> String -> String -> Nat -> BlockShape -> list/List (Option Nat, UType, String) -> String -> CoreTerm -> Writer
 tail-sink-trmc-branch definitions locals flat roots context w ty value pointer old-arity old-desc fvals missed branch =
   case context of
     TrmcTail self-name self-classes arity loop mask root-slot hole-slot None ->
@@ -1156,7 +1158,7 @@ tail-sink-trmc-branch definitions locals flat roots context w ty value pointer o
         (case expression definitions ((fvals-as-borrowed fvals) <> locals) w branch of
           (done, res) -> tail-finish-ret context (count-op False ty value (drop-locals roots done)) res)
     other -> line (refuse w (Span 0 0 1 1) "tail-sink-trmc-branch outside TRMC tail context") "  unreachable"
-tail-sink-trmc-case-rows: Option String -> List CoreDefinition -> List Local -> List (Option Nat, UType, Nat) -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> UType -> String -> String -> Nat -> BlockShape -> List (Option Nat, UType, String) -> String -> CoreTerm -> Writer
+tail-sink-trmc-case-rows: Option String -> list/List CoreDefinition -> list/List Local -> list/List (Option Nat, UType, Nat) -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> UType -> String -> String -> Nat -> BlockShape -> list/List (Option Nat, UType, String) -> String -> CoreTerm -> Writer
 tail-sink-trmc-case-rows hoisted definitions locals flat roots context w sty sval sowned ty value pointer old-arity old-desc fvals missed alternatives = case alternatives of
   CAlternativesEnd end -> line w "  unreachable"
   CAlternative sp pattern body rest ->
@@ -1170,7 +1172,7 @@ tail-sink-trmc-case-rows hoisted definitions locals flat roots context w sty sva
         in tail-sink-trmc-case-rows hoisted definitions locals flat roots context (line-label done failed) sty sval sowned ty value pointer old-arity old-desc fvals missed rest
   other -> line (refuse w (Span 0 0 1 1) "malformed case alternative spine") "  unreachable"
 #[diverges]
-tail-sink-trmc-arm: List CoreDefinition -> List Local -> List (Option Nat, UType, Nat) -> List Local -> TailContext -> Writer -> UType -> String -> String -> Nat -> BlockShape -> List (Option Nat, UType, String) -> String -> CoreTerm -> Writer
+tail-sink-trmc-arm: list/List CoreDefinition -> list/List Local -> list/List (Option Nat, UType, Nat) -> list/List Local -> TailContext -> Writer -> UType -> String -> String -> Nat -> BlockShape -> list/List (Option Nat, UType, String) -> String -> CoreTerm -> Writer
 tail-sink-trmc-arm definitions locals flat roots context w ty value pointer old-arity old-desc fvals missed term = case term of
   CProved sp rty ev body -> tail-sink-trmc-arm definitions locals flat roots context w ty value pointer old-arity old-desc fvals missed body
   CRefine sp rty ev body -> tail-sink-trmc-arm definitions locals flat roots context w ty value pointer old-arity old-desc fvals missed body
@@ -1208,7 +1210,7 @@ tail-sink-trmc-arm definitions locals flat roots context w ty value pointer old-
     None ->
       (case expression definitions ((fvals-as-borrowed fvals) <> locals) w term of
         (done, res) -> tail-finish-ret context (count-op False ty value (drop-locals roots done)) res))
-try-tail-trmc-reset-reuse: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> String -> Bool -> CorePattern -> CoreTerm -> String -> Option Writer
+try-tail-trmc-reset-reuse: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> String -> Bool -> CorePattern -> CoreTerm -> String -> Option Writer
 try-tail-trmc-reset-reuse definitions locals roots context w ty value pointer drop-scrut pattern body missed =
   if not drop-scrut || not ((writer-program w).reclaim) || row-guarded body then None
   else case context of
@@ -1217,10 +1219,10 @@ try-tail-trmc-reset-reuse definitions locals roots context w ty value pointer dr
         CPConstructor sp aty cname actuals sc fields ->
           (case flat-pattern-fields fields 0 of
             Some flat ->
-              let old-arity = list-length flat in
+              let old-arity = length-nat flat in
               if old-arity == 0 then None
               else (case constructor cname (writer-program w) of
-                Some (owner, tag, c) | list-length (core-constructor-fields c) == old-arity ->
+                Some (owner, tag, c) | length-nat (core-constructor-fields c) == old-arity ->
                   (case data-declaration owner (writer-program w) of
                     Some d -> (case core-data-layout d of
                       UniformData -> (case source-scheme-classes (w.context) (scheme-params (c.constructor-scheme)) actuals of
@@ -1248,7 +1250,7 @@ try-tail-trmc-reset-reuse definitions locals roots context w ty value pointer dr
             None -> None)
         other -> None)
     other -> None
-trmc-eval-fields: List CoreDefinition -> List Local -> List Local -> Writer -> Nat -> Nat -> List CoreTerm -> List CoreTerm -> (Writer, List String, List Local)
+trmc-eval-fields: list/List CoreDefinition -> list/List Local -> list/List Local -> Writer -> Nat -> Nat -> list/List CoreTerm -> list/List CoreTerm -> (Writer, list/List String, list/List Local)
 trmc-eval-fields definitions locals roots w idx hole-idx args next-args = case args of
   [] -> (w, [], roots)
   first : rest ->
@@ -1274,13 +1276,13 @@ trmc-eval-fields definitions locals roots w idx hole-idx args next-args = case a
           case expression definitions locals w first of
             (w1, val) -> case trmc-eval-fields definitions locals roots w1 (idx + 1) hole-idx rest next-args of
               (done, more, rem2) -> (done, val : more, rem2)
-trmc-emit-reuse-or-alloc: Writer -> CoreData -> List Nat -> Nat -> List (String, String) -> Option (String, Bool, Nat, BlockShape, List (Option Nat, UType, String)) -> (Writer, String)
+trmc-emit-reuse-or-alloc: Writer -> CoreData -> list/List Nat -> Nat -> list/List (String, String) -> Option (String, Bool, Nat, BlockShape, list/List (Option Nat, UType, String)) -> (Writer, String)
 trmc-emit-reuse-or-alloc w d classes tag words reuse-tok =
   case request-data (Span 0 0 1 1) d classes w of
     (planned, descriptor) ->
       let desc = data-descriptor descriptor tag in
       case reuse-tok of
-        Some (tok, is-uniq, old-arity, old-desc, old-fvals) | old-arity == list-length words && not (description-escaped desc) ->
+        Some (tok, is-uniq, old-arity, old-desc, old-fvals) | old-arity == length-nat words && not (description-escaped desc) ->
           if is-uniq then
             let (w1, rptr) = fresh planned "%rptr" in
             let w2 = insn5 w1 "  " rptr " = inttoptr i64 " tok " to ptr"
@@ -1302,7 +1304,7 @@ trmc-emit-reuse-or-alloc w d classes tag words reuse-tok =
                 let (done, out-v) = fresh merged "%v" in
                 (insn-parts done ["  ", out-v, " = phi i64 [ ", tok, ", %", hit-l, " ], [ ", fresh-val, ", %", miss-l, " ]"], out-v))
         other -> allocate-typed planned desc words
-emit-tail-trmc-step: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> TrmcStep -> Writer
+emit-tail-trmc-step: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> TrmcStep -> Writer
 emit-tail-trmc-step definitions locals roots context w step = case context of
   TrmcTail self-name self-classes arity loop mask root-slot hole-slot reuse-tok ->
     case trmc-eval-fields definitions locals roots w 0 (step.trmc-hole-idx) (step.trmc-cargs) (step.trmc-next-args) of
@@ -1332,7 +1334,7 @@ emit-tail-trmc-step definitions locals roots context w step = case context of
                 let back = if metadata == "" then "  br label %self.loop" else "  br label %self.loop, !llvm.loop " <> metadata in
                 line stored back
   other -> refuse w (Span 0 0 1 1) "TRMC step outside TRMC tail context"
-trmc-loop-worker: List CoreDefinition -> CoreDefinition -> List Nat -> List Local -> List Local -> List UType -> Nat -> Bool -> Writer -> Writer
+trmc-loop-worker: list/List CoreDefinition -> CoreDefinition -> list/List Nat -> list/List Local -> list/List Local -> list/List UType -> Nat -> Bool -> Writer -> Writer
 trmc-loop-worker definitions d classes prefix roots types arity in-tail-group w =
   let name = specialized-name (d.name) classes in
   let worker-sym = if in-tail-group then tail-worker-name name else cat [name, "#trmc"] in
@@ -1342,7 +1344,7 @@ trmc-loop-worker definitions d classes prefix roots types arity in-tail-group w 
       other -> (w, "")) in
   let isa-mask = def-isa-mask (writer-program prepared) definitions d
       params = value-parameters arity 0
-      init-params = map (\word -> word <> ".initial") params
+      init-params = list/map (\word -> word <> ".initial") params
   in if isa-mask /= 0 then
     let hw-name = cat [name, "$mv_hw_", nat-to-string isa-mask] in
     let base-name = cat [name, "$mv_base"] in
@@ -1380,7 +1382,7 @@ trmc-loop-worker definitions d classes prefix roots types arity in-tail-group w 
             started = line (line wrapped (cat ["define private i64 ", symbol worker-sym, "(", join (argument-words init-params), ")", llvm-hint wrapped (d.name), worker-open wrapped])) "entry:"
             looped = load-loop-arguments params (line (line (allocate-trmc-slots (allocate-loop-arguments params started)) "  br label %self.loop") "self.loop:")
         in line (global-tail-clauses definitions (LoopMarker : prefix) roots 0 (TrmcTail (d.name) classes arity (Some (worker-sym, metadata)) [] "%trmc.root" "%trmc.hole" None) (d.clauses) looped) "}"
-trmc-loop-worker-borrowed: List CoreDefinition -> CoreDefinition -> List Nat -> List Local -> List Local -> List UType -> Nat -> List Bool -> Writer -> Writer
+trmc-loop-worker-borrowed: list/List CoreDefinition -> CoreDefinition -> list/List Nat -> list/List Local -> list/List Local -> list/List UType -> Nat -> list/List Bool -> Writer -> Writer
 trmc-loop-worker-borrowed definitions d classes prefix roots types arity mask w =
   let bname = cat [specialized-name (d.name) classes, "#b"] in
   let (prepared, metadata) = (case function-hints (writer-program w) (d.name) of
@@ -1389,7 +1391,7 @@ trmc-loop-worker-borrowed definitions d classes prefix roots types arity mask w 
       other -> (w, "")) in
   let isa-mask = def-isa-mask (writer-program prepared) definitions d
       params = value-parameters arity 0
-      init-params = map (\word -> word <> ".initial") params
+      init-params = list/map (\word -> word <> ".initial") params
   in if isa-mask /= 0 then
     let hw-name = cat [bname, "$mv_hw_", nat-to-string isa-mask] in
     let base-name = cat [bname, "$mv_base"] in
@@ -1418,7 +1420,7 @@ trmc-loop-worker-borrowed definitions d classes prefix roots types arity mask w 
     let started = line (line prepared (cat ["define private fastcc i64 ", symbol bname, "(", join (argument-words init-params), ")", llvm-hint prepared (d.name), worker-open prepared])) "entry:"
         looped = load-loop-arguments params (line (line (allocate-trmc-slots (allocate-loop-arguments params started)) "  br label %self.loop") "self.loop:")
     in line (global-tail-clauses definitions (LoopMarker : prefix) roots 0 (TrmcTail (d.name) classes arity (Some (bname, metadata)) mask "%trmc.root" "%trmc.hole" None) (d.clauses) looped) "}"
-tail-binding: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> String -> Local -> UType -> String -> CoreTerm -> Writer
+tail-binding: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> Local -> UType -> String -> CoreTerm -> Writer
 tail-binding definitions locals roots context w failed bound ty word body =
   let scoped = bound : locals in
   let owned = (Discard ty word) : roots in
@@ -1429,7 +1431,7 @@ tail-binding definitions locals roots context w failed bound ty word body =
     let emitted = tail-result definitions scoped owned context one cleanup body
         released = count-op False ty word (line-label emitted cleanup)
     in insn2 released "  br label %" failed
-tail-emit-default: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> Option (CorePattern, CoreTerm) -> Writer
+tail-emit-default: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> Option (CorePattern, CoreTerm) -> Writer
 tail-emit-default definitions locals roots context w ty value drop-scrut fallback def-opt =
   let entered = line-label w fallback in
   case def-opt of
@@ -1441,7 +1443,7 @@ tail-emit-default definitions locals roots context w ty value drop-scrut fallbac
           let owned = if drop-scrut then (Discard ty value) : roots else roots
               done = tail-result definitions (bindings <> locals) owned context matched missed rebuilt
           in line (line-label done missed) "  unreachable"
-tail-emit-tag-group-rows: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> List (CorePattern, CoreTerm) -> Writer
+tail-emit-tag-group-rows: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> list/List (CorePattern, CoreTerm) -> Writer
 tail-emit-tag-group-rows definitions locals roots context w ty value drop-scrut tag-reg fallback items = case items of
   [] -> insn2 w "  br label %" fallback
   (pat, body) : rest ->
@@ -1453,14 +1455,14 @@ tail-emit-tag-group-rows definitions locals roots context w ty value drop-scrut 
         in case rest of
           [] -> done
           _ : _ -> tail-emit-tag-group-rows definitions locals roots context (line-label done failed) ty value drop-scrut tag-reg fallback rest
-tail-emit-tag-groups: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> String -> Nat -> List (Nat, List (CorePattern, CoreTerm)) -> Writer
+tail-emit-tag-groups: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> String -> Nat -> list/List (Nat, list/List (CorePattern, CoreTerm)) -> Writer
 tail-emit-tag-groups definitions locals roots context w ty value drop-scrut tag-reg fallback base idx groups = case groups of
   [] -> w
   (_, items) : rest ->
     let entered = line w (cat [base, ".", nat-to-string idx, ":"])
         done = tail-emit-tag-group-rows definitions locals roots context entered ty value drop-scrut tag-reg fallback items
     in tail-emit-tag-groups definitions locals roots context done ty value drop-scrut tag-reg fallback base (idx + 1) rest
-tail-grouped-switch: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> List (Nat, List (CorePattern, CoreTerm)) -> Option (CorePattern, CoreTerm) -> Writer
+tail-grouped-switch: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> list/List (Nat, list/List (CorePattern, CoreTerm)) -> Option (CorePattern, CoreTerm) -> Writer
 tail-grouped-switch definitions locals roots context w ty value drop-scrut base groups def-opt =
   let (w1, fallback) = fresh w "tailgrpdef" in
   case constructor-tag-for w1 ty value of
@@ -1469,7 +1471,7 @@ tail-grouped-switch definitions locals roots context w ty value drop-scrut base 
           w3 = insn-parts w2 ["  switch i64 ", tag-reg, ", label %", fallback, " [", entries, "\n]"]
           w4 = tail-emit-tag-groups definitions locals roots context w3 ty value drop-scrut tag-reg fallback base 0 groups
       in tail-emit-default definitions locals roots context w4 ty value drop-scrut fallback def-opt
-tail-emit-str-bucket-items: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> Nat -> Bool -> String -> List (String, CoreTerm) -> Writer
+tail-emit-str-bucket-items: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> Nat -> Bool -> String -> list/List (String, CoreTerm) -> Writer
 tail-emit-str-bucket-items definitions locals roots context w ty value drop-scrut dptr len exact fallback items = case items of
   [] -> insn2 w "  br label %" fallback
   (text, body) : rest ->
@@ -1484,14 +1486,14 @@ tail-emit-str-bucket-items definitions locals roots context w ty value drop-scru
     in case rest of
       [] -> done
       _ : _ -> tail-emit-str-bucket-items definitions locals roots context (line-label done failed) ty value drop-scrut dptr len exact fallback rest
-tail-emit-str-byte-subbuckets: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> Nat -> Bool -> String -> String -> Nat -> List (Nat, List (String, CoreTerm)) -> Writer
+tail-emit-str-byte-subbuckets: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> Nat -> Bool -> String -> String -> Nat -> list/List (Nat, list/List (String, CoreTerm)) -> Writer
 tail-emit-str-byte-subbuckets definitions locals roots context w ty value drop-scrut dptr len exact fallback prefix idx subbuckets = case subbuckets of
   [] -> w
   (_, items) : rest ->
     let entered = line w (cat [prefix, ".", nat-to-string idx, ":"])
         done = tail-emit-str-bucket-items definitions locals roots context entered ty value drop-scrut dptr len exact fallback items
     in tail-emit-str-byte-subbuckets definitions locals roots context done ty value drop-scrut dptr len exact fallback prefix (idx + 1) rest
-tail-emit-str-len-buckets: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> String -> Nat -> List (Nat, List (String, CoreTerm)) -> Writer
+tail-emit-str-len-buckets: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> String -> Nat -> list/List (Nat, list/List (String, CoreTerm)) -> Writer
 tail-emit-str-len-buckets definitions locals roots context w ty value drop-scrut bytes-reg fallback base idx buckets = case buckets of
   [] -> w
   (len, items) : rest ->
@@ -1506,7 +1508,7 @@ tail-emit-str-len-buckets definitions locals roots context w ty value drop-scrut
                 let w3 = insn5 w2 "  " dptr " = inttoptr i64 " dptr-i64 " to ptr" in
                 if len == 1 || list-at-least-two items then
                   let limit = if len > 32 then 32 else len in
-                  let (best-pos, best-distinct) = if len == 1 then (0, list-length items) else best-discriminating-pos 0 limit 0 0 items in
+                  let (best-pos, best-distinct) = if len == 1 then (0, length-nat items) else best-discriminating-pos 0 limit 0 0 items in
                   if len == 1 || best-distinct >= 2 then
                     let subbuckets = group-strings-by-byte best-pos items [] in
                     let sub-prefix = cat [base, ".", nat-to-string idx, ".b"] in
@@ -1522,7 +1524,7 @@ tail-emit-str-len-buckets definitions locals roots context w ty value drop-scrut
                 else
                   tail-emit-str-bucket-items definitions locals roots context w3 ty value drop-scrut dptr len False fallback items) in
     tail-emit-str-len-buckets definitions locals roots context done ty value drop-scrut bytes-reg fallback base (idx + 1) rest
-tail-string-switch: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> List (String, CoreTerm) -> Option (CorePattern, CoreTerm) -> Writer
+tail-string-switch: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> list/List (String, CoreTerm) -> Option (CorePattern, CoreTerm) -> Writer
 tail-string-switch definitions locals roots context w ty value drop-scrut base items def-opt =
   let buckets = group-strings-by-len items [] in
   let (w1, fallback) = fresh w "tailstrdef" in
@@ -1533,7 +1535,7 @@ tail-string-switch definitions locals roots context w ty value drop-scrut base i
             w4 = insn-parts w3 ["  switch i64 ", len-reg, ", label %", fallback, " [", entries, "\n]"]
             w5 = tail-emit-str-len-buckets definitions locals roots context w4 ty value drop-scrut bytes-reg fallback base 0 buckets
         in tail-emit-default definitions locals roots context w5 ty value drop-scrut fallback def-opt
-try-tail-single-arm: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> String -> UType -> String -> Bool -> CoreTerm -> Option Writer
+try-tail-single-arm: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> UType -> String -> Bool -> CoreTerm -> Option Writer
 try-tail-single-arm definitions locals roots context w failed ty value drop-scrut alternatives = case alternatives of
   CAlternative _ pat body (CAlternativesEnd _) | not (row-guarded body) ->
     let owned = if drop-scrut then (Discard ty value) : roots else roots in
@@ -1551,7 +1553,7 @@ try-tail-single-arm definitions locals roots context w failed ty value drop-scru
               (bound, bindings) -> Some (tail-result definitions (bindings <> locals) owned context bound failed body)
         None -> None
   other -> None
-tail-rows: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> String -> UType -> String -> Bool -> CoreTerm -> Writer
+tail-rows: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> UType -> String -> Bool -> CoreTerm -> Writer
 tail-rows definitions locals roots context w failed ty value drop-scrut alternatives =
   if is-value-type (w.context) ty || wide-type (w.context) ty then
     tail-chain-input (WordInput None ty value drop-scrut) definitions locals roots context w alternatives
@@ -1561,7 +1563,7 @@ tail-rows definitions locals roots context w failed ty value drop-scrut alternat
         let next-roots = if drop-scrut then (Discard ty value) : roots else roots in
         tail-rows-inner definitions locals next-roots context wf failed ty eff False alternatives
   else tail-rows-inner definitions locals roots context w failed ty value drop-scrut alternatives
-tail-rows-inner: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> String -> UType -> String -> Bool -> CoreTerm -> Writer
+tail-rows-inner: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> UType -> String -> Bool -> CoreTerm -> Writer
 tail-rows-inner definitions locals roots context w failed ty value drop-scrut alternatives =
   case try-tail-single-arm definitions locals roots context w failed ty value drop-scrut alternatives of
     Some elided -> elided
@@ -1573,24 +1575,24 @@ tail-rows-inner definitions locals roots context w failed ty value drop-scrut al
         ChainDispatch ->
           if is-string-type (shared-pattern-carrier ty) then
             (case collect-string-arms alternatives [] of
-              Some (items, def-opt) | list-length items >= 3 -> tail-string-switch definitions locals roots context one ty value drop-scrut base items def-opt
+              Some (items, def-opt) | length-nat items >= 3 -> tail-string-switch definitions locals roots context one ty value drop-scrut base items def-opt
               other -> tail-chain definitions locals roots context one ty value drop-scrut alternatives)
           else
             (case try-tail-dtree definitions locals roots context one (WordInput None ty value drop-scrut) alternatives of
               Some compiled -> compiled
               None ->
                 case collect-tag-groups one alternatives [] of
-                  Some (groups, def-opt) | list-length groups >= 3 -> tail-grouped-switch definitions locals roots context one ty value drop-scrut base groups def-opt
+                  Some (groups, def-opt) | length-nat groups >= 3 -> tail-grouped-switch definitions locals roots context one ty value drop-scrut base groups def-opt
                   other -> tail-chain definitions locals roots context one ty value drop-scrut alternatives)
 -- The tail case dispatches once too: an arm returns from its own block, so
 -- an unmatched tag reaches the default arm, or no continuation at all.
-tail-switch: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> Bool -> String -> String -> CoreTerm -> Writer
+tail-switch: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> Bool -> String -> String -> CoreTerm -> Writer
 tail-switch definitions locals roots context w ty value drop-scrut header base entries alternatives =
   let (one, missed) = fresh w "tailmiss" in
   if header then (case constructor-tag-for w ty value of
     (loaded, tag) -> tail-switch-arms definitions locals roots context (insn-parts loaded ["  switch i64 ", tag, ", label %", missed, " [", entries, "\n]"]) ty value drop-scrut base missed alternatives 0 False)
   else tail-switch-arms definitions locals roots context (insn-parts w ["  switch i64 ", value, ", label %", missed, " [", entries, "\n]"]) ty value drop-scrut base missed alternatives 0 False
-tail-switch-arms: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> CoreTerm -> Nat -> Bool -> Writer
+tail-switch-arms: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> CoreTerm -> Nat -> Bool -> Writer
 tail-switch-arms definitions locals roots context w ty value drop-scrut base missed alternatives index defaulted = case alternatives of
   CAlternativesEnd sp -> if defaulted then w
     else line (line-label w missed) "  unreachable"
@@ -1602,12 +1604,12 @@ tail-switch-arms definitions locals roots context w ty value drop-scrut base mis
       WordArm tag -> tail-switch-word definitions locals roots context w ty value drop-scrut base missed body rest index
       NoArm -> line (refuse w sp "case alternative disagrees with the dispatch it was chosen for") "  unreachable"
   other -> line (refuse w (Span 0 0 1 1) "malformed case alternative spine") "  unreachable"
-tail-switch-default: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> CoreTerm -> CoreTerm -> Writer
+tail-switch-default: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> CoreTerm -> CoreTerm -> Writer
 tail-switch-default definitions locals roots context w ty value drop-scrut base missed body rest =
   let owned = if drop-scrut then (Discard ty value) : roots else roots in
   tail-switch-arms definitions locals roots context
     (tail-result definitions locals owned context (line-label w missed) missed body) ty value drop-scrut base missed rest 0 True
-tail-switch-tag: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> CorePattern -> CoreTerm -> CoreTerm -> Nat -> Writer
+tail-switch-tag: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> CorePattern -> CoreTerm -> CoreTerm -> Nat -> Writer
 tail-switch-tag definitions locals roots context w ty value drop-scrut base missed pattern body rest index = case pattern of
   CPConstructor sp aty name actuals sc fields ->
     let entry = line w (cat [base, ".", nat-to-string index, ":"]) in
@@ -1624,12 +1626,12 @@ tail-switch-tag definitions locals roots context w ty value drop-scrut base miss
           (bound, bindings) -> let owned = if drop-scrut then (Discard ty value) : roots else roots in
             tail-switch-arms definitions locals roots context (tail-result definitions (bindings <> locals) owned context bound missed body) ty value drop-scrut base missed rest (index + 1) False
   other -> line (refuse w (Span 0 0 1 1) "dispatched arm is not a constructor pattern") "  unreachable"
-tail-switch-word: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> CoreTerm -> CoreTerm -> Nat -> Writer
+tail-switch-word: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> String -> CoreTerm -> CoreTerm -> Nat -> Writer
 tail-switch-word definitions locals roots context w ty value drop-scrut base missed body rest index =
   let owned = if drop-scrut then (Discard ty value) : roots else roots in
   tail-switch-arms definitions locals roots context
     (tail-result definitions locals owned context (line w (cat [base, ".", nat-to-string index, ":"])) missed body) ty value drop-scrut base missed rest (index + 1) False
-try-tail-dtree: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> CaseInput -> CoreTerm -> Option Writer
+try-tail-dtree: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> CaseInput -> CoreTerm -> Option Writer
 try-tail-dtree definitions locals roots context w input alternatives =
   case case-dtree-roots input alternatives of
     None -> None
@@ -1639,7 +1641,7 @@ try-tail-dtree definitions locals roots context w input alternatives =
             tail-result definitions arm-ls owned context w0 fail-lbl body
       in dtree-compile-tail eval-tail locals w hoisted-tag dt-roots locals alternatives
 
-tail-chain: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> CoreTerm -> Writer
+tail-chain: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> UType -> String -> Bool -> CoreTerm -> Writer
 tail-chain definitions locals roots context w ty value drop-scrut alternatives =
   case try-tail-dtree definitions locals roots context w (WordInput None ty value drop-scrut) alternatives of
     Some compiled -> compiled
@@ -1650,13 +1652,13 @@ tail-chain definitions locals roots context w ty value drop-scrut alternatives =
             else (w, None) in
       tail-chain-input-linear (WordInput hoisted ty value drop-scrut) definitions locals roots context ready-w alternatives
 
-tail-chain-input: CaseInput -> List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> CoreTerm -> Writer
+tail-chain-input: CaseInput -> list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> CoreTerm -> Writer
 tail-chain-input input definitions locals roots context w alternatives =
   case try-tail-dtree definitions locals roots context w input alternatives of
     Some compiled -> compiled
     None -> tail-chain-input-linear input definitions locals roots context w alternatives
 
-tail-chain-input-linear: CaseInput -> List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> CoreTerm -> Writer
+tail-chain-input-linear: CaseInput -> list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> CoreTerm -> Writer
 tail-chain-input-linear input definitions locals roots context w alternatives = case alternatives of
   CAlternativesEnd end -> line w "  unreachable"
   CAlternative sp pattern body rest ->
@@ -1670,7 +1672,7 @@ tail-chain-input-linear input definitions locals roots context w alternatives = 
 
 -- The back edge stores all evaluated arguments after releasing the old
 -- frame's roots. Entry allocas are promotable to SSA loop phis by LLVM.
-global-tail-clauses: List CoreDefinition -> List Local -> List Local -> Nat -> TailContext -> List CoreClause -> Writer -> Writer
+global-tail-clauses: list/List CoreDefinition -> list/List Local -> list/List Local -> Nat -> TailContext -> list/List CoreClause -> Writer -> Writer
 global-tail-clauses definitions prefix roots offset context clauses w =
   let eval-tail = \arm-ls w0 fail-lbl body ->
         tail-result definitions arm-ls roots context w0 fail-lbl body
@@ -1678,7 +1680,7 @@ global-tail-clauses definitions prefix roots offset context clauses w =
     Some compiled -> compiled
     None -> global-tail-clauses-linear definitions prefix roots offset context clauses w
 
-global-tail-clauses-linear: List CoreDefinition -> List Local -> List Local -> Nat -> TailContext -> List CoreClause -> Writer -> Writer
+global-tail-clauses-linear: list/List CoreDefinition -> list/List Local -> list/List Local -> Nat -> TailContext -> list/List CoreClause -> Writer -> Writer
 global-tail-clauses-linear definitions prefix roots offset context clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
@@ -1687,12 +1689,12 @@ global-tail-clauses-linear definitions prefix roots offset context clauses w = c
       (matched, bindings, rebuilt) ->
         let returned = tail-result definitions (bindings <> prefix) roots context matched failed rebuilt in
         global-tail-clauses-linear definitions prefix roots offset context rest (line-label returned failed)
-global-tail-worker: List CoreDefinition -> CoreDefinition -> List Nat -> List Local -> List Local -> Writer -> Nat -> Nat -> Nat -> Writer
+global-tail-worker: list/List CoreDefinition -> CoreDefinition -> list/List Nat -> list/List Local -> list/List Local -> Writer -> Nat -> Nat -> Nat -> Writer
 global-tail-worker definitions d classes prefix roots w group width arity =
-  let offset = list-length (runtime-givens w d) in
+  let offset = length-nat (runtime-givens w d) in
   let name = specialized-name (d.name) classes in
   let self = d.name in
-  let arities = hash-map-insert self (offset + arity) hash-map-empty in
+  let arities = hash-map/insert self (offset + arity) hash-map/empty in
   let self-loop = exposed-worker self (source-tail-clauses arities (d.clauses)) in
   let (prepared, loop) = (if not self-loop then (w, None) else
     case function-hints (writer-program w) (d.name) of
@@ -1705,7 +1707,7 @@ global-tail-worker definitions d classes prefix roots w group width arity =
     let base-name = cat [name, "$mv_base"] in
     let ms = nat-to-string isa-mask in
     let widened = value-parameters width 0 in
-    let init-params = map (\word -> word <> ".initial") widened in
+    let init-params = list/map (\word -> word <> ".initial") widened in
     let md = case loop of Some (ln, metadata) -> metadata; None -> "" in
     let disp-head = line (line prepared (cat ["define ", worker-linkage prepared name, "i64 ", symbol name, "(", join (argument-words widened), ")", worker-open prepared])) "entry:" in
     let checked = emit-lines disp-head [
@@ -1743,13 +1745,13 @@ global-tail-worker definitions d classes prefix roots w group width arity =
 
 -- | Build parameter roots omitting Discard entries for borrowed parameters (`True`).
 #[diverges]
-source-tail-edges: HashMap String Nat -> CoreTerm -> List String -> List String
+source-tail-edges: HashMap String Nat -> CoreTerm -> list/List String -> list/List String
 source-tail-edges arities term next = case term of
   CIf sp ty test yes no -> source-tail-edges arities yes (source-tail-edges arities no next)
   CCase sp ty input alternatives -> source-tail-alternatives arities alternatives next
   CGuard sp ty test body -> source-tail-edges arities body next
   CLet sp ty id name sc value body -> case scoped-partial-name term of
-    Some callee -> (case hash-map-lookup callee arities of
+    Some callee -> (case hash-map/lookup callee arities of
       Some arity -> (case fuse-scoped-arity arity term of
         Some fused -> source-tail-edges arities fused next
         None -> source-tail-edges arities body next)
@@ -1765,15 +1767,15 @@ source-tail-edges arities term next = case term of
   CDischarge sp ty evidence _ body -> source-tail-edges arities body next
   other -> case head term of
     CUse sp ty (GlobalSymbol name) role actuals | role /= "foreign" -> source-tail-edge arities name 0 (arguments term []) next
-    CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> source-tail-edge arities name (list-length evidence) (arguments term []) next
+    CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> source-tail-edge arities name (length-nat evidence) (arguments term []) next
     other -> next
 
 -- | Count the evidence prefix in a direct source call's uniform tail prototype.
-source-tail-alternatives: HashMap String Nat -> CoreTerm -> List String -> List String
+source-tail-alternatives: HashMap String Nat -> CoreTerm -> list/List String -> list/List String
 source-tail-alternatives arities alternatives next = case alternatives of
   CAlternative sp pattern body rest -> source-tail-edges arities body (source-tail-alternatives arities rest next)
   other -> next
-source-tail-clauses: HashMap String Nat -> List CoreClause -> List String
+source-tail-clauses: HashMap String Nat -> list/List CoreClause -> list/List String
 source-tail-clauses arities clauses = case clauses of
   [] -> []
   (CoreClause sp patterns body) : rest -> source-tail-edges arities body (source-tail-clauses arities rest)

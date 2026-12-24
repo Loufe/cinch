@@ -4,26 +4,27 @@
 -- configurable property and function-equivalence checkers returning explicit
 -- counterexamples on failure.
 
+import data/nat as nat
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/char
 import data/float
 import data/int
 import data/list
 import data/machine
-import data/nat
-import data/option
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
 import data/rand
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 
 export Arbitrary, arbitrary
-export QuickConfig (..), default-quick-config, quick-config-max-count, quick-config-max-size, quick-config-seed
-export QuickFailure (..), quick-failure-count, quick-failure-input, quick-failure-reason
-export QuickEqualFailure (..), quick-equal-count, quick-equal-input, quick-equal-left, quick-equal-right
-export quick-check, quick-check-with, quick-check2, quick-check2-with, quick-check3, quick-check3-with
-export quick-check-equal, quick-check-equal-with
+export Config (..), default-config, config-max-count, config-max-size, config-seed
+export Failure (..), failure-count, failure-input, failure-reason
+export EqualFailure (..), equal-count, equal-input, equal-left, equal-right
+export check, check-with, check2, check2-with, check3, check3-with
+export check-equal, check-equal-with
 
 -- | Generator of arbitrary test values driven by an explicit PCG state and a size hint.
 signature Arbitrary a
@@ -31,72 +32,72 @@ signature Arbitrary a
   arbitrary: Pcg -> U64 -> (a, Pcg)
 
 -- | Configuration controlling trial count, compound-value size bound, and initial PRNG seed.
-data QuickConfig
+data Config
   -- | Maximum number of trials, compound size hint, and initial PCG state.
-  | QuickConfig: U64 -> U64 -> Pcg -> QuickConfig
+  | Config: U64 -> U64 -> Pcg -> Config
 
 -- | Default configuration: 100 trials, size bound 50, deterministic PCG seed (1, 2).
-default-quick-config: QuickConfig
-default-quick-config = QuickConfig 100 50 (pcg-new 1 2)
+default-config: Config
+default-config = Config 100 50 (pcg-new 1 2)
 
 -- | Read the configured maximum number of trials.
-quick-config-max-count: QuickConfig -> U64
-quick-config-max-count cfg = case cfg of QuickConfig n _ _ -> n
+config-max-count: Config -> U64
+config-max-count cfg = case cfg of Config n _ _ -> n
 
 -- | Read the configured compound-value size hint.
-quick-config-max-size: QuickConfig -> U64
-quick-config-max-size cfg = case cfg of QuickConfig _ s _ -> s
+config-max-size: Config -> U64
+config-max-size cfg = case cfg of Config _ s _ -> s
 
 -- | Read the initial PCG seed stored in the configuration.
-quick-config-seed: QuickConfig -> Pcg
-quick-config-seed cfg = case cfg of QuickConfig _ _ g -> g
+config-seed: Config -> Pcg
+config-seed cfg = case cfg of Config _ _ g -> g
 
 -- | Counterexample reported when a property returns False.
-data QuickFailure a
+data Failure a
   -- | One-based failing trial count, counterexample input, and diagnostic reason.
-  | QuickFailure: U64 -> a -> String -> QuickFailure a
+  | Failure: U64 -> a -> String -> Failure a
 
 -- | Return the one-based trial index on which the property failed.
-quick-failure-count: forall a. QuickFailure a -> U64
-quick-failure-count f = case f of QuickFailure c _ _ -> c
+failure-count: forall a. Failure a -> U64
+failure-count f = case f of Failure c _ _ -> c
 
 -- | Return the input value that falsified the property.
-quick-failure-input: forall a. QuickFailure a -> a
-quick-failure-input f = case f of QuickFailure _ x _ -> x
+failure-input: forall a. Failure a -> a
+failure-input f = case f of Failure _ x _ -> x
 
 -- | Return the failure reason description.
-quick-failure-reason: forall a. QuickFailure a -> String
-quick-failure-reason f = case f of QuickFailure _ _ msg -> msg
+failure-reason: forall a. Failure a -> String
+failure-reason f = case f of Failure _ _ msg -> msg
 
 -- | Counterexample reported when two functions disagree on a generated input.
-data QuickEqualFailure a b
+data EqualFailure a b
   -- | One-based failing trial count, shared input, left output, and right output.
-  | QuickEqualFailure: U64 -> a -> b -> b -> QuickEqualFailure a b
+  | EqualFailure: U64 -> a -> b -> b -> EqualFailure a b
 
 -- | Return the one-based trial index on which the two functions disagreed.
-quick-equal-count: forall a b. QuickEqualFailure a b -> U64
-quick-equal-count f = case f of QuickEqualFailure c _ _ _ -> c
+equal-count: forall a b. EqualFailure a b -> U64
+equal-count f = case f of EqualFailure c _ _ _ -> c
 
 -- | Return the input value on which the two functions disagreed.
-quick-equal-input: forall a b. QuickEqualFailure a b -> a
-quick-equal-input f = case f of QuickEqualFailure _ x _ _ -> x
+equal-input: forall a b. EqualFailure a b -> a
+equal-input f = case f of EqualFailure _ x _ _ -> x
 
 -- | Return the output produced by the first function on the counterexample input.
-quick-equal-left: forall a b. QuickEqualFailure a b -> b
-quick-equal-left f = case f of QuickEqualFailure _ _ l _ -> l
+equal-left: forall a b. EqualFailure a b -> b
+equal-left f = case f of EqualFailure _ _ l _ -> l
 
 -- | Return the output produced by the second function on the counterexample input.
-quick-equal-right: forall a b. QuickEqualFailure a b -> b
-quick-equal-right f = case f of QuickEqualFailure _ _ _ r -> r
+equal-right: forall a b. EqualFailure a b -> b
+equal-right f = case f of EqualFailure _ _ _ r -> r
 
 -- | Convert an unsigned 64-bit word to its exact mathematical `Nat` value.
 u64-to-nat: U64 -> Nat
 u64-to-nat w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then nat/from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    nat/add (nat/mul hi 4294967296) lo
 
 -- | Draw a uniform U64 in the inclusive range [0, bound].
 rand-u64-inclusive: Pcg -> U64 -> (U64, Pcg)
@@ -104,7 +105,7 @@ rand-u64-inclusive g bound =
   if eq-u64 bound max-bound-u64 then pcg-uint64 g
   else
     let limit = wrapping-add-u64 bound 1 in
-    case rand-uint64-n g limit of
+    case uint64-n g limit of
       Some (w, g1) -> (w, g1)
       None -> (0, g)
 
@@ -120,11 +121,11 @@ arbitrary-chars g remaining acc =
 fill-arbitrary-bytes: Bytes -> I64 -> I64 -> Pcg -> Pcg
 fill-arbitrary-bytes out i len g =
   if ge-i64 i len then g
-  else if 0 <= i && i < bytes-len-i64 out then
+  else if 0 <= i && i < len-i64 out then
     case pcg-uint64 g of
       (w, g1) ->
         let byte = wrapping-u64-to-u8 w in
-        let written = bytes-set-u8-at out i byte in
+        let written = set-u8-at out i byte in
         fill-arbitrary-bytes out (wrapping-add-i64 i 1) len g1
   else g
 
@@ -186,7 +187,7 @@ instance Arbitrary_Nat: Arbitrary Nat
       if eq-u64 (bit-and-u64 w 7) 0 then
         case rand-u64-inclusive g1 size of
           (v, g2) -> (u64-to-nat v, g2)
-      else (nat-from-i64 (mask-i64 (wrapping-u64-to-i64 w) 9223372036854775807), g1)
+      else (nat/from-i64 (mask-i64 (wrapping-u64-to-i64 w) 9223372036854775807), g1)
 
 -- | Arbitrary mathematical integers mixing small signed values and full 64-bit draws.
 instance Arbitrary_Int: Arbitrary Int
@@ -195,13 +196,13 @@ instance Arbitrary_Int: Arbitrary Int
       if eq-u64 (bit-and-u64 w 7) 0 then
         case rand-u64-inclusive g1 size of
           (mag, g2) ->
-            let v = nat-to-int (u64-to-nat mag) in
+            let v = to-int (u64-to-nat mag) in
             if eq-u64 (bit-and-u64 w 8) 8 then (0 - v, g2) else (v, g2)
-      else (int-from-i64 (wrapping-u64-to-i64 w), g1)
+      else (from-i64 (wrapping-u64-to-i64 w), g1)
 
 -- | Arbitrary finite binary64 floats spanning [-max-f64, +max-f64].
 instance Arbitrary_F64: Arbitrary F64
-  arbitrary g _ = case rand-float64 g of
+  arbitrary g _ = case float64 g of
     (u, g1) -> case pcg-uint64 g1 of
       (s, g2) ->
         let mag = mul-f64 u max-f64 in
@@ -210,10 +211,10 @@ instance Arbitrary_F64: Arbitrary F64
 
 -- | Arbitrary Unicode scalar values distributed uniformly across all non-surrogate code points.
 instance Arbitrary_Char: Arbitrary Char
-  arbitrary g _ = case rand-uint64-n g 1112064 of
+  arbitrary g _ = case uint64-n g 1112064 of
     Some (k, g1) ->
       let cp = if lt-u64 k 55296 then k else wrapping-add-u64 k 2048 in
-      case u32-to-char (wrapping-u64-to-u32 cp) of
+      case from-u32 (wrapping-u64-to-u32 cp) of
         Some c -> (c, g1)
         None -> ('a', g1)
     None -> ('a', g)
@@ -228,8 +229,8 @@ instance Arbitrary_String: Arbitrary String
 instance Arbitrary_Bytes: Arbitrary Bytes
   arbitrary g size = case rand-u64-inclusive g size of
     (len, g1) ->
-      let out = bytes-new (u64-to-nat len) in
-      let g2 = fill-arbitrary-bytes out 0 (bytes-len-i64 out) g1 in
+      let out = new (u64-to-nat len) in
+      let g2 = fill-arbitrary-bytes out 0 (len-i64 out) g1 in
       (out, g2)
 
 -- | Arbitrary optional values yielding None one quarter of the time and Some otherwise.
@@ -261,12 +262,12 @@ instance Arbitrary_Triple a b c: (arba: Arbitrary a, arbb: Arbitrary b, arbc: Ar
         (z, g3) -> ((x, y, z), g3)
 
 -- | Run a one-argument property under explicit configuration and return either the failing trial or total passing trials.
-quick-check-with: forall a. (arb: Arbitrary a) => QuickConfig -> (a -> Bool) -> Result (QuickFailure a) U64
-quick-check-with cfg prop =
-  check-loop prop (quick-config-max-count cfg) (quick-config-max-size cfg) 0 (quick-config-seed cfg)
+check-with: forall a. (arb: Arbitrary a) => Config -> (a -> Bool) -> Result (Failure a) U64
+check-with cfg prop =
+  check-loop prop (config-max-count cfg) (config-max-size cfg) 0 (config-seed cfg)
 
 -- | Tail-recursive trial loop for quick-check-with.
-check-loop: forall a. (arb: Arbitrary a) => (a -> Bool) -> U64 -> U64 -> U64 -> Pcg -> Result (QuickFailure a) U64
+check-loop: forall a. (arb: Arbitrary a) => (a -> Bool) -> U64 -> U64 -> U64 -> Pcg -> Result (Failure a) U64
 check-loop prop max-count max-size done g =
   if ge-u64 done max-count then Ok done
   else
@@ -274,37 +275,37 @@ check-loop prop max-count max-size done g =
     case arbitrary g max-size of
       (input, next-g) ->
         if prop input then check-loop prop max-count max-size trial next-g
-        else Err (QuickFailure trial input "property returned false")
+        else Err (Failure trial input "property returned false")
 
 -- | Run a one-argument property using default-quick-config.
-quick-check: forall a. (arb: Arbitrary a) => (a -> Bool) -> Result (QuickFailure a) U64
-quick-check prop = quick-check-with default-quick-config prop
+check: forall a. (arb: Arbitrary a) => (a -> Bool) -> Result (Failure a) U64
+check prop = check-with default-config prop
 
 -- | Run a two-argument property under explicit configuration.
-quick-check2-with: forall a b. (arba: Arbitrary a, arbb: Arbitrary b) => QuickConfig -> (a -> b -> Bool) -> Result (QuickFailure (a, b)) U64
-quick-check2-with cfg prop =
-  quick-check-with cfg (\pair -> case pair of (x, y) -> prop x y)
+check2-with: forall a b. (arba: Arbitrary a, arbb: Arbitrary b) => Config -> (a -> b -> Bool) -> Result (Failure (a, b)) U64
+check2-with cfg prop =
+  check-with cfg (\pair -> case pair of (x, y) -> prop x y)
 
 -- | Run a two-argument property using default-quick-config.
-quick-check2: forall a b. (arba: Arbitrary a, arbb: Arbitrary b) => (a -> b -> Bool) -> Result (QuickFailure (a, b)) U64
-quick-check2 prop = quick-check2-with default-quick-config prop
+check2: forall a b. (arba: Arbitrary a, arbb: Arbitrary b) => (a -> b -> Bool) -> Result (Failure (a, b)) U64
+check2 prop = check2-with default-config prop
 
 -- | Run a three-argument property under explicit configuration.
-quick-check3-with: forall a b c. (arba: Arbitrary a, arbb: Arbitrary b, arbc: Arbitrary c) => QuickConfig -> (a -> b -> c -> Bool) -> Result (QuickFailure (a, b, c)) U64
-quick-check3-with cfg prop =
-  quick-check-with cfg (\triple -> case triple of (x, y, z) -> prop x y z)
+check3-with: forall a b c. (arba: Arbitrary a, arbb: Arbitrary b, arbc: Arbitrary c) => Config -> (a -> b -> c -> Bool) -> Result (Failure (a, b, c)) U64
+check3-with cfg prop =
+  check-with cfg (\triple -> case triple of (x, y, z) -> prop x y z)
 
 -- | Run a three-argument property using default-quick-config.
-quick-check3: forall a b c. (arba: Arbitrary a, arbb: Arbitrary b, arbc: Arbitrary c) => (a -> b -> c -> Bool) -> Result (QuickFailure (a, b, c)) U64
-quick-check3 prop = quick-check3-with default-quick-config prop
+check3: forall a b c. (arba: Arbitrary a, arbb: Arbitrary b, arbc: Arbitrary c) => (a -> b -> c -> Bool) -> Result (Failure (a, b, c)) U64
+check3 prop = check3-with default-config prop
 
 -- | Check whether two functions produce equal outputs over generated inputs under explicit configuration.
-quick-check-equal-with: forall a b. (arb: Arbitrary a, eqb: Eq b) => QuickConfig -> (a -> b) -> (a -> b) -> Result (QuickEqualFailure a b) U64
-quick-check-equal-with cfg f h =
-  check-equal-loop f h (quick-config-max-count cfg) (quick-config-max-size cfg) 0 (quick-config-seed cfg)
+check-equal-with: forall a b. (arb: Arbitrary a, eqb: Eq b) => Config -> (a -> b) -> (a -> b) -> Result (EqualFailure a b) U64
+check-equal-with cfg f h =
+  check-equal-loop f h (config-max-count cfg) (config-max-size cfg) 0 (config-seed cfg)
 
 -- | Tail-recursive trial loop for quick-check-equal-with.
-check-equal-loop: forall a b. (arb: Arbitrary a, eqb: Eq b) => (a -> b) -> (a -> b) -> U64 -> U64 -> U64 -> Pcg -> Result (QuickEqualFailure a b) U64
+check-equal-loop: forall a b. (arb: Arbitrary a, eqb: Eq b) => (a -> b) -> (a -> b) -> U64 -> U64 -> U64 -> Pcg -> Result (EqualFailure a b) U64
 check-equal-loop f h max-count max-size done g =
   if ge-u64 done max-count then Ok done
   else
@@ -314,8 +315,8 @@ check-equal-loop f h max-count max-size done g =
         let left = f input in
         let right = h input in
         if left == right then check-equal-loop f h max-count max-size trial next-g
-        else Err (QuickEqualFailure trial input left right)
+        else Err (EqualFailure trial input left right)
 
 -- | Check whether two functions agree on generated inputs using default-quick-config.
-quick-check-equal: forall a b. (arb: Arbitrary a, eqb: Eq b) => (a -> b) -> (a -> b) -> Result (QuickEqualFailure a b) U64
-quick-check-equal f h = quick-check-equal-with default-quick-config f h
+check-equal: forall a b. (arb: Arbitrary a, eqb: Eq b) => (a -> b) -> (a -> b) -> Result (EqualFailure a b) U64
+check-equal f h = check-equal-with default-config f h

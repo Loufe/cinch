@@ -1,0 +1,251 @@
+-- Text.Builder: an append-cheap text and byte builder (the codegen rung's
+-- accumulator).
+--
+-- The ladder's IR rung renders LLVM IR as TEXT with `string-concat`, which
+-- copies its LEFT operand, so emitting a module piece by piece is quadratic in
+-- the number of pieces: survivable for a toy function, hostile for the whole
+-- prelude's 55 modules, and the same shape would bite the manifest writer and
+-- every diagnostic renderer. This module is the efficient accumulator the text
+-- homes did not have.
+--
+-- The representation is a SPINE of pending pieces (the `Bootstrap.Ast`
+-- `*-spine` convention, D387's answer to a data type that cannot nest a `List`
+-- of itself): each append allocates one cell and RETAINS its argument, so an
+-- append of a string or a byte slice copies NOTHING and runs in constant time,
+-- independent of the piece's length. The spine holds the pieces most-recent
+-- first; the flatten lays them out in APPEND order by filling the output
+-- backward from its end. `builder-run`/`builder-bytes` measure the whole spine
+-- once (`builder-size`), allocate ONE output buffer, and copy each piece
+-- exactly once: O(total bytes) time and one allocation, never quadratic.
+--
+-- `builder-size` is EXACT (the sum of each piece's byte length, computed
+-- without flattening) and O(number of pieces). `builder-chunks` counts the
+-- pending pieces, one per append (an append of a line is still one piece), so
+-- a caller can assert that appends do not re-copy.
+--
+-- `builder-add-nat`/`builder-add-int` render through `Text.Show`'s
+-- `nat-to-string`/`int-to-string` and append the resulting `String` as one
+-- piece. `builder-add-line` appends the text and a single LF as one piece, so
+-- the line semantics are the builder's, not a caller's.
+--
+-- `builder-run` decodes the flattened UTF-8. A builder built only through the
+-- string, line, nat and int surface is always valid UTF-8, so the decode never
+-- fails there; a raw byte chunk that is not valid UTF-8 (only
+-- `builder-add-bytes` can insert one) still flattens exactly through
+-- `builder-bytes`, and `builder-run` then yields the empty string. That is the
+-- defined total fallback, the same shape `Text.Show`'s `wrap-bytes` uses.
+--
+-- Module scheme (design/base-library.md): `Text.*` is conversion to and from
+-- String/Bytes, so the builder lives here.
+
+import data/string as string
+import data/list as list
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, Builder)
+import text/show
+
+export Builder, new, is-empty, add-string, add-bytes, add-line, add-nat, add-int, add-u64, add-i64, run, bytes, chunks, size
+
+
+-- A pending piece, each a retained argument with no copy made at append
+-- time. `BEnd` is the spine's end marker; `BLine` carries the text before
+-- its newline; `BBytes` carries a raw byte slice (which need not be UTF-8).
+data Builder
+  | BEnd: Builder
+  | BString: String -> Builder -> Builder
+  | BLine: String -> Builder -> Builder
+  | BBytes: Bytes -> Builder -> Builder
+
+-- The empty builder (no pending pieces).
+new: Builder
+new = BEnd
+
+-- Whether a builder has no pending pieces. Structural: a builder is empty
+-- exactly when it was never appended to, so an appended empty string counts
+-- as a piece.
+is-empty: Builder -> Bool
+is-empty b = case b of
+  BEnd -> True
+  BString _ _ -> False
+  BLine _ _ -> False
+  BBytes _ _ -> False
+
+-- Append a string as one piece: O(1), no copy of the string's bytes.
+add-string: String -> Builder -> Builder
+add-string s b = BString s b
+
+-- Append a raw byte slice as one piece: O(1), no copy of the slice.
+add-bytes: Bytes -> Builder -> Builder
+add-bytes x b = BBytes x b
+
+-- Append the text and a single LF as one piece.
+add-line: String -> Builder -> Builder
+add-line s b = BLine s b
+
+-- Append a decimal `Nat` (rendered by `Text.Show`).
+add-nat: Nat -> Builder -> Builder
+add-nat n b = BString (nat-to-string n) b
+
+-- Append a decimal `Int` (rendered by `Text.Show`).
+add-int: Int -> Builder -> Builder
+add-int x b = BString (int-to-string x) b
+
+-- Append a decimal `U64`.
+add-u64: U64 -> Builder -> Builder
+add-u64 n b = BString (from-u64 n) b
+
+-- Append a decimal `I64`.
+add-i64: I64 -> Builder -> Builder
+add-i64 x b = BString (string/from-i64 x) b
+
+-- How many pieces are pending: one per append, so a test can assert that
+-- appends do not re-copy. O(number of pieces).
+chunks: Builder -> U64
+chunks b = builder-chunks-from 0 b
+builder-chunks-from: U64 -> Builder -> U64
+builder-chunks-from count b = case b of
+  BEnd -> count
+  BString _ rest -> builder-chunks-from (wrapping-add-u64 count 1) rest
+  BLine _ rest -> builder-chunks-from (wrapping-add-u64 count 1) rest
+  BBytes _ rest -> builder-chunks-from (wrapping-add-u64 count 1) rest
+
+-- Bounded U64 addition clamping values >= 2^63 to 2^63 so downstream allocation hits OOM cleanly.
+add-bounded-u64: U64 -> U64 -> U64
+add-bounded-u64 a b = case checked-add-u64 a b of
+  Some s -> if le-u64 s 9223372036854775807 then s else 9223372036854775808
+  None -> 9223372036854775808
+
+-- The exact total byte length of the flattened result, without flattening
+-- (a line piece counts its LF). O(number of pieces).
+size: Builder -> U64
+size b = builder-size-from 0 b
+builder-size-from: U64 -> Builder -> U64
+builder-size-from count b = case b of
+  BEnd -> count
+  BString s rest -> builder-size-from (add-bounded-u64 count (wrapping-i64-to-u64 (byte-length-i64 s))) rest
+  BLine s rest -> builder-size-from (add-bounded-u64 (add-bounded-u64 count (wrapping-i64-to-u64 (byte-length-i64 s))) 1) rest
+  BBytes x rest -> builder-size-from (add-bounded-u64 count (wrapping-i64-to-u64 (len-i64 x))) rest
+
+-- One pass over the spine that makes the output at the far end and fills
+-- it on the way back. The spine holds the pieces most-recent-first (an
+-- append prepends a cell), so `extra` counts the bytes of the newer
+-- pieces already walked: the buffer is made at `BEnd` with room for all
+-- of them, and each piece lands just before the newer pieces, which lays
+-- the document out in APPEND order. The result refinement is the room
+-- still owed to the newer pieces, so every copy is in range by
+-- construction. Private: callers go through `builder-bytes`.
+builder-fill: (extra: Nat) -> Builder -> { out: Bytes | extra <= len out }
+builder-fill extra b = case b of
+  BEnd -> bytes/new extra
+  BString s rest ->
+    let x = to-bytes s in
+    let out = builder-fill (extra + len x) rest in
+    let u = copy-bytes-into out x (len out - (extra + len x)) 0 (len x) in
+    out
+  BLine s rest ->
+    let x = to-bytes s in
+    let out = builder-fill (extra + len x + 1) rest in
+    let u = copy-bytes-into out x (len out - (extra + len x + 1)) 0 (len x) in
+    let v = set out (len out - (extra + 1)) 10 in
+    out
+  BBytes x rest ->
+    let out = builder-fill (extra + len x) rest in
+    let u = copy-bytes-into out x (len out - (extra + len x)) 0 (len x) in
+    out
+
+-- Fill newest pieces backward into the preallocated buffer. Both passes
+-- are tail-recursive: a large generated module must not keep one native
+-- stack frame per emitted line. Guards establish each physical copy bound.
+builder-copy: Nat -> Builder -> Bytes -> Option Bytes
+builder-copy remaining b out = if remaining <= len out then
+  (case b of
+    BEnd -> if remaining == 0 then Some out else None
+    BString s rest -> let x = to-bytes s in let count = len x in
+      if count <= remaining then
+        let start = remaining - count in
+        if start + count <= len out && 0 + count <= len x then
+          let written = copy-range out x start 0 count in
+          builder-copy start rest out
+        else None
+      else None
+    BLine s rest -> let x = to-bytes s in let count = len x in
+      if count + 1 <= remaining then
+        let start = remaining - (count + 1) in
+        if start + count <= len out && 0 + count <= len x then
+          if 1 <= remaining then
+            let last = remaining - 1 in
+            if last < len out then
+              let written = copy-range out x start 0 count in
+              let newline = set out last 10 in
+              builder-copy start rest out
+            else None
+          else None
+        else None
+      else None
+    BBytes x rest -> let count = len x in
+      if count <= remaining then
+        let start = remaining - count in
+        if start + count <= len out && 0 + count <= len x then
+          let written = copy-range out x start 0 count in
+          builder-copy start rest out
+        else None
+      else None)
+  else None
+
+-- Exact size and fixed-length pieces make the checked copy pass succeed.
+-- Preserve the original semantics if those private invariants ever disagree:
+-- recompute with the range-checked fill, never return truncated text.
+bytes: Builder -> Bytes
+bytes b =
+  let total = size b in
+  case checked-u64-to-i64 total of
+    None -> bytes/new (from-i64 9223372036854775807)
+    Some sz ->
+      if 0 <= sz then
+        let n = from-i64 sz in
+        let out = bytes/new n in
+        case builder-copy n b out of
+          Some written -> written
+          None -> builder-fill 0 b
+      else bytes/new 0
+
+-- Reverse a pure-text builder spine so `StringBuilder` can emit pieces in
+-- append order with zero `string-to-bytes` copies and zero UTF-8 rescan.
+data TextPiece
+  | TPStr: String -> TextPiece
+  | TPLine: String -> TextPiece
+
+builder-collect-text: Builder -> list/List TextPiece -> Option (list/List TextPiece)
+builder-collect-text b acc = case b of
+  BEnd -> Some acc
+  BString s rest -> builder-collect-text rest (list/Cons (TPStr s) acc)
+  BLine s rest -> builder-collect-text rest (list/Cons (TPLine s) acc)
+  BBytes _ _ -> None
+
+builder-emit-text: list/List TextPiece -> string/Builder %1 -> string/Builder
+builder-emit-text ps sb = case ps of
+  list/Nil -> sb
+  list/Cons p rest -> case p of
+    TPStr s -> builder-emit-text rest (sb-push-str sb s)
+    TPLine s -> builder-emit-text rest (sb-push-line sb s)
+
+-- The flattened string: pure-text builders emit straight into a pre-sized
+-- linear `StringBuilder` (zero `string-to-bytes` copies, zero UTF-8 rescan);
+-- builders with raw `BBytes` chunks fall back to full UTF-8 validation.
+run: Builder -> String
+run b = case builder-collect-text b list/Nil of
+  Some pieces ->
+    let total = size b in
+    let init = (
+      case checked-u64-to-i64 total of
+        Some sz -> if 0 <= sz then sb-with-capacity sz else sb-with-capacity 64
+        None -> sb-with-capacity 64
+    ) in
+    sb-finish (builder-emit-text pieces init)
+  None -> case from-bytes (bytes b) of
+    Some s -> s
+    None -> empty

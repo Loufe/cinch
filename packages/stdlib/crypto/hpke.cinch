@@ -13,209 +13,220 @@
 -- advanced, so a retained context can never reuse a nonce by accident. Opening never releases plaintext
 -- before the AEAD tag verifies.
 
+import crypto/hmac as hmac
+import crypto/kdf as kdf
+import crypto/p256 as p256
+import crypto/p384 as p384
+import crypto/aes as aes
+import data/bytes as bytes
+import data/bool as bool
 import algebra/bits
-import data/bytes
-import data/bytes/build
+import data/bytes hiding (set)
+import data/bytes/build as build
 import data/list
 import data/machine
 import data/nat
-import data/result
-import data/string
+import data/result as result
+import data/result hiding (map)
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes, empty)
 import effect/sequencing
-import crypto/kdf
-import crypto/hmac
-import crypto/ml-kem
-import crypto/x25519
-import crypto/p256
-import crypto/p384
-import crypto/aes
-import crypto/cipher
+import crypto/kdf (Prf, hmac-sha256, hkdf-extract, hkdf-expand)
+import crypto/hmac (Sha512, tag)
+import crypto/ml-kem (
+  Parameters, MlKem768, MlKem1024, DecapsulationKey, mlkem-decapsulation-key,
+  mlkem-encapsulation-key-of, mlkem-encapsulation-key, mlkem-encapsulation-key-bytes,
+  mlkem-encapsulate-with, mlkem-decapsulate)
+import crypto/x25519 as x25519
+import crypto/p256 (p256-public-key-of)
+import crypto/p384 (p384-public-key-of)
+import crypto/aes (cipher)
+import crypto/cipher (gcm, gcm-seal, gcm-open)
 import crypto/chacha20-poly1305
-import text/sha3
+import text/sha3 (sum256, shake256-sum)
 import text/sha512 (sha384-sum)
 
-export HpkeKem, HpkeDhkemX25519, HpkeDhkemP256, HpkeDhkemP384, HpkeMlKem768, HpkeMlKem1024, HpkeMlKem768X25519, HpkeKdf, HpkeHkdfSha256, HpkeHkdfSha384, HpkeHkdfSha512
-export HpkeAead, HpkeAes128Gcm, HpkeAes256Gcm, HpkeChaCha20Poly1305, HpkeExportOnly
-export HpkeSuite (..), hpke-suite, hpke-suite-kem, hpke-suite-kdf, hpke-suite-aead
-export HpkeError, HpkeInvalidKey, HpkeInvalidEncapsulation, HpkeDerivationFailed, HpkeInconsistentPsk
-export HpkeExportOnlyAead, HpkeOpenFailed, HpkeMessageLimit, HpkeExportTooLong, HpkeKeyMismatch, hpke-error-message
-export HpkePrivateKey (..), HpkePublicKey (..), hpke-derive-key-pair, hpke-private-key, hpke-public-key, hpke-public-key-of
-export hpke-private-key-bytes, hpke-public-key-bytes, hpke-key-kem
-export HpkeContext (..), hpke-setup-sender, hpke-setup-recipient, hpke-seal, hpke-open, hpke-export, hpke-sequence
-export hpke-seal-once, hpke-open-once, hpke-kem-id, hpke-kdf-id, hpke-aead-id, hpke-enc-size
+export Kem, DhkemX25519, DhkemP256, DhkemP384, MlKem768, MlKem1024, MlKem768X25519, Kdf, HkdfSha256, HkdfSha384, HkdfSha512
+export Aead, Aes128Gcm, Aes256Gcm, ChaCha20Poly1305, ExportOnly
+export Suite (..), suite, suite-kem, suite-kdf, suite-aead
+export Error, InvalidKey, InvalidEncapsulation, DerivationFailed, InconsistentPsk
+export ExportOnlyAead, OpenFailed, MessageLimit, ExportTooLong, KeyMismatch, error-message
+export PrivateKey (..), PublicKey (..), derive-key-pair, private-key, public-key, hpke-public-key-of
+export private-key-bytes, public-key-bytes, key-kem
+export Context (..), setup-sender, setup-recipient, seal, open, hpke-export, sequence
+export seal-once, open-once, kem-id, kdf-id, aead-id, enc-size
 
 -- ---------------------------------------------------------------------
 -- Vocabulary.
 -- ---------------------------------------------------------------------
 
 -- | A key encapsulation mechanism.
-data HpkeKem
+data Kem
   -- | DHKEM(X25519, HKDF-SHA256), identifier 0x0020.
-  | HpkeDhkemX25519: HpkeKem
+  | DhkemX25519: Kem
   -- | DHKEM(P-256, HKDF-SHA256), identifier 0x0010.
-  | HpkeDhkemP256: HpkeKem
+  | DhkemP256: Kem
   -- | DHKEM(P-384, HKDF-SHA384), identifier 0x0011 (RFC 9180).
-  | HpkeDhkemP384: HpkeKem
+  | DhkemP384: Kem
   -- | Pure ML-KEM-768, identifier 0x0041 (draft-ietf-hpke-pq).
-  | HpkeMlKem768: HpkeKem
+  | MlKem768: Kem
   -- | Pure ML-KEM-1024, identifier 0x0042 (draft-ietf-hpke-pq).
-  | HpkeMlKem1024: HpkeKem
+  | MlKem1024: Kem
   -- | X-Wing hybrid ML-KEM-768 + X25519, identifier 0x647a (draft-connolly-cfrg-xwing-kem).
-  | HpkeMlKem768X25519: HpkeKem
+  | MlKem768X25519: Kem
 
 -- | A key derivation function.
-data HpkeKdf
+data Kdf
   -- | HKDF-SHA256, identifier 1.
-  | HpkeHkdfSha256: HpkeKdf
+  | HkdfSha256: Kdf
   -- | HKDF-SHA384, identifier 2.
-  | HpkeHkdfSha384: HpkeKdf
+  | HkdfSha384: Kdf
   -- | HKDF-SHA512, identifier 3.
-  | HpkeHkdfSha512: HpkeKdf
+  | HkdfSha512: Kdf
 
 -- | An authenticated cipher.
-data HpkeAead
+data Aead
   -- | AES-128-GCM, identifier 1.
-  | HpkeAes128Gcm: HpkeAead
+  | Aes128Gcm: Aead
   -- | AES-256-GCM, identifier 2.
-  | HpkeAes256Gcm: HpkeAead
+  | Aes256Gcm: Aead
   -- | ChaCha20-Poly1305, identifier 3.
-  | HpkeChaCha20Poly1305: HpkeAead
+  | ChaCha20Poly1305: Aead
   -- | No cipher: contexts only export secrets, identifier 0xFFFF.
-  | HpkeExportOnly: HpkeAead
+  | ExportOnly: Aead
 
 -- | A cipher suite.
-data HpkeSuite
+data Suite
   -- | KEM, KDF and AEAD.
-  | HpkeSuite: HpkeKem -> HpkeKdf -> HpkeAead -> HpkeSuite
+  | Suite: Kem -> Kdf -> Aead -> Suite
 
 -- | Combine algorithms into a suite.
-hpke-suite: HpkeKem -> HpkeKdf -> HpkeAead -> HpkeSuite
-hpke-suite kem kdf aead = HpkeSuite kem kdf aead
+suite: Kem -> Kdf -> Aead -> Suite
+suite kem kdf aead = Suite kem kdf aead
 
 -- | The suite's KEM.
-hpke-suite-kem: HpkeSuite -> HpkeKem
-hpke-suite-kem s = case s of HpkeSuite kem kdf aead -> kem
+suite-kem: Suite -> Kem
+suite-kem s = case s of Suite kem kdf aead -> kem
 
 -- | The suite's KDF.
-hpke-suite-kdf: HpkeSuite -> HpkeKdf
-hpke-suite-kdf s = case s of HpkeSuite kem kdf aead -> kdf
+suite-kdf: Suite -> Kdf
+suite-kdf s = case s of Suite kem kdf aead -> kdf
 
 -- | The suite's AEAD.
-hpke-suite-aead: HpkeSuite -> HpkeAead
-hpke-suite-aead s = case s of HpkeSuite kem kdf aead -> aead
+suite-aead: Suite -> Aead
+suite-aead s = case s of Suite kem kdf aead -> aead
 
 -- | Why an HPKE operation failed.
-data HpkeError
+data Error
   -- | A key's encoding is invalid for its KEM.
-  | HpkeInvalidKey: HpkeError
+  | InvalidKey: Error
   -- | The encapsulated key is invalid, or the Diffie-Hellman result is degenerate.
-  | HpkeInvalidEncapsulation: HpkeError
+  | InvalidEncapsulation: Error
   -- | Key derivation found no valid key (P-256/P-384 after 256 candidates) or the KDF refused a length.
-  | HpkeDerivationFailed: HpkeError
+  | DerivationFailed: Error
   -- | A pre-shared key was given without an identifier, or the other way round.
-  | HpkeInconsistentPsk: HpkeError
+  | InconsistentPsk: Error
   -- | The suite's AEAD is export-only, so it cannot seal or open.
-  | HpkeExportOnlyAead: HpkeError
+  | ExportOnlyAead: Error
   -- | The ciphertext or its additional data does not authenticate.
-  | HpkeOpenFailed: HpkeError
+  | OpenFailed: Error
   -- | The context's sequence number is exhausted.
-  | HpkeMessageLimit: HpkeError
+  | MessageLimit: Error
   -- | The requested export is longer than 255 hash outputs.
-  | HpkeExportTooLong: HpkeError
+  | ExportTooLong: Error
   -- | A key belongs to a different KEM than the suite's, or Auth mode was requested on a non-Auth KEM.
-  | HpkeKeyMismatch: HpkeError
+  | KeyMismatch: Error
 
 -- | A readable description of an error.
-hpke-error-message: HpkeError -> String
-hpke-error-message e = case e of
-  HpkeInvalidKey -> "hpke: invalid key encoding"
-  HpkeInvalidEncapsulation -> "hpke: invalid encapsulated key"
-  HpkeDerivationFailed -> "hpke: key derivation failed"
-  HpkeInconsistentPsk -> "hpke: a pre-shared key and its identifier must be given together"
-  HpkeExportOnlyAead -> "hpke: the export-only AEAD cannot seal or open"
-  HpkeOpenFailed -> "hpke: message authentication failed"
-  HpkeMessageLimit -> "hpke: message limit reached"
-  HpkeExportTooLong -> "hpke: export length too large"
-  HpkeKeyMismatch -> "hpke: key does not belong to the suite's KEM"
+error-message: Error -> String
+error-message e = case e of
+  InvalidKey -> "hpke: invalid key encoding"
+  InvalidEncapsulation -> "hpke: invalid encapsulated key"
+  DerivationFailed -> "hpke: key derivation failed"
+  InconsistentPsk -> "hpke: a pre-shared key and its identifier must be given together"
+  ExportOnlyAead -> "hpke: the export-only AEAD cannot seal or open"
+  OpenFailed -> "hpke: message authentication failed"
+  MessageLimit -> "hpke: message limit reached"
+  ExportTooLong -> "hpke: export length too large"
+  KeyMismatch -> "hpke: key does not belong to the suite's KEM"
 
 -- | A private key: its KEM and serialized form (32B for X25519/P-256/X-Wing, 48B for P-384, 64B seed for ML-KEM).
-data HpkePrivateKey
+data PrivateKey
   -- | KEM and serialized key.
-  | HpkePrivateKey: HpkeKem -> Bytes -> HpkePrivateKey
+  | PrivateKey: Kem -> Bytes -> PrivateKey
 
 -- | A public key: its KEM and serialized form.
-data HpkePublicKey
+data PublicKey
   -- | KEM and serialized key.
-  | HpkePublicKey: HpkeKem -> Bytes -> HpkePublicKey
+  | PublicKey: Kem -> Bytes -> PublicKey
 
 -- | A context: suite, AEAD key, base nonce, exporter secret and the next sequence number.
-data HpkeContext
+data Context
   -- | Fields in the order listed above.
-  | HpkeContext: HpkeSuite -> Bytes -> Bytes -> Bytes -> Nat -> HpkeContext
+  | Context: Suite -> Bytes -> Bytes -> Bytes -> Nat -> Context
 
 -- ---------------------------------------------------------------------
 -- Identifiers and sizes.
 -- ---------------------------------------------------------------------
 
 -- | The KEM identifier.
-hpke-kem-id: HpkeKem -> Nat
-hpke-kem-id kem = case kem of
-  HpkeDhkemX25519 -> 32
-  HpkeDhkemP256 -> 16
-  HpkeDhkemP384 -> 17
-  HpkeMlKem768 -> 65
-  HpkeMlKem1024 -> 66
-  HpkeMlKem768X25519 -> 25722
+kem-id: Kem -> Nat
+kem-id kem = case kem of
+  DhkemX25519 -> 32
+  DhkemP256 -> 16
+  DhkemP384 -> 17
+  MlKem768 -> 65
+  MlKem1024 -> 66
+  MlKem768X25519 -> 25722
 
 -- | The KDF identifier.
-hpke-kdf-id: HpkeKdf -> Nat
-hpke-kdf-id kdf = case kdf of
-  HpkeHkdfSha256 -> 1
-  HpkeHkdfSha384 -> 2
-  HpkeHkdfSha512 -> 3
+kdf-id: Kdf -> Nat
+kdf-id kdf = case kdf of
+  HkdfSha256 -> 1
+  HkdfSha384 -> 2
+  HkdfSha512 -> 3
 
 -- | The AEAD identifier.
-hpke-aead-id: HpkeAead -> Nat
-hpke-aead-id aead = case aead of
-  HpkeAes128Gcm -> 1
-  HpkeAes256Gcm -> 2
-  HpkeChaCha20Poly1305 -> 3
-  HpkeExportOnly -> 65535
+aead-id: Aead -> Nat
+aead-id aead = case aead of
+  Aes128Gcm -> 1
+  Aes256Gcm -> 2
+  ChaCha20Poly1305 -> 3
+  ExportOnly -> 65535
 
 -- | The encapsulated key (ciphertext) size in bytes.
-hpke-enc-size: HpkeKem -> Nat
-hpke-enc-size kem = case kem of
-  HpkeDhkemX25519 -> 32
-  HpkeDhkemP256 -> 65
-  HpkeDhkemP384 -> 97
-  HpkeMlKem768 -> 1088
-  HpkeMlKem1024 -> 1568
-  HpkeMlKem768X25519 -> 1120
+enc-size: Kem -> Nat
+enc-size kem = case kem of
+  DhkemX25519 -> 32
+  DhkemP256 -> 65
+  DhkemP384 -> 97
+  MlKem768 -> 1088
+  MlKem1024 -> 1568
+  MlKem768X25519 -> 1120
 
 -- | The AEAD key size.
-key-size: HpkeAead -> Nat
+key-size: Aead -> Nat
 key-size aead = case aead of
-  HpkeAes128Gcm -> 16
-  HpkeAes256Gcm -> 32
-  HpkeChaCha20Poly1305 -> 32
-  HpkeExportOnly -> 0
+  Aes128Gcm -> 16
+  Aes256Gcm -> 32
+  ChaCha20Poly1305 -> 32
+  ExportOnly -> 0
 
 -- | The AEAD nonce size.
-nonce-size: HpkeAead -> Nat
+nonce-size: Aead -> Nat
 nonce-size aead = case aead of
-  HpkeExportOnly -> 0
+  ExportOnly -> 0
   other -> 12
 
 -- | The KDF output size.
-hash-size: HpkeKdf -> Nat
+hash-size: Kdf -> Nat
 hash-size kdf = case kdf of
-  HpkeHkdfSha256 -> 32
-  HpkeHkdfSha384 -> 48
-  HpkeHkdfSha512 -> 64
+  HkdfSha256 -> 32
+  HkdfSha384 -> 48
+  HkdfSha512 -> 64
 
 -- | Whether two KEMs are the same.
-same-kem: HpkeKem -> HpkeKem -> Bool
-same-kem a b = hpke-kem-id a == hpke-kem-id b
+same-kem: Kem -> Kem -> Bool
+same-kem a b = kem-id a == kem-id b
 
 -- ---------------------------------------------------------------------
 -- Labeled HKDF.
@@ -224,15 +235,15 @@ same-kem a b = hpke-kem-id a == hpke-kem-id b
 -- | HMAC-SHA-384 (key then message), from the SHA-384 digest with 128-byte blocks.
 hmac-sha384: Bytes -> Bytes -> Bytes
 hmac-sha384 key message =
-  let k = if bytes-len key > 128 then sha384-sum key else key
+  let k = if len key > 128 then sha384-sum key else key
       inner = pad k 54
       outer = pad k 92
-  in sha384-sum (bytes-concat [outer, sha384-sum (bytes-concat [inner, message])])
+  in sha384-sum (build/concat [outer, sha384-sum (build/concat [inner, message])])
 
 -- | A 128-byte block of the key (zero-padded) with every byte XORed with a constant.
 pad: Bytes -> Nat -> Bytes
 pad key c = do
-  let out = bytes-new 128
+  let out = new 128
   pad-from key c out 0
   out
 
@@ -241,38 +252,38 @@ pad-from: Bytes -> Nat -> Bytes -> Nat -> Unit
 pad-from key c out i = if i >= 128 then ()
   else do
     let v = u8-to-nat (byte (at key i) ^ byte c)
-    if i < bytes-len out then bytes-set out i v else ()
+    if i < len out then bytes/set out i v else ()
     pad-from key c out (i + 1)
 
 -- | A number below 256 as a byte.
 byte: Nat -> U8
-byte n = if n < 256 then wrapping-i64-to-u8 (nat-to-i64 n) else 0
+byte n = if n < 256 then wrapping-i64-to-u8 (to-i64 n) else 0
 
 -- | The byte at an offset, zero outside the buffer.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | HMAC-SHA-512 (key then message).
 hmac-sha512: Bytes -> Bytes -> Bytes
-hmac-sha512 key message = hmac-tag (hmac-key HmacSha512 key) message
+hmac-sha512 key message = tag (hmac/key Sha512 key) message
 
 -- | The HKDF pseudorandom function of a KDF.
-prf-of: HpkeKdf -> KdfPrf
+prf-of: Kdf -> Prf
 prf-of kdf = case kdf of
-  HpkeHkdfSha256 -> kdf-hmac-sha256
-  HpkeHkdfSha384 -> or-sha256 (kdf-prf 48 hmac-sha384)
-  HpkeHkdfSha512 -> or-sha256 (kdf-prf 64 hmac-sha512)
+  HkdfSha256 -> hmac-sha256
+  HkdfSha384 -> or-sha256 (kdf/prf 48 hmac-sha384)
+  HkdfSha512 -> or-sha256 (kdf/prf 64 hmac-sha512)
 
 -- | A constructed PRF (construction only fails for a zero width, which never occurs here).
-or-sha256: Option KdfPrf -> KdfPrf
+or-sha256: Option Prf -> Prf
 or-sha256 p = case p of
   Some prf -> prf
-  None -> kdf-hmac-sha256
+  None -> hmac-sha256
 
 -- | n as a big-endian integer of width bytes.
 i2osp: Nat -> Nat -> Bytes
 i2osp n width = do
-  let out = bytes-new width
+  let out = new width
   i2osp-from out n width
   out
 
@@ -282,27 +293,27 @@ i2osp-from: Bytes -> Nat -> Nat -> Unit
 i2osp-from out n i = if i == 0 then ()
   else do
     let j = minus i 1
-    if j < bytes-len out then bytes-set out j (nat-rem n 256) else ()
-    i2osp-from out (nat-div n 256) j
+    if j < len out then bytes/set out j (rem n 256) else ()
+    i2osp-from out (div n 256) j
 
 -- | The KEM's suite identifier: "KEM" and its identifier.
-kem-suite: HpkeKem -> Bytes
-kem-suite kem = bytes-concat [string-to-bytes "KEM", i2osp (hpke-kem-id kem) 2]
+kem-suite: Kem -> Bytes
+kem-suite kem = build/concat [to-bytes "KEM", i2osp (kem-id kem) 2]
 
 -- | The full suite identifier: "HPKE" and the three identifiers.
-hpke-suite-id: HpkeSuite -> Bytes
+hpke-suite-id: Suite -> Bytes
 hpke-suite-id s = case s of
-  HpkeSuite kem kdf aead -> bytes-concat [string-to-bytes "HPKE", i2osp (hpke-kem-id kem) 2, i2osp (hpke-kdf-id kdf) 2, i2osp (hpke-aead-id aead) 2]
+  Suite kem kdf aead -> build/concat [to-bytes "HPKE", i2osp (kem-id kem) 2, i2osp (kdf-id kdf) 2, i2osp (aead-id aead) 2]
 
 -- | LabeledExtract: HKDF-Extract of "HPKE-v1", the suite identifier, the label and the input.
-labeled-extract: KdfPrf -> Bytes -> Bytes -> String -> Bytes -> Result HpkeError Bytes
+labeled-extract: Prf -> Bytes -> Bytes -> String -> Bytes -> Result Error Bytes
 labeled-extract prf suite salt label ikm =
-  map-err (\_ -> HpkeDerivationFailed) (hkdf-extract prf (bytes-concat [string-to-bytes "HPKE-v1", suite, string-to-bytes label, ikm]) salt)
+  map-err (\_ -> DerivationFailed) (hkdf-extract prf (build/concat [to-bytes "HPKE-v1", suite, to-bytes label, ikm]) salt)
 
 -- | LabeledExpand: HKDF-Expand with the length, "HPKE-v1", the suite identifier, the label and the info.
-labeled-expand: KdfPrf -> Bytes -> Bytes -> String -> Bytes -> Nat -> Result HpkeError Bytes
+labeled-expand: Prf -> Bytes -> Bytes -> String -> Bytes -> Nat -> Result Error Bytes
 labeled-expand prf suite prk label info size =
-  map-err (\_ -> HpkeDerivationFailed) (hkdf-expand prf prk (bytes-concat [i2osp size 2, string-to-bytes "HPKE-v1", suite, string-to-bytes label, info]) size)
+  map-err (\_ -> DerivationFailed) (hkdf-expand prf prk (build/concat [i2osp size 2, to-bytes "HPKE-v1", suite, to-bytes label, info]) size)
 
 -- ---------------------------------------------------------------------
 -- Keys.
@@ -311,275 +322,275 @@ labeled-expand prf suite prk label info size =
 -- | Copy slice `[start, stop)` into a fresh byte buffer.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes buf start stop =
-  if start <= stop && stop <= bytes-len buf then do
+  if start <= stop && stop <= len buf then do
     let len = stop - start
-        out = bytes-new len
-    bytes-copy-range out buf 0 start len
+        out = new len
+    copy-range out buf 0 start len
     out
-  else bytes-new 0
+  else new 0
 
 -- | X-Wing 6-byte domain-separation label `\.//^\` (0x5c2e2f2f5e5c).
 xwing-label: Bytes
-xwing-label = bytes-from-u8s [92, 46, 47, 47, 94, 92]
+xwing-label = from-u8s [92, 46, 47, 47, 94, 92]
 
 -- | X-Wing combiner: SHA3-256(ss_M || ss_X || ct_X || pk_X || XWingLabel).
 xwing-combine: Bytes -> Bytes -> Bytes -> Bytes -> Bytes
 xwing-combine ss-m ss-x ct-x pk-x =
-  sha3-sum256 (bytes-concat [ss-m, ss-x, ct-x, pk-x, xwing-label])
+  sum256 (build/concat [ss-m, ss-x, ct-x, pk-x, xwing-label])
 
 -- | Expand a 32-byte X-Wing seed into `(mlkem768_dk, x25519_priv, x25519_pub)` via SHAKE256(sk, 96).
-xwing-expand-sk: (seq: ResultSequencing HpkeError) => Bytes -> Result HpkeError (MlKemDecapsulationKey, X25519PrivateKey, Bytes)
+xwing-expand-sk: (seq: ResultSequencing Error) => Bytes -> Result Error (DecapsulationKey, x25519/PrivateKey, Bytes)
 xwing-expand-sk sk =
-  if bytes-len sk /= 32 then Err HpkeInvalidKey
+  if len sk /= 32 then Err InvalidKey
   else do
     let expanded = shake256-sum sk 96
-    dk-m <- map-err (\_ -> HpkeInvalidKey) (mlkem-decapsulation-key MlKem768 (slice-bytes expanded 0 64))
-    sk-x <- map-err (\_ -> HpkeInvalidKey) (x25519-private-key (slice-bytes expanded 64 96))
-    Ok (dk-m, sk-x, x25519-public-key sk-x)
+    dk-m <- map-err (\_ -> InvalidKey) (mlkem-decapsulation-key ml-kem/MlKem768 (slice-bytes expanded 0 64))
+    sk-x <- map-err (\_ -> InvalidKey) (x25519/private-key (slice-bytes expanded 64 96))
+    Ok (dk-m, sk-x, x25519/public-key sk-x)
 
 -- | HKDF PRF associated with a DHKEM.
-dhkem-prf: HpkeKem -> KdfPrf
+dhkem-prf: Kem -> Prf
 dhkem-prf kem = case kem of
-  HpkeDhkemP384 -> prf-of HpkeHkdfSha384
-  other -> kdf-hmac-sha256
+  DhkemP384 -> prf-of HkdfSha384
+  other -> hmac-sha256
 
 -- | Shared secret length `Nsecret` produced by a DHKEM's ExtractAndExpand.
-dhkem-secret-size: HpkeKem -> Nat
+dhkem-secret-size: Kem -> Nat
 dhkem-secret-size kem = case kem of
-  HpkeDhkemP384 -> 48
+  DhkemP384 -> 48
   other -> 32
 
 -- | Derive a key pair from input keying material (DeriveKeyPair):
 -- X25519 expands 32B via HKDF-SHA256; P-256/P-384 try up to 256 candidates;
 -- ML-KEM-768/1024 use a 64B seed directly or derive 64B via SHAKE256;
 -- X-Wing uses a 32B seed directly or derives 32B via SHAKE256.
-hpke-derive-key-pair: HpkeKem -> Bytes -> Result HpkeError HpkePrivateKey
-hpke-derive-key-pair kem ikm = derive-key-pair-go kem ikm
+derive-key-pair: Kem -> Bytes -> Result Error PrivateKey
+derive-key-pair kem ikm = derive-key-pair-go kem ikm
 
 -- | Internal `ResultSequencing` implementation of `hpke-derive-key-pair`.
-derive-key-pair-go: (seq: ResultSequencing HpkeError) => HpkeKem -> Bytes -> Result HpkeError HpkePrivateKey
+derive-key-pair-go: (seq: ResultSequencing Error) => Kem -> Bytes -> Result Error PrivateKey
 derive-key-pair-go kem ikm =
   let suite = kem-suite kem in
   case kem of
-    HpkeDhkemX25519 -> do
-      prk <- labeled-extract kdf-hmac-sha256 suite (bytes-new 0) "dkp_prk" ikm
-      sk <- labeled-expand kdf-hmac-sha256 suite prk "sk" (bytes-new 0) 32
-      Ok (HpkePrivateKey kem sk)
-    HpkeDhkemP256 -> do
-      prk <- labeled-extract kdf-hmac-sha256 suite (bytes-new 0) "dkp_prk" ikm
+    DhkemX25519 -> do
+      prk <- labeled-extract hmac-sha256 suite (new 0) "dkp_prk" ikm
+      sk <- labeled-expand hmac-sha256 suite prk "sk" (new 0) 32
+      Ok (PrivateKey kem sk)
+    DhkemP256 -> do
+      prk <- labeled-extract hmac-sha256 suite (new 0) "dkp_prk" ikm
       candidates suite prk 0
-    HpkeDhkemP384 -> do
-      let prf = prf-of HpkeHkdfSha384
-      prk <- labeled-extract prf suite (bytes-new 0) "dkp_prk" ikm
+    DhkemP384 -> do
+      let prf = prf-of HkdfSha384
+      prk <- labeled-extract prf suite (new 0) "dkp_prk" ikm
       candidates-p384 prf suite prk 0
-    HpkeMlKem768 -> do
-      let seed = if bytes-len ikm == 64 then bytes-clone ikm else shake256-sum (bytes-concat [string-to-bytes "HPKE-v1", suite, string-to-bytes "DeriveKeyPair", ikm]) 64
-      _ <- map-err (\_ -> HpkeDerivationFailed) (mlkem-decapsulation-key MlKem768 seed)
-      Ok (HpkePrivateKey kem seed)
-    HpkeMlKem1024 -> do
-      let seed = if bytes-len ikm == 64 then bytes-clone ikm else shake256-sum (bytes-concat [string-to-bytes "HPKE-v1", suite, string-to-bytes "DeriveKeyPair", ikm]) 64
-      _ <- map-err (\_ -> HpkeDerivationFailed) (mlkem-decapsulation-key MlKem1024 seed)
-      Ok (HpkePrivateKey kem seed)
-    HpkeMlKem768X25519 ->
-      let seed = if bytes-len ikm == 32 then bytes-clone ikm else shake256-sum (bytes-concat [string-to-bytes "HPKE-v1", suite, string-to-bytes "DeriveKeyPair", ikm]) 32 in
-      Ok (HpkePrivateKey kem seed)
+    MlKem768 -> do
+      let seed = if len ikm == 64 then build/clone ikm else shake256-sum (build/concat [to-bytes "HPKE-v1", suite, to-bytes "DeriveKeyPair", ikm]) 64
+      _ <- map-err (\_ -> DerivationFailed) (mlkem-decapsulation-key ml-kem/MlKem768 seed)
+      Ok (PrivateKey kem seed)
+    MlKem1024 -> do
+      let seed = if len ikm == 64 then build/clone ikm else shake256-sum (build/concat [to-bytes "HPKE-v1", suite, to-bytes "DeriveKeyPair", ikm]) 64
+      _ <- map-err (\_ -> DerivationFailed) (mlkem-decapsulation-key ml-kem/MlKem1024 seed)
+      Ok (PrivateKey kem seed)
+    MlKem768X25519 ->
+      let seed = if len ikm == 32 then build/clone ikm else shake256-sum (build/concat [to-bytes "HPKE-v1", suite, to-bytes "DeriveKeyPair", ikm]) 32 in
+      Ok (PrivateKey kem seed)
 
 -- | P-256 candidates from a counter onwards.
 #[diverges]
-candidates: (seq: ResultSequencing HpkeError) => Bytes -> Bytes -> Nat -> Result HpkeError HpkePrivateKey
+candidates: (seq: ResultSequencing Error) => Bytes -> Bytes -> Nat -> Result Error PrivateKey
 candidates suite prk counter =
-  if counter > 255 then Err HpkeDerivationFailed
+  if counter > 255 then Err DerivationFailed
   else do
-    sk <- labeled-expand kdf-hmac-sha256 suite prk "candidate" (i2osp counter 1) 32
-    case p256-private-key sk of
-      Ok _ -> Ok (HpkePrivateKey HpkeDhkemP256 sk)
+    sk <- labeled-expand hmac-sha256 suite prk "candidate" (i2osp counter 1) 32
+    case p256/private-key sk of
+      Ok _ -> Ok (PrivateKey DhkemP256 sk)
       Err _ -> candidates suite prk (counter + 1)
 
 -- | P-384 candidates from a counter onwards (RFC 9180 section 7.1.3, 48-byte big-endian scalar).
 #[diverges]
-candidates-p384: (seq: ResultSequencing HpkeError) => KdfPrf -> Bytes -> Bytes -> Nat -> Result HpkeError HpkePrivateKey
+candidates-p384: (seq: ResultSequencing Error) => Prf -> Bytes -> Bytes -> Nat -> Result Error PrivateKey
 candidates-p384 prf suite prk counter =
-  if counter > 255 then Err HpkeDerivationFailed
+  if counter > 255 then Err DerivationFailed
   else do
     sk <- labeled-expand prf suite prk "candidate" (i2osp counter 1) 48
-    case p384-private-key sk of
-      Ok _ -> Ok (HpkePrivateKey HpkeDhkemP384 sk)
+    case p384/private-key sk of
+      Ok _ -> Ok (PrivateKey DhkemP384 sk)
       Err _ -> candidates-p384 prf suite prk (counter + 1)
 
 -- | A private key from its serialized form.
-hpke-private-key: HpkeKem -> Bytes -> Result HpkeError HpkePrivateKey
-hpke-private-key kem sk = case kem of
-  HpkeDhkemX25519 -> map-result (\_ -> HpkePrivateKey kem (bytes-clone sk)) (map-err (\_ -> HpkeInvalidKey) (x25519-private-key sk))
-  HpkeDhkemP256 -> map-result (\_ -> HpkePrivateKey kem (bytes-clone sk)) (map-err (\_ -> HpkeInvalidKey) (p256-private-key sk))
-  HpkeDhkemP384 -> map-result (\_ -> HpkePrivateKey kem (bytes-clone sk)) (map-err (\_ -> HpkeInvalidKey) (p384-private-key sk))
-  HpkeMlKem768 -> map-result (\_ -> HpkePrivateKey kem (bytes-clone sk)) (map-err (\_ -> HpkeInvalidKey) (mlkem-decapsulation-key MlKem768 sk))
-  HpkeMlKem1024 -> map-result (\_ -> HpkePrivateKey kem (bytes-clone sk)) (map-err (\_ -> HpkeInvalidKey) (mlkem-decapsulation-key MlKem1024 sk))
-  HpkeMlKem768X25519 ->
-    if bytes-len sk == 32 then Ok (HpkePrivateKey kem (bytes-clone sk)) else Err HpkeInvalidKey
+private-key: Kem -> Bytes -> Result Error PrivateKey
+private-key kem sk = case kem of
+  DhkemX25519 -> result/map (\_ -> PrivateKey kem (build/clone sk)) (map-err (\_ -> InvalidKey) (x25519/private-key sk))
+  DhkemP256 -> result/map (\_ -> PrivateKey kem (build/clone sk)) (map-err (\_ -> InvalidKey) (p256/private-key sk))
+  DhkemP384 -> result/map (\_ -> PrivateKey kem (build/clone sk)) (map-err (\_ -> InvalidKey) (p384/private-key sk))
+  MlKem768 -> result/map (\_ -> PrivateKey kem (build/clone sk)) (map-err (\_ -> InvalidKey) (mlkem-decapsulation-key ml-kem/MlKem768 sk))
+  MlKem1024 -> result/map (\_ -> PrivateKey kem (build/clone sk)) (map-err (\_ -> InvalidKey) (mlkem-decapsulation-key ml-kem/MlKem1024 sk))
+  MlKem768X25519 ->
+    if len sk == 32 then Ok (PrivateKey kem (build/clone sk)) else Err InvalidKey
 
 -- | A public key from its serialized form (P-256/P-384 keys must be uncompressed).
-hpke-public-key: HpkeKem -> Bytes -> Result HpkeError HpkePublicKey
-hpke-public-key kem pk = case kem of
-  HpkeDhkemX25519 -> if bytes-len pk == 32 then Ok (HpkePublicKey kem (bytes-clone pk)) else Err HpkeInvalidKey
-  HpkeDhkemP256 ->
-    if bytes-len pk == 65 && at pk 0 == 4 then map-result (\_ -> HpkePublicKey kem (bytes-clone pk)) (map-err (\_ -> HpkeInvalidKey) (p256-public-key pk))
-    else Err HpkeInvalidKey
-  HpkeDhkemP384 ->
-    if bytes-len pk == 97 && at pk 0 == 4 then map-result (\_ -> HpkePublicKey kem (bytes-clone pk)) (map-err (\_ -> HpkeInvalidKey) (p384-public-key pk))
-    else Err HpkeInvalidKey
-  HpkeMlKem768 -> map-result (\_ -> HpkePublicKey kem (bytes-clone pk)) (map-err (\_ -> HpkeInvalidKey) (mlkem-encapsulation-key MlKem768 pk))
-  HpkeMlKem1024 -> map-result (\_ -> HpkePublicKey kem (bytes-clone pk)) (map-err (\_ -> HpkeInvalidKey) (mlkem-encapsulation-key MlKem1024 pk))
-  HpkeMlKem768X25519 ->
-    if bytes-len pk /= 1216 then Err HpkeInvalidKey
-    else map-result (\_ -> HpkePublicKey kem (bytes-clone pk)) (map-err (\_ -> HpkeInvalidKey) (mlkem-encapsulation-key MlKem768 (slice-bytes pk 0 1184)))
+public-key: Kem -> Bytes -> Result Error PublicKey
+public-key kem pk = case kem of
+  DhkemX25519 -> if len pk == 32 then Ok (PublicKey kem (build/clone pk)) else Err InvalidKey
+  DhkemP256 ->
+    if len pk == 65 && at pk 0 == 4 then result/map (\_ -> PublicKey kem (build/clone pk)) (map-err (\_ -> InvalidKey) (p256/public-key pk))
+    else Err InvalidKey
+  DhkemP384 ->
+    if len pk == 97 && at pk 0 == 4 then result/map (\_ -> PublicKey kem (build/clone pk)) (map-err (\_ -> InvalidKey) (p384/public-key pk))
+    else Err InvalidKey
+  MlKem768 -> result/map (\_ -> PublicKey kem (build/clone pk)) (map-err (\_ -> InvalidKey) (mlkem-encapsulation-key ml-kem/MlKem768 pk))
+  MlKem1024 -> result/map (\_ -> PublicKey kem (build/clone pk)) (map-err (\_ -> InvalidKey) (mlkem-encapsulation-key ml-kem/MlKem1024 pk))
+  MlKem768X25519 ->
+    if len pk /= 1216 then Err InvalidKey
+    else result/map (\_ -> PublicKey kem (build/clone pk)) (map-err (\_ -> InvalidKey) (mlkem-encapsulation-key ml-kem/MlKem768 (slice-bytes pk 0 1184)))
 
 -- | The public key of a private key.
-hpke-public-key-of: HpkePrivateKey -> HpkePublicKey
+hpke-public-key-of: PrivateKey -> PublicKey
 hpke-public-key-of k = case k of
-  HpkePrivateKey kem sk -> HpkePublicKey kem (public-bytes kem sk)
+  PrivateKey kem sk -> PublicKey kem (public-bytes kem sk)
 
 -- | The serialized public key of a valid serialized private key.
-public-bytes: HpkeKem -> Bytes -> Bytes
+public-bytes: Kem -> Bytes -> Bytes
 public-bytes kem sk = case kem of
-  HpkeDhkemX25519 -> (case x25519-private-key sk of
-    Ok k -> x25519-public-key k
-    Err e -> bytes-new 32)
-  HpkeDhkemP256 -> (case p256-private-key sk of
-    Ok k -> p256-public-key-bytes (p256-public-key-of k)
-    Err e -> bytes-new 65)
-  HpkeDhkemP384 -> (case p384-private-key sk of
-    Ok k -> p384-public-key-bytes (p384-public-key-of k)
-    Err e -> bytes-new 97)
-  HpkeMlKem768 -> (case mlkem-decapsulation-key MlKem768 sk of
+  DhkemX25519 -> (case x25519/private-key sk of
+    Ok k -> x25519/public-key k
+    Err e -> new 32)
+  DhkemP256 -> (case p256/private-key sk of
+    Ok k -> p256/public-key-bytes (p256-public-key-of k)
+    Err e -> new 65)
+  DhkemP384 -> (case p384/private-key sk of
+    Ok k -> p384/public-key-bytes (p384-public-key-of k)
+    Err e -> new 97)
+  MlKem768 -> (case mlkem-decapsulation-key ml-kem/MlKem768 sk of
     Ok dk -> mlkem-encapsulation-key-bytes (mlkem-encapsulation-key-of dk)
-    Err _ -> bytes-new 1184)
-  HpkeMlKem1024 -> (case mlkem-decapsulation-key MlKem1024 sk of
+    Err _ -> new 1184)
+  MlKem1024 -> (case mlkem-decapsulation-key ml-kem/MlKem1024 sk of
     Ok dk -> mlkem-encapsulation-key-bytes (mlkem-encapsulation-key-of dk)
-    Err _ -> bytes-new 1568)
-  HpkeMlKem768X25519 -> (case xwing-expand-sk sk of
-    Ok (dk-m, _, pk-x) -> bytes-concat [mlkem-encapsulation-key-bytes (mlkem-encapsulation-key-of dk-m), pk-x]
-    Err _ -> bytes-new 1216)
+    Err _ -> new 1568)
+  MlKem768X25519 -> (case xwing-expand-sk sk of
+    Ok (dk-m, _, pk-x) -> build/concat [mlkem-encapsulation-key-bytes (mlkem-encapsulation-key-of dk-m), pk-x]
+    Err _ -> new 1216)
 
 -- | The serialized private key.
-hpke-private-key-bytes: HpkePrivateKey -> Bytes
-hpke-private-key-bytes k = case k of HpkePrivateKey kem sk -> bytes-clone sk
+private-key-bytes: PrivateKey -> Bytes
+private-key-bytes k = case k of PrivateKey kem sk -> build/clone sk
 
 -- | The serialized public key.
-hpke-public-key-bytes: HpkePublicKey -> Bytes
-hpke-public-key-bytes k = case k of HpkePublicKey kem pk -> bytes-clone pk
+public-key-bytes: PublicKey -> Bytes
+public-key-bytes k = case k of PublicKey kem pk -> build/clone pk
 
 -- | The KEM a private key belongs to.
-hpke-key-kem: HpkePrivateKey -> HpkeKem
-hpke-key-kem k = case k of HpkePrivateKey kem sk -> kem
+key-kem: PrivateKey -> Kem
+key-kem k = case k of PrivateKey kem sk -> kem
 
 -- | Diffie-Hellman between a serialized private key and a serialized public key of one DHKEM.
-dh: (seq: ResultSequencing HpkeError) => HpkeKem -> Bytes -> Bytes -> Result HpkeError Bytes
+dh: (seq: ResultSequencing Error) => Kem -> Bytes -> Bytes -> Result Error Bytes
 dh kem sk pk = case kem of
-  HpkeDhkemX25519 -> do
-    k <- map-err (\_ -> HpkeInvalidKey) (x25519-private-key sk)
-    map-err (\_ -> HpkeInvalidEncapsulation) (x25519-shared k pk)
-  HpkeDhkemP256 -> do
-    k <- map-err (\_ -> HpkeInvalidEncapsulation) (p256-private-key sk)
-    q <- map-err (\_ -> HpkeInvalidEncapsulation) (p256-public-key pk)
-    map-err (\_ -> HpkeInvalidEncapsulation) (p256-ecdh k q)
-  HpkeDhkemP384 -> do
-    k <- map-err (\_ -> HpkeInvalidEncapsulation) (p384-private-key sk)
-    q <- map-err (\_ -> HpkeInvalidEncapsulation) (p384-public-key pk)
-    map-err (\_ -> HpkeInvalidEncapsulation) (p384-ecdh k q)
-  other -> Err HpkeKeyMismatch
+  DhkemX25519 -> do
+    k <- map-err (\_ -> InvalidKey) (x25519/private-key sk)
+    map-err (\_ -> InvalidEncapsulation) (x25519/shared k pk)
+  DhkemP256 -> do
+    k <- map-err (\_ -> InvalidEncapsulation) (p256/private-key sk)
+    q <- map-err (\_ -> InvalidEncapsulation) (p256/public-key pk)
+    map-err (\_ -> InvalidEncapsulation) (p256/ecdh k q)
+  DhkemP384 -> do
+    k <- map-err (\_ -> InvalidEncapsulation) (p384/private-key sk)
+    q <- map-err (\_ -> InvalidEncapsulation) (p384/public-key pk)
+    map-err (\_ -> InvalidEncapsulation) (p384/ecdh k q)
+  other -> Err KeyMismatch
 
 -- | ExtractAndExpand: the DHKEM shared secret from the Diffie-Hellman output and the KEM context.
-kem-secret: (seq: ResultSequencing HpkeError) => HpkeKem -> Bytes -> Bytes -> Result HpkeError Bytes
+kem-secret: (seq: ResultSequencing Error) => Kem -> Bytes -> Bytes -> Result Error Bytes
 kem-secret kem shared context = do
   let suite = kem-suite kem
       prf = dhkem-prf kem
-  prk <- labeled-extract prf suite (bytes-new 0) "eae_prk" shared
+  prk <- labeled-extract prf suite (new 0) "eae_prk" shared
   labeled-expand prf suite prk "shared_secret" context (dhkem-secret-size kem)
 
 -- | Encapsulate to a recipient with an ephemeral key/seed, optionally authenticated by a sender key (DHKEM only):
 -- returns `(enc, shared_secret)`.
-encap: (seq: ResultSequencing HpkeError) => HpkeKem -> Bytes -> Bytes -> Option HpkePrivateKey -> Result HpkeError (Bytes, Bytes)
+encap: (seq: ResultSequencing Error) => Kem -> Bytes -> Bytes -> Option PrivateKey -> Result Error (Bytes, Bytes)
 encap kem pkr ske sender = case kem of
-  HpkeMlKem768 -> encap-mlkem MlKem768 pkr ske sender
-  HpkeMlKem1024 -> encap-mlkem MlKem1024 pkr ske sender
-  HpkeMlKem768X25519 -> encap-xwing pkr ske sender
+  MlKem768 -> encap-mlkem ml-kem/MlKem768 pkr ske sender
+  MlKem1024 -> encap-mlkem ml-kem/MlKem1024 pkr ske sender
+  MlKem768X25519 -> encap-xwing pkr ske sender
   other -> do
     let enc = public-bytes kem ske
     d1 <- dh kem ske pkr
     s <- case sender of
-      None -> kem-secret kem d1 (bytes-concat [enc, pkr])
-      Some (HpkePrivateKey _ sks) -> do
+      None -> kem-secret kem d1 (build/concat [enc, pkr])
+      Some (PrivateKey _ sks) -> do
         d2 <- dh kem sks pkr
-        kem-secret kem (bytes-concat [d1, d2]) (bytes-concat [enc, pkr, public-bytes kem sks])
+        kem-secret kem (build/concat [d1, d2]) (build/concat [enc, pkr, public-bytes kem sks])
     Ok (enc, s)
 
 -- | Pure ML-KEM encapsulation (Base/PSK modes only; rejects Auth mode per draft-ietf-hpke-pq).
-encap-mlkem: (seq: ResultSequencing HpkeError) => MlKemParameters -> Bytes -> Bytes -> Option HpkePrivateKey -> Result HpkeError (Bytes, Bytes)
+encap-mlkem: (seq: ResultSequencing Error) => Parameters -> Bytes -> Bytes -> Option PrivateKey -> Result Error (Bytes, Bytes)
 encap-mlkem p pkr ske sender = case sender of
-  Some _ -> Err HpkeKeyMismatch
+  Some _ -> Err KeyMismatch
   None ->
-    if bytes-len ske < 32 then Err HpkeInvalidKey
+    if len ske < 32 then Err InvalidKey
     else do
-      ek <- map-err (\_ -> HpkeInvalidKey) (mlkem-encapsulation-key p pkr)
-      pair <- map-err (\_ -> HpkeInvalidEncapsulation) (mlkem-encapsulate-with ek (slice-bytes ske 0 32))
+      ek <- map-err (\_ -> InvalidKey) (mlkem-encapsulation-key p pkr)
+      pair <- map-err (\_ -> InvalidEncapsulation) (mlkem-encapsulate-with ek (slice-bytes ske 0 32))
       case pair of (ss, ct) -> Ok (ct, ss)
 
 -- | X-Wing hybrid encapsulation (Base/PSK modes only; rejects Auth mode per draft-connolly-cfrg-xwing-kem).
-encap-xwing: (seq: ResultSequencing HpkeError) => Bytes -> Bytes -> Option HpkePrivateKey -> Result HpkeError (Bytes, Bytes)
+encap-xwing: (seq: ResultSequencing Error) => Bytes -> Bytes -> Option PrivateKey -> Result Error (Bytes, Bytes)
 encap-xwing pkr ske sender = case sender of
-  Some _ -> Err HpkeKeyMismatch
+  Some _ -> Err KeyMismatch
   None ->
-    if bytes-len pkr /= 1216 || bytes-len ske /= 32 then Err HpkeInvalidKey
+    if len pkr /= 1216 || len ske /= 32 then Err InvalidKey
     else do
       let pk-m = slice-bytes pkr 0 1184
           pk-x = slice-bytes pkr 1184 1216
           rand = shake256-sum ske 64
-      ek-m <- map-err (\_ -> HpkeInvalidKey) (mlkem-encapsulation-key MlKem768 pk-m)
-      mres <- map-err (\_ -> HpkeInvalidEncapsulation) (mlkem-encapsulate-with ek-m (slice-bytes rand 0 32))
+      ek-m <- map-err (\_ -> InvalidKey) (mlkem-encapsulation-key ml-kem/MlKem768 pk-m)
+      mres <- map-err (\_ -> InvalidEncapsulation) (mlkem-encapsulate-with ek-m (slice-bytes rand 0 32))
       case mres of
         (ss-m, ct-m) -> do
-          ek-x <- map-err (\_ -> HpkeInvalidKey) (x25519-private-key (slice-bytes rand 32 64))
-          let ct-x = x25519-public-key ek-x
-          ss-x <- map-err (\_ -> HpkeInvalidEncapsulation) (x25519-shared ek-x pk-x)
-          Ok (bytes-concat [ct-m, ct-x], xwing-combine ss-m ss-x ct-x pk-x)
+          ek-x <- map-err (\_ -> InvalidKey) (x25519/private-key (slice-bytes rand 32 64))
+          let ct-x = x25519/public-key ek-x
+          ss-x <- map-err (\_ -> InvalidEncapsulation) (x25519/shared ek-x pk-x)
+          Ok (build/concat [ct-m, ct-x], xwing-combine ss-m ss-x ct-x pk-x)
 
 -- | Decapsulate with the recipient's key, optionally checking a sender key (DHKEM only): returns `shared_secret`.
-decap: (seq: ResultSequencing HpkeError) => HpkeKem -> Bytes -> Bytes -> Option HpkePublicKey -> Result HpkeError Bytes
+decap: (seq: ResultSequencing Error) => Kem -> Bytes -> Bytes -> Option PublicKey -> Result Error Bytes
 decap kem skr enc sender = case kem of
-  HpkeMlKem768 -> decap-mlkem MlKem768 skr enc sender
-  HpkeMlKem1024 -> decap-mlkem MlKem1024 skr enc sender
-  HpkeMlKem768X25519 -> decap-xwing skr enc sender
+  MlKem768 -> decap-mlkem ml-kem/MlKem768 skr enc sender
+  MlKem1024 -> decap-mlkem ml-kem/MlKem1024 skr enc sender
+  MlKem768X25519 -> decap-xwing skr enc sender
   other -> do
     let pkr = public-bytes kem skr
     d1 <- dh kem skr enc
     case sender of
-      None -> kem-secret kem d1 (bytes-concat [enc, pkr])
-      Some (HpkePublicKey _ pks) -> do
+      None -> kem-secret kem d1 (build/concat [enc, pkr])
+      Some (PublicKey _ pks) -> do
         d2 <- dh kem skr pks
-        kem-secret kem (bytes-concat [d1, d2]) (bytes-concat [enc, pkr, pks])
+        kem-secret kem (build/concat [d1, d2]) (build/concat [enc, pkr, pks])
 
 -- | Pure ML-KEM decapsulation (Base/PSK modes only; rejects Auth mode per draft-ietf-hpke-pq).
-decap-mlkem: (seq: ResultSequencing HpkeError) => MlKemParameters -> Bytes -> Bytes -> Option HpkePublicKey -> Result HpkeError Bytes
+decap-mlkem: (seq: ResultSequencing Error) => Parameters -> Bytes -> Bytes -> Option PublicKey -> Result Error Bytes
 decap-mlkem p skr enc sender = case sender of
-  Some _ -> Err HpkeKeyMismatch
+  Some _ -> Err KeyMismatch
   None -> do
-    dk <- map-err (\_ -> HpkeInvalidKey) (mlkem-decapsulation-key p skr)
-    map-err (\_ -> HpkeInvalidEncapsulation) (mlkem-decapsulate dk enc)
+    dk <- map-err (\_ -> InvalidKey) (mlkem-decapsulation-key p skr)
+    map-err (\_ -> InvalidEncapsulation) (mlkem-decapsulate dk enc)
 
 -- | X-Wing hybrid decapsulation (Base/PSK modes only; rejects Auth mode per draft-connolly-cfrg-xwing-kem).
-decap-xwing: (seq: ResultSequencing HpkeError) => Bytes -> Bytes -> Option HpkePublicKey -> Result HpkeError Bytes
+decap-xwing: (seq: ResultSequencing Error) => Bytes -> Bytes -> Option PublicKey -> Result Error Bytes
 decap-xwing skr enc sender = case sender of
-  Some _ -> Err HpkeKeyMismatch
+  Some _ -> Err KeyMismatch
   None ->
-    if bytes-len enc /= 1120 then Err HpkeInvalidEncapsulation
+    if len enc /= 1120 then Err InvalidEncapsulation
     else do
       expanded <- xwing-expand-sk skr
       case expanded of
         (dk-m, sk-x, pk-x) -> do
           let ct-m = slice-bytes enc 0 1088
               ct-x = slice-bytes enc 1088 1120
-          ss-m <- map-err (\_ -> HpkeInvalidEncapsulation) (mlkem-decapsulate dk-m ct-m)
-          ss-x <- map-err (\_ -> HpkeInvalidEncapsulation) (x25519-shared sk-x ct-x)
+          ss-m <- map-err (\_ -> InvalidEncapsulation) (mlkem-decapsulate dk-m ct-m)
+          ss-x <- map-err (\_ -> InvalidEncapsulation) (x25519/shared sk-x ct-x)
           Ok (xwing-combine ss-m ss-x ct-x pk-x)
 
 -- ---------------------------------------------------------------------
@@ -593,40 +604,40 @@ mode-of auth psk = (if auth then (2: Nat) else (0: Nat)) + (case psk of
   None -> (0: Nat))
 
 -- | The pre-shared key and identifier (empty for none), checked for consistency.
-psk-parts: Option (Bytes, Bytes) -> Result HpkeError (Bytes, Bytes)
+psk-parts: Option (Bytes, Bytes) -> Result Error (Bytes, Bytes)
 psk-parts psk = case psk of
-  None -> Ok (bytes-new 0, bytes-new 0)
-  Some (key, id) -> if bytes-len key == 0 || bytes-len id == 0 then Err HpkeInconsistentPsk else Ok (key, id)
+  None -> Ok (new 0, new 0)
+  Some (key, id) -> if len key == 0 || len id == 0 then Err InconsistentPsk else Ok (key, id)
 
 -- | KeySchedule: the context for a shared secret, info and pre-shared key in a mode.
-key-schedule: (seq: ResultSequencing HpkeError) => HpkeSuite -> Nat -> Bytes -> Bytes -> Bytes -> Bytes -> Result HpkeError HpkeContext
+key-schedule: (seq: ResultSequencing Error) => Suite -> Nat -> Bytes -> Bytes -> Bytes -> Bytes -> Result Error Context
 key-schedule s mode shared info psk psk-id = case s of
-  HpkeSuite _ kdf aead -> do
+  Suite _ kdf aead -> do
     let prf = prf-of kdf
         suite = hpke-suite-id s
-        empty = bytes-new 0
+        empty = new 0
     pid <- labeled-extract prf suite empty "psk_id_hash" psk-id
     ih <- labeled-extract prf suite empty "info_hash" info
-    let context = bytes-concat [i2osp mode 1, pid, ih]
+    let context = build/concat [i2osp mode 1, pid, ih]
     secret <- labeled-extract prf suite shared "secret" psk
     key <- labeled-expand prf suite secret "key" context (key-size aead)
     nonce <- labeled-expand prf suite secret "base_nonce" context (nonce-size aead)
     exporter <- labeled-expand prf suite secret "exp" context (hash-size kdf)
-    Ok (HpkeContext s key nonce exporter 0)
+    Ok (Context s key nonce exporter 0)
 
 -- | Set up a sender context to a recipient's public key with an ephemeral private key; a sender key selects an
 -- authenticated mode and a (key, identifier) pair a PSK mode. Returns the encapsulated key and the context.
-hpke-setup-sender: HpkeSuite -> HpkePublicKey -> Bytes -> Option HpkePrivateKey -> Option (Bytes, Bytes) -> HpkePrivateKey -> Result HpkeError (Bytes, HpkeContext)
-hpke-setup-sender s recipient info sender psk ephemeral = setup-sender-go s recipient info sender psk ephemeral
+setup-sender: Suite -> PublicKey -> Bytes -> Option PrivateKey -> Option (Bytes, Bytes) -> PrivateKey -> Result Error (Bytes, Context)
+setup-sender s recipient info sender psk ephemeral = setup-sender-go s recipient info sender psk ephemeral
 
 -- | Internal `ResultSequencing` implementation of `hpke-setup-sender`.
-setup-sender-go: (seq: ResultSequencing HpkeError) => HpkeSuite -> HpkePublicKey -> Bytes -> Option HpkePrivateKey -> Option (Bytes, Bytes) -> HpkePrivateKey -> Result HpkeError (Bytes, HpkeContext)
+setup-sender-go: (seq: ResultSequencing Error) => Suite -> PublicKey -> Bytes -> Option PrivateKey -> Option (Bytes, Bytes) -> PrivateKey -> Result Error (Bytes, Context)
 setup-sender-go s recipient info sender psk ephemeral = case (recipient, ephemeral) of
-  (HpkePublicKey rkem pkr, HpkePrivateKey ekem ske) ->
-    if not (same-kem rkem (hpke-suite-kem s)) || not (same-kem ekem (hpke-suite-kem s)) || not (sender-matches s sender) then Err HpkeKeyMismatch
+  (PublicKey rkem pkr, PrivateKey ekem ske) ->
+    if bool/not (same-kem rkem (suite-kem s)) || bool/not (same-kem ekem (suite-kem s)) || bool/not (sender-matches s sender) then Err KeyMismatch
     else do
       parts <- psk-parts psk
-      made <- encap (hpke-suite-kem s) pkr ske sender
+      made <- encap (suite-kem s) pkr ske sender
       case (parts, made) of
         ((key, id), (enc, shared)) -> do
           ctx <- key-schedule s (mode-of (is-some sender) psk) shared info key id
@@ -634,15 +645,15 @@ setup-sender-go s recipient info sender psk ephemeral = case (recipient, ephemer
 
 -- | Set up a recipient context from the encapsulated key; a sender public key selects an authenticated mode and
 -- a (key, identifier) pair a PSK mode.
-hpke-setup-recipient: HpkeSuite -> HpkePrivateKey -> Bytes -> Bytes -> Option HpkePublicKey -> Option (Bytes, Bytes) -> Result HpkeError HpkeContext
-hpke-setup-recipient s recipient enc info sender psk = setup-recipient-go s recipient enc info sender psk
+setup-recipient: Suite -> PrivateKey -> Bytes -> Bytes -> Option PublicKey -> Option (Bytes, Bytes) -> Result Error Context
+setup-recipient s recipient enc info sender psk = setup-recipient-go s recipient enc info sender psk
 
 -- | Internal `ResultSequencing` implementation of `hpke-setup-recipient`.
-setup-recipient-go: (seq: ResultSequencing HpkeError) => HpkeSuite -> HpkePrivateKey -> Bytes -> Bytes -> Option HpkePublicKey -> Option (Bytes, Bytes) -> Result HpkeError HpkeContext
+setup-recipient-go: (seq: ResultSequencing Error) => Suite -> PrivateKey -> Bytes -> Bytes -> Option PublicKey -> Option (Bytes, Bytes) -> Result Error Context
 setup-recipient-go s recipient enc info sender psk = case recipient of
-  HpkePrivateKey rkem skr ->
-    if not (same-kem rkem (hpke-suite-kem s)) || not (public-matches s sender) then Err HpkeKeyMismatch
-    else if not (bytes-len enc == hpke-enc-size rkem) then Err HpkeInvalidEncapsulation
+  PrivateKey rkem skr ->
+    if bool/not (same-kem rkem (suite-kem s)) || bool/not (public-matches s sender) then Err KeyMismatch
+    else if bool/not (len enc == enc-size rkem) then Err InvalidEncapsulation
     else do
       parts <- psk-parts psk
       shared <- decap rkem skr enc sender
@@ -650,47 +661,47 @@ setup-recipient-go s recipient enc info sender psk = case recipient of
         (key, id) -> key-schedule s (mode-of (is-some-public sender) psk) shared info key id
 
 -- | Whether an optional sender key belongs to the suite's KEM.
-sender-matches: HpkeSuite -> Option HpkePrivateKey -> Bool
+sender-matches: Suite -> Option PrivateKey -> Bool
 sender-matches s sender = case sender of
   None -> True
-  Some k -> same-kem (hpke-key-kem k) (hpke-suite-kem s)
+  Some k -> same-kem (key-kem k) (suite-kem s)
 
 -- | Whether an optional sender public key belongs to the suite's KEM.
-public-matches: HpkeSuite -> Option HpkePublicKey -> Bool
+public-matches: Suite -> Option PublicKey -> Bool
 public-matches s sender = case sender of
   None -> True
-  Some (HpkePublicKey kem _) -> same-kem kem (hpke-suite-kem s)
+  Some (PublicKey kem _) -> same-kem kem (suite-kem s)
 
 -- | Whether a sender key is present.
-is-some: Option HpkePrivateKey -> Bool
+is-some: Option PrivateKey -> Bool
 is-some k = case k of
   Some _ -> True
   None -> False
 
 -- | Whether a sender public key is present.
-is-some-public: Option HpkePublicKey -> Bool
+is-some-public: Option PublicKey -> Bool
 is-some-public k = case k of
   Some _ -> True
   None -> False
 
 -- | The sequence number of the next message.
-hpke-sequence: HpkeContext -> Nat
-hpke-sequence ctx = case ctx of HpkeContext _ _ _ _ seq -> seq
+sequence: Context -> Nat
+sequence ctx = case ctx of Context _ _ _ _ seq -> seq
 
 -- | The nonce for a sequence number: the base nonce XOR its big-endian encoding.
 nonce-for: Bytes -> Nat -> Bytes
 nonce-for base seq = do
-  let n = bytes-len base
+  let n = len base
       counter = i2osp seq n
-      out = bytes-new n
+      out = new n
   xor-into out base counter 0
   out
 
 -- | XOR bytes i onwards.
 xor-into: Bytes -> Bytes -> Bytes -> Nat -> Unit
-xor-into out a b i = if i >= bytes-len out then ()
+xor-into out a b i = if i >= len out then ()
   else do
-    bytes-set out i (u8-to-nat (byte (at a i) ^ byte (at b i)))
+    bytes/set out i (u8-to-nat (byte (at a i) ^ byte (at b i)))
     xor-into out a b (i + 1)
 
 -- | The largest sequence number a nonce of n bytes allows (2^(8n) - 1).
@@ -707,68 +718,68 @@ minus: Nat -> Nat -> Nat
 minus a b = if b <= a then a - b else 0
 
 -- | Seal the next message: the ciphertext (with tag) and the context for the message after it.
-hpke-seal: HpkeContext -> Bytes -> Bytes -> Result HpkeError (Bytes, HpkeContext)
-hpke-seal ctx aad plaintext = case ctx of
-  HpkeContext s key base exporter seq ->
-    if seq >= seq-limit (bytes-len base) then (case hpke-suite-aead s of
-      HpkeExportOnly -> Err HpkeExportOnlyAead
-      other -> Err HpkeMessageLimit)
-    else map-result (\ct -> (ct, HpkeContext s key base exporter (seq + 1))) (aead-seal (hpke-suite-aead s) key (nonce-for base seq) plaintext aad)
+seal: Context -> Bytes -> Bytes -> Result Error (Bytes, Context)
+seal ctx aad plaintext = case ctx of
+  Context s key base exporter seq ->
+    if seq >= seq-limit (len base) then (case suite-aead s of
+      ExportOnly -> Err ExportOnlyAead
+      other -> Err MessageLimit)
+    else result/map (\ct -> (ct, Context s key base exporter (seq + 1))) (aead-seal (suite-aead s) key (nonce-for base seq) plaintext aad)
 
 -- | Open the next message: the plaintext and the context for the message after it.
-hpke-open: HpkeContext -> Bytes -> Bytes -> Result HpkeError (Bytes, HpkeContext)
-hpke-open ctx aad ciphertext = case ctx of
-  HpkeContext s key base exporter seq ->
-    if seq >= seq-limit (bytes-len base) then (case hpke-suite-aead s of
-      HpkeExportOnly -> Err HpkeExportOnlyAead
-      other -> Err HpkeMessageLimit)
-    else map-result (\pt -> (pt, HpkeContext s key base exporter (seq + 1))) (aead-open (hpke-suite-aead s) key (nonce-for base seq) ciphertext aad)
+open: Context -> Bytes -> Bytes -> Result Error (Bytes, Context)
+open ctx aad ciphertext = case ctx of
+  Context s key base exporter seq ->
+    if seq >= seq-limit (len base) then (case suite-aead s of
+      ExportOnly -> Err ExportOnlyAead
+      other -> Err MessageLimit)
+    else result/map (\pt -> (pt, Context s key base exporter (seq + 1))) (aead-open (suite-aead s) key (nonce-for base seq) ciphertext aad)
 
 -- | AEAD sealing with a key and nonce.
-aead-seal: (seq: ResultSequencing HpkeError) => HpkeAead -> Bytes -> Bytes -> Bytes -> Bytes -> Result HpkeError Bytes
+aead-seal: (seq: ResultSequencing Error) => Aead -> Bytes -> Bytes -> Bytes -> Bytes -> Result Error Bytes
 aead-seal aead key nonce plaintext aad = case aead of
-  HpkeExportOnly -> Err HpkeExportOnlyAead
-  HpkeChaCha20Poly1305 -> map-err (\_ -> HpkeMessageLimit) (chacha20poly1305-seal key nonce plaintext aad)
+  ExportOnly -> Err ExportOnlyAead
+  ChaCha20Poly1305 -> map-err (\_ -> MessageLimit) (chacha20poly1305-seal key nonce plaintext aad)
   other -> do
-    k <- map-err (\_ -> HpkeInvalidKey) (aes-key key)
-    map-err (\_ -> HpkeMessageLimit) (gcm-seal (gcm (aes-cipher k)) nonce plaintext aad)
+    k <- map-err (\_ -> InvalidKey) (aes/key key)
+    map-err (\_ -> MessageLimit) (gcm-seal (gcm (cipher k)) nonce plaintext aad)
 
 -- | AEAD opening with a key and nonce.
-aead-open: (seq: ResultSequencing HpkeError) => HpkeAead -> Bytes -> Bytes -> Bytes -> Bytes -> Result HpkeError Bytes
+aead-open: (seq: ResultSequencing Error) => Aead -> Bytes -> Bytes -> Bytes -> Bytes -> Result Error Bytes
 aead-open aead key nonce ciphertext aad = case aead of
-  HpkeExportOnly -> Err HpkeExportOnlyAead
-  HpkeChaCha20Poly1305 -> map-err (\_ -> HpkeOpenFailed) (chacha20poly1305-open key nonce ciphertext aad)
+  ExportOnly -> Err ExportOnlyAead
+  ChaCha20Poly1305 -> map-err (\_ -> OpenFailed) (chacha20poly1305-open key nonce ciphertext aad)
   other -> do
-    k <- map-err (\_ -> HpkeInvalidKey) (aes-key key)
-    map-err (\_ -> HpkeOpenFailed) (gcm-open (gcm (aes-cipher k)) nonce ciphertext aad)
+    k <- map-err (\_ -> InvalidKey) (aes/key key)
+    map-err (\_ -> OpenFailed) (gcm-open (gcm (cipher k)) nonce ciphertext aad)
 
 -- | Export a secret of a length for an exporter context (at most 255 hash outputs).
-hpke-export: HpkeContext -> Bytes -> Nat -> Result HpkeError Bytes
+hpke-export: Context -> Bytes -> Nat -> Result Error Bytes
 hpke-export ctx context size = case ctx of
-  HpkeContext s _ _ exporter _ ->
-    if size > 255 * hash-size (hpke-suite-kdf s) then Err HpkeExportTooLong
-    else labeled-expand (prf-of (hpke-suite-kdf s)) (hpke-suite-id s) exporter "sec" context size
+  Context s _ _ exporter _ ->
+    if size > 255 * hash-size (suite-kdf s) then Err ExportTooLong
+    else labeled-expand (prf-of (suite-kdf s)) (hpke-suite-id s) exporter "sec" context size
 
 -- | Single-shot sealing: set up a sender context and seal one message; the encapsulated key and ciphertext.
-hpke-seal-once: HpkeSuite -> HpkePublicKey -> Bytes -> Bytes -> Bytes -> Option HpkePrivateKey -> Option (Bytes, Bytes) -> HpkePrivateKey -> Result HpkeError (Bytes, Bytes)
-hpke-seal-once s recipient info aad plaintext sender psk ephemeral = seal-once-go s recipient info aad plaintext sender psk ephemeral
+seal-once: Suite -> PublicKey -> Bytes -> Bytes -> Bytes -> Option PrivateKey -> Option (Bytes, Bytes) -> PrivateKey -> Result Error (Bytes, Bytes)
+seal-once s recipient info aad plaintext sender psk ephemeral = seal-once-go s recipient info aad plaintext sender psk ephemeral
 
 -- | Internal `ResultSequencing` implementation of `hpke-seal-once`.
-seal-once-go: (seq: ResultSequencing HpkeError) => HpkeSuite -> HpkePublicKey -> Bytes -> Bytes -> Bytes -> Option HpkePrivateKey -> Option (Bytes, Bytes) -> HpkePrivateKey -> Result HpkeError (Bytes, Bytes)
+seal-once-go: (seq: ResultSequencing Error) => Suite -> PublicKey -> Bytes -> Bytes -> Bytes -> Option PrivateKey -> Option (Bytes, Bytes) -> PrivateKey -> Result Error (Bytes, Bytes)
 seal-once-go s recipient info aad plaintext sender psk ephemeral = do
-  setup <- hpke-setup-sender s recipient info sender psk ephemeral
+  setup <- setup-sender s recipient info sender psk ephemeral
   case setup of
     (enc, ctx) -> do
-      sealed <- hpke-seal ctx aad plaintext
+      sealed <- seal ctx aad plaintext
       case sealed of (ct, _) -> Ok (enc, ct)
 
 -- | Single-shot opening: set up a recipient context and open one message.
-hpke-open-once: HpkeSuite -> HpkePrivateKey -> Bytes -> Bytes -> Bytes -> Bytes -> Option HpkePublicKey -> Option (Bytes, Bytes) -> Result HpkeError Bytes
-hpke-open-once s recipient enc info aad ciphertext sender psk = open-once-go s recipient enc info aad ciphertext sender psk
+open-once: Suite -> PrivateKey -> Bytes -> Bytes -> Bytes -> Bytes -> Option PublicKey -> Option (Bytes, Bytes) -> Result Error Bytes
+open-once s recipient enc info aad ciphertext sender psk = open-once-go s recipient enc info aad ciphertext sender psk
 
 -- | Internal `ResultSequencing` implementation of `hpke-open-once`.
-open-once-go: (seq: ResultSequencing HpkeError) => HpkeSuite -> HpkePrivateKey -> Bytes -> Bytes -> Bytes -> Bytes -> Option HpkePublicKey -> Option (Bytes, Bytes) -> Result HpkeError Bytes
+open-once-go: (seq: ResultSequencing Error) => Suite -> PrivateKey -> Bytes -> Bytes -> Bytes -> Bytes -> Option PublicKey -> Option (Bytes, Bytes) -> Result Error Bytes
 open-once-go s recipient enc info aad ciphertext sender psk = do
-  ctx <- hpke-setup-recipient s recipient enc info sender psk
-  opened <- hpke-open ctx aad ciphertext
+  ctx <- setup-recipient s recipient enc info sender psk
+  opened <- open ctx aad ciphertext
   case opened of (pt, _) -> Ok pt

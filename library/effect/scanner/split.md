@@ -1,0 +1,127 @@
+# effect/scanner/split
+
+Byte-preserving token splitters with explicit absent, empty and final token states.
+
+<div class="doc-mod-bar"><div class="doc-mod-bar-primary"><span class="support-tag support-tag--current">cinch/stdlib</span> <code>import effect/scanner/split</code></div><div class="doc-mod-bar-links"><a href="/packages/stdlib/effect/scanner/split/source/">View source</a><a href="/packages/search/?q=%2Beffect/scanner/split">Search module</a><a href="/reference-sources/effect/scanner/split.cinch" download="split.cinch">Download .cinch</a><a href="/packages/stdlib/">All stdlib modules</a></div></div>
+
+**Dependencies:** [data/bool](../../data/bool.md), [data/bytes](../../data/bytes.md), [data/bytes/utf8](../../data/bytes/utf8.md), [data/char](../../data/char.md), [data/int](../../data/int.md), [data/machine](../../data/machine.md), [data/nat](../../data/nat.md), [data/option](../../data/option.md), [data/string](../../data/string.md), [data/unicode/kernel](../../data/unicode/kernel.md), [effect/buffered/core](../buffered/core.md), [effect/buffered/internal/scan](../buffered/internal/scan.md).
+
+<details class="doc-notes"><summary>Module notes</summary>
+
+Byte-preserving token splitters with explicit absent, empty and final token states.
+Built-in tokens are fresh. Custom callbacks receive a private own-span and their
+returned tokens are snapshotted before retention. Empty nonterminal direct calls
+request more input; they never inspect storage outside the logical byte span.
+
+</details>
+
+<details class="doc-synopsis" open><summary>Synopsis (11 declarations)</summary>
+<ul class="doc-synopsis-list"><li><a class="syn-name" href="#t-ScanError">ScanError</a><code class="syn-sig"><span class="tok-keyword">data</span> <strong class="doc-decl-name tok-constructor">ScanError</strong></code></li><li><a class="syn-name" href="#t-ScanSplit">ScanSplit</a><code class="syn-sig"><span class="tok-keyword">data</span> <strong class="doc-decl-name tok-constructor">ScanSplit</strong></code></li><li><a class="syn-name" href="#t-ScanStep">ScanStep</a><code class="syn-sig"><span class="tok-keyword">data</span> <strong class="doc-decl-name tok-constructor">ScanStep</strong></code></li><li><a class="syn-name" href="#v-scan-apply">scan-apply</a><code class="syn-sig"><strong class="doc-decl-name tok-variable">scan-apply</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanSplit" title="effect/scanner/split.ScanSplit">ScanSplit</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code></li><li><a class="syn-name" href="#v-scan-apply-between">scan-apply-between</a><code class="syn-sig"><strong class="doc-decl-name tok-variable">scan-apply-between</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanSplit" title="effect/scanner/split.ScanSplit">ScanSplit</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code></li><li><a class="syn-name" href="#v-scan-bytes">scan-bytes</a><code class="syn-sig"><strong class="doc-decl-name tok-variable">scan-bytes</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code></li><li><a class="syn-name" href="#v-scan-error-message">scan-error-message</a><code class="syn-sig"><strong class="doc-decl-name tok-variable">scan-error-message</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/string/#t-String" title="data/string.String">String</a></code></li><li><a class="syn-name" href="#v-scan-lines">scan-lines</a><code class="syn-sig"><strong class="doc-decl-name tok-variable">scan-lines</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code></li><li><a class="syn-name" href="#v-scan-runes">scan-runes</a><code class="syn-sig"><strong class="doc-decl-name tok-variable">scan-runes</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code></li><li><a class="syn-name" href="#v-scan-split">scan-split</a><code class="syn-sig"><strong class="doc-decl-name tok-variable">scan-split</strong>: (<a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a>) <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanSplit" title="effect/scanner/split.ScanSplit">ScanSplit</a></code></li><li><a class="syn-name" href="#v-scan-words">scan-words</a><code class="syn-sig"><strong class="doc-decl-name tok-variable">scan-words</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code></li></ul>
+</details>
+
+# Types
+
+<article class="doc-entry" id="t-ScanError">
+<div class="doc-sig-bar"><code class="doc-sig"><span class="tok-keyword">data</span> <strong class="doc-decl-name tok-constructor">ScanError</strong></code><span class="doc-sig-links"><a href="#t-ScanError" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L25" title="View source at line 25">Source</a></span></div>
+<div class="doc-body">
+
+A checked scanner failure, final-token sentinel, source failure or explicit custom diagnostic.
+
+<div class="doc-children"><h4>Constructors</h4><ul><li id="k-TooLong"><code><strong class="tok-constructor">TooLong</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">The current token cannot fit in the configured buffer capacity and maximum.</div></li><li id="k-NegativeAdvance"><code><strong class="tok-constructor">NegativeAdvance</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/int/" title="Int">Int</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">A custom split callback reported a negative input advance.</div></li><li id="k-AdvanceTooFar"><code><strong class="tok-constructor">AdvanceTooFar</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/int/" title="Int">Int</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">A custom split callback advanced beyond its supplied logical byte span.</div></li><li id="k-BadReadCount"><code><strong class="tok-constructor">BadReadCount</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/int/" title="Int">Int</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">A source reported a negative, oversized or undersupplied byte count.</div></li><li id="k-FinalToken"><code><strong class="tok-constructor">FinalToken</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">A split callback requests successful termination, optionally delivering one final token.</div></li><li id="k-NoProgress"><code><strong class="tok-constructor">NoProgress</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">A source returned 101 consecutive empty reads without a terminal event.</div></li><li id="k-EmptyTokens"><code><strong class="tok-constructor">EmptyTokens</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">A terminal split callback returned more than 100 tokens without advancing input.</div></li><li id="k-EmptyTokensAfter"><code><strong class="tok-constructor">EmptyTokensAfter</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">Excessive terminal tokens also retain a previously observed structured source or split failure.</div></li><li id="k-Started"><code><strong class="tok-constructor">Started</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/string/#t-String" title="data/string.String">String</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">Buffer or split configuration was attempted after scanning had begun.</div></li><li id="k-SourceError"><code><strong class="tok-constructor">SourceError</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/buffered/core/#t-BufferError" title="effect/buffered/core.BufferError">BufferError</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">Preserve a source's original structured terminal error; ordinary end-of-input is suppressed by scanner-error.</div></li><li id="k-CustomError"><code><strong class="tok-constructor">CustomError</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/string/#t-String" title="data/string.String">String</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a></code><div class="doc-child-prose">A custom split callback supplied an application diagnostic.</div></li></ul></div>
+</div>
+</article>
+
+<article class="doc-entry" id="t-ScanSplit">
+<div class="doc-sig-bar"><code class="doc-sig"><span class="tok-keyword">data</span> <strong class="doc-decl-name tok-constructor">ScanSplit</strong></code><span class="doc-sig-links"><a href="#t-ScanSplit" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L70" title="View source at line 70">Source</a></span></div>
+<div class="doc-body">
+
+A pure split capability receiving owned bytes and a flag indicating any terminal source status.
+
+</div>
+</article>
+
+<article class="doc-entry" id="t-ScanStep">
+<div class="doc-sig-bar"><code class="doc-sig"><span class="tok-keyword">data</span> <strong class="doc-decl-name tok-constructor">ScanStep</strong></code><span class="doc-sig-links"><a href="#t-ScanStep" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L65" title="View source at line 65">Source</a></span></div>
+<div class="doc-body">
+
+A signed advance, optional token and optional split error; Some empty bytes is a delivered empty token.
+
+<div class="doc-children"><h4>Constructors</h4><ul><li id="k-ScanStep"><code><strong class="tok-constructor">ScanStep</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/int/" title="Int">Int</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/option/#t-Option" title="data/core.Option">Option</a> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/option/#t-Option" title="data/core.Option">Option</a> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code><div class="doc-child-prose">Final-token errors take precedence over the advance count; other counts are checked by the scanner.</div></li></ul></div>
+</div>
+</article>
+
+# Values
+
+<article class="doc-entry" id="v-scan-apply">
+<div class="doc-sig-bar"><code class="doc-sig"><strong class="doc-decl-name tok-variable">scan-apply</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanSplit" title="effect/scanner/split.ScanSplit">ScanSplit</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code><span class="doc-sig-links"><a href="#v-scan-apply" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L85" title="View source at line 85">Source</a></span></div>
+<div class="doc-body">
+
+Invoke a split capability with a fresh input own-span and own-span any mutable returned token.
+
+</div>
+</article>
+
+<article class="doc-entry" id="v-scan-apply-between">
+<div class="doc-sig-bar"><code class="doc-sig"><strong class="doc-decl-name tok-variable">scan-apply-between</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanSplit" title="effect/scanner/split.ScanSplit">ScanSplit</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/nat/" title="Nat">Nat</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code><span class="doc-sig-links"><a href="#v-scan-apply-between" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L90" title="View source at line 90">Source</a></span></div>
+<div class="doc-body">
+
+Invoke a splitter over a checked owner span with exactly one callback-input own-span and one retained-token own-span.
+Offsets are absolute and invalid bounds return a checked error without invoking the callback.
+
+</div>
+</article>
+
+<article class="doc-entry" id="v-scan-bytes">
+<div class="doc-sig-bar"><code class="doc-sig"><strong class="doc-decl-name tok-variable">scan-bytes</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code><span class="doc-sig-links"><a href="#v-scan-bytes" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L101" title="View source at line 101">Source</a></span></div>
+<div class="doc-body">
+
+Split one arbitrary byte; an empty input safely requests more data or completes at end-of-input.
+
+</div>
+</article>
+
+<article class="doc-entry" id="v-scan-error-message">
+<div class="doc-sig-bar"><code class="doc-sig"><strong class="doc-decl-name tok-variable">scan-error-message</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanError" title="effect/scanner/split.ScanError">ScanError</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/string/#t-String" title="data/string.String">String</a></code><span class="doc-sig-links"><a href="#v-scan-error-message" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L50" title="View source at line 50">Source</a></span></div>
+<div class="doc-body">
+
+Explain a scanner failure while retaining exact counts and original causes in its structured value.
+
+</div>
+</article>
+
+<article class="doc-entry" id="v-scan-lines">
+<div class="doc-sig-bar"><code class="doc-sig"><strong class="doc-decl-name tok-variable">scan-lines</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code><span class="doc-sig-links"><a href="#v-scan-lines" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L145" title="View source at line 145">Source</a></span></div>
+<div class="doc-body">
+
+Split LF-terminated lines, remove one optional preceding CR, and return a final nonempty unterminated line.
+
+</div>
+</article>
+
+<article class="doc-entry" id="v-scan-runes">
+<div class="doc-sig-bar"><code class="doc-sig"><strong class="doc-decl-name tok-variable">scan-runes</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code><span class="doc-sig-links"><a href="#v-scan-runes" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L107" title="View source at line 107">Source</a></span></div>
+<div class="doc-body">
+
+Split one shortest-form Unicode scalar, replacing each malformed input byte with encoded U+FFFD.
+An incomplete nonterminal encoding requests more input; invalid and truncated terminal bytes consume one byte each.
+
+</div>
+</article>
+
+<article class="doc-entry" id="v-scan-split">
+<div class="doc-sig-bar"><code class="doc-sig"><strong class="doc-decl-name tok-variable">scan-split</strong>: (<a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a>) <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanSplit" title="effect/scanner/split.ScanSplit">ScanSplit</a></code><span class="doc-sig-links"><a href="#v-scan-split" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L75" title="View source at line 75">Source</a></span></div>
+<div class="doc-body">
+
+Define a custom tokenization capability without exposing the scanner's private buffer.
+
+</div>
+</article>
+
+<article class="doc-entry" id="v-scan-words">
+<div class="doc-sig-bar"><code class="doc-sig"><strong class="doc-decl-name tok-variable">scan-words</strong>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bool/" title="Bool">Bool</a> <span class="tok-operator">-&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/effect/scanner/split/#t-ScanStep" title="effect/scanner/split.ScanStep">ScanStep</a></code><span class="doc-sig-links"><a href="#v-scan-words" title="Permalink">#</a><a href="/packages/stdlib/effect/scanner/split/source/#L177" title="View source at line 177">Source</a></span></div>
+<div class="doc-body">
+
+Split nonempty words on the Unicode White_Space property, retaining arbitrary non-whitespace bytes exactly.
+
+</div>
+</article>

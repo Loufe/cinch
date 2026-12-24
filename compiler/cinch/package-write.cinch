@@ -1,14 +1,18 @@
 -- Emit the same sectioned package read by cinch/package. Contract bodies
 -- are postorder nodes whether they came from source or an admitted package.
 
+import data/hash-map as hash-map
+import data/list as list
+import data/bool as bool
+import data/string as string
 import algebra/semigroup
 import cinch/document
 import cinch/packed-body
-import data/bytes (bytes-copy-range, bytes-len, bytes-new)
-import data/bytes/word (bytes-write-le32, bytes-write-le64)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length, reverse, sort, sort-by)
-import data/nat (nat-from-int, nat-to-i64, saturating-sub)
+import data/bytes (copy-range, len, new)
+import data/bytes/word (write-le32, write-le64)
+import data/hash-map (HashMap, empty)
+import data/list (length-nat, reverse, sort, sort-by)
+import data/nat (from-int, to-i64, saturating-sub)
 import effect/sequencing (ResultSequencing)
 
 export encode-interface-package, encode-object-package
@@ -21,24 +25,24 @@ data Tape = {
   count: Nat,
   cur: Bytes,
   cur-off: Nat,
-  chunks: List Bytes,
+  chunks: list/List Bytes,
   overflow: Bool,
 
 }
 empty-tape: Tape
-empty-tape = Tape 0 (bytes-new 0) 0 [] False
+empty-tape = Tape 0 (new 0) 0 [] False
 
 append-word: Nat -> Tape -> Tape
 append-word word (Tape count cur cur-off chunks overflow) =
   if overflow || word > 4294967295 then
     Tape (count + 1) cur cur-off chunks True
-  else if cur-off + 4 <= bytes-len cur then
-    let _ = bytes-write-le32 cur (nat-to-i64 cur-off) (wrapping-i64-to-u32 (nat-to-i64 word)) in
+  else if cur-off + 4 <= len cur then
+    let _ = write-le32 cur (to-i64 cur-off) (wrapping-i64-to-u32 (to-i64 word)) in
     Tape (count + 1) cur (cur-off + 4) chunks False
   else
-    let prev = if bytes-len cur == 0 then chunks else cur : chunks in
-    let buf = bytes-new tape-chunk-bytes in
-    let _ = if 4 <= bytes-len buf then bytes-write-le32 buf 0 (wrapping-i64-to-u32 (nat-to-i64 word)) else () in
+    let prev = if len cur == 0 then chunks else cur : chunks in
+    let buf = new tape-chunk-bytes in
+    let _ = if 4 <= len buf then write-le32 buf 0 (wrapping-i64-to-u32 (to-i64 word)) else () in
     Tape (count + 1) buf 4 prev False
 
 -- Tags and lengths, string spans and references all occupy two words.
@@ -46,17 +50,17 @@ append-word word (Tape count cur cur-off chunks overflow) =
 append-pair: Nat -> Nat -> Tape -> Tape
 append-pair first second tape = case tape of
   Tape count cur off chunks overflow ->
-    if not overflow && first <= 4294967295 && second <= 4294967295 && off + 8 <= bytes-len cur then
-      let low = wrapping-i64-to-u64 (nat-to-i64 first) in
-      let high = wrapping-shl-u64 (wrapping-i64-to-u64 (nat-to-i64 second)) 32 in
-      let _ = bytes-write-le64 cur (nat-to-i64 off) (bit-or-u64 low high) in
+    if bool/not overflow && first <= 4294967295 && second <= 4294967295 && off + 8 <= len cur then
+      let low = wrapping-i64-to-u64 (to-i64 first) in
+      let high = wrapping-shl-u64 (wrapping-i64-to-u64 (to-i64 second)) 32 in
+      let _ = write-le64 cur (to-i64 off) (bit-or-u64 low high) in
       Tape (count + 2) cur (off + 8) chunks False
     else append-word second (append-word first tape)
 
 append-four: Nat -> Nat -> Nat -> Nat -> Tape -> Tape
 append-four a b c d tape = append-pair c d (append-pair a b tape)
 
-append-words: List Nat -> Tape -> Tape
+append-words: list/List Nat -> Tape -> Tape
 append-words words tape = case words of
   [] -> tape
   word : more -> append-words more (append-word word tape)
@@ -66,20 +70,20 @@ data Strings = {
   count: Nat,
   size: Nat,
   spans: Tape,
-  chunks: List Bytes,
+  chunks: list/List Bytes,
 
 }
 empty-strings: Strings
-empty-strings = Strings hash-map-empty 0 0 empty-tape []
+empty-strings = Strings empty 0 0 empty-tape []
 
 intern: String -> Strings -> ((Nat, Nat, Nat), Strings)
 intern text pool = case pool of
-  Strings index count size spans chunks -> (case hash-map-lookup text index of
+  Strings index count size spans chunks -> (case hash-map/lookup text index of
     Some row -> (row, pool)
     None ->
-      let bytes = string-to-bytes text in let width = bytes-len bytes in
+      let bytes = to-bytes text in let width = len bytes in
       let row = (count, size, width) in
-      (row, Strings (hash-map-insert text row index) (count + 1) (size + width)
+      (row, Strings (hash-map/insert text row index) (count + 1) (size + width)
         (append-pair size width spans) (bytes : chunks)))
 
 intern-id: String -> Strings -> (Nat, Strings)
@@ -92,17 +96,17 @@ field name document = case document of
 
 compare-text: String -> String -> Ordering
 compare-text left right =
-  let order = string-compare left right in if order < 0 then LT else if order == 0 then EQ else GT
+  let order = string/compare left right in if order < 0 then LT else if order == 0 then EQ else GT
 
 compare-fields: (String, Json) -> (String, Json) -> Ordering
 compare-fields (left, value) (right, other) = compare-text left right
 
-array-items: Json -> List Json
+array-items: Json -> list/List Json
 array-items value = case value of
   JArr first rest -> first : (array-items rest)
   other -> []
 
-object-fields: Json -> List (String, Json)
+object-fields: Json -> list/List (String, Json)
 object-fields value = case value of
   JObj key item rest -> (key, item) : (object-fields rest)
   other -> []
@@ -110,15 +114,15 @@ object-fields value = case value of
 -- Definitions repeated in several exported closures are represented once.
 data Definitions = {
   field0: HashMap String Json,
-  field1: List (String, Json),
+  field1: list/List (String, Json),
 
 }
 collect-definitions: Json -> Definitions -> Result String Definitions
 collect-definitions rows state = case rows of
   JArr row rest -> (case (field "identity" row, state) of
-    (JStr identity, Definitions index ordered) -> (case hash-map-lookup identity index of
+    (JStr identity, Definitions index ordered) -> (case hash-map/lookup identity index of
       Some old -> if json-eq old row then collect-definitions rest state else Err "conflicting packed body definitions"
-      None -> collect-definitions rest (Definitions (hash-map-insert identity row index) ((identity, row) : ordered)))
+      None -> collect-definitions rest (Definitions (hash-map/insert identity row index) ((identity, row) : ordered)))
     other -> Err "missing packed body identity")
   JArrEnd -> Ok state
   other -> Err "invalid packed body definition table"
@@ -142,16 +146,16 @@ collect-bodies value state = case value of
     Ok next -> collect-bodies rest next
   other -> Ok state
 
-index-bodies: List (String, Json) -> Nat -> HashMap String Nat -> HashMap String Nat
+index-bodies: list/List (String, Json) -> Nat -> HashMap String Nat -> HashMap String Nat
 index-bodies rows position index = case rows of
   [] -> index
-  (name, value) : rest -> index-bodies rest (position + 1) (hash-map-insert name position index)
+  (name, value) : rest -> index-bodies rest (position + 1) (hash-map/insert name position index)
 
 data Nodes = {
   pool: Strings,
   nodes: Tape,
   operands: Tape,
-  targets: List Nat,
+  targets: list/List Nat,
 
 }
 add-node: Nat -> Nat -> Nat -> Nat -> Nodes -> (Nat, Nodes)
@@ -183,7 +187,7 @@ read-expression value = case value of
     PackedIf condition yes no -> IfNode (JTerm condition) (JTerm yes) (JTerm no)
     InvalidPackedTerm -> BadNode)
   other -> (case field "node" value of
-    JStr "local" -> (case field "slot" value of JNum slot | slot >= 0 -> LocalNode (nat-from-int slot); other -> BadNode)
+    JStr "local" -> (case field "slot" value of JNum slot | slot >= 0 -> LocalNode (from-int slot); other -> BadNode)
     JStr "number" -> (case (field "sort" value, field "decimal" value) of (JStr sort, JStr decimal) -> NumberNode sort decimal; other -> BadNode)
     JStr "bool" -> (case field "value" value of JBool yes -> BoolNode yes; other -> BadNode)
     JStr "primitive" -> (case field "operation" value of JStr operation -> ApplicationNode False operation (DocumentArguments (field "arguments" value)); other -> BadNode)
@@ -199,7 +203,7 @@ argument-head args = case args of
     NoPackedArguments -> None
     NextPackedArgument first rest -> Some (JTerm first, SpanArguments rest))
 
-emit-arguments: Nat -> HashMap String Nat -> Nat -> Arguments -> List Nat -> Nat -> Nodes -> Result String (Nat, Nat, Nodes)
+emit-arguments: Nat -> HashMap String Nat -> Nat -> Arguments -> list/List Nat -> Nat -> Nodes -> Result String (Nat, Nat, Nodes)
 emit-arguments fuel index depth args backwards count state =
   if fuel == 0 then Err "packed call argument limit exceeded"
   else case argument-head args of
@@ -212,7 +216,7 @@ emit-arguments fuel index depth args backwards count state =
 
 emit-application: HashMap String Nat -> Bool -> String -> Nat -> Nat -> Nodes -> Result String (Nat, Nodes)
 emit-application index call name start count (Nodes pool nodes operands targets) =
-  if call then (case hash-map-lookup name index of
+  if call then (case hash-map/lookup name index of
     None -> Err ("missing packed call target " <> name)
     Some id -> Ok (add-node 4 id start count (Nodes pool nodes operands (id : targets))))
   else let (id, next) = intern-id name pool in Ok (add-node 3 id start count (Nodes next nodes operands targets))
@@ -252,14 +256,14 @@ emit-parameters values tape pool = case values of
   JArrEnd -> Ok (tape, pool)
   other -> Err "invalid packed body parameter sort"
 
-write-targets: List Nat -> Option Nat -> Tape -> Tape
+write-targets: list/List Nat -> Option Nat -> Tape -> Tape
 write-targets values previous tape = case values of
   [] -> tape
   first : rest -> (case previous of
     Some old | old == first -> write-targets rest previous tape
     other -> write-targets rest (Some first) (append-word first tape))
 
-emit-bodies: List (String, Json) -> HashMap String Nat -> Tape -> Tape -> Nodes -> Result String (Tape, Tape, Nodes)
+emit-bodies: list/List (String, Json) -> HashMap String Nat -> Tape -> Tape -> Nodes -> Result String (Tape, Tape, Nodes)
 emit-bodies definitions index bodies edges state = case definitions of
   [] -> Ok (bodies, edges, state)
   (name, definition) : rest -> (case (state, field "result" definition) of
@@ -296,7 +300,7 @@ data Emission
 emit-body-root: HashMap String Nat -> Json -> Tape -> Strings -> Emission
 emit-body-root index doc tape pool = case body-root doc of
   None -> EmitError "missing packed body root"
-  Some name -> (case hash-map-lookup name index of
+  Some name -> (case hash-map/lookup name index of
     None -> EmitError ("missing packed body definition " <> name)
     Some id -> Emitted (append-pair 9 id tape) pool)
 
@@ -304,7 +308,7 @@ emit-number: Int -> Tape -> Strings -> Emission
 emit-number number tape pool =
   let magnitude = if number < 0 then 0 - number else number in
   if magnitude >= 0 && magnitude < 18446744073709551616 then
-    let value = nat-from-int magnitude in
+    let value = from-int magnitude in
     Emitted (append-pair (value % 4294967296) (value / 4294967296) (append-word (if number < 0 then 8 else 3) tape)) pool
   else EmitError "integer exceeds packed format width"
 
@@ -321,7 +325,7 @@ emit-items index depth items tape pool = case items of
     Emitted next strings -> emit-items index depth rest next strings
   other -> Emitted tape pool
 
-emit-fields: Option (HashMap String Nat) -> Nat -> Json -> List (String, Json) -> Tape -> Strings -> Emission
+emit-fields: Option (HashMap String Nat) -> Nat -> Json -> list/List (String, Json) -> Tape -> Strings -> Emission
 emit-fields index depth parent fields tape pool = case fields of
   [] -> Emitted tape pool
   (name, value) : rest ->
@@ -352,7 +356,7 @@ emit-value index depth value tape pool =
       emit-items index next value (append-pair 5 (item-count rest 1) tape) pool
     JObj key item rest ->
       let fields = sort-by compare-fields (object-fields value) in
-      emit-fields index next value fields (append-pair 6 (list-length fields) tape) pool
+      emit-fields index next value fields (append-pair 6 (length-nat fields) tape) pool
     JTerm term -> emit-value index next (term-document term) tape pool
     JFloat number -> EmitError "floating-point number in packed document"
 
@@ -361,14 +365,14 @@ compare-values left right = case (field "name" left, field "name" right) of
   (JStr one, JStr two) -> compare-text one two
   other -> EQ
 
-emit-value-rows: HashMap String Nat -> List Json -> Tape -> Strings -> Result String (Tape, Strings)
+emit-value-rows: HashMap String Nat -> list/List Json -> Tape -> Strings -> Result String (Tape, Strings)
 emit-value-rows index rows tape pool = case rows of
   [] -> Ok (tape, pool)
   row : rest -> (case (field "name" row, field "symbol" row, field "scheme" row, field "arity" row) of
     (JStr name, JStr symbol, JStr scheme, JNum arity) | arity >= 0 ->
       let root = (case field "total_body" row of
         JNull -> Some 4294967295
-        other -> hash-map-lookup symbol index) in
+        other -> hash-map/lookup symbol index) in
       (case root of
         None -> Err "missing packed value body"
         Some id ->
@@ -376,25 +380,25 @@ emit-value-rows index rows tape pool = case rows of
           let ((symbol-id, symbol-at, symbol-size), second) = intern symbol first in
           let ((scheme-id, scheme-at, scheme-size), third) = intern scheme second in
           let header = append-four name-at name-size symbol-at symbol-size tape in
-          emit-value-rows index rest (append-four scheme-at scheme-size (nat-from-int arity) id header) third)
+          emit-value-rows index rest (append-four scheme-at scheme-size (from-int arity) id header) third)
     other -> Err "invalid packed value export")
 
 compare-modules: (String, String, Json) -> (String, String, Json) -> Ordering
 compare-modules (left, digest, doc) (right, hash, other) = compare-text left right
 
-collect-modules: List (String, String, Json) -> Definitions -> Result String Definitions
+collect-modules: list/List (String, String, Json) -> Definitions -> Result String Definitions
 collect-modules rows state = case rows of
   [] -> Ok state
   (name, hash, doc) : rest -> case collect-bodies (field "exports" doc) state of
     Err e -> Err e
     Ok next -> collect-modules rest next
 
-module-indices: List (String, String, Json) -> Nat -> HashMap String Nat -> Result String (HashMap String Nat)
+module-indices: list/List (String, String, Json) -> Nat -> HashMap String Nat -> Result String (HashMap String Nat)
 module-indices rows position index = case rows of
   [] -> Ok index
-  (name, hash, doc) : rest -> (case hash-map-lookup name index of
+  (name, hash, doc) : rest -> (case hash-map/lookup name index of
     Some old -> Err "duplicate packed module"
-    None -> module-indices rest (position + 1) (hash-map-insert name position index))
+    None -> module-indices rest (position + 1) (hash-map/insert name position index))
 
 data Directories = {
   field0: Tape,
@@ -403,13 +407,13 @@ data Directories = {
   field3: Strings,
 
 }
-emit-modules: HashMap String Nat -> HashMap String Nat -> List (String, String, Json) -> List (String, String, Json) -> Directories -> Result String Directories
+emit-modules: HashMap String Nat -> HashMap String Nat -> list/List (String, String, Json) -> list/List (String, String, Json) -> Directories -> Result String Directories
 emit-modules index bodies sorted original state = case (sorted, original, state) of
   ([], [], directories) -> Ok directories
   ((name, hash, doc) : rest, (input, digest, source) : inputs, Directories modules values contracts pool) ->
     let old-contracts-count = contracts.count
         old-values-count = values.count
-    in (case hash-map-lookup input index of
+    in (case hash-map/lookup input index of
       None -> Err "missing packed module position"
       Some position -> (case emit-value (Some bodies) 256 doc contracts pool of
         EmitError error -> Err error
@@ -423,7 +427,7 @@ emit-modules index bodies sorted original state = case (sorted, original, state)
               let start = 4 * old-contracts-count
                   width = saturating-sub (4 * document-tape.count) start
                   header = append-four name-at name-size hash-at hash-size modules
-                  directory = append-word position (append-four (old-values-count / 8) (list-length exports) start width header)
+                  directory = append-word position (append-four (old-values-count / 8) (length-nat exports) start width header)
               in emit-modules index bodies rest inputs (Directories directory rows document-tape final))))
   other -> Err "inconsistent packed module count"
 
@@ -432,43 +436,43 @@ write-tape out start (Tape count cur cur-off chunks overflow) =
   if overflow then Err "packed package exceeds the word range"
   else
     let end = start + 4 * count in
-    if end <= bytes-len out && cur-off <= end && cur-off <= bytes-len cur then
+    if end <= len out && cur-off <= end && cur-off <= len cur then
       let tail-at = end - cur-off in
-      let _ = if cur-off > 0 then bytes-copy-range out cur tail-at 0 cur-off else () in
+      let _ = if cur-off > 0 then copy-range out cur tail-at 0 cur-off else () in
       write-chunks out tail-at chunks
     else Err "packed package exceeds the word range"
 
-write-chunks: Bytes -> Nat -> List Bytes -> Result String Unit
+write-chunks: Bytes -> Nat -> list/List Bytes -> Result String Unit
 write-chunks out end backwards = case backwards of
   [] -> Ok ()
   source : rest ->
-    let width = bytes-len source in
-    if width <= end && end <= bytes-len out then
+    let width = len source in
+    if width <= end && end <= len out then
       let at = end - width in
-      let copied = bytes-copy-range out source at 0 width in write-chunks out at rest
+      let copied = copy-range out source at 0 width in write-chunks out at rest
     else Err "packed string bytes outside the package"
 
-describe-sections: Nat -> List Tape -> Tape -> (Nat, Tape)
+describe-sections: Nat -> list/List Tape -> Tape -> (Nat, Tape)
 describe-sections start sections header = case sections of
   [] -> (start, header)
   tape : rest ->
     let width = 4 * tape.count in
     describe-sections (start + width) rest (append-pair start width header)
 
-write-sections: Bytes -> Nat -> List Tape -> Result String Unit
+write-sections: Bytes -> Nat -> list/List Tape -> Result String Unit
 write-sections out start sections = case sections of
   [] -> Ok ()
   tape : rest -> case write-tape out start tape of
     Err e -> Err e
     Ok _ -> write-sections out (start + 4 * tape.count) rest
 
-assemble: (seq: ResultSequencing String) => Strings -> List Tape -> Result String Bytes
+assemble: (seq: ResultSequencing String) => Strings -> list/List Tape -> Result String Bytes
 assemble (Strings index count size spans chunks) sections =
   let strings-width = 4 + 4 * spans.count + size in
   let strings-end = 88 + strings-width in
   let (length, region-pairs) = describe-sections strings-end sections (append-pair 88 strings-width empty-tape) in
   if length > 4294967295 then Err "packed package exceeds the 32-bit format" else do
-    let out = bytes-new length
+    let out = new length
     _ <- write-tape out 0 (append-four 1129204035 877350984 length 4 empty-tape)
     _ <- write-tape out 16 region-pairs
     _ <- write-tape out 88 (append-word count empty-tape)
@@ -478,13 +482,13 @@ assemble (Strings index count size spans chunks) sections =
     Ok out
 
 -- The caller supplies checked contracts in dependency visitation order.
-encode-object-package: List (String, String, Json) -> Json -> Result String Bytes
+encode-object-package: list/List (String, String, Json) -> Json -> Result String Bytes
 encode-object-package rows abi = encode-package rows (Some abi)
 
-encode-interface-package: List (String, String, Json) -> Result String Bytes
+encode-interface-package: list/List (String, String, Json) -> Result String Bytes
 encode-interface-package rows = encode-package rows None
 
-encode-package: (seq: ResultSequencing String) => List (String, String, Json) -> Option Json -> Result String Bytes
+encode-package: (seq: ResultSequencing String) => list/List (String, String, Json) -> Option Json -> Result String Bytes
 encode-package rows abi = case prepare-package rows of
   Err message -> Err message
   Ok package -> finish-package package abi
@@ -492,17 +496,17 @@ encode-package rows abi = case prepare-package rows of
 -- The preview and the final object share every section except the ABI and
 -- its additional strings. Keep the indexed bodies and string table once.
 data PreparedPackage
-  | PreparedPackage: Strings -> List Tape -> PreparedPackage
+  | PreparedPackage: Strings -> list/List Tape -> PreparedPackage
 
-prepare-package: (seq: ResultSequencing String) => List (String, String, Json) -> Result String PreparedPackage
+prepare-package: (seq: ResultSequencing String) => list/List (String, String, Json) -> Result String PreparedPackage
 prepare-package rows = do
   let sorted = sort-by compare-modules rows
-  indices <- module-indices sorted 0 hash-map-empty
-  collected <- collect-modules sorted (Definitions hash-map-empty [])
+  indices <- module-indices sorted 0 empty
+  collected <- collect-modules sorted (Definitions empty [])
   case collected of
     Definitions definitions order -> do
       let body-rows = sort-by compare-fields order
-      let body-ids = index-bodies body-rows 0 hash-map-empty
+      let body-ids = index-bodies body-rows 0 empty
       emitted-bodies <- emit-bodies body-rows body-ids empty-tape empty-tape (Nodes empty-strings empty-tape empty-tape [])
       case emitted-bodies of
         (bodies, edges, Nodes body-strings nodes operands targets) -> do
@@ -514,7 +518,7 @@ prepare-package rows = do
 finish-package: PreparedPackage -> Option Json -> Result String Bytes
 finish-package (PreparedPackage strings sections) abi = encode-abi abi strings sections
 
-encode-abi: (seq: ResultSequencing String) => Option Json -> Strings -> List Tape -> Result String Bytes
+encode-abi: (seq: ResultSequencing String) => Option Json -> Strings -> list/List Tape -> Result String Bytes
 encode-abi abi (Strings index count size spans chunks) sections = case abi of
   None -> assemble (Strings index count size spans chunks) (sections <> [empty-tape])
   Some document -> case emit-value None 256 document (append-word count empty-tape) (Strings index count size spans chunks) of

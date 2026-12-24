@@ -63,7 +63,7 @@ these source verdicts. Reports are under `build/maps-region-safe`.
 A real source-absent consumer uses byte-for-byte copies of the actual
 fa3-produced interfaces, with hashes from its generated manifest and no
 library sources beside the consumer. Both Native2f and experimental4a
-reject a call to imported `mutable-map-size`, exit4/compiler leak0:
+reject a call to imported `map/size`, exit4/compiler leak0:
 
 ```text
 imported nominal scheme needs defining-module type identities: Data.Mutable.Map.MutableMap

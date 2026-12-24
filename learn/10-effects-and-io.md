@@ -24,19 +24,21 @@ Only program boundaries such as `main: [IO r] Int`, `#[test]` functions, and for
 
 `ioWrite` writes raw UTF-8 bytes to stdout and has the signature `Bytes -> [IO r] Unit`. It is built into the prelude, so no import is needed.
 
-`ioWrite` takes `Bytes` rather than `String` because text and byte streams are distinct: `string-to-bytes` encodes a `String` as UTF-8 without adding a trailing newline, so include `"\n"` explicitly when you want a line break.
+`ioWrite` takes `Bytes` rather than `String` because text and byte streams are distinct: `string/to-bytes` encodes a `String` as UTF-8 without adding a trailing newline, so include `"\n"` explicitly when you want a line break.
 
 # A program that prints
 
 <!-- cinch:run exit=0 stdout="total 12\n" -->
 ```cinch
+import data/string as string
+
 total: List Int -> Int
 total xs = case xs of
   Nil -> 0
   Cons x rest -> x + total rest
 
 report: Int -> [IO r] Unit
-report n = ioWrite (string-to-bytes (string-concat-all ["total ", int-to-string n, "\n"]))
+report n = ioWrite (string/to-bytes (string/concat-all ["total ", int-to-string n, "\n"]))
 
 main: [IO r] Int
 main = do
@@ -69,7 +71,7 @@ Plain `do` adds no wrapper type: statements evaluate directly in order, and the 
 
 `main`'s returned `Int` becomes the exit code, truncated to the low eight bits: `0` succeeds, `3` exits `3`, and `300` wraps to `44`. Keep `main: Int` when a program performs no I/O, and use `main: [IO r] Int` when it prints or reads arguments.
 
-Read command-line arguments with `process-args` from [effect/process](../library/effect/process.md), which carries `[IO r]` just like `ioWrite` (`cinch run main.cinch arg1 arg2` forwards extra arguments after the filename). Running out of heap exits separately with status `73` and a runtime diagnostic on stderr.
+Read command-line arguments with `process/args` from [effect/process](../library/effect/process.md), which carries `[IO r]` just like `ioWrite` (`cinch run main.cinch arg1 arg2` forwards extra arguments after the filename). Running out of heap exits separately with status `73` and a runtime diagnostic on stderr.
 
 # When one piece is missing
 
@@ -77,8 +79,10 @@ Calling an effectful operation under a pure signature fails because the empty ef
 
 <!-- cinch:reject contains="effect rows do not match" -->
 ```cinch
+import data/string as string
+
 shout: String -> Unit
-shout text = ioWrite (string-to-bytes text)
+shout text = ioWrite (string/to-bytes text)
 
 main: [IO r] Int
 main = do
@@ -94,8 +98,10 @@ Calling an `[IO r]` helper from a pure `main: Int` fails for the exact same reas
 
 <!-- cinch:reject contains="effect rows do not match" -->
 ```cinch
+import data/string as string
+
 shout: String -> [IO r] Unit
-shout text = ioWrite (string-to-bytes text)
+shout text = ioWrite (string/to-bytes text)
 
 main: Int
 main = do
@@ -123,7 +129,7 @@ main: Int
 main = if adjust 4 == 18 then 0 else 1
 ```
 
-Wrapping the call in `run-reader` (or `with (Read ...)` directly) supplies the capability.
+Wrapping the call in `reader/run` (or `with (Read ...)` directly) supplies the capability.
 
 # Pass a capability where you need it
 
@@ -153,13 +159,13 @@ adjust x =
   in x * s + b
 
 main: Int
-main = run-reader (Settings { scale = 3, offset = 6 }) do
+main = reader/run (Settings { scale = 3, offset = 6 }) do
   let outer = adjust 4
       inner = local (\c -> Settings { ..c, offset = c.offset + 10 }) (adjust 2)
   outer + inner + 2
 ```
 
-Because `run-reader` expects a delayed computation, Cinch auto-thunks the `do` block and the `adjust 2` argument without extra `\` wrappers. `adjust` keeps an empty effect row (no `[IO r]`), `local` temporarily updates `Settings` using `Settings { ..c, ... }`, and `main` exits `42`.
+Because `reader/run` expects a delayed computation, Cinch auto-thunks the `do` block and the `adjust 2` argument without extra `\` wrappers. `adjust` keeps an empty effect row (no `[IO r]`), `local` temporarily updates `Settings` using `Settings { ..c, ... }`, and `main` exits `42`.
 
 # What the compiler enforces
 
@@ -167,8 +173,8 @@ Because `run-reader` expects a delayed computation, Cinch auto-thunks the `do` b
 | --- | --- |
 | A body performing `IO r` needs `[IO r]` in its signature | `effect rows do not match` |
 | Only host boundaries introduce root `IO` | pure `main: Int` cannot call `[IO r]` helpers |
-| `string-to-bytes` encodes UTF-8 without adding a newline | add `"\n"` explicitly |
-| Lexical capabilities (`Read a =>`) stay pure | missing capability fails unless supplied by `run-reader` or `with` |
+| `string/to-bytes` encodes UTF-8 without adding a newline | add `"\n"` explicitly |
+| Lexical capabilities (`Read a =>`) stay pure | missing capability fails unless supplied by `reader/run` or `with` |
 
 An effect row states permission, not execution history: `[IO r]` does not prove a function printed anything, only that it was allowed to.
 
@@ -180,7 +186,7 @@ Performing `IO r` inside a pure function reports the row mismatch:
 cinch: 2:1: effect rows do not match: [] vs [IO r#845, ..?r894] (in main.cinch)
 ```
 
-Using a `Read` capability without `run-reader` or `with` reports the missing capability constraint in scope.
+Using a `Read` capability without `reader/run` or `with` reports the missing capability constraint in scope.
 
 # Exercises
 
@@ -189,7 +195,7 @@ Using a `Read` capability without `run-reader` or `with` reports the missing cap
 
 <details><summary>Answer to exercise 1</summary>
 
-Drop `"\n"` for the first version (`string-concat "total " (int-to-string n)`), and for the second join both occurrences with `" "` and a single trailing `"\n"`: `string-concat-all ["total ", int-to-string n, " total ", int-to-string n, "\n"]`. `main` still ends with `0`.
+Drop `"\n"` for the first version (`string/concat "total " (int-to-string n)`), and for the second join both occurrences with `" "` and a single trailing `"\n"`: `string/concat-all ["total ", int-to-string n, " total ", int-to-string n, "\n"]`. `main` still ends with `0`.
 
 </details>
 
@@ -198,9 +204,9 @@ Drop `"\n"` for the first version (`string-concat "total " (int-to-string n)`), 
 ```cinch
 banner: String -> [IO r] Unit
 banner text = do
-  opened <- ioWrite (string-to-bytes "-----\n")
-  body <- ioWrite (string-to-bytes (string-concat text "\n"))
-  closed <- ioWrite (string-to-bytes "-----\n")
+  opened <- ioWrite (string/to-bytes "-----\n")
+  body <- ioWrite (string/to-bytes (string/concat text "\n"))
+  closed <- ioWrite (string/to-bytes "-----\n")
   ()
 ```
 

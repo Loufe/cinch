@@ -3,15 +3,17 @@
 -- / `withDevice` / `withFence`), combining Cinch's `Region`-scoped handles,
 -- `Zero` defaults, and `Result VkResult`.
 
+import data/int as int
 import data/bytes
 import data/nat
 import data/result
 import prim/machine
-import vulkan/types
-import vulkan/result
+import vulkan/types (Version)
+import vulkan/result (VkResult, check)
 import vulkan/structure-type
-import vulkan/flags
-import vulkan/handles
+import vulkan/flags (Flags, raw, FenceCreate)
+import vulkan/handles (
+  Instance, Device, Fence, mk-vk-instance, vk-instance-raw, vk-device-raw, mk-vk-fence, vk-fence-raw)
 import vulkan/structs
 import vulkan/raw
 
@@ -19,37 +21,37 @@ export vk-instance-version, vk-create-instance-default, vk-destroy-instance-hand
 export vk-enumerate-physical-device-count, vk-create-fence-default, vk-destroy-fence-handle
 
 nat-byte-to-u32: InRange 0 255 Nat -> U32
-nat-byte-to-u32 n = wrapping-i64-to-u32 (int-to-i64 (nat-to-int n))
+nat-byte-to-u32 n = wrapping-i64-to-u32 (int/to-i64 (to-int n))
 
 get-u32-le: Bytes -> Nat -> U32
 get-u32-le buf off =
-  case decide (off + 3 < bytes-len buf) of
+  case decide (off + 3 < len buf) of
     No _ -> 0
     Yes _ ->
-      let b0 = nat-byte-to-u32 (bytes-get buf off) in
-      let b1 = wrapping-shl-u32 (nat-byte-to-u32 (bytes-get buf (off + 1))) 8 in
-      let b2 = wrapping-shl-u32 (nat-byte-to-u32 (bytes-get buf (off + 2))) 16 in
-      let b3 = wrapping-shl-u32 (nat-byte-to-u32 (bytes-get buf (off + 3))) 24 in
+      let b0 = nat-byte-to-u32 (get buf off) in
+      let b1 = wrapping-shl-u32 (nat-byte-to-u32 (get buf (off + 1))) 8 in
+      let b2 = wrapping-shl-u32 (nat-byte-to-u32 (get buf (off + 2))) 16 in
+      let b3 = wrapping-shl-u32 (nat-byte-to-u32 (get buf (off + 3))) 24 in
       bit-or-u32 (bit-or-u32 b0 b1) (bit-or-u32 b2 b3)
 
 -- Query the Vulkan loader's supported API version via `vkEnumerateInstanceVersion`.
-vk-instance-version: [Foreign, IO] Result VkResult VkVersion
+vk-instance-version: [Foreign, IO] Result VkResult Version
 vk-instance-version = do
-  let buf = bytes-new 4
+  let buf = new 4
   rc <- vk-enumerate-instance-version (bytes-data buf)
-  case vk-check rc of
+  case check rc of
     Err e -> Err e
-    Ok _ -> Ok (VkVersion { packed = get-u32-le buf 0 })
+    Ok _ -> Ok (Version { packed = get-u32-le buf 0 })
 
 set-byte-safe: Bytes -> Nat -> U32 -> Unit
 set-byte-safe buf idx v =
   let lo = u32-to-i64 (bit-and-u32 v 255) in
-  case decide (idx < bytes-len buf) of
+  case decide (idx < len buf) of
     No _ -> ()
     Yes _ ->
       case decide (0 <= lo && lo <= 255) of
         No _ -> ()
-        Yes _ -> bytes-set buf idx (nat-from-i64 lo)
+        Yes _ -> set buf idx (from-i64 lo)
 
 -- Write a little-endian U32 into a Bytes buffer at byte offset `off`.
 put-u32-le: Bytes -> Nat -> U32 -> Bytes
@@ -68,38 +70,38 @@ get-i64-le buf off =
   bit-or-i64 lo (wrapping-shl-i64 hi 32)
 
 -- Create a Vulkan 1.0+ headless/default `VkInstance` (64-byte `VkInstanceCreateInfo`).
-vk-create-instance-default: forall (r: Region). [Foreign, IO] Result VkResult (VkInstance r)
+vk-create-instance-default: forall (r: Region). [Foreign, IO] Result VkResult (Instance r)
 vk-create-instance-default = do
-  let info = put-u32-le (bytes-new 64) 0 vk-structure-type-instance-create-info
-  let out-inst = bytes-new 8
+  let info = put-u32-le (new 64) 0 vk-structure-type-instance-create-info
+  let out-inst = new 8
   rc <- vk-create-instance (bytes-data info) 0 (bytes-data out-inst)
-  case vk-check rc of
+  case check rc of
     Err e -> Err e
     Ok _ -> Ok (mk-vk-instance (get-i64-le out-inst 0))
 
-vk-destroy-instance-handle: forall (r: Region). VkInstance r -> [Foreign, IO] Unit
+vk-destroy-instance-handle: forall (r: Region). Instance r -> [Foreign, IO] Unit
 vk-destroy-instance-handle inst =
   vk-destroy-instance (vk-instance-raw inst) 0
 
 -- Count available Vulkan physical devices (e.g. Mesa lavapipe or hardware GPU).
-vk-enumerate-physical-device-count: forall (r: Region). VkInstance r -> [Foreign, IO] Result VkResult U32
+vk-enumerate-physical-device-count: forall (r: Region). Instance r -> [Foreign, IO] Result VkResult U32
 vk-enumerate-physical-device-count inst = do
-  let count-buf = bytes-new 4
+  let count-buf = new 4
   rc <- vk-enumerate-physical-devices (vk-instance-raw inst) (bytes-data count-buf) 0
-  case vk-check rc of
+  case check rc of
     Err e -> Err e
     Ok _ -> Ok (get-u32-le count-buf 0)
 
-vk-create-fence-default: forall (r: Region). VkDevice r -> Flags FenceCreate -> [Foreign, IO] Result VkResult (VkFence r)
+vk-create-fence-default: forall (r: Region). Device r -> Flags FenceCreate -> [Foreign, IO] Result VkResult (Fence r)
 vk-create-fence-default dev flags = do
-  let b0 = put-u32-le (bytes-new 24) 0 vk-structure-type-fence-create-info
-  let info = put-u32-le b0 16 (flags-raw flags)
-  let out-fence = bytes-new 8
+  let b0 = put-u32-le (new 24) 0 vk-structure-type-fence-create-info
+  let info = put-u32-le b0 16 (raw flags)
+  let out-fence = new 8
   rc <- vk-create-fence (vk-device-raw dev) (bytes-data info) 0 (bytes-data out-fence)
-  case vk-check rc of
+  case check rc of
     Err e -> Err e
     Ok _ -> Ok (mk-vk-fence (get-i64-le out-fence 0))
 
-vk-destroy-fence-handle: forall (r: Region). VkDevice r -> VkFence r -> [Foreign, IO] Unit
+vk-destroy-fence-handle: forall (r: Region). Device r -> Fence r -> [Foreign, IO] Unit
 vk-destroy-fence-handle dev fence =
   vk-destroy-fence (vk-device-raw dev) (vk-fence-raw fence) 0

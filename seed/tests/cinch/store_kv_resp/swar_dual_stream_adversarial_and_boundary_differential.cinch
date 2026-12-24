@@ -1,25 +1,26 @@
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
-import data/string
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
 import prim/atomic
 import store/kv/resp
 
 copy-str-to-dma: String -> I64 -> [MVar] U32
 copy-str-to-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = bytes/len b
   _ <- copy-bytes-to-dma b 0 dst n
-  wrapping-i64-to-u32 (nat-to-i64 n)
+  wrapping-i64-to-u32 (to-i64 n)
 
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma b i dst n =
   if i >= n then ()
-  else if i < bytes-len b then do
-    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i)
+  else if i < bytes/len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i)
     copy-bytes-to-dma b (i + 1) dst n
   else ()
 
@@ -31,34 +32,34 @@ fill-byte base off n ch =
     fill-byte base (wrapping-add-u32 off 1) (wrapping-sub-u32 n 1) ch
 
 -- Reference sequential oracle using single-command `resp-parse-command`
-oracle-loop: I64 -> U32 -> U32 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] RespBatchResult
+oracle-loop: I64 -> U32 -> U32 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] BatchResult
 oracle-loop rx pos rx-end buf-id cmds max-cmds args max-total-args max-per-cmd parsed tot-args =
   if ge-u32 pos rx-end || ge-u32 parsed max-cmds then
-    RespBatchResult resp-ok 0 0 parsed pos tot-args
+    BatchResult ok 0 0 parsed pos tot-args
   else
     let rem-args = saturating-sub-u32 max-total-args tot-args in
     if eq-u32 rem-args 0 then
-      if gt-u32 parsed 0 then RespBatchResult resp-ok 0 0 parsed pos tot-args
-      else RespBatchResult resp-err-too-many-args 0 0 0 pos 0
+      if gt-u32 parsed 0 then BatchResult ok 0 0 parsed pos tot-args
+      else BatchResult err-too-many-args 0 0 0 pos 0
     else do
       let eff = if lt-u32 rem-args max-per-cmd then rem-args else max-per-cmd
-      cv <- resp-parse-command rx pos rx-end buf-id args tot-args eff
-      if eq-u8 cv.rc-status resp-ok then do
-          _ <- resp-store-cmd cmds parsed cv
+      cv <- parse-command rx pos rx-end buf-id args tot-args eff
+      if eq-u8 cv.rc-status ok then do
+          _ <- store-cmd cmds parsed cv
           oracle-loop rx (wrapping-add-u32 pos cv.rc-consumed) rx-end buf-id cmds max-cmds args max-total-args max-per-cmd (wrapping-add-u32 parsed 1) (wrapping-add-u32 tot-args cv.rc-argc)
-        else if eq-u8 cv.rc-status resp-need-more then
-          RespBatchResult resp-need-more 0 0 parsed pos tot-args
-        else if eq-u8 cv.rc-status resp-err-too-many-args && gt-u32 parsed 0 && lt-u32 rem-args max-per-cmd then
-          RespBatchResult resp-ok 0 0 parsed pos tot-args
+        else if eq-u8 cv.rc-status need-more then
+          BatchResult need-more 0 0 parsed pos tot-args
+        else if eq-u8 cv.rc-status err-too-many-args && gt-u32 parsed 0 && lt-u32 rem-args max-per-cmd then
+          BatchResult ok 0 0 parsed pos tot-args
         else
-          RespBatchResult cv.rc-status 0 0 parsed pos tot-args
+          BatchResult cv.rc-status 0 0 parsed pos tot-args
 
 eq-cmds: I64 -> I64 -> U32 -> U32 -> [MVar] Bool
 eq-cmds a b i n =
   if ge-u32 i n then True
   else do
-    ca <- resp-load-cmd a i
-    cb <- resp-load-cmd b i
+    ca <- load-cmd a i
+    cb <- load-cmd b i
     if eq-u8 ca.rc-status cb.rc-status
        && eq-u8 ca.rc-cmd cb.rc-cmd
        && eq-u8 ca.rc-is-inline cb.rc-is-inline
@@ -73,7 +74,7 @@ eq-args: I64 -> I64 -> U32 -> U32 -> [MVar] Bool
 eq-args a b i n =
   if ge-u32 i n then True
   else
-    if byte-span-eq (resp-load-arg a i) (resp-load-arg b i) then
+    if byte-span-eq (load-arg a i) (load-arg b i) then
       eq-args a b (wrapping-add-u32 i 1) n
     else False
 
@@ -84,7 +85,7 @@ diff-batch rx rx-off rx-end buf-id cmds-a cmds-b args-a args-b max-cmds max-tota
   _z1 <- fill-byte cmds-b 0 2048 0x55
   _z2 <- fill-byte args-a 0 4096 0xAA
   _z3 <- fill-byte args-b 0 4096 0x55
-  got <- resp-extract-pipeline-batch rx rx-off rx-end buf-id cmds-a max-cmds args-a max-total-args max-per-cmd
+  got <- extract-pipeline-batch rx rx-off rx-end buf-id cmds-a max-cmds args-a max-total-args max-per-cmd
   raw-ref <- oracle-loop rx rx-off rx-end buf-id cmds-b max-cmds args-b max-total-args max-per-cmd 0 0
   let ref-cons = wrapping-sub-u32 raw-ref.rb-bytes-consumed rx-off
   eq-u8 got.rb-status raw-ref.rb-status
@@ -110,17 +111,17 @@ build-pipe16-mixed buf pos i total =
 check-enc-len: I64 -> I64 -> U32 -> [MVar] Bool
 check-enc-len tx scratch len = do
   _f <- fill-byte scratch 0 len 0x5A
-  exact-end <- resp-write-bulk-raw tx 0 4096 scratch len
-  rv <- resp-parse-value tx 0 exact-end 2
-  let ok-exact = eq-u8 rv.rv-status resp-ok && eq-u8 rv.rv-kind resp-kind-bulk-string && eq-u32 rv.rv-data-len len && eq-u32 rv.rv-consumed exact-end
+  exact-end <- write-bulk-raw tx 0 4096 scratch len
+  rv <- parse-value tx 0 exact-end 2
+  let ok-exact = eq-u8 rv.status ok && eq-u8 rv.kind kind-bulk-string && eq-u32 rv.data-len len && eq-u32 rv.consumed exact-end
   -- Exact-fit capacity must succeed; 1 byte short must fail with `cap + 1`
-  fit-end <- resp-write-bulk-raw tx 0 exact-end scratch len
+  fit-end <- write-bulk-raw tx 0 exact-end scratch len
   let short-cap = wrapping-sub-u32 exact-end 1
-  ovf-end <- resp-write-bulk-raw tx 0 short-cap scratch len
+  ovf-end <- write-bulk-raw tx 0 short-cap scratch len
   -- Bulk error with same length
-  err-end <- resp-write-bulk-error tx 0 4096 scratch len
-  rve <- resp-parse-value tx 0 err-end 2
-  let ok-err = eq-u8 rve.rv-status resp-ok && eq-u8 rve.rv-kind resp-kind-bulk-error && eq-u32 rve.rv-data-len len && eq-u32 rve.rv-consumed err-end
+  err-end <- write-bulk-error tx 0 4096 scratch len
+  rve <- parse-value tx 0 err-end 2
+  let ok-err = eq-u8 rve.status ok && eq-u8 rve.kind kind-bulk-error && eq-u32 rve.data-len len && eq-u32 rve.consumed err-end
   ok-exact && eq-u32 fit-end exact-end && gt-u32 ovf-end short-cap && ok-err
 
 main: [IO, MVar] Int
@@ -172,10 +173,10 @@ main = do
       e0 <- copy-str-to-dma "*2\r\n$3\r\nGET\r\n$1:\r\n1234567890\r\n" rx
       e1 <- copy-str-to-dma "*2\r\n$3\r\nGET\r\n$1?\r\n1234567890\r\n" (wrapping-add-i64 rx 64)
       e2 <- copy-str-to-dma "*2\r\n$3\r\nGET\r\n$:\r\n1234567890\r\n" (wrapping-add-i64 rx 128)
-      c50 <- resp-parse-command rx 0 e0 0 args-a 0 16
-      c51 <- resp-parse-command rx 64 (wrapping-add-u32 64 e1) 0 args-a 0 16
-      c52 <- resp-parse-command rx 128 (wrapping-add-u32 128 e2) 0 args-a 0 16
-      let ok5 = eq-u8 c50.rc-status resp-err-bad-int && eq-u8 c51.rc-status resp-err-bad-int && eq-u8 c52.rc-status resp-err-bad-int
+      c50 <- parse-command rx 0 e0 0 args-a 0 16
+      c51 <- parse-command rx 64 (wrapping-add-u32 64 e1) 0 args-a 0 16
+      c52 <- parse-command rx 128 (wrapping-add-u32 128 e2) 0 args-a 0 16
+      let ok5 = eq-u8 c50.rc-status err-bad-int && eq-u8 c51.rc-status err-bad-int && eq-u8 c52.rc-status err-bad-int
 
       -- 6. Coalesced bulk encoder boundary lengths (0,1,2,3,4,7,8,9,10,15,16,17,32,99,100,1000)
       ok6 <- (

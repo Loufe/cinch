@@ -11,11 +11,12 @@ one-command wrappers `cinch-gen-vulkan`, `cinch-gen-opengl`, and `cinch-gen-gfx`
 
 ## Architecture
 
-- `Cargo.toml` — standalone zero-dependency Rust crate (`cinch-gfx-gen`)
-- `src/xml.rs` — zero-dependency XML tree parser for Khronos `vk.xml`
-- `src/vulkan.rs` — `vk.xml` -> `packages/vulkan/` (`Zero` auto-`sType` structs, 59 `Extends` `pNext` proofs, phantom bitmask `Flags`, `Region`-indexed handles, `Vulkan.Raw`, `Vulkan.Scoped`)
-- `src/opengl.rs` — `glcorearb.h` -> `packages/opengl/` (phantom `ShaderStage`/`BufferTarget`/`TextureTarget`/`GlUniform`, Haskell `StateVar`-style state variables, `OpenGL.Raw`, headless EGL helper)
-- `src/main.rs` — CLI (`vulkan`, `opengl`, `all`) with `$CINCH_VK_XML` / `$CINCH_GL_HEADER` defaults
+- `Cargo.toml`: standalone zero-dependency Rust crate (`cinch-gfx-gen`)
+- `src/xml.rs`: zero-dependency XML tree parser for Khronos `vk.xml`
+- `src/facade.rs`: each package's top module, which re-exports its submodules
+- `src/vulkan.rs`: `vk.xml` -> `packages/vulkan/` (`Zero` auto-`sType` structs, `Extends` `pNext` proofs, phantom bitmask `Flags`, `Region`-indexed handles, `vulkan/raw`, `vulkan/scoped`)
+- `src/opengl.rs`: `glcorearb.h` -> `packages/opengl/` (phantom `ShaderStage`/`BufferTarget`/`TextureTarget`/`Uniform`, Haskell `StateVar`-style state variables, `opengl/raw`, headless EGL helper)
+- `src/main.rs`: CLI (`vulkan`, `opengl`, `all`) with `$CINCH_VK_XML` / `$CINCH_GL_HEADER` defaults
 
 ## Usage via Nix Shell (`nix develop` / `devenv shell`)
 

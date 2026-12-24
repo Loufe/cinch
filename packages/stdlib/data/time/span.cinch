@@ -165,16 +165,22 @@
 --     mode would not have chosen it.
 --   - text: no printer or parser lives here (Text.Time.Duration).
 
+import data/time/duration as duration
+import data/time/unit as unit
+import data/bool as bool
 import data/machine
 import data/wide
 import data/option
-import data/result
+import data/result hiding (from, map)
 import data/ordering
 import algebra/arithmetic
 import relation/eq
 import relation/ord
-import data/time/unit
-import data/time/duration
+import data/time/unit (
+  TimeUnit, Year, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond, rank,
+  larger-of, is-calendar, next-larger, RoundMode, HalfExpand, round-i128, span-increment-ok,
+  LargestOption, RoundingOptions)
+import data/time/duration (Duration, from-i128-nanos, total-nanos)
 import data/time/date (Date)
 import data/time/date as D
 import data/time/time-of-day (TimeOfDay)
@@ -182,67 +188,67 @@ import data/time/time-of-day as T
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
 
-export Span, SpanClass, Clock, Calendar
-export SpanError, SpanSignConflict, SpanUnitLimit, SpanNeedsAnchor
-export SpanBadUnits, SpanBadIncrement, SpanOutOfRange
-export span-zero, span-from-units, span-clock-from-units
-export span-of-years, span-of-months, span-of-weeks, span-of-days
-export span-of-hours, span-of-minutes, span-of-seconds
-export span-of-milliseconds, span-of-microseconds, span-of-nanoseconds
-export span-with-years, span-with-months, span-with-weeks, span-with-days
-export span-with-hours, span-with-minutes, span-with-seconds
-export span-with-milliseconds, span-with-microseconds, span-with-nanoseconds
-export span-years, span-months, span-weeks, span-days
-export span-hours, span-minutes, span-seconds
-export span-milliseconds, span-microseconds, span-nanoseconds
-export span-sign, span-is-zero, span-is-negative, span-is-positive
-export span-negate, span-abs
-export span-fieldwise-eq, span-largest-unit
-export span-is-clock, span-to-clock, span-to-calendar
-export span-time-nanos
-export span-from-duration, span-to-duration, span-to-duration-checked
-export span-to-duration-civil-days
-export Relative, RelativeDate, RelativeDateTime
-export SpanRound, span-round-default
-export span-round-largest, span-round-smallest
-export span-round-increment, span-round-mode
-export span-balance, span-balance-relative
-export span-round, span-round-relative
-export span-total, span-total-relative
-export span-total-f64, span-total-relative-f64
-export span-compare, span-compare-relative
-export span-checked-add, span-checked-sub
-export span-checked-add-relative, span-checked-sub-relative
-export span-add-to-date, span-add-to-datetime
-export span-difference-civil, span-difference-nanos
+export Span, Class, Clock, Calendar
+export Error, SignConflict, UnitLimit, NeedsAnchor
+export BadUnits, BadIncrement, OutOfRange
+export zero, from-units, clock-from-units
+export of-years, of-months, of-weeks, of-days
+export of-hours, of-minutes, of-seconds
+export of-milliseconds, of-microseconds, of-nanoseconds
+export with-years, with-months, with-weeks, with-days
+export with-hours, with-minutes, with-seconds
+export with-milliseconds, with-microseconds, with-nanoseconds
+export years, months, weeks, days
+export hours, minutes, seconds
+export milliseconds, microseconds, nanoseconds
+export sign, is-zero, is-negative, is-positive
+export negate, abs
+export fieldwise-eq, largest-unit
+export is-clock, to-clock, to-calendar
+export time-nanos
+export from-duration, to-duration, to-duration-checked
+export to-duration-civil-days
+export Relative, Date, DateTime
+export Round, round-default
+export round-largest, round-smallest
+export round-increment, round-mode
+export balance, balance-relative
+export round, span-round-relative
+export total, total-relative
+export total-f64, total-relative-f64
+export compare, compare-relative
+export checked-add, checked-sub
+export checked-add-relative, checked-sub-relative
+export add-to-date, add-to-datetime
+export difference-civil, difference-nanos
 
 
 -- Whether a span may hold calendar units (day and larger).
-data SpanClass
-  | Clock: SpanClass
-  | Calendar: SpanClass
+data Class
+  | Clock: Class
+  | Calendar: Class
 
 -- The sign (-1, 0, 1), then the ten magnitudes from years down to
 -- nanoseconds (header). Not exported: the sign and limit invariants.
-data Span (c: SpanClass)
+data Span (c: Class)
   | MkSpan: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Span c
 
 -- The refusals of this module and of Data.Time.Arithmetic.
-data SpanError
+data Error
   -- Units of both signs were given.
-  | SpanSignConflict: SpanError
+  | SignConflict: Error
   -- A unit's magnitude is beyond its limit (header table).
-  | SpanUnitLimit: SpanError
+  | UnitLimit: Error
   -- A calendar unit (day or larger), in the span or asked for, where
   -- there is no anchor to give it a length.
-  | SpanNeedsAnchor: SpanError
+  | NeedsAnchor: Error
   -- `largest` is smaller than `smallest`, or a unit the operation
   -- does not accept.
-  | SpanBadUnits: SpanError
+  | BadUnits: Error
   -- The rounding increment is not valid for the smallest unit.
-  | SpanBadIncrement: SpanError
+  | BadIncrement: Error
   -- A date, date-time or timestamp left the supported range.
-  | SpanOutOfRange: SpanError
+  | OutOfRange: Error
 
 -- -----------------------------------------------------------------
 -- Private plumbing: machine arithmetic under short names. The header
@@ -337,7 +343,7 @@ low64 n = wrapping-i128-to-i64 n
 day-ns: I128
 day-ns = 86400000000000
 
-opt: forall a. Result SpanError a -> Option a
+opt: forall a. Result Error a -> Option a
 opt r = case r of
   Err _ -> None
   Ok x -> Some x
@@ -348,53 +354,53 @@ opt r = case r of
 
 -- The signed value of each unit: the sign times the magnitude (a
 -- product of -1, 0 or 1 with a non-negative `I64`, so it cannot wrap).
-g-years: forall (c: SpanClass). Span c -> I64
+g-years: forall (c: Class). Span c -> I64
 g-years s = case s of
   MkSpan sg yev _ _ _ _ _ _ _ _ _ -> times sg yev
 
-g-months: forall (c: SpanClass). Span c -> I64
+g-months: forall (c: Class). Span c -> I64
 g-months s = case s of
   MkSpan sg _ mov _ _ _ _ _ _ _ _ -> times sg mov
 
-g-weeks: forall (c: SpanClass). Span c -> I64
+g-weeks: forall (c: Class). Span c -> I64
 g-weeks s = case s of
   MkSpan sg _ _ wev _ _ _ _ _ _ _ -> times sg wev
 
-g-days: forall (c: SpanClass). Span c -> I64
+g-days: forall (c: Class). Span c -> I64
 g-days s = case s of
   MkSpan sg _ _ _ dav _ _ _ _ _ _ -> times sg dav
 
-g-hours: forall (c: SpanClass). Span c -> I64
+g-hours: forall (c: Class). Span c -> I64
 g-hours s = case s of
   MkSpan sg _ _ _ _ hov _ _ _ _ _ -> times sg hov
 
-g-minutes: forall (c: SpanClass). Span c -> I64
+g-minutes: forall (c: Class). Span c -> I64
 g-minutes s = case s of
   MkSpan sg _ _ _ _ _ miv _ _ _ _ -> times sg miv
 
-g-seconds: forall (c: SpanClass). Span c -> I64
+g-seconds: forall (c: Class). Span c -> I64
 g-seconds s = case s of
   MkSpan sg _ _ _ _ _ _ sev _ _ _ -> times sg sev
 
-g-milliseconds: forall (c: SpanClass). Span c -> I64
+g-milliseconds: forall (c: Class). Span c -> I64
 g-milliseconds s = case s of
   MkSpan sg _ _ _ _ _ _ _ miv _ _ -> times sg miv
 
-g-microseconds: forall (c: SpanClass). Span c -> I64
+g-microseconds: forall (c: Class). Span c -> I64
 g-microseconds s = case s of
   MkSpan sg _ _ _ _ _ _ _ _ miv _ -> times sg miv
 
-g-nanoseconds: forall (c: SpanClass). Span c -> I64
+g-nanoseconds: forall (c: Class). Span c -> I64
 g-nanoseconds s = case s of
   MkSpan sg _ _ _ _ _ _ _ _ _ nav -> times sg nav
 
-sign-of: forall (c: SpanClass). Span c -> I64
+sign-of: forall (c: Class). Span c -> I64
 sign-of s = case s of
   MkSpan sg _ _ _ _ _ _ _ _ _ _ -> sg
 
 -- Same value at another index. Private: the callers below establish
 -- what the new index claims.
-retag: forall (a: SpanClass) (b: SpanClass). Span a -> Span b
+retag: forall (a: Class) (b: Class). Span a -> Span b
 retag s = case s of
   MkSpan sg y mo w d h mi sc ms us ns -> MkSpan sg y mo w d h mi sc ms us ns
 
@@ -405,7 +411,7 @@ within v limit = v >= minus 0 limit && v <= limit
 -- each within its unit's limit and no two of opposite sign. The
 -- limits make every negation below exact (the nanosecond limit
 -- excludes `I64`'s minimum).
-build: forall (c: SpanClass). I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result SpanError (Span c)
+build: forall (c: Class). I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Error (Span c)
 build y mo w d h mi sc ms us ns =
   if within y 19998 && within mo 239976 && within w 1043497 && within d 7304484
      && within h 175307616 && within mi 10518456960 && within sc 631107417600
@@ -414,11 +420,11 @@ build y mo w d h mi sc ms us ns =
   then
     let pos = y > 0 || mo > 0 || w > 0 || d > 0 || h > 0 || mi > 0 || sc > 0 || ms > 0 || us > 0 || ns > 0 in
     let neg = y < 0 || mo < 0 || w < 0 || d < 0 || h < 0 || mi < 0 || sc < 0 || ms < 0 || us < 0 || ns < 0 in
-    if pos && neg then Err SpanSignConflict
+    if pos && neg then Err SignConflict
     else if pos then Ok (MkSpan 1 y mo w d h mi sc ms us ns)
     else if neg then Ok (MkSpan (-1) (minus 0 y) (minus 0 mo) (minus 0 w) (minus 0 d) (minus 0 h) (minus 0 mi) (minus 0 sc) (minus 0 ms) (minus 0 us) (minus 0 ns))
     else Ok (MkSpan 0 0 0 0 0 0 0 0 0 0 0)
-  else Err SpanUnitLimit
+  else Err UnitLimit
 
 -- A span with one non-zero unit, the unit chosen by position (0 is
 -- years, 9 nanoseconds). The caller's refined argument is within the
@@ -426,7 +432,7 @@ build y mo w d h mi sc ms us ns =
 pick: I64 -> I64 -> I64 -> I64
 pick slot i mag = if slot == i then mag else 0
 
-single: forall (c: SpanClass). I64 -> I64 -> Span c
+single: forall (c: Class). I64 -> I64 -> Span c
 single slot n =
   let mag = if n < 0 then minus 0 n else n in
   MkSpan (sgn n) (pick slot 0 mag) (pick slot 1 mag) (pick slot 2 mag) (pick slot 3 mag) (pick slot 4 mag) (pick slot 5 mag) (pick slot 6 mag) (pick slot 7 mag) (pick slot 8 mag) (pick slot 9 mag)
@@ -435,149 +441,149 @@ single slot n =
 -- Construction.
 -- -----------------------------------------------------------------
 
-span-zero: Span Clock
-span-zero = MkSpan 0 0 0 0 0 0 0 0 0 0 0
+zero: Span Clock
+zero = MkSpan 0 0 0 0 0 0 0 0 0 0 0
 
 -- All ten units at once, signed, from years down to nanoseconds.
 -- `Err SpanUnitLimit` when a unit is beyond its limit,
 -- `Err SpanSignConflict` when two units have opposite signs.
-span-from-units: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result SpanError (Span Calendar)
-span-from-units y mo w d h mi sc ms us ns = build y mo w d h mi sc ms us ns
+from-units: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Error (Span Calendar)
+from-units y mo w d h mi sc ms us ns = build y mo w d h mi sc ms us ns
 
 -- The six clock units at once, from hours down to nanoseconds.
-span-clock-from-units: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result SpanError (Span Clock)
-span-clock-from-units h mi sc ms us ns = build 0 0 0 0 h mi sc ms us ns
+clock-from-units: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Error (Span Clock)
+clock-from-units h mi sc ms us ns = build 0 0 0 0 h mi sc ms us ns
 
 -- One unit, total: the limit is in the argument's type, so
 -- `span-of-hours 2` checks with nothing else written and a literal
 -- beyond the limit is refused at compile time.
-span-of-years: (n: InRange (-19998) 19998 I64) -> Span Calendar
-span-of-years n = single 0 n
+of-years: (n: InRange (-19998) 19998 I64) -> Span Calendar
+of-years n = single 0 n
 
-span-of-months: (n: InRange (-239976) 239976 I64) -> Span Calendar
-span-of-months n = single 1 n
+of-months: (n: InRange (-239976) 239976 I64) -> Span Calendar
+of-months n = single 1 n
 
-span-of-weeks: (n: InRange (-1043497) 1043497 I64) -> Span Calendar
-span-of-weeks n = single 2 n
+of-weeks: (n: InRange (-1043497) 1043497 I64) -> Span Calendar
+of-weeks n = single 2 n
 
-span-of-days: (n: InRange (-7304484) 7304484 I64) -> Span Calendar
-span-of-days n = single 3 n
+of-days: (n: InRange (-7304484) 7304484 I64) -> Span Calendar
+of-days n = single 3 n
 
-span-of-hours: (n: InRange (-175307616) 175307616 I64) -> Span Clock
-span-of-hours n = single 4 n
+of-hours: (n: InRange (-175307616) 175307616 I64) -> Span Clock
+of-hours n = single 4 n
 
-span-of-minutes: (n: InRange (-10518456960) 10518456960 I64) -> Span Clock
-span-of-minutes n = single 5 n
+of-minutes: (n: InRange (-10518456960) 10518456960 I64) -> Span Clock
+of-minutes n = single 5 n
 
-span-of-seconds: (n: InRange (-631107417600) 631107417600 I64) -> Span Clock
-span-of-seconds n = single 6 n
+of-seconds: (n: InRange (-631107417600) 631107417600 I64) -> Span Clock
+of-seconds n = single 6 n
 
-span-of-milliseconds: (n: InRange (-631107417600000) 631107417600000 I64) -> Span Clock
-span-of-milliseconds n = single 7 n
+of-milliseconds: (n: InRange (-631107417600000) 631107417600000 I64) -> Span Clock
+of-milliseconds n = single 7 n
 
-span-of-microseconds: (n: InRange (-631107417600000000) 631107417600000000 I64) -> Span Clock
-span-of-microseconds n = single 8 n
+of-microseconds: (n: InRange (-631107417600000000) 631107417600000000 I64) -> Span Clock
+of-microseconds n = single 8 n
 
-span-of-nanoseconds: (n: InRange (-9223372036854775807) 9223372036854775807 I64) -> Span Clock
-span-of-nanoseconds n = single 9 n
+of-nanoseconds: (n: InRange (-9223372036854775807) 9223372036854775807 I64) -> Span Clock
+of-nanoseconds n = single 9 n
 
 -- Set one unit to a signed value, keeping the others. `None` when the
 -- value is beyond the unit's limit or its sign conflicts with another
 -- non-zero unit. Setting a unit to zero always succeeds. The four
 -- calendar setters answer `Span Calendar`; the six clock setters keep
 -- the class.
-span-with-years: forall (c: SpanClass). I64 -> Span c -> Option (Span Calendar)
-span-with-years v s = opt (build v (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
+with-years: forall (c: Class). I64 -> Span c -> Option (Span Calendar)
+with-years v s = opt (build v (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
 
-span-with-months: forall (c: SpanClass). I64 -> Span c -> Option (Span Calendar)
-span-with-months v s = opt (build (g-years s) v (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
+with-months: forall (c: Class). I64 -> Span c -> Option (Span Calendar)
+with-months v s = opt (build (g-years s) v (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
 
-span-with-weeks: forall (c: SpanClass). I64 -> Span c -> Option (Span Calendar)
-span-with-weeks v s = opt (build (g-years s) (g-months s) v (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
+with-weeks: forall (c: Class). I64 -> Span c -> Option (Span Calendar)
+with-weeks v s = opt (build (g-years s) (g-months s) v (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
 
-span-with-days: forall (c: SpanClass). I64 -> Span c -> Option (Span Calendar)
-span-with-days v s = opt (build (g-years s) (g-months s) (g-weeks s) v (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
+with-days: forall (c: Class). I64 -> Span c -> Option (Span Calendar)
+with-days v s = opt (build (g-years s) (g-months s) (g-weeks s) v (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
 
-span-with-hours: forall (c: SpanClass). I64 -> Span c -> Option (Span c)
-span-with-hours v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) v (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
+with-hours: forall (c: Class). I64 -> Span c -> Option (Span c)
+with-hours v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) v (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
 
-span-with-minutes: forall (c: SpanClass). I64 -> Span c -> Option (Span c)
-span-with-minutes v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) v (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
+with-minutes: forall (c: Class). I64 -> Span c -> Option (Span c)
+with-minutes v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) v (g-seconds s) (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
 
-span-with-seconds: forall (c: SpanClass). I64 -> Span c -> Option (Span c)
-span-with-seconds v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) v (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
+with-seconds: forall (c: Class). I64 -> Span c -> Option (Span c)
+with-seconds v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) v (g-milliseconds s) (g-microseconds s) (g-nanoseconds s))
 
-span-with-milliseconds: forall (c: SpanClass). I64 -> Span c -> Option (Span c)
-span-with-milliseconds v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) v (g-microseconds s) (g-nanoseconds s))
+with-milliseconds: forall (c: Class). I64 -> Span c -> Option (Span c)
+with-milliseconds v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) v (g-microseconds s) (g-nanoseconds s))
 
-span-with-microseconds: forall (c: SpanClass). I64 -> Span c -> Option (Span c)
-span-with-microseconds v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) v (g-nanoseconds s))
+with-microseconds: forall (c: Class). I64 -> Span c -> Option (Span c)
+with-microseconds v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) v (g-nanoseconds s))
 
-span-with-nanoseconds: forall (c: SpanClass). I64 -> Span c -> Option (Span c)
-span-with-nanoseconds v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) v)
+with-nanoseconds: forall (c: Class). I64 -> Span c -> Option (Span c)
+with-nanoseconds v s = opt (build (g-years s) (g-months s) (g-weeks s) (g-days s) (g-hours s) (g-minutes s) (g-seconds s) (g-milliseconds s) (g-microseconds s) v)
 
 -- -----------------------------------------------------------------
 -- Observation.
 -- -----------------------------------------------------------------
 
 -- Each unit with the span's sign applied.
-span-years: forall (c: SpanClass). Span c -> I64
-span-years s = g-years s
+years: forall (c: Class). Span c -> I64
+years s = g-years s
 
-span-months: forall (c: SpanClass). Span c -> I64
-span-months s = g-months s
+months: forall (c: Class). Span c -> I64
+months s = g-months s
 
-span-weeks: forall (c: SpanClass). Span c -> I64
-span-weeks s = g-weeks s
+weeks: forall (c: Class). Span c -> I64
+weeks s = g-weeks s
 
-span-days: forall (c: SpanClass). Span c -> I64
-span-days s = g-days s
+days: forall (c: Class). Span c -> I64
+days s = g-days s
 
-span-hours: forall (c: SpanClass). Span c -> I64
-span-hours s = g-hours s
+hours: forall (c: Class). Span c -> I64
+hours s = g-hours s
 
-span-minutes: forall (c: SpanClass). Span c -> I64
-span-minutes s = g-minutes s
+minutes: forall (c: Class). Span c -> I64
+minutes s = g-minutes s
 
-span-seconds: forall (c: SpanClass). Span c -> I64
-span-seconds s = g-seconds s
+seconds: forall (c: Class). Span c -> I64
+seconds s = g-seconds s
 
-span-milliseconds: forall (c: SpanClass). Span c -> I64
-span-milliseconds s = g-milliseconds s
+milliseconds: forall (c: Class). Span c -> I64
+milliseconds s = g-milliseconds s
 
-span-microseconds: forall (c: SpanClass). Span c -> I64
-span-microseconds s = g-microseconds s
+microseconds: forall (c: Class). Span c -> I64
+microseconds s = g-microseconds s
 
-span-nanoseconds: forall (c: SpanClass). Span c -> I64
-span-nanoseconds s = g-nanoseconds s
+nanoseconds: forall (c: Class). Span c -> I64
+nanoseconds s = g-nanoseconds s
 
 -- -1, 0 or 1.
-span-sign: forall (c: SpanClass). Span c -> InRange (-1) 1 I64
-span-sign s =
+sign: forall (c: Class). Span c -> InRange (-1) 1 I64
+sign s =
   let sg = sign-of s in
   if sg > 0 then 1 else if sg < 0 then -1 else 0
 
-span-is-zero: forall (c: SpanClass). Span c -> Bool
-span-is-zero s = sign-of s == 0
+is-zero: forall (c: Class). Span c -> Bool
+is-zero s = sign-of s == 0
 
-span-is-negative: forall (c: SpanClass). Span c -> Bool
-span-is-negative s = sign-of s < 0
+is-negative: forall (c: Class). Span c -> Bool
+is-negative s = sign-of s < 0
 
-span-is-positive: forall (c: SpanClass). Span c -> Bool
-span-is-positive s = sign-of s > 0
+is-positive: forall (c: Class). Span c -> Bool
+is-positive s = sign-of s > 0
 
 -- Total: only the sign changes.
-span-negate: forall (c: SpanClass). Span c -> Span c
-span-negate s = case s of
+negate: forall (c: Class). Span c -> Span c
+negate s = case s of
   MkSpan sg y mo w d h mi sc ms us ns -> MkSpan (minus 0 sg) y mo w d h mi sc ms us ns
 
-span-abs: forall (c: SpanClass). Span c -> Span c
-span-abs s = case s of
+abs: forall (c: Class). Span c -> Span c
+abs s = case s of
   MkSpan sg y mo w d h mi sc ms us ns -> MkSpan (if sg < 0 then 1 else sg) y mo w d h mi sc ms us ns
 
 -- Unit by unit, and the sign. The only equality (header).
-span-fieldwise-eq: forall (a: SpanClass) (b: SpanClass). Span a -> Span b -> Bool
-span-fieldwise-eq a b = case a of
+fieldwise-eq: forall (a: Class) (b: Class). Span a -> Span b -> Bool
+fieldwise-eq a b = case a of
   MkSpan sa ya moa wa da ha mia sca msa usa nsa -> case b of
     MkSpan sb yb mob wb db hb mib scb msb usb nsb ->
       sa == sb && ya == yb && moa == mob && wa == wb && da == db
@@ -585,8 +591,8 @@ span-fieldwise-eq a b = case a of
 
 -- The largest non-zero unit; `Nanosecond` for the zero span
 -- (Temporal's DefaultTemporalLargestUnit).
-span-largest-unit: forall (c: SpanClass). Span c -> TimeUnit
-span-largest-unit s =
+largest-unit: forall (c: Class). Span c -> TimeUnit
+largest-unit s =
   if g-years s /= 0 then Year
   else if g-months s /= 0 then Month
   else if g-weeks s /= 0 then Week
@@ -599,23 +605,23 @@ span-largest-unit s =
   else Nanosecond
 
 -- Whether every calendar unit (days and larger) is zero.
-span-is-clock: forall (c: SpanClass). Span c -> Bool
-span-is-clock s = g-years s == 0 && g-months s == 0 && g-weeks s == 0 && g-days s == 0
+is-clock: forall (c: Class). Span c -> Bool
+is-clock s = g-years s == 0 && g-months s == 0 && g-weeks s == 0 && g-days s == 0
 
 -- The checked way down the index: `None` when a calendar unit is
 -- non-zero.
-span-to-clock: forall (c: SpanClass). Span c -> Option (Span Clock)
-span-to-clock s = if span-is-clock s then Some (retag s) else None
+to-clock: forall (c: Class). Span c -> Option (Span Clock)
+to-clock s = if is-clock s then Some (retag s) else None
 
 -- The free way up.
-span-to-calendar: forall (c: SpanClass). Span c -> Span Calendar
-span-to-calendar s = retag s
+to-calendar: forall (c: Class). Span c -> Span Calendar
+to-calendar s = retag s
 
 -- The clock units (hours and smaller) as one signed nanosecond count;
 -- the calendar units are not part of it. Below 1.3e21 in magnitude
 -- (header), so the wrapping sums are exact.
-span-time-nanos: forall (c: SpanClass). Span c -> I128
-span-time-nanos s = case s of
+time-nanos: forall (c: Class). Span c -> I128
+time-nanos s = case s of
   MkSpan sg _ _ _ _ h mi sc ms us ns ->
     mul128 (wide sg)
       (add128 (add128 (mul128 (wide h) 3600000000000) (mul128 (wide mi) 60000000000))
@@ -632,9 +638,9 @@ data Parts
   | MkParts: I64 -> I64 -> I64 -> I64 -> I128 -> Parts
 
 -- ToInternalDurationRecord.
-to-parts: forall (c: SpanClass). Span c -> Parts
+to-parts: forall (c: Class). Span c -> Parts
 to-parts s = case s of
-  MkSpan sg y mo w d _ _ _ _ _ _ -> MkParts (times sg y) (times sg mo) (times sg w) (times sg d) (span-time-nanos s)
+  MkSpan sg y mo w d _ _ _ _ _ _ -> MkParts (times sg y) (times sg mo) (times sg w) (times sg d) (time-nanos s)
 
 zero-parts: Parts
 zero-parts = MkParts 0 0 0 0 0
@@ -663,10 +669,10 @@ with-sign negative mag = if negative then minus 0 (low64 mag) else low64 mag
 -- in the remainder for the next unit down. Each piece is tested
 -- against `I64` before it is narrowed (the count can be a caller's
 -- whole `Duration`), and the day sum is checked.
-from-parts: forall (c: SpanClass). TimeUnit -> Parts -> Result SpanError (Span c)
+from-parts: forall (c: Class). TimeUnit -> Parts -> Result Error (Span c)
 from-parts largest p = case p of
   MkParts y mo w d t ->
-    let r = unit-rank largest in
+    let r = rank largest in
     let negative = lt-i128 t 0 in
     let a = abs128 t in
     let dd = if r >= 6 then q128 a day-ns else 0 in
@@ -683,9 +689,9 @@ from-parts largest p = case p of
     let ns = if r >= 1 then r128 a5 1000 else a5 in
     if fits dd && fits hh && fits mi && fits sc && fits ms && fits us && fits ns then
       case checked-add-i64 d (with-sign negative dd) of
-        None -> Err SpanUnitLimit
+        None -> Err UnitLimit
         Some days -> build y mo w days (with-sign negative hh) (with-sign negative mi) (with-sign negative sc) (with-sign negative ms) (with-sign negative us) (with-sign negative ns)
-    else Err SpanUnitLimit
+    else Err UnitLimit
 
 -- -----------------------------------------------------------------
 -- Durations.
@@ -695,35 +701,35 @@ from-parts largest p = case p of
 -- or smaller (a duration has no days: `None` for a calendar unit).
 -- `None` also when a unit would pass its limit (a duration can be far
 -- longer than any span).
-span-from-duration: TimeUnit -> Duration -> Option (Span Clock)
-span-from-duration largest x =
-  if unit-is-calendar largest then None
-  else opt (from-parts largest (MkParts 0 0 0 0 (duration-total-nanos x)))
+from-duration: TimeUnit -> Duration -> Option (Span Clock)
+from-duration largest x =
+  if is-calendar largest then None
+  else opt (from-parts largest (MkParts 0 0 0 0 (total-nanos x)))
 
 -- Total on the clock class: the exact length. (The count is below
 -- 1.3e21, inside `Duration`'s range, so the `None` arm is
 -- unreachable.)
-span-to-duration: Span Clock -> Duration
-span-to-duration s = case duration-from-i128-nanos (span-time-nanos s) of
+to-duration: Span Clock -> Duration
+to-duration s = case from-i128-nanos (time-nanos s) of
   Some x -> x
-  None -> duration-zero
+  None -> duration/zero
 
 -- The same for any class, by a test: `None` when a calendar unit
 -- (days or larger) is non-zero, since its length depends on a date.
-span-to-duration-checked: forall (c: SpanClass). Span c -> Option Duration
-span-to-duration-checked s =
-  if span-is-clock s then duration-from-i128-nanos (span-time-nanos s) else None
+to-duration-checked: forall (c: Class). Span c -> Option Duration
+to-duration-checked s =
+  if is-clock s then from-i128-nanos (time-nanos s) else None
 
 -- The named convention "a day is 24 hours" (and so a week is 168):
 -- exact for civil time, wrong across a zone transition, which is why
 -- it has to be asked for by name. Years and months have no fixed
 -- length under any convention: `None`.
-span-to-duration-civil-days: forall (c: SpanClass). Span c -> Option Duration
-span-to-duration-civil-days s =
+to-duration-civil-days: forall (c: Class). Span c -> Option Duration
+to-duration-civil-days s =
   if g-years s /= 0 || g-months s /= 0 then None
   else
     let days = plus (times (g-weeks s) 7) (g-days s) in
-    duration-from-i128-nanos (add128 (span-time-nanos s) (mul128 (wide days) day-ns))
+    from-i128-nanos (add128 (time-nanos s) (mul128 (wide days) day-ns))
 
 -- -----------------------------------------------------------------
 -- Civil addition (the engine's first half).
@@ -736,7 +742,7 @@ span-to-duration-civil-days s =
 -- span fields or from them plus a rounding increment (at most
 -- 1000000000), so the wrapping products and sums are exact; lane B's
 -- operations check the result against the range.
-add-date: I64 -> I64 -> I64 -> I64 -> Date -> Option Date
+add-date: I64 -> I64 -> I64 -> I64 -> D/Date -> Option D/Date
 add-date y mo w d x =
   let months = plus (times y 12) mo in
   let days = plus (times w 7) d in
@@ -745,7 +751,7 @@ add-date y mo w d x =
     None -> None
     Some m -> if days == 0 then Some m else D/add-days days m
 
-add-date-parts: Parts -> Date -> Option Date
+add-date-parts: Parts -> D/Date -> Option D/Date
 add-date-parts p x = case p of
   MkParts y mo w d _ -> add-date y mo w d x
 
@@ -753,8 +759,8 @@ add-date-parts p x = case p of
 -- into whole 24-hour days, truncated toward zero, and join the days
 -- (ToDateDurationRecordWithoutTime); the remainder below a day is
 -- dropped. `None` when the date leaves the range.
-span-add-to-date: forall (c: SpanClass). Span c -> Date -> Option Date
-span-add-to-date s x = case to-parts s of
+add-to-date: forall (c: Class). Span c -> D/Date -> Option D/Date
+add-to-date s x = case to-parts s of
   MkParts y mo w d t -> add-date y mo w (plus d (low64 (q128 t day-ns))) x
 
 -- Temporal's PlainDateTime.prototype.add: the days join the clock
@@ -767,9 +773,9 @@ span-add-to-date s x = case to-parts s of
 -- Overflow: the nanosecond sum is below 2^72 (header); its floored
 -- day count is below 1.5e7 in magnitude, and the remainder is in
 -- 0..=86399999999999, so both narrowings are exact.
-add-datetime: I64 -> I64 -> I64 -> I64 -> I128 -> DateTime -> Option DateTime
+add-datetime: I64 -> I64 -> I64 -> I64 -> I128 -> DT/DateTime -> Option DT/DateTime
 add-datetime y mo w d t x =
-  let total = add128 (wide (T/to-nanos-of-day (DT/time-part x))) (add128 t (mul128 (wide d) day-ns)) in
+  let total = add128 (wide (T/to-nanos-of-day (DT/part x))) (add128 t (mul128 (wide d) day-ns)) in
   let carry = floor128 total day-ns in
   let rest = sub128 total (mul128 carry day-ns) in
   case add-date y mo w (low64 carry) (DT/date-part x) of
@@ -778,8 +784,8 @@ add-datetime y mo w d t x =
       None -> None
       Some nt -> Some (DT/datetime nd nt)
 
-span-add-to-datetime: forall (c: SpanClass). Span c -> DateTime -> Option DateTime
-span-add-to-datetime s x = case to-parts s of
+add-to-datetime: forall (c: Class). Span c -> DT/DateTime -> Option DT/DateTime
+add-to-datetime s x = case to-parts s of
   MkParts y mo w d t -> add-datetime y mo w d t x
 
 -- -----------------------------------------------------------------
@@ -789,11 +795,11 @@ span-add-to-datetime s x = case to-parts s of
 -- A civil reading's position on a nanosecond line on which every day
 -- is 24 hours (Temporal's GetUTCEpochNanoseconds). Only differences
 -- of these are used. Within +-3.8e20.
-line: DateTime -> I128
+line: DT/DateTime -> I128
 line x =
-  add128 (mul128 (wide (D/to-epoch-days (DT/date-part x))) day-ns) (wide (T/to-nanos-of-day (DT/time-part x)))
+  add128 (mul128 (wide (D/to-epoch-days (DT/date-part x))) day-ns) (wide (T/to-nanos-of-day (DT/part x)))
 
-month-index: Date -> I64
+month-index: D/Date -> I64
 month-index x = plus (times (D/year x) 12) (D/month x)
 
 -- DifferenceISODate (CalendarDateUntil for the ISO calendar), from
@@ -812,9 +818,9 @@ month-index x = plus (times (D/year x) 12) (D/month x)
 -- followed by the month loop produces. The days are then counted from
 -- the intermediate date WITH its day constrained (RegulateISODate),
 -- which lies between `a` and `b` and so is in range.
-date-diff: TimeUnit -> Date -> Date -> Parts
+date-diff: TimeUnit -> D/Date -> D/Date -> Parts
 date-diff largest a b =
-  let r = unit-rank largest in
+  let r = rank largest in
   if a == b then zero-parts
   else if r >= 8 then
     let diff = minus (month-index b) (month-index a) in
@@ -833,7 +839,7 @@ date-diff largest a b =
   else date-only 0 0 0 (D/diff-days a b)
 
 -- CompareISODate as a number.
-date-order: Date -> Date -> I64
+date-order: D/Date -> D/Date -> I64
 date-order a b = if a > b then 1 else if a < b then -1 else 0
 
 -- DifferenceISODateTime, from `a` to `b`. The time difference and
@@ -844,11 +850,11 @@ date-order a b = if a > b then 1 else if a < b then -1 else 0
 --
 -- The adjusted end date is one day nearer `a` than `b` is, so it is
 -- in range and the `None` arm is unreachable.
-datetime-diff: TimeUnit -> DateTime -> DateTime -> Parts
+datetime-diff: TimeUnit -> DT/DateTime -> DT/DateTime -> Parts
 datetime-diff largest a b =
   let da = DT/date-part a in
   let db = DT/date-part b in
-  let t = T/diff-nanos (DT/time-part a) (DT/time-part b) in
+  let t = T/diff-nanos (DT/part a) (DT/part b) in
   let time-sign = sgn t in
   let date-sign = date-order da db in
   if time-sign /= 0 && time-sign == date-sign then
@@ -857,10 +863,10 @@ datetime-diff largest a b =
       Some adj -> datetime-diff-from largest da adj (sub128 (wide t) (mul128 (wide time-sign) day-ns))
   else datetime-diff-from largest da db (wide t)
 
-datetime-diff-from: TimeUnit -> Date -> Date -> I128 -> Parts
-datetime-diff-from largest da db t = case date-diff (unit-larger-of Day largest) da db of
+datetime-diff-from: TimeUnit -> D/Date -> D/Date -> I128 -> Parts
+datetime-diff-from largest da db t = case date-diff (larger-of Day largest) da db of
   MkParts y mo w d _ ->
-    if unit-is-calendar largest then MkParts y mo w d t
+    if is-calendar largest then MkParts y mo w d t
     else MkParts y mo w 0 (add128 t (mul128 (wide d) day-ns))
 
 -- -----------------------------------------------------------------
@@ -878,15 +884,15 @@ data Window
 trunc-to: I64 -> I64 -> I64
 trunc-to inc v = times (quot v inc) inc
 
-window-at: DateTime -> I64 -> I64 -> Parts -> Parts -> Result SpanError Window
+window-at: DT/DateTime -> I64 -> I64 -> Parts -> Parts -> Result Error Window
 window-at origin r1 r2 sp ep = case add-date-parts sp (DT/date-part origin) of
-  None -> Err SpanOutOfRange
+  None -> Err OutOfRange
   Some sd -> case add-date-parts ep (DT/date-part origin) of
-    None -> Err SpanOutOfRange
+    None -> Err OutOfRange
     Some ed ->
-      let sn = line (DT/datetime sd (DT/time-part origin)) in
-      let en = line (DT/datetime ed (DT/time-part origin)) in
-      if eq-i128 sn en then Err SpanOutOfRange
+      let sn = line (DT/datetime sd (DT/part origin)) in
+      let en = line (DT/datetime ed (DT/part origin)) in
+      if eq-i128 sn en then Err OutOfRange
       else Ok (MkWindow r1 r2 sp ep sn en)
 
 -- The first half of NudgeToCalendarUnit. For a week the
@@ -900,7 +906,7 @@ window-at origin r1 r2 sp ep = case add-date-parts sp (DT/date-part origin) of
 -- `shift` is the specification's additionalShift (ComputeNudgeWindow):
 -- when set, a year or month window starts one increment further from
 -- zero; weeks and days ignore it. `settled` decides when to set it.
-window: I64 -> Parts -> DateTime -> I64 -> TimeUnit -> Bool -> Result SpanError Window
+window: I64 -> Parts -> DT/DateTime -> I64 -> TimeUnit -> Bool -> Result Error Window
 window sign p origin inc unit shift = case p of
   MkParts y mo w d _ ->
     let step = times inc sign in
@@ -918,12 +924,12 @@ window sign p origin inc unit shift = case p of
       Day ->
         let r1 = trunc-to inc d in
         window-at origin r1 (plus r1 step) (date-only y mo w r1) (date-only y mo w (plus r1 step))
-      Hour -> Err SpanBadUnits
-      Minute -> Err SpanBadUnits
-      Second -> Err SpanBadUnits
-      Millisecond -> Err SpanBadUnits
-      Microsecond -> Err SpanBadUnits
-      Nanosecond -> Err SpanBadUnits
+      Hour -> Err BadUnits
+      Minute -> Err BadUnits
+      Second -> Err BadUnits
+      Millisecond -> Err BadUnits
+      Microsecond -> Err BadUnits
+      Nanosecond -> Err BadUnits
 
 -- Whether the destination lies in the window, either end included,
 -- whichever way the window runs.
@@ -953,7 +959,7 @@ inside dest win = case win of
 -- overshoot is always less than one day, forward only (going
 -- backward, constraining lengthens the window), and only for years
 -- and months.
-settled: I64 -> Parts -> I128 -> DateTime -> I64 -> TimeUnit -> Result SpanError (Window, Bool)
+settled: I64 -> Parts -> I128 -> DT/DateTime -> I64 -> TimeUnit -> Result Error (Window, Bool)
 settled sign p dest origin inc unit = case window sign p origin inc unit False of
   Err e -> Err e
   Ok win ->
@@ -985,7 +991,7 @@ data Nudge
 -- Overflow: `den` and `num` are below 6.4e20 (the whole line), `inc`
 -- is at most 1e9 and |r1| at most about 1e9 (one increment more when
 -- shifted), so `v` and `inc * den` are below 1.3e30.
-nudge-calendar: I64 -> Parts -> I128 -> DateTime -> I64 -> TimeUnit -> RoundMode -> Result SpanError Nudge
+nudge-calendar: I64 -> Parts -> I128 -> DT/DateTime -> I64 -> TimeUnit -> RoundMode -> Result Error Nudge
 nudge-calendar sign p dest origin inc unit mode = case settled sign p dest origin inc unit of
   Err e -> Err e
   Ok pair -> case pair of
@@ -996,7 +1002,7 @@ nudge-calendar sign p dest origin inc unit mode = case settled sign p dest origi
         let base = mul128 (wide r1) den in
         let v = add128 base (mul128 (wide (times sign inc)) num) in
         case round-i128 mode (mul128 (wide inc) den) v of
-          None -> Err SpanUnitLimit
+          None -> Err UnitLimit
           Some rounded ->
             if eq-i128 rounded base then Ok (MkNudge sp sn shifted)
             else Ok (MkNudge ep en True)
@@ -1020,22 +1026,22 @@ nudge-calendar sign p dest origin inc unit mode = case settled sign p dest origi
 --
 -- Overflow: `unit-len * inc` is at most 86400e9 * 1e9 < 2^77, and the
 -- sum is below 2^72 (header), so the rounded value is below 2^78.
-nudge-day-time: Parts -> I128 -> TimeUnit -> I64 -> TimeUnit -> RoundMode -> Result SpanError Nudge
+nudge-day-time: Parts -> I128 -> TimeUnit -> I64 -> TimeUnit -> RoundMode -> Result Error Nudge
 nudge-day-time p dest largest inc smallest mode = case p of
   MkParts y mo w d t ->
     let total = add128 t (mul128 (wide d) day-ns) in
-    let unit-len = case unit-nanos smallest of
+    let unit-len = case unit/nanos smallest of
                      Some n -> n
                      None -> day-ns in
     case round-i128 mode (mul128 unit-len (wide inc)) total of
-      None -> Err SpanUnitLimit
+      None -> Err UnitLimit
       Some rounded ->
         let whole = q128 total day-ns in
         let rounded-whole = q128 rounded day-ns in
         let delta = sgn128 (sub128 rounded-whole whole) in
         let expanded = delta /= 0 && delta == sgn128 total in
         let nudged = add128 dest (sub128 rounded total) in
-        if unit-is-calendar largest then
+        if is-calendar largest then
           Ok (MkNudge (MkParts y mo w (low64 rounded-whole) (sub128 rounded (mul128 rounded-whole day-ns))) nudged expanded)
         else Ok (MkNudge (MkParts y mo w 0 rounded) nudged expanded)
 
@@ -1045,8 +1051,8 @@ nudge-day-time p dest largest inc smallest mode = case p of
 bubble-end: I64 -> Parts -> TimeUnit -> Parts
 bubble-end sign p u = case p of
   MkParts y mo w _ _ ->
-    if unit-eq u Year then date-only (plus y sign) 0 0 0
-    else if unit-eq u Month then date-only y (plus mo sign) 0 0
+    if unit/eq u Year then date-only (plus y sign) 0 0 0
+    else if unit/eq u Month then date-only y (plus mo sign) 0 0
     else date-only y mo (plus w sign) 0
 
 -- BubbleRelativeDuration: after a nudge that expanded, the rounded
@@ -1056,47 +1062,47 @@ bubble-end sign p u = case p of
 -- Weeks are tried only when `largest` is `Week`. `unit` is the unit
 -- already settled.
 #[diverges]
-bubble: I64 -> Parts -> I128 -> DateTime -> TimeUnit -> TimeUnit -> Result SpanError Parts
+bubble: I64 -> Parts -> I128 -> DT/DateTime -> TimeUnit -> TimeUnit -> Result Error Parts
 bubble sign p nudged origin largest unit =
-  if unit-rank unit >= unit-rank largest then Ok p
-  else case unit-next-larger unit of
+  if rank unit >= rank largest then Ok p
+  else case next-larger unit of
     None -> Ok p
     Some u ->
-      if unit-eq u Week && not (unit-eq largest Week) then bubble sign p nudged origin largest u
+      if unit/eq u Week && bool/not (unit/eq largest Week) then bubble sign p nudged origin largest u
       else
         let ep = bubble-end sign p u in
         case add-date-parts ep (DT/date-part origin) of
-          None -> Err SpanOutOfRange
+          None -> Err OutOfRange
           Some ed ->
-            let en = line (DT/datetime ed (DT/time-part origin)) in
+            let en = line (DT/datetime ed (DT/part origin)) in
             if sgn128 (sub128 nudged en) /= minus 0 sign then bubble sign ep nudged origin largest u
             else Ok p
 
-nudge: I64 -> Parts -> I128 -> DateTime -> TimeUnit -> I64 -> TimeUnit -> RoundMode -> Result SpanError Nudge
+nudge: I64 -> Parts -> I128 -> DT/DateTime -> TimeUnit -> I64 -> TimeUnit -> RoundMode -> Result Error Nudge
 nudge sign p dest origin largest inc smallest mode =
-  if unit-rank smallest >= 7 then nudge-calendar sign p dest origin inc smallest mode
+  if rank smallest >= 7 then nudge-calendar sign p dest origin inc smallest mode
   else nudge-day-time p dest largest inc smallest mode
 
 -- RoundRelativeDuration for a civil anchor: week, month and year go
 -- through the calendar nudge, day and smaller through the 24-hour
 -- nudge; a nudge that expanded is carried upward, except from weeks.
-round-relative: Parts -> I128 -> DateTime -> TimeUnit -> I64 -> TimeUnit -> RoundMode -> Result SpanError Parts
+round-relative: Parts -> I128 -> DT/DateTime -> TimeUnit -> I64 -> TimeUnit -> RoundMode -> Result Error Parts
 round-relative p dest origin largest inc smallest mode =
   let sign = dir (parts-sign p) in
   case nudge sign p dest origin largest inc smallest mode of
     Err e -> Err e
     Ok n -> case n of
       MkNudge q nudged expanded ->
-        if expanded && not (unit-eq smallest Week) then bubble sign q nudged origin largest (unit-larger-of smallest Day)
+        if expanded && bool/not (unit/eq smallest Week) then bubble sign q nudged origin largest (larger-of smallest Day)
         else Ok q
 
 -- DifferencePlainDateTimeWithRounding, before the final spelling.
-diff-rounded: TimeUnit -> TimeUnit -> I64 -> RoundMode -> DateTime -> DateTime -> Result SpanError Parts
+diff-rounded: TimeUnit -> TimeUnit -> I64 -> RoundMode -> DT/DateTime -> DT/DateTime -> Result Error Parts
 diff-rounded largest smallest inc mode a b =
   if a == b then Ok zero-parts
   else
     let p = datetime-diff largest a b in
-    if unit-eq smallest Nanosecond && inc == 1 then Ok p
+    if unit/eq smallest Nanosecond && inc == 1 then Ok p
     else round-relative p (line b) a largest inc smallest mode
 
 -- The engine behind every civil `until`/`since` and every anchored
@@ -1111,10 +1117,10 @@ diff-rounded largest smallest inc mode a b =
 --   Err SpanOutOfRange    a rounding candidate lies outside the
 --                         date range
 --   Err SpanUnitLimit     a unit of the result passes its limit
-span-difference-civil: TimeUnit -> TimeUnit -> I64 -> RoundMode -> DateTime -> DateTime -> Result SpanError (Span Calendar)
-span-difference-civil largest smallest inc mode a b =
-  if unit-rank largest < unit-rank smallest then Err SpanBadUnits
-  else if not (unit-span-increment-ok smallest inc) then Err SpanBadIncrement
+difference-civil: TimeUnit -> TimeUnit -> I64 -> RoundMode -> DT/DateTime -> DT/DateTime -> Result Error (Span Calendar)
+difference-civil largest smallest inc mode a b =
+  if rank largest < rank smallest then Err BadUnits
+  else if bool/not (span-increment-ok smallest inc) then Err BadIncrement
   else case diff-rounded largest smallest inc mode a b of
     Err e -> Err e
     Ok p -> from-parts largest p
@@ -1130,14 +1136,14 @@ span-difference-civil largest smallest inc mode a b =
 --   Err SpanUnitLimit     the count is `I128`'s minimum, the rounded
 --                         value leaves `I128`, or a unit of the
 --                         result passes its limit
-span-difference-nanos: TimeUnit -> TimeUnit -> I64 -> RoundMode -> I128 -> Result SpanError (Span Clock)
-span-difference-nanos largest smallest inc mode nanos =
-  if unit-is-calendar largest || unit-rank largest < unit-rank smallest then Err SpanBadUnits
-  else if not (unit-span-increment-ok smallest inc) then Err SpanBadIncrement
-  else case unit-nanos smallest of
-    None -> Err SpanBadUnits
+difference-nanos: TimeUnit -> TimeUnit -> I64 -> RoundMode -> I128 -> Result Error (Span Clock)
+difference-nanos largest smallest inc mode nanos =
+  if is-calendar largest || rank largest < rank smallest then Err BadUnits
+  else if bool/not (span-increment-ok smallest inc) then Err BadIncrement
+  else case unit/nanos smallest of
+    None -> Err BadUnits
     Some len -> case round-i128 mode (mul128 len (wide inc)) nanos of
-      None -> Err SpanUnitLimit
+      None -> Err UnitLimit
       Some rounded -> from-parts largest (MkParts 0 0 0 0 rounded)
 
 -- -----------------------------------------------------------------
@@ -1148,13 +1154,13 @@ span-difference-nanos largest smallest inc mode nanos =
 -- at midnight. (The zoned anchor is lane F's; the header describes
 -- the seam.)
 data Relative
-  | RelativeDate: Date -> Relative
-  | RelativeDateTime: DateTime -> Relative
+  | Date: D/Date -> Relative
+  | DateTime: DT/DateTime -> Relative
 
-origin-of: Relative -> DateTime
+origin-of: Relative -> DT/DateTime
 origin-of r = case r of
-  RelativeDate d -> DT/from-date d
-  RelativeDateTime x -> x
+  Date d -> DT/from-date d
+  DateTime x -> x
 
 -- -----------------------------------------------------------------
 -- Balancing (T8: not rounding).
@@ -1165,21 +1171,21 @@ origin-of r = case r of
 -- `Minute` is 90 minutes.
 --   Err SpanNeedsAnchor  `largest` is a calendar unit
 --   Err SpanUnitLimit    a unit of the result passes its limit
-span-balance: TimeUnit -> Span Clock -> Result SpanError (Span Clock)
-span-balance largest s =
-  if unit-is-calendar largest then Err SpanNeedsAnchor
-  else from-parts largest (MkParts 0 0 0 0 (span-time-nanos s))
+balance: TimeUnit -> Span Clock -> Result Error (Span Clock)
+balance largest s =
+  if is-calendar largest then Err NeedsAnchor
+  else from-parts largest (MkParts 0 0 0 0 (time-nanos s))
 
 -- Respell any span with units up to `largest`, measured from the
 -- anchor: 2756 hours from 2020-01-01 to `Year` is 3 months 23 days
 -- 20 hours.
 --   Err SpanOutOfRange  the anchor plus the span leaves the range
 --   Err SpanUnitLimit   a unit of the result passes its limit
-span-balance-relative: forall (c: SpanClass). TimeUnit -> Relative -> Span c -> Result SpanError (Span Calendar)
-span-balance-relative largest rel s =
+balance-relative: forall (c: Class). TimeUnit -> Relative -> Span c -> Result Error (Span Calendar)
+balance-relative largest rel s =
   let origin = origin-of rel in
-  case span-add-to-datetime s origin of
-    None -> Err SpanOutOfRange
+  case add-to-datetime s origin of
+    None -> Err OutOfRange
     Some goal -> from-parts largest (datetime-diff largest origin goal)
 
 -- -----------------------------------------------------------------
@@ -1189,19 +1195,19 @@ span-balance-relative largest rel s =
 -- The options of `span-round` (T7): the largest unit of the result
 -- (unset means the larger of the span's own largest unit and
 -- `smallest`), the smallest unit, the increment and the mode.
-data SpanRound
-  | MkSpanRound: Option TimeUnit -> TimeUnit -> I64 -> RoundMode -> SpanRound
+data Round
+  | MkSpanRound: Option TimeUnit -> TimeUnit -> I64 -> RoundMode -> Round
 
 -- Largest unset, smallest `Nanosecond`, increment 1, `HalfExpand`
 -- (Temporal's defaults for Duration.prototype.round).
-span-round-default: SpanRound
-span-round-default = MkSpanRound None Nanosecond 1 HalfExpand
+round-default: Round
+round-default = MkSpanRound None Nanosecond 1 HalfExpand
 
-instance LargestOption_SpanRound: LargestOption SpanRound
+instance LargestOption_SpanRound: LargestOption Round
   with-largest u o = case o of
     MkSpanRound _ s i m -> MkSpanRound (Some u) s i m
 
-instance RoundingOptions_SpanRound: RoundingOptions SpanRound
+instance RoundingOptions_SpanRound: RoundingOptions Round
   with-smallest u o = case o of
     MkSpanRound l _ i m -> MkSpanRound l u i m
   with-increment n o = case o of
@@ -1214,34 +1220,34 @@ instance RoundingOptions_SpanRound: RoundingOptions SpanRound
 -- the two units, the increment's validity for `smallest`, and the
 -- rule that an increment above 1 on a calendar `smallest` requires
 -- `largest` to be that same unit.
-resolve-round: forall (c: SpanClass). SpanRound -> Span c -> Result SpanError TimeUnit
+resolve-round: forall (c: Class). Round -> Span c -> Result Error TimeUnit
 resolve-round o s = case o of
   MkSpanRound l smallest inc _ ->
     let largest = case l of
                     Some u -> u
-                    None -> unit-larger-of (span-largest-unit s) smallest in
-    if unit-rank largest < unit-rank smallest then Err SpanBadUnits
-    else if not (unit-span-increment-ok smallest inc) then Err SpanBadIncrement
-    else if inc > 1 && unit-is-calendar smallest && not (unit-eq largest smallest) then Err SpanBadIncrement
+                    None -> larger-of (largest-unit s) smallest in
+    if rank largest < rank smallest then Err BadUnits
+    else if bool/not (span-increment-ok smallest inc) then Err BadIncrement
+    else if inc > 1 && is-calendar smallest && bool/not (unit/eq largest smallest) then Err BadIncrement
     else Ok largest
 
 -- The validated settings of a `SpanRound` for a given span, for an
 -- engine outside this module (Data.Time.Zoned.Arithmetic, whose
 -- anchor is a `Zoned`): the resolved largest unit or the refusal
 -- (as `span-round` would answer it), and the three plain knobs.
-span-round-largest: forall (c: SpanClass). SpanRound -> Span c -> Result SpanError TimeUnit
-span-round-largest o s = resolve-round o s
+round-largest: forall (c: Class). Round -> Span c -> Result Error TimeUnit
+round-largest o s = resolve-round o s
 
-span-round-smallest: SpanRound -> TimeUnit
-span-round-smallest o = case o of
+round-smallest: Round -> TimeUnit
+round-smallest o = case o of
   MkSpanRound _ s _ _ -> s
 
-span-round-increment: SpanRound -> I64
-span-round-increment o = case o of
+round-increment: Round -> I64
+round-increment o = case o of
   MkSpanRound _ _ i _ -> i
 
-span-round-mode: SpanRound -> RoundMode
-span-round-mode o = case o of
+round-mode: Round -> RoundMode
+round-mode o = case o of
   MkSpanRound _ _ _ m -> m
 
 -- Round a clock span: 2 hours 30 minutes to `Hour` is 3 hours under
@@ -1250,13 +1256,13 @@ span-round-mode o = case o of
 --   Err SpanBadUnits      `largest` is smaller than `smallest`
 --   Err SpanBadIncrement  the increment is not valid for `smallest`
 --   Err SpanUnitLimit     a unit of the result passes its limit
-span-round: SpanRound -> Span Clock -> Result SpanError (Span Clock)
-span-round o s = case resolve-round o s of
+round: Round -> Span Clock -> Result Error (Span Clock)
+round o s = case resolve-round o s of
   Err e -> Err e
   Ok largest -> case o of
     MkSpanRound _ smallest inc mode ->
-      if unit-is-calendar largest then Err SpanNeedsAnchor
-      else span-difference-nanos largest smallest inc mode (span-time-nanos s)
+      if is-calendar largest then Err NeedsAnchor
+      else difference-nanos largest smallest inc mode (time-nanos s)
 
 -- Round any span, measured from the anchor: 1 month 1 day 1 hour
 -- from 2022-01-01 with largest and smallest `Day` is 32 days.
@@ -1264,15 +1270,15 @@ span-round o s = case resolve-round o s of
 --   Err SpanOutOfRange  the anchor plus the span, or a rounding
 --                       candidate, leaves the range
 --   Err SpanUnitLimit   a unit of the result passes its limit
-span-round-relative: forall (c: SpanClass). SpanRound -> Relative -> Span c -> Result SpanError (Span Calendar)
+span-round-relative: forall (c: Class). Round -> Relative -> Span c -> Result Error (Span Calendar)
 span-round-relative o rel s = case resolve-round o s of
   Err e -> Err e
   Ok largest -> case o of
     MkSpanRound _ smallest inc mode ->
       let origin = origin-of rel in
-      case span-add-to-datetime s origin of
-        None -> Err SpanOutOfRange
-        Some goal -> span-difference-civil largest smallest inc mode origin goal
+      case add-to-datetime s origin of
+        None -> Err OutOfRange
+        Some goal -> difference-civil largest smallest inc mode origin goal
 
 -- -----------------------------------------------------------------
 -- Totals.
@@ -1291,10 +1297,10 @@ reduce n d =
 -- The exact length of a clock span in `unit` (`Hour` or smaller), as
 -- a reduced fraction: 90 minutes in hours is (3, 2).
 --   Err SpanNeedsAnchor  `unit` is a calendar unit
-span-total: TimeUnit -> Span Clock -> Result SpanError (I128, I128)
-span-total unit s = case unit-nanos unit of
-  None -> Err SpanNeedsAnchor
-  Some len -> Ok (reduce (span-time-nanos s) len)
+total: TimeUnit -> Span Clock -> Result Error (I128, I128)
+total unit s = case unit/nanos unit of
+  None -> Err NeedsAnchor
+  Some len -> Ok (reduce (time-nanos s) len)
 
 -- The exact length of any span in `unit`, measured from the anchor
 -- (Temporal's Duration.prototype.total with a plain relativeTo). For
@@ -1303,19 +1309,19 @@ span-total unit s = case unit-nanos unit of
 -- (NudgeToCalendarUnit's total, increment 1).
 --   Err SpanOutOfRange  the anchor plus the span, or the end of the
 --                       unit being measured, leaves the range
-span-total-relative: forall (c: SpanClass). TimeUnit -> Relative -> Span c -> Result SpanError (I128, I128)
-span-total-relative unit rel s =
+total-relative: forall (c: Class). TimeUnit -> Relative -> Span c -> Result Error (I128, I128)
+total-relative unit rel s =
   let origin = origin-of rel in
-  case span-add-to-datetime s origin of
-    None -> Err SpanOutOfRange
+  case add-to-datetime s origin of
+    None -> Err OutOfRange
     Some goal ->
       if origin == goal then Ok (0, 1)
       else total-between unit origin goal
 
-total-between: TimeUnit -> DateTime -> DateTime -> Result SpanError (I128, I128)
+total-between: TimeUnit -> DT/DateTime -> DT/DateTime -> Result Error (I128, I128)
 total-between unit origin goal =
   let p = datetime-diff unit origin goal in
-  if unit-rank unit >= 7 then
+  if rank unit >= 7 then
     let sign = dir (parts-sign p) in
     case settled sign p (line goal) origin 1 unit of
       Err e -> Err e
@@ -1327,12 +1333,12 @@ total-between unit origin goal =
             Ok (reduce (add128 (mul128 (wide r1) den) (mul128 (wide sign) num)) den)
   else case p of
     MkParts _ _ _ d t ->
-      let len = case unit-nanos unit of
+      let len = case unit/nanos unit of
                   Some n -> n
                   None -> day-ns in
       Ok (reduce (add128 t (mul128 (wide d) day-ns)) len)
 
-ratio-f64: Result SpanError (I128, I128) -> Result SpanError F64
+ratio-f64: Result Error (I128, I128) -> Result Error F64
 ratio-f64 r = case r of
   Err e -> Err e
   Ok pair -> case pair of
@@ -1340,11 +1346,11 @@ ratio-f64 r = case r of
 
 -- The totals as the nearest `F64` to the exact fraction's two halves
 -- divided (what Temporal and Jiff return).
-span-total-f64: TimeUnit -> Span Clock -> Result SpanError F64
-span-total-f64 unit s = ratio-f64 (span-total unit s)
+total-f64: TimeUnit -> Span Clock -> Result Error F64
+total-f64 unit s = ratio-f64 (total unit s)
 
-span-total-relative-f64: forall (c: SpanClass). TimeUnit -> Relative -> Span c -> Result SpanError F64
-span-total-relative-f64 unit rel s = ratio-f64 (span-total-relative unit rel s)
+total-relative-f64: forall (c: Class). TimeUnit -> Relative -> Span c -> Result Error F64
+total-relative-f64 unit rel s = ratio-f64 (total-relative unit rel s)
 
 -- -----------------------------------------------------------------
 -- Comparison by length.
@@ -1354,22 +1360,22 @@ cmp128: I128 -> I128 -> Ordering
 cmp128 a b = if lt-i128 a b then LT else if gt-i128 a b then GT else EQ
 
 -- Clock spans by length: 2 hours and 120 minutes are `EQ`.
-span-compare: Span Clock -> Span Clock -> Ordering
-span-compare a b = cmp128 (span-time-nanos a) (span-time-nanos b)
+compare: Span Clock -> Span Clock -> Ordering
+compare a b = cmp128 (time-nanos a) (time-nanos b)
 
 -- Temporal's DateDurationDays: the days a span's date part covers
 -- from the anchor date.
-anchored-days: forall (c: SpanClass). Date -> Span c -> Option I64
+anchored-days: forall (c: Class). D/Date -> Span c -> Option I64
 anchored-days x s =
   if g-years s == 0 && g-months s == 0 && g-weeks s == 0 then Some (g-days s)
   else case add-date (g-years s) (g-months s) (g-weeks s) 0 x of
     None -> None
     Some later -> Some (plus (g-days s) (D/diff-days x later))
 
-anchored-length: forall (c: SpanClass). Date -> Span c -> Option I128
+anchored-length: forall (c: Class). D/Date -> Span c -> Option I128
 anchored-length x s = case anchored-days x s of
   None -> None
-  Some days -> Some (add128 (span-time-nanos s) (mul128 (wide days) day-ns))
+  Some days -> Some (add128 (time-nanos s) (mul128 (wide days) day-ns))
 
 -- Any two spans by length, measured from the anchor (Temporal's
 -- Duration.compare with a plain relativeTo: the date parts are turned
@@ -1377,15 +1383,15 @@ anchored-length x s = case anchored-days x s of
 -- One month and 30 days are `EQ` from 1 June and differ from 1 July.
 --   Err SpanOutOfRange  the anchor plus a span's date part leaves the
 --                       range
-span-compare-relative: forall (a: SpanClass) (b: SpanClass). Relative -> Span a -> Span b -> Result SpanError Ordering
-span-compare-relative rel a b =
-  if span-fieldwise-eq a b then Ok EQ
+compare-relative: forall (a: Class) (b: Class). Relative -> Span a -> Span b -> Result Error Ordering
+compare-relative rel a b =
+  if fieldwise-eq a b then Ok EQ
   else
     let x = DT/date-part (origin-of rel) in
     case anchored-length x a of
-      None -> Err SpanOutOfRange
+      None -> Err OutOfRange
       Some la -> case anchored-length x b of
-        None -> Err SpanOutOfRange
+        None -> Err OutOfRange
         Some lb -> Ok (cmp128 la lb)
 
 -- -----------------------------------------------------------------
@@ -1395,13 +1401,13 @@ span-compare-relative rel a b =
 -- The sum of two clock spans, spelled up to the larger of their
 -- largest units (Temporal's AddDurations). `None` when a unit of the
 -- result passes its limit.
-span-checked-add: Span Clock -> Span Clock -> Option (Span Clock)
-span-checked-add a b =
-  let largest = unit-larger-of (span-largest-unit a) (span-largest-unit b) in
-  opt (from-parts largest (MkParts 0 0 0 0 (add128 (span-time-nanos a) (span-time-nanos b))))
+checked-add: Span Clock -> Span Clock -> Option (Span Clock)
+checked-add a b =
+  let largest = larger-of (largest-unit a) (largest-unit b) in
+  opt (from-parts largest (MkParts 0 0 0 0 (add128 (time-nanos a) (time-nanos b))))
 
-span-checked-sub: Span Clock -> Span Clock -> Option (Span Clock)
-span-checked-sub a b = span-checked-add a (span-negate b)
+checked-sub: Span Clock -> Span Clock -> Option (Span Clock)
+checked-sub a b = checked-add a (negate b)
 
 -- The sum of any two spans measured from the anchor (Jiff's
 -- `Span::checked_add` with a relative date-time): the anchor moves by
@@ -1410,15 +1416,15 @@ span-checked-sub a b = span-checked-add a (span-negate b)
 -- units.
 --   Err SpanOutOfRange  a step leaves the range
 --   Err SpanUnitLimit   a unit of the result passes its limit
-span-checked-add-relative: forall (a: SpanClass) (b: SpanClass). Relative -> Span a -> Span b -> Result SpanError (Span Calendar)
-span-checked-add-relative rel a b =
+checked-add-relative: forall (a: Class) (b: Class). Relative -> Span a -> Span b -> Result Error (Span Calendar)
+checked-add-relative rel a b =
   let origin = origin-of rel in
-  let largest = unit-larger-of (span-largest-unit a) (span-largest-unit b) in
-  case span-add-to-datetime a origin of
-    None -> Err SpanOutOfRange
-    Some mid -> case span-add-to-datetime b mid of
-      None -> Err SpanOutOfRange
+  let largest = larger-of (largest-unit a) (largest-unit b) in
+  case add-to-datetime a origin of
+    None -> Err OutOfRange
+    Some mid -> case add-to-datetime b mid of
+      None -> Err OutOfRange
       Some fin -> from-parts largest (datetime-diff largest origin fin)
 
-span-checked-sub-relative: forall (a: SpanClass) (b: SpanClass). Relative -> Span a -> Span b -> Result SpanError (Span Calendar)
-span-checked-sub-relative rel a b = span-checked-add-relative rel a (span-negate b)
+checked-sub-relative: forall (a: Class) (b: Class). Relative -> Span a -> Span b -> Result Error (Span Calendar)
+checked-sub-relative rel a b = checked-add-relative rel a (negate b)

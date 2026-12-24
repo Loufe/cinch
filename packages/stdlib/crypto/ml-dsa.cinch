@@ -10,24 +10,27 @@
 -- kernels (AVX-512F / AVX2 / SSE2 / AArch64 512-bit SME2 / NEON) and 8-way/4-way
 -- SIMD SHAKE128/SHAKE256 sampling.
 
+import data/bool as bool
+import data/nat as nat
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import crypto/constant-time
-import data/bytes
-import data/bytes/build
+import crypto/constant-time (bytes-equal)
+import data/bytes hiding (set)
+import data/bytes/build as build
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/result
-import data/string
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
 import data/wide
 import prim/wide (Avx2, Avx512F, ArmSme2, ArmSmeFa64)
 import text/sha3
 import text/show (nat-to-string)
 
-export MlDsaParameters, MlDsa44, MlDsa65, MlDsa87
+export Parameters, MlDsa44, MlDsa65, MlDsa87
 export mldsa-seed-size, mldsa-public-key-size, mldsa-private-key-size, mldsa-signature-size
-export MlDsaError, MlDsaInvalidSeedSize, MlDsaInvalidPublicKey, MlDsaInvalidPrivateKey, MlDsaInvalidSignature, MlDsaInvalidRandomnessSize, MlDsaContextTooLong, MlDsaSigningFailed, mldsa-error-message
-export MlDsaPrivateKey (..), MlDsaPublicKey (..)
+export Error, InvalidSeedSize, InvalidPublicKey, InvalidPrivateKey, InvalidSignature, InvalidRandomnessSize, ContextTooLong, SigningFailed, mldsa-error-message
+export PrivateKey (..), PublicKey (..)
 export mldsa-key-from-seed, mldsa-private-key, mldsa-private-key-bytes, mldsa-private-key-parameters, mldsa-public-key-of
 export mldsa-public-key, mldsa-public-key-bytes, mldsa-public-key-parameters
 export mldsa-sign-deterministic, mldsa-sign-with, mldsa-verify
@@ -39,64 +42,64 @@ export mldsa-sign-deterministic, mldsa-sign-with, mldsa-verify
 -- | Clamp a non-negative `Nat` byte/output length into an unsigned 64-bit word.
 nat-to-u64-clamped: Nat -> U64
 nat-to-u64-clamped n =
-  if n <= 9223372036854775807 then wrapping-i64-to-u64 (nat-to-i64 n)
+  if n <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 n)
   else 9223372036854775808
 
 -- | An ML-DSA parameter set from FIPS 204 Table 1.
-data MlDsaParameters
+data Parameters
   -- | k = 4, l = 4, eta = 2, tau = 39, beta = 78, omega = 80 (NIST security category 2).
-  | MlDsa44: MlDsaParameters
+  | MlDsa44: Parameters
   -- | k = 6, l = 5, eta = 4, tau = 49, beta = 196, omega = 55 (NIST security category 3).
-  | MlDsa65: MlDsaParameters
+  | MlDsa65: Parameters
   -- | k = 8, l = 7, eta = 2, tau = 60, beta = 120, omega = 75 (NIST security category 5).
-  | MlDsa87: MlDsaParameters
+  | MlDsa87: Parameters
 
 -- | Number of rows k in the public matrix A.
-param-k: MlDsaParameters -> Nat
+param-k: Parameters -> Nat
 param-k p = case p of MlDsa44 -> 4; MlDsa65 -> 6; MlDsa87 -> 8
 
 -- | Number of columns l in the public matrix A.
-param-l: MlDsaParameters -> Nat
+param-l: Parameters -> Nat
 param-l p = case p of MlDsa44 -> 4; MlDsa65 -> 5; MlDsa87 -> 7
 
 -- | Secret-key coefficient bound eta.
-param-eta: MlDsaParameters -> Nat
+param-eta: Parameters -> Nat
 param-eta p = case p of MlDsa44 -> 2; MlDsa65 -> 4; MlDsa87 -> 2
 
 -- | Hamming weight tau of the challenge polynomial c.
-param-tau: MlDsaParameters -> Nat
+param-tau: Parameters -> Nat
 param-tau p = case p of MlDsa44 -> 39; MlDsa65 -> 49; MlDsa87 -> 60
 
 -- | Rejection-sampling bound beta = tau * eta.
-param-beta: MlDsaParameters -> I64
+param-beta: Parameters -> I64
 param-beta p = case p of MlDsa44 -> 78; MlDsa65 -> 196; MlDsa87 -> 120
 
 -- | Masking polynomial coefficient bound gamma1.
-param-gamma1: MlDsaParameters -> I64
+param-gamma1: Parameters -> I64
 param-gamma1 p = case p of MlDsa44 -> 131072; MlDsa65 -> 524288; MlDsa87 -> 524288
 
 -- | Low-order rounding range gamma2.
-param-gamma2: MlDsaParameters -> I64
+param-gamma2: Parameters -> I64
 param-gamma2 p = case p of MlDsa44 -> 95232; MlDsa65 -> 261888; MlDsa87 -> 261888
 
 -- | Maximum number of ones omega in the hint vector h.
-param-omega: MlDsaParameters -> Nat
+param-omega: Parameters -> Nat
 param-omega p = case p of MlDsa44 -> 80; MlDsa65 -> 55; MlDsa87 -> 75
 
 -- | Challenge commitment hash length lambda / 4 in bytes.
-param-ctilde-size: MlDsaParameters -> Nat
+param-ctilde-size: Parameters -> Nat
 param-ctilde-size p = case p of MlDsa44 -> 32; MlDsa65 -> 48; MlDsa87 -> 64
 
 -- | Encoded byte size of one secret polynomial s1 or s2.
-param-s-poly-bytes: MlDsaParameters -> Nat
+param-s-poly-bytes: Parameters -> Nat
 param-s-poly-bytes p = case p of MlDsa44 -> 96; MlDsa65 -> 128; MlDsa87 -> 96
 
 -- | Encoded byte size of one response polynomial z (or mask y).
-param-z-poly-bytes: MlDsaParameters -> Nat
+param-z-poly-bytes: Parameters -> Nat
 param-z-poly-bytes p = case p of MlDsa44 -> 576; MlDsa65 -> 640; MlDsa87 -> 640
 
 -- | Encoded byte size of one w1 commitment polynomial.
-param-w1-poly-bytes: MlDsaParameters -> Nat
+param-w1-poly-bytes: Parameters -> Nat
 param-w1-poly-bytes p = case p of MlDsa44 -> 192; MlDsa65 -> 128; MlDsa87 -> 128
 
 -- | Key-generation seed size in bytes (32).
@@ -104,90 +107,90 @@ mldsa-seed-size: Nat
 mldsa-seed-size = 32
 
 -- | Encoded public key size in bytes: 1312 for ML-DSA-44, 1952 for ML-DSA-65, 2592 for ML-DSA-87.
-mldsa-public-key-size: MlDsaParameters -> Nat
+mldsa-public-key-size: Parameters -> Nat
 mldsa-public-key-size p = 32 + 320 * param-k p
 
 -- | Encoded private key size in bytes: 2560 for ML-DSA-44, 4032 for ML-DSA-65, 4896 for ML-DSA-87.
-mldsa-private-key-size: MlDsaParameters -> Nat
+mldsa-private-key-size: Parameters -> Nat
 mldsa-private-key-size p = 128 + param-s-poly-bytes p * (param-k p + param-l p) + 416 * param-k p
 
 -- | Encoded signature size in bytes: 2420 for ML-DSA-44, 3309 for ML-DSA-65, 4627 for ML-DSA-87.
-mldsa-signature-size: MlDsaParameters -> Nat
+mldsa-signature-size: Parameters -> Nat
 mldsa-signature-size p = param-ctilde-size p + param-l p * param-z-poly-bytes p + param-omega p + param-k p
 
 -- | A rejected ML-DSA input or signing failure.
-data MlDsaError
+data Error
   -- | Key-generation seeds must be 32 bytes; carries the supplied length.
-  | MlDsaInvalidSeedSize: Nat -> MlDsaError
+  | InvalidSeedSize: Nat -> Error
   -- | A public key of the wrong length.
-  | MlDsaInvalidPublicKey: MlDsaError
+  | InvalidPublicKey: Error
   -- | A private key of the wrong length or with invalid or inconsistent components.
-  | MlDsaInvalidPrivateKey: MlDsaError
+  | InvalidPrivateKey: Error
   -- | A signature of the wrong length or with malformed hint encoding.
-  | MlDsaInvalidSignature: MlDsaError
+  | InvalidSignature: Error
   -- | Signing randomness must be 32 bytes; carries the supplied length.
-  | MlDsaInvalidRandomnessSize: Nat -> MlDsaError
+  | InvalidRandomnessSize: Nat -> Error
   -- | The pure ML-DSA context string exceeds 255 bytes; carries the supplied length.
-  | MlDsaContextTooLong: Nat -> MlDsaError
+  | ContextTooLong: Nat -> Error
   -- | Rejection sampling exhausted the 16-bit mask counter space.
-  | MlDsaSigningFailed: MlDsaError
+  | SigningFailed: Error
 
 -- | Render an ML-DSA error as a diagnostic message.
-mldsa-error-message: MlDsaError -> String
+mldsa-error-message: Error -> String
 mldsa-error-message err = case err of
-  MlDsaInvalidSeedSize n -> string-concat "mldsa: invalid seed length " (nat-to-string n)
-  MlDsaInvalidPublicKey -> "mldsa: invalid public key"
-  MlDsaInvalidPrivateKey -> "mldsa: invalid private key"
-  MlDsaInvalidSignature -> "mldsa: invalid signature"
-  MlDsaInvalidRandomnessSize n -> string-concat "mldsa: invalid randomness length " (nat-to-string n)
-  MlDsaContextTooLong n -> string-concat "mldsa: context string too long: " (nat-to-string n)
-  MlDsaSigningFailed -> "mldsa: signing failed"
+  InvalidSeedSize n -> concat "mldsa: invalid seed length " (nat-to-string n)
+  InvalidPublicKey -> "mldsa: invalid public key"
+  InvalidPrivateKey -> "mldsa: invalid private key"
+  InvalidSignature -> "mldsa: invalid signature"
+  InvalidRandomnessSize n -> concat "mldsa: invalid randomness length " (nat-to-string n)
+  ContextTooLong n -> concat "mldsa: context string too long: " (nat-to-string n)
+  SigningFailed -> "mldsa: signing failed"
 
 -- ---------------------------------------------------------------------
 -- Keys (flat contiguous Bytes for all polynomial vectors & matrix A-hat).
 -- ---------------------------------------------------------------------
 
 -- | An ML-DSA public key: parameters, encoded bytes, contiguous NTT(t1 * 2^13) [k*1024 B], contiguous A-hat [k*l*1024 B], and tr.
-data MlDsaPublicKey
+data PublicKey
   -- | Fields in the order listed above.
-  | MlDsaPublicKey: MlDsaParameters -> Bytes -> Bytes -> Bytes -> Bytes -> MlDsaPublicKey
+  | PublicKey: Parameters -> Bytes -> Bytes -> Bytes -> Bytes -> PublicKey
 
 -- | An ML-DSA private key: encoded sk bytes, 32-byte K, contiguous s1-hat [l*1024 B], s2-hat [k*1024 B], t0-hat [k*1024 B], and pk.
-data MlDsaPrivateKey
+data PrivateKey
   -- | Fields in the order listed above.
-  | MlDsaPrivateKey: Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> MlDsaPublicKey -> MlDsaPrivateKey
+  | PrivateKey: Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> PublicKey -> PrivateKey
 
 -- | Return the parameter set of an ML-DSA public key.
-mldsa-public-key-parameters: MlDsaPublicKey -> MlDsaParameters
-mldsa-public-key-parameters pk = case pk of MlDsaPublicKey p b t1h ah tr -> p
+mldsa-public-key-parameters: PublicKey -> Parameters
+mldsa-public-key-parameters pk = case pk of PublicKey p b t1h ah tr -> p
 
 -- | Return a fresh copy of an ML-DSA public key's encoded bytes.
-mldsa-public-key-bytes: MlDsaPublicKey -> Bytes
-mldsa-public-key-bytes pk = case pk of MlDsaPublicKey p b t1h ah tr -> copy b
+mldsa-public-key-bytes: PublicKey -> Bytes
+mldsa-public-key-bytes pk = case pk of PublicKey p b t1h ah tr -> copy b
 
 -- | Return a fresh copy of an ML-DSA private key's encoded bytes.
-mldsa-private-key-bytes: MlDsaPrivateKey -> Bytes
-mldsa-private-key-bytes sk = case sk of MlDsaPrivateKey b k s1h s2h t0h pk -> copy b
+mldsa-private-key-bytes: PrivateKey -> Bytes
+mldsa-private-key-bytes sk = case sk of PrivateKey b k s1h s2h t0h pk -> copy b
 
 -- | Return the parameter set of an ML-DSA private key.
-mldsa-private-key-parameters: MlDsaPrivateKey -> MlDsaParameters
-mldsa-private-key-parameters sk = case sk of MlDsaPrivateKey b k s1h s2h t0h pk -> mldsa-public-key-parameters pk
+mldsa-private-key-parameters: PrivateKey -> Parameters
+mldsa-private-key-parameters sk = case sk of PrivateKey b k s1h s2h t0h pk -> mldsa-public-key-parameters pk
 
 -- | Return the public key corresponding to an ML-DSA private key.
-mldsa-public-key-of: MlDsaPrivateKey -> MlDsaPublicKey
-mldsa-public-key-of sk = case sk of MlDsaPrivateKey b k s1h s2h t0h pk -> pk
+mldsa-public-key-of: PrivateKey -> PublicKey
+mldsa-public-key-of sk = case sk of PrivateKey b k s1h s2h t0h pk -> pk
 
 -- | Derive an ML-DSA key pair from a 32-byte seed xi (FIPS 204 Algorithm 6).
-mldsa-key-from-seed: MlDsaParameters -> Bytes -> Result MlDsaError MlDsaPrivateKey
+mldsa-key-from-seed: Parameters -> Bytes -> Result Error PrivateKey
 mldsa-key-from-seed p seed =
-  if not (bytes-len seed == 32) then Err (MlDsaInvalidSeedSize (bytes-len seed))
+  if bool/not (len seed == 32) then Err (InvalidSeedSize (len seed))
   else
     let
       k = param-k p
       l = param-l p
       eta = param-eta p
-      seed-in = bytes-new 34
-      _ = bytes-copy-range seed-in seed 0 0 32
+      seed-in = new 34
+      _ = copy-range seed-in seed 0 0 32
       _ = put seed-in 32 k
       _ = put seed-in 33 l
       expanded = shake256-sum seed-in 128
@@ -200,41 +203,41 @@ mldsa-key-from-seed p seed =
       s2-hat = slice s12 (1024 * l) (1024 * (l + k))
       _ = ntt-vec-inplace s1-hat 0 l
       _ = ntt-vec-inplace s2-hat 0 k
-      t = bytes-new (1024 * k)
+      t = new (1024 * k)
       _ = mat-vec-mul-into a-hat s1-hat t k l 0
       _ = inv-ntt-mont-vec-inplace t 0 k
       _ = vec-add-inplace t 0 s12 l k 0
-      t1 = bytes-new (1024 * k)
-      t0 = bytes-new (1024 * k)
+      t1 = new (1024 * k)
+      t0 = new (1024 * k)
       _ = vec-power2round-into t t1 t0 k 0
       pk-bytes = pk-encode rho t1 k
       tr = shake256-sum pk-bytes 64
       sk-bytes = sk-encode p rho k-seed tr s12 t0
       _ = ntt-vec-inplace t0 0 k
       _ = vec-shl13-ntt-inplace t1 0 k
-      pk = MlDsaPublicKey p pk-bytes t1 a-hat tr
-    in Ok (MlDsaPrivateKey sk-bytes k-seed s1-hat s2-hat t0 pk)
+      pk = PublicKey p pk-bytes t1 a-hat tr
+    in Ok (PrivateKey sk-bytes k-seed s1-hat s2-hat t0 pk)
 
 -- | Parse and validate an encoded ML-DSA public key (FIPS 204 pkDecode).
-mldsa-public-key: MlDsaParameters -> Bytes -> Result MlDsaError MlDsaPublicKey
+mldsa-public-key: Parameters -> Bytes -> Result Error PublicKey
 mldsa-public-key p b =
-  if not (bytes-len b == mldsa-public-key-size p) then Err MlDsaInvalidPublicKey
+  if bool/not (len b == mldsa-public-key-size p) then Err InvalidPublicKey
   else
     let
       k = param-k p
       l = param-l p
       rho = slice b 0 32
-      t1 = bytes-new (1024 * k)
+      t1 = new (1024 * k)
       _ = unpack-t1-vec-into b 32 t1 0 k
       a-hat = expand-a rho k l
       _ = vec-shl13-ntt-inplace t1 0 k
       tr = shake256-sum b 64
-    in Ok (MlDsaPublicKey p (copy b) t1 a-hat tr)
+    in Ok (PublicKey p (copy b) t1 a-hat tr)
 
 -- | Parse and validate an encoded ML-DSA private key (FIPS 204 skDecode), checking secret bounds and public-key consistency.
-mldsa-private-key: MlDsaParameters -> Bytes -> Result MlDsaError MlDsaPrivateKey
+mldsa-private-key: Parameters -> Bytes -> Result Error PrivateKey
 mldsa-private-key p b =
-  if not (bytes-len b == mldsa-private-key-size p) then Err MlDsaInvalidPrivateKey
+  if bool/not (len b == mldsa-private-key-size p) then Err InvalidPrivateKey
   else
     let
       k = param-k p
@@ -246,88 +249,88 @@ mldsa-private-key p b =
       tr = slice b 64 128
       off-s2 = 128 + l * sb
       off-t0 = off-s2 + k * sb
-      s1 = bytes-new (1024 * l)
-      s2 = bytes-new (1024 * k)
+      s1 = new (1024 * l)
+      s2 = new (1024 * k)
     in if unpack-eta-vec-into b 128 s1 0 l eta && unpack-eta-vec-into b off-s2 s2 0 k eta then
       let
-        t0 = bytes-new (1024 * k)
+        t0 = new (1024 * k)
         _ = unpack-t0-vec-into b off-t0 t0 0 k
         a-hat = expand-a rho k l
         s1-hat = copy s1
         s2-hat = copy s2
         _ = ntt-vec-inplace s1-hat 0 l
         _ = ntt-vec-inplace s2-hat 0 k
-        t = bytes-new (1024 * k)
+        t = new (1024 * k)
         _ = mat-vec-mul-into a-hat s1-hat t k l 0
         _ = inv-ntt-mont-vec-inplace t 0 k
         _ = vec-add-inplace t 0 s2 0 k 0
-        t1 = bytes-new (1024 * k)
-        t0-check = bytes-new (1024 * k)
+        t1 = new (1024 * k)
+        t0-check = new (1024 * k)
         _ = vec-power2round-into t t1 t0-check k 0
         pk-bytes = pk-encode rho t1 k
         tr-check = shake256-sum pk-bytes 64
-      in if constant-bytes-equal t0 t0-check && constant-bytes-equal tr tr-check then
+      in if bytes-equal t0 t0-check && bytes-equal tr tr-check then
         let
           _ = ntt-vec-inplace t0 0 k
           _ = vec-shl13-ntt-inplace t1 0 k
-          pk = MlDsaPublicKey p pk-bytes t1 a-hat tr
-        in Ok (MlDsaPrivateKey (copy b) k-seed s1-hat s2-hat t0 pk)
-      else Err MlDsaInvalidPrivateKey
-    else Err MlDsaInvalidPrivateKey
+          pk = PublicKey p pk-bytes t1 a-hat tr
+        in Ok (PrivateKey (copy b) k-seed s1-hat s2-hat t0 pk)
+      else Err InvalidPrivateKey
+    else Err InvalidPrivateKey
 
 -- ---------------------------------------------------------------------
 -- Signing and verification (FIPS 204 Algorithms 2, 3, 7, and 8).
 -- ---------------------------------------------------------------------
 
 -- | Pure ML-DSA message framing: 0x00 || len(ctx) || ctx || msg.
-frame-message: Bytes -> Bytes -> Result MlDsaError Bytes
+frame-message: Bytes -> Bytes -> Result Error Bytes
 frame-message msg ctx =
-  let clen = bytes-len ctx in
-  if clen > 255 then Err (MlDsaContextTooLong clen)
+  let clen = len ctx in
+  if clen > 255 then Err (ContextTooLong clen)
   else
     let
-      out = bytes-new (2 + clen + bytes-len msg)
+      out = new (2 + clen + len msg)
       _ = put out 0 0
       _ = put out 1 clen
-      _ = if 2 + clen <= bytes-len out then bytes-copy-range out ctx 2 0 clen else ()
-      _ = if 2 + clen + bytes-len msg <= bytes-len out then bytes-copy-range out msg (2 + clen) 0 (bytes-len msg) else ()
+      _ = if 2 + clen <= len out then copy-range out ctx 2 0 clen else ()
+      _ = if 2 + clen + len msg <= len out then copy-range out msg (2 + clen) 0 (len msg) else ()
     in Ok out
 
 -- | Produce a deterministic pure ML-DSA signature (FIPS 204 Algorithms 2 and 7 with rnd = 0^32).
-mldsa-sign-deterministic: MlDsaPrivateKey -> Bytes -> Bytes -> Result MlDsaError Bytes
-mldsa-sign-deterministic sk msg ctx = mldsa-sign-with sk msg ctx (bytes-new 32)
+mldsa-sign-deterministic: PrivateKey -> Bytes -> Bytes -> Result Error Bytes
+mldsa-sign-deterministic sk msg ctx = mldsa-sign-with sk msg ctx (new 32)
 
 -- | Produce a pure ML-DSA signature using 32 bytes of explicit randomness (FIPS 204 Algorithms 2 and 7).
-mldsa-sign-with: MlDsaPrivateKey -> Bytes -> Bytes -> Bytes -> Result MlDsaError Bytes
+mldsa-sign-with: PrivateKey -> Bytes -> Bytes -> Bytes -> Result Error Bytes
 mldsa-sign-with sk msg ctx rnd =
-  if not (bytes-len rnd == 32) then Err (MlDsaInvalidRandomnessSize (bytes-len rnd))
+  if bool/not (len rnd == 32) then Err (InvalidRandomnessSize (len rnd))
   else case frame-message msg ctx of
     Err e -> Err e
     Ok m-prime -> case sk of
-      MlDsaPrivateKey skb k-seed s1h s2h t0h pk -> case pk of
-        MlDsaPublicKey p pkb t1h ah tr ->
+      PrivateKey skb k-seed s1h s2h t0h pk -> case pk of
+        PublicKey p pkb t1h ah tr ->
           let
-            mu-in = bytes-new (bytes-len tr + bytes-len m-prime)
-            _ = if bytes-len tr <= bytes-len mu-in then bytes-copy-range mu-in tr 0 0 (bytes-len tr) else ()
-            _ = if bytes-len tr + bytes-len m-prime <= bytes-len mu-in then bytes-copy-range mu-in m-prime (bytes-len tr) 0 (bytes-len m-prime) else ()
+            mu-in = new (len tr + len m-prime)
+            _ = if len tr <= len mu-in then copy-range mu-in tr 0 0 (len tr) else ()
+            _ = if len tr + len m-prime <= len mu-in then copy-range mu-in m-prime (len tr) 0 (len m-prime) else ()
             mu = shake256-sum mu-in 64
-            rp-in = bytes-new 128
-            _ = if 32 <= bytes-len k-seed then bytes-copy-range rp-in k-seed 0 0 32 else ()
-            _ = bytes-copy-range rp-in rnd 32 0 32
-            _ = if 64 <= bytes-len mu then bytes-copy-range rp-in mu 64 0 64 else ()
+            rp-in = new 128
+            _ = if 32 <= len k-seed then copy-range rp-in k-seed 0 0 32 else ()
+            _ = copy-range rp-in rnd 32 0 32
+            _ = if 64 <= len mu then copy-range rp-in mu 64 0 64 else ()
             rho-pp = shake256-sum rp-in 64
           in sign-attempt sk mu rho-pp 0
 
 -- | One rejection-sampling iteration of ML-DSA.Sign_internal starting at mask counter kappa.
 #[diverges]
-sign-attempt: MlDsaPrivateKey -> Bytes -> Bytes -> Nat -> Result MlDsaError Bytes
+sign-attempt: PrivateKey -> Bytes -> Bytes -> Nat -> Result Error Bytes
 sign-attempt sk mu rho-pp kappa = with (sub = WrappingSubI64) in case sk of
-  MlDsaPrivateKey skb k-seed s1h s2h t0h pk -> case pk of
-    MlDsaPublicKey p pkb t1h ah tr ->
+  PrivateKey skb k-seed s1h s2h t0h pk -> case pk of
+    PublicKey p pkb t1h ah tr ->
       let
         k = param-k p
         l = param-l p
-      in if kappa + l > 65535 then Err MlDsaSigningFailed
+      in if kappa + l > 65535 then Err SigningFailed
       else
         let
           gamma1 = param-gamma1 p
@@ -336,36 +339,36 @@ sign-attempt sk mu rho-pp kappa = with (sub = WrappingSubI64) in case sk of
           y = expand-mask p rho-pp kappa
           y-hat = copy y
           _ = ntt-vec-inplace y-hat 0 l
-          w = bytes-new (1024 * k)
+          w = new (1024 * k)
           _ = mat-vec-mul-into ah y-hat w k l 0
           _ = inv-ntt-mont-vec-inplace w 0 k
-          ct-in = bytes-new (64 + k * param-w1-poly-bytes p)
-          _ = if 64 <= bytes-len mu && 64 <= bytes-len ct-in then bytes-copy-range ct-in mu 0 0 64 else ()
+          ct-in = new (64 + k * param-w1-poly-bytes p)
+          _ = if 64 <= len mu && 64 <= len ct-in then copy-range ct-in mu 0 0 64 else ()
           _ = w1-highbits-encode-into p w ct-in 64 k 0
           ctilde = shake256-sum ct-in (nat-to-u64-clamped (param-ctilde-size p))
           c-hat = sample-in-ball ctilde (param-tau p)
           _ = poly-ntt-at c-hat 0
-          z = bytes-new (1024 * l)
+          z = new (1024 * l)
           _ = vec-mul-inv-ntt-into c-hat s1h z l 0
           _ = vec-add-inplace z 0 y 0 l 0
         in if vec-inf-norm-ge z l (gamma1 - beta) 0 then
           sign-attempt sk mu rho-pp (kappa + l)
         else
           let
-            cs2 = bytes-new (1024 * k)
+            cs2 = new (1024 * k)
             _ = vec-mul-inv-ntt-into c-hat s2h cs2 k 0
             _ = vec-sub-inplace w 0 cs2 0 k 0
           in if vec-low-bits-ge w k gamma2 (gamma2 - beta) 0 then
             sign-attempt sk mu rho-pp (kappa + l)
           else
             let
-              ct0 = bytes-new (1024 * k)
+              ct0 = new (1024 * k)
               _ = vec-mul-inv-ntt-into c-hat t0h ct0 k 0
             in if vec-inf-norm-ge ct0 k gamma2 0 then
               sign-attempt sk mu rho-pp (kappa + l)
             else
               let
-                h = bytes-new (1024 * k)
+                h = new (1024 * k)
                 weight = make-hint-vec-into gamma2 ct0 w h k 0 0
               in if weight > param-omega p then
                 sign-attempt sk mu rho-pp (kappa + l)
@@ -373,10 +376,10 @@ sign-attempt sk mu rho-pp kappa = with (sub = WrappingSubI64) in case sk of
                 Ok (sig-encode p ctilde z h)
 
 -- | Verify a pure ML-DSA signature over msg and ctx (FIPS 204 Algorithms 3 and 8).
-mldsa-verify: MlDsaPublicKey -> Bytes -> Bytes -> Bytes -> Bool
+mldsa-verify: PublicKey -> Bytes -> Bytes -> Bytes -> Bool
 mldsa-verify pk msg ctx sig = with (sub = WrappingSubI64) in case pk of
-  MlDsaPublicKey p pkb t1-scaled-hat ah tr ->
-    if bytes-len ctx > 255 || not (bytes-len sig == mldsa-signature-size p) then False
+  PublicKey p pkb t1-scaled-hat ah tr ->
+    if len ctx > 255 || bool/not (len sig == mldsa-signature-size p) then False
     else
       let
         clen = param-ctilde-size p
@@ -387,37 +390,37 @@ mldsa-verify pk msg ctx sig = with (sub = WrappingSubI64) in case pk of
         gamma2 = param-gamma2 p
         beta = param-beta p
         ctilde = slice sig 0 clen
-        z = bytes-new (1024 * l)
+        z = new (1024 * l)
         _ = unpack-z-vec-into p sig clen z 0 l
         hint-off = clen + l * zb
       in if vec-inf-norm-ge z l (gamma1 - beta) 0 then False
       else
-        let h = bytes-new (1024 * k) in
+        let h = new (1024 * k) in
         if hint-bit-unpack-into sig (HintLayout hint-off (param-omega p) k) h then
           let
-            cl = bytes-len ctx
-            ml = bytes-len msg
-            mu-in = bytes-new (bytes-len tr + 2 + cl + ml)
-            _ = if bytes-len tr <= bytes-len mu-in then bytes-copy-range mu-in tr 0 0 (bytes-len tr) else ()
-            _ = put mu-in (bytes-len tr) 0
-            _ = put mu-in (bytes-len tr + 1) cl
-            _ = if bytes-len tr + 2 + cl <= bytes-len mu-in then bytes-copy-range mu-in ctx (bytes-len tr + 2) 0 cl else ()
-            _ = if bytes-len tr + 2 + cl + ml <= bytes-len mu-in then bytes-copy-range mu-in msg (bytes-len tr + 2 + cl) 0 ml else ()
+            cl = len ctx
+            ml = len msg
+            mu-in = new (len tr + 2 + cl + ml)
+            _ = if len tr <= len mu-in then copy-range mu-in tr 0 0 (len tr) else ()
+            _ = put mu-in (len tr) 0
+            _ = put mu-in (len tr + 1) cl
+            _ = if len tr + 2 + cl <= len mu-in then copy-range mu-in ctx (len tr + 2) 0 cl else ()
+            _ = if len tr + 2 + cl + ml <= len mu-in then copy-range mu-in msg (len tr + 2 + cl) 0 ml else ()
             mu = shake256-sum mu-in 64
             c-hat = sample-in-ball ctilde (param-tau p)
             _ = poly-ntt-at c-hat 0
             _ = ntt-vec-inplace z 0 l
-            az = bytes-new (1024 * k)
+            az = new (1024 * k)
             _ = mat-vec-mul-into ah z az k l 0
-            ct1 = bytes-new (1024 * k)
+            ct1 = new (1024 * k)
             _ = vec-pointwise-mul-into c-hat t1-scaled-hat ct1 k 0
             _ = vec-sub-raw-inplace az ct1 k 0
             _ = inv-ntt-mont-vec-inplace az 0 k
-            ct-in = bytes-new (64 + k * param-w1-poly-bytes p)
-            _ = if 64 <= bytes-len mu && 64 <= bytes-len ct-in then bytes-copy-range ct-in mu 0 0 64 else ()
+            ct-in = new (64 + k * param-w1-poly-bytes p)
+            _ = if 64 <= len mu && 64 <= len ct-in then copy-range ct-in mu 0 0 64 else ()
             _ = use-hint-encode-into p gamma2 h az ct-in 64 k 0
             ctilde-p = shake256-sum ct-in (nat-to-u64-clamped clen)
-          in constant-bytes-equal ctilde ctilde-p
+          in bytes-equal ctilde ctilde-p
         else False
 
 -- ---------------------------------------------------------------------
@@ -516,32 +519,32 @@ poly-get-at: Bytes -> I64 -> I64 -> I64
 poly-get-at buf base idx = with (add = WrappingAddI64) in
   let
     off = base + (idx << 2)
-    n = bytes-len-i64 buf
-  in if 0 <= off && 4 <= n then (if nat-from-i64 off <= nat-from-i64 n - 4 then u32-to-i64 (bytes-load-le32-at buf off) else 0) else 0
+    n = len-i64 buf
+  in if 0 <= off && 4 <= n then (if from-i64 off <= from-i64 n - 4 then u32-to-i64 (load-le32-at buf off) else 0) else 0
 
 -- | Write coefficient `idx` (0..255) into a polynomial at byte offset `base` in `buf`.
 poly-set-at: Bytes -> I64 -> I64 -> I64 -> Unit
 poly-set-at buf base idx val = with (add = WrappingAddI64) in
   let
     off = base + (idx << 2)
-    n = bytes-len-i64 buf
-  in if 0 <= off && 4 <= n then (if nat-from-i64 off <= nat-from-i64 n - 4 then bytes-store-le32-at buf off (wrapping-i64-to-u32 val) else ()) else ()
+    n = len-i64 buf
+  in if 0 <= off && 4 <= n then (if from-i64 off <= from-i64 n - 4 then store-le32-at buf off (wrapping-i64-to-u32 val) else ()) else ()
 
 -- | Load one 16-byte `<4 x i32>` lane at any valid byte offset `off` in `buf`.
 load-lane-at: Bytes -> I64 -> U128
 load-lane-at buf off =
-  let n = bytes-len-i64 buf in
-  if 0 <= off && 16 <= n then (if nat-from-i64 off <= nat-from-i64 n - 16 then bytes-load-u128-at buf off else 0) else 0
+  let n = len-i64 buf in
+  if 0 <= off && 16 <= n then (if from-i64 off <= from-i64 n - 16 then load-u128-at buf off else 0) else 0
 
 -- | Store one 16-byte `<4 x i32>` lane at any valid byte offset `off` in `buf`.
 store-lane-at: Bytes -> I64 -> U128 -> Unit
 store-lane-at buf off v =
-  let n = bytes-len-i64 buf in
-  if 0 <= off && 16 <= n then (if nat-from-i64 off <= nat-from-i64 n - 16 then bytes-store-u128-at buf off v else ()) else ()
+  let n = len-i64 buf in
+  if 0 <= off && 16 <= n then (if from-i64 off <= from-i64 n - 16 then store-u128-at buf off v else ()) else ()
 
 -- | Allocate a fresh zero polynomial (1024 bytes).
 poly-zero: Bytes
-poly-zero = bytes-new 1024
+poly-zero = new 1024
 
 -- | Add `count` canonical `[0, q)` polynomials `src[src-slot+i]` into `dst[dst-slot+i]` in place using 4-wide SIMD.
 vec-add-inplace: Bytes -> Nat -> Bytes -> Nat -> Nat -> Nat -> Unit
@@ -591,8 +594,8 @@ vec-sub-raw-inplace dst src count off = with (add = WrappingAddI64) in
 poly-pointwise-mul-at: Bytes -> I64 -> Bytes -> I64 -> Bytes -> I64 -> Unit
 poly-pointwise-mul-at out out-off a a-off b b-off = with (add = WrappingAddI64) in
   let
-    ok = if out-off >= 0 && a-off >= 0 && b-off >= 0 && out-off + 1024 <= bytes-len-i64 out && a-off + 1024 <= bytes-len-i64 a && b-off + 1024 <= bytes-len-i64 b then mldsa-pointwise-mul-hw (bytes-data out + out-off) (bytes-data a + a-off) (bytes-data b + b-off) else 0
-  in if eq-u32 ok 1 && bytes-len-i64 out >= 0 && bytes-len-i64 a >= 0 && bytes-len-i64 b >= 0 then ()
+    ok = if out-off >= 0 && a-off >= 0 && b-off >= 0 && out-off + 1024 <= len-i64 out && a-off + 1024 <= len-i64 a && b-off + 1024 <= len-i64 b then mldsa-pointwise-mul-hw (bytes-data out + out-off) (bytes-data a + a-off) (bytes-data b + b-off) else 0
+  in if eq-u32 ok 1 && len-i64 out >= 0 && len-i64 a >= 0 && len-i64 b >= 0 then ()
   else poly-mul-loop-at out out-off a a-off b b-off 0
 
 -- | Portable 4-wide SIMD pointwise Montgomery multiply loop at byte offsets.
@@ -607,8 +610,8 @@ poly-mul-loop-at out out-off a a-off b b-off off = with (add = WrappingAddI64) i
 poly-mul-acc-at: Bytes -> I64 -> Bytes -> I64 -> Bytes -> I64 -> Unit
 poly-mul-acc-at acc acc-off a a-off b b-off = with (add = WrappingAddI64) in
   let
-    ok = if acc-off >= 0 && a-off >= 0 && b-off >= 0 && acc-off + 1024 <= bytes-len-i64 acc && a-off + 1024 <= bytes-len-i64 a && b-off + 1024 <= bytes-len-i64 b then mldsa-pointwise-acc-hw (bytes-data acc + acc-off) (bytes-data a + a-off) (bytes-data b + b-off) else 0
-  in if eq-u32 ok 1 && bytes-len-i64 acc >= 0 && bytes-len-i64 a >= 0 && bytes-len-i64 b >= 0 then ()
+    ok = if acc-off >= 0 && a-off >= 0 && b-off >= 0 && acc-off + 1024 <= len-i64 acc && a-off + 1024 <= len-i64 a && b-off + 1024 <= len-i64 b then mldsa-pointwise-acc-hw (bytes-data acc + acc-off) (bytes-data a + a-off) (bytes-data b + b-off) else 0
+  in if eq-u32 ok 1 && len-i64 acc >= 0 && len-i64 a >= 0 && len-i64 b >= 0 then ()
   else poly-mul-acc-loop-at acc acc-off a a-off b b-off 0
 
 -- | Portable 4-wide SIMD pointwise Montgomery accumulate loop at byte offsets.
@@ -1279,9 +1282,9 @@ inv-ntt-mont-vec-inplace vec i count =
 -- | Forward 256-point SIMD Montgomery NTT (FIPS 204 Algorithm 41) in place at byte offset `base`.
 poly-ntt-at: Bytes -> I64 -> Unit
 poly-ntt-at out base = with (add = WrappingAddI64) in
-  if base >= 0 && base + 1024 <= bytes-len-i64 out then
+  if base >= 0 && base + 1024 <= len-i64 out then
     let ok = mldsa-ntt-hw (bytes-data out + base) in
-    if eq-u32 ok 1 && bytes-len-i64 out >= 0 then ()
+    if eq-u32 ok 1 && len-i64 out >= 0 then ()
     else
       let
         _ = ntt-layer out base 512 0
@@ -1344,9 +1347,9 @@ poly-inv-ntt-mont-at out base = poly-inv-ntt-from-at out base 184106844645952481
 -- | Parameterized inverse NTT in place at `base` with fused entry reduction and final scaling `f` and `z1f`.
 poly-inv-ntt-from-at: Bytes -> I64 -> U64 -> U64 -> Unit
 poly-inv-ntt-from-at out base f z1f = with (add = WrappingAddI64) in
-  if base >= 0 && base + 1024 <= bytes-len-i64 out then
+  if base >= 0 && base + 1024 <= len-i64 out then
     let ok = mldsa-inv-ntt-hw (bytes-data out + base) f z1f in
-    if eq-u32 ok 1 && bytes-len-i64 out >= 0 then ()
+    if eq-u32 ok 1 && len-i64 out >= 0 then ()
     else
       let
         _ = inv-inner-pass out base 0 0
@@ -1501,8 +1504,8 @@ zeta-mont-hi m = case m of
 seed-a: Bytes -> Nat -> Nat -> Bytes
 seed-a rho s r =
   let
-    buf = bytes-new 34
-    _ = if 32 <= bytes-len rho then bytes-copy-range buf rho 0 0 32 else ()
+    buf = new 34
+    _ = if 32 <= len rho then copy-range buf rho 0 0 32 else ()
     _ = put buf 32 s
     _ = put buf 33 r
   in buf
@@ -1511,10 +1514,10 @@ seed-a rho s r =
 seed66: Bytes -> Nat -> Bytes
 seed66 base idx =
   let
-    buf = bytes-new 66
-    _ = if 64 <= bytes-len base then bytes-copy-range buf base 0 0 64 else ()
-    _ = put buf 64 (nat-rem idx 256)
-    _ = put buf 65 (nat-rem (nat-div idx 256) 256)
+    buf = new 66
+    _ = if 64 <= len base then copy-range buf base 0 0 64 else ()
+    _ = put buf 64 (nat/rem idx 256)
+    _ = put buf 65 (nat/rem (div idx 256) 256)
   in buf
 
 -- | Write one 34-byte ExpandA seed `rho || col || row` into packed buffer `dst` at `slot * 34`.
@@ -1522,7 +1525,7 @@ put-seed-a: Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
 put-seed-a dst slot rho s r =
   let
     off = slot * 34
-    _ = if off + 34 <= bytes-len dst && 32 <= bytes-len rho then bytes-copy-range dst rho off 0 32 else ()
+    _ = if off + 34 <= len dst && 32 <= len rho then copy-range dst rho off 0 32 else ()
     _ = put dst (off + 32) s
   in put dst (off + 33) r
 
@@ -1532,8 +1535,8 @@ fill-seeds-a dst slot rho l idx rem =
   if rem == 0 || l == 0 then ()
   else
     let
-      r = nat-div idx l
-      s = nat-rem idx l
+      r = div idx l
+      s = nat/rem idx l
       _ = put-seed-a dst slot rho s r
     in fill-seeds-a dst (slot + 1) rho l (idx + 1) (rem - 1)
 
@@ -1543,8 +1546,8 @@ rej-ntt-into mat dst-idx streams stream-slot rho s r = with (add = WrappingAddI6
   let
     soff-n = stream-slot * 840
     doff-n = dst-idx * 1024
-    n = if soff-n <= 9223372036854775807 && soff-n + 840 <= bytes-len streams && doff-n <= 9223372036854775807 && doff-n + 1024 <= bytes-len mat then mldsa-rej-ntt-hw (bytes-data streams + nat-to-i64 soff-n) 840 (bytes-data mat + nat-to-i64 doff-n) else -1
-  in if n >= 256 && bytes-len-i64 streams >= 0 && bytes-len-i64 mat >= 0 then ()
+    n = if soff-n <= 9223372036854775807 && soff-n + 840 <= len streams && doff-n <= 9223372036854775807 && doff-n + 1024 <= len mat then mldsa-rej-ntt-hw (bytes-data streams + to-i64 soff-n) 840 (bytes-data mat + to-i64 doff-n) else -1
+  in if n >= 256 && len-i64 streams >= 0 && len-i64 mat >= 0 then ()
   else if n < 0 then
     let
       c = rej-ntt-fast-at streams (small soff-n) 0 mat (small doff-n) 0
@@ -1557,8 +1560,8 @@ collect-ntt-into mat streams slot rho l idx rem =
   if rem == 0 || l == 0 then ()
   else
     let
-      r = nat-div idx l
-      s = nat-rem idx l
+      r = div idx l
+      s = nat/rem idx l
       _ = rej-ntt-into mat idx streams slot rho s r
     in collect-ntt-into mat streams (slot + 1) rho l (idx + 1) (rem - 1)
 
@@ -1568,24 +1571,24 @@ expand-a-into mat rho l idx rem =
   if rem == 0 || l == 0 then ()
   else if rem >= 8 then
     let
-      seeds = bytes-new 272
+      seeds = new 272
       _ = fill-seeds-a seeds 0 rho l idx 8
       streams = shake128-x8-batch seeds 34 840
       _ = collect-ntt-into mat streams 0 rho l idx 8
     in expand-a-into mat rho l (idx + 8) (rem - 8)
   else if rem >= 4 then
     let
-      seeds = bytes-new 136
+      seeds = new 136
       _ = fill-seeds-a seeds 0 rho l idx 4
       streams = shake128-x4-batch seeds 34 840
       _ = collect-ntt-into mat streams 0 rho l idx 4
     in expand-a-into mat rho l (idx + 4) (rem - 4)
   else if rem >= 2 then
     let
-      r0 = nat-div idx l
-      s0 = nat-rem idx l
-      r1 = nat-div (idx + 1) l
-      s1 = nat-rem (idx + 1) l
+      r0 = div idx l
+      s0 = nat/rem idx l
+      r1 = div (idx + 1) l
+      s1 = nat/rem (idx + 1) l
     in case shake128-x2-sum (seed-a rho s0 r0) (seed-a rho s1 r1) 840 of
       (b0, b1) ->
         let
@@ -1594,8 +1597,8 @@ expand-a-into mat rho l idx rem =
         in expand-a-into mat rho l (idx + 2) (rem - 2)
   else
     let
-      r0 = nat-div idx l
-      s0 = nat-rem idx l
+      r0 = div idx l
+      s0 = nat/rem idx l
       st = shake128-sum (seed-a rho s0 r0) 840
     in rej-ntt-into mat idx st 0 rho s0 r0
 
@@ -1603,7 +1606,7 @@ expand-a-into mat rho l idx rem =
 expand-a: Bytes -> Nat -> Nat -> Bytes
 expand-a rho k l =
   let
-    mat = bytes-new (1024 * k * l)
+    mat = new (1024 * k * l)
     _ = expand-a-into mat rho l 0 (k * l)
   in mat
 
@@ -1614,10 +1617,10 @@ rej-ntt-fast-at buf sbase pos out obase count = with (add = WrappingAddI64) in
   else
     let
       p = sbase + pos
-      n = bytes-len-i64 buf
+      n = len-i64 buf
     in if pos < 837 && 0 <= p && 4 <= n then
-      if nat-from-i64 p <= nat-from-i64 n - 4 then
-        let val = u32-to-i64 (bytes-load-le32-at buf p) & 8388607 in
+      if from-i64 p <= from-i64 n - 4 then
+        let val = u32-to-i64 (load-le32-at buf p) & 8388607 in
         if val < 8380417 then
           let _ = poly-set-at out obase count val in
           rej-ntt-fast-at buf sbase (pos + 3) out obase (count + 1)
@@ -1627,7 +1630,7 @@ rej-ntt-fast-at buf sbase pos out obase count = with (add = WrappingAddI64) in
 
 -- | Streaming fallback for RejNTTPoly directly into `out[obase..]`.
 rej-ntt-slow-into: Bytes -> Bytes -> I64 -> Unit
-rej-ntt-slow-into seed out obase = case shake-read (sha3-state-update shake128-state seed) 840 of
+rej-ntt-slow-into seed out obase = case shake-read (state-update shake128-state seed) 840 of
   (stream, reader) -> rej-ntt-loop stream reader 0 out obase 0
 
 -- | Tail loop for RejNTTPoly streaming fallback.
@@ -1635,9 +1638,9 @@ rej-ntt-slow-into seed out obase = case shake-read (sha3-state-update shake128-s
 rej-ntt-loop: Bytes -> ShakeReader -> Nat -> Bytes -> I64 -> I64 -> Unit
 rej-ntt-loop stream reader pos out obase count = with (add = WrappingAddI64) in
   if count >= 256 then ()
-  else if pos + 3 > bytes-len stream then
+  else if pos + 3 > len stream then
     (case shake-reader-read reader 168 of
-      (more, next) -> rej-ntt-loop (bytes-concat [slice stream pos (bytes-len stream), more]) next 0 out obase count)
+      (more, next) -> rej-ntt-loop (build/concat [slice stream pos (len stream), more]) next 0 out obase count)
   else
     let
       b0 = small (at stream pos)
@@ -1654,9 +1657,9 @@ put-seed66: Bytes -> Nat -> Bytes -> Nat -> Unit
 put-seed66 dst slot base idx =
   let
     off = slot * 66
-    _ = if off + 66 <= bytes-len dst && 64 <= bytes-len base then bytes-copy-range dst base off 0 64 else ()
-    _ = put dst (off + 64) (nat-rem idx 256)
-  in put dst (off + 65) (nat-rem (nat-div idx 256) 256)
+    _ = if off + 66 <= len dst && 64 <= len base then copy-range dst base off 0 64 else ()
+    _ = put dst (off + 64) (nat/rem idx 256)
+  in put dst (off + 65) (nat/rem (div idx 256) 256)
 
 -- | Fill `rem` consecutive 66-byte seeds starting at counter `idx` into `dst`.
 fill-seeds66: Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
@@ -1672,8 +1675,8 @@ rej-bounded-into out dst-slot streams stream-slot rho-p idx eta = with (add = Wr
   let
     soff-n = stream-slot * 272
     doff-n = dst-slot * 1024
-    n = if soff-n <= 9223372036854775807 && soff-n + 272 <= bytes-len streams && doff-n <= 9223372036854775807 && doff-n + 1024 <= bytes-len out && eta <= 9223372036854775807 then mldsa-rej-bounded-hw (bytes-data streams + nat-to-i64 soff-n) 272 (bytes-data out + nat-to-i64 doff-n) (nat-to-i64 eta) else -1
-  in if n >= 256 && bytes-len-i64 streams >= 0 && bytes-len-i64 out >= 0 then ()
+    n = if soff-n <= 9223372036854775807 && soff-n + 272 <= len streams && doff-n <= 9223372036854775807 && doff-n + 1024 <= len out && eta <= 9223372036854775807 then mldsa-rej-bounded-hw (bytes-data streams + to-i64 soff-n) 272 (bytes-data out + to-i64 doff-n) (to-i64 eta) else -1
+  in if n >= 256 && len-i64 streams >= 0 && len-i64 out >= 0 then ()
   else if n < 0 then
     let c = rej-bounded-fast-at streams (small soff-n) 0 out (small doff-n) 0 eta in
     if c >= 256 then () else rej-bounded-slow-into (seed66 rho-p idx) out (small doff-n) eta
@@ -1693,21 +1696,21 @@ expand-s-into out dst-slot rho-p start rem eta =
   if rem == 0 then ()
   else if rem >= 8 then
     let
-      seeds = bytes-new 528
+      seeds = new 528
       _ = fill-seeds66 seeds 0 rho-p start 8
       streams = shake256-x8-batch seeds 66 272
       _ = collect-bounded-into out dst-slot streams 0 rho-p start 8 eta
     in expand-s-into out (dst-slot + 8) rho-p (start + 8) (rem - 8) eta
   else if rem >= 4 then
     let
-      seeds = bytes-new 264
+      seeds = new 264
       _ = fill-seeds66 seeds 0 rho-p start 4
       streams = shake256-x4-batch seeds 66 272
       _ = collect-bounded-into out dst-slot streams 0 rho-p start 4 eta
     in expand-s-into out (dst-slot + 4) rho-p (start + 4) (rem - 4) eta
   else if rem == 3 then
     let
-      seeds = bytes-new 264
+      seeds = new 264
       _ = fill-seeds66 seeds 0 rho-p start 3
       _ = put-seed66 seeds 3 rho-p start
       streams = shake256-x4-batch seeds 66 272
@@ -1725,7 +1728,7 @@ expand-s-into out dst-slot rho-p start rem eta =
 expand-s-vec: Bytes -> Nat -> Nat -> Nat -> Bytes
 expand-s-vec rho-p start count eta =
   let
-    out = bytes-new (1024 * count)
+    out = new (1024 * count)
     _ = expand-s-into out 0 rho-p start count eta
   in out
 
@@ -1735,9 +1738,9 @@ rej-bounded-fast-at buf sbase pos out obase count eta = with (add = WrappingAddI
   if count >= 256 then count
   else
     let p = sbase + pos in
-    if pos < 272 && 0 <= p && p < bytes-len-i64 buf then
+    if pos < 272 && 0 <= p && p < len-i64 buf then
       let
-        byte-val = u8-to-i64 (bytes-get-u8-at buf p)
+        byte-val = u8-to-i64 (get-u8-at buf p)
         lo = byte-val & 15
         hi = byte-val >> 4
         c1 = accept-bounded-nibble-at out obase count lo eta
@@ -1747,7 +1750,7 @@ rej-bounded-fast-at buf sbase pos out obase count eta = with (add = WrappingAddI
 
 -- | Streaming fallback for RejBoundedPoly directly into `out[obase..]`.
 rej-bounded-slow-into: Bytes -> Bytes -> I64 -> Nat -> Unit
-rej-bounded-slow-into seed out obase eta = case shake-read (sha3-state-update shake256-state seed) 272 of
+rej-bounded-slow-into seed out obase eta = case shake-read (state-update shake256-state seed) 272 of
   (stream, reader) -> rej-bounded-loop stream reader 0 out obase 0 eta
 
 -- | Tail loop for RejBoundedPoly streaming fallback.
@@ -1755,7 +1758,7 @@ rej-bounded-slow-into seed out obase eta = case shake-read (sha3-state-update sh
 rej-bounded-loop: Bytes -> ShakeReader -> Nat -> Bytes -> I64 -> I64 -> Nat -> Unit
 rej-bounded-loop stream reader pos out obase count eta =
   if count >= 256 then ()
-  else if pos >= bytes-len stream then
+  else if pos >= len stream then
     (case shake-reader-read reader 136 of (more, next) -> rej-bounded-loop more next 0 out obase count eta)
   else
     let
@@ -1784,7 +1787,7 @@ accept-bounded-nibble-at out obase count nib eta = with (add = WrappingAddI64) i
     else count
 
 -- | Unpack `rem` consecutive masked polynomials from `streams` directly into contiguous `out`.
-unpack-mask-into: MlDsaParameters -> Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
+unpack-mask-into: Parameters -> Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
 unpack-mask-into p streams zbytes out slot rem =
   if rem == 0 then ()
   else
@@ -1792,22 +1795,22 @@ unpack-mask-into p streams zbytes out slot rem =
     unpack-mask-into p streams zbytes out (slot + 1) (rem - 1)
 
 -- | Sample the l-element masking vector y into one contiguous `l * 1024`-byte buffer (FIPS 204 Algorithm 34).
-expand-mask: MlDsaParameters -> Bytes -> Nat -> Bytes
+expand-mask: Parameters -> Bytes -> Nat -> Bytes
 expand-mask p rho-pp kappa =
   let
     l = param-l p
     zb = param-z-poly-bytes p
-    out = bytes-new (1024 * l)
+    out = new (1024 * l)
   in if l == 4 then
     let
-      seeds = bytes-new 264
+      seeds = new 264
       _ = fill-seeds66 seeds 0 rho-pp kappa 4
       streams = shake256-x4-batch seeds 66 (nat-to-u64-clamped zb)
       _ = unpack-mask-into p streams zb out 0 4
     in out
   else if l == 5 then
     let
-      seeds = bytes-new 264
+      seeds = new 264
       _ = fill-seeds66 seeds 0 rho-pp kappa 4
       streams = shake256-x4-batch seeds 66 (nat-to-u64-clamped zb)
       _ = unpack-mask-into p streams zb out 0 4
@@ -1816,7 +1819,7 @@ expand-mask p rho-pp kappa =
     in out
   else
     let
-      seeds = bytes-new 528
+      seeds = new 528
       _ = fill-seeds66 seeds 0 rho-pp kappa l
       _ = put-seed66 seeds 7 rho-pp kappa
       streams = shake256-x8-batch seeds 66 (nat-to-u64-clamped zb)
@@ -1828,7 +1831,7 @@ sample-in-ball: Bytes -> Nat -> Bytes
 sample-in-ball ctilde tau =
   let
     buf = shake256-sum ctilde 136
-    signs = if 8 <= bytes-len buf then bytes-load-le64 buf 0 else 0
+    signs = if 8 <= len buf then load-le64 buf 0 else 0
     poly = poly-zero
     start = if tau <= 256 then small (256 - tau) else 256
     end-i = sample-ball-fast buf 8 poly start signs
@@ -1838,24 +1841,24 @@ sample-in-ball ctilde tau =
 sample-ball-fast: Bytes -> I64 -> Bytes -> I64 -> U64 -> I64
 sample-ball-fast buf pos poly i signs = with (add = WrappingAddI64) in
   if i >= 256 then i
-  else if pos < 136 && 0 <= pos && pos <= 135 && 136 <= bytes-len-i64 buf then
-    let j = u8-to-i64 (bytes-get-u8-at buf pos) in
+  else if pos < 136 && 0 <= pos && pos <= 135 && 136 <= len-i64 buf then
+    let j = u8-to-i64 (get-u8-at buf pos) in
     if j > i then sample-ball-fast buf (pos + 1) poly i signs
     else
       let
         prev = poly-get-at poly 0 j
         _ = poly-set-at poly 0 i prev
-        coeff = if not ((signs & 1) == 0) then (8380416: I64) else (1: I64)
+        coeff = if bool/not ((signs & 1) == 0) then (8380416: I64) else (1: I64)
         _ = poly-set-at poly 0 j coeff
       in sample-ball-fast buf (pos + 1) poly (i + 1) (signs >> 1)
   else i
 
 -- | Streaming fallback for SampleInBall when one 136-byte SHAKE256 block is insufficient.
 sample-in-ball-slow: Bytes -> Nat -> Bytes
-sample-in-ball-slow ctilde tau = case shake-read (sha3-state-update shake256-state ctilde) 272 of
+sample-in-ball-slow ctilde tau = case shake-read (state-update shake256-state ctilde) 272 of
   (stream, reader) ->
     let
-      signs = if 8 <= bytes-len stream then bytes-load-le64 stream 0 else 0
+      signs = if 8 <= len stream then load-le64 stream 0 else 0
       poly = poly-zero
       start = if tau <= 256 then 256 - tau else 256
       _ = sample-ball-loop stream reader 8 poly start signs
@@ -1866,7 +1869,7 @@ sample-in-ball-slow ctilde tau = case shake-read (sha3-state-update shake256-sta
 sample-ball-loop: Bytes -> ShakeReader -> Nat -> Bytes -> Nat -> U64 -> Unit
 sample-ball-loop stream reader pos poly i signs =
   if i >= 256 then ()
-  else if pos >= bytes-len stream then
+  else if pos >= len stream then
     (case shake-reader-read reader 136 of (more, next) -> sample-ball-loop more next 0 poly i signs)
   else
     let j = at stream pos in
@@ -1877,7 +1880,7 @@ sample-ball-loop stream reader pos poly i signs =
         ii = small i
         prev = poly-get-at poly 0 ji
         _ = poly-set-at poly 0 ii prev
-        coeff = if not ((signs & 1) == 0) then (8380416: I64) else (1: I64)
+        coeff = if bool/not ((signs & 1) == 0) then (8380416: I64) else (1: I64)
         _ = poly-set-at poly 0 ji coeff
       in sample-ball-loop stream reader (pos + 1) poly (i + 1) (signs >> 1)
 
@@ -1889,8 +1892,8 @@ sample-ball-loop stream reader pos poly i signs =
 pk-encode: Bytes -> Bytes -> Nat -> Bytes
 pk-encode rho t1 k =
   let
-    out = bytes-new (32 + 320 * k)
-    _ = if 32 <= bytes-len rho && 32 <= bytes-len out then bytes-copy-range out rho 0 0 32 else ()
+    out = new (32 + 320 * k)
+    _ = if 32 <= len rho && 32 <= len out then copy-range out rho 0 0 32 else ()
     _ = pack-t1-vec-into t1 out 32 0 k
   in out
 
@@ -1903,17 +1906,17 @@ pack-t1-vec-into t1 out dst-off i k =
     pack-t1-vec-into t1 out dst-off (i + 1) k
 
 -- | Encode a private key as rho || K || tr || s1 || s2 || t0 directly into one buffer (`s12` holds s1 followed by s2).
-sk-encode: MlDsaParameters -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes
+sk-encode: Parameters -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes
 sk-encode p rho k-seed tr s12 t0 =
   let
     k = param-k p
     l = param-l p
     eta = param-eta p
     sb = param-s-poly-bytes p
-    out = bytes-new (mldsa-private-key-size p)
-    _ = if 32 <= bytes-len rho && 32 <= bytes-len out then bytes-copy-range out rho 0 0 32 else ()
-    _ = if 32 <= bytes-len k-seed && 64 <= bytes-len out then bytes-copy-range out k-seed 32 0 32 else ()
-    _ = if 64 <= bytes-len tr && 128 <= bytes-len out then bytes-copy-range out tr 64 0 64 else ()
+    out = new (mldsa-private-key-size p)
+    _ = if 32 <= len rho && 32 <= len out then copy-range out rho 0 0 32 else ()
+    _ = if 32 <= len k-seed && 64 <= len out then copy-range out k-seed 32 0 32 else ()
+    _ = if 64 <= len tr && 128 <= len out then copy-range out tr 64 0 64 else ()
     _ = pack-eta-vec-into s12 out 128 0 (l + k) eta sb
     _ = pack-t0-vec-into t0 out (128 + (l + k) * sb) 0 k
   in out
@@ -1936,7 +1939,7 @@ pack-t0-vec-into t0 out dst-off i k =
     pack-t0-vec-into t0 out dst-off (i + 1) k
 
 -- | Fuse HighBits + w1Encode directly from `w` into `out[dst-off..]` without allocating an intermediate `w1` vector.
-w1-highbits-encode-into: MlDsaParameters -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Unit
+w1-highbits-encode-into: Parameters -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Unit
 w1-highbits-encode-into p w out dst-off k i =
   if i >= k then ()
   else
@@ -1947,7 +1950,7 @@ w1-highbits-encode-into p w out dst-off k i =
     in w1-highbits-encode-into p w out dst-off k (i + 1)
 
 -- | Fuse UseHint + w1Encode directly from `h` and `w` into `out[dst-off..]` without allocating an intermediate `w1` vector.
-use-hint-encode-into: MlDsaParameters -> I64 -> Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Unit
+use-hint-encode-into: Parameters -> I64 -> Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Unit
 use-hint-encode-into p gamma2 h w out dst-off k i =
   if i >= k then ()
   else
@@ -1958,21 +1961,21 @@ use-hint-encode-into p gamma2 h w out dst-off k i =
     in use-hint-encode-into p gamma2 h w out dst-off k (i + 1)
 
 -- | Encode a signature ctilde || BitPack(z) || HintBitPack(h) directly into one buffer.
-sig-encode: MlDsaParameters -> Bytes -> Bytes -> Bytes -> Bytes
+sig-encode: Parameters -> Bytes -> Bytes -> Bytes -> Bytes
 sig-encode p ctilde z h =
   let
     clen = param-ctilde-size p
     l = param-l p
     k = param-k p
     zb = param-z-poly-bytes p
-    out = bytes-new (mldsa-signature-size p)
-    _ = if clen <= bytes-len ctilde && clen <= bytes-len out then bytes-copy-range out ctilde 0 0 clen else ()
+    out = new (mldsa-signature-size p)
+    _ = if clen <= len ctilde && clen <= len out then copy-range out ctilde 0 0 clen else ()
     _ = pack-z-vec-into p z out clen 0 l zb
     _ = hint-pack-polys-into out (clen + l * zb) h 0 0 (param-omega p) k
   in out
 
 -- | Encode `l` z polynomials directly into `out` starting at `dst-off`.
-pack-z-vec-into: MlDsaParameters -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Unit
+pack-z-vec-into: Parameters -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Unit
 pack-z-vec-into p z out dst-off i l zb =
   if i >= l then ()
   else
@@ -2341,14 +2344,14 @@ unpack-z20-loop b off out obase g = with (add = WrappingAddI64) in with (sub = W
   else ()
 
 -- | Unpack one z/y polynomial according to parameter set directly into `out[obase..]`.
-unpack-z-poly-into: MlDsaParameters -> Bytes -> Nat -> Bytes -> I64 -> Unit
+unpack-z-poly-into: Parameters -> Bytes -> Nat -> Bytes -> I64 -> Unit
 unpack-z-poly-into p b off out obase = case p of
   MlDsa44 -> unpack-z18-loop b (small off) out obase 0
   MlDsa65 -> unpack-z20-loop b (small off) out obase 0
   MlDsa87 -> unpack-z20-loop b (small off) out obase 0
 
 -- | Unpack `l` packed z polynomials from a signature directly into contiguous `out`.
-unpack-z-vec-into: MlDsaParameters -> Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
+unpack-z-vec-into: Parameters -> Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
 unpack-z-vec-into p b off out i l =
   if i >= l then ()
   else
@@ -2374,8 +2377,8 @@ hint-pack-polys-into out dst-off h i idx omega k =
 hint-pack-scan-at: Bytes -> Nat -> Bytes -> I64 -> I64 -> Nat -> Nat
 hint-pack-scan-at out dst-off h hbase j idx = with (add = WrappingAddI64) in
   if j < 256 then
-    if not (poly-get-at h hbase j == 0) then
-      let _ = put out (dst-off + idx) (nat-from-i64 (mask-i64 j 255)) in
+    if bool/not (poly-get-at h hbase j == 0) then
+      let _ = put out (dst-off + idx) (from-i64 (mask-i64 j 255)) in
       hint-pack-scan-at out dst-off h hbase (j + 1) (idx + 1)
     else hint-pack-scan-at out dst-off h hbase (j + 1) idx
   else idx
@@ -2412,7 +2415,7 @@ hint-unpack-indices-at sig off out obase idx limit prev =
 hint-zeros-tail: Bytes -> Nat -> Nat -> Nat -> Bool
 hint-zeros-tail sig off idx omega =
   if idx >= omega then True
-  else if not (at sig (off + idx) == 0) then False
+  else if bool/not (at sig (off + idx) == 0) then False
   else hint-zeros-tail sig off (idx + 1) omega
 
 -- ---------------------------------------------------------------------
@@ -2421,32 +2424,32 @@ hint-zeros-tail sig off idx omega =
 
 -- | Read a byte at a natural index, or zero past the end.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | Store a byte at a natural index when both index and value fit.
 put: Bytes -> Nat -> Nat -> Unit
-put b i v = if i < bytes-len b && v < 256 then bytes-set b i v else ()
+put b i v = if i < len b && v < 256 then bytes/set b i v else ()
 
 -- | Read a byte at a machine integer index, or zero when out of range.
 get-at: Bytes -> I64 -> I64
-get-at b i = if 0 <= i && i < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b i) else 0
+get-at b i = if 0 <= i && i < len-i64 b then u8-to-i64 (get-u8-at b i) else 0
 
 -- | Store the low 8 bits of a machine integer at a machine integer index.
 put-at: Bytes -> I64 -> I64 -> Unit
-put-at b i v = if 0 <= i && i < bytes-len-i64 b then bytes-set-u8-at b i (wrapping-i64-to-u8 v) else ()
+put-at b i v = if 0 <= i && i < len-i64 b then set-u8-at b i (wrapping-i64-to-u8 v) else ()
 
 -- | Copy bytes[x, y) into fresh storage.
 slice: Bytes -> Nat -> Nat -> Bytes
 slice b x y =
   let
     n = if x <= y then y - x else 0
-    out = bytes-new n
-  in if x + n <= bytes-len b then let _ = bytes-copy-range out b 0 x n in out else out
+    out = new n
+  in if x + n <= len b then let _ = copy-range out b 0 x n in out else out
 
 -- | Make an independent copy of a byte buffer.
 copy: Bytes -> Bytes
-copy b = slice b 0 (bytes-len b)
+copy b = slice b 0 (len b)
 
 -- | Convert a small natural number below 2^32 into an I64.
 small: Nat -> I64
-small n = if n < 4294967296 then nat-to-i64 n else 0
+small n = if n < 4294967296 then to-i64 n else 0

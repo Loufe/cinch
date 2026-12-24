@@ -6,14 +6,21 @@
 -- A report is a `List Diagnostic`; `List` comes from the implicit surface.
 
 
+import text/lex as lex
+import data/array as array
+import data/bool as bool
+import data/string as string
+import data/list as list
+import data/bytes as bytes
+import data/bytes (len)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/parse/boundary (skip-line-comment)
-import data/array (array-from-list, array-length, array-get)
+import data/array (length)
 import data/list (reverse)
-import text/lex (span-start, span-end, span-line, span-col, bytes-slice)
+import text/lex (span-start, span-end, span-col, bytes-slice)
 import text/lex/token (Span)
 import data/machine (eq-u64)
-import data/string (utf8-valid-from, StringBuilder, sb-with-capacity, sb-push-str, sb-push-ascii, sb-finish, string-from-u64)
+import data/string (utf8-valid-from, Builder, sb-with-capacity, sb-push-str, sb-push-ascii, sb-finish, from-u64)
 import data/char (is-ascii-lower)
 import text/scan (string-starts-with, string-drop, string-contains)
 import text/show (Show, show, nat-to-string)
@@ -32,27 +39,27 @@ instance Eq_Diagnostic: Eq Diagnostic
   (==) a b = a.rung == b.rung
     && eq-u64 (span-start a.span) (span-start b.span)
     && eq-u64 (span-end a.span) (span-end b.span)
-    && eq-u64 (span-line a.span) (span-line b.span)
+    && eq-u64 (lex/span-line a.span) (lex/span-line b.span)
     && eq-u64 (span-col a.span) (span-col b.span)
     && a.message == b.message
-  (/=) a b = not (a == b)
+  (/=) a b = bool/not (a == b)
 
 instance Show_Diagnostic: Show Diagnostic
   show d = render-diagnostic d
 
 -- Push `line:col` directly into a linear StringBuilder.
-push-position: Span -> StringBuilder %1 -> StringBuilder
+push-position: Span -> Builder %1 -> Builder
 push-position s sb =
-  let sb1 = sb-push-str sb (string-from-u64 (span-line s))
+  let sb1 = sb-push-str sb (from-u64 (lex/span-line s))
       sb2 = sb-push-ascii sb1 58
-  in sb-push-str sb2 (string-from-u64 (span-col s))
+  in sb-push-str sb2 (from-u64 (span-col s))
 
 -- `line:col`, the position a reader navigates to.
 render-position: Span -> String
 render-position s = sb-finish (push-position s (sb-with-capacity 16))
 
 -- Push `rung:line:col: message` directly into a linear StringBuilder.
-push-diagnostic: Diagnostic -> StringBuilder %1 -> StringBuilder
+push-diagnostic: Diagnostic -> Builder %1 -> Builder
 push-diagnostic d sb =
   let message = d.message
       sb1 = sb-push-str sb (d.rung)
@@ -60,11 +67,11 @@ push-diagnostic d sb =
       sb3 = push-position (d.span) sb2
       sb4 = sb-push-str sb3 ": "
   in if string-starts-with "name is not in scope: " message then
-    let name = string-drop (nat-to-u64-clamped (string-length "name is not in scope: ")) message in
+    let name = string-drop (nat-to-u64-clamped (string/length "name is not in scope: ")) message in
     sb-push-ascii (sb-push-str (sb-push-str (sb-push-str (sb-push-str sb4 "unknown name ") name) " (") message) 41
   else if string-starts-with "unknown type constructor or unbound type variable: " message then
-    let name = string-drop (nat-to-u64-clamped (string-length "unknown type constructor or unbound type variable: ")) message in
-    let variable = case unpack name of first : rest -> is-ascii-lower first && not (string-contains "." name); [] -> False in
+    let name = string-drop (nat-to-u64-clamped (string/length "unknown type constructor or unbound type variable: ")) message in
+    let variable = case unpack name of first : rest -> is-ascii-lower first && bool/not (string-contains "." name); [] -> False in
     let prefix = if variable then "unknown type variable " else "unknown type " in
     sb-push-ascii (sb-push-str (sb-push-str (sb-push-str (sb-push-str sb4 prefix) name) " (") message) 41
   else sb-push-str sb4 message
@@ -74,16 +81,16 @@ push-diagnostic d sb =
 render-diagnostic: Diagnostic -> String
 render-diagnostic d = sb-finish (push-diagnostic d (sb-with-capacity 128))
 
-push-diagnostics: List Diagnostic -> StringBuilder %1 -> StringBuilder
+push-diagnostics: list/List Diagnostic -> Builder %1 -> Builder
 push-diagnostics ds sb = case ds of
   [] -> sb
   d : rest -> push-diagnostics rest (sb-push-ascii (push-diagnostic d sb) 10)
 
 -- One per line, newline-terminated, so a rung can write its report to a
 -- file or a stream without further formatting.
-render-diagnostics: List Diagnostic -> String
+render-diagnostics: list/List Diagnostic -> String
 render-diagnostics ds = case ds of
-  [] -> empty-string
+  [] -> string/empty
   other -> sb-finish (push-diagnostics ds (sb-with-capacity 256))
 
 -- Project bundles label their actual input files with column-one
@@ -94,17 +101,17 @@ render-diagnostics ds = case ds of
 -- project has hundreds of thousands of lines and no labels at all.
 origin-prefix: Bytes -> Bytes -> Nat -> Nat -> Bool
 origin-prefix prefix source offset index =
-  if index < bytes-len prefix then
-    if offset < bytes-len source then
-      if bytes-get prefix index == bytes-get source offset then origin-prefix prefix source (offset + 1) (index + 1) else False
+  if index < bytes/len prefix then
+    if offset < bytes/len source then
+      if get prefix index == get source offset then origin-prefix prefix source (offset + 1) (index + 1) else False
     else False
   else True
 origin-label: Bytes -> Bytes -> Nat -> Nat -> Option String
 origin-label prefix source offset end =
-  let start = offset + bytes-len prefix in
-  if end <= bytes-len source then
+  let start = offset + bytes/len prefix in
+  if end <= bytes/len source then
     if start < end then
-      if origin-prefix prefix source offset 0 then string-from-bytes (bytes-slice source (nat-to-u64-clamped start) (nat-to-u64-clamped end)) else None
+      if origin-prefix prefix source offset 0 then from-bytes (bytes-slice source (nat-to-u64-clamped start) (nat-to-u64-clamped end)) else None
     else None
   else None
 data Origins = {
@@ -112,13 +119,13 @@ data Origins = {
   labels: Array (Nat, String),
 }
 
-#[decreases(bytes-len source - offset)]
-index-origins: Bytes -> Bytes -> Nat -> Nat -> List (Nat, String) -> Origins
+#[decreases(len source - offset)]
+index-origins: Bytes -> Bytes -> Nat -> Nat -> list/List (Nat, String) -> Origins
 index-origins prefix source offset line acc =
-  if offset >= bytes-len source then Origins line (array-from-list (reverse acc))
+  if offset >= bytes/len source then Origins line (array/from-list (reverse acc))
   else
-    let end = skip-line-comment source offset (bytes-len source) in
-    if end < offset then Origins line (array-from-list (reverse acc))
+    let end = skip-line-comment source offset (bytes/len source) in
+    if end < offset then Origins line (array/from-list (reverse acc))
     else case origin-label prefix source offset end of
       Some path -> index-origins prefix source (end + 1) (line + 1) ((line, path) : acc)
       None -> index-origins prefix source (end + 1) (line + 1) acc
@@ -129,21 +136,21 @@ index-origins prefix source offset line acc =
 origin-before: Array (Nat, String) -> Nat -> Nat -> Nat -> Option (String, Nat)
 origin-before labels wanted lo hi =
   if lo >= hi then
-    if lo == 0 then None else case array-get labels (lo - 1) of
+    if lo == 0 then None else case array/get labels (lo - 1) of
       Some (start, path) | wanted > start -> Some (path, wanted - start)
       _ -> None
   else
     let mid = (lo + hi) / 2 in
-    if mid < lo || mid >= hi then None else case array-get labels mid of
+    if mid < lo || mid >= hi then None else case array/get labels mid of
       Some (line, path) -> if line < wanted then origin-before labels wanted (mid + 1) hi
         else origin-before labels wanted lo mid
       None -> None
 
-push-source-diagnostic: Origins -> Diagnostic -> StringBuilder %1 -> StringBuilder
+push-source-diagnostic: Origins -> Diagnostic -> Builder %1 -> Builder
 push-source-diagnostic origins diagnostic sb =
   let sb1 = push-diagnostic diagnostic sb
-      wanted = u64-to-nat-clamped (span-line (diagnostic.span)) in
-  case (if wanted > origins.last-line then None else origin-before origins.labels wanted 0 (array-length origins.labels)) of
+      wanted = u64-to-nat-clamped (lex/span-line (diagnostic.span)) in
+  case (if wanted > origins.last-line then None else origin-before origins.labels wanted 0 (length origins.labels)) of
     None -> sb1
     Some (path, line) ->
       let sb2 = sb-push-str sb1 " (in " in
@@ -151,21 +158,21 @@ push-source-diagnostic origins diagnostic sb =
           sb4 = sb-push-ascii sb3 58
           sb5 = sb-push-str sb4 (nat-to-string line)
           sb6 = sb-push-ascii sb5 58
-          sb7 = sb-push-str sb6 (string-from-u64 (span-col (diagnostic.span)))
+          sb7 = sb-push-str sb6 (from-u64 (span-col (diagnostic.span)))
       in sb-push-ascii sb7 41
 render-source-diagnostic: Bytes -> Bytes -> Diagnostic -> String
 render-source-diagnostic prefix source diagnostic =
   sb-finish (push-source-diagnostic (index-origins prefix source 0 1 []) diagnostic (sb-with-capacity 160))
-push-source-diagnostics: Origins -> List Diagnostic -> StringBuilder %1 -> StringBuilder
+push-source-diagnostics: Origins -> list/List Diagnostic -> Builder %1 -> Builder
 push-source-diagnostics origins diagnostics sb = case diagnostics of
   [] -> sb
   first : rest -> push-source-diagnostics origins rest (sb-push-ascii (push-source-diagnostic origins first sb) 10)
-render-source-diagnostics-from: Bytes -> Bytes -> List Diagnostic -> String
+render-source-diagnostics-from: Bytes -> Bytes -> list/List Diagnostic -> String
 render-source-diagnostics-from prefix source diagnostics = case diagnostics of
-  [] -> empty-string
+  [] -> string/empty
   other -> sb-finish (push-source-diagnostics (index-origins prefix source 0 1 []) diagnostics (sb-with-capacity 256))
-render-source-diagnostics: Bytes -> List Diagnostic -> String
+render-source-diagnostics: Bytes -> list/List Diagnostic -> String
 render-source-diagnostics source diagnostics = case diagnostics of
-  [] -> empty-string
-  _ -> if utf8-valid-from source 0 then render-source-diagnostics-from (string-to-bytes "-- source: ") source diagnostics
+  [] -> string/empty
+  _ -> if utf8-valid-from source 0 then render-source-diagnostics-from (to-bytes "-- source: ") source diagnostics
     else render-diagnostics diagnostics

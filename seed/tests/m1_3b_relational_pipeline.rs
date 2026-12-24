@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 
 /// The real base package, set as `CINCH_BASE` before `driver::loaded_base()`
 /// initializes in this test process. Rules use the base's reflection
-/// builders (`module-path`), `string-to-bytes` for an artifact's `Bytes`
+/// builders (`module-path`), `string/to-bytes` for an artifact's `Bytes`
 /// content, and list literals.
 static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
@@ -221,7 +221,16 @@ fn m1_3b_cinchpk1_v11_no_cinchif_and_cross_package_world_union_artifacts_cli() {
     // Compile `dep_pkg` (`plugin`) to a closed `.o` + `CINCHPK1` `.cpk` publishing `Step4World` Artifact rule!
     std::fs::write(
         dir.join("dep_pkg/package.toml"),
-        common::cinch_corpus::source("m1_3b_relational_pipeline", "m1_3b_cinchpk1_v11_no_cinchif_and_cross_package_world_union_artifacts_cli"),
+        r#"schema = 2
+name = "acme/dep-world"
+version = "0.1.0"
+meta_plugins = []
+
+[[modules]]
+path = "plugin.cinch"
+name = "plugin"
+exposed = true
+"#,
     )
     .unwrap();
     std::fs::write(
@@ -230,9 +239,9 @@ fn m1_3b_cinchpk1_v11_no_cinchif_and_cross_package_world_union_artifacts_cli() {
     )
     .unwrap();
     let dep_obj = dir.join("dep_pkg/dep.o");
-    let dep_cpk = dir.join("dep_pkg/dep.cpk");
+    let dep_cpk = dir.join("dep_pkg/build/package.cpk");
     let out_dep = cinch_cmd(&dir.join("dep_pkg"))
-        .args(["emit-object", "plugin.cinch", "-o", dep_obj.to_str().unwrap()])
+        .args(["emit-object", "plugin.cinch", "--package-module", "plugin", "-o", dep_obj.to_str().unwrap()])
         .output()
         .expect("emit dep .cpk");
     assert!(
@@ -259,15 +268,27 @@ fn m1_3b_cinchpk1_v11_no_cinchif_and_cross_package_world_union_artifacts_cli() {
     // 1. Without `"meta_plugins"` grant, must fail with `E-META-CAPABILITY` naming real table (`compiler/Artifact`, not `""`).
     std::fs::write(
         dir.join("app_pkg/package.toml"),
-        common::cinch_corpus::source("m1_3b_relational_pipeline", "m1_3b_cinchpk1_v11_no_cinchif_and_cross_package_world_union_artifacts_cli_2"),
+        r#"schema = 2
+name = "acme/app-world"
+version = "0.1.0"
+prelude = "none"
+meta_plugins = []
+
+[[modules]]
+path = "app.cinch"
+name = "app"
+exposed = true
+"#,
     )
     .unwrap();
     let denied_app = cinch_cmd(&dir.join("app_pkg"))
         .args([
             "check",
             "app.cinch",
-            "--interface-optimisations",
-            dep_cpk.to_str().unwrap(),
+            "--dependency-checking",
+            "source",
+            "--package-object",
+            dep_obj.to_str().unwrap(),
         ])
         .output()
         .expect("run app check without grant");
@@ -282,15 +303,30 @@ fn m1_3b_cinchpk1_v11_no_cinchif_and_cross_package_world_union_artifacts_cli() {
     //    and writes strictly to `app_pkg/build/artifacts/manifests/world.txt` (NO double prefix).
     std::fs::write(
         dir.join("app_pkg/package.toml"),
-        common::cinch_corpus::source("m1_3b_relational_pipeline", "m1_3b_cinchpk1_v11_no_cinchif_and_cross_package_world_union_artifacts_cli_3"),
+        r#"schema = 2
+name = "acme/app-world"
+version = "0.1.0"
+prelude = "none"
+
+[[modules]]
+path = "app.cinch"
+name = "app"
+exposed = true
+
+[[meta_plugins]]
+module = "plugin"
+allow = ["artifacts", "world"]
+"#,
     )
     .unwrap();
     let out_app = cinch_cmd(&dir.join("app_pkg"))
         .args([
             "check",
             "app.cinch",
-            "--interface-optimisations",
-            dep_cpk.to_str().unwrap(),
+            "--dependency-checking",
+            "source",
+            "--package-object",
+            dep_obj.to_str().unwrap(),
         ])
         .output()
         .expect("run app check with dep.cpk");

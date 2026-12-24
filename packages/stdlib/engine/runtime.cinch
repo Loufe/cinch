@@ -27,13 +27,16 @@
 --     `runtime-destroy`) backed by `engine-spawn-pinned` / `engine-join`,
 --     `CoreMesh`, atomic ready/shutdown flags, and graceful drain shutdown.
 
+import engine/mem/dma-pool as dma-pool
 import data/bool
 import data/core
 import data/machine
 import data/option
 import engine/mem/arena
-import engine/mem/dma-pool
-import engine/ring/spsc
+import engine/mem/dma-pool (DmaPool)
+import engine/ring/spsc (
+  PopEnvelope, CoreMesh, pop-envelope-empty, pop-envelope-is-some, pop-envelope-msg, off-head,
+  off-cached-tail, off-tail, off-cached-head, off-slots, core-mesh-new, core-mesh-destroy)
 import engine/timer
 import engine/types
 import prim/atomic
@@ -60,22 +63,22 @@ export worker-request-local-shutdown, worker-is-shutdown-requested, worker-is-dr
 -- Tick handler tables & canonical 5-phase tick loop (DST + Live)
 export TickHandler (..), tick-handler-noop
 export RawTickHandler (..), raw-tick-handler-noop
-export runtime-compute-wait-ns
-export runtime-phase-drain-mesh, runtime-phase-reap-cqes
-export runtime-phase-timers-clock, runtime-phase-flush, runtime-phase-reset-arena
-export runtime-worker-tick, runtime-run-ops, runtime-run-using-ops
-export runtime-worker-tick-raw, runtime-run-raw
+export compute-wait-ns
+export phase-drain-mesh, phase-reap-cqes
+export phase-timers-clock, phase-flush, phase-reset-arena
+export worker-tick, run-ops, run-using-ops
+export worker-tick-raw, run-raw
 
 -- Multi-core pinned OS worker orchestration & boot helpers
-export RuntimeHandle (..)
-export runtime-spawn-workers, runtime-request-shutdown, runtime-is-shutdown
-export runtime-ready-count, runtime-done-count, runtime-wait-all-ready
-export runtime-handle-mesh, runtime-handle-worker-count
-export runtime-join-all, runtime-destroy
-export runtime-worker-result, runtime-worker-slot-metrics
-export runtime-worker-slot-allocs, runtime-worker-slot-atomic-rcs, runtime-worker-slot-user-out
-export runtime-boot-init, runtime-boot-mark-ready, runtime-boot-publish-and-done
-export runtime-boot-core-id, runtime-boot-user-ctx
+export Handle (..)
+export spawn-workers, request-shutdown, is-shutdown
+export ready-count, done-count, wait-all-ready
+export handle-mesh, handle-worker-count
+export join-all, destroy
+export worker-result, worker-slot-metrics
+export worker-slot-allocs, worker-slot-atomic-rcs, worker-slot-user-out
+export boot-init, boot-mark-ready, boot-publish-and-done
+export boot-core-id, boot-user-ctx
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] boolean & DMA layout constants
@@ -582,7 +585,7 @@ slice-ring-index cores src dst =
 slice-slot-addr: I64 -> I64 -> I64 -> I64
 slice-slot-addr base mask idx =
   let slot = bit-and-i64 idx mask in
-  wrapping-add-i64 base (wrapping-add-i64 spsc-off-slots (wrapping-shl-i64 slot 6))
+  wrapping-add-i64 base (wrapping-add-i64 off-slots (wrapping-shl-i64 slot 6))
 
 -- | Store one 64-byte `MsgEnvelope` into an SPSC slot with zero allocation.
 #[inline(always)]
@@ -648,15 +651,15 @@ core-mesh-slice-send sl dst msg =
           let idx = slice-ring-index sl.slice-mesh-cores s d
           let base = wrapping-add-i64 sl.slice-mesh-base (wrapping-mul-i64 idx sl.slice-ring-stride)
           let mask = wrapping-sub-i64 sl.slice-mesh-cap 1
-          let head-addr = wrapping-add-i64 base spsc-off-head
-          let ctail-addr = wrapping-add-i64 base spsc-off-cached-tail
-          head <- atomic-load-relaxed-i64 head-addr
+          let head-addr = wrapping-add-i64 base off-head
+          let ctail-addr = wrapping-add-i64 base off-cached-tail
+          head <- load-relaxed-i64 head-addr
           ctail <- raw-load-i64 ctail-addr
           let used0 = wrapping-sub-i64 head ctail
           used <- case lt-i64 used0 sl.slice-mesh-cap of
             True -> used0
             False -> do
-              fresh <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
+              fresh <- load-acquire-i64 (wrapping-add-i64 base off-tail)
               _ <- raw-store-i64 ctail-addr fresh
               wrapping-sub-i64 head fresh
           case ge-i64 used sl.slice-mesh-cap of
@@ -664,7 +667,7 @@ core-mesh-slice-send sl dst msg =
             False -> do
               let slot = slice-slot-addr base mask head
               _ <- rt-store-msg slot msg
-              _ <- atomic-store-release-i64 head-addr (wrapping-add-i64 head 1)
+              _ <- store-release-i64 head-addr (wrapping-add-i64 head 1)
               rt-true
 
 -- | Non-blocking lock-free receive on this worker's `CoreMeshSlice` from
@@ -684,14 +687,14 @@ core-mesh-slice-recv-unboxed sl src =
           let idx = slice-ring-index sl.slice-mesh-cores s d
           let base = wrapping-add-i64 sl.slice-mesh-base (wrapping-mul-i64 idx sl.slice-ring-stride)
           let mask = wrapping-sub-i64 sl.slice-mesh-cap 1
-          let tail-addr = wrapping-add-i64 base spsc-off-tail
-          let chead-addr = wrapping-add-i64 base spsc-off-cached-head
-          tail <- atomic-load-relaxed-i64 tail-addr
+          let tail-addr = wrapping-add-i64 base off-tail
+          let chead-addr = wrapping-add-i64 base off-cached-head
+          tail <- load-relaxed-i64 tail-addr
           chead <- raw-load-i64 chead-addr
           avail <- case lt-i64 tail chead of
             True -> chead
             False -> do
-              fresh <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
+              fresh <- load-acquire-i64 (wrapping-add-i64 base off-head)
               _ <- raw-store-i64 chead-addr fresh
               fresh
           case ge-i64 tail avail of
@@ -706,34 +709,34 @@ core-mesh-slice-recv-unboxed sl src =
               w3 <- raw-load-u64 (wrapping-add-i64 slot 40)
               w4 <- raw-load-u64 (wrapping-add-i64 slot 48)
               w5 <- raw-load-u64 (wrapping-add-i64 slot 56)
-              _ <- atomic-store-release-i64 tail-addr (wrapping-add-i64 tail 1)
+              _ <- store-release-i64 tail-addr (wrapping-add-i64 tail 1)
               PopEnvelope 1 (wrapping-u64-to-u32 hdr) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 32)) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 48)) seq w0 w1 w2 w3 w4 w5
 
 -- | Unboxed POD telemetry snapshot for one share-nothing worker.
 #[repr(C, value)]
 data WorkerMetrics = {
   -- | Total canonical ticks completed by this worker.
-  metric-ticks: U64,
+  ticks: U64,
   -- | Total inbound `CoreMesh` SPSC messages drained and dispatched.
-  metric-msgs-drained: U64,
+  msgs-drained: U64,
   -- | Total coalesced outbound `CoreMesh` SPSC messages flushed.
-  metric-msgs-sent: U64,
+  msgs-sent: U64,
   -- | Total outbound SPSC messages deferred due to full peer rings.
-  metric-msgs-deferred: U64,
+  msgs-deferred: U64,
   -- | Total reactor completions reaped and dispatched.
-  metric-cqes-reaped: U64,
+  cqes-reaped: U64,
   -- | Total expired `TimerWheel` timers fired and dispatched.
-  metric-timers-fired: U64,
+  timers-fired: U64,
   -- | Total 1-second `CoarseClockCache` RFC 9110 date reformats.
-  metric-date-refreshes: U64,
+  date-refreshes: U64,
   -- | Total reactor SQEs flushed across ticks.
-  metric-sqes-flushed: U64,
+  sqes-flushed: U64,
   -- | Total Phase-4 flush cycles executed.
-  metric-flushes: U64,
+  flushes: U64,
   -- | Total Phase-5 `BumpArena` resets executed.
-  metric-arena-resets: U64,
+  arena-resets: U64,
   -- | Peak per-tick `BumpArena` byte usage observed before reset.
-  metric-arena-peak-bytes: U64,
+  arena-peak-bytes: U64,
 
 }
 -- | Construct a zero-initialized `WorkerMetrics` value.
@@ -751,37 +754,37 @@ worker-metrics-zero _ = WorkerMetrics 0 0 0 0 0 0 0 0 0 0 0
 -- private 16 KiB DMA metrics and staging slab.
 data WorkerState = {
   -- | Logical CPU / shard identifier owned by this worker.
-  ws-core: CoreId,
+  core: CoreId,
   -- | Total worker count in the runtime topology (`>= 1`).
-  ws-core-count: U32,
+  core-count: U32,
   -- | Per-worker 4 KiB-aligned DMA buffer pool.
-  ws-dma-pool: DmaPool,
+  dma-pool: DmaPool,
   -- | Per-worker tick-scoped DMA bump arena (reset at end of every tick).
-  ws-arena: BumpArena,
+  arena: BumpArena,
   -- | Per-worker 4-level hierarchical hashed timer wheel.
-  ws-timers: TimerWheel,
+  timers: Wheel,
   -- | Per-worker 1-second cached RFC 9110 HTTP `Date:` formatter.
-  ws-clock-cache: CoarseClockCache,
+  clock-cache: CoarseClockCache,
   -- | Underlying `CoreMesh` handle (base `0` in standalone single-core mode).
-  ws-mesh: CoreMesh,
+  mesh: CoreMesh,
   -- | Per-worker `CoreMeshSlice` scoping inbound/outbound SPSC rings.
-  ws-mesh-slice: CoreMeshSlice,
+  mesh-slice: CoreMeshSlice,
   -- | Base address of the worker's 16 KiB DMA metrics and staging slab.
-  ws-slab: I64,
+  slab: I64,
   -- | Total byte length of `ws-slab`.
-  ws-slab-bytes: U64,
+  slab-bytes: U64,
   -- | Bounded inbound SPSC message drain limit per tick (Phase 1).
-  ws-msg-batch: U32,
+  msg-batch: U32,
   -- | Bounded reactor completion reap limit per tick (Phase 2).
-  ws-cqe-batch: U32,
+  cqe-batch: U32,
   -- | Bounded coalesced outbound SPSC staging capacity (Phase 4).
-  ws-out-batch: U32,
+  out-batch: U32,
   -- | Default maximum reactor wait timeout per tick in nanoseconds.
-  ws-wait-timeout-ns: U64,
+  wait-timeout-ns: U64,
   -- | Number of graceful drain ticks executed after shutdown is requested.
-  ws-drain-ticks: U32,
+  drain-ticks: U32,
   -- | Pre-bound zero-alloc collector closure writing expired `IoToken`s into `ws-slab`.
-  ws-timer-collector: IoToken -> [MVar] Unit,
+  timer-collector: IoToken -> [MVar] Unit,
 
 }
 -- | Stage one expired `IoToken` into `ws-slab`'s expired-token buffer during
@@ -810,35 +813,35 @@ worker-state-new-raw cid-raw cfg mesh ctrl-shut-addr start-now-ms =
   let out-b = if gt-u32 out-b0 out-buf-cap then out-buf-cap else out-b0 in
   let arena-sz = if lt-u64 cfg.cfg-arena-bytes 64 then 4096 else cfg.cfg-arena-bytes in
   let timer-c = if eq-u32 cfg.cfg-timer-cap 0 then 256 else cfg.cfg-timer-cap in
-  case dma-pool-new cfg.cfg-dma-buf-size cfg.cfg-dma-buf-count of
+  case dma-pool/new cfg.cfg-dma-buf-size cfg.cfg-dma-buf-count of
     None -> None
     Some pool -> do
       arena <- bump-arena-new arena-sz
       case bump-arena-is-valid arena of
         False -> do
-          _ <- dma-pool-destroy pool
+          _ <- dma-pool/destroy pool
           None
         True ->
-          case timer-wheel-new timer-c start-now-ms of
+          case wheel-new timer-c start-now-ms of
             None -> do
               _ <- bump-arena-destroy arena
-              _ <- dma-pool-destroy pool
+              _ <- dma-pool/destroy pool
               None
             Some tw ->
               case coarse-clock-new of
                 None -> do
-                  _ <- timer-wheel-destroy tw
+                  _ <- wheel-destroy tw
                   _ <- bump-arena-destroy arena
-                  _ <- dma-pool-destroy pool
+                  _ <- dma-pool/destroy pool
                   None
                 Some ccc -> do
                   slab-u <- engine-dma-alloc ws-slab-size 4096
                   case eq-u64 slab-u 0 of
                     True -> do
                       _ <- coarse-clock-destroy ccc
-                      _ <- timer-wheel-destroy tw
+                      _ <- wheel-destroy tw
                       _ <- bump-arena-destroy arena
-                      _ <- dma-pool-destroy pool
+                      _ <- dma-pool/destroy pool
                       None
                     False -> do
                       let slab = wrapping-u64-to-i64 slab-u
@@ -873,7 +876,7 @@ worker-state-new-standalone cid cfg start-now-ms =
 -- shared `CoreMesh` (owned by `RuntimeHandle` or the caller). Idempotent.
 worker-state-destroy: WorkerState -> [IO, MVar] Unit
 worker-state-destroy ws =
-  let slab = ws.ws-slab in
+  let slab = ws.slab in
   case eq-i64 slab 0 of
     True -> ()
     False -> do
@@ -882,66 +885,66 @@ worker-state-destroy ws =
         True -> ()
         False -> do
           _ <- raw-store-u32 (wrapping-add-i64 slab off-ws-dead) 1
-          _ <- coarse-clock-destroy ws.ws-clock-cache
-          _ <- timer-wheel-destroy ws.ws-timers
-          _ <- bump-arena-destroy ws.ws-arena
-          _ <- dma-pool-destroy ws.ws-dma-pool
-          _ <- engine-dma-free (wrapping-i64-to-u64 slab) ws.ws-slab-bytes
+          _ <- coarse-clock-destroy ws.clock-cache
+          _ <- wheel-destroy ws.timers
+          _ <- bump-arena-destroy ws.arena
+          _ <- dma-pool/destroy ws.dma-pool
+          _ <- engine-dma-free (wrapping-i64-to-u64 slab) ws.slab-bytes
           ()
 
 -- | Return the logical `CoreId` of `ws`.
 #[inline(always)]
 #[no-alloc]
 worker-core-id: WorkerState -> CoreId
-worker-core-id ws = ws.ws-core
+worker-core-id ws = ws.core
 
 -- | Return the total worker count in the runtime topology.
 #[inline(always)]
 #[no-alloc]
 worker-core-count: WorkerState -> U32
-worker-core-count ws = ws.ws-core-count
+worker-core-count ws = ws.core-count
 
 -- | Return the worker's per-core `DmaPool`.
 #[inline(always)]
 #[no-alloc]
 worker-dma-pool: WorkerState -> DmaPool
-worker-dma-pool ws = ws.ws-dma-pool
+worker-dma-pool ws = ws.dma-pool
 
 -- | Return the worker's per-tick `BumpArena`.
 #[inline(always)]
 #[no-alloc]
 worker-arena: WorkerState -> BumpArena
-worker-arena ws = ws.ws-arena
+worker-arena ws = ws.arena
 
 -- | Return the worker's per-core `TimerWheel`.
 #[inline(always)]
 #[no-alloc]
-worker-timers: WorkerState -> TimerWheel
-worker-timers ws = ws.ws-timers
+worker-timers: WorkerState -> Wheel
+worker-timers ws = ws.timers
 
 -- | Return the worker's per-core 1-second `CoarseClockCache`.
 #[inline(always)]
 #[no-alloc]
 worker-clock-cache: WorkerState -> CoarseClockCache
-worker-clock-cache ws = ws.ws-clock-cache
+worker-clock-cache ws = ws.clock-cache
 
 -- | Return the `CoreMesh` attached to `ws`.
 #[inline(always)]
 #[no-alloc]
 worker-mesh: WorkerState -> CoreMesh
-worker-mesh ws = ws.ws-mesh
+worker-mesh ws = ws.mesh
 
 -- | Return the worker's unboxed `CoreMeshSlice`.
 #[inline(always)]
 #[no-alloc]
 worker-mesh-slice: WorkerState -> CoreMeshSlice
-worker-mesh-slice ws = ws.ws-mesh-slice
+worker-mesh-slice ws = ws.mesh-slice
 
 -- | Read an unboxed `WorkerMetrics` snapshot from `ws`. Zero heap allocation.
 #[no-alloc]
 worker-metrics-read: WorkerState -> [MVar] WorkerMetrics
 worker-metrics-read ws =
-  let s = ws.ws-slab in
+  let s = ws.slab in
   if eq-i64 s 0 then worker-metrics-zero ()
   else
     WorkerMetrics
@@ -961,19 +964,19 @@ worker-metrics-read ws =
 #[inline(always)]
 #[no-alloc]
 worker-last-mono-ns: WorkerState -> [MVar] TimeNs
-worker-last-mono-ns ws = time-ns-of (raw-load-u64 (wrapping-add-i64 ws.ws-slab off-last-mono))
+worker-last-mono-ns ws = time-ns-of (raw-load-u64 (wrapping-add-i64 ws.slab off-last-mono))
 
 -- | Return the last wall clock timestamp observed during Phase 3.
 #[inline(always)]
 #[no-alloc]
 worker-last-wall-ns: WorkerState -> [MVar] TimeNs
-worker-last-wall-ns ws = time-ns-of (raw-load-u64 (wrapping-add-i64 ws.ws-slab off-last-wall))
+worker-last-wall-ns ws = time-ns-of (raw-load-u64 (wrapping-add-i64 ws.slab off-last-wall))
 
 -- | Return the base address of the worker's pre-allocated DMA CQE scratch array.
 #[inline(always)]
 #[no-alloc]
 worker-cqe-scratch-addr: WorkerState -> I64
-worker-cqe-scratch-addr ws = wrapping-add-i64 ws.ws-slab off-cqe-scratch
+worker-cqe-scratch-addr ws = wrapping-add-i64 ws.slab off-cqe-scratch
 
 -- | Return the capacity in `Completion` entries of the worker's CQE scratch array.
 #[inline(always)]
@@ -985,37 +988,37 @@ worker-cqe-scratch-cap _ = cqe-scratch-cap
 #[inline(always)]
 #[no-alloc]
 worker-user-ctx: WorkerState -> [MVar] I64
-worker-user-ctx ws = raw-load-i64 (wrapping-add-i64 ws.ws-slab off-user-ctx)
+worker-user-ctx ws = raw-load-i64 (wrapping-add-i64 ws.slab off-user-ctx)
 
 -- | Store the worker's opaque user context word.
 #[inline(always)]
 #[no-alloc]
 worker-set-user-ctx: WorkerState -> I64 -> [MVar] Unit
-worker-set-user-ctx ws ctx = raw-store-i64 (wrapping-add-i64 ws.ws-slab off-user-ctx) ctx
+worker-set-user-ctx ws ctx = raw-store-i64 (wrapping-add-i64 ws.slab off-user-ctx) ctx
 
 -- | Read the opaque raw reactor handle word attached to `ws`.
 #[inline(always)]
 #[no-alloc]
 worker-reactor-handle: WorkerState -> [MVar] I64
-worker-reactor-handle ws = raw-load-i64 (wrapping-add-i64 ws.ws-slab off-rx-handle)
+worker-reactor-handle ws = raw-load-i64 (wrapping-add-i64 ws.slab off-rx-handle)
 
 -- | Store an opaque raw reactor handle word on `ws`.
 #[inline(always)]
 #[no-alloc]
 worker-set-reactor-handle: WorkerState -> I64 -> [MVar] Unit
-worker-set-reactor-handle ws h = raw-store-i64 (wrapping-add-i64 ws.ws-slab off-rx-handle) h
+worker-set-reactor-handle ws h = raw-store-i64 (wrapping-add-i64 ws.slab off-rx-handle) h
 
 -- | Read the reactor descriptor (`Fd`) attached to `ws`.
 #[inline(always)]
 #[no-alloc]
 worker-reactor-fd: WorkerState -> [MVar] Fd
-worker-reactor-fd ws = fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 ws.ws-slab off-rx-fd)))
+worker-reactor-fd ws = fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 ws.slab off-rx-fd)))
 
 -- | Store a reactor descriptor (`Fd`) on `ws`.
 #[inline(always)]
 #[no-alloc]
 worker-set-reactor-fd: WorkerState -> Fd -> [MVar] Unit
-worker-set-reactor-fd ws f = raw-store-u32 (wrapping-add-i64 ws.ws-slab off-rx-fd) (wrapping-i32-to-u32 f.fd-raw)
+worker-set-reactor-fd ws f = raw-store-u32 (wrapping-add-i64 ws.slab off-rx-fd) (wrapping-i32-to-u32 f.fd-raw)
 
 -- | Bump-allocate `size-bytes` aligned to `align-bytes` from the worker's
 -- tick-scoped `BumpArena` (reclaimed automatically at Phase 5). Zero heap alloc.
@@ -1023,7 +1026,7 @@ worker-set-reactor-fd ws f = raw-store-u32 (wrapping-add-i64 ws.ws-slab off-rx-f
 #[no-alloc]
 worker-arena-alloc: WorkerState -> U64 -> U64 -> [MVar] U64
 worker-arena-alloc ws size-bytes align-bytes =
-  bump-arena-alloc ws.ws-arena size-bytes align-bytes
+  bump-arena-alloc ws.arena size-bytes align-bytes
 
 -- | Stage a 64-byte `MsgEnvelope` for coalesced outbound `CoreMesh` flush in
 -- Phase 4 of the current tick (overwriting `msg-src` and `msg-dst` with this
@@ -1032,13 +1035,13 @@ worker-arena-alloc ws size-bytes align-bytes =
 #[no-alloc]
 worker-enqueue-msg: WorkerState -> CoreId -> MsgEnvelope -> [MVar] Bool
 worker-enqueue-msg ws dst msg = do
-  let s = ws.ws-slab
+  let s = ws.slab
   len <- raw-load-u32 (wrapping-add-i64 s off-out-len)
-  case ge-u32 len ws.ws-out-batch of
+  case ge-u32 len ws.out-batch of
     True -> rt-false
     False -> do
       let slot = wrapping-add-i64 (wrapping-add-i64 s off-out-buf) (wrapping-shl-i64 (u32-to-i64 len) 6)
-      let stamped = MsgEnvelope msg.msg-kind ws.ws-core.core-id-raw dst.core-id-raw msg.msg-seq msg.msg-w0 msg.msg-w1 msg.msg-w2 msg.msg-w3 msg.msg-w4 msg.msg-w5
+      let stamped = MsgEnvelope msg.msg-kind ws.core.core-id-raw dst.core-id-raw msg.msg-seq msg.msg-w0 msg.msg-w1 msg.msg-w2 msg.msg-w3 msg.msg-w4 msg.msg-w5
       _ <- rt-store-msg slot stamped
       _ <- raw-store-u32 (wrapping-add-i64 s off-out-len) (wrapping-add-u32 len 1)
       rt-true
@@ -1047,7 +1050,7 @@ worker-enqueue-msg ws dst msg = do
 #[inline(always)]
 #[no-alloc]
 worker-outbound-pending: WorkerState -> [MVar] U32
-worker-outbound-pending ws = raw-load-u32 (wrapping-add-i64 ws.ws-slab off-out-len)
+worker-outbound-pending ws = raw-load-u32 (wrapping-add-i64 ws.slab off-out-len)
 
 -- | Request graceful shutdown on this worker locally (used in single-worker
 -- and DST loops as well as self-stopping workers). Zero heap allocation.
@@ -1055,7 +1058,7 @@ worker-outbound-pending ws = raw-load-u32 (wrapping-add-i64 ws.ws-slab off-out-l
 #[no-alloc]
 worker-request-local-shutdown: WorkerState -> [MVar] Unit
 worker-request-local-shutdown ws =
-  raw-store-u32 (wrapping-add-i64 ws.ws-slab off-local-shut) 1
+  raw-store-u32 (wrapping-add-i64 ws.slab off-local-shut) 1
 
 -- | Return `True` if shutdown has been requested either locally or via the
 -- shared `RuntimeControl` atomic shutdown flag. Zero heap allocation.
@@ -1063,19 +1066,19 @@ worker-request-local-shutdown ws =
 #[no-alloc]
 worker-is-shutdown-requested: WorkerState -> [MVar] Bool
 worker-is-shutdown-requested ws = do
-  local <- raw-load-u32 (wrapping-add-i64 ws.ws-slab off-local-shut)
+  local <- raw-load-u32 (wrapping-add-i64 ws.slab off-local-shut)
   case ne-u32 local 0 of
     True -> rt-true
     False -> do
-      caddr <- raw-load-i64 (wrapping-add-i64 ws.ws-slab off-ctrl-shut-addr)
-      if eq-i64 caddr 0 then rt-false else ne-i64 (atomic-load-acquire-i64 caddr) 0
+      caddr <- raw-load-i64 (wrapping-add-i64 ws.slab off-ctrl-shut-addr)
+      if eq-i64 caddr 0 then rt-false else ne-i64 (load-acquire-i64 caddr) 0
 
 -- | Return `True` once this worker has entered its graceful drain countdown.
 #[inline(always)]
 #[no-alloc]
 worker-is-draining: WorkerState -> [MVar] Bool
 worker-is-draining ws =
-  ne-u32 (raw-load-u32 (wrapping-add-i64 ws.ws-slab off-drain-rem)) drain-not-started
+  ne-u32 (raw-load-u32 (wrapping-add-i64 ws.slab off-drain-rem)) drain-not-started
 
 -- | Increment a `U64` metric word at `off` in `ws-slab` by `delta`.
 #[inline(always)]
@@ -1172,8 +1175,8 @@ raw-tick-handler-noop _ = RawTickHandler noop-raw-msg noop-raw-poll noop-raw-tim
 -- returning `0` immediately whenever work is already pending or shutdown has
 -- been requested. Zero heap allocation (`#[no-alloc]`).
 #[no-alloc]
-runtime-compute-wait-ns: WorkerState -> TimeNs -> U32 -> U32 -> U64 -> [MVar] TimeNs
-runtime-compute-wait-ns ws requested-wait drained-msgs queued-cqes next-timer-ms =
+compute-wait-ns: WorkerState -> TimeNs -> U32 -> U32 -> U64 -> [MVar] TimeNs
+compute-wait-ns ws requested-wait drained-msgs queued-cqes next-timer-ms =
   if gt-u32 drained-msgs 0 then time-ns-zero ()
   else if gt-u32 queued-cqes 0 then time-ns-zero ()
   else if gt-u32 (worker-outbound-pending ws) 0 then time-ns-zero ()
@@ -1183,7 +1186,7 @@ runtime-compute-wait-ns ws requested-wait drained-msgs queued-cqes next-timer-ms
     if eq-u64 req-ns 0 then time-ns-zero ()
     else if eq-u64 next-timer-ms max-bound-u64 then requested-wait
     else do
-      now-ns <- raw-load-u64 (wrapping-add-i64 ws.ws-slab off-last-mono)
+      now-ns <- raw-load-u64 (wrapping-add-i64 ws.slab off-last-mono)
       let now-ms = div-u64 now-ns 1000000
       if le-u64 next-timer-ms now-ms then time-ns-zero ()
         else
@@ -1200,7 +1203,7 @@ drain-peer-loop ws hdl src-id done budget =
   case ge-u32 done budget of
     True -> done
     False -> do
-      pop <- core-mesh-slice-recv-unboxed ws.ws-mesh-slice src-id
+      pop <- core-mesh-slice-recv-unboxed ws.mesh-slice src-id
       case pop-envelope-is-some pop of
         True -> do
           let msg = pop-envelope-msg pop
@@ -1212,13 +1215,13 @@ drain-peer-loop ws hdl src-id done budget =
 #[diverges]
 drain-all-peers-loop: forall (r: Region). WorkerState -> TickHandler r -> U32 -> U32 -> U32 -> U32 -> [IO, Mut r, MVar] U32
 drain-all-peers-loop ws hdl start-idx offset drained budget =
-  let cores = ws.ws-mesh-slice.slice-mesh-cores in
+  let cores = ws.mesh-slice.slice-mesh-cores in
   case ge-u32 offset cores || ge-u32 drained budget of
     True -> drained
     False ->
       let raw-idx = wrapping-add-u32 start-idx offset in
       let peer-idx = if ge-u32 raw-idx cores then wrapping-sub-u32 raw-idx cores else raw-idx in
-      let self-idx = u16-to-u32 ws.ws-core.core-id-raw in
+      let self-idx = u16-to-u32 ws.core.core-id-raw in
       case eq-u32 peer-idx self-idx of
         True ->
           drain-all-peers-loop ws hdl start-idx (wrapping-add-u32 offset 1) drained budget
@@ -1229,19 +1232,19 @@ drain-all-peers-loop ws hdl start-idx offset drained budget =
 
 -- | Phase 1: drain up to `ws-msg-batch` inbound `CoreMesh` SPSC messages
 -- using fair round-robin peer scanning and dispatch to `hdl.tick-on-msg`.
-runtime-phase-drain-mesh: forall (r: Region). WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
-runtime-phase-drain-mesh ws hdl =
-  case rt-not (core-mesh-slice-has-peers ws.ws-mesh-slice) of
+phase-drain-mesh: forall (r: Region). WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
+phase-drain-mesh ws hdl =
+  case rt-not (core-mesh-slice-has-peers ws.mesh-slice) of
     True -> 0
     False -> do
-      let cores = ws.ws-mesh-slice.slice-mesh-cores
-      cur <- raw-load-u32 (wrapping-add-i64 ws.ws-slab off-in-cursor)
+      let cores = ws.mesh-slice.slice-mesh-cores
+      cur <- raw-load-u32 (wrapping-add-i64 ws.slab off-in-cursor)
       let start = if ge-u32 cur cores then 0 else cur
       let next-cur0 = wrapping-add-u32 start 1
       let next-cur = if ge-u32 next-cur0 cores then 0 else next-cur0
-      _ <- raw-store-u32 (wrapping-add-i64 ws.ws-slab off-in-cursor) next-cur
-      drained <- drain-all-peers-loop ws hdl start 0 0 ws.ws-msg-batch
-      _ <- add-metric-u64 ws.ws-slab off-msgs-drained (u32-to-u64 drained)
+      _ <- raw-store-u32 (wrapping-add-i64 ws.slab off-in-cursor) next-cur
+      drained <- drain-all-peers-loop ws hdl start 0 0 ws.msg-batch
+      _ <- add-metric-u64 ws.slab off-msgs-drained (u32-to-u64 drained)
       drained
 
 -- | Pop up to `budget` completions from `ReactorOps r` and dispatch each to `tick-on-cqe`.
@@ -1260,14 +1263,14 @@ reap-cqes-loop ws hdl reaped budget =
 
 -- | Phase 2: wait on `ReactorOps r` (timeout clamped to the next timer wheel
 -- deadline) and reap up to `ws-cqe-batch` completions to `hdl.tick-on-cqe`.
-runtime-phase-reap-cqes: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> TimeNs -> U32 -> [IO, Mut r, MVar] U32
-runtime-phase-reap-cqes ws hdl requested-wait drained-msgs = do
+phase-reap-cqes: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> TimeNs -> U32 -> [IO, Mut r, MVar] U32
+phase-reap-cqes ws hdl requested-wait drained-msgs = do
   queued <- engine-reactor-cqe-count
-  next-dl <- timer-wheel-next-deadline-raw ws.ws-timers
-  eff-wait <- runtime-compute-wait-ns ws requested-wait drained-msgs queued next-dl
+  next-dl <- wheel-next-deadline-raw ws.timers
+  eff-wait <- compute-wait-ns ws requested-wait drained-msgs queued next-dl
   _ <- engine-reactor-wait eff-wait
-  reaped <- reap-cqes-loop ws hdl 0 ws.ws-cqe-batch
-  _ <- add-metric-u64 ws.ws-slab off-cqes-reaped (u32-to-u64 reaped)
+  reaped <- reap-cqes-loop ws hdl 0 ws.cqe-batch
+  _ <- add-metric-u64 ws.slab off-cqes-reaped (u32-to-u64 reaped)
   reaped
 
 -- | Dispatch all staged expired `IoToken`s from `ws-slab` to `hdl.tick-on-timer`.
@@ -1276,30 +1279,30 @@ dispatch-expired-loop ws hdl i count =
   case ge-u32 i count of
     True -> ()
     False -> do
-      let slot = wrapping-add-i64 (wrapping-add-i64 ws.ws-slab off-exp-buf) (wrapping-shl-i64 (u32-to-i64 i) 3)
+      let slot = wrapping-add-i64 (wrapping-add-i64 ws.slab off-exp-buf) (wrapping-shl-i64 (u32-to-i64 i) 3)
       tok <- IoToken (raw-load-u64 slot)
       _ <- hdl.tick-on-timer tok
       dispatch-expired-loop ws hdl (wrapping-add-u32 i 1) count
 
 -- | Phase 3: read `ClockOps r`, refresh `CoarseClockCache` on 1-second
 -- boundary, advance `TimerWheel`, and dispatch expired timers to `hdl.tick-on-timer`.
-runtime-phase-timers-clock: forall (r: Region). (clk: ClockOps r) => WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
-runtime-phase-timers-clock ws hdl = do
+phase-timers-clock: forall (r: Region). (clk: ClockOps r) => WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
+phase-timers-clock ws hdl = do
   mono <- engine-clock-mono-ns
   wall <- engine-clock-wall-ns
   let mono-u = time-ns-value mono
   let wall-u = time-ns-value wall
-  _ <- raw-store-u64 (wrapping-add-i64 ws.ws-slab off-last-mono) mono-u
-  _ <- raw-store-u64 (wrapping-add-i64 ws.ws-slab off-last-wall) wall-u
+  _ <- raw-store-u64 (wrapping-add-i64 ws.slab off-last-mono) mono-u
+  _ <- raw-store-u64 (wrapping-add-i64 ws.slab off-last-wall) wall-u
   let wall-sec = div-u64 wall-u 1000000000
-  refreshed <- coarse-date-refresh ws.ws-clock-cache wall-sec
-  _ <- if refreshed then add-metric-u64 ws.ws-slab off-date-refreshes 1 else ()
+  refreshed <- coarse-date-refresh ws.clock-cache wall-sec
+  _ <- if refreshed then add-metric-u64 ws.slab off-date-refreshes 1 else ()
   let now-ms = div-u64 mono-u 1000000
-  _ <- raw-store-u32 (wrapping-add-i64 ws.ws-slab off-exp-len) 0
-  fired <- timer-wheel-advance ws.ws-timers now-ms ws.ws-timer-collector
-  staged <- raw-load-u32 (wrapping-add-i64 ws.ws-slab off-exp-len)
+  _ <- raw-store-u32 (wrapping-add-i64 ws.slab off-exp-len) 0
+  fired <- wheel-advance ws.timers now-ms ws.timer-collector
+  staged <- raw-load-u32 (wrapping-add-i64 ws.slab off-exp-len)
   _ <- dispatch-expired-loop ws hdl 0 staged
-  _ <- add-metric-u64 ws.ws-slab off-timers-fired (u32-to-u64 fired)
+  _ <- add-metric-u64 ws.slab off-timers-fired (u32-to-u64 fired)
   fired
 
 -- | Flush coalesced outbound `MsgEnvelope`s staged in `ws-slab` into peer
@@ -1310,16 +1313,16 @@ flush-outbound-mesh-loop: WorkerState -> U32 -> U32 -> U32 -> U32 -> [MVar] U32
 flush-outbound-mesh-loop ws i total sent kept =
   case ge-u32 i total of
     True -> do
-      _ <- raw-store-u32 (wrapping-add-i64 ws.ws-slab off-out-len) kept
-      _ <- add-metric-u64 ws.ws-slab off-msgs-sent (u32-to-u64 sent)
-      _ <- add-metric-u64 ws.ws-slab off-msgs-deferred (u32-to-u64 kept)
+      _ <- raw-store-u32 (wrapping-add-i64 ws.slab off-out-len) kept
+      _ <- add-metric-u64 ws.slab off-msgs-sent (u32-to-u64 sent)
+      _ <- add-metric-u64 ws.slab off-msgs-deferred (u32-to-u64 kept)
       sent
     False -> do
-      let base = wrapping-add-i64 ws.ws-slab off-out-buf
+      let base = wrapping-add-i64 ws.slab off-out-buf
       let src-slot = wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 i) 6)
       msg <- rt-load-msg src-slot
       let dst = core-id msg.msg-dst
-      case core-mesh-slice-send ws.ws-mesh-slice dst msg of
+      case core-mesh-slice-send ws.mesh-slice dst msg of
         True ->
           flush-outbound-mesh-loop ws (wrapping-add-u32 i 1) total (wrapping-add-u32 sent 1) kept
         False -> do
@@ -1331,33 +1334,33 @@ flush-outbound-mesh-loop ws i total sent kept =
 #[no-alloc]
 flush-outbound-mesh: WorkerState -> [MVar] U32
 flush-outbound-mesh ws = do
-  total <- raw-load-u32 (wrapping-add-i64 ws.ws-slab off-out-len)
+  total <- raw-load-u32 (wrapping-add-i64 ws.slab off-out-len)
   if eq-u32 total 0 then 0 else flush-outbound-mesh-loop ws 0 total 0 0
 
 -- | Phase 4: invoke `hdl.tick-on-flush`, flush coalesced outbound SPSC
 -- peer batches, and flush pending reactor submissions via `ReactorOps r`.
-runtime-phase-flush: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
-runtime-phase-flush ws hdl = do
+phase-flush: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
+phase-flush ws hdl = do
   _ <- hdl.tick-on-flush
   sent <- flush-outbound-mesh ws
   flushed-sqes <- engine-reactor-flush
-  _ <- if gt-i32 flushed-sqes 0 then add-metric-u64 ws.ws-slab off-sqes-flushed (u32-to-u64 (wrapping-i32-to-u32 flushed-sqes)) else ()
-  _ <- add-metric-u64 ws.ws-slab off-flushes 1
+  _ <- if gt-i32 flushed-sqes 0 then add-metric-u64 ws.slab off-sqes-flushed (u32-to-u64 (wrapping-i32-to-u32 flushed-sqes)) else ()
+  _ <- add-metric-u64 ws.slab off-flushes 1
   sent
 
 -- | Phase 5: update peak arena usage telemetry, reset the per-tick
 -- `BumpArena` (`bump-arena-reset`), and advance reset and tick counters.
 -- Zero heap allocation (`#[no-alloc]`).
 #[no-alloc]
-runtime-phase-reset-arena: WorkerState -> [MVar] Unit
-runtime-phase-reset-arena ws = do
-  used <- bump-arena-used ws.ws-arena
-  let peak-addr = wrapping-add-i64 ws.ws-slab off-arena-peak
+phase-reset-arena: WorkerState -> [MVar] Unit
+phase-reset-arena ws = do
+  used <- bump-arena-used ws.arena
+  let peak-addr = wrapping-add-i64 ws.slab off-arena-peak
   cur-peak <- raw-load-u64 peak-addr
   _ <- if gt-u64 used cur-peak then raw-store-u64 peak-addr used else ()
-  _ <- bump-arena-reset ws.ws-arena
-  _ <- add-metric-u64 ws.ws-slab off-arena-resets 1
-  add-metric-u64 ws.ws-slab off-ticks 1
+  _ <- bump-arena-reset ws.arena
+  _ <- add-metric-u64 ws.slab off-arena-resets 1
+  add-metric-u64 ws.slab off-ticks 1
 
 -- | Execute one canonical 5-phase deterministic worker tick over
 -- `ReactorOps r` and `ClockOps r`:
@@ -1367,13 +1370,13 @@ runtime-phase-reset-arena ws = do
 --   4. Flush coalesced outbound SPSC peer batches and reactor submissions
 --   5. Reset `BumpArena` (`bump-arena-reset`)
 -- Returns total work units handled in this tick (`drained + reaped + fired + sent`).
-runtime-worker-tick: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> TimeNs -> [IO, Mut r, MVar] U32
-runtime-worker-tick ws hdl wait-timeout = do
-  p1 <- runtime-phase-drain-mesh ws hdl
-  p2 <- runtime-phase-reap-cqes ws hdl wait-timeout p1
-  p3 <- runtime-phase-timers-clock ws hdl
-  p4 <- runtime-phase-flush ws hdl
-  _ <- runtime-phase-reset-arena ws
+worker-tick: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> TimeNs -> [IO, Mut r, MVar] U32
+worker-tick ws hdl wait-timeout = do
+  p1 <- phase-drain-mesh ws hdl
+  p2 <- phase-reap-cqes ws hdl wait-timeout p1
+  p3 <- phase-timers-clock ws hdl
+  p4 <- phase-flush ws hdl
+  _ <- phase-reset-arena ws
   wrapping-add-u32 (wrapping-add-u32 p1 p2) (wrapping-add-u32 p3 p4)
 
 -- | Check graceful drain state and advance drain countdown once shutdown is
@@ -1384,16 +1387,16 @@ should-continue-tick ws done-ticks max-ticks =
   if rt-both (gt-u64 max-ticks 0) (ge-u64 done-ticks max-ticks) then rt-false
   else if rt-not (worker-is-shutdown-requested ws) then rt-true
   else do
-    let rem-addr = wrapping-add-i64 ws.ws-slab off-drain-rem
+    let rem-addr = wrapping-add-i64 ws.slab off-drain-rem
     rem <- raw-load-u32 rem-addr
     case eq-u32 rem drain-not-started of
       True ->
-        case eq-u32 ws.ws-drain-ticks 0 of
+        case eq-u32 ws.drain-ticks 0 of
           True -> do
             _ <- raw-store-u32 rem-addr 0
             rt-false
           False -> do
-            _ <- raw-store-u32 rem-addr (wrapping-sub-u32 ws.ws-drain-ticks 1)
+            _ <- raw-store-u32 rem-addr (wrapping-sub-u32 ws.drain-ticks 1)
             rt-true
       False ->
         case eq-u32 rem 0 of
@@ -1409,23 +1412,23 @@ run-ops-loop ws hdl done-ticks max-ticks =
   case rt-not (should-continue-tick ws done-ticks max-ticks) of
     True -> worker-metrics-read ws
     False -> do
-      wait-t <- if worker-is-draining ws then time-ns-zero () else time-ns-of ws.ws-wait-timeout-ns
-      _ <- runtime-worker-tick ws hdl wait-t
+      wait-t <- if worker-is-draining ws then time-ns-zero () else time-ns-of ws.wait-timeout-ns
+      _ <- worker-tick ws hdl wait-t
       run-ops-loop ws hdl (wrapping-add-u64 done-ticks 1) max-ticks
 
 -- | Run the canonical deterministic tick loop using lexically bound
 -- `ReactorOps r` and `ClockOps r` capabilities until `max-ticks` (`0` = run
 -- until shutdown + graceful drain) completes.
-runtime-run-using-ops: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> U64 -> [IO, Mut r, MVar] WorkerMetrics
-runtime-run-using-ops ws hdl max-ticks =
+run-using-ops: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> U64 -> [IO, Mut r, MVar] WorkerMetrics
+run-using-ops ws hdl max-ticks =
   run-ops-loop ws hdl 0 max-ticks
 
 -- | Run the canonical deterministic tick loop parameterized directly over
 -- `Engine.Types.ReactorOps r` and `Engine.Types.ClockOps r` so the exact same
 -- worker loop executes identically inside `Engine.Sim` (zero-drift DST) and
 -- over live OS reactors (`darwin-reactor-ops` / `darwin-clock-ops`).
-runtime-run-ops: forall (r: Region). ReactorOps r -> ClockOps r -> WorkerState -> TickHandler r -> U64 -> [IO, Mut r, MVar] WorkerMetrics
-runtime-run-ops rx-ops clk-ops ws hdl max-ticks =
+run-ops: forall (r: Region). ReactorOps r -> ClockOps r -> WorkerState -> TickHandler r -> U64 -> [IO, Mut r, MVar] WorkerMetrics
+run-ops rx-ops clk-ops ws hdl max-ticks =
   with (rx = rx-ops) in
   with (clk = clk-ops) in
     run-ops-loop ws hdl 0 max-ticks
@@ -1440,7 +1443,7 @@ drain-raw-peer-loop ws hdl src-id done budget =
   case ge-u32 done budget of
     True -> done
     False -> do
-      pop <- core-mesh-slice-recv-unboxed ws.ws-mesh-slice src-id
+      pop <- core-mesh-slice-recv-unboxed ws.mesh-slice src-id
       case pop-envelope-is-some pop of
         True -> do
           let msg = pop-envelope-msg pop
@@ -1452,13 +1455,13 @@ drain-raw-peer-loop ws hdl src-id done budget =
 #[diverges]
 drain-raw-all-peers: WorkerState -> RawTickHandler -> U32 -> U32 -> U32 -> U32 -> [IO, MVar] U32
 drain-raw-all-peers ws hdl start-idx offset drained budget =
-  let cores = ws.ws-mesh-slice.slice-mesh-cores in
+  let cores = ws.mesh-slice.slice-mesh-cores in
   case ge-u32 offset cores || ge-u32 drained budget of
     True -> drained
     False ->
       let raw-idx = wrapping-add-u32 start-idx offset in
       let peer-idx = if ge-u32 raw-idx cores then wrapping-sub-u32 raw-idx cores else raw-idx in
-      let self-idx = u16-to-u32 ws.ws-core.core-id-raw in
+      let self-idx = u16-to-u32 ws.core.core-id-raw in
       case eq-u32 peer-idx self-idx of
         True ->
           drain-raw-all-peers ws hdl start-idx (wrapping-add-u32 offset 1) drained budget
@@ -1473,7 +1476,7 @@ dispatch-raw-expired ws hdl i count =
   case ge-u32 i count of
     True -> ()
     False -> do
-      let slot = wrapping-add-i64 (wrapping-add-i64 ws.ws-slab off-exp-buf) (wrapping-shl-i64 (u32-to-i64 i) 3)
+      let slot = wrapping-add-i64 (wrapping-add-i64 ws.slab off-exp-buf) (wrapping-shl-i64 (u32-to-i64 i) 3)
       tok <- IoToken (raw-load-u64 slot)
       _ <- hdl.raw-on-timer tok
       dispatch-raw-expired ws hdl (wrapping-add-u32 i 1) count
@@ -1481,47 +1484,47 @@ dispatch-raw-expired ws hdl i count =
 -- | Execute one canonical 5-phase worker tick in direct `{IO, MVar}` mode
 -- (zero heap allocations and zero atomic RC ops when paired with a live
 -- DMA-backed reactor such as `DarwinReactor`).
-runtime-worker-tick-raw: WorkerState -> RawTickHandler -> TimeNs -> [IO, MVar] U32
-runtime-worker-tick-raw ws hdl wait-timeout = do
+worker-tick-raw: WorkerState -> RawTickHandler -> TimeNs -> [IO, MVar] U32
+worker-tick-raw ws hdl wait-timeout = do
   -- Phase 1: drain inbound CoreMesh SPSC messages
-  p1 <- case rt-not (core-mesh-slice-has-peers ws.ws-mesh-slice) of
+  p1 <- case rt-not (core-mesh-slice-has-peers ws.mesh-slice) of
     True -> 0
     False -> do
-      let cores = ws.ws-mesh-slice.slice-mesh-cores
-      cur <- raw-load-u32 (wrapping-add-i64 ws.ws-slab off-in-cursor)
+      let cores = ws.mesh-slice.slice-mesh-cores
+      cur <- raw-load-u32 (wrapping-add-i64 ws.slab off-in-cursor)
       let start = if ge-u32 cur cores then 0 else cur
       let next0 = wrapping-add-u32 start 1
       let next-cur = if ge-u32 next0 cores then 0 else next0
-      _ <- raw-store-u32 (wrapping-add-i64 ws.ws-slab off-in-cursor) next-cur
-      got <- drain-raw-all-peers ws hdl start 0 0 ws.ws-msg-batch
-      _ <- add-metric-u64 ws.ws-slab off-msgs-drained (u32-to-u64 got)
+      _ <- raw-store-u32 (wrapping-add-i64 ws.slab off-in-cursor) next-cur
+      got <- drain-raw-all-peers ws hdl start 0 0 ws.msg-batch
+      _ <- add-metric-u64 ws.slab off-msgs-drained (u32-to-u64 got)
       got
   -- Phase 2: poll reactor & reap completions
-  next-dl <- timer-wheel-next-deadline-raw ws.ws-timers
-  eff-wait <- runtime-compute-wait-ns ws wait-timeout p1 0 next-dl
+  next-dl <- wheel-next-deadline-raw ws.timers
+  eff-wait <- compute-wait-ns ws wait-timeout p1 0 next-dl
   p2 <- hdl.raw-on-poll eff-wait
-  _ <- add-metric-u64 ws.ws-slab off-cqes-reaped (u32-to-u64 p2)
+  _ <- add-metric-u64 ws.slab off-cqes-reaped (u32-to-u64 p2)
   -- Phase 3: advance TimerWheel & refresh CoarseClockCache
   mono <- hdl.raw-mono-ns
   wall <- hdl.raw-wall-ns
   let mono-u = time-ns-value mono
   let wall-u = time-ns-value wall
-  _ <- raw-store-u64 (wrapping-add-i64 ws.ws-slab off-last-mono) mono-u
-  _ <- raw-store-u64 (wrapping-add-i64 ws.ws-slab off-last-wall) wall-u
-  refreshed <- coarse-date-refresh ws.ws-clock-cache (div-u64 wall-u 1000000000)
-  _ <- if refreshed then add-metric-u64 ws.ws-slab off-date-refreshes 1 else ()
-  _ <- raw-store-u32 (wrapping-add-i64 ws.ws-slab off-exp-len) 0
-  p3 <- timer-wheel-advance ws.ws-timers (div-u64 mono-u 1000000) ws.ws-timer-collector
-  staged <- raw-load-u32 (wrapping-add-i64 ws.ws-slab off-exp-len)
+  _ <- raw-store-u64 (wrapping-add-i64 ws.slab off-last-mono) mono-u
+  _ <- raw-store-u64 (wrapping-add-i64 ws.slab off-last-wall) wall-u
+  refreshed <- coarse-date-refresh ws.clock-cache (div-u64 wall-u 1000000000)
+  _ <- if refreshed then add-metric-u64 ws.slab off-date-refreshes 1 else ()
+  _ <- raw-store-u32 (wrapping-add-i64 ws.slab off-exp-len) 0
+  p3 <- wheel-advance ws.timers (div-u64 mono-u 1000000) ws.timer-collector
+  staged <- raw-load-u32 (wrapping-add-i64 ws.slab off-exp-len)
   _ <- dispatch-raw-expired ws hdl 0 staged
-  _ <- add-metric-u64 ws.ws-slab off-timers-fired (u32-to-u64 p3)
+  _ <- add-metric-u64 ws.slab off-timers-fired (u32-to-u64 p3)
   -- Phase 4: flush coalesced outbound SPSC batches & reactor submissions
   p4-sqes <- hdl.raw-on-flush
   p4-sent <- flush-outbound-mesh ws
-  _ <- add-metric-u64 ws.ws-slab off-sqes-flushed (u32-to-u64 p4-sqes)
-  _ <- add-metric-u64 ws.ws-slab off-flushes 1
+  _ <- add-metric-u64 ws.slab off-sqes-flushed (u32-to-u64 p4-sqes)
+  _ <- add-metric-u64 ws.slab off-flushes 1
   -- Phase 5: reset BumpArena
-  _ <- runtime-phase-reset-arena ws
+  _ <- phase-reset-arena ws
   wrapping-add-u32 (wrapping-add-u32 p1 p2) (wrapping-add-u32 p3 p4-sent)
 
 -- | Tail-recursive driver loop for `runtime-run-raw`.
@@ -1531,14 +1534,14 @@ run-raw-loop ws hdl done-ticks max-ticks =
   case rt-not (should-continue-tick ws done-ticks max-ticks) of
     True -> worker-metrics-read ws
     False -> do
-      wait-t <- if worker-is-draining ws then time-ns-zero () else time-ns-of ws.ws-wait-timeout-ns
-      _ <- runtime-worker-tick-raw ws hdl wait-t
+      wait-t <- if worker-is-draining ws then time-ns-zero () else time-ns-of ws.wait-timeout-ns
+      _ <- worker-tick-raw ws hdl wait-t
       run-raw-loop ws hdl (wrapping-add-u64 done-ticks 1) max-ticks
 
 -- | Run the direct `{IO, MVar}` canonical 5-phase worker tick loop until
 -- `max-ticks` (`0` = run until shutdown + graceful drain) completes.
-runtime-run-raw: WorkerState -> RawTickHandler -> U64 -> [IO, MVar] WorkerMetrics
-runtime-run-raw ws hdl max-ticks =
+run-raw: WorkerState -> RawTickHandler -> U64 -> [IO, MVar] WorkerMetrics
+run-raw ws hdl max-ticks =
   run-raw-loop ws hdl 0 max-ticks
 
 -- =========================================================================
@@ -1547,7 +1550,7 @@ runtime-run-raw ws hdl max-ticks =
 
 -- | Coordinator handle to a multi-core pinned worker runtime owning the
 -- shared `RuntimeControl` DMA slab and `CoreMesh` SPSC topology.
-data RuntimeHandle = {
+data Handle = {
   -- | Base address of the shared 4 KiB-aligned `RuntimeControl` DMA slab.
   rt-ctrl-addr: I64,
   -- | Total byte length of the `RuntimeControl` DMA slab.
@@ -1582,7 +1585,7 @@ init-boot-slots ctrl i count =
       _ <- raw-store-u64 (wrapping-add-i64 slot slot-off-core) (u32-to-u64 i)
       _ <- raw-store-i64 (wrapping-add-i64 slot slot-off-handle) 0
       _ <- raw-store-i64 (wrapping-add-i64 slot slot-off-result) 0
-      _ <- atomic-store-relaxed-i64 (wrapping-add-i64 slot slot-off-ready) 0
+      _ <- store-relaxed-i64 (wrapping-add-i64 slot slot-off-ready) 0
       init-boot-slots ctrl (wrapping-add-u32 i 1) count
 
 -- | Join worker threads `0..limit` during normal shutdown or spawn-failure cleanup.
@@ -1614,7 +1617,7 @@ spawn-workers-loop ctrl entry-closure i count =
       h <- engine-spawn-pinned (core-id (wrapping-u32-to-u16 i)) entry-closure slot
       case le-i64 h 0 of
         True -> do
-          _ <- atomic-store-release-i64 (wrapping-add-i64 ctrl ctrl-off-shutdown) 1
+          _ <- store-release-i64 (wrapping-add-i64 ctrl ctrl-off-shutdown) 1
           _ <- join-workers-loop ctrl 0 i 0
           False
         False -> do
@@ -1626,8 +1629,8 @@ spawn-workers-loop ctrl entry-closure i count =
 -- with each worker's cache-line-isolated `WorkerBootSlot` address.
 -- Returns `None` on invalid configuration, DMA allocation failure, or thread
 -- spawn failure.
-runtime-spawn-workers: WorkerConfig -> U64 -> [IO, MVar] Option RuntimeHandle
-runtime-spawn-workers cfg worker-entry-closure =
+spawn-workers: WorkerConfig -> U64 -> [IO, MVar] Option Handle
+spawn-workers cfg worker-entry-closure =
   case eq-u32 cfg.cfg-worker-count 0 || eq-u64 worker-entry-closure 0 of
     True -> None
     False -> do
@@ -1644,9 +1647,9 @@ runtime-spawn-workers cfg worker-entry-closure =
               None
             False -> do
               let ctrl = wrapping-u64-to-i64 ctrl-u
-              _ <- atomic-store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-shutdown) 0
-              _ <- atomic-store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-ready) 0
-              _ <- atomic-store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-done) 0
+              _ <- store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-shutdown) 0
+              _ <- store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-ready) 0
+              _ <- store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-done) 0
               _ <- raw-store-u32 (wrapping-add-i64 ctrl ctrl-off-wcount) wc
               _ <- raw-store-u32 (wrapping-add-i64 ctrl ctrl-off-dead) 0
               _ <- raw-store-i64 (wrapping-add-i64 ctrl ctrl-off-mesh-base) mesh.mesh-base
@@ -1664,9 +1667,9 @@ runtime-spawn-workers cfg worker-entry-closure =
               _ <- raw-store-u64 (wrapping-add-i64 ctrl ctrl-off-wait-ns) cfg.cfg-wait-timeout-ns
               _ <- raw-store-i64 (wrapping-add-i64 ctrl ctrl-off-user-ctx) cfg.cfg-user-ctx
               _ <- init-boot-slots ctrl 0 wc
-              _ <- atomic-fence-release
+              _ <- fence-release
               case spawn-workers-loop ctrl worker-entry-closure 0 wc of
-                True -> Some (RuntimeHandle ctrl ctrl-bytes wc mesh)
+                True -> Some (Handle ctrl ctrl-bytes wc mesh)
                 False -> do
                   _ <- engine-dma-free ctrl-u ctrl-bytes
                   _ <- if ne-i64 mesh.mesh-base 0 then core-mesh-destroy mesh else IoOk
@@ -1676,41 +1679,41 @@ runtime-spawn-workers cfg worker-entry-closure =
 -- exit. Zero heap allocation (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-runtime-request-shutdown: RuntimeHandle -> [MVar] Unit
-runtime-request-shutdown rt =
+request-shutdown: Handle -> [MVar] Unit
+request-shutdown rt =
   if eq-i64 rt.rt-ctrl-addr 0 then ()
-  else atomic-store-release-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-shutdown) 1
+  else store-release-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-shutdown) 1
 
 -- | Return `True` if shutdown has been requested on `rt`.
 #[inline(always)]
 #[no-alloc]
-runtime-is-shutdown: RuntimeHandle -> [MVar] Bool
-runtime-is-shutdown rt =
+is-shutdown: Handle -> [MVar] Bool
+is-shutdown rt =
   if eq-i64 rt.rt-ctrl-addr 0 then rt-true
-  else ne-i64 (atomic-load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-shutdown)) 0
+  else ne-i64 (load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-shutdown)) 0
 
 -- | Return the number of workers that have completed initialization and
 -- called `runtime-boot-mark-ready`.
 #[inline(always)]
 #[no-alloc]
-runtime-ready-count: RuntimeHandle -> [MVar] U32
-runtime-ready-count rt =
+ready-count: Handle -> [MVar] U32
+ready-count rt =
   if eq-i64 rt.rt-ctrl-addr 0 then 0
-  else wrapping-i64-to-u32 (atomic-load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-ready))
+  else wrapping-i64-to-u32 (load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-ready))
 
 -- | Return the number of workers that have finished draining and called
 -- `runtime-boot-publish-and-done`.
 #[inline(always)]
 #[no-alloc]
-runtime-done-count: RuntimeHandle -> [MVar] U32
-runtime-done-count rt =
+done-count: Handle -> [MVar] U32
+done-count rt =
   if eq-i64 rt.rt-ctrl-addr 0 then 0
-  else wrapping-i64-to-u32 (atomic-load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-done))
+  else wrapping-i64-to-u32 (load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-done))
 
 -- | Spin-wait helper for `runtime-wait-all-ready`.
-wait-ready-loop: RuntimeHandle -> U64 -> [MVar] Bool
+wait-ready-loop: Handle -> U64 -> [MVar] Bool
 wait-ready-loop rt rem =
-  if ge-u32 (runtime-ready-count rt) rt.rt-worker-count then True
+  if ge-u32 (ready-count rt) rt.rt-worker-count then True
   else if eq-u64 rem 0 then False
   else do
     _ <- cpu-pause
@@ -1718,35 +1721,35 @@ wait-ready-loop rt rem =
 
 -- | Wait until all workers in `rt` report ready, spinning with `cpu-pause ()`
 -- up to `max-spins` iterations (`0` defaults to `100000000`).
-runtime-wait-all-ready: RuntimeHandle -> U64 -> [MVar] Bool
-runtime-wait-all-ready rt max-spins =
+wait-all-ready: Handle -> U64 -> [MVar] Bool
+wait-all-ready rt max-spins =
   let limit = if eq-u64 max-spins 0 then 100000000 else max-spins in
   wait-ready-loop rt limit
 
 -- | Return the shared `CoreMesh` owned by `rt`.
 #[inline(always)]
 #[no-alloc]
-runtime-handle-mesh: RuntimeHandle -> CoreMesh
-runtime-handle-mesh rt = rt.rt-mesh
+handle-mesh: Handle -> CoreMesh
+handle-mesh rt = rt.rt-mesh
 
 -- | Return the number of workers managed by `rt`.
 #[inline(always)]
 #[no-alloc]
-runtime-handle-worker-count: RuntimeHandle -> U32
-runtime-handle-worker-count rt = rt.rt-worker-count
+handle-worker-count: Handle -> U32
+handle-worker-count rt = rt.rt-worker-count
 
 -- | Join all pinned OS worker threads in `rt`, recording each worker's exit
 -- code in its `WorkerBootSlot`. Returns `0` if every worker returned `0`,
 -- otherwise the first non-zero worker result.
-runtime-join-all: RuntimeHandle -> [IO, MVar] I64
-runtime-join-all rt =
+join-all: Handle -> [IO, MVar] I64
+join-all rt =
   if eq-i64 rt.rt-ctrl-addr 0 then -1
   else join-workers-loop rt.rt-ctrl-addr 0 rt.rt-worker-count 0
 
 -- | Read the joined exit code of worker `cid` after `runtime-join-all`.
 #[no-alloc]
-runtime-worker-result: RuntimeHandle -> CoreId -> [MVar] I64
-runtime-worker-result rt cid =
+worker-result: Handle -> CoreId -> [MVar] I64
+worker-result rt cid =
   let idx = u16-to-u32 cid.core-id-raw in
   if rt-either (eq-i64 rt.rt-ctrl-addr 0) (ge-u32 idx rt.rt-worker-count) then -1
   else raw-load-i64 (wrapping-add-i64 (boot-slot-addr rt.rt-ctrl-addr idx) slot-off-result)
@@ -1754,8 +1757,8 @@ runtime-worker-result rt cid =
 -- | Read the published `WorkerMetrics` summary of worker `cid` from its
 -- `WorkerBootSlot` after `runtime-join-all`.
 #[no-alloc]
-runtime-worker-slot-metrics: RuntimeHandle -> CoreId -> [MVar] WorkerMetrics
-runtime-worker-slot-metrics rt cid =
+worker-slot-metrics: Handle -> CoreId -> [MVar] WorkerMetrics
+worker-slot-metrics rt cid =
   let idx = u16-to-u32 cid.core-id-raw in
   if rt-either (eq-i64 rt.rt-ctrl-addr 0) (ge-u32 idx rt.rt-worker-count) then worker-metrics-zero ()
   else
@@ -1775,32 +1778,32 @@ runtime-worker-slot-metrics rt cid =
 
 -- | Read the steady-state thread heap allocation count published by worker `cid`.
 #[no-alloc]
-runtime-worker-slot-allocs: RuntimeHandle -> CoreId -> [MVar] U64
-runtime-worker-slot-allocs rt cid =
+worker-slot-allocs: Handle -> CoreId -> [MVar] U64
+worker-slot-allocs rt cid =
   let idx = u16-to-u32 cid.core-id-raw in
   if rt-either (eq-i64 rt.rt-ctrl-addr 0) (ge-u32 idx rt.rt-worker-count) then 0
   else raw-load-u64 (wrapping-add-i64 (boot-slot-addr rt.rt-ctrl-addr idx) slot-off-allocs)
 
 -- | Read the steady-state thread atomic RC count published by worker `cid`.
 #[no-alloc]
-runtime-worker-slot-atomic-rcs: RuntimeHandle -> CoreId -> [MVar] U64
-runtime-worker-slot-atomic-rcs rt cid =
+worker-slot-atomic-rcs: Handle -> CoreId -> [MVar] U64
+worker-slot-atomic-rcs rt cid =
   let idx = u16-to-u32 cid.core-id-raw in
   if rt-either (eq-i64 rt.rt-ctrl-addr 0) (ge-u32 idx rt.rt-worker-count) then 0
   else raw-load-u64 (wrapping-add-i64 (boot-slot-addr rt.rt-ctrl-addr idx) slot-off-atomic-rcs)
 
 -- | Read the user-defined output word published by worker `cid`.
 #[no-alloc]
-runtime-worker-slot-user-out: RuntimeHandle -> CoreId -> [MVar] I64
-runtime-worker-slot-user-out rt cid =
+worker-slot-user-out: Handle -> CoreId -> [MVar] I64
+worker-slot-user-out rt cid =
   let idx = u16-to-u32 cid.core-id-raw in
   if rt-either (eq-i64 rt.rt-ctrl-addr 0) (ge-u32 idx rt.rt-worker-count) then 0
   else raw-load-i64 (wrapping-add-i64 (boot-slot-addr rt.rt-ctrl-addr idx) slot-off-user-out)
 
 -- | Unmap the shared `CoreMesh` and `RuntimeControl` DMA slabs owned by `rt`
 -- after all workers have been joined via `runtime-join-all`. Idempotent.
-runtime-destroy: RuntimeHandle -> [IO, MVar] IoError
-runtime-destroy rt =
+destroy: Handle -> [IO, MVar] IoError
+destroy rt =
   let ctrl = rt.rt-ctrl-addr in
   case eq-i64 ctrl 0 of
     True -> IoOk
@@ -1821,32 +1824,32 @@ runtime-destroy rt =
 -- | Read this worker's `CoreId` from its `WorkerBootSlot` address.
 #[inline(always)]
 #[no-alloc]
-runtime-boot-core-id: I64 -> [MVar] CoreId
-runtime-boot-core-id slot-addr =
+boot-core-id: I64 -> [MVar] CoreId
+boot-core-id slot-addr =
   core-id (wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 slot-addr slot-off-core)))
 
 -- | Read the coordinator's `cfg-user-ctx` word from this worker's `WorkerBootSlot`.
 #[inline(always)]
 #[no-alloc]
-runtime-boot-user-ctx: I64 -> [MVar] I64
-runtime-boot-user-ctx slot-addr = do
+boot-user-ctx: I64 -> [MVar] I64
+boot-user-ctx slot-addr = do
   ctrl <- raw-load-i64 (wrapping-add-i64 slot-addr slot-off-ctrl)
   if eq-i64 ctrl 0 then 0 else raw-load-i64 (wrapping-add-i64 ctrl ctrl-off-user-ctx)
 
 -- | Initialize a share-nothing `WorkerState` inside a spawned pinned OS
 -- worker thread from its `slot-addr` argument and initial monotonic time
 -- `start-now-ms`.
-runtime-boot-init: I64 -> U64 -> [IO, MVar] Option WorkerState
-runtime-boot-init slot-addr start-now-ms =
+boot-init: I64 -> U64 -> [IO, MVar] Option WorkerState
+boot-init slot-addr start-now-ms =
   case eq-i64 slot-addr 0 of
     True -> None
     False -> do
-      _ <- atomic-fence-acquire
+      _ <- fence-acquire
       ctrl <- raw-load-i64 (wrapping-add-i64 slot-addr slot-off-ctrl)
       case eq-i64 ctrl 0 of
         True -> None
         False -> do
-          cid <- runtime-boot-core-id slot-addr
+          cid <- boot-core-id slot-addr
           wc <- raw-load-u32 (wrapping-add-i64 ctrl ctrl-off-wcount)
           dma-sz <- raw-load-u32 (wrapping-add-i64 ctrl ctrl-off-dma-sz)
           dma-cnt <- raw-load-u32 (wrapping-add-i64 ctrl ctrl-off-dma-cnt)
@@ -1870,43 +1873,43 @@ runtime-boot-init slot-addr start-now-ms =
 -- | Atomically publish that this pinned worker has initialized its
 -- per-core resources and entered steady state. Zero heap allocation.
 #[no-alloc]
-runtime-boot-mark-ready: I64 -> [MVar] Unit
-runtime-boot-mark-ready slot-addr =
+boot-mark-ready: I64 -> [MVar] Unit
+boot-mark-ready slot-addr =
   case eq-i64 slot-addr 0 of
     True -> ()
     False -> do
       ctrl <- raw-load-i64 (wrapping-add-i64 slot-addr slot-off-ctrl)
-      _ <- atomic-store-release-i64 (wrapping-add-i64 slot-addr slot-off-ready) 1
+      _ <- store-release-i64 (wrapping-add-i64 slot-addr slot-off-ready) 1
       case eq-i64 ctrl 0 of
         True -> ()
         False -> do
-          _ <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 ctrl ctrl-off-ready) 1
+          _ <- fetch-add-acqrel-i64 (wrapping-add-i64 ctrl ctrl-off-ready) 1
           ()
 
 -- | Publish this worker's final `WorkerMetrics`, allocation telemetry, and
 -- `user-out` word into its `WorkerBootSlot` and increment the runtime's
 -- atomic `done-count`. Zero heap allocation (`#[no-alloc]`).
 #[no-alloc]
-runtime-boot-publish-and-done: I64 -> WorkerState -> U64 -> U64 -> I64 -> [MVar] Unit
-runtime-boot-publish-and-done slot-addr ws allocs atomic-rcs user-out =
+boot-publish-and-done: I64 -> WorkerState -> U64 -> U64 -> I64 -> [MVar] Unit
+boot-publish-and-done slot-addr ws allocs atomic-rcs user-out =
   case eq-i64 slot-addr 0 of
     True -> ()
     False -> do
       m <- worker-metrics-read ws
-      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-ticks) m.metric-ticks
-      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-msgs-drained) m.metric-msgs-drained
-      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-msgs-sent) m.metric-msgs-sent
-      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-cqes) m.metric-cqes-reaped
-      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-timers) m.metric-timers-fired
-      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-arena-resets) m.metric-arena-resets
+      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-ticks) m.ticks
+      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-msgs-drained) m.msgs-drained
+      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-msgs-sent) m.msgs-sent
+      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-cqes) m.cqes-reaped
+      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-timers) m.timers-fired
+      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-arena-resets) m.arena-resets
       _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-allocs) allocs
       _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-atomic-rcs) atomic-rcs
       _ <- raw-store-i64 (wrapping-add-i64 slot-addr slot-off-user-out) user-out
-      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-flushes) m.metric-flushes
-      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-date-refreshes) m.metric-date-refreshes
+      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-flushes) m.flushes
+      _ <- raw-store-u64 (wrapping-add-i64 slot-addr slot-off-date-refreshes) m.date-refreshes
       ctrl <- raw-load-i64 (wrapping-add-i64 slot-addr slot-off-ctrl)
       case eq-i64 ctrl 0 of
         True -> ()
         False -> do
-          _ <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 ctrl ctrl-off-done) 1
+          _ <- fetch-add-acqrel-i64 (wrapping-add-i64 ctrl ctrl-off-done) 1
           ()

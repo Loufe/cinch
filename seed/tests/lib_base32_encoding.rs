@@ -214,7 +214,7 @@ fn base32_small_stream_reads_release_buffers_and_preserve_every_byte() {
 /// An early CR/LF sends a large fixed-text suffix through bounded scalar collection and decoding.
 #[test]
 fn base32_wrapped_fixed_text_decoding_uses_bounded_stack() {
-    run("let raw = corpus 65536 False in let encoded = base32-encode Base32Standard raw in case base32-decode Base32Standard (string-concat \"\\r\\n\" encoded) of Ok out -> same out raw; Err error -> False");
+    run("let raw = corpus 65536 False in let encoded = base32/encode base32/Standard raw in case base32/decode base32/Standard (string/concat \"\\r\\n\" encoded) of Ok out -> same out raw; Err error -> False");
 }
 
 /// Optimized private table loads retain temporary configurations and input owners through the final use.

@@ -7,30 +7,32 @@
 -- base-36, deltas that overflow 32 bits and code points beyond U+10FFFF. Case folding and the other
 -- IDNA mapping steps are not applied.
 
+import data/bool as bool
+import data/string as string
 import data/bytes
 import data/list
 import data/nat
-import data/result
-import data/string
+import data/result hiding (map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 
-export PunycodeError, PunycodeOverflow, PunycodeBadDigit, PunycodeBadInput, punycode-error-message
-export punycode-encode, punycode-decode, punycode-to-ascii
+export Error, Overflow, BadDigit, BadInput, error-message
+export encode, decode, to-ascii
 
 -- | Why a label could not be converted.
-data PunycodeError
+data Error
   -- | A delta does not fit in 32 bits.
-  | PunycodeOverflow: PunycodeError
+  | Overflow: Error
   -- | An encoded label holds a character that is not a base-36 digit.
-  | PunycodeBadDigit: PunycodeError
+  | BadDigit: Error
   -- | The text is not valid UTF-8, or decodes to a code point beyond U+10FFFF.
-  | PunycodeBadInput: PunycodeError
+  | BadInput: Error
 
 -- | A readable description of an error.
-punycode-error-message: PunycodeError -> String
-punycode-error-message e = case e of
-  PunycodeOverflow -> "punycode: delta overflow"
-  PunycodeBadDigit -> "punycode: invalid digit"
-  PunycodeBadInput -> "punycode: invalid input"
+error-message: Error -> String
+error-message e = case e of
+  Overflow -> "punycode: delta overflow"
+  BadDigit -> "punycode: invalid digit"
+  BadInput -> "punycode: invalid input"
 
 -- | The largest 32-bit signed value; deltas past it overflow.
 max-int: Nat
@@ -39,13 +41,13 @@ max-int = 2147483647
 -- | The bias after an insertion (RFC 3492 section 6.1).
 adapt: Nat -> Nat -> Bool -> Nat
 adapt delta points first =
-  let d0 = if first then nat-div delta 700 else nat-div delta 2 in
+  let d0 = if first then div delta 700 else div delta 2 in
   let d = d0 + div0 d0 points in
   adapt-loop d 0
 
 -- | Divide the delta down while it exceeds the threshold.
 adapt-loop: Nat -> Nat -> Nat
-adapt-loop d k = if d > 455 then adapt-loop (nat-div d 35) (k + 36) else k + div0 (36 * d) (d + 38)
+adapt-loop d k = if d > 455 then adapt-loop (div d 35) (k + 36) else k + div0 (36 * d) (d + 38)
 
 -- | The threshold for digit position k.
 threshold: Nat -> Nat -> Nat
@@ -66,15 +68,15 @@ char-digit c =
 -- | The code points of UTF-8 text, or None when it is malformed.
 code-points: Bytes -> Nat -> List Nat -> Option (List Nat)
 code-points b i acc =
-  if i >= bytes-len b then Some (reverse acc)
+  if i >= len b then Some (reverse acc)
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c < 128 then code-points b (i + 1) (Cons c acc)
-    else if c >= 194 && c < 224 && i + 1 < bytes-len b && cont (at b (i + 1)) then code-points b (i + 2) (Cons (64 * minus c 192 + low6 (at b (i + 1))) acc)
-    else if c >= 224 && c < 240 && i + 2 < bytes-len b && cont (at b (i + 1)) && cont (at b (i + 2)) then
+    else if c >= 194 && c < 224 && i + 1 < len b && cont (at b (i + 1)) then code-points b (i + 2) (Cons (64 * minus c 192 + low6 (at b (i + 1))) acc)
+    else if c >= 224 && c < 240 && i + 2 < len b && cont (at b (i + 1)) && cont (at b (i + 2)) then
       (let v = 4096 * minus c 224 + 64 * low6 (at b (i + 1)) + low6 (at b (i + 2)) in
       if v < 2048 || (v >= 55296 && v < 57344) then None else code-points b (i + 3) (Cons v acc))
-    else if c >= 240 && c < 245 && i + 3 < bytes-len b && cont (at b (i + 1)) && cont (at b (i + 2)) && cont (at b (i + 3)) then
+    else if c >= 240 && c < 245 && i + 3 < len b && cont (at b (i + 1)) && cont (at b (i + 2)) && cont (at b (i + 3)) then
       (let v = 262144 * minus c 240 + 4096 * low6 (at b (i + 1)) + 64 * low6 (at b (i + 2)) + low6 (at b (i + 3)) in
       if v < 65536 || v > 1114111 then None else code-points b (i + 4) (Cons v acc))
     else None
@@ -89,15 +91,15 @@ low6 c = minus c 128
 
 -- | The byte at an offset, zero outside the buffer.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | Division that answers zero for a zero divisor.
 div0: Nat -> Nat -> Nat
-div0 a b = if b > 0 then nat-div a b else 0
+div0 a b = if b > 0 then div a b else 0
 
 -- | Remainder that answers zero for a zero divisor.
 rem0: Nat -> Nat -> Nat
-rem0 a b = if b > 0 then nat-rem a b else 0
+rem0 a b = if b > 0 then rem a b else 0
 
 -- | Saturating subtraction.
 minus: Nat -> Nat -> Nat
@@ -105,14 +107,14 @@ minus a b = if b <= a then a - b else 0
 
 -- | Code points as UTF-8 text.
 utf8: List Nat -> String
-utf8 points = case string-from-bytes (utf8-bytes points) of
+utf8 points = case from-bytes (utf8-bytes points) of
   Some s -> s
   None -> ""
 
 -- | Code points as UTF-8 bytes.
 utf8-bytes: List Nat -> Bytes
 utf8-bytes points =
-  let out = bytes-new (utf8-size points 0) in
+  let out = new (utf8-size points 0) in
   let filled = utf8-into out 0 points in
   out
 
@@ -128,23 +130,23 @@ utf8-into out o points = case points of
   Nil -> ()
   Cons c rest ->
     if c < 128 then (let a = put out o c in utf8-into out (o + 1) rest)
-    else if c < 2048 then (let a = put out o (192 + nat-div c 64) in let b = put out (o + 1) (128 + nat-rem c 64) in utf8-into out (o + 2) rest)
-    else if c < 65536 then (let a = put out o (224 + nat-div c 4096) in let b = put out (o + 1) (128 + nat-rem (nat-div c 64) 64) in let d = put out (o + 2) (128 + nat-rem c 64) in utf8-into out (o + 3) rest)
-    else (let a = put out o (240 + nat-div c 262144) in let b = put out (o + 1) (128 + nat-rem (nat-div c 4096) 64) in let d = put out (o + 2) (128 + nat-rem (nat-div c 64) 64) in let e = put out (o + 3) (128 + nat-rem c 64) in utf8-into out (o + 4) rest)
+    else if c < 2048 then (let a = put out o (192 + div c 64) in let b = put out (o + 1) (128 + rem c 64) in utf8-into out (o + 2) rest)
+    else if c < 65536 then (let a = put out o (224 + div c 4096) in let b = put out (o + 1) (128 + rem (div c 64) 64) in let d = put out (o + 2) (128 + rem c 64) in utf8-into out (o + 3) rest)
+    else (let a = put out o (240 + div c 262144) in let b = put out (o + 1) (128 + rem (div c 4096) 64) in let d = put out (o + 2) (128 + rem (div c 64) 64) in let e = put out (o + 3) (128 + rem c 64) in utf8-into out (o + 4) rest)
 
 -- | Store a byte when it fits.
 put: Bytes -> Nat -> Nat -> Unit
-put b i v = if i < bytes-len b && v < 256 then bytes-set b i v else ()
+put b i v = if i < len b && v < 256 then set b i v else ()
 
 -- | Encode a label (without the "xn--" prefix).
-punycode-encode: String -> Result PunycodeError String
-punycode-encode label = case code-points (string-to-bytes label) 0 Nil of
-  None -> Err PunycodeBadInput
+encode: String -> Result Error String
+encode label = case code-points (to-bytes label) 0 Nil of
+  None -> Err BadInput
   Some points ->
     let basic = filter-basic points Nil in
-    let b = list-length basic in
+    let b = length-nat basic in
     let start = if b > 0 then append-one basic 45 else basic in
-    (case encode-rounds points (minus (list-length points) b) 128 0 72 b b (reverse start) of
+    (case encode-rounds points (minus (length-nat points) b) 128 0 72 b b (reverse start) of
       Err e -> Err e
       Ok out -> Ok (utf8 (reverse out)))
 
@@ -161,13 +163,13 @@ append-one l x = reverse (Cons x (reverse l))
 -- | Insert the remaining code points: n is the next code point to insert, delta the running delta, h how
 -- many are handled and b how many were basic; output is reversed.
 #[diverges]
-encode-rounds: List Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> List Nat -> Result PunycodeError (List Nat)
+encode-rounds: List Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> List Nat -> Result Error (List Nat)
 encode-rounds points remaining n delta bias h b out =
   if remaining == 0 then Ok out
   else
     let m = smallest-at-least points n 1114112 in
     let d = delta + minus m n * (h + 1) in
-    if d > max-int then Err PunycodeOverflow
+    if d > max-int then Err Overflow
     else case encode-pass points m d bias h b out remaining of
       Err e -> Err e
       Ok state -> (case state of
@@ -181,11 +183,11 @@ smallest-at-least points n best = case points of
 
 -- | One pass over the label for code point n: count smaller code points into the delta and emit the delta at
 -- every occurrence of n. Returns (delta, bias, handled, output, remaining).
-encode-pass: List Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> List Nat -> Nat -> Result PunycodeError (Nat, Nat, Nat, List Nat, Nat)
+encode-pass: List Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> List Nat -> Nat -> Result Error (Nat, Nat, Nat, List Nat, Nat)
 encode-pass points n delta bias h b out remaining = case points of
   Nil -> Ok (delta, bias, h, out, remaining)
   Cons c rest ->
-    if c < n then (if delta + 1 > max-int then Err PunycodeOverflow else encode-pass rest n (delta + 1) bias h b out remaining)
+    if c < n then (if delta + 1 > max-int then Err Overflow else encode-pass rest n (delta + 1) bias h b out remaining)
     else if c > n then encode-pass rest n delta bias h b out remaining
     else
       let digits = encode-digits delta 36 bias out in
@@ -200,9 +202,9 @@ encode-digits q k bias out =
   else encode-digits (div0 (minus q t) (minus 36 t)) (k + 36) bias (Cons (digit-char (t + rem0 (minus q t) (minus 36 t))) out)
 
 -- | Decode a label (without the "xn--" prefix).
-punycode-decode: String -> Result PunycodeError String
-punycode-decode label =
-  let b = string-to-bytes label in
+decode: String -> Result Error String
+decode label =
+  let b = to-bytes label in
   let split = last-hyphen b 0 None in
   let basic-end = (case split of
     Some i -> i
@@ -210,14 +212,14 @@ punycode-decode label =
   let start = (case split of
     Some i -> i + 1
     None -> 0) in
-  if not (all-basic b 0 basic-end) then Err PunycodeBadInput
+  if bool/not (all-basic b 0 basic-end) then Err BadInput
   else case decode-from b start (prefix-points b 0 basic-end Nil) 128 0 72 of
     Err e -> Err e
     Ok points -> Ok (utf8 points)
 
 -- | The last hyphen's index.
 last-hyphen: Bytes -> Nat -> Option Nat -> Option Nat
-last-hyphen b i found = if i >= bytes-len b then found else last-hyphen b (i + 1) (if bytes-get b i == 45 then Some i else found)
+last-hyphen b i found = if i >= len b then found else last-hyphen b (i + 1) (if get b i == 45 then Some i else found)
 
 -- | Whether bytes before end are ASCII.
 all-basic: Bytes -> Nat -> Nat -> Bool
@@ -229,34 +231,34 @@ prefix-points b i end acc = if i >= end then reverse acc else prefix-points b (i
 
 -- | Decode insertions from position pos into the code points so far.
 #[diverges]
-decode-from: Bytes -> Nat -> List Nat -> Nat -> Nat -> Nat -> Result PunycodeError (List Nat)
+decode-from: Bytes -> Nat -> List Nat -> Nat -> Nat -> Nat -> Result Error (List Nat)
 decode-from b pos points n i bias =
-  if pos >= bytes-len b then Ok points
+  if pos >= len b then Ok points
   else case decode-delta b pos i 1 36 bias of
     Err e -> Err e
     Ok got -> (case got of
       (pos2, i2) ->
-        let size = list-length points + 1 in
+        let size = length-nat points + 1 in
         let n2 = n + div0 i2 size in
         let i3 = rem0 i2 size in
-        if n2 > 1114111 then Err PunycodeBadInput
+        if n2 > 1114111 then Err BadInput
         else decode-from b pos2 (insert-at points i3 n2) n2 (i3 + 1) (adapt (minus i2 i) size (i == 0)))
 
 -- | One variable-length delta from pos added to i with weight w at digit position k. Returns the next position
 -- and the new i.
-decode-delta: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Result PunycodeError (Nat, Nat)
+decode-delta: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Result Error (Nat, Nat)
 decode-delta b pos i w k bias =
-  if pos >= bytes-len b then Err PunycodeBadInput
+  if pos >= len b then Err BadInput
   else
     let digit = char-digit (at b pos) in
-    if digit >= 36 then Err PunycodeBadDigit
+    if digit >= 36 then Err BadDigit
     else
       let i2 = i + digit * w in
-      if i2 > max-int then Err PunycodeOverflow
+      if i2 > max-int then Err Overflow
       else
         let t = threshold k bias in
         if digit < t then Ok (pos + 1, i2)
-        else if w * minus 36 t > max-int then Err PunycodeOverflow
+        else if w * minus 36 t > max-int then Err Overflow
         else decode-delta b (pos + 1) i2 (w * minus 36 t) (k + 36) bias
 
 -- | Insert a value at an index.
@@ -266,35 +268,35 @@ insert-at l i v = if i == 0 then Cons v l else case l of
   Cons x rest -> Cons x (insert-at rest (minus i 1) v)
 
 -- | A host name with every non-ASCII label encoded as "xn--" and its Punycode.
-punycode-to-ascii: String -> Result PunycodeError String
-punycode-to-ascii host =
-  let b = string-to-bytes host in
-  if all-basic b 0 (bytes-len b) then Ok host
+to-ascii: String -> Result Error String
+to-ascii host =
+  let b = to-bytes host in
+  if all-basic b 0 (len b) then Ok host
   else labels b 0 0 ""
 
 -- | Labels from start (scanning at i), joined onto the output so far.
 #[diverges]
-labels: Bytes -> Nat -> Nat -> String -> Result PunycodeError String
+labels: Bytes -> Nat -> Nat -> String -> Result Error String
 labels b start i acc =
-  if i >= bytes-len b || at b i == 46 then
+  if i >= len b || at b i == 46 then
     (case convert-label (slice b start (minus i start)) of
       Err e -> Err e
       Ok label ->
-        let joined = if start == 0 then label else string-concat acc (string-concat "." label) in
-        if i >= bytes-len b then Ok joined else labels b (i + 1) (i + 1) joined)
+        let joined = if start == 0 then label else string/concat acc (string/concat "." label) in
+        if i >= len b then Ok joined else labels b (i + 1) (i + 1) joined)
   else labels b start (i + 1) acc
 
 -- | One label: unchanged when ASCII, otherwise "xn--" and its encoding.
-convert-label: Bytes -> Result PunycodeError String
+convert-label: Bytes -> Result Error String
 convert-label label =
-  let text = (case string-from-bytes label of
+  let text = (case from-bytes label of
     Some s -> s
     None -> "") in
-  if all-basic label 0 (bytes-len label) then Ok text
-  else case punycode-encode text of
-    Ok e -> Ok (string-concat "xn--" e)
+  if all-basic label 0 (len label) then Ok text
+  else case encode text of
+    Ok e -> Ok (string/concat "xn--" e)
     Err e -> Err e
 
 -- | n bytes from an offset, copied.
 slice: Bytes -> Nat -> Nat -> Bytes
-slice b o n = let out = bytes-new n in let c = (if o + n <= bytes-len b then bytes-copy-range out b 0 o n else ()) in out
+slice b o n = let out = new n in let c = (if o + n <= len b then copy-range out b 0 o n else ()) in out

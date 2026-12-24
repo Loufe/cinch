@@ -230,7 +230,7 @@ fn in_machine_mutated_guard_is_rejected() {
     expect_err(
         "in-machine mutated guard",
         common::cinch_corpus::source("machine_clauses", "in_machine_mutated_guard_is_rejected"),
-        &["temporal safety violation", "pool-capacity", "falsified at State"],
+        &["temporal safety violation", "capacity", "falsified at State"],
     );
 }
 

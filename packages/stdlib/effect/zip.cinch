@@ -7,32 +7,35 @@ import data/bool
 import data/bytes
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
-import effect/stream
-import effect/stream/section
-import text/zip
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
+import effect/stream (ByteWriter, StreamError, InvalidCount, write-all)
+import effect/stream/section (ByteReaderAt, stream-read-at)
+import text/zip (
+  Entry, File, Error, NotFound, BadEntry, Truncated, error-message, entry-method, entry-crc32,
+  entry-compressed-size, entry-size, entry-local-offset, encode-entry, encode-end-record,
+  parse-directory, decompress-payload)
 
-export ZipStreamError, ZipStreamIo, ZipStreamFormat, ZipStreamClosed, zip-stream-error-message
-export ZipStreamWriter (..), zip-stream-writer, zip-stream-writer-sink, zip-stream-set-comment, zip-stream-write-file, zip-stream-close
-export ZipStreamReader (..), zip-stream-open, zip-stream-entries, zip-stream-comment, zip-stream-open-entry
+export StreamError, ZipStreamIo, ZipStreamFormat, ZipStreamClosed, stream-error-message
+export StreamWriter (..), stream-writer, stream-writer-sink, stream-set-comment, stream-write-file, stream-close
+export StreamReader (..), stream-open, stream-entries, stream-comment, stream-open-entry
 
 -- | Errors produced by streaming zip reading or writing.
-data ZipStreamError
+data StreamError
   -- | Underlying stream or positional reader failed.
-  | ZipStreamIo: StreamError -> ZipStreamError
+  | ZipStreamIo: stream/StreamError -> StreamError
   -- | Zip format, CRC, or decompression failure.
-  | ZipStreamFormat: ZipError -> ZipStreamError
+  | ZipStreamFormat: Error -> StreamError
   -- | Attempted to write to a closed `ZipStreamWriter`.
-  | ZipStreamClosed: ZipStreamError
+  | ZipStreamClosed: StreamError
 
 -- | Render a streaming zip error as text.
-zip-stream-error-message: ZipStreamError -> String
-zip-stream-error-message err = case err of
+stream-error-message: StreamError -> String
+stream-error-message err = case err of
   ZipStreamIo _ -> "zip stream: I/O error"
-  ZipStreamFormat ze -> zip-error-message ze
+  ZipStreamFormat ze -> error-message ze
   ZipStreamClosed -> "zip stream: writer already closed"
 
 -- ---------------------------------------------------------------------
@@ -40,71 +43,71 @@ zip-stream-error-message err = case err of
 -- ---------------------------------------------------------------------
 
 -- | Streaming zip writer holding only the sink, current byte offset, reversed central-directory records, comment, and closed flag.
-data ZipStreamWriter
+data StreamWriter
   -- | Destination sink, bytes written so far, reversed central directory records, archive comment, and closed flag.
-  | ZipStreamWriter: ByteWriter -> Nat -> List Bytes -> Bytes -> Bool -> ZipStreamWriter
+  | StreamWriter: ByteWriter -> Nat -> List Bytes -> Bytes -> Bool -> StreamWriter
 
 -- | Create a streaming zip writer targeting `writer`.
-zip-stream-writer: ByteWriter -> ZipStreamWriter
-zip-stream-writer writer = ZipStreamWriter writer 0 Nil (bytes-new 0) False
+stream-writer: ByteWriter -> StreamWriter
+stream-writer writer = StreamWriter writer 0 Nil (new 0) False
 
 -- | Recover the underlying `ByteWriter` from a `ZipStreamWriter`.
-zip-stream-writer-sink: ZipStreamWriter -> ByteWriter
-zip-stream-writer-sink zw = case zw of ZipStreamWriter w _ _ _ _ -> w
+stream-writer-sink: StreamWriter -> ByteWriter
+stream-writer-sink zw = case zw of StreamWriter w _ _ _ _ -> w
 
 -- | Set the archive-level comment written in the EOCD record on close.
-zip-stream-set-comment: ZipStreamWriter -> Bytes -> ZipStreamWriter
-zip-stream-set-comment zw comment = case zw of
-  ZipStreamWriter w off dir _ closed -> ZipStreamWriter w off dir comment closed
+stream-set-comment: StreamWriter -> Bytes -> StreamWriter
+stream-set-comment zw comment = case zw of
+  StreamWriter w off dir _ closed -> StreamWriter w off dir comment closed
 
 -- | Encode one `ZipFile` and stream its local header, payload, and data descriptor immediately to the `ByteWriter`.
-zip-stream-write-file: ZipStreamWriter -> ZipFile -> [IO] (Result ZipStreamError Unit, ZipStreamWriter)
-zip-stream-write-file zw file = case zw of
-  ZipStreamWriter w off dir comment closed ->
+stream-write-file: StreamWriter -> File -> [IO] (Result StreamError Unit, StreamWriter)
+stream-write-file zw file = case zw of
+  StreamWriter w off dir comment closed ->
     if closed then (Err ZipStreamClosed, zw)
-    else case zip-encode-entry file off of
+    else case encode-entry file off of
       Err ze -> (Err (ZipStreamFormat ze), zw)
       Ok (local-bytes, central-rec) ->
-        case stream-write-all w local-bytes of
-          (Err se, w1) -> (Err (ZipStreamIo se), ZipStreamWriter w1 off dir comment False)
-          (Ok _, w1) -> (Ok (), ZipStreamWriter w1 (off + bytes-len local-bytes) (Cons central-rec dir) comment False)
+        case write-all w local-bytes of
+          (Err se, w1) -> (Err (ZipStreamIo se), StreamWriter w1 off dir comment False)
+          (Ok _, w1) -> (Ok (), StreamWriter w1 (off + len local-bytes) (Cons central-rec dir) comment False)
 
 -- | Write the central directory and EOCD/Zip64 trailer records to finish the zip archive.
-zip-stream-close: ZipStreamWriter -> [IO] (Result ZipStreamError Unit, ZipStreamWriter)
-zip-stream-close zw = case zw of
-  ZipStreamWriter w off dir comment closed ->
+stream-close: StreamWriter -> [IO] (Result StreamError Unit, StreamWriter)
+stream-close zw = case zw of
+  StreamWriter w off dir comment closed ->
     if closed then (Ok (), zw)
     else
       let central = concat-list (reverse dir) in
-      let eocd = zip-encode-end-record (list-length dir) (bytes-len central) off comment in
-      case stream-write-all w central of
-        (Err se, w1) -> (Err (ZipStreamIo se), ZipStreamWriter w1 off dir comment False)
-        (Ok _, w1) -> case stream-write-all w1 eocd of
-          (Err se, w2) -> (Err (ZipStreamIo se), ZipStreamWriter w2 (off + bytes-len central) dir comment False)
-          (Ok _, w2) -> (Ok (), ZipStreamWriter w2 (off + bytes-len central + bytes-len eocd) Nil comment True)
+      let eocd = encode-end-record (length-nat dir) (len central) off comment in
+      case write-all w central of
+        (Err se, w1) -> (Err (ZipStreamIo se), StreamWriter w1 off dir comment False)
+        (Ok _, w1) -> case write-all w1 eocd of
+          (Err se, w2) -> (Err (ZipStreamIo se), StreamWriter w2 (off + len central) dir comment False)
+          (Ok _, w2) -> (Ok (), StreamWriter w2 (off + len central + len eocd) Nil comment True)
 
 -- ---------------------------------------------------------------------
 -- Random-access Zip Reader (over ByteReaderAt r).
 -- ---------------------------------------------------------------------
 
 -- | Random-access zip reader holding the positional source, archive size, parsed central directory entries, and archive comment.
-data ZipStreamReader
+data StreamReader
   -- | Positional reader, total size in bytes, entries in directory order, and archive comment.
-  | ZipStreamReader: ByteReaderAt -> Nat -> List ZipEntry -> Bytes -> ZipStreamReader
+  | StreamReader: ByteReaderAt -> Nat -> List Entry -> Bytes -> StreamReader
 
 -- | Entries in central directory order.
-zip-stream-entries: ZipStreamReader -> List ZipEntry
-zip-stream-entries zr = case zr of ZipStreamReader _ _ es _ -> es
+stream-entries: StreamReader -> List Entry
+stream-entries zr = case zr of StreamReader _ _ es _ -> es
 
 -- | Archive-level comment.
-zip-stream-comment: ZipStreamReader -> Bytes
-zip-stream-comment zr = case zr of ZipStreamReader _ _ _ c -> c
+stream-comment: StreamReader -> Bytes
+stream-comment zr = case zr of StreamReader _ _ _ c -> c
 
 -- | Little-endian unsigned integer readers over `Bytes`.
 u16-at: Bytes -> Nat -> Nat
 u16-at b i =
-  let lo = if i < bytes-len b then bytes-get b i else 0 in
-  let hi = if i + 1 < bytes-len b then bytes-get b (i + 1) else 0 in
+  let lo = if i < len b then get b i else 0 in
+  let hi = if i + 1 < len b then get b (i + 1) else 0 in
   lo + 256 * hi
 
 -- | Little-endian 32-bit unsigned integer at offset `i`.
@@ -118,59 +121,59 @@ u64-at b i = u32-at b i + 4294967296 * u32-at b (i + 4)
 -- | Slice a byte buffer `[start, stop)`.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes b start stop =
-  if start < stop && stop <= bytes-len b then
+  if start < stop && stop <= len b then
     let n = stop - start in
-    let out = bytes-new n in
-    let done = bytes-copy-range out b 0 start n in
+    let out = new n in
+    let done = copy-range out b 0 start n in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Read exactly `count` bytes from `source` at `offset` (retrying short positional reads).
-read-at-exact: ByteReaderAt -> Nat -> Nat -> [IO] Result ZipStreamError Bytes
+read-at-exact: ByteReaderAt -> Nat -> Nat -> [IO] Result StreamError Bytes
 read-at-exact source offset count = read-at-loop source offset count Nil
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
 -- | Positional read loop accumulating chunks until `rem == 0`.
-read-at-loop: ByteReaderAt -> Nat -> Nat -> List Bytes -> [IO] Result ZipStreamError Bytes
+read-at-loop: ByteReaderAt -> Nat -> Nat -> List Bytes -> [IO] Result StreamError Bytes
 read-at-loop source offset rem acc =
   if rem == 0 then Ok (concat-list (reverse acc))
   else case stream-read-at source (nat-to-u64-clamped offset) (nat-to-u64-clamped rem) of
     Err se -> Err (ZipStreamIo se)
     Ok chunk ->
-      let got = bytes-len chunk in
-      if got == 0 then Err (ZipStreamFormat (ZipTruncated offset))
-      else if got > rem then Err (ZipStreamIo (StreamInvalidCount (nat-to-u64-clamped rem) (nat-to-u64-clamped got)))
+      let got = len chunk in
+      if got == 0 then Err (ZipStreamFormat (Truncated offset))
+      else if got > rem then Err (ZipStreamIo (InvalidCount (nat-to-u64-clamped rem) (nat-to-u64-clamped got)))
       else read-at-loop source (offset + got) (rem - got) (Cons chunk acc)
 
 -- | Scan backwards in `tail` for the EOCD signature `0x06054b50` matching comment length.
 find-eocd: Bytes -> Nat -> Option Nat
 find-eocd tail i =
-  if i + 22 <= bytes-len tail && u32-at tail i == 101010256 && i + 22 + u16-at tail (i + 20) == bytes-len tail then Some i
+  if i + 22 <= len tail && u32-at tail i == 101010256 && i + 22 + u16-at tail (i + 20) == len tail then Some i
   else if i == 0 then None
   else find-eocd tail (i - 1)
 
 -- | Open a zip archive over a positional `ByteReaderAt` of known `total-size`, reading only the EOCD and central directory.
-zip-stream-open: ByteReaderAt -> Nat -> [IO] Result ZipStreamError ZipStreamReader
-zip-stream-open source total-size =
-  if total-size < 22 then Err (ZipStreamFormat ZipNotFound)
+stream-open: ByteReaderAt -> Nat -> [IO] Result StreamError StreamReader
+stream-open source total-size =
+  if total-size < 22 then Err (ZipStreamFormat NotFound)
   else
     let window = if total-size < 65557 then total-size else (65557: Nat) in
     let tail-off = if window <= total-size then total-size - window else 0 in
     case read-at-exact source tail-off window of
       Err e -> Err e
       Ok tail ->
-        let start-scan = if bytes-len tail >= 22 then bytes-len tail - 22 else (0: Nat) in
+        let start-scan = if len tail >= 22 then len tail - 22 else (0: Nat) in
         case find-eocd tail start-scan of
-          None -> Err (ZipStreamFormat ZipNotFound)
+          None -> Err (ZipStreamFormat NotFound)
           Some rel-end ->
             let comment-len = u16-at tail (rel-end + 20) in
             let comment = slice-bytes tail (rel-end + 22) (rel-end + 22 + comment-len) in
@@ -183,7 +186,7 @@ zip-stream-open source total-size =
               case read-at-exact source loc64 56 of
                 Err e -> Err e
                 Ok eocd64 ->
-                  if u32-at eocd64 0 /= 101075792 then Err (ZipStreamFormat (ZipBadEntry loc64))
+                  if u32-at eocd64 0 /= 101075792 then Err (ZipStreamFormat (BadEntry loc64))
                   else
                     let cnt = u64-at eocd64 32 in
                     let dsz = u64-at eocd64 40 in
@@ -192,29 +195,29 @@ zip-stream-open source total-size =
             else load-zip-directory source total-size offset32 size32 count32 comment
 
 -- | Read and parse the central directory slice at `(dir-off, dir-size)`.
-load-zip-directory: ByteReaderAt -> Nat -> Nat -> Nat -> Nat -> Bytes -> [IO] Result ZipStreamError ZipStreamReader
+load-zip-directory: ByteReaderAt -> Nat -> Nat -> Nat -> Nat -> Bytes -> [IO] Result StreamError StreamReader
 load-zip-directory source total-size dir-off dir-size count comment =
   case read-at-exact source dir-off dir-size of
     Err e -> Err e
-    Ok dir-bytes -> case zip-parse-directory dir-bytes count of
+    Ok dir-bytes -> case parse-directory dir-bytes count of
       Err ze -> Err (ZipStreamFormat ze)
-      Ok entries -> Ok (ZipStreamReader source total-size entries comment)
+      Ok entries -> Ok (StreamReader source total-size entries comment)
 
 -- | Read, decompress, and verify a single `ZipEntry` on demand using only positional reads for that entry.
-zip-stream-open-entry: ZipStreamReader -> ZipEntry -> [IO] Result ZipStreamError Bytes
-zip-stream-open-entry zr entry = case zr of
-  ZipStreamReader source _ _ _ ->
-    let local = zip-entry-local-offset entry in
+stream-open-entry: StreamReader -> Entry -> [IO] Result StreamError Bytes
+stream-open-entry zr entry = case zr of
+  StreamReader source _ _ _ ->
+    let local = entry-local-offset entry in
     case read-at-exact source local 30 of
       Err e -> Err e
       Ok lhdr ->
-        if u32-at lhdr 0 /= 67324752 then Err (ZipStreamFormat (ZipBadEntry local))
+        if u32-at lhdr 0 /= 67324752 then Err (ZipStreamFormat (BadEntry local))
         else
           let data-off = local + 30 + u16-at lhdr 26 + u16-at lhdr 28 in
-          let comp-sz = zip-entry-compressed-size entry in
+          let comp-sz = entry-compressed-size entry in
           case read-at-exact source data-off comp-sz of
             Err e -> Err e
-            Ok payload -> case zip-decompress-payload payload (zip-entry-method entry) (zip-entry-crc32 entry) (zip-entry-size entry) of
+            Ok payload -> case decompress-payload payload (entry-method entry) (entry-crc32 entry) (entry-size entry) of
               Err ze -> Err (ZipStreamFormat ze)
               Ok contents -> Ok contents
 
@@ -222,19 +225,19 @@ zip-stream-open-entry zr entry = case zr of
 concat-list: List Bytes -> Bytes
 concat-list xs =
   let total = sum-lens xs 0 in
-  let out = bytes-new total in
+  let out = new total in
   let done = copy-list out xs 0 in
   out
 
 -- | Sum lengths of a list of `Bytes`.
 sum-lens: List Bytes -> Nat -> Nat
-sum-lens xs acc = case xs of Nil -> acc; Cons b rest -> sum-lens rest (acc + bytes-len b)
+sum-lens xs acc = case xs of Nil -> acc; Cons b rest -> sum-lens rest (acc + len b)
 
 -- | Copy a list of `Bytes` sequentially into `out`.
 copy-list: Bytes -> List Bytes -> Nat -> Unit
 copy-list out xs pos = case xs of
   Nil -> ()
   Cons b rest ->
-    let n = bytes-len b in
-    let done = if pos + n <= bytes-len out && n > 0 then bytes-copy-range out b pos 0 n else () in
+    let n = len b in
+    let done = if pos + n <= len out && n > 0 then copy-range out b pos 0 n else () in
     copy-list out rest (pos + n)

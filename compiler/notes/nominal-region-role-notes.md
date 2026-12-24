@@ -6,7 +6,7 @@ passed on source revision `97515d7d` in 63.25 seconds. Focused tests and Native
 family gates have not run. No provider, runtime, interface schema or pinned
 revision changes.
 
-The preserved Map producer exported `MutableMap` with `r :: Type` while its
+The preserved Map producer exported `map/Map` with `r :: Type` while its
 closed mutation functions quantified the same parameter as `r :: Region`.
 `nominal_params` previously had no Region role, and nominal headers and private
 resolved contracts both used its default Type classification. Rewriting the

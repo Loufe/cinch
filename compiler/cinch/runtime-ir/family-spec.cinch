@@ -4,13 +4,16 @@
 -- constructors, pattern field extraction, and dictionary slots observe
 -- reduced concrete word classes (`Col ctx a -> I32`, etc.).
 
+import data/hash-map as hash-map
+import data/list as list
+import data/option as option
 import cinch/nominal (GlobalSymbol)
 import text/lex/token (Span)
 import algebra/semigroup
 import category/foldable (any, elem)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import text/scan (string-split-on, string-starts-with)
-import data/string (string-byte-length, string-slice)
+import data/string (byte-length, slice)
 import data/list (drop, take)
 import cinch/soa/table (lookup-or)
 import cinch/promote (PromotedFn, is-promoted-fn-name)
@@ -30,19 +33,19 @@ export family-layout-errors, specialize-family-layout, type-is-closed
 -- Small list and map helpers
 -- ------------------------------------------------------------------
 
-take-n: forall a. Nat -> List a -> List a
+take-n: forall a. Nat -> list/List a -> list/List a
 take-n = take
 
-drop-n: forall a. Nat -> List a -> List a
+drop-n: forall a. Nat -> list/List a -> list/List a
 drop-n = drop
 
-list-any-fn: forall a. (a -> Bool) -> List a -> Bool
+list-any-fn: forall a. (a -> Bool) -> list/List a -> Bool
 list-any-fn = any
 
 map-lookup-bool: String -> HashMap String Bool -> Bool
 map-lookup-bool = lookup-or False
 
-nat-in-list: Nat -> List Nat -> Bool
+nat-in-list: Nat -> list/List Nat -> Bool
 nat-in-list = elem
 
 -- ------------------------------------------------------------------
@@ -156,7 +159,7 @@ quant-kind-mentions: (String -> Bool) -> Quant -> Bool
 quant-kind-mentions pred q = kind-mentions pred (q.kind)
 
 #[diverges]
-quants-mention: (String -> Bool) -> List Quant -> Bool
+quants-mention: (String -> Bool) -> list/List Quant -> Bool
 quants-mention pred qs = any (quant-kind-mentions pred) qs
 
 #[diverges]
@@ -225,7 +228,7 @@ type-mentions pred ty = case ty of
 requirement-mentions: (String -> Bool) -> Requirement -> Bool
 requirement-mentions pred r = case r of Requirement _ ty -> type-mentions pred ty
 
-requirements-mention: (String -> Bool) -> List Requirement -> Bool
+requirements-mention: (String -> Bool) -> list/List Requirement -> Bool
 requirements-mention pred rs = any (requirement-mentions pred) rs
 
 scheme-mentions: (String -> Bool) -> Scheme -> Bool
@@ -237,10 +240,10 @@ scheme-mentions pred sc =
 ctor-mentions-type: (String -> Bool) -> CoreConstructor -> Bool
 ctor-mentions-type pred c = any (type-mentions pred) (core-constructor-fields c)
 
-ctors-mention-type: (String -> Bool) -> List CoreConstructor -> Bool
+ctors-mention-type: (String -> Bool) -> list/List CoreConstructor -> Bool
 ctors-mention-type pred ctors = any (ctor-mentions-type pred) ctors
 
-compute-fam-datas-step: (String -> Bool) -> List CoreData -> HashMap String Bool -> (HashMap String Bool, Bool)
+compute-fam-datas-step: (String -> Bool) -> list/List CoreData -> HashMap String Bool -> (HashMap String Bool, Bool)
 compute-fam-datas-step is-fam datas acc = case datas of
   [] -> (acc, False)
   d : rest ->
@@ -248,21 +251,21 @@ compute-fam-datas-step is-fam datas acc = case datas of
     let (acc1, changed1) = compute-fam-datas-step is-fam rest acc in
     if map-lookup-bool name acc1 then (acc1, changed1)
     else if ctors-mention-type (\n -> is-fam n || map-lookup-bool n acc1) (core-data-constructors d)
-      then (hash-map-insert name True acc1, True)
+      then (hash-map/insert name True acc1, True)
       else (acc1, changed1)
 
 #[diverges]
-compute-fam-datas-loop: Nat -> (String -> Bool) -> List CoreData -> HashMap String Bool -> HashMap String Bool
+compute-fam-datas-loop: Nat -> (String -> Bool) -> list/List CoreData -> HashMap String Bool -> HashMap String Bool
 compute-fam-datas-loop fuel is-fam datas acc =
   if fuel == 0 then acc
   else case compute-fam-datas-step is-fam datas acc of
     (next, True) -> compute-fam-datas-loop (fuel - 1) is-fam datas next
     (next, False) -> next
 
-compute-fam-datas: List TypeFamilyRuleSet -> List CoreData -> HashMap String Bool
+compute-fam-datas: list/List TypeFamilyRuleSet -> list/List CoreData -> HashMap String Bool
 compute-fam-datas families datas =
   let is-fam = (\n -> is-promoted-fn-name n || (case lookup-type-family n families of Some _ -> True; None -> False)) in
-  compute-fam-datas-loop (list-length datas + 1) is-fam datas hash-map-empty
+  compute-fam-datas-loop (length-nat datas + 1) is-fam datas empty
 
 -- ------------------------------------------------------------------
 -- AST dependency scanning for definitions and instances
@@ -271,7 +274,7 @@ compute-fam-datas families datas =
 given-mentions: (String -> Bool) -> CoreGiven -> Bool
 given-mentions pred g = case g of CoreGiven _ _ ty -> type-mentions pred ty
 
-givens-mention: (String -> Bool) -> List CoreGiven -> Bool
+givens-mention: (String -> Bool) -> list/List CoreGiven -> Bool
 givens-mention pred gs = any (given-mentions pred) gs
 
 #[diverges]
@@ -296,7 +299,7 @@ pattern-mentions pred p = case p of
   CPDone _ -> False
 
 #[diverges]
-patterns-mention: (String -> Bool) -> List CorePattern -> Bool
+patterns-mention: (String -> Bool) -> list/List CorePattern -> Bool
 patterns-mention pred ps = any (pattern-mentions pred) ps
 
 #[diverges]
@@ -318,11 +321,11 @@ evidence-mentions ty-pred inst-pred ev = case ev of
   CEArgument _ arg rest -> evidence-mentions ty-pred inst-pred arg || evidence-mentions ty-pred inst-pred rest
   CEArgumentsEnd _ -> False
 
-evidences-mention: (String -> Bool) -> (String -> Bool) -> List CoreEvidence -> Bool
+evidences-mention: (String -> Bool) -> (String -> Bool) -> list/List CoreEvidence -> Bool
 evidences-mention ty-pred inst-pred evs = any (evidence-mentions ty-pred inst-pred) evs
 
 #[diverges]
-openings-mention: (String -> Bool) -> List (Nat, UType) -> Bool
+openings-mention: (String -> Bool) -> list/List (Nat, UType) -> Bool
 openings-mention pred xs = any (\(_, ty) -> type-mentions pred ty) xs
 
 #[diverges]
@@ -398,7 +401,7 @@ clause-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> Cor
 clause-mentions ty-pred inst-pred def-pred clause = case clause of
   CoreClause _ pats body -> patterns-mention ty-pred pats || term-mentions ty-pred inst-pred def-pred body
 
-clauses-mention: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> List CoreClause -> Bool
+clauses-mention: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> list/List CoreClause -> Bool
 clauses-mention ty-pred inst-pred def-pred clauses = any (clause-mentions ty-pred inst-pred def-pred) clauses
 
 definition-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreDefinition -> Bool
@@ -411,7 +414,7 @@ definition-mentions ty-pred inst-pred def-pred d =
 field-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreDictionaryField -> Bool
 field-mentions ty-pred inst-pred def-pred f = definition-mentions ty-pred inst-pred def-pred (f.field-definition)
 
-fields-mention: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> List CoreDictionaryField -> Bool
+fields-mention: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> list/List CoreDictionaryField -> Bool
 fields-mention ty-pred inst-pred def-pred fields = any (field-mentions ty-pred inst-pred def-pred) fields
 
 instance-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreInstance -> Bool
@@ -424,28 +427,28 @@ mark-generic-instance inst = list-non-empty (scheme-params (inst.scheme))
 mark-generic-def: CoreDefinition -> Bool
 mark-generic-def d = list-non-empty (scheme-params (d.scheme)) || list-non-empty (d.openings)
 
-mark-step-instances: (String -> Bool) -> List CoreInstance -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreInstance, Bool)
+mark-step-instances: (String -> Bool) -> list/List CoreInstance -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreInstance, Bool)
 mark-step-instances ty-pred insts mi md = case insts of
   [] -> (mi, False)
   inst : rest ->
     let (mi1, changed1) = mark-step-instances ty-pred rest mi md in
-    if not (mark-generic-instance inst) || (case hash-map-lookup (inst.name) mi1 of Some _ -> True; None -> False) then (mi1, changed1)
-    else if instance-mentions ty-pred (\n -> case hash-map-lookup n mi1 of Some _ -> True; None -> False) (\n -> case hash-map-lookup n md of Some _ -> True; None -> False) inst
-      then (hash-map-insert (inst.name) inst mi1, True)
+    if not (mark-generic-instance inst) || (case hash-map/lookup (inst.name) mi1 of Some _ -> True; None -> False) then (mi1, changed1)
+    else if instance-mentions ty-pred (\n -> case hash-map/lookup n mi1 of Some _ -> True; None -> False) (\n -> case hash-map/lookup n md of Some _ -> True; None -> False) inst
+      then (hash-map/insert (inst.name) inst mi1, True)
       else (mi1, changed1)
 
-mark-step-defs: (String -> Bool) -> List CoreDefinition -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreDefinition, Bool)
+mark-step-defs: (String -> Bool) -> list/List CoreDefinition -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreDefinition, Bool)
 mark-step-defs ty-pred defs mi md = case defs of
   [] -> (md, False)
   d : rest ->
     let (md1, changed1) = mark-step-defs ty-pred rest mi md in
-    if not (mark-generic-def d) || (case hash-map-lookup (d.name) md1 of Some _ -> True; None -> False) then (md1, changed1)
-    else if definition-mentions ty-pred (\n -> case hash-map-lookup n mi of Some _ -> True; None -> False) (\n -> case hash-map-lookup n md1 of Some _ -> True; None -> False) d
-      then (hash-map-insert (d.name) d md1, True)
+    if not (mark-generic-def d) || (case hash-map/lookup (d.name) md1 of Some _ -> True; None -> False) then (md1, changed1)
+    else if definition-mentions ty-pred (\n -> case hash-map/lookup n mi of Some _ -> True; None -> False) (\n -> case hash-map/lookup n md1 of Some _ -> True; None -> False) d
+      then (hash-map/insert (d.name) d md1, True)
       else (md1, changed1)
 
 #[diverges]
-mark-loop: Nat -> (String -> Bool) -> List CoreInstance -> List CoreDefinition -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreInstance, HashMap String CoreDefinition)
+mark-loop: Nat -> (String -> Bool) -> list/List CoreInstance -> list/List CoreDefinition -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreInstance, HashMap String CoreDefinition)
 mark-loop fuel ty-pred insts defs mi md =
   if fuel == 0 then (mi, md)
   else case mark-step-instances ty-pred insts mi md of
@@ -460,13 +463,13 @@ data InstSpecTask = {
   spec-name: String,
   suffix: String,
   orig-inst: CoreInstance,
-  actuals-opt: List (Option UType),
+  actuals-opt: list/List (Option UType),
 }
 
 data DefSpecTask = {
   spec-def-name: String,
   orig-def: CoreDefinition,
-  actuals-opt: List (Option UType),
+  actuals-opt: list/List (Option UType),
 }
 
 data SpecState = {
@@ -475,11 +478,11 @@ data SpecState = {
   marked-insts: HashMap String CoreInstance,
   marked-defs: HashMap String CoreDefinition,
   seen: HashMap String Bool,
-  inst-queue: List InstSpecTask,
-  def-queue: List DefSpecTask,
+  inst-queue: list/List InstSpecTask,
+  def-queue: list/List DefSpecTask,
 }
 
-closed-actuals-opt: Store -> List UType -> (List (Option UType), Bool)
+closed-actuals-opt: Store -> list/List UType -> (list/List (Option UType), Bool)
 closed-actuals-opt st actuals = case actuals of
   [] -> ([], False)
   ty : rest ->
@@ -490,34 +493,34 @@ closed-actuals-opt st actuals = case actuals of
 actual-key-part: Option UType -> String
 actual-key-part opt = case opt of None -> "_"; Some ty -> type-text ty
 
-join-key-parts: List String -> String
-join-key-parts parts = string-join parts ","
+join-key-parts: list/List String -> String
+join-key-parts parts = join parts ","
 
-fl-suffix: List (Option UType) -> String
-fl-suffix opts = cat ["$fl_", ev-string-hash (join-key-parts (map actual-key-part opts))]
+fl-suffix: list/List (Option UType) -> String
+fl-suffix opts = cat ["$fl_", ev-string-hash (join-key-parts (list/map actual-key-part opts))]
 
-remaining-actuals: List UType -> List (Option UType) -> List UType
+remaining-actuals: list/List UType -> list/List (Option UType) -> list/List UType
 remaining-actuals actuals opts = case (actuals, opts) of
   (a : arest, None : orest) -> a : remaining-actuals arest orest
   (_ : arest, (Some _) : orest) -> remaining-actuals arest orest
   (arest, _) -> arest
 
-remaining-quants: List Quant -> List (Option UType) -> List Quant
+remaining-quants: list/List Quant -> list/List (Option UType) -> list/List Quant
 remaining-quants qs opts = case (qs, opts) of
   (q : qrest, None : orest) -> q : remaining-quants qrest orest
   (_ : qrest, (Some _) : orest) -> remaining-quants qrest orest
   (qrest, _) -> qrest
 
-pair-closed-bound: List Quant -> List (Option UType) -> List (Nat, UType)
+pair-closed-bound: list/List Quant -> list/List (Option UType) -> list/List (Nat, UType)
 pair-closed-bound qs opts = case (qs, opts) of
   (q : qrest, (Some ty) : orest) -> (q.id, ty) : pair-closed-bound qrest orest
   (_ : qrest, None : orest) -> pair-closed-bound qrest orest
   other -> []
 
-lookup-opening-ty: Nat -> List (Nat, UType) -> Option UType
-lookup-opening-ty target openings = lookup target openings
+lookup-opening-ty: Nat -> list/List (Nat, UType) -> Option UType
+lookup-opening-ty target openings = list/lookup target openings
 
-pair-closed-rigids: List Quant -> List (Nat, UType) -> List (Option UType) -> List (Nat, UType)
+pair-closed-rigids: list/List Quant -> list/List (Nat, UType) -> list/List (Option UType) -> list/List (Nat, UType)
 pair-closed-rigids qs openings opts = case (qs, opts) of
   (q : qrest, (Some actual) : orest) ->
     let more = pair-closed-rigids qrest openings orest in
@@ -527,28 +530,28 @@ pair-closed-rigids qs openings opts = case (qs, opts) of
   (_ : qrest, None : orest) -> pair-closed-rigids qrest openings orest
   other -> []
 
-substituted-quant-ids: List Quant -> List (Option UType) -> List Nat
+substituted-quant-ids: list/List Quant -> list/List (Option UType) -> list/List Nat
 substituted-quant-ids qs opts = case (qs, opts) of
   (q : qrest, (Some _) : orest) -> (q.id) : substituted-quant-ids qrest orest
   (_ : qrest, None : orest) -> substituted-quant-ids qrest orest
   other -> []
 
-transform-openings: (UType -> UType) -> List Nat -> List (Nat, UType) -> List (Nat, UType)
+transform-openings: (UType -> UType) -> list/List Nat -> list/List (Nat, UType) -> list/List (Nat, UType)
 transform-openings subst drop-ids openings = case openings of
   [] -> []
   (key, ty) : rest ->
     let more = transform-openings subst drop-ids rest in
     if nat-in-list key drop-ids then more else (key, subst ty) : more
 
-specialize-scheme-prefix: (UType -> UType) -> List (Option UType) -> Scheme -> Scheme
+specialize-scheme-prefix: (UType -> UType) -> list/List (Option UType) -> Scheme -> Scheme
 specialize-scheme-prefix subst opts sc =
   let kept = remaining-quants (scheme-params sc) opts
-      mapped-qs = map (\q -> Quant (q.id) (q.name) (map-kind-types subst (q.kind)) (q.only)) kept
+      mapped-qs = list/map (\q -> Quant (q.id) (q.name) (map-kind-types subst (q.kind)) (q.only)) kept
   in qualified mapped-qs (map-requirements subst (scheme-requirements sc)) (subst (scheme-body sc))
 
-specialize-def-with: Store -> List Quant -> List (Option UType) -> String -> CoreDefinition -> CoreDefinition
+specialize-def-with: Store -> list/List Quant -> list/List (Option UType) -> String -> CoreDefinition -> CoreDefinition
 specialize-def-with st outer-qs opts new-name d =
-  let k = list-length opts in
+  let k = length-nat opts in
   let def-qs = take k (scheme-params (d.scheme)) in
   let bpairs = pair-closed-bound def-qs opts <> pair-closed-bound outer-qs opts in
   let rpairs = pair-closed-rigids def-qs (d.openings) opts <> pair-closed-rigids outer-qs (d.openings) opts in
@@ -556,27 +559,27 @@ specialize-def-with st outer-qs opts new-name d =
   let drop-ids = substituted-quant-ids def-qs opts <> substituted-quant-ids outer-qs opts in
   let new-sc = specialize-scheme-prefix subst opts (d.scheme) in
   let new-openings = transform-openings subst drop-ids (d.openings) in
-  let new-givens = map (\g -> case g of CoreGiven sp sym gty -> CoreGiven sp sym (subst gty)) (d.givens) in
-  let new-clauses = map (\cl -> case cl of CoreClause sp pats body -> CoreClause sp (map (map-pattern-types subst) pats) (map-term-types subst body)) (d.clauses) in
+  let new-givens = list/map (\g -> case g of CoreGiven sp sym gty -> CoreGiven sp sym (subst gty)) (d.givens) in
+  let new-clauses = list/map (\cl -> case cl of CoreClause sp pats body -> CoreClause sp (list/map (map-pattern-types subst) pats) (map-term-types subst body)) (d.clauses) in
   CoreDefinition (d.s) new-name new-sc new-openings new-givens (d.private-types) new-clauses
 
-enqueue-inst: SpecState -> String -> CoreInstance -> List (Option UType) -> (SpecState, String)
+enqueue-inst: SpecState -> String -> CoreInstance -> list/List (Option UType) -> (SpecState, String)
 enqueue-inst st spec-name orig-inst opts =
   let s = fl-suffix opts
       full-name = cat [spec-name, s]
   in if map-lookup-bool full-name (st.seen) then (st, full-name)
   else
-    let next-seen = hash-map-insert full-name True (st.seen)
+    let next-seen = hash-map/insert full-name True (st.seen)
         task = InstSpecTask full-name s orig-inst opts
     in (SpecState (st.fam-store) (st.is-fam-fn) (st.marked-insts) (st.marked-defs) next-seen (task : (st.inst-queue)) (st.def-queue), full-name)
 
-enqueue-def: SpecState -> String -> CoreDefinition -> List (Option UType) -> (SpecState, String)
+enqueue-def: SpecState -> String -> CoreDefinition -> list/List (Option UType) -> (SpecState, String)
 enqueue-def st def-name orig-d opts =
   let s = fl-suffix opts
       full-name = cat [def-name, s]
   in if map-lookup-bool full-name (st.seen) then (st, full-name)
   else
-    let next-seen = hash-map-insert full-name True (st.seen)
+    let next-seen = hash-map/insert full-name True (st.seen)
         task = DefSpecTask full-name orig-d opts
     in (SpecState (st.fam-store) (st.is-fam-fn) (st.marked-insts) (st.marked-defs) next-seen (st.inst-queue) (task : (st.def-queue)), full-name)
 
@@ -586,9 +589,9 @@ normalize-def-types st is-fam d =
   else
     let norm = (\ty -> if type-mentions is-fam ty then normalize st ty else ty) in
     let sc1 = map-scheme-types norm (d.scheme) in
-    let ops1 = map (\pair -> case pair of (k, ty) -> (k, norm ty)) (d.openings) in
-    let givs1 = map (\g -> case g of CoreGiven sp sym gty -> CoreGiven sp sym (norm gty)) (d.givens) in
-    let cls1 = map (\cl -> case cl of CoreClause sp pats body -> CoreClause sp (map (map-pattern-types norm) pats) (map-term-types norm body)) (d.clauses) in
+    let ops1 = list/map (\pair -> case pair of (k, ty) -> (k, norm ty)) (d.openings) in
+    let givs1 = list/map (\g -> case g of CoreGiven sp sym gty -> CoreGiven sp sym (norm gty)) (d.givens) in
+    let cls1 = list/map (\cl -> case cl of CoreClause sp pats body -> CoreClause sp (list/map (map-pattern-types norm) pats) (map-term-types norm body)) (d.clauses) in
     CoreDefinition (d.s) (d.name) sc1 ops1 givs1 (d.private-types) cls1
 
 -- ------------------------------------------------------------------
@@ -596,7 +599,7 @@ normalize-def-types st is-fam d =
 -- ------------------------------------------------------------------
 
 #[diverges]
-rewrite-evidence: HashMap String (String, List (Option UType)) -> SpecState -> CoreEvidence -> (SpecState, CoreEvidence)
+rewrite-evidence: HashMap String (String, list/List (Option UType)) -> SpecState -> CoreEvidence -> (SpecState, CoreEvidence)
 rewrite-evidence local-renames st ev = case ev of
   CEArgument sp first rest ->
     let (st1, first1) = rewrite-evidence local-renames st first in
@@ -605,10 +608,10 @@ rewrite-evidence local-renames st ev = case ev of
   CEInstance sp ty name actuals args ->
     let (st1, args1) = rewrite-evidence local-renames st args in
     if list-null actuals then (st1, CEInstance sp ty name actuals args1)
-    else case hash-map-lookup name (st1.marked-insts) of
+    else case hash-map/lookup name (st1.marked-insts) of
       None -> (st1, CEInstance sp ty name actuals args1)
       Some orig-inst ->
-        if list-length actuals /= list-length (scheme-params (orig-inst.scheme)) then (st1, CEInstance sp ty name actuals args1)
+        if length-nat actuals /= length-nat (scheme-params (orig-inst.scheme)) then (st1, CEInstance sp ty name actuals args1)
         else case closed-actuals-opt (st1.fam-store) actuals of
           (opts, False) -> (st1, CEInstance sp ty name actuals args1)
           (opts, True) ->
@@ -616,7 +619,7 @@ rewrite-evidence local-renames st ev = case ev of
             (st2, CEInstance sp ty spec-name (remaining-actuals actuals opts) args1)
   other -> (st, ev)
 
-rewrite-evidences: HashMap String (String, List (Option UType)) -> SpecState -> List CoreEvidence -> (SpecState, List CoreEvidence)
+rewrite-evidences: HashMap String (String, list/List (Option UType)) -> SpecState -> list/List CoreEvidence -> (SpecState, list/List CoreEvidence)
 rewrite-evidences local-renames st evs = case evs of
   [] -> (st, [])
   e : rest ->
@@ -624,17 +627,17 @@ rewrite-evidences local-renames st evs = case evs of
     let (st2, rest1) = rewrite-evidences local-renames st1 rest in
     (st2, e1 : rest1)
 
-rewrite-def-call: HashMap String (String, List (Option UType)) -> SpecState -> String -> List UType -> (SpecState, String, List UType)
+rewrite-def-call: HashMap String (String, list/List (Option UType)) -> SpecState -> String -> list/List UType -> (SpecState, String, list/List UType)
 rewrite-def-call local-renames st name actuals =
-  case hash-map-lookup name local-renames of
+  case hash-map/lookup name local-renames of
     Some (renamed, opts) ->
-      if list-length actuals >= list-length opts then (st, renamed, remaining-actuals actuals opts)
+      if length-nat actuals >= length-nat opts then (st, renamed, remaining-actuals actuals opts)
       else (st, renamed, actuals)
     None -> if list-null actuals then (st, name, actuals)
-      else case hash-map-lookup name (st.marked-defs) of
+      else case hash-map/lookup name (st.marked-defs) of
         None -> (st, name, actuals)
         Some orig-d ->
-          if list-length actuals > list-length (scheme-params (orig-d.scheme)) then (st, name, actuals)
+          if length-nat actuals > length-nat (scheme-params (orig-d.scheme)) then (st, name, actuals)
           else case closed-actuals-opt (st.fam-store) actuals of
             (opts, False) -> (st, name, actuals)
             (opts, True) ->
@@ -642,7 +645,7 @@ rewrite-def-call local-renames st name actuals =
               (st1, spec-name, remaining-actuals actuals opts)
 
 #[diverges]
-rewrite-term: HashMap String (String, List (Option UType)) -> SpecState -> CoreTerm -> (SpecState, CoreTerm)
+rewrite-term: HashMap String (String, list/List (Option UType)) -> SpecState -> CoreTerm -> (SpecState, CoreTerm)
 rewrite-term local-renames st term = case term of
   CUse sp ty (GlobalSymbol name) role actuals ->
     let (st1, name1, actuals1) = rewrite-def-call local-renames st name actuals in
@@ -786,7 +789,7 @@ rewrite-term local-renames st term = case term of
     (st2, CAlternative sp pat body1 rest1)
   other -> (st, term)
 
-rewrite-clauses: HashMap String (String, List (Option UType)) -> SpecState -> List CoreClause -> (SpecState, List CoreClause)
+rewrite-clauses: HashMap String (String, list/List (Option UType)) -> SpecState -> list/List CoreClause -> (SpecState, list/List CoreClause)
 rewrite-clauses local-renames st clauses = case clauses of
   [] -> (st, [])
   (CoreClause sp pats body) : rest ->
@@ -794,21 +797,21 @@ rewrite-clauses local-renames st clauses = case clauses of
     let (st2, rest1) = rewrite-clauses local-renames st1 rest in
     (st2, (CoreClause sp pats body1) : rest1)
 
-rewrite-definition: HashMap String (String, List (Option UType)) -> SpecState -> CoreDefinition -> (SpecState, CoreDefinition)
+rewrite-definition: HashMap String (String, list/List (Option UType)) -> SpecState -> CoreDefinition -> (SpecState, CoreDefinition)
 rewrite-definition local-renames st d =
   let d0 = normalize-def-types (st.fam-store) (st.is-fam-fn) d in
   let (st1, clauses1) = rewrite-clauses local-renames st (d0.clauses) in
   (st1, CoreDefinition (d0.s) (d0.name) (d0.scheme) (d0.openings) (d0.givens) (d0.private-types) clauses1)
 
-rewrite-definitions: SpecState -> List CoreDefinition -> (SpecState, List CoreDefinition)
+rewrite-definitions: SpecState -> list/List CoreDefinition -> (SpecState, list/List CoreDefinition)
 rewrite-definitions st defs = case defs of
   [] -> (st, [])
   d : rest ->
-    let (st1, d1) = rewrite-definition hash-map-empty st d in
+    let (st1, d1) = rewrite-definition empty st d in
     let (st2, rest1) = rewrite-definitions st1 rest in
     (st2, d1 : rest1)
 
-rewrite-fields: HashMap String (String, List (Option UType)) -> SpecState -> List CoreDictionaryField -> (SpecState, List CoreDictionaryField)
+rewrite-fields: HashMap String (String, list/List (Option UType)) -> SpecState -> list/List CoreDictionaryField -> (SpecState, list/List CoreDictionaryField)
 rewrite-fields local-renames st fields = case fields of
   [] -> (st, [])
   f : rest ->
@@ -820,10 +823,10 @@ rewrite-instance: SpecState -> CoreInstance -> (SpecState, CoreInstance)
 rewrite-instance st inst =
   let inst-norm = (\ty -> if type-mentions (st.is-fam-fn) ty then normalize (st.fam-store) ty else ty) in
   let sc1 = if scheme-mentions (st.is-fam-fn) (inst.scheme) then map-scheme-types inst-norm (inst.scheme) else inst.scheme in
-  let (st1, fields1) = rewrite-fields hash-map-empty st (inst.fields) in
+  let (st1, fields1) = rewrite-fields empty st (inst.fields) in
   (st1, CoreInstance (inst.s) (inst.name) (inst.flag) sc1 fields1)
 
-rewrite-instances: SpecState -> List CoreInstance -> (SpecState, List CoreInstance)
+rewrite-instances: SpecState -> list/List CoreInstance -> (SpecState, list/List CoreInstance)
 rewrite-instances st insts = case insts of
   [] -> (st, [])
   inst : rest ->
@@ -831,12 +834,12 @@ rewrite-instances st insts = case insts of
     let (st2, rest1) = rewrite-instances st1 rest in
     (st2, inst1 : rest1)
 
-sibling-renames: String -> List (Option UType) -> List CoreDictionaryField -> HashMap String (String, List (Option UType)) -> HashMap String (String, List (Option UType))
+sibling-renames: String -> list/List (Option UType) -> list/List CoreDictionaryField -> HashMap String (String, list/List (Option UType)) -> HashMap String (String, list/List (Option UType))
 sibling-renames suffix opts fields acc = case fields of
   [] -> acc
   f : rest ->
     let dname = (f.field-definition).name in
-    sibling-renames suffix opts rest (hash-map-insert dname (cat [dname, suffix], opts) acc)
+    sibling-renames suffix opts rest (hash-map/insert dname (cat [dname, suffix], opts) acc)
 
 build-spec-inst: SpecState -> InstSpecTask -> (SpecState, CoreInstance)
 build-spec-inst st task =
@@ -848,8 +851,8 @@ build-spec-inst st task =
   let inst-bpairs = pair-closed-bound inst-qs opts in
   let inst-subst = (\ty -> normalize fam-st (substitute-bound inst-bpairs ty)) in
   let new-inst-scheme = specialize-scheme-prefix inst-subst opts (inst.scheme) in
-  let renames = sibling-renames suffix opts (inst.fields) hash-map-empty in
-  let spec-fields = map (\f ->
+  let renames = sibling-renames suffix opts (inst.fields) empty in
+  let spec-fields = list/map (\f ->
         let d = f.field-definition
             d1 = specialize-def-with fam-st inst-qs opts (cat [d.name, suffix]) d
         in CoreDictionaryField (f.s) (f.field-slot) d1) (inst.fields) in
@@ -859,10 +862,10 @@ build-spec-inst st task =
 build-spec-def: SpecState -> DefSpecTask -> (SpecState, CoreDefinition)
 build-spec-def st task =
   let d1 = specialize-def-with (st.fam-store) [] (task.actuals-opt) (task.spec-def-name) (task.orig-def) in
-  rewrite-definition hash-map-empty st d1
+  rewrite-definition empty st d1
 
 #[diverges]
-drain-worklist: Nat -> SpecState -> List CoreInstance -> List CoreDefinition -> (List CoreInstance, List CoreDefinition)
+drain-worklist: Nat -> SpecState -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreInstance, list/List CoreDefinition)
 drain-worklist fuel st acc-insts acc-defs =
   if fuel == 0 then (acc-insts, acc-defs)
   else case st.inst-queue of
@@ -877,7 +880,7 @@ drain-worklist fuel st acc-insts acc-defs =
         drain-worklist (fuel - 1) st1 acc-insts (spec-def : acc-defs)
       [] -> (acc-insts, acc-defs)
 
-specialize-family-layout: List CoreData -> List TypeFamilyRuleSet -> List PromotedFn -> List CoreInstance -> List CoreDefinition -> (List CoreInstance, List CoreDefinition)
+specialize-family-layout: list/List CoreData -> list/List TypeFamilyRuleSet -> list/List PromotedFn -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreInstance, list/List CoreDefinition)
 specialize-family-layout datas families promoted instances definitions =
   case (families, promoted) of
     ([], []) -> (instances, definitions)
@@ -886,9 +889,9 @@ specialize-family-layout datas families promoted instances definitions =
       let is-fam-fn = (\n -> is-promoted-fn-name n
             || (case lookup-type-family n families of Some _ -> True; None -> False)) in
       let is-fam-or-data = (\n -> is-fam-fn n || map-lookup-bool n fam-datas) in
-      let (marked-insts, marked-defs) = mark-loop (list-length instances + list-length definitions + 2) is-fam-or-data instances definitions hash-map-empty hash-map-empty in
+      let (marked-insts, marked-defs) = mark-loop (length-nat instances + length-nat definitions + 2) is-fam-or-data instances definitions empty empty in
       let fam-st = with-families-and-promoted families promoted (empty-store "type-family") in
-      let st0 = SpecState fam-st is-fam-fn marked-insts marked-defs hash-map-empty [] [] in
+      let st0 = SpecState fam-st is-fam-fn marked-insts marked-defs empty [] [] in
       let (st1, rewritten-insts) = rewrite-instances st0 instances in
       let (st2, rewritten-defs) = rewrite-definitions st1 definitions in
       let (extra-insts, extra-defs) = drain-worklist 2048 st2 [] [] in
@@ -898,23 +901,23 @@ specialize-family-layout datas families promoted instances definitions =
 -- Unspecialized family-layout refusals (E-FAMILY-LAYOUT)
 -- ------------------------------------------------------------------
 
-first-some: forall a b. (a -> Option b) -> List a -> Option b
+first-some: forall a b. (a -> Option b) -> list/List a -> Option b
 first-some f xs = case xs of
   [] -> None
   x : rest -> case f x of
     Some y -> Some y
     None -> first-some f rest
 
-flat-map: forall a b. (a -> List b) -> List a -> List b
+flat-map: forall a b. (a -> list/List b) -> list/List a -> list/List b
 flat-map f xs = concat-map f xs
 
-last-dot-part: String -> List String -> String
-last-dot-part cur xs = from-option cur (last xs)
+last-dot-part: String -> list/List String -> String
+last-dot-part cur xs = option/from cur (last xs)
 
 short-symbol-name: String -> String
 short-symbol-name name = last-dot-part name (string-split-on "." name)
 
-method-display-name: List CoreClass -> CoreInstance -> CoreDictionaryField -> String
+method-display-name: list/List CoreClass -> CoreInstance -> CoreDictionaryField -> String
 method-display-name classes inst f =
   let inst-disp = display-global-name (inst.name)
       fallback = (f.field-definition).name
@@ -926,7 +929,7 @@ method-display-name classes inst f =
       None -> fallback)
     None -> fallback
 
-opening-rigids-for-bounds: List Nat -> List (Nat, UType) -> List Nat
+opening-rigids-for-bounds: list/List Nat -> list/List (Nat, UType) -> list/List Nat
 opening-rigids-for-bounds bound-ids openings = case openings of
   [] -> []
   (qid, ty) : rest ->
@@ -936,7 +939,7 @@ opening-rigids-for-bounds bound-ids openings = case openings of
       URigid rid _ _ _ -> rid : more
       other -> more
 
-index-has-any-id: List Nat -> List Nat -> IndexTerm -> Bool
+index-has-any-id: list/List Nat -> list/List Nat -> IndexTerm -> Bool
 index-has-any-id bound-ids rigid-ids term = case term of
   IBound id _ -> nat-in-list id bound-ids
   IRigid id _ _ -> nat-in-list id rigid-ids
@@ -952,12 +955,12 @@ index-has-any-id bound-ids rigid-ids term = case term of
   ICodataField _ a b -> index-has-any-id bound-ids rigid-ids a || index-has-any-id bound-ids rigid-ids b
   other -> False
 
-uquals-have-any-id: List Nat -> List Nat -> UQuals -> Bool
+uquals-have-any-id: list/List Nat -> list/List Nat -> UQuals -> Bool
 uquals-have-any-id bound-ids rigid-ids qs = case qs of
   UQEnd -> False
   UQCons _ ty rest -> type-has-any-id bound-ids rigid-ids ty || uquals-have-any-id bound-ids rigid-ids rest
 
-type-has-any-id: List Nat -> List Nat -> UType -> Bool
+type-has-any-id: list/List Nat -> list/List Nat -> UType -> Bool
 type-has-any-id bound-ids rigid-ids ty = case ty of
   UBound id _ _ -> nat-in-list id bound-ids
   URigid id _ _ _ -> nat-in-list id rigid-ids
@@ -998,14 +1001,14 @@ type-has-any-id bound-ids rigid-ids ty = case ty of
   UPropNonNegative a -> type-has-any-id bound-ids rigid-ids a
   other -> False
 
-peel-uapp: UType -> List UType -> Option (String, List UType)
+peel-uapp: UType -> list/List UType -> Option (String, list/List UType)
 peel-uapp ty acc = case ty of
   UApp f x -> peel-uapp f (x : acc)
   UCon n _ -> Some (n, acc)
   other -> None
 
 #[diverges]
-find-unreduced-in-quals: (String -> Bool) -> List Nat -> List Nat -> UQuals -> Option (String, String)
+find-unreduced-in-quals: (String -> Bool) -> list/List Nat -> list/List Nat -> UQuals -> Option (String, String)
 find-unreduced-in-quals is-fam-fn bound-ids rigid-ids qs = case qs of
   UQEnd -> None
   UQCons _ ty rest -> case find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids ty of
@@ -1013,7 +1016,7 @@ find-unreduced-in-quals is-fam-fn bound-ids rigid-ids qs = case qs of
     None -> find-unreduced-in-quals is-fam-fn bound-ids rigid-ids rest
 
 #[diverges]
-find-unreduced-in-norm-type: (String -> Bool) -> List Nat -> List Nat -> UType -> Option (String, String)
+find-unreduced-in-norm-type: (String -> Bool) -> list/List Nat -> list/List Nat -> UType -> Option (String, String)
 find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids ty =
   let here = case peel-uapp ty [] of
         Some (head, args) ->
@@ -1044,24 +1047,24 @@ find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids ty =
       UArg a b -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [a, b]
       other -> None
 
-find-unreduced-family: Store -> (String -> Bool) -> List Nat -> List Nat -> UType -> Option (String, String)
+find-unreduced-family: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> UType -> Option (String, String)
 find-unreduced-family fam-st is-fam-fn bound-ids rigid-ids ty =
   if not (type-mentions is-fam-fn ty) then None
   else find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids (normalize fam-st ty)
 
-reason-for-type: Store -> (String -> Bool) -> List Nat -> List Nat -> UType -> Option String
+reason-for-type: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> UType -> Option String
 reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty =
   case find-unreduced-family fam-st is-fam-fn bound-ids rigid-ids ty of
     None -> None
     Some (fam, ty-str) -> Some (cat ["has a value of type `", ty-str, "`, an application of the type family `", fam, "` that its type parameters leave unreduced"])
 
-find-unreduced-in-pattern: Store -> (String -> Bool) -> List Nat -> List Nat -> Option UType -> CorePattern -> Option String
+find-unreduced-in-pattern: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> Option UType -> CorePattern -> Option String
 find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids scrut-opt pat = case pat of
   CPVar _ pty _ vname ->
     if string-starts-with "#record-field:" vname
       then case find-unreduced-family fam-st is-fam-fn bound-ids rigid-ids pty of
         Some (fam, ty-str) ->
-          let field-name = string-slice vname 14 (string-byte-length vname) in
+          let field-name = slice vname 14 (byte-length vname) in
           let of-part = case scrut-opt of
                 Some st-ty -> cat [" of `", type-text (normalize fam-st st-ty), "`"]
                 None -> "" in
@@ -1094,7 +1097,7 @@ find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids scrut-opt pat = c
   CPDone _ -> None
 
 #[diverges]
-find-unreduced-in-alts: Store -> (String -> Bool) -> List Nat -> List Nat -> UType -> CoreTerm -> Option String
+find-unreduced-in-alts: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> UType -> CoreTerm -> Option String
 find-unreduced-in-alts fam-st is-fam-fn bound-ids rigid-ids scrut-ty alts = case alts of
   CAlternative _ pat body rest ->
     case find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids (Some scrut-ty) pat of
@@ -1105,7 +1108,7 @@ find-unreduced-in-alts fam-st is-fam-fn bound-ids rigid-ids scrut-ty alts = case
   other -> None
 
 #[diverges]
-find-unreduced-in-term: Store -> (String -> Bool) -> List Nat -> List Nat -> CoreTerm -> Option String
+find-unreduced-in-term: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> CoreTerm -> Option String
 find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids term = case term of
   CCase _ ty scrut alts ->
     case find-unreduced-in-alts fam-st is-fam-fn bound-ids rigid-ids (core-type scrut) alts of
@@ -1138,7 +1141,7 @@ find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids term = case term of
       Some r -> Some r
       None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids (core-type term)
 
-find-unreduced-in-clauses: Store -> (String -> Bool) -> List Nat -> List Nat -> List CoreClause -> Option String
+find-unreduced-in-clauses: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> list/List CoreClause -> Option String
 find-unreduced-in-clauses fam-st is-fam-fn bound-ids rigid-ids clauses = case clauses of
   [] -> None
   (CoreClause _ pats body) : rest ->
@@ -1148,13 +1151,13 @@ find-unreduced-in-clauses fam-st is-fam-fn bound-ids rigid-ids clauses = case cl
         Some r -> Some r
         None -> find-unreduced-in-clauses fam-st is-fam-fn bound-ids rigid-ids rest
 
-check-instance-field-layout: Store -> (String -> Bool) -> List CoreClass -> CoreInstance -> Nat -> CoreDictionaryField -> List (Span, String)
+check-instance-field-layout: Store -> (String -> Bool) -> list/List CoreClass -> CoreInstance -> Nat -> CoreDictionaryField -> list/List (Span, String)
 check-instance-field-layout fam-st is-fam-fn classes inst inst-param-count f =
   let d = f.field-definition
       own-quants = drop inst-param-count (scheme-params (d.scheme))
   in if list-null own-quants then []
   else
-    let bound-ids = map (\q -> q.id) own-quants
+    let bound-ids = list/map (\q -> q.id) own-quants
         rigid-ids = opening-rigids-for-bounds bound-ids (d.openings)
     in case find-unreduced-in-clauses fam-st is-fam-fn bound-ids rigid-ids (d.clauses) of
       None -> []
@@ -1162,16 +1165,16 @@ check-instance-field-layout fam-st is-fam-fn classes inst inst-param-count f =
         let mname = method-display-name classes inst f in
         [(d.s, cat ["E-FAMILY-LAYOUT: method `", mname, "` of instance `", display-global-name (inst.name), "` ", reason, ", where the type parameters left open are the method's own (or a rank-n argument's), which each call through the dictionary chooses anew, so no copy of the method can be specialized to one layout. Make the family's index a type parameter of the instance, so building the dictionary at a concrete instantiation fixes it"])]
 
-check-instance-layout-errors: Store -> (String -> Bool) -> List CoreClass -> List CoreInstance -> List (Span, String)
+check-instance-layout-errors: Store -> (String -> Bool) -> list/List CoreClass -> list/List CoreInstance -> list/List (Span, String)
 check-instance-layout-errors fam-st is-fam-fn classes instances = case instances of
   [] -> []
   inst : rest ->
-    let inst-param-count = list-length (scheme-params (inst.scheme))
+    let inst-param-count = length-nat (scheme-params (inst.scheme))
         errs = flat-map (check-instance-field-layout fam-st is-fam-fn classes inst inst-param-count) (inst.fields)
     in errs <> check-instance-layout-errors fam-st is-fam-fn classes rest
 
 #[diverges]
-check-term-poly-intros: Store -> (String -> Bool) -> String -> CoreTerm -> List (Span, String)
+check-term-poly-intros: Store -> (String -> Bool) -> String -> CoreTerm -> list/List (Span, String)
 check-term-poly-intros fam-st is-fam-fn def-name term =
   let child-errs = flat-map (check-term-poly-intros fam-st is-fam-fn def-name) (term-children term) in
   case term of
@@ -1182,7 +1185,7 @@ check-term-poly-intros fam-st is-fam-fn def-name term =
           (sp, cat ["E-FAMILY-LAYOUT: `", def-name, "` ", reason, ", where the type parameters left open are those of a rank-n argument (a `forall` inside a type), which each call of the argument chooses anew, so no copy of its code can be specialized to one layout. Take the family's index as an ordinary type parameter of a function (one argument per instantiation, or a definition generic over the index), so each use fixes it"]) : child-errs)
     other -> child-errs
 
-check-def-rank-n-errors: Store -> (String -> Bool) -> List CoreDefinition -> List (Span, String)
+check-def-rank-n-errors: Store -> (String -> Bool) -> list/List CoreDefinition -> list/List (Span, String)
 check-def-rank-n-errors fam-st is-fam-fn defs = case defs of
   [] -> []
   d : rest ->
@@ -1190,7 +1193,7 @@ check-def-rank-n-errors fam-st is-fam-fn defs = case defs of
     let clause-errs = flat-map (\cl -> case cl of CoreClause _ _ body -> check-term-poly-intros fam-st is-fam-fn dname body) (d.clauses) in
     clause-errs <> check-def-rank-n-errors fam-st is-fam-fn rest
 
-family-layout-errors: List CoreClass -> List TypeFamilyRuleSet -> List PromotedFn -> List CoreInstance -> List CoreDefinition -> List (Span, String)
+family-layout-errors: list/List CoreClass -> list/List TypeFamilyRuleSet -> list/List PromotedFn -> list/List CoreInstance -> list/List CoreDefinition -> list/List (Span, String)
 family-layout-errors classes families promoted instances definitions =
   case (families, promoted) of
     ([], []) -> []
@@ -1198,6 +1201,6 @@ family-layout-errors classes families promoted instances definitions =
       let is-fam-fn = (\n -> is-promoted-fn-name n
             || (case lookup-type-family n families of Some _ -> True; None -> False)) in
       let fam-st = with-families-and-promoted families promoted (empty-store "type-family")
-          method-defs = flat-map (\inst -> map (\f -> f.field-definition) (inst.fields)) instances
+          method-defs = flat-map (\inst -> list/map (\f -> f.field-definition) (inst.fields)) instances
       in check-instance-layout-errors fam-st is-fam-fn classes instances
         <> check-def-rank-n-errors fam-st is-fam-fn (definitions <> method-defs)

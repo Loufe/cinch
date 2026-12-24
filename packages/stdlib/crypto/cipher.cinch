@@ -9,18 +9,20 @@
 -- compared in constant time, and no plaintext is released before the tag
 -- verifies. Every returned buffer is fresh; inputs are never retained or mutated.
 
+import data/bytes as bytes
+import data/bool as bool
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
+import data/bytes hiding (set)
 import data/machine
 import data/wide
-import data/nat
+import data/nat hiding (mul, sub, add)
 import data/result
-import data/string
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export BlockCipher (..), block-cipher, block-encrypt, block-decrypt, cipher-block-size
+export BlockCipher (..), block-cipher, block-encrypt, block-decrypt, block-size
 export block-from-bytes, block-to-bytes
-export CipherError, InvalidIvSize, InvalidInputSize, InvalidNonceSize, InvalidTagSize, MessageTooLarge, AuthenticationFailed, cipher-error-message
+export Error, InvalidIvSize, InvalidInputSize, InvalidNonceSize, InvalidTagSize, MessageTooLarge, AuthenticationFailed, error-message
 export XorStream, ctr-stream, ofb-stream, cfb-encrypt-stream, cfb-decrypt-stream, stream-xor, ctr-xor, ofb-xor, cfb-encrypt, cfb-decrypt
 export CbcState, cbc-encrypter, cbc-decrypter, cbc-crypt-blocks, cbc-encrypt, cbc-decrypt
 export Gcm, gcm, gcm-with-nonce-size, gcm-with-tag-size, gcm-nonce-size, gcm-tag-size, gcm-overhead, gcm-seal, gcm-open, gcm-hardware
@@ -43,38 +45,38 @@ block-decrypt: BlockCipher -> U128 -> U128
 block-decrypt cipher block = case cipher of BlockCipher encrypt decrypt -> decrypt block
 
 -- | Block size in bytes, always 16.
-cipher-block-size: BlockCipher -> Nat
-cipher-block-size cipher = 16
+block-size: BlockCipher -> Nat
+block-size cipher = 16
 
 -- | Read sixteen bytes at a position as a canonical block, or None when they are not all present.
 block-from-bytes: Bytes -> Nat -> Option U128
-block-from-bytes input pos = if pos + 16 <= bytes-len input then Some (block-at input pos) else None
+block-from-bytes input pos = if pos + 16 <= len input then Some (block-at input pos) else None
 
 -- | Return a block's sixteen bytes in fresh storage.
 block-to-bytes: U128 -> Bytes
 block-to-bytes block = do
-  let out = bytes-new 16
+  let out = new 16
   put-block out 0 block
   out
 
 -- | Read a complete block at a checked position; incomplete positions read as zero.
 block-at: Bytes -> Nat -> U128
 block-at input pos =
-  if pos + 16 <= bytes-len input then bytes-load-u128 input pos
+  if pos + 16 <= len input then load-u128 input pos
   else 0
 
 -- | Store a block at a checked complete position.
 put-block: Bytes -> Nat -> U128 -> Unit
 put-block out pos block =
-  if pos + 16 <= bytes-len out then bytes-store-u128 out pos block
+  if pos + 16 <= len out then store-u128 out pos block
   else ()
 
 -- | Read up to sixteen bytes as a block padded with zero bytes.
 partial-block: Bytes -> Nat -> Nat -> U128
 partial-block input pos count =
-  if count < 16 && pos + count <= bytes-len input then do
-    let scratch = bytes-new 16
-    bytes-copy-range scratch input 0 pos count
+  if count < 16 && pos + count <= len input then do
+    let scratch = new 16
+    copy-range scratch input 0 pos count
     block-at scratch 0
   else block-at input pos
 
@@ -88,42 +90,42 @@ prefix-mask count =
 
 -- | Bit offset of a byte index below sixteen.
 byte-shift: Nat -> U32
-byte-shift count = if count < 16 then wrapping-i64-to-u32 (nat-to-i64 (count * 8)) else 0
+byte-shift count = if count < 16 then wrapping-i64-to-u32 (to-i64 (count * 8)) else 0
 
 -- | XOR count bytes of input at pos with the low bytes of a keystream block into out at the same position.
 xor-tail: Bytes -> Bytes -> Nat -> Nat -> U128 -> Unit
 xor-tail out input pos count stream =
   if count == 0 then ()
-  else if pos < bytes-len input && pos < bytes-len out then do
+  else if pos < len input && pos < len out then do
     let
       key = wrapping-u128-to-u8 stream
-      value = u8-to-nat (wrapping-i64-to-u8 (nat-to-i64 (bytes-get input pos)) ^ key)
-    bytes-set out pos value
+      value = u8-to-nat (wrapping-i64-to-u8 (to-i64 (get input pos)) ^ key)
+    bytes/set out pos value
     xor-tail out input (pos + 1) (count - 1) (stream >> (8: U32))
   else ()
 
 -- | A cipher misuse or authentication failure; every operation reports one before producing output.
-data CipherError
+data Error
   -- | The initialization vector must be exactly the given size; the actual size follows.
-  | InvalidIvSize: Nat -> Nat -> CipherError
+  | InvalidIvSize: Nat -> Nat -> Error
   -- | A block mode received input that is not a whole number of blocks.
-  | InvalidInputSize: Nat -> CipherError
+  | InvalidInputSize: Nat -> Error
   -- | A GCM nonce has the wrong size (expected, actual), or a zero size was requested.
-  | InvalidNonceSize: Nat -> Nat -> CipherError
+  | InvalidNonceSize: Nat -> Nat -> Error
   -- | A GCM tag size outside 12 to 16 bytes was requested.
-  | InvalidTagSize: Nat -> CipherError
+  | InvalidTagSize: Nat -> Error
   -- | The message exceeds the mode's limit on processed data.
-  | MessageTooLarge: CipherError
+  | MessageTooLarge: Error
   -- | The GCM tag did not verify; no plaintext is released.
-  | AuthenticationFailed: CipherError
+  | AuthenticationFailed: Error
 
 -- | Render a cipher error.
-cipher-error-message: CipherError -> String
-cipher-error-message error = case error of
-  InvalidIvSize expected actual -> string-concat "initialization vector must be " (string-concat (nat-to-string expected) (string-concat " bytes; received " (nat-to-string actual)))
-  InvalidInputSize actual -> string-concat "input is not a whole number of 16-byte blocks: " (nat-to-string actual)
-  InvalidNonceSize expected actual -> string-concat "nonce must be " (string-concat (nat-to-string expected) (string-concat " bytes; received " (nat-to-string actual)))
-  InvalidTagSize size -> string-concat "GCM tag size must be 12 to 16 bytes: " (nat-to-string size)
+error-message: Error -> String
+error-message error = case error of
+  InvalidIvSize expected actual -> concat "initialization vector must be " (concat (nat-to-string expected) (concat " bytes; received " (nat-to-string actual)))
+  InvalidInputSize actual -> concat "input is not a whole number of 16-byte blocks: " (nat-to-string actual)
+  InvalidNonceSize expected actual -> concat "nonce must be " (concat (nat-to-string expected) (concat " bytes; received " (nat-to-string actual)))
+  InvalidTagSize size -> concat "GCM tag size must be 12 to 16 bytes: " (nat-to-string size)
   MessageTooLarge -> "message exceeds the mode's data limit"
   AuthenticationFailed -> "message authentication failed"
 
@@ -135,25 +137,25 @@ data XorStream
 
 -- | Start a stream from a sixteen-byte initialization vector, with no keystream buffered yet.
 -- The IV also seeds the CFB feedback, so the first commit installs it as the register.
-start-stream: Nat -> BlockCipher -> Bytes -> Result CipherError XorStream
+start-stream: Nat -> BlockCipher -> Bytes -> Result Error XorStream
 start-stream mode cipher iv =
-  if bytes-len iv == 16 then Ok (Keystream cipher mode (block-at iv 0) 0 16 (block-at iv 0))
-  else Err (InvalidIvSize 16 (bytes-len iv))
+  if len iv == 16 then Ok (Keystream cipher mode (block-at iv 0) 0 16 (block-at iv 0))
+  else Err (InvalidIvSize 16 (len iv))
 
 -- | Counter mode: the IV is a 128-bit big-endian counter incremented once per block, wrapping.
-ctr-stream: BlockCipher -> Bytes -> Result CipherError XorStream
+ctr-stream: BlockCipher -> Bytes -> Result Error XorStream
 ctr-stream cipher iv = start-stream 1 cipher iv
 
 -- | Output feedback mode: each keystream block encrypts the previous one, starting from the IV.
-ofb-stream: BlockCipher -> Bytes -> Result CipherError XorStream
+ofb-stream: BlockCipher -> Bytes -> Result Error XorStream
 ofb-stream cipher iv = start-stream 2 cipher iv
 
 -- | Full-block cipher feedback encryption: each keystream block encrypts the previous ciphertext block.
-cfb-encrypt-stream: BlockCipher -> Bytes -> Result CipherError XorStream
+cfb-encrypt-stream: BlockCipher -> Bytes -> Result Error XorStream
 cfb-encrypt-stream cipher iv = start-stream 3 cipher iv
 
 -- | Full-block cipher feedback decryption, the inverse of cfb-encrypt-stream for the same IV.
-cfb-decrypt-stream: BlockCipher -> Bytes -> Result CipherError XorStream
+cfb-decrypt-stream: BlockCipher -> Bytes -> Result Error XorStream
 cfb-decrypt-stream cipher iv = start-stream 4 cipher iv
 
 -- | Produce the next keystream block and advance the register for the stream's mode.
@@ -178,7 +180,7 @@ counter-next block =
 stream-xor: XorStream -> Bytes -> (Bytes, XorStream)
 stream-xor stream input =
   let
-    out = bytes-new (bytes-len input)
+    out = new (len input)
     next = xor-from stream input out 0
   in
   (out, next)
@@ -188,13 +190,13 @@ stream-xor stream input =
 xor-from: XorStream -> Bytes -> Bytes -> Nat -> XorStream
 xor-from stream input out pos = case stream of
   Keystream cipher mode register key used feedback ->
-    if pos >= bytes-len input then stream
-    else if used >= 16 && pos + 16 <= bytes-len input then xor-from (xor-blocks (cfb-commit stream) input out pos) input out (pos + 16 * nat-div (bytes-len input - pos) 16)
+    if pos >= len input then stream
+    else if used >= 16 && pos + 16 <= len input then xor-from (xor-blocks (cfb-commit stream) input out pos) input out (pos + 16 * div (len input - pos) 16)
     else if used >= 16 then xor-from (refill (cfb-commit stream)) input out pos
     else do
       let
         available = 16 - used
-        remaining = bytes-len input - pos
+        remaining = len input - pos
         take = if remaining < available then remaining else available
         shifted = key >> byte-shift used
       xor-tail out input pos take shifted
@@ -214,7 +216,7 @@ gather mode feedback chunk shifted take used =
 xor-blocks: XorStream -> Bytes -> Bytes -> Nat -> XorStream
 xor-blocks stream input out pos = case stream of
   Keystream cipher mode register key used feedback ->
-    if pos + 16 <= bytes-len input then do
+    if pos + 16 <= len input then do
       let
         block = block-at input pos
         stream-key = block-encrypt cipher register
@@ -231,25 +233,25 @@ cfb-commit stream = case stream of
     if mode >= 3 && used == 16 then Keystream cipher mode feedback key used 0 else stream
 
 -- | Apply a validated keystream constructor once and discard the final stream state.
-run-oneshot-stream: (seq: ResultSequencing CipherError) => Result CipherError XorStream -> Bytes -> Result CipherError Bytes
+run-oneshot-stream: (seq: ResultSequencing Error) => Result Error XorStream -> Bytes -> Result Error Bytes
 run-oneshot-stream opened input = do
   stream <- opened
   case stream-xor stream input of (out, _) -> Ok out
 
 -- | One-shot counter-mode XOR from an IV.
-ctr-xor: BlockCipher -> Bytes -> Bytes -> Result CipherError Bytes
+ctr-xor: BlockCipher -> Bytes -> Bytes -> Result Error Bytes
 ctr-xor cipher iv input = run-oneshot-stream (ctr-stream cipher iv) input
 
 -- | One-shot output-feedback XOR from an IV.
-ofb-xor: BlockCipher -> Bytes -> Bytes -> Result CipherError Bytes
+ofb-xor: BlockCipher -> Bytes -> Bytes -> Result Error Bytes
 ofb-xor cipher iv input = run-oneshot-stream (ofb-stream cipher iv) input
 
 -- | One-shot cipher-feedback encryption from an IV.
-cfb-encrypt: BlockCipher -> Bytes -> Bytes -> Result CipherError Bytes
+cfb-encrypt: BlockCipher -> Bytes -> Bytes -> Result Error Bytes
 cfb-encrypt cipher iv input = run-oneshot-stream (cfb-encrypt-stream cipher iv) input
 
 -- | One-shot cipher-feedback decryption from an IV.
-cfb-decrypt: BlockCipher -> Bytes -> Bytes -> Result CipherError Bytes
+cfb-decrypt: BlockCipher -> Bytes -> Bytes -> Result Error Bytes
 cfb-decrypt cipher iv input = run-oneshot-stream (cfb-decrypt-stream cipher iv) input
 
 -- | CBC state: cipher, direction (True encrypts) and the chaining value for the next block.
@@ -258,30 +260,30 @@ data CbcState
   | Cbc: BlockCipher -> Bool -> U128 -> CbcState
 
 -- | Start CBC encryption from a sixteen-byte IV.
-cbc-encrypter: BlockCipher -> Bytes -> Result CipherError CbcState
-cbc-encrypter cipher iv = if bytes-len iv == 16 then Ok (Cbc cipher True (block-at iv 0)) else Err (InvalidIvSize 16 (bytes-len iv))
+cbc-encrypter: BlockCipher -> Bytes -> Result Error CbcState
+cbc-encrypter cipher iv = if len iv == 16 then Ok (Cbc cipher True (block-at iv 0)) else Err (InvalidIvSize 16 (len iv))
 
 -- | Start CBC decryption from a sixteen-byte IV.
-cbc-decrypter: BlockCipher -> Bytes -> Result CipherError CbcState
-cbc-decrypter cipher iv = if bytes-len iv == 16 then Ok (Cbc cipher False (block-at iv 0)) else Err (InvalidIvSize 16 (bytes-len iv))
+cbc-decrypter: BlockCipher -> Bytes -> Result Error CbcState
+cbc-decrypter cipher iv = if len iv == 16 then Ok (Cbc cipher False (block-at iv 0)) else Err (InvalidIvSize 16 (len iv))
 
 -- | Encrypt or decrypt whole blocks, returning fresh output and the state chained to the last block.
 -- Input that is not a multiple of sixteen bytes is rejected before any work; CBC applies no padding.
-cbc-crypt-blocks: CbcState -> Bytes -> Result CipherError (Bytes, CbcState)
+cbc-crypt-blocks: CbcState -> Bytes -> Result Error (Bytes, CbcState)
 cbc-crypt-blocks state input =
-  if nat-rem (bytes-len input) 16 == 0 then
+  if rem (len input) 16 == 0 then
     let
-      out = bytes-new (bytes-len input)
+      out = new (len input)
       next = cbc-from state input out 0
     in
     Ok (out, next)
-  else Err (InvalidInputSize (bytes-len input))
+  else Err (InvalidInputSize (len input))
 
 -- | Chain each block through the cipher in the state's direction.
 cbc-from: CbcState -> Bytes -> Bytes -> Nat -> CbcState
 cbc-from state input out pos = case state of
   Cbc cipher encrypt chain ->
-    if pos + 16 <= bytes-len input then
+    if pos + 16 <= len input then
       let block = block-at input pos in
       if encrypt then do
         let sealed = block-encrypt cipher (block ^ chain)
@@ -294,18 +296,18 @@ cbc-from state input out pos = case state of
     else state
 
 -- | Run a validated CBC state constructor over whole blocks and discard the final chaining state.
-run-oneshot-cbc: (seq: ResultSequencing CipherError) => Result CipherError CbcState -> Bytes -> Result CipherError Bytes
+run-oneshot-cbc: (seq: ResultSequencing Error) => Result Error CbcState -> Bytes -> Result Error Bytes
 run-oneshot-cbc opened input = do
   state <- opened
   res <- cbc-crypt-blocks state input
   case res of (out, _) -> Ok out
 
 -- | One-shot CBC encryption of whole blocks.
-cbc-encrypt: BlockCipher -> Bytes -> Bytes -> Result CipherError Bytes
+cbc-encrypt: BlockCipher -> Bytes -> Bytes -> Result Error Bytes
 cbc-encrypt cipher iv input = run-oneshot-cbc (cbc-encrypter cipher iv) input
 
 -- | One-shot CBC decryption of whole blocks.
-cbc-decrypt: BlockCipher -> Bytes -> Bytes -> Result CipherError Bytes
+cbc-decrypt: BlockCipher -> Bytes -> Bytes -> Result Error Bytes
 cbc-decrypt cipher iv input = run-oneshot-cbc (cbc-decrypter cipher iv) input
 
 -- | A GCM instance: cipher, hash key H, nonce size, tag size and whether GHASH uses carry-less instructions.
@@ -318,12 +320,12 @@ gcm: BlockCipher -> Gcm
 gcm cipher = GcmState cipher (block-encrypt cipher 0) 12 16 (clmul-available 0 /= (0: U32))
 
 -- | GCM with a non-standard nonce size; sizes other than 12 derive the initial counter through GHASH.
-gcm-with-nonce-size: BlockCipher -> Nat -> Result CipherError Gcm
+gcm-with-nonce-size: BlockCipher -> Nat -> Result Error Gcm
 gcm-with-nonce-size cipher size = if size == 0 then Err (InvalidNonceSize 12 0) else case gcm cipher of
   GcmState c h nonce tag fast -> Ok (GcmState c h size tag fast)
 
 -- | GCM with a truncated tag of 12 to 16 bytes.
-gcm-with-tag-size: BlockCipher -> Nat -> Result CipherError Gcm
+gcm-with-tag-size: BlockCipher -> Nat -> Result Error Gcm
 gcm-with-tag-size cipher size = if size >= 12 && size <= 16 then case gcm cipher of
     GcmState c h nonce tag fast -> Ok (GcmState c h nonce size fast)
   else Err (InvalidTagSize size)
@@ -351,8 +353,8 @@ hash-step fast h y = if fast then ghash-multiply-clmul y h else ghash-multiply y
 -- | Absorb an input region into the GHASH accumulator, zero-padding its final partial block.
 ghash-bytes: Bool -> U128 -> U128 -> Bytes -> Nat -> U128
 ghash-bytes fast h y input pos =
-  if pos + 16 <= bytes-len input then ghash-bytes fast h (hash-step fast h (y ^ block-at input pos)) input (pos + 16)
-  else if pos < bytes-len input then hash-step fast h (y ^ partial-block input pos (bytes-len input - pos))
+  if pos + 16 <= len input then ghash-bytes fast h (hash-step fast h (y ^ block-at input pos)) input (pos + 16)
+  else if pos < len input then hash-step fast h (y ^ partial-block input pos (len input - pos))
   else y
 
 -- | The length block: additional-data and ciphertext bit lengths as big-endian 64-bit integers.
@@ -363,7 +365,7 @@ length-block aad text =
 
 -- | A byte length as a U64; lengths are bounded far below 2^63 by the callers' limits.
 length-word: Nat -> U64
-length-word n = if n <= 9223372036854775807 then wrapping-i64-to-u64 (nat-to-i64 n) else max-bound-u64
+length-word n = if n <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 n) else max-bound-u64
 
 -- | Increment the final 32 bits of a counter block as a big-endian integer, wrapping within those bits.
 increment32: U128 -> U128
@@ -378,16 +380,16 @@ increment32 block =
 -- | Initial counter block J0 from the nonce.
 initial-counter: Bool -> U128 -> Bytes -> U128
 initial-counter fast h nonce =
-  if bytes-len nonce == 12 then partial-block nonce 0 12 | ((1: U128) << (120: U32))
-  else hash-step fast h (ghash-bytes fast h 0 nonce 0 ^ length-block 0 (bytes-len nonce))
+  if len nonce == 12 then partial-block nonce 0 12 | ((1: U128) << (120: U32))
+  else hash-step fast h (ghash-bytes fast h 0 nonce 0 ^ length-block 0 (len nonce))
 
 -- | GCTR: XOR input with successive incremented counter blocks, starting at the given counter.
 gctr: BlockCipher -> U128 -> Bytes -> Bytes -> Nat -> Unit
 gctr cipher counter input out pos =
-  if pos + 16 <= bytes-len input then do
+  if pos + 16 <= len input then do
     put-block out pos (block-at input pos ^ block-encrypt cipher counter)
     gctr cipher (increment32 counter) input out (pos + 16)
-  else if pos < bytes-len input then xor-tail out input pos (bytes-len input - pos) (block-encrypt cipher counter)
+  else if pos < len input then xor-tail out input pos (len input - pos) (block-encrypt cipher counter)
   else ()
 
 -- | The full tag for ciphertext and additional data under counter block J0.
@@ -397,52 +399,52 @@ full-tag g counter text aad = case g of
     let
       ya = ghash-bytes fast h 0 aad 0
       yc = ghash-bytes fast h ya text 0
-      s = hash-step fast h (yc ^ length-block (bytes-len aad) (bytes-len text))
+      s = hash-step fast h (yc ^ length-block (len aad) (len text))
     in
     s ^ block-encrypt cipher counter
 
 -- | The plaintext limit, 2^36 - 32 bytes, imposed by the 32-bit block counter.
 within-limit: Bytes -> Bool
-within-limit input = bytes-len input <= 68719476704
+within-limit input = len input <= 68719476704
 
 -- | Encrypt and authenticate: returns ciphertext followed by the tag in fresh storage.
 -- Nonces must never repeat under one key; repetition destroys both confidentiality and authenticity.
-gcm-seal: Gcm -> Bytes -> Bytes -> Bytes -> Result CipherError Bytes
+gcm-seal: Gcm -> Bytes -> Bytes -> Bytes -> Result Error Bytes
 gcm-seal g nonce plaintext aad = case g of
   GcmState cipher h size tag fast ->
-    if bytes-len nonce /= size then Err (InvalidNonceSize size (bytes-len nonce))
-    else if not (within-limit plaintext) then Err MessageTooLarge
+    if len nonce /= size then Err (InvalidNonceSize size (len nonce))
+    else if bool/not (within-limit plaintext) then Err MessageTooLarge
     else do
       let
         j0 = initial-counter fast h nonce
-        out = bytes-new (bytes-len plaintext + tag)
-        body = bytes-new (bytes-len plaintext)
+        out = new (len plaintext + tag)
+        body = new (len plaintext)
       gctr cipher (increment32 j0) plaintext body 0
-      bytes-copy-range out body 0 0 (bytes-len body)
+      copy-range out body 0 0 (len body)
       let full = block-to-bytes (full-tag g j0 body aad)
-      if tag <= bytes-len full && bytes-len body + tag <= bytes-len out then bytes-copy-range out full (bytes-len body) 0 tag
+      if tag <= len full && len body + tag <= len out then copy-range out full (len body) 0 tag
         else ()
       Ok out
 
 -- | Verify and decrypt ciphertext followed by its tag. Verification is constant time, and
 -- AuthenticationFailed is returned without any plaintext when the tag does not match.
-gcm-open: Gcm -> Bytes -> Bytes -> Bytes -> Result CipherError Bytes
+gcm-open: Gcm -> Bytes -> Bytes -> Bytes -> Result Error Bytes
 gcm-open g nonce sealed aad = case g of
   GcmState cipher h size tag fast ->
-    if bytes-len nonce /= size then Err (InvalidNonceSize size (bytes-len nonce))
-    else if bytes-len sealed < tag then Err AuthenticationFailed
+    if len nonce /= size then Err (InvalidNonceSize size (len nonce))
+    else if len sealed < tag then Err AuthenticationFailed
     else do
       let
-        n = bytes-len sealed - tag
-        text = bytes-new n
-      bytes-copy-range text sealed 0 0 n
+        n = len sealed - tag
+        text = new n
+      copy-range text sealed 0 0 n
       let
         j0 = initial-counter fast h nonce
         expected = full-tag g j0 text aad
         received = partial-block sealed n tag
         difference = (expected ^ received) & prefix-mask tag
       if difference == (0: U128) then do
-          let out = bytes-new n
+          let out = new n
           gctr cipher (increment32 j0) text out 0
           Ok out
         else Err AuthenticationFailed

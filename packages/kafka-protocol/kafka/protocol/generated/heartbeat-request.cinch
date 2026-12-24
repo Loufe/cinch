@@ -2,22 +2,21 @@
 -- API key: 12 | Valid versions: 0-4 | Flexible versions: 4+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (KafkaString, mk-kafka-string, null-kafka-string)
+import kafka/protocol/wire (Error, UnsupportedVersion, put-i32-be, run-put-with, get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export HeartbeatRequest (..), default-heartbeat-request, put-heartbeat-request, get-heartbeat-request, encode-heartbeat-request, decode-heartbeat-request
-export heartbeat-request-meta, heartbeat-request-min-version, heartbeat-request-max-version
+export HeartbeatRequest (..), default, put, get, encode, decode
+export heartbeat-request-meta, min-version, max-version
 
 data HeartbeatRequest = {
   group-id: KafkaString,
@@ -26,19 +25,19 @@ data HeartbeatRequest = {
   group-instance-id: KafkaString,
 
 }
-default-heartbeat-request: HeartbeatRequest
-default-heartbeat-request = HeartbeatRequest { group-id = mk-kafka-string "", generation-id = 0, member-id = mk-kafka-string "", group-instance-id = null-kafka-string }
+default: HeartbeatRequest
+default = HeartbeatRequest { group-id = mk-kafka-string "", generation-id = 0, member-id = mk-kafka-string "", group-instance-id = null-kafka-string }
 
-put-heartbeat-request: I16 -> BytesBuilder %1 -> HeartbeatRequest -> BytesBuilder
-put-heartbeat-request ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> HeartbeatRequest -> BytesBuilder
+put ver bb0 msg =
   let bb1 = (put-versioned-string ver 4) bb0 msg.group-id in
   let bb2 = put-i32-be bb1 msg.generation-id in
   let bb3 = (put-versioned-string ver 4) bb2 msg.member-id in
   let bb4 = if ge-i16 ver 3 then (put-versioned-string ver 4) bb3 msg.group-instance-id else bb3 in
   if ge-i16 ver 4 then put-empty-tagged-fields bb4 else bb4
 
-get-heartbeat-request: I16 -> Bytes -> I64 -> I64 -> Result WireError (HeartbeatRequest, I64)
-get-heartbeat-request ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (HeartbeatRequest, I64)
+get ver buf p0 end =
   case get-versioned-string ver 4 buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -56,32 +55,32 @@ get-heartbeat-request ver buf p0 end =
                     Ok p-tags ->
                       Ok (HeartbeatRequest { group-id = v0, generation-id = v1, member-id = v2, group-instance-id = v3 }, p-tags)
 
-heartbeat-request-min-version: I16
-heartbeat-request-min-version = 0
+min-version: I16
+min-version = 0
 
-heartbeat-request-max-version: I16
-heartbeat-request-max-version = 4
+max-version: I16
+max-version = 4
 
-heartbeat-request-meta: MessageMeta
-heartbeat-request-meta = MessageMeta { api-key = 12, min-version = 0, max-version = 4, flexible-version = Some 4 }
+heartbeat-request-meta: Meta
+heartbeat-request-meta = Meta { api-key = 12, min-version = 0, max-version = 4, flexible-version = Some 4 }
 
-encode-heartbeat-request: I16 -> HeartbeatRequest -> Result WireError Bytes
-encode-heartbeat-request ver msg =
+encode: I16 -> HeartbeatRequest -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 0 && le-i16 ver 4 then
-    Ok (run-wire-put-with (put-heartbeat-request ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "HeartbeatRequest" ver)
+    Err (UnsupportedVersion "HeartbeatRequest" ver)
 
-decode-heartbeat-request: I16 -> Bytes -> Result WireError HeartbeatRequest
-decode-heartbeat-request ver buf =
+decode: I16 -> Bytes -> Result Error HeartbeatRequest
+decode ver buf =
   if ge-i16 ver 0 && le-i16 ver 4 then
-    run-wire-get (get-heartbeat-request ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "HeartbeatRequest" ver)
+    Err (UnsupportedVersion "HeartbeatRequest" ver)
 
-instance KafkaMessage_HeartbeatRequest: KafkaMessage HeartbeatRequest
+instance KafkaMessage_HeartbeatRequest: Message HeartbeatRequest
   message-meta _ = heartbeat-request-meta
 
 instance WireCodec_HeartbeatRequest: WireCodec HeartbeatRequest
-  wire-encode ver msg = encode-heartbeat-request ver msg
-  wire-decode ver buf = decode-heartbeat-request ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

@@ -1,6 +1,10 @@
 -- Validate the producer contracts before passing an object to codegen.
 -- Checking scalar reexports needs inference. Keep that dependency here
 -- so the backend can build independently of the checker.
+import data/hash-map as hash-map
+import data/list as list
+import data/bytes as bytes
+import data/bool as bool
 import cinch/soa/index (nat-to-u64-clamped)
 import cinch/load (LoadedInterface, load-object-interfaces-with-known, load-object-interface-sources)
 import cinch/load (ValidatedInterfaces, validated-interface-sources-match, validated-interface-references-match, load-referenced-object-interfaces, known-contract-end)
@@ -12,16 +16,17 @@ import cinch/runtime-abi (runtime-abi-int)
 import cinch/runtime-artifact (SelectedRuntimeArtifact, read-selected-runtime-artifact)
 import cinch/builtin (scalar-intrinsic)
 import cinch/infer/alloc (scalar-interface-contract-matches)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import cinch/document
-import data/nat (nat-to-i64)
-import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-bytes-slice, bb-push-u8, bb-finish)
-import text/json (json-space-end, json-value-end)
+import data/string as string
+import data/nat (to-i64)
+import data/bytes-builder (BytesBuilder, with-capacity, push-bytes-slice, push-u8, finish)
+import text/json (space-end, value-end)
 import text/lex (bytes-slice)
-import text/parse (ParseOutcome, Parsed)
+import text/parse (Outcome, Parsed)
 import algebra/semigroup
-import data/path (path-from-string)
-import effect/fs (fs-read)
+import data/path (from-string)
+import effect/fs (read)
 import effect/sequencing (ResultSequencing, OptionSequencing)
 import data/list (any, foldl)
 import cinch/object (RuntimeObject, runtime-inventory, byte-at, field)
@@ -38,7 +43,7 @@ export PackedClient (..), read-packed-client, packed-client-key, admit-packed-cl
 -- canonicalising each one and parsing it back derived nothing the document
 -- does not state, and the load derives its identity from the document
 -- itself (`load-interface-from-document`).
-interface-files: Json -> Result String (List (String, String, Json))
+interface-files: Json -> Result String (list/List (String, String, Json))
 interface-files doc = case doc of
   JArr row rest -> (case (field "module" row, field "iface_hash" row, field "interface" row) of
     (JStr name, JStr hash, JObj key value tail) -> (case interface-files rest of
@@ -56,12 +61,12 @@ foreign-symbol-row: String -> String -> Json -> Bool
 foreign-symbol-row symbol owner rows = case rows of
   JArr row rest -> (case (field "symbol" row, field "kind" row, field "abi" row, field "external" row) of
     (JStr name, JStr direction, JStr abi, JStr external) ->
-      (symbol == owner <> "." <> name && direction == "import" && abi == "ccall" && string-length external > 0) || foreign-symbol-row symbol owner rest
+      (symbol == owner <> "." <> name && direction == "import" && abi == "ccall" && string/length external > 0) || foreign-symbol-row symbol owner rest
     other -> foreign-symbol-row symbol owner rest)
   other -> False
-foreign-symbol: String -> List LoadedInterface -> Bool
+foreign-symbol: String -> list/List LoadedInterface -> Bool
 foreign-symbol symbol interfaces = any (\first -> foreign-symbol-row symbol ((first: LoadedInterface).name) (field "foreign" (field "exports" (first.doc)))) interfaces
-foreign-values-only: Json -> List LoadedInterface -> Bool
+foreign-values-only: Json -> list/List LoadedInterface -> Bool
 foreign-values-only rows interfaces = case rows of
   JArr row rest -> (case (field "symbol" row, field "resolved" row, field "total_body" row) of
     (JStr symbol, JNull, JNull) -> foreign-symbol symbol interfaces && foreign-values-only rest interfaces
@@ -75,7 +80,7 @@ opaque-types-only rows = case rows of
     other -> False)
   JArrEnd -> True
   other -> False
-foreign-interface-only: LoadedInterface -> List LoadedInterface -> Bool
+foreign-interface-only: LoadedInterface -> list/List LoadedInterface -> Bool
 foreign-interface-only wanted interfaces = let exports = field "exports" (wanted.doc) in
   case (field "instances" exports, field "signatures" exports) of
     (JArrEnd, JArrEnd) -> opaque-types-only (field "types" exports) && foreign-values-only (field "values" exports) interfaces
@@ -102,34 +107,34 @@ scalar-reexport-row wanted defining rows = case rows of
   JArr row rest ->
     (case (field "symbol" row, field "scheme" row, field "resolved" row, field "total_body" row) of
       (JStr identity, JStr scheme, JObj key value tail, JNull) ->
-        bytes-compare (canonical-bytes (scalar-reexport-contract wanted)) (canonical-bytes (scalar-reexport-contract row)) == 0
+        bytes/compare (canonical-bytes (scalar-reexport-contract wanted)) (canonical-bytes (scalar-reexport-contract row)) == 0
           && scalar-reexport-foreign identity row (defining.name) (field "foreign" (field "exports" (defining.doc)))
       other -> False) || scalar-reexport-row wanted defining rest
   other -> False
 -- | Resolve a scalar alias only through the provider's already checked interface inventory.
-scalar-reexport-value: Json -> List LoadedInterface -> Bool
+scalar-reexport-value: Json -> list/List LoadedInterface -> Bool
 scalar-reexport-value wanted represented = any (\defining -> scalar-reexport-row wanted defining (field "values" (field "exports" ((defining: LoadedInterface).doc)))) represented
 -- | Require exact represented contracts for every scalar exported by a code-free facade.
-scalar-reexport-values: Json -> List LoadedInterface -> Bool
+scalar-reexport-values: Json -> list/List LoadedInterface -> Bool
 scalar-reexport-values rows represented = case rows of
   JArr row rest -> scalar-reexport-value row represented && scalar-reexport-values rest represented
   JArrEnd -> True
   other -> False
 -- | Admit only implementation-free scalar aliases; ordinary values and new defining contracts still require an object.
-scalar-reexport-only: LoadedInterface -> List LoadedInterface -> Bool
+scalar-reexport-only: LoadedInterface -> list/List LoadedInterface -> Bool
 scalar-reexport-only wanted represented = let doc = wanted.doc in let exports = field "exports" doc in
   case (field "types" exports, field "instances" exports, field "signatures" exports, field "foreign" exports, field "units" doc) of
     (JArrEnd, JArrEnd, JArrEnd, JArrEnd, JArrEnd) -> scalar-reexport-values (field "values" exports) represented
     other -> False
 -- | Preserve represented module hashes and separately classify code-free external aliases.
-matching-interfaces: List LoadedInterface -> List LoadedInterface -> Bool
+matching-interfaces: list/List LoadedInterface -> list/List LoadedInterface -> Bool
 matching-interfaces wanted actual =
-  matching-interface-list wanted (index-object-interfaces (reverse actual) hash-map-empty) wanted actual
-index-object-interfaces: List LoadedInterface -> HashMap String LoadedInterface -> HashMap String LoadedInterface
-index-object-interfaces actual indexed = foldl (\acc first -> hash-map-insert ((first: LoadedInterface).name) first acc) indexed actual
-matching-interface-list: List LoadedInterface -> HashMap String LoadedInterface -> List LoadedInterface -> List LoadedInterface -> Bool
+  matching-interface-list wanted (index-object-interfaces (reverse actual) empty) wanted actual
+index-object-interfaces: list/List LoadedInterface -> HashMap String LoadedInterface -> HashMap String LoadedInterface
+index-object-interfaces actual indexed = foldl (\acc first -> hash-map/insert ((first: LoadedInterface).name) first acc) indexed actual
+matching-interface-list: list/List LoadedInterface -> HashMap String LoadedInterface -> list/List LoadedInterface -> list/List LoadedInterface -> Bool
 matching-interface-list remaining indexed wanted actual =
-  all (\first -> case hash-map-lookup ((first: LoadedInterface).name) indexed of
+  all (\first -> case hash-map/lookup ((first: LoadedInterface).name) indexed of
     Some represented -> first.hash == represented.hash
     None -> foreign-interface-only first wanted || scalar-reexport-only first actual) remaining
 
@@ -137,20 +142,20 @@ matching-interface-list remaining indexed wanted actual =
 -- manifest once and passes the document on, because the same bytes are also
 -- the artifact it returns: parsing them a second time to recover them was
 -- one whole manifest parse per compile.
-parse-runtime-object: String -> List LoadedInterface -> Bytes -> Json -> Result String RuntimeObject
+parse-runtime-object: String -> list/List LoadedInterface -> Bytes -> Json -> Result String RuntimeObject
 parse-runtime-object = parse-runtime-object-mode True
-parse-runtime-object-mode: Bool -> String -> List LoadedInterface -> Bytes -> Json -> Result String RuntimeObject
+parse-runtime-object-mode: Bool -> String -> list/List LoadedInterface -> Bytes -> Json -> Result String RuntimeObject
 parse-runtime-object-mode reclaim expected-triple interfaces code doc = parse-runtime-object-contracts reclaim expected-triple interfaces code doc EmbeddedContracts
 data ObjectContracts
   | EmbeddedContracts: ObjectContracts
-  | CarvedContracts: ValidatedInterfaces -> Bytes -> List (Nat, Nat, Nat) -> ObjectContracts
+  | CarvedContracts: ValidatedInterfaces -> Bytes -> list/List (Nat, Nat, Nat) -> ObjectContracts
   | ReferencedContracts: ValidatedInterfaces -> ObjectContracts
-parse-runtime-object-contracts: Bool -> String -> List LoadedInterface -> Bytes -> Json -> ObjectContracts -> Result String RuntimeObject
+parse-runtime-object-contracts: Bool -> String -> list/List LoadedInterface -> Bytes -> Json -> ObjectContracts -> Result String RuntimeObject
 parse-runtime-object-contracts reclaim expected-triple interfaces code doc contracts =
-  if not (case (field "schema" doc, field "runtime_abi" doc, field "word_size" doc, field "endian" doc, field "reclaim" doc, field "target" doc, field "self_describing" doc) of
+  if bool/not (case (field "schema" doc, field "runtime_abi" doc, field "word_size" doc, field "endian" doc, field "reclaim" doc, field "target" doc, field "self_describing" doc) of
     (JNum 1, JNum actual-abi, JNum bits, JStr endian, JBool counted, JStr actual, JBool True) -> counted == reclaim && actual-abi == runtime-abi-int && expected-triple == actual
       && (case profile-of-triple actual of
-        Ok profile -> endian == profile.endian && bits == nat-to-int (profile.word-size)
+        Ok profile -> endian == profile.endian && bits == to-int (profile.word-size)
         Err message -> False)
     other -> False) then Err "runtime object target, ownership or block ABI mismatch" else
     (case field "object_content_hash" doc of
@@ -160,7 +165,7 @@ parse-runtime-object-contracts reclaim expected-triple interfaces code doc contr
 
 -- Exact membership and bytes give the same closed interface set, including
 -- its dependency, nominal and body checks, regardless of the row order.
-object-contracts-match: List LoadedInterface -> Json -> ObjectContracts -> Result String Bool
+object-contracts-match: list/List LoadedInterface -> Json -> ObjectContracts -> Result String Bool
 object-contracts-match interfaces doc contracts = case contracts of
   EmbeddedContracts -> (case interface-files (field "interfaces" doc) of
     Err message -> Err message
@@ -182,7 +187,7 @@ object-contracts-match interfaces doc contracts = case contracts of
           None -> Ok False))
     other -> Err "runtime object contains both interface references and embedded public contracts")
 
-referenced-interface-rows: Json -> Json -> Result String (List (String, String, Option Json))
+referenced-interface-rows: Json -> Json -> Result String (list/List (String, String, Option Json))
 referenced-interface-rows refs private = case private of
   JNull -> read-interface-references refs None
   other -> (case interface-files private of
@@ -191,7 +196,7 @@ referenced-interface-rows refs private = case private of
     Err message -> Err message
     other -> Err "runtime object has multiple private interface contracts")
 
-read-interface-references: Json -> Option (String, String, Json) -> Result String (List (String, String, Option Json))
+read-interface-references: Json -> Option (String, String, Json) -> Result String (list/List (String, String, Option Json))
 read-interface-references refs private = case refs of
   JArr row rest -> (case (field "module" row, field "iface_hash" row, field "interface" row) of
     (JStr name, JStr hash, JNull) -> (case private of
@@ -203,7 +208,7 @@ read-interface-references refs private = case refs of
   JArrEnd -> (case private of None -> Ok []; other -> Err "runtime object private interface has no reference")
   other -> Err "missing runtime object interface references"
 
-prepend-interface-reference: String -> String -> Option Json -> Result String (List (String, String, Option Json)) -> Result String (List (String, String, Option Json))
+prepend-interface-reference: String -> String -> Option Json -> Result String (list/List (String, String, Option Json)) -> Result String (list/List (String, String, Option Json))
 prepend-interface-reference name hash doc rest = case rest of
   Err message -> Err message
   Ok refs -> Ok ((name, hash, doc) : refs)
@@ -211,10 +216,10 @@ prepend-interface-reference name hash doc rest = case rest of
 -- A row and a span belong together by the row's position, so a row whose
 -- contract was not carved (it was not an object) is a mismatch here and
 -- the caller reads the manifest whole.
-interface-sources: Bytes -> Json -> Nat -> List (Nat, Nat, Nat) -> Result String (List (String, String, Bytes))
+interface-sources: Bytes -> Json -> Nat -> list/List (Nat, Nat, Nat) -> Result String (list/List (String, String, Bytes))
 interface-sources src rows ordinal spans = case rows of
   JArr row rest -> (case (field "module" row, field "iface_hash" row, field "interface" row, spans) of
-    (JStr name, JStr hash, JNull, (at, start, end) : more) | at == ordinal && end <= bytes-len src ->
+    (JStr name, JStr hash, JNull, (at, start, end) : more) | at == ordinal && end <= bytes/len src ->
       (case interface-sources src rest (ordinal + 1) more of
         Err message -> Err message
         Ok others -> Ok ((name, hash, bytes-slice src (nat-to-u64-clamped start) (nat-to-u64-clamped end)) : others))
@@ -243,40 +248,40 @@ interface-sources src rows ordinal spans = case rows of
 data Carved = {
   pieces: BytesBuilder,
   copied: Nat,
-  spans: List (Nat, Nat, Nat),
+  spans: list/List (Nat, Nat, Nat),
 }
 -- The byte at an offset, or 256 past the end.
 spells: Bytes -> Nat -> Bytes -> Nat -> Bool
-spells src at word i = if i < bytes-len word then byte-at src (at + i) == bytes-get word i && spells src at word (i + 1) else True
+spells src at word i = if i < bytes/len word then byte-at src (at + i) == get word i && spells src at word (i + 1) else True
 -- Whether the quoted key at `at`, ending before `end`, is `word`.
 key-spells: Bytes -> Nat -> Nat -> Bytes -> Bool
-key-spells src at end word = end == at + bytes-len word && spells src at word 0
+key-spells src at end word = end == at + bytes/len word && spells src at word 0
 -- The offset of the bracket that opens the top-level `interfaces` member, or 0.
 contract-table: Bytes -> Nat
-contract-table src = let open = json-space-end src 0 in
-  if byte-at src open == 123 then contract-table-from src (json-space-end src (open + 1)) (string-to-bytes "\"interfaces\"") else 0
+contract-table src = let open = space-end src 0 in
+  if byte-at src open == 123 then contract-table-from src (space-end src (open + 1)) (to-bytes "\"interfaces\"") else 0
 #[diverges]
 contract-table-from: Bytes -> Nat -> Bytes -> Nat
 contract-table-from src at word =
   if byte-at src at == 34 then
-    let key-end = json-value-end src at
-        colon = json-space-end src key-end
+    let key-end = value-end src at
+        colon = space-end src key-end
     in if key-end == 0 || byte-at src colon /= 58 then 0 else
-      let value = json-space-end src (colon + 1) in
+      let value = space-end src (colon + 1) in
       if key-spells src at key-end word then (if byte-at src value == 91 then value else 0)
-      else let after = json-value-end src value in
-        let next = json-space-end src after in
-        if after == 0 || byte-at src next /= 44 then 0 else contract-table-from src (json-space-end src (next + 1)) word
+      else let after = value-end src value in
+        let next = space-end src after in
+        if after == 0 || byte-at src next /= 44 then 0 else contract-table-from src (space-end src (next + 1)) word
   else 0
 -- From an element's first byte to the offset after the table's closing
 -- bracket, or 0.
 #[diverges]
 carve-rows: Bytes -> Nat -> Nat -> Bytes -> (String -> Bytes -> Nat -> Option Nat) -> Carved -> (Nat, Carved)
 carve-rows src at ordinal word known carved =
-  case (if byte-at src at == 123 then carve-row src (json-space-end src (at + 1)) ordinal word known "" carved else (json-value-end src at, carved)) of
+  case (if byte-at src at == 123 then carve-row src (space-end src (at + 1)) ordinal word known "" carved else (value-end src at, carved)) of
     (after, next) -> if after == 0 then (0, next) else
-      let close = json-space-end src after in
-      if byte-at src close == 44 then carve-rows src (json-space-end src (close + 1)) (ordinal + 1) word known next
+      let close = space-end src after in
+      if byte-at src close == 44 then carve-rows src (space-end src (close + 1)) (ordinal + 1) word known next
       else if byte-at src close == 93 then (close + 1, next)
       else (0, next)
 -- From a member's opening quotation mark to the offset after the row's
@@ -286,18 +291,18 @@ carve-row: Bytes -> Nat -> Nat -> Bytes -> (String -> Bytes -> Nat -> Option Nat
 carve-row src at ordinal word known hint carved =
   if byte-at src at == 125 then (at + 1, carved)
   else if byte-at src at == 34 then
-    let key-end = json-value-end src at
-        colon = json-space-end src key-end
+    let key-end = value-end src at
+        colon = space-end src key-end
     in if key-end == 0 || byte-at src colon /= 58 then (0, carved) else
-      let value = json-space-end src (colon + 1) in
+      let value = space-end src (colon + 1) in
       let is-contract = key-spells src at key-end word && byte-at src value == 123 in
-      let after = if is-contract then (case known hint src value of Some end -> end; None -> json-value-end src value) else json-value-end src value in
+      let after = if is-contract then (case known hint src value of Some end -> end; None -> value-end src value) else value-end src value in
       if after == 0 then (0, carved) else
         let next = if is-contract then carve-span src value after ordinal carved else carved
-            close = json-space-end src after
+            close = space-end src after
         in if byte-at src close == 44 then
-          let hash = if key-spells src at key-end (string-to-bytes "\"iface_hash\"") then literal-contract-hash src value after else hint in
-          carve-row src (json-space-end src (close + 1)) ordinal word known hash next
+          let hash = if key-spells src at key-end (to-bytes "\"iface_hash\"") then literal-contract-hash src value after else hint in
+          carve-row src (space-end src (close + 1)) ordinal word known hash next
         else if byte-at src close == 125 then (close + 1, next)
         else (0, next)
   else (0, carved)
@@ -305,40 +310,40 @@ carve-row src at ordinal word known hint carved =
 -- The reduced manifest parser still checks the complete row.
 literal-contract-hash: Bytes -> Nat -> Nat -> String
 literal-contract-hash src start end =
-  if end <= bytes-len src && start + 1 < end && byte-at src start == 34 && byte-at src (end - 1) == 34 then
-    case string-from-bytes (bytes-slice src (nat-to-u64-clamped (start + 1)) (nat-to-u64-clamped (end - 1))) of Some hash -> hash; None -> ""
+  if end <= bytes/len src && start + 1 < end && byte-at src start == 34 && byte-at src (end - 1) == 34 then
+    case from-bytes (bytes-slice src (nat-to-u64-clamped (start + 1)) (nat-to-u64-clamped (end - 1))) of Some hash -> hash; None -> ""
   else ""
 
 nat-to-i64-clamped: Nat -> I64
-nat-to-i64-clamped n = if n <= 9223372036854775807 then nat-to-i64 n else 0
+nat-to-i64-clamped n = if n <= 9223372036854775807 then to-i64 n else 0
 
 carve-span: Bytes -> Nat -> Nat -> Nat -> Carved -> Carved
 carve-span src value after ordinal carved = case carved of
   Carved pieces copied spans ->
-    if value <= bytes-len src then
+    if value <= bytes/len src then
       let off = nat-to-i64-clamped copied
           len = if copied <= value then nat-to-i64-clamped (value - copied) else 0
-          p1 = bb-push-bytes-slice pieces src off len
-          p2 = bb-push-u8 (bb-push-u8 (bb-push-u8 (bb-push-u8 p1 110) 117) 108) 108
+          p1 = push-bytes-slice pieces src off len
+          p2 = push-u8 (push-u8 (push-u8 (push-u8 p1 110) 117) 108) 108
       in Carved p2 after ((ordinal, value, after) : spans)
     else carved
-carve-contracts: ValidatedInterfaces -> Bytes -> Option (Bytes, List (Nat, Nat, Nat))
+carve-contracts: ValidatedInterfaces -> Bytes -> Option (Bytes, list/List (Nat, Nat, Nat))
 carve-contracts validated src = let table = contract-table src in
   if table == 0 then None else
-    (case carve-rows src (json-space-end src (table + 1)) 0 (string-to-bytes "\"interface\"") (known-contract-end validated) (Carved (bb-with-capacity 4096) 0 []) of
+    (case carve-rows src (space-end src (table + 1)) 0 (to-bytes "\"interface\"") (known-contract-end validated) (Carved (with-capacity 4096) 0 []) of
       (after, Carved pieces copied spans) -> if after == 0 then None else
         (case spans of
           [] -> None
-          other -> let end = bytes-len src in
-            if end <= bytes-len src then
+          other -> let end = bytes/len src in
+            if end <= bytes/len src then
               let off = nat-to-i64-clamped copied
                   len = if copied <= end then nat-to-i64-clamped (end - copied) else 0
-              in Some (bb-finish (bb-push-bytes-slice pieces src off len), reverse spans)
+              in Some (finish (push-bytes-slice pieces src off len), reverse spans)
             else None))
 
 -- The build driver supplies cryptographic identities for both artifacts.
 -- Paths remain individual words; no shell expansion participates in loading.
-read-runtime-object: (seq: ResultSequencing String) => List LoadedInterface -> String -> [IO] Result String RuntimeObject
+read-runtime-object: (seq: ResultSequencing String) => list/List LoadedInterface -> String -> [IO] Result String RuntimeObject
 read-runtime-object interfaces path = do
   loaded <- read-runtime-object-document interfaces path
   case loaded of
@@ -346,9 +351,9 @@ read-runtime-object interfaces path = do
 
 -- Keep the manifest and object bytes from the same authenticated read.
 -- Object production must not reopen unchecked metadata after admission.
-read-runtime-object-document: List LoadedInterface -> String -> [IO] Result String (RuntimeObject, Json, String, Bytes)
+read-runtime-object-document: list/List LoadedInterface -> String -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 read-runtime-object-document = read-runtime-object-mode True
-read-runtime-object-mode: (seq: ResultSequencing String) => Bool -> List LoadedInterface -> String -> [IO] Result String (RuntimeObject, Json, String, Bytes)
+read-runtime-object-mode: (seq: ResultSequencing String) => Bool -> list/List LoadedInterface -> String -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 read-runtime-object-mode reclaim interfaces path = do
   configuration <- read-runtime-object-config path
   admit-runtime-object-mode reclaim interfaces configuration
@@ -361,10 +366,10 @@ data RuntimeObjectConfig = {
   metadata-hash: String,
   runtime-file: Option String,
 }
-runtime-object-input-files: RuntimeObjectConfig -> List String
+runtime-object-input-files: RuntimeObjectConfig -> list/List String
 runtime-object-input-files configuration = [configuration.object-file, configuration.object-metadata-file] <> (case configuration.runtime-file of Some file -> [file]; None -> [])
 read-runtime-object-config: String -> [IO] Result String RuntimeObjectConfig
-read-runtime-object-config path = case fs-read (path-from-string path) of
+read-runtime-object-config path = case read (from-string path) of
   Err error -> Err "cannot read runtime object configuration"
   Ok bytes -> case parse-json path bytes of
     Parsed doc [] -> (case (field "schema" doc, field "target" doc, field "object" doc, field "metadata" doc, field "object_sha256" doc, field "metadata_sha256" doc) of
@@ -394,7 +399,7 @@ read-packed-client configuration = case configuration of
   RuntimeObjectConfig triple object-file package-file object-hash package-hash runtime-file ->
     case read-package-source package-file of
       Err message -> Err ("bootstrap.interfaces: " <> message)
-      Ok package -> case fs-read (path-from-string object-file) of
+      Ok package -> case read (from-string object-file) of
         Err error -> Err "bootstrap.object: cannot read runtime object artifacts"
         Ok code -> if sha256-hex package == package-hash && sha256-hex code == object-hash then
           Ok (PackedClient triple object-file object-hash package-hash code package)
@@ -416,21 +421,21 @@ admit-packed-client packed reclaim = case packed of
             Err message -> Err ("bootstrap.object: " <> message)
             Ok (provider, document, path, bytes) -> Ok (checked, provider, document)
 
-admit-runtime-object: List LoadedInterface -> RuntimeObjectConfig -> [IO] Result String (RuntimeObject, Json, String, Bytes)
+admit-runtime-object: list/List LoadedInterface -> RuntimeObjectConfig -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 admit-runtime-object = admit-runtime-object-mode True
-admit-runtime-object-mode: Bool -> List LoadedInterface -> RuntimeObjectConfig -> [IO] Result String (RuntimeObject, Json, String, Bytes)
+admit-runtime-object-mode: Bool -> list/List LoadedInterface -> RuntimeObjectConfig -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 admit-runtime-object-mode reclaim interfaces configuration = admit-runtime-object-artifacts None False reclaim interfaces configuration
 
-admit-runtime-object-artifacts: Option ValidatedInterfaces -> Bool -> Bool -> List LoadedInterface -> RuntimeObjectConfig -> [IO] Result String (RuntimeObject, Json, String, Bytes)
+admit-runtime-object-artifacts: Option ValidatedInterfaces -> Bool -> Bool -> list/List LoadedInterface -> RuntimeObjectConfig -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 admit-runtime-object-artifacts validated carve reclaim interfaces configuration = case configuration of
   RuntimeObjectConfig expected-triple object-file metadata-file object-hash metadata-hash runtime-file ->
-    (case (fs-read (path-from-string object-file), fs-read (path-from-string metadata-file)) of
+    (case (read (from-string object-file), read (from-string metadata-file)) of
       (Ok code, Ok metadata) -> if sha256-hex code == object-hash && sha256-hex metadata == metadata-hash then
         parse-runtime-object-bytes validated carve reclaim expected-triple interfaces object-file metadata-file code metadata
         else Err "runtime object artifact digest mismatch"
       other -> Err "cannot read runtime object artifacts")
 
-parse-runtime-object-bytes: Option ValidatedInterfaces -> Bool -> Bool -> String -> List LoadedInterface -> String -> String -> Bytes -> Bytes -> [IO] Result String (RuntimeObject, Json, String, Bytes)
+parse-runtime-object-bytes: Option ValidatedInterfaces -> Bool -> Bool -> String -> list/List LoadedInterface -> String -> String -> Bytes -> Bytes -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 parse-runtime-object-bytes validated carve reclaim expected-triple interfaces object-file metadata-file code metadata =
   case packaged-abi metadata of
     Err message -> Err message
@@ -441,20 +446,20 @@ parse-runtime-object-bytes validated carve reclaim expected-triple interfaces ob
         None -> parse-runtime-abi-json validated reclaim expected-triple interfaces object-file metadata-file code metadata)
       other -> parse-runtime-abi-json validated reclaim expected-triple interfaces object-file metadata-file code metadata)
 
-parse-runtime-abi-json: Option ValidatedInterfaces -> Bool -> String -> List LoadedInterface -> String -> String -> Bytes -> Bytes -> Result String (RuntimeObject, Json, String, Bytes)
+parse-runtime-abi-json: Option ValidatedInterfaces -> Bool -> String -> list/List LoadedInterface -> String -> String -> Bytes -> Bytes -> Result String (RuntimeObject, Json, String, Bytes)
 parse-runtime-abi-json validated reclaim expected-triple interfaces object-file metadata-file code abi =
   case parse-json metadata-file abi of
     Parsed artifact [] -> parse-runtime-abi validated reclaim expected-triple interfaces object-file code artifact
     other -> Err "runtime object manifest is not valid JSON"
 
-parse-runtime-abi: Option ValidatedInterfaces -> Bool -> String -> List LoadedInterface -> String -> Bytes -> Json -> Result String (RuntimeObject, Json, String, Bytes)
+parse-runtime-abi: Option ValidatedInterfaces -> Bool -> String -> list/List LoadedInterface -> String -> Bytes -> Json -> Result String (RuntimeObject, Json, String, Bytes)
 parse-runtime-abi validated reclaim expected-triple interfaces object-file code artifact =
   case (field "interface_refs" artifact, validated) of
     (JNull, other) -> parsed-runtime-interface reclaim expected-triple interfaces object-file code artifact EmbeddedContracts
     (refs, Some checked) -> parsed-runtime-interface reclaim expected-triple interfaces object-file code artifact (ReferencedContracts checked)
     other -> Err "runtime object interface references require a checked interface set"
 
-parsed-runtime-interface: (seq: ResultSequencing String) => Bool -> String -> List LoadedInterface -> String -> Bytes -> Json -> ObjectContracts -> Result String (RuntimeObject, Json, String, Bytes)
+parsed-runtime-interface: (seq: ResultSequencing String) => Bool -> String -> list/List LoadedInterface -> String -> Bytes -> Json -> ObjectContracts -> Result String (RuntimeObject, Json, String, Bytes)
 parsed-runtime-interface reclaim triple interfaces object-file code artifact contracts = do
   provider <- parse-runtime-object-contracts reclaim triple interfaces code artifact contracts
   Ok (provider, artifact, object-file, code)
@@ -468,7 +473,7 @@ admit-runtime-object-view carve reclaim validated configuration =
 admit-runtime-object-package-client: Bool -> ValidatedInterfaces -> RuntimeObjectConfig -> PackageSnapshot -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 admit-runtime-object-package-client reclaim validated configuration package-snapshot = case configuration of
   RuntimeObjectConfig expected-triple object-file metadata-file object-hash metadata-hash runtime-file ->
-    (case fs-read (path-from-string object-file) of
+    (case read (from-string object-file) of
       Err error -> Err "cannot read runtime object artifacts"
       Ok code -> if sha256-hex code /= object-hash then Err "runtime object artifact digest mismatch" else
         (case authenticated-snapshot-abi metadata-hash package-snapshot of

@@ -1,0 +1,734 @@
+-- Text.Time.Iso: ISO 8601 extended format and RFC 3339, printing and
+-- parsing, for `Date`, `TimeOfDay`, `DateTime` and `Timestamp`.
+--
+-- Grammars (strict; each parser accepts exactly its grammar and nothing
+-- before or after it, design/datetime.md T9):
+--
+--     date       = year "-" month "-" day
+--     year       = 4DIGIT | ("+" | "-") 6DIGIT      ; "-000000" refused
+--     time       = hour ":" minute [":" second [("." | ",") 1*9DIGIT]]
+--     date-time  = date "T" time
+--     offset     = "Z" | ("+" | "-") hour ":" minute [":" second]
+--     timestamp  = date-time offset
+--
+-- The four-digit year is 0000..=9999; the signed six-digit form is the
+-- RFC 9557 / Temporal expanded year and is accepted for every year in
+-- -9999..=9999 (so `+002024-01-01` reads as 2024-01-01). The printer
+-- writes four digits for years 0..=9999 and the signed six-digit form
+-- otherwise (`-000044-03-15`).
+--
+-- The lenient parsers (`-lenient` in the name, `IsoLenient` at the
+-- cursor level) accept, in addition: the basic date `YYYYMMDD`; a
+-- lower case `t` or one space between date and time; a lower case `z`;
+-- and second 60, read as second 59 with the fraction kept (Temporal's
+-- reading of a leap second, since Unix time has none).
+--
+-- Offsets are plain `I64` seconds east of UTC within +-93599
+-- (+-25:59:59, T3); the `Offset`-typed wrappers belong to the zone
+-- layer. RFC 3339 has no seconds in an offset: the printer writes
+-- `+HH:MM` and adds `:SS` only when the offset has seconds, which is
+-- the RFC 9557 / Temporal extension and is not valid RFC 3339; the
+-- parser accepts the same optional `:SS`. `-00:00` (RFC 3339 "offset
+-- unknown") is accepted, reads as offset 0, and is reported as
+-- `IsoWrittenNegativeZero`, distinct from `Z` and from `+00:00`.
+--
+-- Design law shape.
+--   - Round trip: for every value `x` of each type,
+--     `T-from-string (T-to-string x) == Ok x`. The time printer writes
+--     the shortest fraction that is exact (trailing zeros trimmed, none
+--     when the subsecond is zero), so nothing is lost.
+--   - `time-to-string-precision k` writes exactly `k` fraction digits,
+--     truncating (never rounding: rounding can carry into the date).
+--   - `timestamp-from-string` requires an offset. A date-time with no
+--     offset is a civil reading, not an instant, and is refused with
+--     its own error, `IsoMissingOffset`.
+--   - `timestamp-to-string-with-offset off ts` prints the civil reading
+--     of `ts` at `off`; parsing it back yields `ts` and `off`.
+--   - Parsers are state machines over the input's bytes: one function
+--     per state (`st-*`), each taking the cursor position, branching on
+--     one byte or one fixed run of digits, and never going back. No
+--     `Char`, no list, no slice is allocated while parsing.
+--   - Printers compute the exact output length, allocate one `Bytes`
+--     of that length and fill it (`iso-*-length` and `iso-write-*`
+--     write into a caller's buffer at a position; `iso-*-bytes` answer
+--     the exactly-sized piece).
+--
+-- No operation faults: parsers answer `Result IsoError`, the offset
+-- printer answers `Option`, and the precision is a refined argument.
+--
+-- NAMED REFUSALS:
+--   - ISO 8601 forms outside the grammar above: the basic time
+--     (`HHMMSS`), week dates (`2024-W07-4`), ordinal dates (`2024-046`),
+--     reduced precision (`2024-02`, a bare hour), `24:00`, a fraction on
+--     the minute, offsets without a colon or without minutes. Each is a
+--     positioned error.
+--   - leap seconds: `23:59:60` is `IsoLeapSecond` in strict mode (no
+--     value represents it) and second 59 in lenient mode.
+--   - RFC 9557 annotations (`[Europe/Amsterdam]`, `[u-ca=...]`):
+--     Text.Time.Rfc9557, which continues from the cursor the `iso-parse-*`
+--     functions return.
+--   - `Text.Builder` forms (`iso-add-date :: Date -> Builder -> Builder`):
+--     `Text.Builder` is an on-disk module outside the base package, so
+--     importing it would make every project that uses this module ship
+--     it too. The `iso-*-bytes` pieces are what
+--     `builder-add-bytes` takes, so a builder user writes
+--     `builder-add-bytes (iso-date-bytes d) out` and no copy is made.
+--   - a no-copy view of the input: see Text.Time.Scan; one copy in, one
+--     copy out.
+--   - `Offset`, `Zoned`, `Span` and ISO 8601 durations: other modules.
+
+import text/time/scan as scan
+import data/machine
+import data/option
+import data/result hiding (from, map)
+import data/bytes hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import algebra/arithmetic
+import relation/eq
+import relation/ord
+import text/time/scan (
+  bytes-of-string, string-of-bytes, byte-at, count-digits, put-byte, put-digits, quot, rem,
+  fraction-head)
+import data/time/date (Date)
+import data/time/date as D
+import data/time/time-of-day (TimeOfDay)
+import data/time/time-of-day as T
+import data/time/date-time (DateTime)
+import data/time/date-time as DT
+import data/time/timestamp (Timestamp, from-unix-seconds-and-nanos, to-unix-seconds-and-nanos)
+
+export Error, UnexpectedEnd, ExpectedDigit, ExpectedDash, ExpectedColon
+export ExpectedTimeSeparator, MissingTime, UnexpectedTime, TrailingInput
+export NegativeZeroYear, YearOutOfRange, MonthOutOfRange, DayOutOfRange
+export HourOutOfRange, MinuteOutOfRange, SecondOutOfRange, LeapSecond
+export EmptyFraction, FractionTooLong
+export MissingOffset, ExpectedOffset, OffsetOutOfRange, TimestampOutOfRange
+export error-position
+export Mode, Strict, Lenient
+export OffsetForm, WrittenZ, WrittenNumeric, WrittenNegativeZero
+export Offset, offset-seconds, offset-form
+export date-to-string, date-from-string, date-from-string-lenient
+export to-string, to-string-precision, from-string, from-string-lenient
+export datetime-to-string, datetime-to-string-precision
+export datetime-from-string, datetime-from-string-lenient
+export timestamp-to-string, timestamp-to-string-precision, timestamp-to-string-with-offset
+export timestamp-from-string, timestamp-from-string-lenient
+export timestamp-from-string-with-offset, timestamp-from-string-with-offset-lenient
+export parse-date-at, parse-time-at, parse-datetime-at, parse-offset-at
+export parse-timestamp-at, expect-end
+export date-length, write-date
+export fraction-digits, time-length, write-time
+export offset-length, write-offset, offset-in-range
+export iso-date-bytes, iso-time-bytes, iso-datetime-bytes, offset-bytes
+
+
+-- Every refusal, each with the byte position it was detected at.
+data Error
+  -- The input ended where the grammar needs more.
+  | UnexpectedEnd: I64 -> Error
+  -- A byte that is not an ASCII digit where a digit is required.
+  | ExpectedDigit: I64 -> Error
+  -- Not the `-` between date fields.
+  | ExpectedDash: I64 -> Error
+  -- Not the `:` between time (or offset) fields.
+  | ExpectedColon: I64 -> Error
+  -- Not the `T` between a date and a time.
+  | ExpectedTimeSeparator: I64 -> Error
+  -- A date-time was required and the input is a date only.
+  | MissingTime: I64 -> Error
+  -- A date was required and a time follows it.
+  | UnexpectedTime: I64 -> Error
+  -- Input after the end of the grammar.
+  | TrailingInput: I64 -> Error
+  -- The expanded year `-000000`.
+  | NegativeZeroYear: I64 -> Error
+  -- An expanded year outside -9999..=9999.
+  | YearOutOfRange: I64 -> Error
+  | MonthOutOfRange: I64 -> Error
+  -- A day of 00, or beyond the month's length in that year.
+  | DayOutOfRange: I64 -> Error
+  | HourOutOfRange: I64 -> Error
+  | MinuteOutOfRange: I64 -> Error
+  | SecondOutOfRange: I64 -> Error
+  -- Second 60 in strict mode.
+  | LeapSecond: I64 -> Error
+  -- A `.` or `,` with no digit after it.
+  | EmptyFraction: I64 -> Error
+  -- More than nine fraction digits.
+  | FractionTooLong: I64 -> Error
+  -- A timestamp was required and the date-time carries no offset: a
+  -- civil reading is not an instant.
+  | MissingOffset: I64 -> Error
+  -- Something follows the date-time that is not an offset.
+  | ExpectedOffset: I64 -> Error
+  -- An offset beyond +-25:59:59, or with a minute or second above 59.
+  | OffsetOutOfRange: I64 -> Error
+  -- The instant is outside the `Timestamp` range.
+  | TimestampOutOfRange: I64 -> Error
+
+error-position: Error -> I64
+error-position e = case e of
+  UnexpectedEnd p -> p
+  ExpectedDigit p -> p
+  ExpectedDash p -> p
+  ExpectedColon p -> p
+  ExpectedTimeSeparator p -> p
+  MissingTime p -> p
+  UnexpectedTime p -> p
+  TrailingInput p -> p
+  NegativeZeroYear p -> p
+  YearOutOfRange p -> p
+  MonthOutOfRange p -> p
+  DayOutOfRange p -> p
+  HourOutOfRange p -> p
+  MinuteOutOfRange p -> p
+  SecondOutOfRange p -> p
+  LeapSecond p -> p
+  EmptyFraction p -> p
+  FractionTooLong p -> p
+  MissingOffset p -> p
+  ExpectedOffset p -> p
+  OffsetOutOfRange p -> p
+  TimestampOutOfRange p -> p
+
+data Mode
+  | Strict: Mode
+  | Lenient: Mode
+
+-- How an offset was spelled.
+data OffsetForm
+  | WrittenZ: OffsetForm
+  | WrittenNumeric: OffsetForm
+  | WrittenNegativeZero: OffsetForm
+
+-- A parsed offset: seconds east of UTC within +-93599, and its
+-- spelling. `Z` and `-00:00` both carry 0 seconds.
+data Offset
+  | MkIsoOffset: I64 -> OffsetForm -> Offset
+
+offset-seconds: Offset -> I64
+offset-seconds o = case o of
+  MkIsoOffset s _ -> s
+
+offset-form: Offset -> OffsetForm
+offset-form o = case o of
+  MkIsoOffset _ f -> f
+
+-- -----------------------------------------------------------------
+-- Whole-string parsers.
+-- -----------------------------------------------------------------
+
+date-from-string: String -> Result Error Date
+date-from-string s =
+  let b = bytes-of-string s in
+  date-end b (parse-date-at Strict b 0)
+
+-- Also accepts the basic format `YYYYMMDD`.
+date-from-string-lenient: String -> Result Error Date
+date-from-string-lenient s =
+  let b = bytes-of-string s in
+  date-end b (parse-date-at Lenient b 0)
+
+from-string: String -> Result Error TimeOfDay
+from-string s =
+  let b = bytes-of-string s in
+  expect-end b (parse-time-at Strict b 0)
+
+-- Also reads second 60 as second 59.
+from-string-lenient: String -> Result Error TimeOfDay
+from-string-lenient s =
+  let b = bytes-of-string s in
+  expect-end b (parse-time-at Lenient b 0)
+
+datetime-from-string: String -> Result Error DateTime
+datetime-from-string s =
+  let b = bytes-of-string s in
+  expect-end b (parse-datetime-at Strict b 0)
+
+-- Also accepts `t` or one space as the separator, the basic date and
+-- second 60.
+datetime-from-string-lenient: String -> Result Error DateTime
+datetime-from-string-lenient s =
+  let b = bytes-of-string s in
+  expect-end b (parse-datetime-at Lenient b 0)
+
+timestamp-from-string: String -> Result Error Timestamp
+timestamp-from-string s = drop-offset (timestamp-from-string-with-offset s)
+
+-- Also accepts `z`, and everything the lenient date-time accepts.
+timestamp-from-string-lenient: String -> Result Error Timestamp
+timestamp-from-string-lenient s = drop-offset (timestamp-from-string-with-offset-lenient s)
+
+-- The instant together with the offset as written (the zoned layer
+-- needs both the seconds and whether it was `Z`).
+timestamp-from-string-with-offset: String -> Result Error (Timestamp, Offset)
+timestamp-from-string-with-offset s =
+  let b = bytes-of-string s in
+  expect-end b (parse-timestamp-at Strict b 0)
+
+timestamp-from-string-with-offset-lenient: String -> Result Error (Timestamp, Offset)
+timestamp-from-string-with-offset-lenient s =
+  let b = bytes-of-string s in
+  expect-end b (parse-timestamp-at Lenient b 0)
+
+drop-offset: Result Error (Timestamp, Offset) -> Result Error Timestamp
+drop-offset r = case r of
+  Err e -> Err e
+  Ok p -> case p of
+    (ts, o) -> Ok ts
+
+-- The end of the grammar must be the end of the input.
+expect-end: forall a. Bytes -> Result Error (a, I64) -> Result Error a
+expect-end b r = case r of
+  Err e -> Err e
+  Ok p -> case p of
+    (v, i) -> if i == scan/length b then Ok v else Err (TrailingInput i)
+
+-- The same, naming the case of a time after a date.
+date-end: Bytes -> Result Error (Date, I64) -> Result Error Date
+date-end b r = case r of
+  Err e -> Err e
+  Ok p -> case p of
+    (v, i) ->
+      if i == scan/length b then Ok v
+      else if is-time-separator Lenient (byte-at b i) then Err (UnexpectedTime i)
+      else Err (TrailingInput i)
+
+-- -----------------------------------------------------------------
+-- The date machine. States, in order:
+--   st-year -> (st-year-plain | st-year-signed) -> st-month-sep
+--   -> st-month -> st-day-sep -> st-day -> done.
+-- `ext` is whether the date is in the extended format (dashes); the
+-- basic format is reachable only in lenient mode, from st-month-sep.
+-- -----------------------------------------------------------------
+
+-- Parses a date at byte `i`; answers the date and the position after
+-- it. Does not look at what follows.
+parse-date-at: Mode -> Bytes -> I64 -> Result Error (Date, I64)
+parse-date-at mode b i = st-year mode b i
+
+st-year: Mode -> Bytes -> I64 -> Result Error (Date, I64)
+st-year mode b i =
+  let c = byte-at b i in
+  if c == 43 then st-year-signed mode b i False
+  else if c == 45 then st-year-signed mode b i True
+  else st-year-plain mode b i
+
+st-year-plain: Mode -> Bytes -> I64 -> Result Error (Date, I64)
+st-year-plain mode b i =
+  let y = scan/digits b i 4 in
+  if y < 0 then Err (digit-error b i 4)
+  else st-month-sep mode b (plus i 4) y
+
+-- `i` is at the sign.
+st-year-signed: Mode -> Bytes -> I64 -> Bool -> Result Error (Date, I64)
+st-year-signed mode b i negative =
+  let y = scan/digits b (plus i 1) 6 in
+  if y < 0 then Err (digit-error b (plus i 1) 6)
+  else if y > 9999 then Err (YearOutOfRange i)
+  else if negative then
+    (if y == 0 then Err (NegativeZeroYear i) else st-month-sep mode b (plus i 7) (minus 0 y))
+  else st-month-sep mode b (plus i 7) y
+
+st-month-sep: Mode -> Bytes -> I64 -> I64 -> Result Error (Date, I64)
+st-month-sep mode b i y =
+  let c = byte-at b i in
+  if c == 45 then st-month b (plus i 1) y True
+  else if c < 0 then Err (UnexpectedEnd i)
+  else case mode of
+    Strict -> Err (ExpectedDash i)
+    Lenient -> if c >= 48 && c <= 57 then st-month b i y False else Err (ExpectedDash i)
+
+st-month: Bytes -> I64 -> I64 -> Bool -> Result Error (Date, I64)
+st-month b i y ext =
+  let m = scan/digits b i 2 in
+  if m < 0 then Err (digit-error b i 2)
+  else if m < 1 || m > 12 then Err (MonthOutOfRange i)
+  else st-day-sep b (plus i 2) y m ext
+
+st-day-sep: Bytes -> I64 -> I64 -> I64 -> Bool -> Result Error (Date, I64)
+st-day-sep b i y m ext =
+  if ext then
+    let c = byte-at b i in
+    if c == 45 then st-day b (plus i 1) y m
+    else if c < 0 then Err (UnexpectedEnd i)
+    else Err (ExpectedDash i)
+  else st-day b i y m
+
+st-day: Bytes -> I64 -> I64 -> I64 -> Result Error (Date, I64)
+st-day b i y m =
+  let d = scan/digits b i 2 in
+  if d < 0 then Err (digit-error b i 2)
+  else case D/date y m d of
+    None -> Err (DayOutOfRange i)
+    Some x -> Ok (x, plus i 2)
+
+-- -----------------------------------------------------------------
+-- The time machine. States:
+--   st-hour -> st-minute-sep -> st-minute -> st-second-sep
+--   -> [st-second -> st-fraction-sep -> [st-fraction]] -> done.
+-- -----------------------------------------------------------------
+
+-- Parses a time at byte `i`; answers the time and the position after
+-- it. The machine stops at the first byte that cannot continue a
+-- time, except that a tenth fraction digit is an error rather than a
+-- stop.
+parse-time-at: Mode -> Bytes -> I64 -> Result Error (TimeOfDay, I64)
+parse-time-at mode b i = st-hour mode b i
+
+st-hour: Mode -> Bytes -> I64 -> Result Error (TimeOfDay, I64)
+st-hour mode b i =
+  let h = scan/digits b i 2 in
+  if h < 0 then Err (digit-error b i 2)
+  else if h > 23 then Err (HourOutOfRange i)
+  else st-minute-sep mode b (plus i 2) h
+
+st-minute-sep: Mode -> Bytes -> I64 -> I64 -> Result Error (TimeOfDay, I64)
+st-minute-sep mode b i h =
+  let c = byte-at b i in
+  if c == 58 then st-minute mode b (plus i 1) h
+  else if c < 0 then Err (UnexpectedEnd i)
+  else Err (ExpectedColon i)
+
+st-minute: Mode -> Bytes -> I64 -> I64 -> Result Error (TimeOfDay, I64)
+st-minute mode b i h =
+  let m = scan/digits b i 2 in
+  if m < 0 then Err (digit-error b i 2)
+  else if m > 59 then Err (MinuteOutOfRange i)
+  else st-second-sep mode b (plus i 2) h m
+
+st-second-sep: Mode -> Bytes -> I64 -> I64 -> I64 -> Result Error (TimeOfDay, I64)
+st-second-sep mode b i h m =
+  if byte-at b i == 58 then st-second mode b (plus i 1) h m
+  else time-done i h m 0 0
+
+st-second: Mode -> Bytes -> I64 -> I64 -> I64 -> Result Error (TimeOfDay, I64)
+st-second mode b i h m =
+  let s = scan/digits b i 2 in
+  if s < 0 then Err (digit-error b i 2)
+  else if s > 60 then Err (SecondOutOfRange i)
+  else if s == 60 then
+    (case mode of
+      Strict -> Err (LeapSecond i)
+      Lenient -> st-fraction-sep b (plus i 2) h m 59)
+  else st-fraction-sep b (plus i 2) h m s
+
+st-fraction-sep: Bytes -> I64 -> I64 -> I64 -> I64 -> Result Error (TimeOfDay, I64)
+st-fraction-sep b i h m s =
+  let c = byte-at b i in
+  if c == 46 || c == 44 then st-fraction b (plus i 1) h m s
+  else time-done i h m s 0
+
+-- One to nine digits, scaled to nanoseconds: `k` digits are worth
+-- `value * 10^(9 - k)`, below 10^9.
+st-fraction: Bytes -> I64 -> I64 -> I64 -> I64 -> Result Error (TimeOfDay, I64)
+st-fraction b i h m s =
+  let k = count-digits b i 10 in
+  if k == 0 then Err (EmptyFraction i)
+  else if k > 9 then Err (FractionTooLong i)
+  else time-done (plus i k) h m s (times (scan/digits b i k) (scan/pow10 (minus 9 k)))
+
+-- The fields were range-checked by their states, so the checked
+-- constructor answers `Some`; its `None` arm is unreachable and
+-- reports the second.
+time-done: I64 -> I64 -> I64 -> I64 -> I64 -> Result Error (TimeOfDay, I64)
+time-done i h m s ns = case T/checked h m s ns of
+  None -> Err (SecondOutOfRange i)
+  Some t -> Ok (t, i)
+
+-- -----------------------------------------------------------------
+-- The date-time machine: date, st-time-sep, time.
+-- -----------------------------------------------------------------
+
+parse-datetime-at: Mode -> Bytes -> I64 -> Result Error (DateTime, I64)
+parse-datetime-at mode b i = case parse-date-at mode b i of
+  Err e -> Err e
+  Ok p -> case p of
+    (d, j) -> st-time-sep mode b j d
+
+st-time-sep: Mode -> Bytes -> I64 -> Date -> Result Error (DateTime, I64)
+st-time-sep mode b i d =
+  let c = byte-at b i in
+  if c < 0 then Err (MissingTime i)
+  else if is-time-separator mode c then
+    (case parse-time-at mode b (plus i 1) of
+      Err e -> Err e
+      Ok p -> case p of
+        (t, j) -> Ok (DT/datetime d t, j))
+  else Err (ExpectedTimeSeparator i)
+
+is-time-separator: Mode -> I64 -> Bool
+is-time-separator mode c = case mode of
+  Strict -> c == 84
+  Lenient -> c == 84 || c == 116 || c == 32
+
+-- -----------------------------------------------------------------
+-- The offset machine. States:
+--   st-offset -> (Z | st-offset-hour -> st-offset-minute
+--   -> [st-offset-second]) -> done.
+-- -----------------------------------------------------------------
+
+-- Parses an offset at byte `i`. At the end of input the error is
+-- `IsoMissingOffset`; at any other byte that cannot start an offset
+-- it is `IsoExpectedOffset`.
+parse-offset-at: Mode -> Bytes -> I64 -> Result Error (Offset, I64)
+parse-offset-at mode b i = st-offset mode b i
+
+st-offset: Mode -> Bytes -> I64 -> Result Error (Offset, I64)
+st-offset mode b i =
+  let c = byte-at b i in
+  if c < 0 then Err (MissingOffset i)
+  else if c == 90 then Ok (MkIsoOffset 0 WrittenZ, plus i 1)
+  else if c == 43 then st-offset-hour b i False
+  else if c == 45 then st-offset-hour b i True
+  else if c == 122 then
+    (case mode of
+      Strict -> Err (ExpectedOffset i)
+      Lenient -> Ok (MkIsoOffset 0 WrittenZ, plus i 1))
+  else Err (ExpectedOffset i)
+
+-- `i` is at the sign.
+st-offset-hour: Bytes -> I64 -> Bool -> Result Error (Offset, I64)
+st-offset-hour b i negative =
+  let h = scan/digits b (plus i 1) 2 in
+  if h < 0 then Err (digit-error b (plus i 1) 2)
+  else if h > 25 then Err (OffsetOutOfRange i)
+  else
+    let c = byte-at b (plus i 3) in
+    if c == 58 then st-offset-minute b i negative h
+    else if c < 0 then Err (UnexpectedEnd (plus i 3))
+    else Err (ExpectedColon (plus i 3))
+
+-- The minute digits are at `i + 4`.
+st-offset-minute: Bytes -> I64 -> Bool -> I64 -> Result Error (Offset, I64)
+st-offset-minute b i negative h =
+  let m = scan/digits b (plus i 4) 2 in
+  if m < 0 then Err (digit-error b (plus i 4) 2)
+  else if m > 59 then Err (OffsetOutOfRange i)
+  else if byte-at b (plus i 6) == 58 then st-offset-second b i negative h m
+  else offset-done (plus i 6) negative (plus (times h 3600) (times m 60))
+
+-- The second digits are at `i + 7`.
+st-offset-second: Bytes -> I64 -> Bool -> I64 -> I64 -> Result Error (Offset, I64)
+st-offset-second b i negative h m =
+  let s = scan/digits b (plus i 7) 2 in
+  if s < 0 then Err (digit-error b (plus i 7) 2)
+  else if s > 59 then Err (OffsetOutOfRange i)
+  else offset-done (plus i 9) negative (plus (plus (times h 3600) (times m 60)) s)
+
+-- `magnitude` is at most 25 * 3600 + 59 * 60 + 59 = 93599.
+offset-done: I64 -> Bool -> I64 -> Result Error (Offset, I64)
+offset-done j negative magnitude =
+  if negative then
+    (if magnitude == 0 then Ok (MkIsoOffset 0 WrittenNegativeZero, j)
+     else Ok (MkIsoOffset (minus 0 magnitude) WrittenNumeric, j))
+  else Ok (MkIsoOffset magnitude WrittenNumeric, j)
+
+-- -----------------------------------------------------------------
+-- The timestamp machine: date-time, offset, then the instant.
+-- -----------------------------------------------------------------
+
+-- Parses a date-time and its offset at byte `i`; answers the instant,
+-- the offset as written and the position after it (where an RFC 9557
+-- annotation would begin).
+--
+-- Overflow argument: the civil seconds are within +-3.8e11 and the
+-- offset within +-93599, so the subtraction does not wrap; the result
+-- is then range-checked by the `Timestamp` constructor.
+parse-timestamp-at: Mode -> Bytes -> I64 -> Result Error ((Timestamp, Offset), I64)
+parse-timestamp-at mode b i = case parse-datetime-at mode b i of
+  Err e -> Err e
+  Ok p -> case p of
+    (dt, j) -> case parse-offset-at mode b j of
+      Err e -> Err e
+      Ok q -> case q of
+        (o, k) -> case DT/to-epoch-seconds-nanos-utc dt of
+          (secs, nanos) -> case from-unix-seconds-and-nanos (minus secs (offset-seconds o)) nanos of
+            None -> Err (TimestampOutOfRange i)
+            Some ts -> Ok ((ts, o), k)
+
+-- Which refusal a failed run of `n` digits at `i` is: the first
+-- non-digit position, as the end of input or as a wrong byte.
+digit-error: Bytes -> I64 -> I64 -> Error
+digit-error b i n =
+  let at = plus i (count-digits b i n) in
+  if byte-at b at < 0 then UnexpectedEnd at else ExpectedDigit at
+
+-- -----------------------------------------------------------------
+-- Printing: lengths and writers. Each writer fills
+-- `buffer[i .. i + length)` and answers `i + length`.
+-- -----------------------------------------------------------------
+
+-- 10 for years 0..=9999 (`YYYY-MM-DD`), 13 otherwise (`+YYYYYY-MM-DD`).
+date-length: Date -> I64
+date-length d =
+  let y = D/year d in
+  if y >= 0 then 10 else 13
+
+write-date: Bytes -> I64 -> Date -> I64
+write-date b i d =
+  let y = D/year d in
+  let j = if y >= 0 then put-digits b i 4 y
+          else put-digits b (put-byte b i 45) 6 (minus 0 y) in
+  let k = put-digits b (put-byte b j 45) 2 (D/month d) in
+  put-digits b (put-byte b k 45) 2 (D/day d)
+
+-- The number of fraction digits the shortest exact rendering needs:
+-- 0 when the subsecond is zero, otherwise 9 less the trailing zeros.
+fraction-digits: TimeOfDay -> InRange 0 9 I64
+fraction-digits t = scan/fraction-digits (T/subsec-nanosecond t)
+
+-- `HH:MM:SS` is 8 bytes; a fraction adds the point and its digits.
+time-length: (digits: InRange 0 9 I64) -> I64
+time-length digits = if digits == 0 then 8 else plus 9 digits
+
+-- Writes `HH:MM:SS` and, for `digits` above 0, `.` and the first
+-- `digits` digits of the nine-digit subsecond (truncation).
+write-time: Bytes -> I64 -> (digits: InRange 0 9 I64) -> TimeOfDay -> I64
+write-time b i digits t =
+  let j = put-digits b i 2 (T/hour t) in
+  let k = put-digits b (put-byte b j 58) 2 (T/minute t) in
+  let l = put-digits b (put-byte b k 58) 2 (T/second t) in
+  if digits == 0 then l
+  else put-digits b (put-byte b l 46) digits (fraction-head (T/subsec-nanosecond t) digits)
+
+offset-in-range: I64 -> Bool
+offset-in-range off = off >= -93599 && off <= 93599
+
+-- 6 (`+HH:MM`), or 9 (`+HH:MM:SS`) when the offset has seconds.
+offset-length: I64 -> I64
+offset-length off = if rem off 60 == 0 then 6 else 9
+
+-- Writes a numeric offset. The caller has it within +-93599 (the
+-- hour field keeps its low two digits otherwise). Offset 0 is
+-- `+00:00`; `Z` is the timestamp printer's choice, not this one's.
+write-offset: Bytes -> I64 -> I64 -> I64
+write-offset b i off =
+  let a = if off < 0 then minus 0 off else off in
+  let j = put-byte b i (if off < 0 then 45 else 43) in
+  let k = put-digits b j 2 (quot a 3600) in
+  let l = put-digits b (put-byte b k 58) 2 (rem (quot a 60) 60) in
+  if rem a 60 == 0 then l
+  else put-digits b (put-byte b l 58) 2 (rem a 60)
+
+-- -----------------------------------------------------------------
+-- Whole-value printers.
+-- -----------------------------------------------------------------
+
+date-to-string: Date -> String
+date-to-string d = string-of-bytes (date-bytes d)
+
+-- `HH:MM:SS` and the shortest exact fraction.
+to-string: TimeOfDay -> String
+to-string t = string-of-bytes (time-bytes (fraction-digits t) t)
+
+-- Exactly `digits` fraction digits, truncating.
+to-string-precision: (digits: InRange 0 9 I64) -> TimeOfDay -> String
+to-string-precision digits t = string-of-bytes (time-bytes digits t)
+
+datetime-to-string: DateTime -> String
+datetime-to-string x = string-of-bytes (datetime-bytes (fraction-digits (DT/part x)) x 0)
+
+datetime-to-string-precision: (digits: InRange 0 9 I64) -> DateTime -> String
+datetime-to-string-precision digits x = string-of-bytes (datetime-bytes digits x 0)
+
+-- The instant in UTC with `Z` and the shortest exact fraction.
+timestamp-to-string: Timestamp -> String
+timestamp-to-string ts = case utc-reading ts 0 of
+  None -> empty
+  Some x -> string-of-bytes (zulu-bytes (fraction-digits (DT/part x)) x)
+
+timestamp-to-string-precision: (digits: InRange 0 9 I64) -> Timestamp -> String
+timestamp-to-string-precision digits ts = case utc-reading ts 0 of
+  None -> empty
+  Some x -> string-of-bytes (zulu-bytes digits x)
+
+-- The civil reading of the instant at `off` seconds east of UTC,
+-- followed by the numeric offset (`+00:00` for 0, never `Z`). `None`
+-- when the offset is outside +-93599. With seconds in the offset the
+-- output has `+HH:MM:SS`, which is not RFC 3339 (see the header).
+timestamp-to-string-with-offset: I64 -> Timestamp -> Option String
+timestamp-to-string-with-offset off ts =
+  if offset-in-range off then
+    (case utc-reading ts off of
+      None -> None
+      Some x ->
+        let digits = fraction-digits (DT/part x) in
+        let n = offset-length off in
+        let b = datetime-bytes digits x n in
+        let u = write-offset b (minus (scan/length b) n) off in
+        Some (string-of-bytes b))
+  else None
+
+-- The civil reading at an offset. Every `Timestamp` has one at every
+-- offset within +-93599 (T3), so this is `Some` for the callers
+-- above; the seconds are within +-3.8e11, so the sum does not wrap.
+utc-reading: Timestamp -> I64 -> Option DateTime
+utc-reading ts off = case to-unix-seconds-and-nanos ts of
+  (secs, nanos) -> DT/from-epoch-seconds-nanos-utc (plus secs off) nanos
+
+date-bytes: Date -> Bytes
+date-bytes d =
+  let b = scan/new (date-length d) in
+  let u = write-date b 0 d in
+  b
+
+time-bytes: (digits: InRange 0 9 I64) -> TimeOfDay -> Bytes
+time-bytes digits t =
+  let b = scan/new (time-length digits) in
+  let u = write-time b 0 digits t in
+  b
+
+-- The date, `T` and the time, in a buffer with `extra` unwritten
+-- bytes after them (for `Z` or an offset).
+datetime-bytes: (digits: InRange 0 9 I64) -> DateTime -> I64 -> Bytes
+datetime-bytes digits x extra =
+  let d = DT/date-part x in
+  let b = scan/new (plus (plus (plus (date-length d) 1) (time-length digits)) extra) in
+  let j = put-byte b (write-date b 0 d) 84 in
+  let u = write-time b j digits (DT/part x) in
+  b
+
+zulu-bytes: (digits: InRange 0 9 I64) -> DateTime -> Bytes
+zulu-bytes digits x =
+  let b = datetime-bytes digits x 1 in
+  let u = put-byte b (minus (scan/length b) 1) 90 in
+  b
+
+-- -----------------------------------------------------------------
+-- Piece forms: each answers one exactly-sized fresh buffer, which is
+-- what `Text.Builder.builder-add-bytes` appends without copying (see
+-- NAMED REFUSALS for why the builder itself is not imported here).
+-- -----------------------------------------------------------------
+
+iso-date-bytes: Date -> Bytes
+iso-date-bytes d = date-bytes d
+
+iso-time-bytes: TimeOfDay -> Bytes
+iso-time-bytes t = time-bytes (fraction-digits t) t
+
+iso-datetime-bytes: DateTime -> Bytes
+iso-datetime-bytes x = datetime-bytes (fraction-digits (DT/part x)) x 0
+
+-- The numeric offset; the empty buffer for one outside +-93599.
+offset-bytes: I64 -> Bytes
+offset-bytes off =
+  if offset-in-range off then
+    let b = scan/new (offset-length off) in
+    let u = write-offset b 0 off in
+    b
+  else scan/new 0
+
+-- -----------------------------------------------------------------
+-- Private arithmetic. Every use is on a byte position (below 2^62) or
+-- a calendar field, so the wrapping operations never wrap.
+-- -----------------------------------------------------------------
+
+plus: I64 -> I64 -> I64
+plus a b = wrapping-add-i64 a b
+
+minus: I64 -> I64 -> I64
+minus a b = wrapping-sub-i64 a b
+
+times: I64 -> I64 -> I64
+times a b = wrapping-mul-i64 a b

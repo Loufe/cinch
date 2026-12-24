@@ -1,5 +1,8 @@
 -- Resolve named applications after lexical renaming, before kind and
 -- positivity checks. Only the declaration contract survives this pass.
+import data/hash-map as hash-map
+import data/list as list
+import cinch/ast as ast
 import cinch/ast
 import cinch/ast/codec (source-identity-type)
 import cinch/document
@@ -10,21 +13,21 @@ import cinch/contracts (type-references)
 import cinch/report (Diagnostic)
 import text/lex/token (Span)
 import text/show (nat-to-string)
-import text/scan (string-join, string-split-on)
+import text/scan (join, string-split-on)
 import algebra/semigroup
-import data/hash-map (HashMap, hash-map-empty, hash-map-is-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (map, filter, filter-map, foldl, any, elem, lookup, reverse, map-accum)
 
 export lower-slots, read-type
 
 data Scope = {
   headers: HashMap String Decl,
-  visiting: List String,
+  visiting: list/List String,
   signature: Bool,
   next: Nat,
-  groups: List (String, (List TypeParam, String)),
-  hidden: List TypeParam,
-  errors: List Diagnostic,
+  groups: list/List (String, (list/List TypeParam, String)),
+  hidden: list/List TypeParam,
+  errors: list/List Diagnostic,
 }
 
 problem: Scope -> Span -> String -> Scope
@@ -39,7 +42,7 @@ kind-eq a b = case (a, b) of
   (None, None) -> True
   _ -> False
 
-difference: List TypeParam -> List TypeParam -> List String
+difference: list/List TypeParam -> list/List TypeParam -> list/List String
 difference a b = filter-map (\p -> case p of
   TypeParam _ label kind _ ->
     if any (\other -> case other of TypeParam _ key k _ -> key == label && kind-eq kind k) b
@@ -47,13 +50,13 @@ difference a b = filter-map (\p -> case p of
 
 -- Allocate stable hidden names once per group. No source identifier can
 -- contain '$'. Forwarding is by label even for differently ordered heads.
-remainder: Scope -> Span -> String -> List TypeParam -> (Scope, String)
+remainder: Scope -> Span -> String -> list/List TypeParam -> (Scope, String)
 remainder st sp key missing = case lookup key st.groups of
   Some (old, prefix) ->
     let diff = difference old missing <> difference missing old in
     case diff of
       [] -> (st, prefix)
-      _ -> (problem st sp ("incompatible type remainder .." <> key <> ": differing slots " <> string-join ", " diff), prefix)
+      _ -> (problem st sp ("incompatible type remainder .." <> key <> ": differing slots " <> join ", " diff), prefix)
   None ->
     let prefix = "slot$" <> nat-to-string st.next <> "$"
         groups = if key == "" then st.groups else (key, (missing, prefix)) : st.groups
@@ -61,7 +64,7 @@ remainder st sp key missing = case lookup key st.groups of
     in (Scope { ..st, groups = groups, next = st.next + 1, hidden = st.hidden <> extra }, prefix)
 
 -- TNoKind represents a pun at a use and a required slot in a header.
-arguments: Scope -> List String -> TypeExpr -> List (String, TypeExpr) -> (Scope, List (String, TypeExpr))
+arguments: Scope -> list/List String -> TypeExpr -> list/List (String, TypeExpr) -> (Scope, list/List (String, TypeExpr))
 arguments st labels fields found = case fields of
   TBound sp key ty rest ->
     let next = if not (elem key labels) then problem st sp ("unknown type argument " <> key)
@@ -72,13 +75,13 @@ arguments st labels fields found = case fields of
     in arguments next labels rest ((key, actual) : found)
   _ -> (st, found)
 
-omitted: List (String, TypeExpr) -> TypeParam -> Bool
+omitted: list/List (String, TypeExpr) -> TypeParam -> Bool
 omitted supplied p = case lookup p.name supplied of None -> True; Some _ -> False
 
 -- One traversal handles substitution in defaults as well as nested
 -- applications. Substituted caller syntax is never visited a second time.
 #[diverges]
-walk: List (String, TypeExpr) -> Scope -> TypeExpr -> (Scope, TypeExpr)
+walk: list/List (String, TypeExpr) -> Scope -> TypeExpr -> (Scope, TypeExpr)
 walk env st ty = case ty of
   TNegate sp x -> single env st (TNegate sp) x
   TIndexLambda sp name body -> single env st (TIndexLambda sp name) body
@@ -118,17 +121,17 @@ walk env st ty = case ty of
   _ -> (st, ty)
 
 #[diverges]
-single: List (String, TypeExpr) -> Scope -> (TypeExpr -> TypeExpr) -> TypeExpr -> (Scope, TypeExpr)
+single: list/List (String, TypeExpr) -> Scope -> (TypeExpr -> TypeExpr) -> TypeExpr -> (Scope, TypeExpr)
 single env st build input = case walk env st input of
   (next, value) -> (next, build value)
 
 #[diverges]
-pair: List (String, TypeExpr) -> Scope -> (TypeExpr -> TypeExpr -> TypeExpr) -> TypeExpr -> TypeExpr -> (Scope, TypeExpr)
+pair: list/List (String, TypeExpr) -> Scope -> (TypeExpr -> TypeExpr -> TypeExpr) -> TypeExpr -> TypeExpr -> (Scope, TypeExpr)
 pair env st build a b = case walk env st a of
   (next, first) -> single env next (build first) b
 
 #[diverges]
-fill: Scope -> Span -> TypeExpr -> List (String, TypeExpr) -> Option String -> List TypeExpr -> List String -> (Scope, TypeExpr)
+fill: Scope -> Span -> TypeExpr -> list/List (String, TypeExpr) -> Option String -> list/List TypeExpr -> list/List String -> (Scope, TypeExpr)
 fill st site defaults values prefix acc missing = case defaults of
   TBound sp label fallback rest ->
     let (checked, value, absent) = case lookup label values of
@@ -142,13 +145,13 @@ fill st site defaults values prefix acc missing = case defaults of
   _ ->
     let final = case missing of
           [] -> st
-          _ -> problem st site ("missing required type arguments: " <> string-join ", " (reverse missing) <>
+          _ -> problem st site ("missing required type arguments: " <> join ", " (reverse missing) <>
             (if st.signature then " (use .. to quantify the remaining slots)" else ""))
     in (final, type-arg-spine site (reverse acc))
 
 #[diverges]
 apply-slots: Scope -> Span -> String -> TypeExpr -> Option String -> (Scope, TypeExpr)
-apply-slots st sp head fields tail = case hash-map-lookup head st.headers of
+apply-slots st sp head fields tail = case hash-map/lookup head st.headers of
   Some (DTypeSlots _ _ params defaults) | elem head st.visiting ->
     (problem st sp "cyclic named type default", TName sp head)
   Some (DTypeSlots _ _ params defaults) ->
@@ -198,7 +201,7 @@ family-eq st eq = case eq of
 -- Annotations, local signatures and visible arguments occur inside terms.
 -- Avoid rebuilding any function bodies in programs without slot contracts.
 #[diverges]
-clause: Scope -> (List Pat, Expr) -> (Scope, (List Pat, Expr))
+clause: Scope -> (list/List Pat, Expr) -> (Scope, (list/List Pat, Expr))
 clause st input = case input of
   (pats, expr) -> case term st expr of (done, value) -> (done, (pats, value))
 
@@ -272,7 +275,7 @@ term st expr = case expr of
 #[diverges]
 lower: Scope -> Decl -> (Scope, Decl)
 lower st d = case d of
-  DFun s name clauses | not (hash-map-is-empty st.headers) -> case map-accum clause st clauses of
+  DFun s name clauses | not (hash-map/is-empty st.headers) -> case map-accum clause st clauses of
     (next, bodies) -> (next, DFun s name bodies)
   DEffect s name ps ops -> case map-accum field-type st ops of (next, values) -> (next, DEffect s name ps values)
   DOpenData s name owner ps cs -> case map-accum field-type st cs of (next, values) -> (next, DOpenData s name owner ps values)
@@ -304,7 +307,7 @@ lower st d = case d of
   DCorec sp inner -> case lower st inner of (s, body) -> (s, DCorec sp body)
   _ -> (st, d)
 
-check-header: Scope -> List String -> List String -> TypeExpr -> Scope
+check-header: Scope -> list/List String -> list/List String -> TypeExpr -> Scope
 check-header st later prior values = case (later, values) of
   (key : more, TBound sp label ty rest) ->
     let refs = type-references ty
@@ -323,16 +326,16 @@ field key doc = case doc of
 -- or kernel types. Never resolve a producer's names in the caller's scope.
 #[diverges]
 read-type: Span -> String -> Option TypeExpr
-read-type sp text = case parse-scheme "type slot" (string-to-bytes text) of
+read-type sp text = case parse-scheme "type slot" (to-bytes text) of
   Parsed ty [] ->
     let bindings = filter-map (\name -> case string-split-on "." name of
           first : second : rest -> Some (name, TName sp (interface-global name))
           _ -> None) (type-references ty)
-    in case walk bindings (Scope hash-map-empty [] False 0 [] [] []) ty of (_, result) -> Some result
+    in case walk bindings (Scope empty [] False 0 [] [] []) ty of (_, result) -> Some result
   _ -> None
 
 #[diverges]
-read-slots: Span -> Json -> Option (List TypeParam, TypeExpr)
+read-slots: Span -> Json -> Option (list/List TypeParam, TypeExpr)
 read-slots sp rows = case rows of
   JArrEnd -> Some ([], TBoundsEnd sp)
   JArr row rest -> case (field "name" row, field "kind" row) of
@@ -354,20 +357,20 @@ import-headers sp table rows = case rows of
   JArr row rest -> case (field "identity" row, read-slots sp (field "slots" row)) of
     (JStr identity, Some (ps, values)) ->
       let name = interface-global identity
-      in import-headers sp (hash-map-insert name (DTypeSlots sp name ps values) table) rest
+      in import-headers sp (hash-map/insert name (DTypeSlots sp name ps values) table) rest
     _ -> import-headers sp table rest
   _ -> table
 
 index-header: HashMap String Decl -> Decl -> HashMap String Decl
 index-header table d = case d of
-  DTypeSlots _ name _ _ -> hash-map-insert name d table
+  DTypeSlots _ name _ _ -> hash-map/insert name d table
   DInterface sp _ _ doc -> import-headers sp table (field "type_slots" (field "exports" doc))
   _ -> table
 
 #[diverges]
-lower-slots: List Decl -> (List Decl, List Diagnostic)
+lower-slots: list/List Decl -> (list/List Decl, list/List Diagnostic)
 lower-slots decls =
-  let headers = foldl index-header hash-map-empty decls
+  let headers = foldl index-header empty decls
       start = Scope headers [] False 0 [] [] []
       (done, expanded) = map-accum lower start decls
   in (expanded, reverse done.errors)

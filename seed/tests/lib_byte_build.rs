@@ -182,7 +182,7 @@ fn assert_bytes_repeat_exhausts_heap(label: &str, main: &str) {
         .env("CINCH_HEAP_LIMIT", "64M")
         .env("CINCH_LEAK_CHECK", "1")
         .output()
-        .expect("run oversized bytes-repeat probe");
+        .expect("run oversized build/repeat probe");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         output.status.code(),
@@ -200,7 +200,7 @@ fn assert_bytes_repeat_exhausts_heap(label: &str, main: &str) {
     );
 }
 
-/// Non-empty `>= 2^63` and wrapping `bytes-repeat` counts exhaust heap loudly instead of truncating to 0;
+/// Non-empty `>= 2^63` and wrapping `build/repeat` counts exhaust heap loudly instead of truncating to 0;
 /// repeating empty bytes `u64::MAX` times still yields an empty 0-length buffer cleanly.
 #[test]
 fn oversized_bytes_repeat_exhausts_heap_cleanly() {
@@ -231,7 +231,7 @@ fn oversized_bytes_repeat_exhausts_heap_cleanly() {
         .env("CINCH_HEAP_LIMIT", "64M")
         .env("CINCH_LEAK_CHECK", "1")
         .output()
-        .expect("run empty bytes-repeat probe");
+        .expect("run empty build/repeat probe");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         output.status.code(),

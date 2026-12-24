@@ -1,96 +1,98 @@
 -- | Derive typed codecs from a constructor and field projections.
 
+import text/xml/value as value
+import data/list as list
 import algebra/semigroup
-import data/bytes
+import data/bytes hiding (get)
 import data/nat
 import data/result
-import data/string
-import text/xml
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import text/xml (error-message, SaxAttribute)
 import text/xml/codec
-import text/xml/value
+import text/xml/value (Text, value-decode, value-encode-node, value-root, value-text)
 
-export XmlDerivedCodec, XmlDerived, xml-derived-encode, xml-derived-decode
-export XmlRecordFields, xml-record-fields, xml-record-element, xml-record-attribute
-export xml-record-optional-element, xml-record-optional-attribute, xml-record-repeated
-export xml-derive-record, xml-derive-enumeration, xml-derive-variant, xml-derive-either
+export DerivedCodec, Derived, derived-encode, derived-decode
+export RecordFields, record-fields, record-element, record-attribute
+export record-optional-element, record-optional-attribute, record-repeated
+export derive-record, derive-enumeration, derive-variant, derive-either
 
 -- | Explicit codec usable for record and sum types without language-specific reflection.
-data XmlDerivedCodec a
-  | XmlDerived: (a -> XmlValueNode) -> (XmlValueNode -> Result String a) -> XmlDerivedCodec a
+data DerivedCodec a
+  | Derived: (a -> value/Node) -> (value/Node -> Result String a) -> DerivedCodec a
 
 -- | Construct a record codec by applying each decoded field to its constructor.
-data XmlRecordFields a b
-  | Fields: (a -> List XmlSaxAttribute) -> (a -> List XmlValueNode) -> (XmlValueNode -> Result String b) -> XmlRecordFields a b
+data RecordFields a b
+  | Fields: (a -> list/List SaxAttribute) -> (a -> list/List value/Node) -> (value/Node -> Result String b) -> RecordFields a b
 
-xml-derived-encode: forall a. XmlDerivedCodec a -> a -> Bytes
-xml-derived-encode (XmlDerived encode _) value = xml-value-encode-node (encode value)
+derived-encode: forall a. DerivedCodec a -> a -> Bytes
+derived-encode (Derived encode _) value = value-encode-node (encode value)
 
-xml-derived-decode: forall a. XmlDerivedCodec a -> Bytes -> Result String a
-xml-derived-decode (XmlDerived _ decode) input =
-  case xml-value-decode input of
-    Err error -> Err (xml-error-message error)
-    Ok doc -> decode (xml-value-root doc)
+derived-decode: forall a. DerivedCodec a -> Bytes -> Result String a
+derived-decode (Derived _ decode) input =
+  case value-decode input of
+    Err error -> Err (error-message error)
+    Ok doc -> decode (value-root doc)
 
-xml-record-fields: forall a b. b -> XmlRecordFields a b
-xml-record-fields constructor = Fields (\_ -> Nil) (\_ -> Nil) (\_ -> Ok constructor)
+record-fields: forall a b. b -> RecordFields a b
+record-fields constructor = Fields (\_ -> list/Nil) (\_ -> list/Nil) (\_ -> Ok constructor)
 
-xml-record-element: forall a b c. (encode: ToXml b, decode: FromXml b) => XmlRecordFields a (b -> c) -> String -> (a -> b) -> XmlRecordFields a c
-xml-record-element fields name get =
-  add-element fields (\item -> xml-write-child name (get item)) (xml-read-required name)
+record-element: forall a b c. (encode: ToXml b, decode: FromXml b) => RecordFields a (b -> c) -> String -> (a -> b) -> RecordFields a c
+record-element fields name get =
+  add-element fields (\item -> write-child name (get item)) (read-required name)
 
-xml-record-attribute: forall a b c. (encode: ToXml b, decode: FromXml b) => XmlRecordFields a (b -> c) -> String -> (a -> b) -> XmlRecordFields a c
-xml-record-attribute fields name get =
-  add-attribute fields (\item -> xml-write-attribute name (get item)) (xml-read-attribute name)
+record-attribute: forall a b c. (encode: ToXml b, decode: FromXml b) => RecordFields a (b -> c) -> String -> (a -> b) -> RecordFields a c
+record-attribute fields name get =
+  add-attribute fields (\item -> write-attribute name (get item)) (read-attribute name)
 
-xml-record-optional-element: forall a b c. (encode: ToXml b, decode: FromXml b) => XmlRecordFields a (Option b -> c) -> String -> (a -> Option b) -> XmlRecordFields a c
-xml-record-optional-element fields name get =
-  add-element fields (\item -> xml-write-optional name (get item)) (xml-read-optional name)
+record-optional-element: forall a b c. (encode: ToXml b, decode: FromXml b) => RecordFields a (Option b -> c) -> String -> (a -> Option b) -> RecordFields a c
+record-optional-element fields name get =
+  add-element fields (\item -> write-optional name (get item)) (read-optional name)
 
-xml-record-optional-attribute: forall a b c. (encode: ToXml b, decode: FromXml b) => XmlRecordFields a (Option b -> c) -> String -> (a -> Option b) -> XmlRecordFields a c
-xml-record-optional-attribute fields name get =
-  add-attribute fields (\item -> xml-write-optional-attribute name (get item)) (xml-read-optional-attribute name)
+record-optional-attribute: forall a b c. (encode: ToXml b, decode: FromXml b) => RecordFields a (Option b -> c) -> String -> (a -> Option b) -> RecordFields a c
+record-optional-attribute fields name get =
+  add-attribute fields (\item -> write-optional-attribute name (get item)) (read-optional-attribute name)
 
-xml-record-repeated: forall a b c. (encode: ToXml b, decode: FromXml b) => XmlRecordFields a (List b -> c) -> String -> Nat -> Option Nat -> (a -> List b) -> XmlRecordFields a c
-xml-record-repeated fields name minimum maximum get =
-  add-element fields (\item -> xml-write-many name (get item)) (xml-read-many name minimum maximum)
+record-repeated: forall a b c. (encode: ToXml b, decode: FromXml b) => RecordFields a (list/List b -> c) -> String -> Nat -> Option Nat -> (a -> list/List b) -> RecordFields a c
+record-repeated fields name minimum maximum get =
+  add-element fields (\item -> write-many name (get item)) (read-many name minimum maximum)
 
-add-element: forall a b c. XmlRecordFields a (b -> c) -> (a -> List XmlValueNode) -> (XmlValueNode -> Result String b) -> XmlRecordFields a c
+add-element: forall a b c. RecordFields a (b -> c) -> (a -> list/List value/Node) -> (value/Node -> Result String b) -> RecordFields a c
 add-element (Fields attrs children constructor) encode decode =
   Fields attrs (\item -> children item <> encode item) (apply-field constructor decode)
 
-add-attribute: forall a b c. XmlRecordFields a (b -> c) -> (a -> List XmlSaxAttribute) -> (XmlValueNode -> Result String b) -> XmlRecordFields a c
+add-attribute: forall a b c. RecordFields a (b -> c) -> (a -> list/List SaxAttribute) -> (value/Node -> Result String b) -> RecordFields a c
 add-attribute (Fields attrs children constructor) encode decode =
   Fields (\item -> attrs item <> encode item) children (apply-field constructor decode)
 
-apply-field: forall b c. (XmlValueNode -> Result String (b -> c)) -> (XmlValueNode -> Result String b) -> XmlValueNode -> Result String c
+apply-field: forall b c. (value/Node -> Result String (b -> c)) -> (value/Node -> Result String b) -> value/Node -> Result String c
 apply-field applied decode node = case applied node of
   Err error -> Err error
   Ok constructor -> case decode node of
     Err error -> Err error
     Ok value -> Ok (constructor value)
 
-xml-derive-record: forall a. String -> XmlRecordFields a a -> XmlDerivedCodec a
-xml-derive-record name (Fields attrs children decode) = XmlDerived
-  (\item -> xml-make-element name (attrs item) (children item))
-  (\node -> case xml-check-element name node of Err error -> Err error; Ok _ -> decode node)
+derive-record: forall a. String -> RecordFields a a -> DerivedCodec a
+derive-record name (Fields attrs children decode) = Derived
+  (\item -> make-element name (attrs item) (children item))
+  (\node -> case check-element name node of Err error -> Err error; Ok _ -> decode node)
 
-xml-derive-enumeration: forall a. String -> (a -> String) -> (String -> Option a) -> XmlDerivedCodec a
-xml-derive-enumeration name render parse = XmlDerived
-  (\item -> xml-make-element name Nil [XmlText (string-to-bytes (render item))])
-  (\node -> case xml-check-element name node of
+derive-enumeration: forall a. String -> (a -> String) -> (String -> Option a) -> DerivedCodec a
+derive-enumeration name render parse = Derived
+  (\item -> make-element name list/Nil [Text (to-bytes (render item))])
+  (\node -> case check-element name node of
     Err error -> Err error
-    Ok _ -> case parse (xml-value-text node) of Some value -> Ok value; None -> Err "unknown XML enumeration value")
+    Ok _ -> case parse (value-text node) of Some value -> Ok value; None -> Err "unknown XML enumeration value")
 
-xml-derive-variant: forall a b. String -> (a -> b) -> (b -> a) -> XmlDerivedCodec b -> XmlDerivedCodec a
-xml-derive-variant name get make (XmlDerived encode decode) = XmlDerived
-  (\item -> xml-adapt-element name (encode (get item)))
-  (\node -> case xml-check-element name node of
+derive-variant: forall a b. String -> (a -> b) -> (b -> a) -> DerivedCodec b -> DerivedCodec a
+derive-variant name get make (Derived encode decode) = Derived
+  (\item -> adapt-element name (encode (get item)))
+  (\node -> case check-element name node of
     Err error -> Err error
     Ok _ -> case decode node of Err error -> Err error; Ok value -> Ok (make value))
 
-xml-derive-either: forall a b c. XmlDerivedCodec b -> XmlDerivedCodec c -> (a -> Result b c) -> (b -> a) -> (c -> a) -> XmlDerivedCodec a
-xml-derive-either (XmlDerived write-left read-left) (XmlDerived write-right read-right) route left right =
-  XmlDerived
+derive-either: forall a b c. DerivedCodec b -> DerivedCodec c -> (a -> Result b c) -> (b -> a) -> (c -> a) -> DerivedCodec a
+derive-either (Derived write-left read-left) (Derived write-right read-right) route left right =
+  Derived
     (\item -> case route item of Err b -> write-left b; Ok c -> write-right c)
     (\node -> case read-left node of
       Ok value -> Ok (left value)

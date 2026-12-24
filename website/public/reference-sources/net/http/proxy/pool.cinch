@@ -1,0 +1,963 @@
+-- | Zero-allocation (`#[no-alloc]`) per-core upstream connection pool,
+-- EWMA latency tracker, sliding-window circuit breaker (`Closed` / `Open` /
+-- `HalfOpen`), and Power-of-Two-Choices (P2C) + Maglev hybrid selector.
+--
+-- Features:
+--   * Flat DMA-backed per-backend connection slabs supporting both HTTP/1.1
+--     and HTTP/2 keep-alive connections with O(1) intrusive LIFO acquire and
+--     release, configurable max connections per backend, and idle TTL expiry.
+--   * Exact EWMA latency tracking: `ewma_ns = (7 * ewma_ns + sample_ns) / 8`.
+--   * 64-sample sliding-window error-rate circuit breaker with `Closed -> Open`
+--     tripping, cooldown expiration into `HalfOpen`, single-probe gating, and
+--     automatic `HalfOpen -> Closed` recovery on probe success (or immediate
+--     re-open on probe failure).
+--   * Hybrid `pool-select-backend` combining Google Maglev primary affinity
+--     with Power-of-Two-Choices (P2C) load/EWMA comparison and deterministic
+--     healthy failover.
+
+import net/http/proxy/maglev as maglev
+import data/bool
+import data/core
+import data/machine
+import engine/types
+import net/http/proxy/maglev (empty-slot, hash1, hash2, Table, table-valid, backend-set-health)
+import prim/atomic
+
+-- Constants & auto-niched CircuitState enum
+export cb-state-closed, cb-state-open, cb-state-half-open
+export CircuitState, CbClosed, CbOpen, CbHalfOpen
+export circuit-state-to-u8, circuit-state-from-u8, circuit-state-eq
+export proto-h1, proto-h2
+export no-backend, no-slot
+export acq-reused, acq-need-connect, acq-circuit-open
+export acq-full, acq-invalid, acq-expired
+
+-- Configuration & POD handles
+export Config (..), config-default
+export UpstreamPool (..), upstream-pool-empty, upstream-pool-valid
+export AcquireResult (..), acquire-result-make
+export BackendMetrics (..)
+
+-- Pool lifecycle & backend registration
+export new, destroy
+export register-backend, set-backend-enabled
+export backend-ip, backend-port, backend-enabled
+
+-- Circuit breaker, EWMA latency, and health inspection (#[no-alloc])
+export backend-circuit-state, backend-ewma-ns, backend-error-rate-pct
+export backend-active-conns, backend-idle-conns, backend-metrics
+export backend-allow-request, backend-score
+export record-success, record-failure
+
+-- O(1) keep-alive connection acquire / attach / release / close / TTL eviction (#[no-alloc])
+export acquire, attach-fd, release-idle, release-close
+export evict-idle-expired
+
+-- P2C + Maglev hybrid upstream selection (#[no-alloc])
+export select-backend, select-p2c, sync-maglev-health
+
+-- =========================================================================
+-- 0. Internal #[no-alloc] boolean, alignment, and address helpers
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+b-true: Bool
+b-true = eq-u32 0 0
+
+#[inline(always)]
+#[no-alloc]
+b-false: Bool
+b-false = eq-u32 0 1
+
+#[inline(always)]
+#[no-alloc]
+both: Bool -> Bool -> Bool
+both a b = if a then b else b-false
+
+#[inline(always)]
+#[no-alloc]
+either: Bool -> Bool -> Bool
+either a b = if a then b-true else b
+
+#[inline(always)]
+#[no-alloc]
+not-b: Bool -> Bool
+not-b a = if a then b-false else b-true
+
+#[inline(always)]
+#[no-alloc]
+safe-rem-u64: U64 -> U64 -> U64
+safe-rem-u64 a d = if d /= 0 then rem-u64 a d else 0
+
+#[inline(always)]
+#[no-alloc]
+safe-div-u32: U32 -> U32 -> U32
+safe-div-u32 a d = if d /= 0 then div-u32 a d else 0
+
+#[inline(always)]
+#[no-alloc]
+align-up-u64: U64 -> U64 -> U64
+align-up-u64 v align =
+  let mask = wrapping-sub-u64 align 1 in
+  bit-and-u64 (wrapping-add-u64 v mask) (bit-not-u64 mask)
+
+#[inline(always)]
+#[no-alloc]
+addr-at: U64 -> U64 -> I64
+addr-at base off = wrapping-u64-to-i64 (wrapping-add-u64 base off)
+
+-- =========================================================================
+-- 1. Constants & Auto-Niched CircuitState Vocabulary
+-- =========================================================================
+
+#[no-alloc]
+cb-state-closed: U8
+cb-state-closed = 0
+
+#[no-alloc]
+cb-state-open: U8
+cb-state-open = 1
+
+#[no-alloc]
+cb-state-half-open: U8
+cb-state-half-open = 2
+
+-- | Circuit-breaker health state (auto-niched single-word enum).
+data CircuitState
+  | CbClosed: CircuitState
+  | CbOpen: CircuitState
+  | CbHalfOpen: CircuitState
+
+#[no-alloc]
+circuit-state-to-u8: CircuitState -> U8
+circuit-state-to-u8 st = case st of
+  CbClosed -> cb-state-closed
+  CbOpen -> cb-state-open
+  CbHalfOpen -> cb-state-half-open
+
+circuit-state-from-u8: U8 -> CircuitState
+circuit-state-from-u8 c =
+  if eq-u8 c 0 then CbClosed
+  else if eq-u8 c 1 then CbOpen
+  else CbHalfOpen
+
+#[inline(always)]
+#[no-alloc]
+circuit-state-eq: CircuitState -> CircuitState -> Bool
+circuit-state-eq a b = eq-u8 (circuit-state-to-u8 a) (circuit-state-to-u8 b)
+
+#[no-alloc]
+proto-h1: U8
+proto-h1 = 1
+
+#[no-alloc]
+proto-h2: U8
+proto-h2 = 2
+
+#[no-alloc]
+no-backend: U16
+no-backend = 65535
+
+#[no-alloc]
+no-slot: U32
+no-slot = 4294967295
+
+-- | `PoolAcquireResult.par-status` codes.
+#[no-alloc]
+acq-reused: U8
+acq-reused = 0
+
+#[no-alloc]
+acq-need-connect: U8
+acq-need-connect = 1
+
+#[no-alloc]
+acq-circuit-open: U8
+acq-circuit-open = 2
+
+#[no-alloc]
+acq-full: U8
+acq-full = 3
+
+#[no-alloc]
+acq-invalid: U8
+acq-invalid = 4
+
+#[no-alloc]
+acq-expired: U8
+acq-expired = 5
+
+-- =========================================================================
+-- 2. POD Config, Handle, Result, and Metrics Records
+-- =========================================================================
+
+-- | Pool and circuit-breaker configuration (`#[repr(C, value)]` POD).
+#[repr(C, value)]
+data Config = {
+  max-backends: U32,
+  max-conns-per-backend: U32,
+  idle-ttl-ns: U64,
+  cb-window-size: U32,
+  cb-error-threshold-pct: U32,
+  cb-min-samples: U32,
+  pad0: U32,
+  cb-cooldown-ns: U64,
+  cb-latency-ceiling-ns: U64,
+
+}
+-- | Default production pool configuration:
+-- 30s idle TTL, 16-request error window, 50% error threshold, 4 min samples,
+-- 5s circuit-breaker cooldown, no hard latency trip ceiling.
+#[inline(always)]
+#[no-alloc]
+config-default: U32 -> U32 -> Config
+config-default max-backends max-conns =
+  Config max-backends max-conns 30000000000 16 50 4 0 5000000000 0
+
+-- | 24-byte POD handle to a DMA-backed per-core upstream connection pool.
+#[repr(C, value)]
+data UpstreamPool = {
+  base: U64,
+  slab-bytes: U64,
+  max-backends: U32,
+  max-conns: U32,
+
+}
+-- | 16-byte register-fit POD returned by `pool-acquire`.
+#[repr(C, value)]
+data AcquireResult = {
+  status: U8,
+  proto: U8,
+  backend: U16,
+  is-probe: U8,
+  pad0: U8,
+  pad1: U16,
+  fd: I32,
+  slot: U32,
+
+}
+-- | Snapshot of a backend's live pool & circuit-breaker counters (POD).
+#[repr(C, value)]
+data BackendMetrics = {
+  cb-state: U8,
+  enabled: U8,
+  pad0: U16,
+  active-conns: U32,
+  idle-conns: U32,
+  win-errors: U32,
+  win-count: U32,
+  cb-trips: U32,
+  ewma-ns: U64,
+  total-reqs: U64,
+  total-errs: U64,
+
+}
+#[inline(always)]
+#[no-alloc]
+upstream-pool-empty: Unit -> UpstreamPool
+upstream-pool-empty _ = UpstreamPool 0 0 0 0
+
+#[inline(always)]
+#[no-alloc]
+upstream-pool-valid: UpstreamPool -> Bool
+upstream-pool-valid p = both (ne-u64 p.base 0) (gt-u32 p.max-backends 0)
+
+#[inline(always)]
+#[no-alloc]
+acquire-result-make: U8 -> U8 -> U16 -> U8 -> I32 -> U32 -> AcquireResult
+acquire-result-make st proto bid probe fd slot =
+  AcquireResult st proto bid probe 0 0 fd slot
+
+-- =========================================================================
+-- 3. DMA Slab Layout
+-- =========================================================================
+--
+-- Global header (bytes 0..64):
+--   +0  : idle-ttl-ns       :: U64
+--   +8  : cb-cooldown-ns    :: U64
+--   +16 : cb-latency-ceil   :: U64
+--   +24 : cb-window-size    :: U32 (1..64)
+--   +28 : cb-err-thresh-pct :: U32 (1..100)
+--   +32 : cb-min-samples    :: U32
+--   +36 : max-conns         :: U32
+--   +40 : backends-off      :: U64
+--   +48 : slots-off         :: U64
+--   +56 : max-backends      :: U32
+--
+-- Backend header array at +backends-off (128 bytes per backend = 2 cache lines):
+--   +0  : ip-host         :: U32
+--   +4  : port            :: U16 (stored in low 16 of U32 at +4; +6 enabled U8; +7 cb-state U8)
+--   +8  : active-conns    :: U32
+--   +12 : idle-count      :: U32
+--   +16 : idle-head       :: U32 (intrusive LIFO head of idle keep-alive stack)
+--   +20 : free-head       :: U32 (intrusive LIFO head of unused slot stack)
+--   +24 : ewma-ns         :: U64
+--   +32 : ewma-samples    :: U64
+--   +40 : win-bits        :: U64 (sliding window bitmask; bit k = 1 iff error)
+--   +48 : win-pos         :: U32
+--   +52 : win-count       :: U32
+--   +56 : win-errors      :: U32
+--   +60 : probe-in-flight :: U32 (0 or 1 during HalfOpen)
+--   +64 : opened-at-ns    :: U64
+--   +72 : total-reqs      :: U64
+--   +80 : total-errs      :: U64
+--   +88 : cb-trips        :: U32
+--   +92 : expired-evicts  :: U32
+--   +96 : total-conns     :: U32 (active + idle <= max-conns)
+--
+-- Connection slot array at +slots-off (`max-backends * max-conns` slots, 24 bytes each):
+--   +0  : fd             :: I32
+--   +4  : proto-and-flag :: U32 (byte0: proto, byte1: state 0=free 1=active 2=idle)
+--   +8  : last-used-ns   :: U64
+--   +16 : next-idx       :: U32 (intrusive stack link, pool-no-slot = end)
+--   +20 : streams-active :: U32
+
+#[no-alloc]
+gh-off-idle-ttl: U64
+gh-off-idle-ttl = 0
+
+#[no-alloc]
+gh-off-cooldown: U64
+gh-off-cooldown = 8
+
+#[no-alloc]
+gh-off-lat-ceil: U64
+gh-off-lat-ceil = 16
+
+#[no-alloc]
+gh-off-win-size: U64
+gh-off-win-size = 24
+
+#[no-alloc]
+gh-off-err-pct: U64
+gh-off-err-pct = 28
+
+#[no-alloc]
+gh-off-min-samples: U64
+gh-off-min-samples = 32
+
+#[no-alloc]
+gh-off-backends-off: U64
+gh-off-backends-off = 40
+
+#[no-alloc]
+gh-off-slots-off: U64
+gh-off-slots-off = 48
+
+#[no-alloc]
+backend-stride: U64
+backend-stride = 128
+
+#[no-alloc]
+conn-slot-stride: U64
+conn-slot-stride = 24
+
+#[inline(always)]
+#[no-alloc]
+backend-addr: UpstreamPool -> U16 -> [MVar] I64
+backend-addr p bid = do
+  boff <- raw-load-u64 (addr-at p.base gh-off-backends-off)
+  addr-at p.base (wrapping-add-u64 boff (wrapping-mul-u64 (u16-to-u64 bid) backend-stride))
+
+#[inline(always)]
+#[no-alloc]
+conn-slot-addr: UpstreamPool -> U16 -> U32 -> [MVar] I64
+conn-slot-addr p bid slot = do
+  soff <- raw-load-u64 (addr-at p.base gh-off-slots-off)
+  let flat = wrapping-add-u64 (wrapping-mul-u64 (u16-to-u64 bid) (u32-to-u64 p.max-conns)) (u32-to-u64 slot)
+  addr-at p.base (wrapping-add-u64 soff (wrapping-mul-u64 flat conn-slot-stride))
+
+#[no-alloc]
+init-backend-slots: I64 -> U32 -> U32 -> [MVar] Unit
+init-backend-slots sbase i max-c =
+  if ge-u32 i max-c then ()
+  else do
+    let sp = wrapping-add-i64 sbase (wrapping-mul-i64 (u32-to-i64 i) 24)
+    let next = wrapping-add-u32 i 1
+    let link = if ge-u32 next max-c then no-slot else next
+    _0 <- raw-store-u32 sp (wrapping-i32-to-u32 (-1))
+    _1 <- raw-store-u32 (wrapping-add-i64 sp 4) 0
+    _2 <- raw-store-u64 (wrapping-add-i64 sp 8) 0
+    _3 <- raw-store-u32 (wrapping-add-i64 sp 16) link
+    _4 <- raw-store-u32 (wrapping-add-i64 sp 20) 0
+    init-backend-slots sbase next max-c
+
+#[no-alloc]
+init-backends-loop: U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> [MVar] Unit
+init-backends-loop base boff soff i max-b max-c =
+  if ge-u32 i max-b then ()
+  else do
+    let bp = addr-at base (wrapping-add-u64 boff (wrapping-mul-u64 (u32-to-u64 i) backend-stride))
+    _0 <- raw-store-u32 (wrapping-add-i64 bp 16) no-slot
+    _1 <- raw-store-u32 (wrapping-add-i64 bp 20) (if gt-u32 max-c 0 then 0 else no-slot)
+    let sbase = addr-at base (wrapping-add-u64 soff (wrapping-mul-u64 (wrapping-mul-u64 (u32-to-u64 i) (u32-to-u64 max-c)) conn-slot-stride))
+    _2 <- init-backend-slots sbase 0 max-c
+    init-backends-loop base boff soff (wrapping-add-u32 i 1) max-b max-c
+
+-- | Allocate a new DMA-backed `UpstreamPool` according to `cfg`.
+new: Config -> [IO, MVar] UpstreamPool
+new cfg =
+  let max-b = if eq-u32 cfg.max-backends 0 then 16 else cfg.max-backends in
+  let max-c = if eq-u32 cfg.max-conns-per-backend 0 then 16 else cfg.max-conns-per-backend in
+  if gt-u32 max-b 4096 || gt-u32 max-c 4096 then upstream-pool-empty ()
+  else do
+    let win-sz0 = if eq-u32 cfg.cb-window-size 0 then 16 else cfg.cb-window-size
+    let win-sz = if gt-u32 win-sz0 64 then 64 else win-sz0
+    let err-pct0 = if eq-u32 cfg.cb-error-threshold-pct 0 then 50 else cfg.cb-error-threshold-pct
+    let err-pct = if gt-u32 err-pct0 100 then 100 else err-pct0
+    let min-s0 = if eq-u32 cfg.cb-min-samples 0 then 1 else cfg.cb-min-samples
+    let min-s = if gt-u32 min-s0 win-sz then win-sz else min-s0
+    let backends-off = (64: U64)
+    let backends-bytes = align-up-u64 (wrapping-mul-u64 (u32-to-u64 max-b) backend-stride) 64
+    let slots-off = wrapping-add-u64 backends-off backends-bytes
+    let total-slots = wrapping-mul-u64 (u32-to-u64 max-b) (u32-to-u64 max-c)
+    let slots-bytes = wrapping-mul-u64 total-slots conn-slot-stride
+    let total-bytes = align-up-u64 (wrapping-add-u64 slots-off slots-bytes) 4096
+    base <- engine-dma-alloc total-bytes 4096
+    if eq-u64 base 0 then upstream-pool-empty ()
+      else do
+        _0 <- raw-store-u64 (addr-at base gh-off-idle-ttl) cfg.idle-ttl-ns
+        _1 <- raw-store-u64 (addr-at base gh-off-cooldown) cfg.cb-cooldown-ns
+        _2 <- raw-store-u64 (addr-at base gh-off-lat-ceil) cfg.cb-latency-ceiling-ns
+        _3 <- raw-store-u32 (addr-at base gh-off-win-size) win-sz
+        _4 <- raw-store-u32 (addr-at base gh-off-err-pct) err-pct
+        _5 <- raw-store-u32 (addr-at base gh-off-min-samples) min-s
+        _6 <- raw-store-u32 (addr-at base 36) max-c
+        _7 <- raw-store-u64 (addr-at base gh-off-backends-off) backends-off
+        _8 <- raw-store-u64 (addr-at base gh-off-slots-off) slots-off
+        _9 <- raw-store-u32 (addr-at base 56) max-b
+        _10 <- init-backends-loop base backends-off slots-off 0 max-b max-c
+        UpstreamPool base total-bytes max-b max-c
+
+-- | Unmap the DMA slab backing `p`.
+destroy: UpstreamPool -> [IO] IoError
+destroy p =
+  if eq-u64 p.base 0 then IoOk
+  else engine-dma-free p.base p.slab-bytes
+
+-- =========================================================================
+-- 4. Backend Registration & Accessors (#[no-alloc])
+-- =========================================================================
+
+#[no-alloc]
+register-backend: UpstreamPool -> U16 -> U32 -> U16 -> [MVar] Bool
+register-backend p bid ip-host port =
+  if not-b (upstream-pool-valid p) then b-false
+  else if ge-u32 (u16-to-u32 bid) p.max-backends then b-false
+  else do
+    bp <- backend-addr p bid
+    _0 <- raw-store-u32 bp ip-host
+    _1 <- raw-store-u8 (wrapping-add-i64 bp 4) (wrapping-u16-to-u8 port)
+    _2 <- raw-store-u8 (wrapping-add-i64 bp 5) (wrapping-u16-to-u8 (wrapping-shr-u16 port 8))
+    _3 <- raw-store-u8 (wrapping-add-i64 bp 6) 1
+    _4 <- raw-store-u8 (wrapping-add-i64 bp 7) cb-state-closed
+    b-true
+
+#[no-alloc]
+set-backend-enabled: UpstreamPool -> U16 -> Bool -> [MVar] Unit
+set-backend-enabled p bid enabled =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then ()
+  else do
+    bp <- backend-addr p bid
+    raw-store-u8 (wrapping-add-i64 bp 6) (if enabled then 1 else 0)
+
+#[inline(always)]
+#[no-alloc]
+backend-ip: UpstreamPool -> U16 -> [MVar] U32
+backend-ip p bid =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then 0
+  else raw-load-u32 (backend-addr p bid)
+
+#[inline(always)]
+#[no-alloc]
+backend-port: UpstreamPool -> U16 -> [MVar] U16
+backend-port p bid =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then 0
+  else do
+    bp <- backend-addr p bid
+    lo <- u8-to-u16 (raw-load-u8 (wrapping-add-i64 bp 4))
+    hi <- u8-to-u16 (raw-load-u8 (wrapping-add-i64 bp 5))
+    bit-or-u16 lo (wrapping-shl-u16 hi 8)
+
+#[inline(always)]
+#[no-alloc]
+backend-enabled: UpstreamPool -> U16 -> [MVar] Bool
+backend-enabled p bid =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then b-false
+  else ne-u8 (raw-load-u8 (wrapping-add-i64 (backend-addr p bid) 6)) 0
+
+-- =========================================================================
+-- 5. Circuit Breaker State Machine & EWMA Latency Tracker (#[no-alloc])
+-- =========================================================================
+
+-- Advance `Open -> HalfOpen` if cooldown has elapsed at `now-ns`.
+#[no-alloc]
+refresh-circuit-state: UpstreamPool -> I64 -> U64 -> [MVar] U8
+refresh-circuit-state p bp now-ns = do
+  st <- raw-load-u8 (wrapping-add-i64 bp 7)
+  if ne-u8 st cb-state-open then st
+    else do
+      opened-at <- raw-load-u64 (wrapping-add-i64 bp 64)
+      cooldown <- raw-load-u64 (addr-at p.base gh-off-cooldown)
+      if ge-u64 (saturating-sub-u64 now-ns opened-at) cooldown then do
+          _0 <- raw-store-u8 (wrapping-add-i64 bp 7) cb-state-half-open
+          _1 <- raw-store-u32 (wrapping-add-i64 bp 60) 0
+          cb-state-half-open
+        else cb-state-open
+
+-- | Inspect backend `bid`'s current circuit-breaker state code (`cb-state-*`)
+-- at monotonic timestamp `now-ns` (automatically transitions `Open -> HalfOpen`
+-- once cooldown expires).
+#[no-alloc]
+backend-circuit-state: UpstreamPool -> U16 -> U64 -> [MVar] U8
+backend-circuit-state p bid now-ns =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then cb-state-open
+  else refresh-circuit-state p (backend-addr p bid) now-ns
+
+-- | Current EWMA latency estimate in nanoseconds for backend `bid`.
+#[inline(always)]
+#[no-alloc]
+backend-ewma-ns: UpstreamPool -> U16 -> [MVar] U64
+backend-ewma-ns p bid =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then 0
+  else raw-load-u64 (wrapping-add-i64 (backend-addr p bid) 24)
+
+-- | Current sliding-window error rate percentage (`0..100`) for backend `bid`.
+#[no-alloc]
+backend-error-rate-pct: UpstreamPool -> U16 -> [MVar] U32
+backend-error-rate-pct p bid =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then 100
+  else do
+    bp <- backend-addr p bid
+    cnt <- raw-load-u32 (wrapping-add-i64 bp 52)
+    if eq-u32 cnt 0 then 0
+      else do
+        errs <- raw-load-u32 (wrapping-add-i64 bp 56)
+        safe-div-u32 (wrapping-mul-u32 errs 100) cnt
+
+#[inline(always)]
+#[no-alloc]
+backend-active-conns: UpstreamPool -> U16 -> [MVar] U32
+backend-active-conns p bid =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then 0
+  else raw-load-u32 (wrapping-add-i64 (backend-addr p bid) 8)
+
+#[inline(always)]
+#[no-alloc]
+backend-idle-conns: UpstreamPool -> U16 -> [MVar] U32
+backend-idle-conns p bid =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then 0
+  else raw-load-u32 (wrapping-add-i64 (backend-addr p bid) 12)
+
+-- | Read a full POD `BackendMetrics` snapshot for backend `bid` at `now-ns`.
+#[no-alloc]
+backend-metrics: UpstreamPool -> U16 -> U64 -> [MVar] BackendMetrics
+backend-metrics p bid now-ns =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then
+    BackendMetrics cb-state-open 0 0 0 0 0 0 0 0 0 0
+  else do
+    bp <- backend-addr p bid
+    st <- refresh-circuit-state p bp now-ns
+    en <- raw-load-u8 (wrapping-add-i64 bp 6)
+    act <- raw-load-u32 (wrapping-add-i64 bp 8)
+    idle <- raw-load-u32 (wrapping-add-i64 bp 12)
+    werr <- raw-load-u32 (wrapping-add-i64 bp 56)
+    wcnt <- raw-load-u32 (wrapping-add-i64 bp 52)
+    trips <- raw-load-u32 (wrapping-add-i64 bp 88)
+    ewma <- raw-load-u64 (wrapping-add-i64 bp 24)
+    reqs <- raw-load-u64 (wrapping-add-i64 bp 72)
+    errs <- raw-load-u64 (wrapping-add-i64 bp 80)
+    BackendMetrics st en 0 act idle werr wcnt trips ewma reqs errs
+
+-- | Check whether backend `bid` can accept a request at `now-ns`
+-- (enabled, `Closed` or `HalfOpen` without an active probe, and below max conns).
+#[no-alloc]
+backend-allow-request: UpstreamPool -> U16 -> U64 -> [MVar] Bool
+backend-allow-request p bid now-ns =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then b-false
+  else do
+    bp <- backend-addr p bid
+    if eq-u8 (raw-load-u8 (wrapping-add-i64 bp 6)) 0 then b-false
+      else do
+        act <- raw-load-u32 (wrapping-add-i64 bp 8)
+        if ge-u32 act p.max-conns then b-false
+          else do
+            st <- refresh-circuit-state p bp now-ns
+            if eq-u8 st cb-state-closed then b-true
+              else if eq-u8 st cb-state-half-open then
+                eq-u32 (raw-load-u32 (wrapping-add-i64 bp 60)) 0
+              else b-false
+
+-- | P2C load score combining active connections and EWMA latency:
+-- `score = (active_conns + 1) * max(ewma_ns, 1000)`. Lower is better.
+#[inline(always)]
+#[no-alloc]
+backend-score: UpstreamPool -> U16 -> [MVar] U64
+backend-score p bid =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then
+    0xFFFFFFFFFFFFFFFF
+  else do
+    bp <- backend-addr p bid
+    act <- u32-to-u64 (wrapping-add-u32 (raw-load-u32 (wrapping-add-i64 bp 8)) 1)
+    ewma0 <- raw-load-u64 (wrapping-add-i64 bp 24)
+    let lat = if lt-u64 ewma0 1000 then (1000: U64) else ewma0
+    wrapping-mul-u64 act lat
+
+-- Update EWMA latency: `ewma_ns = (7 * ewma_ns + sample_ns) / 8` (seeded on first sample).
+#[no-alloc]
+update-ewma: I64 -> U64 -> [MVar] U64
+update-ewma bp sample-ns = do
+  samples <- raw-load-u64 (wrapping-add-i64 bp 32)
+  prev <- raw-load-u64 (wrapping-add-i64 bp 24)
+  let next = (
+    if eq-u64 samples 0 then sample-ns
+    else wrapping-shr-u64 (wrapping-add-u64 (wrapping-mul-u64 prev 7) sample-ns) 3)
+  _0 <- raw-store-u64 (wrapping-add-i64 bp 24) next
+  _1 <- raw-store-u64 (wrapping-add-i64 bp 32) (wrapping-add-u64 samples 1)
+  next
+
+-- Push 1 outcome (`is-err`: 0 = ok, 1 = error) into the 64-bit sliding window.
+#[no-alloc]
+push-window-sample: UpstreamPool -> I64 -> U32 -> [MVar] Unit
+push-window-sample p bp is-err = do
+  win-sz <- raw-load-u32 (addr-at p.base gh-off-win-size)
+  bits <- raw-load-u64 (wrapping-add-i64 bp 40)
+  pos <- raw-load-u32 (wrapping-add-i64 bp 48)
+  cnt <- raw-load-u32 (wrapping-add-i64 bp 52)
+  errs <- raw-load-u32 (wrapping-add-i64 bp 56)
+  let mask = wrapping-shl-u64 1 (bit-and-u32 pos 63)
+  let old-bit = if ne-u64 (bit-and-u64 bits mask) 0 then (1: U32) else 0
+  let errs1 = if ge-u32 cnt win-sz then saturating-sub-u32 errs old-bit else errs
+  let cnt1 = if lt-u32 cnt win-sz then wrapping-add-u32 cnt 1 else win-sz
+  let bits1 = if ne-u32 is-err 0 then bit-or-u64 bits mask else bit-and-u64 bits (bit-not-u64 mask)
+  let errs2 = wrapping-add-u32 errs1 (if ne-u32 is-err 0 then 1 else 0)
+  let next-pos0 = wrapping-add-u32 pos 1
+  let next-pos = if ge-u32 next-pos0 win-sz then 0 else next-pos0
+  _0 <- raw-store-u64 (wrapping-add-i64 bp 40) bits1
+  _1 <- raw-store-u32 (wrapping-add-i64 bp 48) next-pos
+  _2 <- raw-store-u32 (wrapping-add-i64 bp 52) cnt1
+  raw-store-u32 (wrapping-add-i64 bp 56) errs2
+
+#[no-alloc]
+trip-circuit-open: I64 -> U64 -> [MVar] U8
+trip-circuit-open bp now-ns = do
+  _0 <- raw-store-u8 (wrapping-add-i64 bp 7) cb-state-open
+  _1 <- raw-store-u32 (wrapping-add-i64 bp 60) 0
+  _2 <- raw-store-u64 (wrapping-add-i64 bp 64) now-ns
+  trips <- raw-load-u32 (wrapping-add-i64 bp 88)
+  _3 <- raw-store-u32 (wrapping-add-i64 bp 88) (wrapping-add-u32 trips 1)
+  cb-state-open
+
+-- | Record a successful upstream response with observed latency `latency-ns`
+-- at `now-ns`. Updates EWMA latency, pushes a success into the sliding window,
+-- and recovers `HalfOpen -> Closed` cleanly on probe success.
+-- Returns the resulting circuit-breaker state (`cb-state-*`).
+#[no-alloc]
+record-success: UpstreamPool -> U16 -> U64 -> U64 -> [MVar] U8
+record-success p bid latency-ns now-ns =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then cb-state-open
+  else do
+    bp <- backend-addr p bid
+    reqs <- raw-load-u64 (wrapping-add-i64 bp 72)
+    _0 <- raw-store-u64 (wrapping-add-i64 bp 72) (wrapping-add-u64 reqs 1)
+    ewma <- update-ewma bp latency-ns
+    st <- refresh-circuit-state p bp now-ns
+    if eq-u8 st cb-state-half-open then do
+        -- Probe succeeded: reset sliding error window and return cleanly to Closed!
+        _1 <- raw-store-u8 (wrapping-add-i64 bp 7) cb-state-closed
+        _2 <- raw-store-u32 (wrapping-add-i64 bp 60) 0
+        _3 <- raw-store-u64 (wrapping-add-i64 bp 40) 0
+        _4 <- raw-store-u32 (wrapping-add-i64 bp 48) 0
+        _5 <- raw-store-u32 (wrapping-add-i64 bp 52) 1
+        _6 <- raw-store-u32 (wrapping-add-i64 bp 56) 0
+        cb-state-closed
+      else do
+        _1 <- push-window-sample p bp 0
+        ceil <- raw-load-u64 (addr-at p.base gh-off-lat-ceil)
+        if both (gt-u64 ceil 0) (gt-u64 ewma ceil) then
+            trip-circuit-open bp now-ns
+          else st
+
+-- | Record an upstream failure (connect error, 5xx, reset, timeout) at `now-ns`.
+-- Updates the sliding error window and trips `Closed -> Open` when the error
+-- percentage meets or exceeds `pc-cb-error-threshold-pct` (or immediately
+-- re-opens `HalfOpen -> Open` on probe failure).
+-- Returns the resulting circuit-breaker state (`cb-state-*`).
+#[no-alloc]
+record-failure: UpstreamPool -> U16 -> U64 -> [MVar] U8
+record-failure p bid now-ns =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then cb-state-open
+  else do
+    bp <- backend-addr p bid
+    reqs <- raw-load-u64 (wrapping-add-i64 bp 72)
+    errs <- raw-load-u64 (wrapping-add-i64 bp 80)
+    _0 <- raw-store-u64 (wrapping-add-i64 bp 72) (wrapping-add-u64 reqs 1)
+    _1 <- raw-store-u64 (wrapping-add-i64 bp 80) (wrapping-add-u64 errs 1)
+    st <- refresh-circuit-state p bp now-ns
+    if eq-u8 st cb-state-half-open then
+        trip-circuit-open bp now-ns
+      else do
+        _2 <- push-window-sample p bp 1
+        if eq-u8 st cb-state-open then cb-state-open
+          else do
+            cnt <- raw-load-u32 (wrapping-add-i64 bp 52)
+            werr <- raw-load-u32 (wrapping-add-i64 bp 56)
+            min-s <- raw-load-u32 (addr-at p.base gh-off-min-samples)
+            thresh <- raw-load-u32 (addr-at p.base gh-off-err-pct)
+            if both (ge-u32 cnt min-s) (ge-u32 (wrapping-mul-u32 werr 100) (wrapping-mul-u32 cnt thresh)) then
+                trip-circuit-open bp now-ns
+              else cb-state-closed
+
+-- =========================================================================
+-- 6. O(1) Keep-Alive Connection Pool Acquire / Release / TTL Eviction
+-- =========================================================================
+
+-- Pop one expired idle connection FD from backend `bid`'s idle stack (returns
+-- `fd-invalid ()` if top of idle stack is still fresh or stack is empty).
+#[no-alloc]
+evict-idle-expired: UpstreamPool -> U16 -> U64 -> [MVar] Fd
+evict-idle-expired p bid now-ns =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then
+    fd-invalid ()
+  else do
+    bp <- backend-addr p bid
+    head <- raw-load-u32 (wrapping-add-i64 bp 16)
+    if eq-u32 head no-slot then fd-invalid ()
+      else do
+        ttl <- raw-load-u64 (addr-at p.base gh-off-idle-ttl)
+        sp <- conn-slot-addr p bid head
+        last-ns <- raw-load-u64 (wrapping-add-i64 sp 8)
+        if both (gt-u64 ttl 0) (gt-u64 (saturating-sub-u64 now-ns last-ns) ttl) then do
+            old-fd <- wrapping-u32-to-i32 (raw-load-u32 sp)
+            next-idle <- raw-load-u32 (wrapping-add-i64 sp 16)
+            old-free <- raw-load-u32 (wrapping-add-i64 bp 20)
+            _0 <- raw-store-u32 (wrapping-add-i64 bp 16) next-idle
+            _1 <- raw-store-u32 (wrapping-add-i64 bp 12) (saturating-sub-u32 (raw-load-u32 (wrapping-add-i64 bp 12)) 1)
+            _2 <- raw-store-u32 (wrapping-add-i64 bp 96) (saturating-sub-u32 (raw-load-u32 (wrapping-add-i64 bp 96)) 1)
+            _3 <- raw-store-u32 (wrapping-add-i64 bp 92) (wrapping-add-u32 (raw-load-u32 (wrapping-add-i64 bp 92)) 1)
+            _4 <- raw-store-u32 sp (wrapping-i32-to-u32 (-1))
+            _5 <- raw-store-u32 (wrapping-add-i64 sp 4) 0
+            _6 <- raw-store-u32 (wrapping-add-i64 sp 16) old-free
+            _7 <- raw-store-u32 (wrapping-add-i64 bp 20) head
+            fd-of old-fd
+          else fd-invalid ()
+
+-- | O(1) `#[no-alloc]` acquire from backend `bid` at `now-ns`.
+--
+-- Outcomes (`par-status`):
+--   * `pool-acq-reused`: live idle keep-alive connection popped (caller uses `par-fd`).
+--   * `pool-acq-need-connect`: fresh slot reserved; caller connects and calls `pool-attach-fd`.
+--   * `pool-acq-expired`: top idle connection exceeded TTL; caller closes `par-fd` and retries `pool-acquire`.
+--   * `pool-acq-circuit-open`: circuit is `Open` or `HalfOpen` probe busy -> fast-fail `503`.
+--   * `pool-acq-full`: backend reached `pc-max-conns-per-backend`.
+#[no-alloc]
+acquire: UpstreamPool -> U16 -> U64 -> [MVar] AcquireResult
+acquire p bid now-ns =
+  if either (not-b (upstream-pool-valid p)) (ge-u32 (u16-to-u32 bid) p.max-backends) then
+    acquire-result-make acq-invalid 0 bid 0 (-1) no-slot
+  else do
+    bp <- backend-addr p bid
+    if eq-u8 (raw-load-u8 (wrapping-add-i64 bp 6)) 0 then
+        acquire-result-make acq-invalid 0 bid 0 (-1) no-slot
+      else do
+        st <- refresh-circuit-state p bp now-ns
+        if eq-u8 st cb-state-open then
+            acquire-result-make acq-circuit-open 0 bid 0 (-1) no-slot
+          else do
+            let is-probe = if eq-u8 st cb-state-half-open then (1: U8) else 0
+            probe-busy <- ne-u32 (raw-load-u32 (wrapping-add-i64 bp 60)) 0
+            if both (eq-u8 is-probe 1) probe-busy then
+                acquire-result-make acq-circuit-open 0 bid 0 (-1) no-slot
+              else do
+                -- Check idle keep-alive stack first (O(1) LIFO pop).
+                idle-head <- raw-load-u32 (wrapping-add-i64 bp 16)
+                if ne-u32 idle-head no-slot then do
+                    ttl <- raw-load-u64 (addr-at p.base gh-off-idle-ttl)
+                    sp <- conn-slot-addr p bid idle-head
+                    last-ns <- raw-load-u64 (wrapping-add-i64 sp 8)
+                    fd-raw <- wrapping-u32-to-i32 (raw-load-u32 sp)
+                    next-idle <- raw-load-u32 (wrapping-add-i64 sp 16)
+                    _0 <- raw-store-u32 (wrapping-add-i64 bp 16) next-idle
+                    _1 <- raw-store-u32 (wrapping-add-i64 bp 12) (saturating-sub-u32 (raw-load-u32 (wrapping-add-i64 bp 12)) 1)
+                    if both (gt-u64 ttl 0) (gt-u64 (saturating-sub-u64 now-ns last-ns) ttl) then do
+                        -- Expired idle connection: return slot to freelist & hand fd back for OS close.
+                        old-free <- raw-load-u32 (wrapping-add-i64 bp 20)
+                        _2 <- raw-store-u32 (wrapping-add-i64 bp 96) (saturating-sub-u32 (raw-load-u32 (wrapping-add-i64 bp 96)) 1)
+                        _3 <- raw-store-u32 (wrapping-add-i64 bp 92) (wrapping-add-u32 (raw-load-u32 (wrapping-add-i64 bp 92)) 1)
+                        _4 <- raw-store-u32 sp (wrapping-i32-to-u32 (-1))
+                        _5 <- raw-store-u32 (wrapping-add-i64 sp 4) 0
+                        _6 <- raw-store-u32 (wrapping-add-i64 sp 16) old-free
+                        _7 <- raw-store-u32 (wrapping-add-i64 bp 20) idle-head
+                        acquire-result-make acq-expired 0 bid 0 fd-raw no-slot
+                      else do
+                        pf <- raw-load-u32 (wrapping-add-i64 sp 4)
+                        let proto = wrapping-u32-to-u8 pf
+                        _2 <- raw-store-u32 (wrapping-add-i64 sp 4) (bit-or-u32 (u8-to-u32 proto) 256)
+                        _3 <- raw-store-u32 (wrapping-add-i64 sp 16) no-slot
+                        _4 <- raw-store-u32 (wrapping-add-i64 bp 8) (wrapping-add-u32 (raw-load-u32 (wrapping-add-i64 bp 8)) 1)
+                        _5 <- if eq-u8 is-probe 1 then raw-store-u32 (wrapping-add-i64 bp 60) 1 else ()
+                        acquire-result-make acq-reused proto bid is-probe fd-raw idle-head
+                  else do
+                    -- No idle connection available: pop a free slot if under max-conns.
+                    free-head <- raw-load-u32 (wrapping-add-i64 bp 20)
+                    if eq-u32 free-head no-slot then
+                        acquire-result-make acq-full 0 bid 0 (-1) no-slot
+                      else do
+                        sp <- conn-slot-addr p bid free-head
+                        next-free <- raw-load-u32 (wrapping-add-i64 sp 16)
+                        _0 <- raw-store-u32 (wrapping-add-i64 bp 20) next-free
+                        _1 <- raw-store-u32 (wrapping-add-i64 bp 8) (wrapping-add-u32 (raw-load-u32 (wrapping-add-i64 bp 8)) 1)
+                        _2 <- raw-store-u32 (wrapping-add-i64 bp 96) (wrapping-add-u32 (raw-load-u32 (wrapping-add-i64 bp 96)) 1)
+                        _3 <- raw-store-u32 (wrapping-add-i64 sp 4) (bit-or-u32 (u8-to-u32 proto-h1) 256)
+                        _4 <- raw-store-u32 (wrapping-add-i64 sp 16) no-slot
+                        _5 <- if eq-u8 is-probe 1 then raw-store-u32 (wrapping-add-i64 bp 60) 1 else ()
+                        acquire-result-make acq-need-connect proto-h1 bid is-probe (-1) free-head
+
+-- | Bind a newly connected `fd` and protocol (`pool-proto-h1` / `pool-proto-h2`)
+-- to a reserved slot returned by `pool-acquire` (`pool-acq-need-connect`).
+#[no-alloc]
+attach-fd: UpstreamPool -> U16 -> U32 -> Fd -> U8 -> [MVar] Bool
+attach-fd p bid slot fd proto =
+  if either (not-b (upstream-pool-valid p)) (either (ge-u32 (u16-to-u32 bid) p.max-backends) (ge-u32 slot p.max-conns)) then
+    b-false
+  else do
+    sp <- conn-slot-addr p bid slot
+    _0 <- raw-store-u32 sp (wrapping-i32-to-u32 fd.fd-raw)
+    _1 <- raw-store-u32 (wrapping-add-i64 sp 4) (bit-or-u32 (u8-to-u32 proto) 256)
+    b-true
+
+-- | Return a healthy keep-alive connection slot back to backend `bid`'s idle
+-- LIFO stack in O(1) time with `now-ns` timestamp for idle TTL tracking.
+#[no-alloc]
+release-idle: UpstreamPool -> U16 -> U32 -> U64 -> [MVar] Bool
+release-idle p bid slot now-ns =
+  if either (not-b (upstream-pool-valid p)) (either (ge-u32 (u16-to-u32 bid) p.max-backends) (ge-u32 slot p.max-conns)) then
+    b-false
+  else do
+    bp <- backend-addr p bid
+    sp <- conn-slot-addr p bid slot
+    pf <- raw-load-u32 (wrapping-add-i64 sp 4)
+    let st = wrapping-shr-u32 pf 8
+    if ne-u32 st 1 then b-false
+      else do
+        let proto = bit-and-u32 pf 255
+        old-idle <- raw-load-u32 (wrapping-add-i64 bp 16)
+        _0 <- raw-store-u32 (wrapping-add-i64 sp 4) (bit-or-u32 proto 512)
+        _1 <- raw-store-u64 (wrapping-add-i64 sp 8) now-ns
+        _2 <- raw-store-u32 (wrapping-add-i64 sp 16) old-idle
+        _3 <- raw-store-u32 (wrapping-add-i64 bp 16) slot
+        _4 <- raw-store-u32 (wrapping-add-i64 bp 8) (saturating-sub-u32 (raw-load-u32 (wrapping-add-i64 bp 8)) 1)
+        _5 <- raw-store-u32 (wrapping-add-i64 bp 12) (wrapping-add-u32 (raw-load-u32 (wrapping-add-i64 bp 12)) 1)
+        b-true
+
+-- | Release a closed or broken connection slot back to backend `bid`'s free
+-- stack in O(1) time (caller closes the OS `Fd` separately if valid).
+#[no-alloc]
+release-close: UpstreamPool -> U16 -> U32 -> [MVar] Bool
+release-close p bid slot =
+  if either (not-b (upstream-pool-valid p)) (either (ge-u32 (u16-to-u32 bid) p.max-backends) (ge-u32 slot p.max-conns)) then
+    b-false
+  else do
+    bp <- backend-addr p bid
+    sp <- conn-slot-addr p bid slot
+    pf <- raw-load-u32 (wrapping-add-i64 sp 4)
+    let st = wrapping-shr-u32 pf 8
+    if ne-u32 st 1 then b-false
+      else do
+        old-free <- raw-load-u32 (wrapping-add-i64 bp 20)
+        _0 <- raw-store-u32 sp (wrapping-i32-to-u32 (-1))
+        _1 <- raw-store-u32 (wrapping-add-i64 sp 4) 0
+        _2 <- raw-store-u64 (wrapping-add-i64 sp 8) 0
+        _3 <- raw-store-u32 (wrapping-add-i64 sp 16) old-free
+        _4 <- raw-store-u32 (wrapping-add-i64 bp 20) slot
+        _5 <- raw-store-u32 (wrapping-add-i64 bp 8) (saturating-sub-u32 (raw-load-u32 (wrapping-add-i64 bp 8)) 1)
+        _6 <- raw-store-u32 (wrapping-add-i64 bp 96) (saturating-sub-u32 (raw-load-u32 (wrapping-add-i64 bp 96)) 1)
+        b-true
+
+-- =========================================================================
+-- 7. Power-of-Two-Choices (P2C) + Maglev Hybrid Selector (#[no-alloc])
+-- =========================================================================
+
+#[no-alloc]
+#[diverges]
+scan-allowable-backend: UpstreamPool -> U32 -> U32 -> U64 -> [MVar] U16
+scan-allowable-backend p start i now-ns =
+  if ge-u32 i p.max-backends then no-backend
+  else
+    let idx0 = wrapping-add-u32 start i in
+    let idx = if ge-u32 idx0 p.max-backends then wrapping-sub-u32 idx0 p.max-backends else idx0 in
+    let bid = wrapping-u32-to-u16 idx in
+    if backend-allow-request p bid now-ns then bid
+    else scan-allowable-backend p start (wrapping-add-u32 i 1) now-ns
+
+-- | Hybrid **Maglev + Power-of-Two-Choices (P2C)** upstream selector (`#[no-alloc]`):
+--   1. Primary candidate `c1` from Maglev consistent hash of `req-hash`.
+--   2. Secondary candidate `c2` from Maglev lookup of `maglev-hash2 (req-hash ^ rng-seed)`.
+--   3. If both `c1` and `c2` are allowable (enabled, circuit closed/ready,
+--      under max-conns), picks the one with lower P2C load/EWMA score
+--      (ties favor `c1` to preserve Maglev cache affinity).
+--   4. If only one is allowable, fails over immediately to the healthy one.
+--   5. If neither is allowable, scans deterministically for any healthy
+--      failover backend, or returns `pool-no-backend` (`65535`) for `503`.
+#[no-alloc]
+select-backend: UpstreamPool -> Table -> U64 -> U64 -> U64 -> [MVar] U16
+select-backend p mt req-hash rng-seed now-ns =
+  if either (not-b (upstream-pool-valid p)) (not-b (table-valid mt)) then no-backend
+  else do
+    c1 <- maglev/lookup mt req-hash
+    let h2 = hash2 (bit-xor-u64 req-hash rng-seed)
+    c2-raw <- maglev/lookup mt h2
+    c2 <- (
+      if eq-u16 c2-raw c1 then maglev/lookup mt (hash1 (bit-xor-u64 h2 0x9E3779B97F4A7C15))
+      else c2-raw)
+    ok1 <- both (ne-u16 c1 empty-slot) (backend-allow-request p c1 now-ns)
+    ok2 <- both (ne-u16 c2 empty-slot) (backend-allow-request p c2 now-ns)
+    if both ok1 ok2 then do
+        s1 <- backend-score p c1
+        s2 <- backend-score p c2
+        if le-u64 s1 s2 then c1 else c2
+      else if ok1 then c1
+      else if ok2 then c2
+      else
+        let start = wrapping-u64-to-u32 (safe-rem-u64 req-hash (u32-to-u64 p.max-backends)) in
+        scan-allowable-backend p start 0 now-ns
+
+-- | Pure Power-of-Two-Choices selector without Maglev (picks two random
+-- enabled backends from `rng-seed` and selects the lower-load/lower-EWMA one).
+#[no-alloc]
+select-p2c: UpstreamPool -> U64 -> U64 -> [MVar] U16
+select-p2c p rng-seed now-ns =
+  if not-b (upstream-pool-valid p) then no-backend
+  else do
+    let n64 = u32-to-u64 p.max-backends
+    let c1 = wrapping-u64-to-u16 (safe-rem-u64 (hash1 rng-seed) n64)
+    let c2 = wrapping-u64-to-u16 (safe-rem-u64 (hash2 rng-seed) n64)
+    ok1 <- backend-allow-request p c1 now-ns
+    ok2 <- backend-allow-request p c2 now-ns
+    if both ok1 ok2 then
+        if le-u64 (backend-score p c1) (backend-score p c2) then c1 else c2
+      else if ok1 then c1
+      else if ok2 then c2
+      else
+        let start = wrapping-u64-to-u32 (safe-rem-u64 (hash1 rng-seed) n64) in
+        scan-allowable-backend p start 0 now-ns
+
+#[no-alloc]
+#[diverges]
+sync-health-loop: UpstreamPool -> Table -> U32 -> U64 -> [MVar] Unit
+sync-health-loop p mt i now-ns =
+  if ge-u32 i p.max-backends then ()
+  else do
+    let bid = wrapping-u32-to-u16 i
+    healthy <- backend-allow-request p bid now-ns
+    _0 <- backend-set-health mt bid healthy
+    sync-health-loop p mt (wrapping-add-u32 i 1) now-ns
+
+-- | Synchronize every backend's circuit-breaker health state into `mt`'s
+-- health bitmap in a single zero-allocation pass.
+#[no-alloc]
+sync-maglev-health: UpstreamPool -> Table -> U64 -> [MVar] Unit
+sync-maglev-health p mt now-ns =
+  if either (not-b (upstream-pool-valid p)) (not-b (table-valid mt)) then ()
+  else sync-health-loop p mt 0 now-ns

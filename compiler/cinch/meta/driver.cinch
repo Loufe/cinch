@@ -5,6 +5,8 @@
 -- (with hygienic `DGeneratedGroup` scoping for cross-module emission), and
 -- `compiler/Diagnostic` reporting.
 
+import data/hash-map as hash-map
+import cinch/ast as ast
 import algebra/semigroup ((<>))
 import cinch/ast (DData, DExtend, DFun, DGeneratedGroup, DImport, DInstance, DMeta, Decl, EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EFamilyCon, EIf, ELam, ELet, ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, ETypeApp, EVar, Expr, FactCell, FactRow, MetaFact, MetaFnEq, MetaFnSig, MetaLattice, MetaLint, MetaRule, Module, Pat, Program, TApp, TForall, TFun, TFunEff, TName, TUsageArrow, TUsing, TypeExpr, TypeParam, decl-spine, decls-of, module-decls)
 import cinch/meta/eval (MetaEvalState, MetaFnEnv, build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body)
@@ -19,14 +21,14 @@ import cinch/parse/token (Fix)
 import cinch/report (Diagnostic)
 import data/bool (not)
 import data/bytes
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/list (List, Nil, Cons, map, reverse, any, find, filter-map, elem, lookup)
 import data/nat
 import data/option (Option, None, Some)
 import data/result (Result, Err, Ok)
-import data/string (pack, string-from-bytes, string-to-bytes, unpack)
+import data/string (pack, from-bytes, to-bytes, unpack)
 import text/lex/token (Span)
-import text/scan (string-contains, string-drop, string-index-of, string-join, string-split-on, string-starts-with, string-strip)
+import text/scan (string-contains, string-drop, string-index-of, join, string-split-on, string-starts-with, string-strip)
 
 export collect-snapshot-paths, has-meta-work, run-meta-program, run-meta-inspection, run-resolution-lints
 
@@ -81,7 +83,7 @@ run-meta-inspection prog loaded-snaps =
     in case materialize-sinks fn-env prog store3 (snap-errs <> quote-args-errs <> cap-errs) of
       (updated, notes, errors) ->
         if not (any (\m -> any late-lint (module-decls m)) (updated.modules)) then (updated, store3, notes, errors)
-        else let frozen = filter-map freeze-input (hash-map-to-list loaded-snaps)
+        else let frozen = filter-map freeze-input (to-list loaded-snaps)
              in (Program (updated.span) (map (retain-lint-inputs frozen) (updated.modules)), store3, notes, errors)
 
 -- | Execute all Step 1/2 relational rules and materialize declarations & diagnostics.
@@ -93,7 +95,7 @@ run-meta-program prog loaded-snaps =
 -- Parsed module headers cross parMap. Bytes is mutable, so retain the
 -- validated JSON and manifest text as immutable Strings.
 freeze-input: (String, Bytes) -> Option (String, String)
-freeze-input (path, raw) = case string-from-bytes raw of
+freeze-input (path, raw) = case from-bytes raw of
   Some txt -> Some (path, txt)
   None -> None
 
@@ -142,7 +144,7 @@ run-resolution-lints prog defs =
     [] -> []
     (_, _, _, frozen) : _ ->
       let env = build-fn-env prog
-          snaps = foldl (\acc (path, txt) -> hash-map-insert path (string-to-bytes txt) acc) hash-map-empty frozen
+          snaps = foldl (\acc (path, txt) -> hash-map/insert path (to-bytes txt) acc) empty frozen
           (reflected, errors) = populate-snapshots prog snaps (populate-reflection-tables prog empty-table-store)
           facts = insert-fact-decls env prog reflected
           rules = run-rules-fixpoint 8 env (prog.modules) facts
@@ -279,9 +281,9 @@ check-table-cap owned grants tbl needed rows seen errs = case rows of
       check-table-cap owned grants tbl needed rest (key : seen) (Diagnostic "bootstrap.meta" (Span 0 0 1 1) msg : errs)
 
 check-manifest-capabilities: HashMap String Bytes -> MetaTableStore -> List Diagnostic
-check-manifest-capabilities loaded-snaps store = case hash-map-lookup "__cinch_package_toml__" loaded-snaps of
+check-manifest-capabilities loaded-snaps store = case hash-map/lookup "__cinch_package_toml__" loaded-snaps of
   None -> []
-  Some raw -> case string-from-bytes raw of
+  Some raw -> case from-bytes raw of
     None -> []
     Some txt ->
       let (owned, grants) = parse-manifest-toml txt in
@@ -351,7 +353,7 @@ collect-code-meta-fns: List Decl -> HashMap String Bool -> HashMap String Bool
 collect-code-meta-fns ds acc = case ds of
   [] -> acc
   DMeta _ (MetaFnSig _ name ty) : rest ->
-    let next = if type-expr-returns-code ty then hash-map-insert name True acc else acc in
+    let next = if type-expr-returns-code ty then hash-map/insert name True acc else acc in
     collect-code-meta-fns rest next
   DGeneratedGroup _ owner _ inner : rest ->
     if is-derive-req-stub owner then collect-code-meta-fns rest acc
@@ -363,7 +365,7 @@ check-typed-quote-args-decls: HashMap String Bool -> List Decl -> List Diagnosti
 check-typed-quote-args-decls code-fns ds errs = case ds of
   [] -> reverse errs
   DMeta _ (MetaFnEq _ name _ body) : rest ->
-    let next = case hash-map-lookup name code-fns of
+    let next = case hash-map/lookup name code-fns of
           Some True -> case expr-find-args-in-quote False body of
             Some at -> Diagnostic "bootstrap.meta" at "`$(#args ...)` splices a list of syntax as arguments and cannot be used inside typed `Code`" : errs
             None -> errs
@@ -379,13 +381,13 @@ check-typed-quote-args-mods ms errs = case ms of
   [] -> errs
   m : rest ->
     let ds = module-decls m
-        code-fns = collect-code-meta-fns ds hash-map-empty
+        code-fns = collect-code-meta-fns ds empty
         mod-errs = check-typed-quote-args-decls code-fns ds []
     in check-typed-quote-args-mods rest (errs <> mod-errs)
 
 insert-fact-decls: MetaFnEnv -> Program -> MetaTableStore -> MetaTableStore
 insert-fact-decls fn-env prog store =
-  let lat-specs = collect-lattice-specs (prog.modules) hash-map-empty in
+  let lat-specs = collect-lattice-specs (prog.modules) empty in
   insert-fact-mods fn-env lat-specs (prog.modules) store
 
 collect-lattice-specs: List Module -> HashMap String (List String, String) -> HashMap String (List String, String)
@@ -402,7 +404,7 @@ collect-lattice-decls ds acc = case ds of
           TApp _ (TName _ k) _ -> k
           TName _ k -> k
           _ -> "Max"
-    in collect-lattice-decls rest (hash-map-insert (normalize-table-name tbl) (keys, kind) acc)
+    in collect-lattice-decls rest (hash-map/insert (normalize-table-name tbl) (keys, kind) acc)
   _ : rest -> collect-lattice-decls rest acc
 
 insert-fact-mods: MetaFnEnv -> HashMap String (List String, String) -> List Module -> MetaTableStore -> MetaTableStore
@@ -453,7 +455,7 @@ insert-fact-cell fn-env lat-specs mname sp tbl key-exprs val-expr store =
   let st = MetaEvalState fn-env store (MetaSiteCtx mname sp)
       kvals = map (\ke -> case eval-meta-expr 8000 st [] ke of (v, _) -> v) key-exprs
       (val, _) = eval-meta-expr 8000 st [] val-expr
-  in case hash-map-lookup (normalize-table-name tbl) lat-specs of
+  in case hash-map/lookup (normalize-table-name tbl) lat-specs of
     Some (knames, kind) -> upsert-lattice-row tbl (zip-lattice-keys knames kvals) kind val store
     None -> upsert-lattice-row tbl (zip-lattice-keys ["key"] kvals) "Max" val store
 
@@ -532,8 +534,8 @@ materialize-sinks fn-env prog store init-errs =
         tag-origin-rows (prog.modules) (table-rows "compiler/TypeDecl" store)
           <> tag-origin-rows (prog.modules) (table-rows "compiler/ValueDecl" store)
           <> tag-origin-rows (prog.modules) (table-rows "compiler/InstanceDecl" store) in
-  let groups = group-decl-rows raw-decl-rows hash-map-empty [] in
-  let (variants, variant-errs) = foldl (install-variant (prog.modules)) (hash-map-empty, []) (table-rows "compiler/OpenVariant" store) in
+  let groups = group-decl-rows raw-decl-rows empty [] in
+  let (variants, variant-errs) = foldl (install-variant (prog.modules)) (empty, []) (table-rows "compiler/OpenVariant" store) in
   let (injected-map, parse-errs) = parse-emitted-groups groups variants variant-errs in
   let has-mc = has-module-named "meta/compiler" (prog.modules) in
   let (updated-mods, syn-errs) = augment-modules has-mc fn-env store (prog.modules) injected-map [] [] in
@@ -549,7 +551,7 @@ variant-fields: List MetaVal -> Option String
 variant-fields fields = case fields of
   [] -> Some ""
   MVTypeExpr ty : rest -> case variant-fields rest of
-    Some tail -> Some (" (" <> string-join "/" (string-split-on "." ty) <> ")" <> tail)
+    Some tail -> Some (" (" <> join "/" (string-split-on "." ty) <> ")" <> tail)
     None -> None
   _ -> None
 
@@ -576,8 +578,8 @@ install-variant ms (acc, errors) row =
           let src = "extend " <> target <> " | " <> ctor <> fields in
           case parse-generated-declarations home src default-meta-fixes of
             Ok [DExtend _ name [(key, ty)]] | name == target && key == ctor && variant-shape target args ty ->
-              let ds = case hash-map-lookup home acc of Some prev -> prev; None -> [] in
-              (hash-map-insert home (DExtend sp name [(key, ty)] : ds) acc, errors)
+              let ds = case hash-map/lookup home acc of Some prev -> prev; None -> [] in
+              (hash-map/insert home (DExtend sp name [(key, ty)] : ds) acc, errors)
             _ -> bad
     _ -> bad
 
@@ -633,9 +635,9 @@ group-decl-rows rows acc order = case rows of
   [] -> build-emitted-groups (reverse order) acc
   (tgt, orig, sp, txt) : rest ->
     let key = tgt <> "::" <> orig in
-    let (next-acc, next-ord) = case hash-map-lookup key acc of
-          Some prev -> (hash-map-insert key (txt : prev) acc, order)
-          None -> (hash-map-insert key [txt] acc, (tgt, orig, sp) : order) in
+    let (next-acc, next-ord) = case hash-map/lookup key acc of
+          Some prev -> (hash-map/insert key (txt : prev) acc, order)
+          None -> (hash-map/insert key [txt] acc, (tgt, orig, sp) : order) in
     group-decl-rows rest next-acc next-ord
 
 build-emitted-groups: List (String, String, Span) -> HashMap String (List String) -> List EmittedGroup
@@ -643,7 +645,7 @@ build-emitted-groups keys acc = case keys of
   [] -> []
   (tgt, orig, sp) : rest ->
     let key = tgt <> "::" <> orig in
-    let texts = case hash-map-lookup key acc of Some rs -> reverse rs; None -> [] in
+    let texts = case hash-map/lookup key acc of Some rs -> reverse rs; None -> [] in
     emit-individual-groups tgt orig sp texts (build-emitted-groups rest acc)
 
 emit-individual-groups: String -> String -> Span -> List String -> List EmittedGroup -> List EmittedGroup
@@ -665,8 +667,8 @@ parse-emitted-groups groups acc errs = case groups of
       Ok decls ->
         let wrapped = if orig == tgt then decls
               else [DGeneratedGroup sp orig "meta-rule" (decl-spine sp decls)] in
-        let existing = case hash-map-lookup tgt acc of Some ds -> ds; None -> [] in
-        parse-emitted-groups rest (hash-map-insert tgt (existing <> wrapped) acc) errs
+        let existing = case hash-map/lookup tgt acc of Some ds -> ds; None -> [] in
+        parse-emitted-groups rest (hash-map/insert tgt (existing <> wrapped) acc) errs
 
 has-module-named: String -> List Module -> Bool
 has-module-named target ms = any (mod-named target) ms
@@ -743,7 +745,7 @@ augment-modules has-mc fn-env store ms injected rev-mods rev-errs = case ms of
           else [] in
     let imp-src = imp-mc <> imp-sym in
     let (syn-decls, syn-errs) = parse-synthetic-list mname msp (imp-src <> builtin-src <> syn-srcs) [] [] in
-    let extra-decls = case hash-map-lookup mname injected of Some ds -> ds; None -> [] in
+    let extra-decls = case hash-map/lookup mname injected of Some ds -> ds; None -> [] in
     let updated = Module msp mname (decl-spine msp (syn-decls <> rewritten-decls <> extra-decls)) in
     augment-modules has-mc fn-env store rest injected (updated : rev-mods) (rev-errs <> eval-errs <> syn-errs)
 
@@ -850,7 +852,7 @@ collect-diag-rows rows notes errs = case rows of
 
 unhandled-derive-errors: Program -> MetaTableStore -> HashMap String (List Decl) -> List Diagnostic
 unhandled-derive-errors prog store injected-map =
-  let class-map = collect-class-mods (prog.modules) hash-map-empty
+  let class-map = collect-class-mods (prog.modules) empty
       src-insts = table-rows "meta/source-instances" store
       diag-rows = table-rows "compiler/Diagnostic" store
   in check-unhandled-reqs class-map src-insts diag-rows injected-map (table-rows "compiler/DeriveRequest" store) []
@@ -870,7 +872,7 @@ check-unhandled-reqs class-map src-insts diag-rows injected-map reqs acc = case 
     let tgt = case lookup "target" row of Some (MVSymbol s) -> s; Some (MVString s) -> s; _ -> "" in
     let sig = case lookup "signature" row of Some (MVSymbol s) -> s; Some (MVString s) -> s; _ -> "" in
     let tmod = case lookup "target_module" row of Some (MVModulePath p) -> p; Some (MVString p) -> p; _ -> "" in
-    let mod-decls = case hash-map-lookup tmod injected-map of Some ds -> ds; None -> [] in
+    let mod-decls = case hash-map/lookup tmod injected-map of Some ds -> ds; None -> [] in
     let handled =
           has-emitted-inst class-map tmod sig tgt mod-decls
             || has-source-inst sig tgt src-insts

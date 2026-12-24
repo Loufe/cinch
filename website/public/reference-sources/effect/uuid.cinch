@@ -1,0 +1,52 @@
+-- | Secure UUID generation with explicit serialized version 7 ownership.
+-- Entropy comes from the system random capability and time from the wall clock.
+-- One shared generator orders timestamp transitions; separate generators define
+-- independent sequences. Entropy acquisition occurs after releasing the state
+-- cell, so overlapping calls are ordered at that transition rather than by
+-- completion time. Plain blocking operations preserve the full effect row.
+import effect/concurrent/mvar as mvar
+import data/core
+import data/wide (u64-to-u128)
+import data/uuid (Uuid, Error, v4-from-random, V7State, v7-initial, v7-advance, v7-from-tick)
+import effect/random (bytes)
+import effect/clock (wall-ns)
+import effect/concurrent/mvar (MVar, put)
+
+export V7Generator, new, new-v4, v7-generator, new-v7
+
+-- | One explicitly shared serialized timestamp sequence with no public access to its state cell.
+data V7Generator
+  -- | Own the full state while allowing safe shared generator handles.
+  | Generator: MVar V7State -> V7Generator
+
+-- | Generate the current default version 4 value using 16 fresh secure random bytes.
+new: [IO] Result Error Uuid
+new = new-v4
+
+-- | Acquire real secure entropy and preserve 122 random bits after version/variant masking.
+new-v4: [IO] Result Error Uuid
+new-v4 = v4-from-random (bytes 16)
+
+-- | Allocate one serialized version 7 sequence; retain and share this handle for shared ordering.
+v7-generator: [MVar] V7Generator
+v7-generator = Generator (mvar/new v7-initial)
+
+-- | Sample real wall time under the state lock, commit its transition, then acquire eight secure random bytes.
+-- A whole-second clock rollback resets the ordering constraint. Same-second
+-- rollback and equal timestamps advance the logical fraction monotonically.
+-- Checked clock refusals restore the old state before returning an error.
+new-v7: V7Generator -> [MVar, IO] Result Error Uuid
+new-v7 generator = case generator of
+  Generator cell -> do
+    previous <- mvar/take cell
+    wall <- wall-ns
+    let now-u128 = u64-to-u128 wall
+    case v7-advance previous now-u128 of
+      Err error -> do
+        put cell previous
+        Err error
+      Ok pair -> case pair of
+        (next, tick) -> do
+          put cell next
+          rnd <- bytes 8
+          v7-from-tick tick rnd

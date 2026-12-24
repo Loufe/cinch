@@ -1,0 +1,42 @@
+-- | cinch/library/sema: resolution and typechecking entry points.
+--
+-- Returns structured diagnostics instead of process exit codes. The library
+-- loads interfaces through its caller; checking a parsed program uses the
+-- same compiler resolver and checker as the main pipeline.
+
+import cinch/ast (Program, Module)
+import cinch/check (check-and-retain-with-interfaces)
+import cinch/library/types
+import cinch/library/syntax (parse-module)
+import cinch/load (LoadedInterface)
+import cinch/report (Diagnostic)
+import cinch/resolve (resolve-program-with)
+import data/list (List, Nil, Cons, append)
+
+export resolve-program-in, check-program, check-workspace
+
+resolve-program-in: Program -> List LoadedInterface -> (Program, List Diagnostic)
+resolve-program-in prog ifaces = resolve-program-with prog ifaces
+
+check-program: Program -> List LoadedInterface -> CheckResult
+check-program prog ifaces =
+  let (resolved, resolve-diags) = resolve-program-with prog ifaces
+  in case resolve-diags of
+    diagnostic : rest -> CheckResult prog resolve-diags False
+    [] -> case check-and-retain-with-interfaces ifaces resolved of
+      Ok checked -> CheckResult resolved [] True
+      Err errors -> CheckResult resolved errors False
+
+combine-programs: List WorkspaceModule -> List Program -> Result LibraryError Program
+combine-programs mods acc = case mods of
+  [] -> case acc of
+    [] -> Err (ModuleParseFailed "" [])
+    p : rest -> Ok p
+  m : rest -> case parse-module m of
+    Err e -> Err e
+    Ok parsed -> combine-programs rest (parsed.parse-result-program : acc)
+
+check-workspace: Workspace -> List LoadedInterface -> Result LibraryError CheckResult
+check-workspace ws ifaces = case combine-programs ws.workspace-files [] of
+  Err e -> Err e
+  Ok prog -> Ok (check-program prog ifaces)

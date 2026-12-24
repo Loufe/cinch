@@ -67,7 +67,7 @@ fn cinch_calls_actual_library_objects_with_checked_layout_authority() {
         ("polymorphic-function", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_9"), 241),
         ("method-families", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_10"), 243),
         ("string-literal", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_11"), 245),
-        ("empty-string", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_12"), 247),
+        ("empty", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_12"), 247),
         ("literal-string-equality", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_13"), 199),
         ("char-pattern", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_14"), 249),
         ("machine-pattern", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_15"), 251),

@@ -1442,10 +1442,10 @@ impl AdContext {
                     }
                     // Named helper returning a float or array (e.g., `nd-tabulate-f32`, `array-from-f32s`)
                     let base = g.as_str().split('@').next().unwrap_or(g.as_str());
-                    if base.ends_with("array-from-f32s") || base.ends_with("array-tabulate-f32") {
+                    if matches!(base, "data/array/packed.from-f32s" | "data/array/compute.tabulate-f32") {
                         return AdType::ArrayF32;
                     }
-                    if base.ends_with("array-from-f64s") || base.ends_with("array-tabulate-f64") {
+                    if matches!(base, "data/array/packed.from-f64s" | "data/array/compute.tabulate-f64") {
                         return AdType::ArrayF64;
                     }
                     AdType::NonDiff

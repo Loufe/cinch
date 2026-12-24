@@ -1,6 +1,6 @@
 # Named type parameters and defaults
 
-See [named type parameters](../reference/04-types-and-kinds.md#named-type-parameters) for the language rules. The [SQL backend](../packages/stdlib/effect/sql/backend.cinch) uses named parameters on `BackendOps`, `Pool`, `TxHandle` and `PooledSlot`. These types still accept positional arguments in their original order.
+See [named type parameters](../reference/04-types-and-kinds.md#named-type-parameters) for the language rules. The [SQL backend](../packages/stdlib/effect/sql/backend.cinch) uses named parameters on `backend/Ops`, `Pool`, `TxHandle` and `PooledSlot`. These types still accept positional arguments in their original order.
 
 The previous signature of `tx-conn` made readers scan ten arguments to find the one type it returns.
 
@@ -38,7 +38,7 @@ data Pool @{
   tx-opts: Type = Unit,
   cancel-token: Type = Unit,
 } = {
-  ops: BackendOps {
+  ops: backend/Ops {
     dialect, region, conn, cfg, stmt-key, prepared,
     exec-meta, server-error, tx-opts, cancel-token,
   },
@@ -48,16 +48,16 @@ data Pool @{
 }
 ```
 
-The first block binds parameters. The second declares runtime fields. Each label also names a type variable in the body. `BackendOps` and `TxHandle` declare the same ten slots and defaults. `PooledSlot` keeps the four slots used by a physical connection. The pool passes all four through explicitly, including the ones with defaults.
+The first block binds parameters. The second declares runtime fields. Each label also names a type variable in the body. `backend/Ops` and `TxHandle` declare the same ten slots and defaults. `PooledSlot` keeps the four slots used by a physical connection. The pool passes all four through explicitly, including the ones with defaults.
 
 Use one `@{…}` block on a `data` or transparent `type` declaration. The marker distinguishes even a single slot from an existing inferred binder such as [`data Empty {a: Type}`](../seed/tests/cinch/interface_kinds/interfaces_preserve_indexed_constructors_and_method_visibility.cinch). Keep the existing meaning of `forall {a}.`, value records and term-level `f @{…}` supplies.
 
 ## Choose a specialization
 
-[The SQL mock](../seed/tests/cinch/lib_sql_v2/sql_v2_e2e_main.cinch) uses the defaults for configuration, statement keys, server errors and transaction options. Its result type is equivalent to `BackendOps MockPg r MockConn Unit String String U64 String Unit U64`.
+[The SQL mock](../seed/tests/cinch/lib_sql_v2/sql_v2_e2e_main.cinch) uses the defaults for configuration, statement keys, server errors and transaction options. Its result type is equivalent to `backend/Ops MockPg r MockConn Unit String String U64 String Unit U64`.
 
 ```cinch
-mock-ops: forall (r: Region). MockCounters -> BackendOps {
+mock-ops: forall (r: Region). MockCounters -> backend/Ops {
   dialect = MockPg,
   region = r,
   conn = MockConn,
@@ -67,20 +67,20 @@ mock-ops: forall (r: Region). MockCounters -> BackendOps {
 }
 ```
 
-[PostgreSQL](../packages/postgres/src/postgres/pool.cinch) overrides every optional slot. Its public `PgPool` alias keeps the version and access mode visible to callers.
+[PostgreSQL](../packages/postgres/src/postgres/pool.cinch) overrides every optional slot. Its public `pool/Pool` alias keeps the version and access mode visible to callers.
 
 ```cinch
-type PgPool (r: Region) (ver: Nat) access = Pool {
+type pool/Pool (r: Region) (ver: Nat) access = Pool {
   dialect = Postgres,
   region = r,
-  conn = PgConn r ver access,
-  cfg = PgConnectConfig r,
-  stmt-key = PgStmtKey,
-  prepared = PgPreparedStmt,
-  exec-meta = PgExecMeta,
-  server-error = PgServerError,
-  tx-opts = PgTxConfig,
-  cancel-token = PgCancelToken,
+  conn = conn/Conn r ver access,
+  cfg = io/ConnectConfig r,
+  stmt-key = conn/StmtKey,
+  prepared = conn/PreparedStmt,
+  exec-meta = io/ExecMeta,
+  server-error = wire/ServerError,
+  tx-opts = conn/TxConfig,
+  cancel-token = io/CancelToken,
 }
 ```
 
@@ -121,7 +121,7 @@ Two independent `..` wildcards would allow the input and result to disagree. Giv
 
 ```cinch
 open-pool:
-  BackendOps { cfg, ..db } ->
+  backend/Ops { cfg, ..db } ->
   cfg -> U64 -> U64 -> U64 ->
   [STM] Pool { cfg, ..db }
 
@@ -131,8 +131,8 @@ with-tx:
   tx-opts ->
   Bool ->
   (TxHandle { tx-opts, server-error, ..db } ->
-    [IO, STM] Result (BackendError server-error) a) ->
-  [IO, STM] Result (BackendError server-error) a
+    [IO, STM] Result (backend/Error server-error) a) ->
+  [IO, STM] Result (backend/Error server-error) a
 ```
 
 In `open-pool`, the configuration argument must match the backend. The pool preserves the nine other choices, even if its own defaults differ. In `with-tx`, the callback receives a handle for the same backend and region.

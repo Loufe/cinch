@@ -446,7 +446,7 @@ fn surface_and_or_short_circuit() {
     expect_ok("or-short-circuit", &witness("True || mark b", 0, 1), 0);
     expect_ok(
         "and-false-propagates",
-        &witness("(True && (int-div 4 2 == 3)) && mark b", 1, 0),
+        &witness("(True && (int/div 4 2 == 3)) && mark b", 1, 0),
         0,
     );
     // Evaluated when the result depends on it: the mark shows (10 + 0).

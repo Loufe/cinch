@@ -148,12 +148,12 @@ loop-forever x = loop-forever x
 The checker proves most loops terminating without an annotation. It accepts:
 
 - **Structural descent**, including through the base library's list and array combinators (`map`, `foldr`, `foldl`, `any`, `all`, `find`, `filter`, `filter-map`, `concat-map` and their relatives), whose callback only ever receives elements of the container. A module's own combinator is not trusted this way.
-- **A bound stated by a guard.** `if i < bytes-len b then go b (i + 1) else ...` states the measure `bytes-len b - i`; so do `i + 16 <= len`, a `case` on a comparison, and a guard inside a `do` block or under `with (add = WrappingAddI64) in`. The checker derives the measure and proves it decreases, with the overflow conditions a wrapping step needs.
+- **A bound stated by a guard.** `if i < bytes/len b then go b (i + 1) else ...` states the measure `bytes/len b - i`; so do `i + 16 <= len`, a `case` on a comparison, and a guard inside a `do` block or under `with (add = WrappingAddI64) in`. The checker derives the measure and proves it decreases, with the overflow conditions a wrapping step needs.
 - **Mutual recursion over a shared measure.** When two or more functions hand an advancing cursor to each other, one measure read from any member's guards must not rise on any call, and the calls that strictly lower it must cut every cycle.
 
 - **A halving interval.** A quotient by a constant may sit anywhere in the step, so `let mid = lo + (hi - lo) / 2` proves both halves of a binary search smaller. On a machine word the same midpoint, `wrapping-add-u32 low (wrapping-shr-u32 (wrapping-sub-u32 high low) 1)`, is read as exact because neither step can wrap under `low < high`. The shorter `(low + high) / 2` can wrap, so it proves nothing.
 - **A checked step.** In the `Some next` arm of `case checked-add-i64 e 1 of`, `next` is the exact sum, and the room left below the top of the carrier is the measure. `checked-sub-*` falls towards the bottom the same way.
-- **A callee's refined result.** The checker does not look inside a helper, but it reads the helper's result type, which the helper's own body was checked against. `step: (i: Nat) -> { r: Nat | i < r }` lets `walk n (step i)` advance, and `Option (Char, { w: Nat | 1 <= w })` lets a decoder loop move by the width it was handed. When the type also says the width fits the buffer (`{ w: Nat | 1 <= w && i + w <= bytes-len b }`), the loop needs no bound check of its own: the room left in the buffer is the measure. The promise is read at the arguments the call passed, so it bounds the caller's cursor only when that cursor is the one handed over. The helper builds that pair with its second component checked against the refinement where it stands, so `Some (c, w)` needs `1 <= w` and `i + w <= bytes-len b` to hold on that branch.
+- **A callee's refined result.** The checker does not look inside a helper, but it reads the helper's result type, which the helper's own body was checked against. `step: (i: Nat) -> { r: Nat | i < r }` lets `walk n (step i)` advance, and `Option (Char, { w: Nat | 1 <= w })` lets a decoder loop move by the width it was handed. When the type also says the width fits the buffer (`{ w: Nat | 1 <= w && i + w <= bytes/len b }`), the loop needs no bound check of its own: the room left in the buffer is the measure. The promise is read at the arguments the call passed, so it bounds the caller's cursor only when that cursor is the one handed over. The helper builds that pair with its second component checked against the refinement where it stands, so `Some (c, w)` needs `1 <= w` and `i + w <= bytes/len b` to hold on that branch.
 
 A derived measure is checked by the same proof as a written `#[decreases(expr)]`. When a loop's progress is a fact about a helper's result, state that fact as a refinement on the helper's result type; write `#[decreases(expr)]` when the measure itself is something the guards do not show.
 
@@ -205,7 +205,7 @@ Callers supply lexical capabilities either over a dynamic scope with `with (...)
 data Printer = { tag: String }
 
 emit-line: (p: Printer) => String -> [IO r] Unit
-emit-line s = ioWrite (string-to-bytes s)
+emit-line s = ioWrite (string/to-bytes s)
 
 main: [IO r] Int
 main = do
@@ -220,11 +220,13 @@ Omitting a required capability fails checking at the call site:
 
 <!-- cinch:reject contains="capability in scope" -->
 ```cinch
+import data/string as string
+
 #[capability]
 data Printer = { tag: String }
 
 emit-line: (p: Printer) => String -> [IO r] Unit
-emit-line s = ioWrite (string-to-bytes s)
+emit-line s = ioWrite (string/to-bytes s)
 
 main: [IO r] Int
 main = do
@@ -259,8 +261,8 @@ The standard library module `effect/reader` builds zero-overhead reader environm
 | `ask`, `asks` | Read or project from the active `Read a` capability. |
 | `local` | Run a computation with a transformed environment (`a -> a`), restoring the outer binding on exit. |
 | `with-reader` | Run a computation with a transformed environment of a different type (`a -> b`). |
-| `run-reader` | Introduce an initial `Read a` scope for a computation. |
-| `ask-tagged`, `asks-tagged`, `local-tagged`, `with-tagged-reader`, `run-tagged-reader` | Tagged counterparts operating on `TaggedRead tag a`. |
+| `reader/run` | Introduce an initial `Read a` scope for a computation. |
+| `ask-tagged`, `asks-tagged`, `local-tagged`, `with-tagged-reader`, `reader/run-tagged` | Tagged counterparts operating on `TaggedRead tag a`. |
 
 Multiple readers of distinct types or tags coexist in one constraint list, and nested `local` or `with-reader` scopes restore the outer environment on exit:
 
@@ -293,7 +295,7 @@ compute =
 
 main: Int
 main =
-  run-reader (AppConfig { base = 2, db-port = 5 }) do
+  reader/run (AppConfig { base = 2, db-port = 5 }) do
     with (p = (TaggedRead 7: TaggedRead Primary Int)) in
       with (s = (TaggedRead 10: TaggedRead Secondary Int)) in
         compute
@@ -403,13 +405,15 @@ Handler clauses may perform other effects. Handling `Ask` removes `Ask` from the
 
 <!-- cinch:run stdout="asked\n" exit=7 -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 
 greet: [IO r] Int
 greet = handle ask with Ask
   ask resume k -> do
-    ioWrite (string-to-bytes "asked\n")
+    ioWrite (string/to-bytes "asked\n")
     k 7
 
 main: [IO r] Int
@@ -707,7 +711,7 @@ signature Dispose a (e: Row)
   dispose: Direct e => a %1 -> [..e] Unit
 ```
 
-`Dispose` requires a `Direct e` cleanup row: cleanup cannot itself abort or capture a multi-shot continuation. Symmetric resource handles (`File`, `SqlStmt`, `SqlRows`, `Socket`, `Pty`) declare `Dispose`; asymmetric commit/rollback handles (`Tx`) deliberately do not, so forgetting `commit-tx!` is a compile error rather than a silent rollback. Provide `with-tx!` over `bracket`:
+`Dispose` requires a `Direct e` cleanup row: cleanup cannot itself abort or capture a multi-shot continuation. Symmetric resource handles (`File`, `sql/Stmt`, `sql/Rows`, `Socket`, `Pty`) declare `Dispose`; asymmetric commit/rollback handles (`Tx`) deliberately do not, so forgetting `commit-tx!` is a compile error rather than a silent rollback. Provide `with-tx!` over `bracket`:
 
 ```cinch
 bracket: Direct clean =>
@@ -726,18 +730,18 @@ Here the first callback releases on failure and the second on success; both run 
 
 ```cinch
 try
-  using f <- file-open! path
-  file-read-bytes! f
+  using f <- file/open! path
+  file/read-bytes! f
 catch
   NotFound -> None
-  e: FsError -> throw (BatchCacheCorrupt path e)
+  e: fs/Error -> throw (BatchCacheCorrupt path e)
 ```
 
 Catch arms group by thrown error type `E`. An exhaustive arm set for `E` discharges `Throw E` from the body's effect row; a partial arm set leaves `Throw E` in the row and re-throws unmatched values with their original trace intact. An arm may bind the captured trace (`pat with tr -> rhs`). Any `using` bindings inside `try` dispose before the matching `catch` arm runs.
 
 <span class="support-tag support-tag--planned">Coming soon</span> **Constrained `throw` and `Throwable` evidence.** `throw` is planned to require `Throwable e =>` evidence and `%many` value data, preventing `%1` handles from being smuggled inside a thrown error. Extra witnesses can be supplied at the call site (`throw @{Retryable, ToGrpcStatus} err`). The existing `effect/throw` `catch` helper remains available; its planned name when the `try ... catch` syntax lands is `try-result`, with a targeted diagnostic for bare `catch expr`.
 
-<span class="support-tag support-tag--planned">Coming soon</span> **Traces, cold-pad `meta`, and streaming `SerSink`.** Aborting call sites emit a static `.rodata` `CallSiteMeta` table indexed by `u32` `CallSiteId` so traces survive stripped builds and `wasm32`. A `meta expr` or `meta @{C1, C2} expr` statement emits zero instructions on the happy path; only the cold abort pad evaluates its payload and attaches an `ErasedAttachment` to the unwinding frame. `#[trace]` captures parameters on abort, `#[redact]` masks annotated values, and `using` appends a `CleanupReceipt`. Causal chaining records the inner `(ErasedAttachment, TraceSegment)` automatically when a catch arm throws a translated error, and an online period-1..8 cycle folder bounds recursive traces to `O(1)` memory while retaining the entry and innermost frames. `Serialize` targets a monomorphic streaming `SerSink (r: Region) err` callback record, so user formats stream error and `meta` ADTs directly without intermediate `JsonValue` trees; `deserialize-caught` uses a `TypeRegistry` populated from `meta rule` over `Deserialize` instances to reconstruct typed causes and metadata.
+<span class="support-tag support-tag--planned">Coming soon</span> **Traces, cold-pad `meta`, and streaming `SerSink`.** Aborting call sites emit a static `.rodata` `CallSiteMeta` table indexed by `u32` `CallSiteId` so traces survive stripped builds and `wasm32`. A `meta expr` or `meta @{C1, C2} expr` statement emits zero instructions on the happy path; only the cold abort pad evaluates its payload and attaches an `ErasedAttachment` to the unwinding frame. `#[trace]` captures parameters on abort, `#[redact]` masks annotated values, and `using` appends a `CleanupReceipt`. Causal chaining records the inner `(ErasedAttachment, TraceSegment)` automatically when a catch arm throws a translated error, and an online period-1..8 cycle folder bounds recursive traces to `O(1)` memory while retaining the entry and innermost frames. `Serialize` targets a monomorphic streaming `SerSink (r: Region) err` callback record, so user formats stream error and `meta` ADTs directly without intermediate `value/Value` trees; `deserialize-caught` uses a `TypeRegistry` populated from `meta rule` over `Deserialize` instances to reconstruct typed causes and metadata.
 
 # Entry points and boundaries
 

@@ -23,18 +23,20 @@
 -- instance context asks `FromJSON` of each parameter a field needs it of
 -- (`derived-constraints`).
 
+import data/list as list
+import data/string as string
 import data/core
-import data/list
-import data/result
-import data/string
+import data/list hiding (Nil, Cons, List)
+import data/result hiding (map)
+import data/string hiding (sb-is-empty, length, concat)
 import data/symbol
-import data/reflect
+import data/reflect hiding (List, module-path-name, module-path)
 import relation/eq ((==))
 import text/json/types (FromJSON, parse-json, MkParser, run-parser, parser-pure, parser-bind, parser-alt, parser-fail, with-object, with-array, with-text, explicit-parse-field, explicit-parse-field-maybe, ArrCons, ArrNil, VString)
-import text/json/generic (json-check-unknown-keys, json-single-field, json-expect-empty-array, json-str-eq)
+import text/json/generic (check-unknown-keys, single-field, expect-empty-array, str-eq)
 import meta/compiler (decl, package)
 import meta/derive (DerivedConstraint, ctors-of, fields-of, source-instance, derived-constraints, derived-instance-name, erased-fields, erased-field-error)
-import meta/attr/json (JsonOptions, json-options, field-label, constructor-tag, SumMode, TaggedObject, Untagged, ObjectWithSingleField, TwoElemArray)
+import meta/attr/json (Options, options, field-label, constructor-tag, SumMode, TaggedObject, Untagged, ObjectWithSingleField, TwoElemArray)
 import meta/derive/json-layout (Layout, Unwrapped, StringTags, Tagged, Plain, layout, is-optional)
 import meta/ast as ast
 
@@ -47,7 +49,7 @@ scoped meta rule derive-from-json = do
   guard (none? (source-instance req.signature req.target))
   guard (none? (erased-fields req.target))
   ty <- meta/types { symbol = req.target }
-  opts <- results [json-options ty.attrs]
+  opts <- results [options ty.attrs]
   ctors <- sort-by (.index) (ctors-of package ty.symbol)
   fields <- sort-by (.index) (fields-of package ty.symbol)
   ctx <- derived-constraints req.signature ty.symbol
@@ -62,7 +64,7 @@ scoped meta rule refuse-erased-from-json = do
 -- `instance FromJSON_T: ... => FromJSON (T a ...)` for the type `ty` with
 -- the options `opts`, the constructors `ctors` and record fields
 -- `fields`, in declaration order, and the context `ctx`.
-meta from-json-instance: JsonOptions -> MetaTypes -> List MetaCtors -> List MetaFields -> List DerivedConstraint -> InstanceDeclAst
+meta from-json-instance: Options -> MetaTypes -> list/List MetaCtors -> list/List MetaFields -> list/List DerivedConstraint -> InstanceDeclAst
 meta from-json-instance opts ty ctors fields ctx =
   let shape = Shape { opts = opts, name = ty.name, fields = fields } in
   quote-instance
@@ -71,17 +73,17 @@ meta from-json-instance opts ty ctors fields ctx =
 
 -- What every parser reads: the options, the type's name and its record
 -- fields.
-data Shape = { opts: JsonOptions, name: String, fields: List MetaFields }
+data Shape = { opts: Options, name: String, fields: list/List MetaFields }
 
 -- The parser of the value `v` for the constructors `ctors` laid out as
 -- `l`.
-meta parser-of: Shape -> Layout -> List MetaCtors -> ExprAst
+meta parser-of: Shape -> Layout -> list/List MetaCtors -> ExprAst
 meta parser-of shape l ctors = case (ctors, l) of
-  (Nil, _) -> fail (string-concat "cannot parse empty type " shape.name)
-  (Cons c _, Unwrapped) -> wrapped c v
+  (list/Nil, _) -> fail (string/concat "cannot parse empty type " shape.name)
+  (list/Cons c _, Unwrapped) -> wrapped c v
   (_, StringTags) -> quote-value { with-text $(ast/string-lit shape.name) $(ast/lam tag (tag-dispatch shape (map (string-tag-branch shape) ctors))) $(v) }
-  (Cons c _, Plain) -> payload shape c v
-  (Cons c rest, Tagged) -> tagged shape c rest
+  (list/Cons c _, Plain) -> payload shape c v
+  (list/Cons c rest, Tagged) -> tagged shape c rest
 
 -- `parser-bind (parse-json x) (\g0 -> parser-pure (C g0))`: the one field
 -- of `c` from `x`.
@@ -92,9 +94,9 @@ meta string-tag-branch: Shape -> MetaCtors -> Branch
 meta string-tag-branch shape c = Branch { tag = tag-of shape c, arm = pure (ctor c) }
 
 -- A constructor tagged as the `sum` option says.
-meta tagged: Shape -> MetaCtors -> List MetaCtors -> ExprAst
+meta tagged: Shape -> MetaCtors -> list/List MetaCtors -> ExprAst
 meta tagged shape c rest =
-  let ctors = Cons c rest
+  let ctors = list/Cons c rest
   in case shape.opts.sum of
     TaggedObject ->
       let dispatch = tag-dispatch shape (map (tagged-object-branch shape) ctors) in
@@ -103,12 +105,12 @@ meta tagged shape c rest =
     ObjectWithSingleField ->
       let
         found = ast/alt (quote-value { Some ($(tag), $(val)) }) (tag-dispatch shape (map (tagged-value-branch shape) ctors))
-        missing = ast/alt (ast/var "_") (fail (string-concat "expected single-field JSON object for " shape.name))
-      in in-object shape.name (case-of (quote-value { json-single-field $(obj) }) [found, missing]) v
+        missing = ast/alt (ast/var "_") (fail (string/concat "expected single-field JSON object for " shape.name))
+      in in-object shape.name (case-of (quote-value { single-field $(obj) }) [found, missing]) v
     TwoElemArray ->
       let
         found = ast/alt (quote-value { ArrCons (VString $(tag)) (ArrCons $(val) ArrNil) }) (tag-dispatch shape (map (tagged-value-branch shape) ctors))
-        missing = ast/alt (ast/var "_") (fail (string-concat "expected 2-element [tag, contents] JSON array for " shape.name))
+        missing = ast/alt (ast/var "_") (fail (string/concat "expected 2-element [tag, contents] JSON array for " shape.name))
       in in-array shape.name (case-of arr [found, missing]) v
 
 -- Under `tagged_object`: a record's fields beside the tag, a constructor
@@ -122,7 +124,7 @@ meta tagged-object-branch shape c =
     contents = object-field parser-pure-fn contents-key
     arm = case c.arg_types of
       _ | c.is_record_ctor -> record-fields shape c [tag-key]
-      Nil -> known-keys opts [tag-key] (pure (ctor c))
+      list/Nil -> known-keys opts [tag-key] (pure (ctor c))
       _ -> known-keys opts [tag-key, contents-key] (bind contents cv (payload shape c cv))
   in Branch { tag = tag-of shape c, arm = arm }
 
@@ -135,10 +137,10 @@ meta untagged-payload: Shape -> MetaCtors -> ExprAst
 meta untagged-payload shape c = payload shape c v
 
 -- `parser-alt p1 (parser-alt p2 (... pn))`.
-meta alternatives: ExprAst -> List ExprAst -> ExprAst
+meta alternatives: ExprAst -> list/List ExprAst -> ExprAst
 meta alternatives p ps = case ps of
-  Nil -> p
-  Cons next rest -> quote-value { parser-alt $(p) $(alternatives next rest) }
+  list/Nil -> p
+  list/Cons next rest -> quote-value { parser-alt $(p) $(alternatives next rest) }
 
 -- `explicit-parse-field parse key`: the field `key` of `obj`.
 meta object-field: ExprAst -> ExprAst -> ExprAst
@@ -152,44 +154,44 @@ meta parser-pure-fn = quote-value { parser-pure }
 
 -- Under `reject_unknown`, `p` after checking the object holds only the
 -- keys `keys`.
-meta known-keys: JsonOptions -> List ExprAst -> ExprAst -> ExprAst
+meta known-keys: Options -> list/List ExprAst -> ExprAst -> ExprAst
 meta known-keys opts keys p =
   if opts.reject_unknown
-  then bind (quote-value { json-check-unknown-keys $(ast/list keys) $(obj) }) (ast/var "_") p
+  then bind (quote-value { check-unknown-keys $(ast/list keys) $(obj) }) (ast/var "_") p
   else p
 
 -- A constructor's fields alone, read from `x`: an object of a record's,
 -- an empty array for none, the one field, or an array of several.
 meta payload: Shape -> MetaCtors -> ExprAst -> ExprAst
-meta payload shape c x = case list-length c.arg_types of
-  _ | c.is_record_ctor -> in-object c.name (record-fields shape c Nil) x
-  0 -> in-array c.name (quote-value { json-expect-empty-array $(ctor c) $(arr) }) x
+meta payload shape c x = case length-nat c.arg_types of
+  _ | c.is_record_ctor -> in-object c.name (record-fields shape c list/Nil) x
+  0 -> in-array c.name (quote-value { expect-empty-array $(ctor c) $(arr) }) x
   1 -> wrapped c x
   n -> in-array c.name (elements c n) x
 
 -- The record `c` from the object `obj`: each field under its label in
 -- turn, under `reject_unknown` after checking the object holds only
 -- those and the keys `extra`.
-meta record-fields: Shape -> MetaCtors -> List ExprAst -> ExprAst
+meta record-fields: Shape -> MetaCtors -> list/List ExprAst -> ExprAst
 meta record-fields shape c extra =
   let
     opts = shape.opts
     labels = map (label opts) shape.fields
-    parsed = field-steps opts shape.fields labels 0 (quote-value { Ok $(built c (list-length shape.fields)) })
+    parsed = field-steps opts shape.fields labels 0 (quote-value { Ok $(built c (length-nat shape.fields)) })
     checked =
       if opts.reject_unknown
-      then step (quote-value { json-check-unknown-keys $(ast/list (append-list extra labels)) $(obj) }) (ast/var "_") parsed
+      then step (quote-value { check-unknown-keys $(ast/list (append extra labels)) $(obj) }) (ast/var "_") parsed
       else parsed
   in quote-value { MkParser $(ast/lam path checked) }
 
-meta label: JsonOptions -> MetaFields -> ExprAst
+meta label: Options -> MetaFields -> ExprAst
 meta label opts f = ast/string-lit (field-label opts f.name)
 
 -- Each field from its label onto `done`: an `Option` field a missing key
 -- leaves `None` under `omit_nothing` or `allow_omitted_fields`.
-meta field-steps: JsonOptions -> List MetaFields -> List ExprAst -> Nat -> ExprAst -> ExprAst
+meta field-steps: Options -> list/List MetaFields -> list/List ExprAst -> Nat -> ExprAst -> ExprAst
 meta field-steps opts fields labels i done = case (fields, labels) of
-  (Cons f fs, Cons l ls) ->
+  (list/Cons f fs, list/Cons l ls) ->
     let rest = field-steps opts fs ls (i + 1) done in
     if (opts.omit_nothing || opts.allow_omitted_fields) && is-optional f
     then step (quote-value { explicit-parse-field-maybe parse-json $(obj) $(l) }) (field i) rest
@@ -202,28 +204,28 @@ meta elements c n =
   let
     elems = ast/vars "v" n
     matched = ast/alt (array-pattern elems) (element-steps elems 0 (quote-value { Ok $(built c n) }))
-    mismatched = ast/alt (ast/var "_") (quote-value { run-parser $(fail (string-concat-all ["expected JSON array of length ", string-from-nat n, " for ", c.name])) $(path) })
+    mismatched = ast/alt (ast/var "_") (quote-value { run-parser $(fail (concat-all ["expected JSON array of length ", from-nat n, " for ", c.name])) $(path) })
   in quote-value { MkParser $(ast/lam path (case-of arr [matched, mismatched])) }
 
-meta element-steps: List ExprAst -> Nat -> ExprAst -> ExprAst
+meta element-steps: list/List ExprAst -> Nat -> ExprAst -> ExprAst
 meta element-steps elems i done = case elems of
-  Nil -> done
-  Cons e rest -> step (quote-value { parse-json $(e) }) (field i) (element-steps rest (i + 1) done)
+  list/Nil -> done
+  list/Cons e rest -> step (quote-value { parse-json $(e) }) (field i) (element-steps rest (i + 1) done)
 
 -- `ArrCons v0 (... (ArrCons vn ArrNil))`, a pattern.
-meta array-pattern: List ExprAst -> ExprAst
+meta array-pattern: list/List ExprAst -> ExprAst
 meta array-pattern elems = case elems of
-  Nil -> quote-value { ArrNil }
-  Cons e rest -> quote-value { ArrCons $(e) $(array-pattern rest) }
+  list/Nil -> quote-value { ArrNil }
+  list/Cons e rest -> quote-value { ArrCons $(e) $(array-pattern rest) }
 
 -- One constructor of a tag dispatch: the tag and the parser it selects.
 data Branch = { tag: String, arm: ExprAst }
 
 -- `if json-str-eq tag "t1" then p1 else ... else parser-fail ...`.
-meta tag-dispatch: Shape -> List Branch -> ExprAst
+meta tag-dispatch: Shape -> list/List Branch -> ExprAst
 meta tag-dispatch shape branches = case branches of
-  Nil -> quote-value { parser-fail (string-concat $(ast/string-lit (string-concat-all ["unknown constructor tag for ", shape.name, ": "])) $(tag)) }
-  Cons b rest -> quote-value { if json-str-eq $(tag) $(ast/string-lit b.tag) then $(b.arm) else $(tag-dispatch shape rest) }
+  list/Nil -> quote-value { parser-fail (string/concat $(ast/string-lit (concat-all ["unknown constructor tag for ", shape.name, ": "])) $(tag)) }
+  list/Cons b rest -> quote-value { if str-eq $(tag) $(ast/string-lit b.tag) then $(b.arm) else $(tag-dispatch shape rest) }
 
 meta tag-of: Shape -> MetaCtors -> String
 meta tag-of shape c = constructor-tag shape.opts c.name
@@ -237,7 +239,7 @@ meta step p pat rest =
     parsed = ast/alt (quote-value { Ok $(pat) }) rest
   in case-of (quote-value { run-parser $(p) $(path) }) [failed, parsed]
 
-meta case-of: ExprAst -> List AltAst -> ExprAst
+meta case-of: ExprAst -> list/List AltAst -> ExprAst
 meta case-of scrut alts = quote-value
   case $(scrut) of
     $(#alts alts)
@@ -266,7 +268,7 @@ meta built c n = ast/apply (ctor c) (ast/vars "g" n)
 
 -- The names the generated parsers bind.
 meta field: Nat -> ExprAst
-meta field i = ast/var (string-concat "g" (string-from-nat i))
+meta field i = ast/var (string/concat "g" (from-nat i))
 
 meta v: ExprAst
 meta v = ast/var "v"

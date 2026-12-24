@@ -1,15 +1,20 @@
 
+import data/string as string
 import data/bool
 import data/bytes
 import data/hash
 import data/machine
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/mem/arena
-import engine/mem/dma-pool
-import engine/ring/spsc
-import engine/runtime
+import engine/mem/dma-pool as dma-pool
+import engine/ring/spsc (
+  pop-envelope-is-some, core-mesh-new, core-mesh-destroy, core-mesh-send, core-mesh-recv-unboxed)
+import engine/runtime (
+  WorkerConfig, worker-metrics-read, WorkerState, worker-state-new, worker-state-destroy, worker-arena,
+  worker-timers, worker-clock-cache, worker-arena-alloc, worker-enqueue-msg,
+  worker-request-local-shutdown, TickHandler, run-ops)
 import engine/sim
 import engine/sim/faults
 import engine/timer
@@ -65,14 +70,14 @@ sim-run-eq a b =
     && eq-u64 a.res-timer-sum b.res-timer-sum
     && eq-u64 a.res-msg-sum b.res-msg-sum
     && eq-u64 a.res-payload-hash b.res-payload-hash
-    && (string-compare a.res-date-str b.res-date-str == 0)
+    && (string/compare a.res-date-str b.res-date-str == 0)
     && (a.res-order-ok == b.res-order-ok)
 
 -- Verify strict monotonic phase order 1 -> 2 -> 3 -> 4 within every tick.
 record-phase: I64 -> WorkerState -> U64 -> [MVar] Unit
 record-phase scratch ws phase = do
   m <- worker-metrics-read ws
-  let cur-tick = m.metric-ticks
+  let cur-tick = m.ticks
   prev-tick <- raw-load-u64 (wrapping-add-i64 scratch 296)
   prev-phase <- raw-load-u64 (wrapping-add-i64 scratch 288)
   let ok = if ne-u64 cur-tick prev-tick then True else ge-u64 phase prev-phase
@@ -89,17 +94,17 @@ fill-payload buf seq = do
 
 run-dst-once: forall (r: Region). U64 -> [IO, IO r, MVar, Mut r] Option SimRunResult
 run-dst-once seed = do
-  let faults = SimFaultConfig {
+  let faults = FaultConfig {
     udp-drop-ppm = 0, udp-dup-ppm = 0, udp-reorder-ppm = 0, udp-corrupt-ppm = 0,
     udp-min-delay-ns = 2000000, udp-max-delay-ns = 5000000,
     tcp-partial-io-ppm = 0, tcp-rst-ppm = 0,
     disk-write-delay-ns = 0, disk-torn-sector-ppm = 0, disk-bitflip-ppm = 0,
     partition-mask = 0
   }
-  w <- sim-world-new seed faults
+  w <- world-new seed faults
   -- Set wall base to 2026-11-28 14:00:00.900 UTC so advancing 200ms crosses into 14:00:01!
-  _ <- sim-world-set-wall-base w (time-ns-of 1795874400900000000)
-  (cli-fd, srv-fd) <- sim-tcp-pair w 0 1
+  _ <- world-set-wall-base w (time-ns-of 1795874400900000000)
+  (cli-fd, srv-fd) <- tcp-pair w 0 1
   case core-mesh-new 2 64 of
     None -> None
     Some mesh ->
@@ -122,17 +127,17 @@ run-dst-once seed = do
               let cli-rx = wrapping-add-i64 scratch 128
               _ <- raw-store-u64 (wrapping-add-i64 scratch 280) 1
               _ <- raw-store-u64 (wrapping-add-i64 scratch 296) max-bound-u64
-              let rx = sim-reactor-ops w
-              let clk = sim-clock-ops w
+              let rx = reactor-ops w
+              let clk = clock-ops w
               -- Seed 4 inbound SPSC messages from peer core 1 -> core 0
               _ <- core-mesh-send mesh (core-id 1) (core-id 0) (msg-envelope-make 1 (core-id 1) (core-id 0) 10 100 0 0 0 0 0)
               _ <- core-mesh-send mesh (core-id 1) (core-id 0) (msg-envelope-make 1 (core-id 1) (core-id 0) 11 200 0 0 0 0 0)
               _ <- core-mesh-send mesh (core-id 1) (core-id 0) (msg-envelope-make 1 (core-id 1) (core-id 0) 12 300 0 0 0 0 0)
               _ <- core-mesh-send mesh (core-id 1) (core-id 0) (msg-envelope-make 1 (core-id 1) (core-id 0) 13 400 0 0 0 0 0)
               -- Schedule 3 timers across 30ms, 80ms, and 140ms (the 140ms timer triggers graceful shutdown!)
-              _ <- timer-wheel-schedule (worker-timers ws) 30 (io-token-pack 9 1 101)
-              _ <- timer-wheel-schedule (worker-timers ws) 80 (io-token-pack 9 1 102)
-              _ <- timer-wheel-schedule (worker-timers ws) 140 (io-token-pack 9 1 999)
+              _ <- wheel-schedule (worker-timers ws) 30 (io-token-pack 9 1 101)
+              _ <- wheel-schedule (worker-timers ws) 80 (io-token-pack 9 1 102)
+              _ <- wheel-schedule (worker-timers ws) 140 (io-token-pack 9 1 999)
               -- Kick off TCP echo #1: park recv on server + send 32B from client
               _ <- fill-payload tx-buf 1
               let tok-srv-r = io-token-pack op-code-recv 1 1
@@ -175,7 +180,7 @@ run-dst-once seed = do
                           w0 <- raw-load-u64 cli-rx
                           w1 <- raw-load-u64 (wrapping-add-i64 cli-rx 8)
                           ph <- raw-load-u64 (wrapping-add-i64 scratch 304)
-                          let ph2 = sim-mix-u64 (bit-xor-u64 (wrapping-add-u64 ph w0) w1)
+                          let ph2 = mix-u64 (bit-xor-u64 (wrapping-add-u64 ph w0) w1)
                           _ <- raw-store-u64 (wrapping-add-i64 scratch 304) ph2
                           case lt-u64 ec 4 of
                             False -> ()
@@ -198,7 +203,7 @@ run-dst-once seed = do
                   _ <- record-phase scratch ws 4
                   ())
               }
-              metrics <- runtime-run-ops rx clk ws hdl 200
+              metrics <- run-ops rx clk ws hdl 200
               -- Verify BumpArena is reset to 0 bytes used at exit!
               au <- bump-arena-used (worker-arena ws)
               let arena-zero = eq-u64 au 0
@@ -219,21 +224,21 @@ run-dst-once seed = do
               _ <- engine-dma-free scratch-u 4096
               _ <- worker-state-destroy ws
               _ <- core-mesh-destroy mesh
-              tr-h <- sim-world-trace-hash w
-              now-v <- sim-world-now-ns w
-              ev-v <- sim-world-events-processed w
+              tr-h <- world-trace-hash w
+              now-v <- world-now-ns w
+              ev-v <- world-events-processed w
               Some (SimRunResult
                 tr-h
                 now-v
                 ev-v
-                metrics.metric-ticks
-                metrics.metric-msgs-drained
-                metrics.metric-msgs-sent
-                metrics.metric-cqes-reaped
-                metrics.metric-timers-fired
-                metrics.metric-date-refreshes
-                metrics.metric-arena-resets
-                metrics.metric-arena-peak-bytes
+                metrics.ticks
+                metrics.msgs-drained
+                metrics.msgs-sent
+                metrics.cqes-reaped
+                metrics.timers-fired
+                metrics.date-refreshes
+                metrics.arena-resets
+                metrics.arena-peak-bytes
                 echo-cnt
                 timer-sum
                 msg-sum
@@ -251,7 +256,7 @@ main =
       else if ne-u64 r1.res-timers 3 || ne-u64 r1.res-timer-sum 1202 then 4
       else if ne-u64 r1.res-echo-count 4 || eq-u64 r1.res-payload-hash 0 then 5
       -- Date cache must refresh at 14:00:00 and again at 14:00:01!
-      else if lt-u64 r1.res-date-refreshes 2 || string-compare r1.res-date-str "Sat, 28 Nov 2026 14:00:01 GMT" /= 0 then 6
+      else if lt-u64 r1.res-date-refreshes 2 || string/compare r1.res-date-str "Sat, 28 Nov 2026 14:00:01 GMT" /= 0 then 6
       -- Arena resets must equal ticks and peak bytes must reflect per-tick scratch usage!
       else if ne-u64 r1.res-arena-resets r1.res-ticks || eq-u64 r1.res-arena-peak 0 then 7
       -- Graceful drain must stop well before max-ticks (200)

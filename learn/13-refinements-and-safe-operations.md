@@ -59,11 +59,12 @@ main = case small-or-none 3 of
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/nat
 
 quotient: Nat -> Nat -> Option Nat
 quotient n d = case decide (NonZero d) of
-  Yes witness -> Some (nat-div n (NonZero d witness))
+  Yes witness -> Some (nat/div n (NonZero d witness))
   No _ -> None
 
 main: Int
@@ -76,11 +77,12 @@ Numeral divisors need no extra annotation because the compiler checks `NonZero 2
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/nat
 import algebra/arithmetic
 
 halve: Nat -> Nat
-halve n = nat-div n 2
+halve n = nat/div n 2
 
 tenth: Nat -> Nat
 tenth n = n / 10
@@ -109,16 +111,17 @@ Calling `nat-div` with an unvalidated `Nat` fails with a diagnostic naming the m
 
 <!-- cinch:reject contains="the obligation `NonZero d` needs `Dec` evidence or a branch fact at this use" -->
 ```cinch
+import data/nat as nat
 import data/nat
 
 quotient: Nat -> Nat -> Nat
-quotient n d = nat-div n d
+quotient n d = nat/div n d
 
 main: Int
 main = 0
 ```
 
-Subtraction follows the same rule. `nat-sub` carries a `(b <= a) =>` constraint, so `nat-sub a b` requires evidence that `b` does not exceed `a`. Writing `if b <= a then Some (nat-sub a b) else None` satisfies that constraint from the `if` condition. Constructing a refinement directly with an undecided `decide` expression also fails, because the constructor requires the extracted witness rather than an unexamined `Dec` value:
+Subtraction follows the same rule. `nat/sub` carries a `(b <= a) =>` constraint, so `nat/sub a b` requires evidence that `b` does not exceed `a`. Writing `if b <= a then Some (nat/sub a b) else None` satisfies that constraint from the `if` condition. Constructing a refinement directly with an undecided `decide` expression also fails, because the constructor requires the extracted witness rather than an unexamined `Dec` value:
 
 <!-- cinch:reject contains="is not decided at this construction" -->
 ```cinch
@@ -135,7 +138,7 @@ Passing `decide (k < 5)` does not test the result or handle the `No` branch. Ext
 
 # Subscripts need a bounded index
 
-`bytes-get` constrains its index with `(i < bytes-len b) =>`, and returns `InRange 0 255 Nat` so callers know the byte fits in eight bits without re-checking it.
+`bytes/get` constrains its index with `(i < bytes/len b) =>`, and returns `InRange 0 255 Nat` so callers know the byte fits in eight bits without re-checking it.
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -144,22 +147,22 @@ import data/bytes
 import algebra/arithmetic
 
 as-nat: I64 -> Option Nat
-as-nat x = if 0 <= x then Some (nat-from-i64 x) else None
+as-nat x = if 0 <= x then Some (nat/from-i64 x) else None
 
 byte-at: Nat -> Bytes -> Option (InRange 0 255 Nat)
-byte-at i b = if i < bytes-len b then Some (bytes-get b i) else None
+byte-at i b = if i < bytes/len b then Some (bytes/get b i) else None
 
 main: Int
 main = case as-nat 42 of
   None -> 1
-  Some n -> case byte-at 1 (bytes-from-list [65, 66]) of
+  Some n -> case byte-at 1 (bytes/from-list [65, 66]) of
     None -> 2
     Some v -> if n == 42 && unrefine v == 66 then 0 else 3
 ```
 
-`as-nat` relies on the same mechanism: `nat-from-i64` requires `0 <= x`, which the `if` guard establishes. Omitting the guard on `bytes-get b 0` fails with the obligation `0 < (data/bytes/bytes-len b)`.
+`as-nat` relies on the same mechanism: `nat/from-i64` requires `0 <= x`, which the `if` guard establishes. Omitting the guard on `bytes/get b 0` fails with the obligation `0 < (data/bytes/len b)`.
 
-Refinements like `{ i: Nat | i < bytes-len b }` and `Fin n` (covered alongside `Vec n a` in [chapter 14](14-dependent-types-and-proofs.md)) guarantee at compile time that an index is in bounds before the access runs. When an access is inherently optional instead of precondition-guarded, Cinch also offers first-class optics from `optic` (such as `.field`, `.Ctor`, and `.[k]`): calling `preview .[k] xs` returns `Option` cleanly without requiring a prior proof.
+Refinements like `{ i: Nat | i < bytes/len b }` and `Fin n` (covered alongside `Vec n a` in [chapter 14](14-dependent-types-and-proofs.md)) guarantee at compile time that an index is in bounds before the access runs. When an access is inherently optional instead of precondition-guarded, Cinch also offers first-class optics from `optic` (such as `.field`, `.Ctor`, and `.[k]`): calling `preview .[k] xs` returns `Option` cleanly without requiring a prior proof.
 
 # Ranges the checker can compute
 
@@ -171,13 +174,13 @@ import data/nat
 import algebra/arithmetic
 
 lead: Nat -> InRange 0 255 Nat
-lead n = 192 + nat-rem n 32
+lead n = 192 + nat/rem n 32
 
 main: Int
 main = if unrefine (lead 70000) == 208 then 0 else 1
 ```
 
-`nat-rem n 32` returns `{ r: Nat | r < 32 }`. Adding `192` keeps the sum within `0` to `255`, so the checker discharges `InRange 0 255 Nat` at compile time. Shift the offset outside `255` and the obligation fails immediately:
+`nat/rem n 32` returns `{ r: Nat | r < 32 }`. Adding `192` keeps the sum within `0` to `255`, so the checker discharges `InRange 0 255 Nat` at compile time. Shift the offset outside `255` and the obligation fails immediately:
 
 <!-- cinch:reject contains="needs `Dec` evidence or a branch fact at this use" -->
 ```cinch
@@ -185,7 +188,7 @@ import data/nat
 import algebra/arithmetic
 
 wide: Nat -> InRange 0 255 Nat
-wide n = 900 + nat-rem n 32
+wide n = 900 + nat/rem n 32
 
 main: Int
 main = 0
@@ -198,22 +201,21 @@ The diagnostic prints the exact conjunct it could not prove, showing which arith
 | Type | Carrier | Total constructor | Transparent constructor |
 | --- | --- | --- | --- |
 | `NonEmpty` | `List a` | `non-empty` | `NonEmpty xs witness` |
-| `NonZero` | `Int`, `Nat`, machine integers | `non-zero`, `non-zero-nat` | `NonZero n witness` |
-| `Sorted` | `List Nat` | `to-sorted` | `Sorted xs witness` |
+| `NonZero` | `Int`, `Nat`, machine integers | `non-zero`, `non-zero/nat` | `NonZero n witness` |
+| `Sorted` | `List Nat` | `sorted/to` | `Sorted xs witness` |
 | `Ascii` | `String` | `to-ascii` | `Ascii text witness` |
 
 Each total constructor returns `Option` so you can validate untrusted input once at a module boundary and pass the refined value downstream without further checks:
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/nat
-import data/non-zero
-import algebra/arithmetic
+import data/nat as nat
+import data/non-zero as non-zero
 
 ratio: Nat -> Nat -> Option Nat
-ratio n d = case non-zero-nat d of
+ratio n d = case non-zero/nat d of
   None -> None
-  Some divisor -> Some (nat-div n divisor)
+  Some divisor -> Some (nat/div n divisor)
 
 main: Int
 main = case ratio 100 4 of
@@ -254,7 +256,7 @@ The `disproved` error means the predicate is statically false, whereas `not deci
 
 Three forms satisfy the checker:
 
-- `case non-zero-nat d of None -> None; Some divisor -> Some (nat-div 100 divisor)` uses the library constructor from `data/non-zero`.
+- `case non-zero/nat d of None -> None; Some divisor -> Some (nat-div 100 divisor)` uses the library constructor from `data/non-zero`.
 - `case decide (NonZero d) of Yes witness -> Some (nat-div 100 (NonZero d witness)); No _ -> None` constructs the witness directly with no extra import.
 - `if d == 0 then None else Some (nat-div 100 d)` uses the branch fact `d /= 0` in the `else` branch.
 

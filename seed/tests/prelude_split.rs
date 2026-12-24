@@ -228,7 +228,7 @@ fn ref_of(name: &str) -> String {
 /// region Vec n U32`), so splicing the rendered scheme does not parse
 /// back for these names. Each signature below is the home declaration's
 /// own text; a rendering fix would let those entries drop away. The
-/// exception is `nat-sub`, whose `using (b <= a)` obligation discharges at
+/// exception is `nat/sub`, whose `using (b <= a)` obligation discharges at
 /// a call's arguments, so it cannot resolve as a bare value: its probe is
 /// a full application whose obligation (`3 <= 5`) decides at compile time.
 const RESTATED: &[(&str, &str, &str)] = &[
@@ -238,9 +238,9 @@ const RESTATED: &[(&str, &str, &str)] = &[
         "detect-vec-u32",
     ),
     (
-        "prod-take",
+        "prod-take-step",
         "forall s a. Nat -> Producer s a -> Producer (TakeSt s) a",
-        "prod-take",
+        "prod-take-step",
     ),
     (
         "prod-take-step",
@@ -267,51 +267,51 @@ const RESTATED: &[(&str, &str, &str)] = &[
         "forall t w n region. (dict: SumProofs) => (vectors: VecU32Target t w) -> (xs: Ref region (Vec n U32)) -> Eq (scalar-sum-wrap32 xs) (simd-sum-wrap32 vectors xs)",
         "scalar-to-simd",
     ),
-    ("nat-sub", "Nat", "nat-sub 5 3"),
+    ("sub", "Nat", "nat/sub 5 3"),
     // The conversions that state the range they need are applied
     // directly too, at an argument in range.
-    ("nat-from-i64", "Nat", "nat-from-i64 5"),
-    ("nat-to-i64", "I64", "nat-to-i64 5"),
-    ("int-to-i64", "I64", "int-to-i64 5"),
-    ("nat-from-int", "Nat", "nat-from-int 5"),
+    ("from-i64", "Nat", "nat/from-i64 5"),
+    ("to-i64", "I64", "nat/to-i64 5"),
+    ("to-i64", "I64", "int/to-i64 5"),
+    ("from-int", "Nat", "nat/from-int 5"),
     // A result refinement over another module's function renders that
     // function qualified (`Data.Bytes.bytes-len`), which a probe module
     // cannot name, so these probe at a call.
-    ("bytes-new", "Bytes", "bytes-new 3"),
+    ("new", "Bytes", "bytes/new 3"),
     (
-        "string-byte-index-from",
+        "byte-index-from",
         "Nat",
-        "let b = bytes-new 2 in string-byte-index-from b 0 1",
+        "let b = bytes/new 2 in string/byte-index-from b 0 1",
     ),
     // Names whose `using` context states refinement obligations must be
     // applied directly, so each probes at a call whose obligations its own
     // freshly made buffers discharge.
     (
-        "bytes-get",
+        "get",
         "InRange 0 255 Nat",
-        "let b = bytes-new 1 in bytes-get b 0",
+        "let b = bytes/new 1 in bytes/get b 0",
     ),
-    ("bytes-set", "Unit", "let b = bytes-new 1 in bytes-set b 0 7"),
+    ("set", "Unit", "let b = bytes/new 1 in bytes/set b 0 7"),
     (
-        "bytes-copy-range",
+        "copy-range",
         "Unit",
-        "let d = bytes-new 2 in let s = bytes-new 2 in bytes-copy-range d s 0 0 2",
+        "let d = bytes/new 2 in let s = bytes/new 2 in bytes/copy-range d s 0 0 2",
     ),
     (
         "copy-bytes-into",
         "Unit",
-        "let d = bytes-new 2 in let s = bytes-new 2 in copy-bytes-into d s 0 0 2",
+        "let d = bytes/new 2 in let s = bytes/new 2 in copy-bytes-into d s 0 0 2",
     ),
     (
         "nat-digits-into",
         "Unit",
-        "let b = bytes-new 2 in nat-digits-into b 0 42 2",
+        "let b = bytes/new 2 in nat-digits-into b 0 42 2",
     ),
-    ("utf8-cont", "Option Nat", "let b = bytes-new 2 in utf8-cont b 0 2 0"),
+    ("utf8-cont", "Option Nat", "let b = bytes/new 2 in utf8-cont b 0 2 0"),
     (
-        "utf8-encode-into",
+        "encode-into",
         "Nat",
-        "let b = bytes-new 4 in utf8-encode-into b 0 65",
+        "let b = bytes/new 4 in utf8/encode-into b 0 65",
     ),
 ];
 
@@ -450,7 +450,7 @@ fn facade_export_list_is_the_checked_surface() {
         checked.len()
     );
     for name in [
-        "nat-add",
+        "add",
         "Cons",
         "==",
         "pure",
@@ -465,7 +465,7 @@ fn facade_export_list_is_the_checked_surface() {
     ] {
         assert!(checked.contains(name), "the pre-split surface should contain {name}");
     }
-    for name in ["invert", "show", "hash", "encode", "decode", "add", "zero", "set-insert"] {
+    for name in ["invert", "show", "hash", "encode", "decode", "add", "zero", "insert"] {
         assert!(
             !checked.contains(name),
             "{name} belongs to a new family and must stay out of the curated facade"

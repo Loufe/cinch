@@ -24,22 +24,22 @@ import prim/atomic
 import engine/types
 
 -- Pool handle & lifecycle
-export DmaPool, dma-pool-new, dma-pool-destroy
+export DmaPool, new, destroy
 
 -- Linear (`%1`) buffer ownership & inspection
-export DmaBufHandle, dma-pool-acquire, dma-pool-release, dma-pool-with-buf, dma-buf-as-slice
+export BufHandle, acquire, release, with-buf, buf-as-slice
 
 -- Zero-copy headroom/body/tailroom slices (`#[repr(C, value)]`, 24B POD)
-export DmaSlice (..), dma-slice-empty, dma-slice-tailroom, dma-slice-truncate
-export dma-slice-split, dma-slice-reserve-headroom, dma-slice-reserve-tailroom
-export dma-slice-to-byte-span
+export Slice (..), slice-empty, slice-tailroom, slice-truncate
+export slice-split, slice-reserve-headroom, slice-reserve-tailroom
+export slice-to-byte-span
 
 -- io_uring IORING_REGISTER_PBUF_RING descriptor export
-export dma-pool-fill-pbuf-ring
+export fill-pbuf-ring
 
 -- Pool telemetry
-export dma-pool-capacity, dma-pool-buf-size, dma-pool-free-count
-export dma-pool-base-addr, dma-pool-buf-addr
+export capacity, buf-size, free-count
+export base-addr, buf-addr
 
 -- =========================================================================
 -- 0. Internal header layout constants & #[no-alloc] helpers
@@ -137,13 +137,13 @@ pool-data-addr p = case p of
 -- | Opaque owned handle to one acquired DMA buffer (`buf-id`, `base-addr`, `cap`).
 -- Its constructor is private to `Engine.Mem.DmaPool`; callers must consume
 -- linear (`%1`) handles through `dma-buf-as-slice` and `dma-pool-release`.
-data DmaBufHandle
-  | MkDmaBufHandle: U32 -> I64 -> U32 -> DmaBufHandle
+data BufHandle
+  | MkDmaBufHandle: U32 -> I64 -> U32 -> BufHandle
 
 -- | 24-byte POD descriptor for a zero-copy byte range inside a DMA buffer.
 -- Supports disjoint headroom, body, and tailroom slicing with `#[no-alloc]`.
 #[repr(C, value)]
-data DmaSlice = {
+data Slice = {
   slice-buf-id: U32,
   slice-off: U32,
   slice-len: U32,
@@ -167,8 +167,8 @@ init-free-stack hdr count i =
 -- | Allocate a contiguous 4096-byte-aligned DMA buffer pool of `count` buffers,
 -- each `buf-size` bytes (`buf-size` must be a power of two `>= 4096`, `count > 0`).
 -- Returns `None` on invalid geometry or OS mapping failure.
-dma-pool-new: U32 -> U32 -> [IO, MVar] Option DmaPool
-dma-pool-new buf-size count =
+new: U32 -> U32 -> [IO, MVar] Option DmaPool
+new buf-size count =
   if eq-u32 count 0 then None
   else if not (is-valid-buf-size buf-size) then None
   else
@@ -201,8 +201,8 @@ dma-pool-new buf-size count =
                   Some (MkDmaPool hdr data-addr)
 
 -- | Unmap both the DMA buffer data slab and header/free-stack slab.
-dma-pool-destroy: DmaPool -> [IO, MVar] Unit
-dma-pool-destroy pool =
+destroy: DmaPool -> [IO, MVar] Unit
+destroy pool =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then ()
   else do
@@ -225,8 +225,8 @@ dma-pool-destroy pool =
 -- | Acquire one 4 KiB-aligned DMA buffer from the pool in O(1) time.
 -- Returns `None` when the pool is exhausted or invalid.
 #[inline(always)]
-dma-pool-acquire: DmaPool -> [MVar] Option DmaBufHandle
-dma-pool-acquire pool =
+acquire: DmaPool -> [MVar] Option BufHandle
+acquire pool =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then None
   else do
@@ -243,8 +243,8 @@ dma-pool-acquire pool =
 
 -- | Release an owned linear (`%1`) `DmaBufHandle` back to `pool` in O(1) time.
 #[inline(always)]
-dma-pool-release: DmaPool -> DmaBufHandle %1 -> [MVar] Unit
-dma-pool-release pool buf =
+release: DmaPool -> BufHandle %1 -> [MVar] Unit
+release pool buf =
   case buf of
     MkDmaBufHandle bid _ _ ->
       let hdr = pool-hdr-addr pool in
@@ -266,8 +266,8 @@ dma-pool-release pool buf =
 -- activation frame (`RC_FRAME`), giving 0 heap allocations and 0 atomic RC ops
 -- in steady-state loops while preserving compile-time `%1` linearity.
 #[inline(always)]
-dma-pool-with-buf: forall s a. DmaPool -> s -> a -> (DmaPool -> s -> DmaSlice -> DmaBufHandle %1 -> [MVar] a) -> [MVar] a
-dma-pool-with-buf pool st on-empty k =
+with-buf: forall s a. DmaPool -> s -> a -> (DmaPool -> s -> Slice -> BufHandle %1 -> [MVar] a) -> [MVar] a
+with-buf pool st on-empty k =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then on-empty
   else do
@@ -280,7 +280,7 @@ dma-pool-with-buf pool st on-empty k =
         _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) new-top
         buf-size <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size)
         let addr = wrapping-add-i64 (pool-data-addr pool) (wrapping-mul-i64 (u32-to-i64 bid) (u32-to-i64 buf-size))
-        let sl = DmaSlice bid 0 buf-size buf-size addr
+        let sl = Slice bid 0 buf-size buf-size addr
         res <- k pool st sl (MkDmaBufHandle bid addr buf-size)
         _ <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-destroyed)
         res
@@ -289,11 +289,11 @@ dma-pool-with-buf pool st on-empty k =
 -- `DmaSlice`, returning both the slice and the linear handle intact so the
 -- caller must still release it via `dma-pool-release`.
 #[inline(always)]
-dma-buf-as-slice: DmaBufHandle %1 -> (DmaSlice, DmaBufHandle)
-dma-buf-as-slice buf =
+buf-as-slice: BufHandle %1 -> (Slice, BufHandle)
+buf-as-slice buf =
   case buf of
     MkDmaBufHandle bid addr cap ->
-      (DmaSlice bid 0 cap cap addr, MkDmaBufHandle bid addr cap)
+      (Slice bid 0 cap cap addr, MkDmaBufHandle bid addr cap)
 
 -- =========================================================================
 -- 4. Headroom / Body / Tailroom & Zero-Copy ByteSpan Helpers
@@ -302,51 +302,51 @@ dma-buf-as-slice buf =
 -- | Construct an empty zero-length `DmaSlice`.
 #[inline(always)]
 #[no-alloc]
-dma-slice-empty: Unit -> DmaSlice
-dma-slice-empty _ = DmaSlice 0 0 0 0 0
+slice-empty: Unit -> Slice
+slice-empty _ = Slice 0 0 0 0 0
 
 -- | Return the available tailroom (`slice-cap - slice-len`) in bytes.
 #[inline(always)]
 #[no-alloc]
-dma-slice-tailroom: DmaSlice -> U32
-dma-slice-tailroom s = saturating-sub-u32 s.slice-cap s.slice-len
+slice-tailroom: Slice -> U32
+slice-tailroom s = saturating-sub-u32 s.slice-cap s.slice-len
 
 -- | Truncate `slice-len` to `min(new-len, slice-cap)` while preserving
 -- `slice-cap`, exposing the remainder as tailroom (e.g. for AEAD tags).
 #[inline(always)]
 #[no-alloc]
-dma-slice-truncate: DmaSlice -> U32 -> DmaSlice
-dma-slice-truncate s new-len =
+slice-truncate: Slice -> U32 -> Slice
+slice-truncate s new-len =
   let clamped = if lt-u32 new-len s.slice-cap then new-len else s.slice-cap in
-  DmaSlice s.slice-buf-id s.slice-off clamped s.slice-cap s.slice-addr
+  Slice s.slice-buf-id s.slice-off clamped s.slice-cap s.slice-addr
 
 -- Scalar-parameter worker for `dma-slice-split` (avoids mixing `Val` params
 -- with unboxed-Option `#cc` calling conventions in codegen).
 #[inline(never)]
-dma-slice-split-raw: U32 -> U32 -> U32 -> U32 -> I64 -> U32 -> Option (DmaSlice, DmaSlice)
+dma-slice-split-raw: U32 -> U32 -> U32 -> U32 -> I64 -> U32 -> Option (Slice, Slice)
 dma-slice-split-raw bid off len cap addr mid =
   let bound = if lt-u32 len cap then len else cap in
   if gt-u32 mid bound then None
   else
-    let left = DmaSlice bid off mid mid addr in
-    let right = DmaSlice bid (wrapping-add-u32 off mid) (wrapping-sub-u32 len mid) (wrapping-sub-u32 cap mid) (wrapping-add-i64 addr (u32-to-i64 mid)) in
+    let left = Slice bid off mid mid addr in
+    let right = Slice bid (wrapping-add-u32 off mid) (wrapping-sub-u32 len mid) (wrapping-sub-u32 cap mid) (wrapping-add-i64 addr (u32-to-i64 mid)) in
     Some (left, right)
 
 -- | Split `s` into two disjoint, contiguous slices `[0, mid)` and `[mid, len)`.
 -- Returns `None` if `mid > s.slice-len` or `mid > s.slice-cap`.
-dma-slice-split: DmaSlice -> U32 -> Option (DmaSlice, DmaSlice)
-dma-slice-split s mid =
+slice-split: Slice -> U32 -> Option (Slice, Slice)
+slice-split s mid =
   dma-slice-split-raw s.slice-buf-id s.slice-off s.slice-len s.slice-cap s.slice-addr mid
 
 -- | Reserve `headroom` leading bytes from `s` (e.g. 9B HTTP/2 frame header
 -- or 64B TLS/QUIC record header), returning `Some (headroom-slice, body-slice)`.
 -- Returns `None` if `headroom > s.slice-len`.
-dma-slice-reserve-headroom: DmaSlice -> U32 -> Option (DmaSlice, DmaSlice)
-dma-slice-reserve-headroom s headroom =
+slice-reserve-headroom: Slice -> U32 -> Option (Slice, Slice)
+slice-reserve-headroom s headroom =
   dma-slice-split-raw s.slice-buf-id s.slice-off s.slice-len s.slice-cap s.slice-addr headroom
 
 #[no-alloc]
-dma-tailroom-mid: DmaSlice -> U32 -> U32
+dma-tailroom-mid: Slice -> U32 -> U32
 dma-tailroom-mid s tailroom =
   if gt-u32 tailroom s.slice-len then wrapping-add-u32 s.slice-len 1
   else wrapping-sub-u32 s.slice-len tailroom
@@ -354,16 +354,16 @@ dma-tailroom-mid s tailroom =
 -- | Reserve `tailroom` trailing bytes from `s` (e.g. 16B AEAD auth tag),
 -- returning `Some (body-slice, tailroom-slice)`.
 -- Returns `None` if `tailroom > s.slice-len`.
-dma-slice-reserve-tailroom: DmaSlice -> U32 -> Option (DmaSlice, DmaSlice)
-dma-slice-reserve-tailroom s tailroom =
+slice-reserve-tailroom: Slice -> U32 -> Option (Slice, Slice)
+slice-reserve-tailroom s tailroom =
   dma-slice-split-raw s.slice-buf-id s.slice-off s.slice-len s.slice-cap s.slice-addr (dma-tailroom-mid s tailroom)
 
 -- | Convert a `DmaSlice` into a register-fit 16-byte `ByteSpan` referencing
 -- the same registered buffer ID, offset, and length.
 #[inline(always)]
 #[no-alloc]
-dma-slice-to-byte-span: DmaSlice -> ByteSpan
-dma-slice-to-byte-span s = byte-span-make s.slice-buf-id s.slice-off s.slice-len 0
+slice-to-byte-span: Slice -> ByteSpan
+slice-to-byte-span s = byte-span-make s.slice-buf-id s.slice-off s.slice-len 0
 
 -- =========================================================================
 -- 5. io_uring Provided Buffer Ring (`IORING_REGISTER_PBUF_RING`) Export
@@ -390,8 +390,8 @@ fill-pbuf-loop data-base ring-addr buf-size limit i =
 -- 16-byte descriptors) with all pool buffers (`min(count, ring-entries, 65536)`).
 -- Returns the number of populated descriptors so the Linux reactor can publish
 -- `ring->tail` and register the ring via `IORING_REGISTER_PBUF_RING`.
-dma-pool-fill-pbuf-ring: DmaPool -> I64 -> U32 -> [MVar] U32
-dma-pool-fill-pbuf-ring pool ring-addr ring-entries =
+fill-pbuf-ring: DmaPool -> I64 -> U32 -> [MVar] U32
+fill-pbuf-ring pool ring-addr ring-entries =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then 0
   else if eq-i64 ring-addr 0 then 0
@@ -413,24 +413,24 @@ dma-pool-fill-pbuf-ring pool ring-addr ring-entries =
 
 -- | Return the total number of buffers in `pool`.
 #[inline(always)]
-dma-pool-capacity: DmaPool -> [MVar] U32
-dma-pool-capacity pool =
+capacity: DmaPool -> [MVar] U32
+capacity pool =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then 0
   else raw-load-u32 (wrapping-add-i64 hdr hdr-off-count)
 
 -- | Return the fixed size in bytes of each buffer in `pool`.
 #[inline(always)]
-dma-pool-buf-size: DmaPool -> [MVar] U32
-dma-pool-buf-size pool =
+buf-size: DmaPool -> [MVar] U32
+buf-size pool =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then 0
   else raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size)
 
 -- | Return the number of currently available (unacquired) buffers in `pool`.
 #[inline(always)]
-dma-pool-free-count: DmaPool -> [MVar] U32
-dma-pool-free-count pool =
+free-count: DmaPool -> [MVar] U32
+free-count pool =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then 0
   else raw-load-u32 (wrapping-add-i64 hdr hdr-off-top)
@@ -438,13 +438,13 @@ dma-pool-free-count pool =
 -- | Return the 4 KiB-aligned base address of the contiguous DMA buffer slab.
 #[inline(always)]
 #[no-alloc]
-dma-pool-base-addr: DmaPool -> I64
-dma-pool-base-addr pool = pool-data-addr pool
+base-addr: DmaPool -> I64
+base-addr pool = pool-data-addr pool
 
 -- | Return the 4 KiB-aligned address of buffer `buf-id`, or `0` if out of range.
 #[inline(always)]
-dma-pool-buf-addr: DmaPool -> U32 -> [MVar] I64
-dma-pool-buf-addr pool buf-id =
+buf-addr: DmaPool -> U32 -> [MVar] I64
+buf-addr pool buf-id =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then 0
   else do

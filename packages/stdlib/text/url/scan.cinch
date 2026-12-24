@@ -1,42 +1,43 @@
 -- | Checked byte intervals and exact-load portable 16-byte SIMD scans used by URL grammars.
 -- Every returned interval is a fresh buffer. Searches return the interval end
 -- when absent; malformed bounds are rejected by returning the complete input end.
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/list
 import data/machine
 import data/nat
 import data/wide
 
-export url-copy, url-slice, url-concat, url-find-byte, url-last-byte, url-find-control, url-count-byte, url-scheme-colon, url-find-invalid-user
+export copy, slice, concat, find-byte, last-byte, find-control, count-byte, scheme-colon, find-invalid-user
 
 -- | Copy a complete input without retaining a mutable caller alias.
-url-copy: Bytes -> Bytes
-url-copy input = let out = bytes-new (bytes-len input) in
-  let copied = bytes-copy-range out input 0 0 (bytes-len input) in out
+copy: Bytes -> Bytes
+copy input = let out = new (bytes/len input) in
+  let copied = copy-range out input 0 0 (bytes/len input) in out
 
 -- | Copy a half-open interval, returning empty bytes for invalid bounds.
-url-slice: Bytes -> Nat -> Nat -> Bytes
-url-slice input start end = if start <= end && end <= bytes-len input then
-  let out = bytes-new (end - start) in
-  let copied = bytes-copy-range out input 0 start (end - start) in out
-  else bytes-new 0
+slice: Bytes -> Nat -> Nat -> Bytes
+slice input start end = if start <= end && end <= bytes/len input then
+  let out = new (end - start) in
+  let copied = copy-range out input 0 start (end - start) in out
+  else new 0
 
 -- | Compute the exact aggregate capacity of independent byte chunks.
 chunks-size: List Bytes -> Nat -> Nat
-chunks-size chunks count = case chunks of Nil -> count; Cons chunk rest -> chunks-size rest (count + bytes-len chunk)
+chunks-size chunks count = case chunks of Nil -> count; Cons chunk rest -> chunks-size rest (count + bytes/len chunk)
 
 -- | Copy each chunk once into its proved output interval.
 chunks-write: List Bytes -> Bytes -> Nat -> Bytes
 chunks-write chunks out at = case chunks of
   Nil -> out
-  Cons chunk rest -> if at + bytes-len chunk <= bytes-len out then
-    let copied = bytes-copy-range out chunk at 0 (bytes-len chunk) in chunks-write rest out (at + bytes-len chunk)
+  Cons chunk rest -> if at + bytes/len chunk <= bytes/len out then
+    let copied = copy-range out chunk at 0 (bytes/len chunk) in chunks-write rest out (at + bytes/len chunk)
     else out
 
 -- | Concatenate chunks with one exact allocation and one checked copy per chunk.
-url-concat: List Bytes -> Bytes
-url-concat chunks = chunks-write chunks (bytes-new (chunks-size chunks 0)) 0
+concat: List Bytes -> Bytes
+concat chunks = chunks-write chunks (new (chunks-size chunks 0)) 0
 
 -- | Classify sixteen bytes for ASCII controls (0..31) and DEL (127), returning a 16-bit lane mask.
 mask-control16: U128 -> U32
@@ -91,8 +92,8 @@ matches byte wanted mode =
 -- | Seek the first matching scalar fringe byte inside a bounded interval.
 fringe: Bytes -> I64 -> I64 -> U8 -> U8 -> I64
 fringe input i stop wanted mode =
-  if 0 <= i && i < stop && i < bytes-len-i64 input then
-    if matches (bytes-get-u8-at input i) wanted mode then i
+  if 0 <= i && i < stop && i < len-i64 input then
+    if matches (get-u8-at input i) wanted mode then i
     else fringe input (wrapping-add-i64 i 1) stop wanted mode
   else stop
 
@@ -100,15 +101,15 @@ fringe input i stop wanted mode =
 #[diverges]
 forward-byte: Bytes -> I64 -> I64 -> U128 -> U8 -> I64
 forward-byte input i end pat wanted =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   let stop = if le-i64 end len then end else len in
   if 16 <= stop && 0 <= i then
-    let ns = nat-from-i64 stop in
-    let nl = nat-from-i64 len in
+    let ns = from-i64 stop in
+    let nl = from-i64 len in
     if 16 <= ns && ns <= nl then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= ns - 16 then
-        let chunk = bytes-load-u128-at input i in
+        let chunk = load-u128-at input i in
         let mask = simd-u8x16-movemask (simd-u8x16-cmpeq chunk pat) in
         if eq-u32 mask 0 then forward-byte input (wrapping-add-i64 i 16) stop pat wanted
         else fringe input i stop wanted 0
@@ -120,15 +121,15 @@ forward-byte input i end pat wanted =
 #[diverges]
 forward-control: Bytes -> I64 -> I64 -> I64
 forward-control input i end =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   let stop = if le-i64 end len then end else len in
   if 16 <= stop && 0 <= i then
-    let ns = nat-from-i64 stop in
-    let nl = nat-from-i64 len in
+    let ns = from-i64 stop in
+    let nl = from-i64 len in
     if 16 <= ns && ns <= nl then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= ns - 16 then
-        let chunk = bytes-load-u128-at input i in
+        let chunk = load-u128-at input i in
         if eq-u32 (mask-control16 chunk) 0 then forward-control input (wrapping-add-i64 i 16) stop
         else fringe input i stop 0 1
       else fringe input i stop 0 1
@@ -139,15 +140,15 @@ forward-control input i end =
 #[diverges]
 forward-scheme: Bytes -> I64 -> I64 -> I64
 forward-scheme input i end =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   let stop = if le-i64 end len then end else len in
   if 16 <= stop && 0 <= i then
-    let ns = nat-from-i64 stop in
-    let nl = nat-from-i64 len in
+    let ns = from-i64 stop in
+    let nl = from-i64 len in
     if 16 <= ns && ns <= nl then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= ns - 16 then
-        let chunk = bytes-load-u128-at input i in
+        let chunk = load-u128-at input i in
         if all-scheme16 chunk then forward-scheme input (wrapping-add-i64 i 16) stop
         else fringe input i stop 0 2
       else fringe input i stop 0 2
@@ -158,15 +159,15 @@ forward-scheme input i end =
 #[diverges]
 forward-user: Bytes -> I64 -> I64 -> I64
 forward-user input i end =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   let stop = if le-i64 end len then end else len in
   if 16 <= stop && 0 <= i then
-    let ns = nat-from-i64 stop in
-    let nl = nat-from-i64 len in
+    let ns = from-i64 stop in
+    let nl = from-i64 len in
     if 16 <= ns && ns <= nl then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= ns - 16 then
-        let chunk = bytes-load-u128-at input i in
+        let chunk = load-u128-at input i in
         if all-user16 chunk then forward-user input (wrapping-add-i64 i 16) stop
         else fringe input i stop 0 3
       else fringe input i stop 0 3
@@ -177,10 +178,10 @@ forward-user input i end =
 #[diverges]
 backward-fringe: Bytes -> I64 -> I64 -> U8 -> I64
 backward-fringe input start cur wanted =
-  if lt-i64 start cur && cur <= bytes-len-i64 input then
+  if lt-i64 start cur && cur <= len-i64 input then
     let prev = wrapping-sub-i64 cur 1 in
-    if 0 <= prev && prev < bytes-len-i64 input then
-      if eq-u8 (bytes-get-u8-at input prev) wanted then prev
+    if 0 <= prev && prev < len-i64 input then
+      if eq-u8 (get-u8-at input prev) wanted then prev
       else backward-fringe input start prev wanted
     else -1
   else -1
@@ -189,16 +190,16 @@ backward-fringe input start cur wanted =
 #[diverges]
 backward-blocks: Bytes -> I64 -> I64 -> U128 -> U8 -> I64
 backward-blocks input start cur pat wanted =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   if 16 <= len then
     if 0 <= start && 16 <= cur && cur <= len then
       let at = wrapping-sub-i64 cur 16 in
       if start <= at && 0 <= at then
-        let nl = nat-from-i64 len in
+        let nl = from-i64 len in
         if 16 <= nl then
-          let na = nat-from-i64 at in
+          let na = from-i64 at in
           if na <= nl - 16 then
-            let chunk = bytes-load-u128-at input at in
+            let chunk = load-u128-at input at in
             let mask = simd-u8x16-movemask (simd-u8x16-cmpeq chunk pat) in
             if eq-u32 mask 0 then backward-blocks input start at pat wanted
             else backward-fringe input at cur wanted
@@ -211,8 +212,8 @@ backward-blocks input start cur pat wanted =
 -- | Count matching bytes across a scalar tail inside a checked interval.
 count-tail: Bytes -> I64 -> I64 -> U8 -> U64 -> U64
 count-tail input i stop wanted total =
-  if 0 <= i && i < stop && i < bytes-len-i64 input then
-    let n = if eq-u8 (bytes-get-u8-at input i) wanted then (1: U64) else 0 in
+  if 0 <= i && i < stop && i < len-i64 input then
+    let n = if eq-u8 (get-u8-at input i) wanted then (1: U64) else 0 in
     count-tail input (wrapping-add-i64 i 1) stop wanted (wrapping-add-u64 total n)
   else total
 
@@ -220,15 +221,15 @@ count-tail input i stop wanted total =
 #[diverges]
 count-blocks: Bytes -> I64 -> I64 -> U128 -> U8 -> U64 -> U64
 count-blocks input i end pat wanted total =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   let stop = if le-i64 end len then end else len in
   if 16 <= stop && 0 <= i then
-    let ns = nat-from-i64 stop in
-    let nl = nat-from-i64 len in
+    let ns = from-i64 stop in
+    let nl = from-i64 len in
     if 16 <= ns && ns <= nl then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= ns - 16 then
-        let chunk = bytes-load-u128-at input i in
+        let chunk = load-u128-at input i in
         let mask = simd-u8x16-movemask (simd-u8x16-cmpeq chunk pat) in
         let hits = u32-to-u64 (count-ones-u32 mask) in
         count-blocks input (wrapping-add-i64 i 16) stop pat wanted (wrapping-add-u64 total hits)
@@ -242,56 +243,56 @@ natural-word word = u32-to-nat (wrapping-u64-to-u32 word) + 4294967296 * u32-to-
 
 -- | Dispatch a checked forward interval without raw pointers.
 find: Bytes -> Nat -> Nat -> Nat -> U8 -> Nat
-find input start end wanted mode = if start <= end && end <= bytes-len input && wanted <= 255 then
-  let si = nat-to-i64 start in
-  let ei = nat-to-i64 end in
-  let byte = wrapping-i64-to-u8 (nat-to-i64 wanted) in
+find input start end wanted mode = if start <= end && end <= bytes/len input && wanted <= 255 then
+  let si = to-i64 start in
+  let ei = to-i64 end in
+  let byte = wrapping-i64-to-u8 (to-i64 wanted) in
   let result = (
     if eq-u8 mode 1 then forward-control input si ei
     else if eq-u8 mode 2 then forward-scheme input si ei
     else if eq-u8 mode 3 then forward-user input si ei
     else forward-byte input si ei (simd-u8x16-splat byte) byte
   ) in
-  if 0 <= result then let at = nat-from-i64 result in if at <= end then at else end else end
-  else bytes-len input
+  if 0 <= result then let at = from-i64 result in if at <= end then at else end else end
+  else bytes/len input
 
 -- | Find the first wanted byte in a half-open interval, or its end when absent.
-url-find-byte: Bytes -> Nat -> Nat -> Nat -> Nat
-url-find-byte input start end wanted = find input start end wanted 0
+find-byte: Bytes -> Nat -> Nat -> Nat -> Nat
+find-byte input start end wanted = find input start end wanted 0
 
 -- | Find the first ASCII control or DEL in a half-open interval, or its end.
-url-find-control: Bytes -> Nat -> Nat -> Nat
-url-find-control input start end = find input start end 0 1
+find-control: Bytes -> Nat -> Nat -> Nat
+find-control input start end = find input start end 0 1
 
 -- | Find the last wanted byte in a half-open interval, or its end when absent.
-url-last-byte: Bytes -> Nat -> Nat -> Nat -> Nat
-url-last-byte input start end wanted = if start <= end && end <= bytes-len input && wanted <= 255 then
-  let si = nat-to-i64 start in
-  let ei = nat-to-i64 end in
-  let byte = wrapping-i64-to-u8 (nat-to-i64 wanted) in
+last-byte: Bytes -> Nat -> Nat -> Nat -> Nat
+last-byte input start end wanted = if start <= end && end <= bytes/len input && wanted <= 255 then
+  let si = to-i64 start in
+  let ei = to-i64 end in
+  let byte = wrapping-i64-to-u8 (to-i64 wanted) in
   let result = backward-blocks input si ei (simd-u8x16-splat byte) byte in
-  if 0 <= result then let at = nat-from-i64 result in if at < end then at else end else end
-  else bytes-len input
+  if 0 <= result then let at = from-i64 result in if at < end then at else end else end
+  else bytes/len input
 
 -- | Count exact wanted-byte occurrences in a half-open interval; invalid bounds yield zero.
-url-count-byte: Bytes -> Nat -> Nat -> Nat -> Nat
-url-count-byte input start end wanted = if start <= end && end <= bytes-len input && wanted <= 255 then
-  let si = nat-to-i64 start in
-  let ei = nat-to-i64 end in
-  let byte = wrapping-i64-to-u8 (nat-to-i64 wanted) in
+count-byte: Bytes -> Nat -> Nat -> Nat -> Nat
+count-byte input start end wanted = if start <= end && end <= bytes/len input && wanted <= 255 then
+  let si = to-i64 start in
+  let ei = to-i64 end in
+  let byte = wrapping-i64-to-u8 (to-i64 wanted) in
   natural-word (count-blocks input si ei (simd-u8x16-splat byte) byte 0) else 0
 
 -- | Find an ASCII scheme colon with SIMD grammar scanning; return input length when absent or invalid.
-url-scheme-colon: Bytes -> Nat
-url-scheme-colon input = if bytes-len input > 0 then
-  let first = bytes-get input 0 in
+scheme-colon: Bytes -> Nat
+scheme-colon input = if bytes/len input > 0 then
+  let first = get input 0 in
   if first == 58 then 0
   else if (first >= 65 && first <= 90) || (first >= 97 && first <= 122) then
-    let at = find input 0 (bytes-len input) 0 2 in
-    if at < bytes-len input then (if bytes-get input at == 58 then at else bytes-len input) else bytes-len input
-  else bytes-len input
+    let at = find input 0 (bytes/len input) 0 2 in
+    if at < bytes/len input then (if get input at == 58 then at else bytes/len input) else bytes/len input
+  else bytes/len input
   else 0
 
 -- | Find the first unsupported raw ASCII user-information byte, or the interval end.
-url-find-invalid-user: Bytes -> Nat -> Nat -> Nat
-url-find-invalid-user input start end = find input start end 0 3
+find-invalid-user: Bytes -> Nat -> Nat -> Nat
+find-invalid-user input start end = find input start end 0 3

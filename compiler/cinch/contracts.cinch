@@ -2,6 +2,11 @@
 -- The defining identity is independent of an importer's alias. Full
 -- module contracts remain in the resolved program for later consumers.
 
+import data/hash-map as hash-map
+import data/string as string
+import data/list as list
+import data/bool as bool
+import cinch/ast as ast
 import cinch/ast
 import cinch/ast/codec (portable-default-clauses, portable-law-syntax)
 import cinch/builtin (builtin-syntax-metadata)
@@ -13,12 +18,12 @@ import cinch/nominal (global-stage-str-nat, global-stage-str-append, global-stag
 import cinch/nominal (global-stage-name-operation, global-stage-name-to-sym-operation, global-stage-rename-operation, global-stage-reify-type-operation, global-stage-parse-declarations-operation, global-stage-append-declarations-operation, global-stage-empty-declarations-operation)
 import cinch/report (Diagnostic)
 
-import data/hash-map (HashMap, hash-map-keys, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (sort-by, elem, foldr, map, any, concat-map, filter-map, list-length, filter)
-import data/nat (nat-from-int)
+import data/hash-map (HashMap, empty)
+import data/list (sort-by, elem, foldr, map, any, concat-map, filter-map, length-nat, filter)
+import data/nat (from-int)
 import cinch/document
 import text/lex/token (Span)
-import text/parse (ParseOutcome, Parsed, Failed)
+import text/parse (Outcome, Parsed, Failed)
 import algebra/semigroup
 
 export interface-headers, interface-fixity-header, interface-fixity-headers, interface-declarations, public-global
@@ -40,9 +45,9 @@ entry-decl: LoadedInterface -> (String, String, String) -> Decl
 entry-decl i triple = case triple of
   (name, kind, identity) -> case loaded-entry i kind identity of
     Some metadata -> DExternal zero name kind None metadata
-    None -> DUnmodeled zero (string-concat "missing exported metadata for " identity)
+    None -> DUnmodeled zero (string/concat "missing exported metadata for " identity)
 
-entries: LoadedInterface -> List (String, String, String) -> List Decl
+entries: LoadedInterface -> list/List (String, String, String) -> list/List Decl
 entries i names = map (entry-decl i) names
 
 fixity-decl: (String, String, Nat) -> Decl
@@ -51,19 +56,19 @@ fixity-decl row = case row of
     (if assoc == "left" then "infixl" else if assoc == "right" then "infixr" else "infix")
     prec ([op])
 
-fixities: List (String, String, Nat) -> List Decl
+fixities: list/List (String, String, Nat) -> list/List Decl
 fixities rows = map fixity-decl rows
 
 interface-header: LoadedInterface -> Module
 interface-header i = Module zero (i.name) (decl-spine zero (entries i (i.exports) <> fixities (i.fixities)))
 
-interface-headers: List LoadedInterface -> List Module
+interface-headers: list/List LoadedInterface -> list/List Module
 interface-headers interfaces = map interface-header interfaces
 
 -- Parsing and exported fixities use just the operators, including
 -- those without a declared fixity that shadow an inherited spelling.
 -- Staged name resolution separately asks for the complete headers.
-interface-fixity-headers: List LoadedInterface -> List Module
+interface-fixity-headers: list/List LoadedInterface -> list/List Module
 interface-fixity-headers interfaces = map interface-fixity-header interfaces
 
 interface-fixity-header: LoadedInterface -> Module
@@ -79,19 +84,19 @@ operator-entry i triple = case triple of
         None -> None
     else None
 
-operator-entries: LoadedInterface -> List (String, String, String) -> List Decl
+operator-entries: LoadedInterface -> list/List (String, String, String) -> list/List Decl
 operator-entries i names = filter-map (operator-entry i) names
 
 declaration-decl: LoadedInterface -> (String, String, String) -> Decl
 declaration-decl i triple = case triple of
   (name, kind, identity) -> case loaded-entry i kind identity of
-    None -> DUnmodeled zero (string-concat "missing exported metadata for " identity)
+    None -> DUnmodeled zero (string/concat "missing exported metadata for " identity)
     Some metadata -> DExternal zero (interface-global identity) kind None metadata
 
-declarations: LoadedInterface -> List (String, String, String) -> List Decl
+declarations: LoadedInterface -> list/List (String, String, String) -> list/List Decl
 declarations i exports = map (declaration-decl i) exports
 
-interface-declarations: LoadedInterface -> List Decl
+interface-declarations: LoadedInterface -> list/List Decl
 -- Canonical private slots may be reached by checked defaults and laws.
 -- Imported source names still come exclusively from loaded-exports.
 interface-declarations i = (DInterface zero (i.name) (i.hash) (i.doc)) : (declarations i (i.exports <> i.private-methods)
@@ -102,34 +107,34 @@ overload-decl i name = let identities = loaded-identities i name in case identit
   first : second : more -> Some (DExternal zero (public-global i name) "overload" None (candidate-json identities))
   other -> None
 
-overloads: LoadedInterface -> List String -> List Decl
+overloads: LoadedInterface -> list/List String -> list/List Decl
 overloads i names = filter-map (overload-decl i) names
 
-sequencing-providers: List String
-sequencing-providers = ["effect/sequencing.DirectSequencing", "effect/sequencing.ResultSequencing", "effect/sequencing.OptionSequencing", "effect/stm.StmSequencing"]
+sequencing-providers: list/List String
+sequencing-providers = ["effect/sequencing.DirectSequencing", "effect/sequencing.ResultSequencing", "effect/sequencing.OptionSequencing", "effect/stm.Sequencing"]
 
-overload-candidates: Json -> List String
+overload-candidates: Json -> list/List String
 overload-candidates candidates = case candidates of
   JArr (JStr identity) rest -> identity : (overload-candidates rest)
   other -> []
-overload-references: HashMap String Bool -> List Decl -> List String
+overload-references: HashMap String Bool -> list/List Decl -> list/List String
 overload-references used declarations = case declarations of
   [] -> []
   (DExternal sp name category scheme entries) : rest ->
     let more = overload-references used rest in
     if category == "overload" && referenced name used then candidate-references (overload-candidates entries) more else more
   other : rest -> overload-references used rest
-candidate-references: List String -> List String -> List String
+candidate-references: list/List String -> list/List String -> list/List String
 candidate-references identities more = case identities of
   [] -> more
   identity : rest -> let tail = candidate-references rest more in
     let methods = if identity == "effect/sequencing.DirectSequencing.pure" then
-          map (\owner -> interface-global (string-concat owner ".pure")) sequencing-providers <> tail else tail in
+          map (\owner -> interface-global (string/concat owner ".pure")) sequencing-providers <> tail else tail in
     (interface-global identity) : (interface-global (nominal-owner identity)) : methods
-sequencing-references: List String -> List String
-sequencing-references providers = foldr (\owner rest -> (interface-global owner) : (interface-global (string-concat owner ".bind")) : rest) [interface-global "effect/sequencing.SeqDirect"] providers
+sequencing-references: list/List String -> list/List String
+sequencing-references providers = foldr (\owner rest -> (interface-global owner) : (interface-global (string/concat owner ".bind")) : rest) [interface-global "effect/sequencing.SeqDirect"] providers
 
-candidate-json: List String -> Json
+candidate-json: list/List String -> Json
 candidate-json candidates = foldr (\id rest -> JArr (JStr id) rest) JArrEnd candidates
 
 field: String -> Json -> Json
@@ -147,38 +152,38 @@ field name doc = case doc of
 -- the program mentions (hundreds of thousands on the compiler's own
 -- source), and a frame that kept the map across the recursion would
 -- overflow the stack long before it finished.
-reference-index: List String -> HashMap String Bool
-reference-index names = reference-index-from names hash-map-empty
+reference-index: list/List String -> HashMap String Bool
+reference-index names = reference-index-from names empty
 
-reference-index-from: List String -> HashMap String Bool -> HashMap String Bool
+reference-index-from: list/List String -> HashMap String Bool -> HashMap String Bool
 reference-index-from names index = case names of
   [] -> index
-  name : rest -> reference-index-from rest (hash-map-insert name True index)
+  name : rest -> reference-index-from rest (hash-map/insert name True index)
 
 referenced: String -> HashMap String Bool -> Bool
-referenced name index = case hash-map-lookup name index of
+referenced name index = case hash-map/lookup name index of
   Some _ -> True
   None -> False
 
 -- Keep every contract and look up external declarations by demand.
 -- Positions preserve first-definition precedence and diagnostic order.
 data PreparedExternals = {
-  field0: List Decl,
-  field1: List (Nat, Decl),
-  field2: HashMap String (List (Nat, Decl)),
+  field0: list/List Decl,
+  field1: list/List (Nat, Decl),
+  field2: HashMap String (list/List (Nat, Decl)),
   next-position: Nat,
 }
-prepare-externals: List Decl -> PreparedExternals
-prepare-externals declarations = extend-externals (PreparedExternals [] [] hash-map-empty 0) declarations
+prepare-externals: list/List Decl -> PreparedExternals
+prepare-externals declarations = extend-externals (PreparedExternals [] [] empty 0) declarations
 
-extend-externals: PreparedExternals -> List Decl -> PreparedExternals
+extend-externals: PreparedExternals -> list/List Decl -> PreparedExternals
 extend-externals prior additions = case additions of
   [] -> prior
   _ -> case prior of
     PreparedExternals original kept index position ->
       index-externals (original <> additions) kept additions position [] index
 
-index-externals: List Decl -> List (Nat, Decl) -> List Decl -> Nat -> List (Nat, Decl) -> HashMap String (List (Nat, Decl)) -> PreparedExternals
+index-externals: list/List Decl -> list/List (Nat, Decl) -> list/List Decl -> Nat -> list/List (Nat, Decl) -> HashMap String (list/List (Nat, Decl)) -> PreparedExternals
 index-externals original prefix declarations position kept index = case declarations of
   [] -> PreparedExternals original (prefix <> reverse kept) index position
   declaration : rest -> case declaration of
@@ -188,41 +193,41 @@ index-externals original prefix declarations position kept index = case declarat
     DExternal _ _ "type" _ metadata | (case field "kind" metadata of JStr "effect" -> True; _ -> False) ->
       index-externals original prefix rest (position + 1) ((position, declaration) : kept) index
     DExternal sp name category syntax metadata ->
-      let earlier = (case hash-map-lookup name index of Some prior -> prior; None -> []) in
-      index-externals original prefix rest (position + 1) kept (hash-map-insert name ((position, declaration) : earlier) index)
+      let earlier = (case hash-map/lookup name index of Some prior -> prior; None -> []) in
+      index-externals original prefix rest (position + 1) kept (hash-map/insert name ((position, declaration) : earlier) index)
     other -> index-externals original prefix rest (position + 1) ((position, declaration) : kept) index
 
-prepared-externals-all: PreparedExternals -> List Decl
+prepared-externals-all: PreparedExternals -> list/List Decl
 prepared-externals-all (PreparedExternals original _ _ _) = original
 
-has-native-proof-roots: List Decl -> Bool
+has-native-proof-roots: list/List Decl -> Bool
 has-native-proof-roots = any (\d -> case d of DSource _ "#native-proof-roots" _ -> True; _ -> False)
 
 -- The resolution index already contains every distinct reference. Probe
 -- once per name, including native roots absent from the external index.
 -- Restore source order before merging so hash iteration cannot break ties.
-select-externals: HashMap String Bool -> PreparedExternals -> List Decl
+select-externals: HashMap String Bool -> PreparedExternals -> list/List Decl
 select-externals refs (PreparedExternals original kept index _) =
   if native-root-requested (\name -> referenced name refs) original then original else
-    case foldr (collect-external index) (Some []) (hash-map-keys refs) of
+    case foldr (collect-external index) (Some []) (hash-map/keys refs) of
       None -> original
       Some reached -> merge-external-positions kept (sort-by compare-external-position reached)
 
-collect-external: HashMap String (List (Nat, Decl)) -> String -> Option (List (Nat, Decl)) -> Option (List (Nat, Decl))
+collect-external: HashMap String (list/List (Nat, Decl)) -> String -> Option (list/List (Nat, Decl)) -> Option (list/List (Nat, Decl))
 collect-external index name found = case found of
   None -> None
   Some reached -> if native-interface-mentioned name then None else
-    case hash-map-lookup name index of
+    case hash-map/lookup name index of
       None -> found
       Some declarations -> Some (declarations <> reached)
 
 native-interface-mentioned: String -> Bool
 native-interface-mentioned name = case export-global name of
-  Ok identity -> elem identity ["effect/test/mutate.MutateCtx", "effect/test/mutate.CoreExpr", "effect/test/mutate.Mutant", "effect/test/mutate.core-value", "effect/test/property.Sample"]
+  Ok identity -> elem identity ["effect/test/mutate.Ctx", "effect/test/mutate.CoreExpr", "effect/test/mutate.Mutant", "effect/test/mutate.core-value", "effect/test/property.Sample"]
   Err _ -> False
 
 #[diverges]
-merge-external-positions: List (Nat, Decl) -> List (Nat, Decl) -> List Decl
+merge-external-positions: list/List (Nat, Decl) -> list/List (Nat, Decl) -> list/List Decl
 merge-external-positions kept selected = case (kept, selected) of
   ((a, first) : other, (b, second) : rest) ->
     if a < b then first : (merge-external-positions other selected) else second : (merge-external-positions kept rest)
@@ -234,7 +239,7 @@ compare-external-position: (Nat, Decl) -> (Nat, Decl) -> Ordering
 compare-external-position (first, a) (second, b) =
   if first < second then LT else if first == second then EQ else GT
 
-core-value-abi-references: HashMap String Bool -> List String
+core-value-abi-references: HashMap String Bool -> list/List String
 core-value-abi-references refs =
   if referenced (interface-global "effect/test/mutate.core-value") refs then
     map interface-global
@@ -248,24 +253,24 @@ core-value-abi-references refs =
       ]
   else []
 
-specialization-roots: List Decl -> List String
+specialization-roots: list/List Decl -> list/List String
 specialization-roots ds = concat-map (\d -> case d of
   DSource _ "#native-proof-roots" doc -> root-symbols (field "specialize" doc)
   _ -> []) ds
-root-symbols: Json -> List String
+root-symbols: Json -> list/List String
 root-symbols rows = case rows of
   JArr (JStr name) rest -> name : root-symbols rest
   _ -> []
 
 -- Leave ordinary public calls at their ABI unless the caller asked for
 -- the body. Private helpers still travel with the requested definition.
-external-values: List Decl -> HashMap String Bool -> HashMap String Bool
+external-values: list/List Decl -> HashMap String Bool -> HashMap String Bool
 external-values ds acc = case ds of
   [] -> acc
-  DExternal _ name "value" _ _ : rest -> external-values rest (hash-map-insert name True acc)
+  DExternal _ name "value" _ _ : rest -> external-values rest (hash-map/insert name True acc)
   _ : rest -> external-values rest acc
 
-materialize-externals: HashMap String Bool -> List Decl -> List (String, String) -> (List Decl, List Diagnostic)
+materialize-externals: HashMap String Bool -> list/List Decl -> list/List (String, String) -> (list/List Decl, list/List Diagnostic)
 materialize-externals refs ds seen =
   let references = reference-index-from (core-value-abi-references refs) refs in
   -- Preserve the normal mutation closure when the source needs one.
@@ -275,8 +280,8 @@ materialize-externals refs ds seen =
         [] -> native-expansion used declaration-reference ds
         _ | native-root-requested used ds -> native-expansion used declaration-reference ds
         roots ->
-          let external = external-values ds hash-map-empty
-              needed = \d -> filter (\name -> not (referenced name external) || elem name roots) (declaration-reference d)
+          let external = external-values ds empty
+              needed = \d -> filter (\name -> bool/not (referenced name external) || elem name roots) (declaration-reference d)
           in case native-proof-expansion-partition ds used needed ds roots of
             Err errors -> Err errors
             Ok (added, kept, _, dependencies, changed, _) -> Ok (added <> kept, declaration-references added <> dependencies, changed, False)
@@ -300,7 +305,7 @@ restore-external declaration = case declaration of
     JStr category -> DExternal sp name category syntax (field "contract" wrapper)
     other -> declaration
   other -> other
-materialize-native-instances: List String -> List Decl -> (List Decl, Bool, List Diagnostic)
+materialize-native-instances: list/List String -> list/List Decl -> (list/List Decl, Bool, list/List Diagnostic)
 materialize-native-instances identities ds = case materialize-native-extension True identities ds of
   (materialized, extension, retired, changed, errors, pool) -> (materialized, changed, errors)
 -- Schema-2 `native_module` tables (emitted by the Rust seed) omit top-level
@@ -308,39 +313,39 @@ materialize-native-instances identities ds = case materialize-native-extension T
 -- `native_module.bindings` (materialized as `DExternal _ name "native-contract"`).
 -- Synthesize the missing `DSig` from the admitted `native-contract` so ordinary
 -- source registration and `check-native-binding-contracts` verify every body.
-native-sig-index: List Decl -> HashMap String Bool -> HashMap String Bool
+native-sig-index: list/List Decl -> HashMap String Bool -> HashMap String Bool
 native-sig-index ds acc = case ds of
   [] -> acc
-  DSig _ name _ : rest -> native-sig-index rest (hash-map-insert name True acc)
+  DSig _ name _ : rest -> native-sig-index rest (hash-map/insert name True acc)
   _ : rest -> native-sig-index rest acc
 
-native-contract-index: List Decl -> HashMap String (Span, Json) -> HashMap String (Span, Json)
+native-contract-index: list/List Decl -> HashMap String (Span, Json) -> HashMap String (Span, Json)
 native-contract-index ds acc = case ds of
   [] -> acc
   DExternal sp name "native-contract" _ metadata : rest ->
-    native-contract-index rest (hash-map-insert name (sp, metadata) acc)
+    native-contract-index rest (hash-map/insert name (sp, metadata) acc)
   _ : rest -> native-contract-index rest acc
 
-synthesize-missing-native-sigs-loop: HashMap String Bool -> HashMap String (Span, Json) -> List Decl -> (List Decl, List Diagnostic)
+synthesize-missing-native-sigs-loop: HashMap String Bool -> HashMap String (Span, Json) -> list/List Decl -> (list/List Decl, list/List Diagnostic)
 synthesize-missing-native-sigs-loop sigs contracts ds = case ds of
   [] -> ([], [])
   DFun sp name _ : rest ->
     let (more, more-errs) = synthesize-missing-native-sigs-loop sigs contracts rest in
     if referenced name sigs then (more, more-errs)
-    else case hash-map-lookup name contracts of
+    else case hash-map/lookup name contracts of
       None -> (more, more-errs)
       Some (csp, metadata) -> case external-type csp name "value" metadata of
         (Some ty, errs) -> (DSig sp name ty : more, errs <> more-errs)
         (None, errs) -> (more, errs <> more-errs)
   _ : rest -> synthesize-missing-native-sigs-loop sigs contracts rest
 
-synthesize-missing-native-sigs: List Decl -> (List Decl, List Diagnostic)
+synthesize-missing-native-sigs: list/List Decl -> (list/List Decl, list/List Diagnostic)
 synthesize-missing-native-sigs added =
-  let sigs = native-sig-index added hash-map-empty
-      contracts = native-contract-index added hash-map-empty
+  let sigs = native-sig-index added empty
+      contracts = native-contract-index added empty
   in synthesize-missing-native-sigs-loop sigs contracts added
 
-materialize-native-extension: Bool -> List String -> List Decl -> (List Decl, List Decl, List Decl, Bool, List Diagnostic, Option NativePool)
+materialize-native-extension: Bool -> list/List String -> list/List Decl -> (list/List Decl, list/List Decl, list/List Decl, Bool, list/List Diagnostic, Option NativePool)
 materialize-native-extension mutation identities ds =
   let viewed = map restore-external ds
       base-refs = reference-index (declaration-references viewed <> imported-class-references viewed)
@@ -350,19 +355,19 @@ materialize-native-extension mutation identities ds =
                   else native-proof-expansion-partition viewed used declaration-reference ds identities
   in case partition of
     Err errors -> (ds, [], [], False, errors, None)
-    Ok (added, retained, retired, dependencies, changed, pool) -> if not changed then (ds, [], [], False, [], None) else
+    Ok (added, retained, retired, dependencies, changed, pool) -> if bool/not changed then (ds, [], [], False, [], None) else
       let (extra-sigs, sig-errs) = synthesize-missing-native-sigs added in
       let full-added = extra-sigs <> added
           all-deps = declaration-references extra-sigs <> dependencies
-      in case materialize-external-origins True (reference-index-from all-deps references) hash-map-empty (list-length full-added) (full-added <> retained) of
+      in case materialize-external-origins True (reference-index-from all-deps references) empty (length-nat full-added) (full-added <> retained) of
         -- Retention preserves every DInterface in order. Only an extension
         -- introducing another interface can change the defining pool.
         (materialized, extension, errors) ->
           let prepared = if any (\d -> case d of DInterface _ _ _ _ -> True; other -> False) extension then None else pool
           in (materialized, extension, retired, True, sig-errs <> errors, prepared)
-materialize-externals-from: HashMap String Bool -> HashMap String (List String) -> List Decl -> (List Decl, List Diagnostic)
+materialize-externals-from: HashMap String Bool -> HashMap String (list/List String) -> list/List Decl -> (list/List Decl, list/List Diagnostic)
 materialize-externals-from references seen ds = materialize-externals-from-mode False references seen ds
-materialize-externals-from-mode: Bool -> HashMap String Bool -> HashMap String (List String) -> List Decl -> (List Decl, List Diagnostic)
+materialize-externals-from-mode: Bool -> HashMap String Bool -> HashMap String (list/List String) -> list/List Decl -> (list/List Decl, list/List Diagnostic)
 materialize-externals-from-mode native references seen ds = case materialize-external-origins native references seen 0 ds of
   (materialized, extension, errors) -> (materialized, errors)
 -- An inferred effect row need never mention the effect type in source.
@@ -383,7 +388,7 @@ effect-needed refs kind metadata =
 
 -- Prefix rows originate in NativeMutation's actual additions. A retained
 -- deferred header becomes an extension only at its actual activation below.
-materialize-external-origins: Bool -> HashMap String Bool -> HashMap String (List String) -> Nat -> List Decl -> (List Decl, List Decl, List Diagnostic)
+materialize-external-origins: Bool -> HashMap String Bool -> HashMap String (list/List String) -> Nat -> list/List Decl -> (list/List Decl, list/List Decl, list/List Diagnostic)
 materialize-external-origins native references seen fresh ds = case ds of
   [] -> ([], [], [])
   original : rest ->
@@ -394,7 +399,7 @@ materialize-external-origins native references seen fresh ds = case ds of
       DExternal s name kind scheme metadata ->
         if kind == "native-contract" then native-materialized-output (fresh /= 0) d [] (materialize-external-origins native references seen next rest)
         else if seen-entry name kind seen then materialize-external-origins native references seen next rest
-        else if not (referenced name references || effect-needed references kind metadata) then
+        else if bool/not (referenced name references || effect-needed references kind metadata) then
           if native then native-materialized-output (fresh /= 0) (defer-external d) [] (materialize-external-origins native references seen next rest)
           else materialize-external-origins native references seen next rest
         else if kind == "stage-primitive" && (name == global-stage-str-nat || name == global-stage-str-append || name == global-stage-nat-str || name == global-stage-str-len) then
@@ -408,25 +413,25 @@ materialize-external-origins native references seen fresh ds = case ds of
           (ty, errors) -> native-materialized-output (fresh /= 0 || restored) (DExternal s name kind ty metadata) errors
             (materialize-external-origins native references (seen-add name kind seen) next rest)
       other -> native-materialized-output (fresh /= 0) d [] (materialize-external-origins native references seen next rest)
-native-materialized-output: Bool -> Decl -> List Diagnostic -> (List Decl, List Decl, List Diagnostic) -> (List Decl, List Decl, List Diagnostic)
+native-materialized-output: Bool -> Decl -> list/List Diagnostic -> (list/List Decl, list/List Decl, list/List Diagnostic) -> (list/List Decl, list/List Decl, list/List Diagnostic)
 native-materialized-output fresh declaration errors remaining = case remaining of
   (rest, extension, more) -> (declaration : rest, if fresh then declaration : extension else extension, errors <> more)
 
 -- The materialized set is a table by name whose value is the kinds the
 -- name was materialized as: an identity carries one kind, and the pair
 -- is what the scan compared.
-seen-index: List (String, String) -> HashMap String (List String)
+seen-index: list/List (String, String) -> HashMap String (list/List String)
 seen-index seen = case seen of
-  [] -> hash-map-empty
+  [] -> empty
   (name, kind) : rest -> seen-add name kind (seen-index rest)
 
-seen-add: String -> String -> HashMap String (List String) -> HashMap String (List String)
-seen-add name kind index = case hash-map-lookup name index of
-  None -> hash-map-insert name ([kind]) index
-  Some kinds -> hash-map-insert name (kind : kinds) index
+seen-add: String -> String -> HashMap String (list/List String) -> HashMap String (list/List String)
+seen-add name kind index = case hash-map/lookup name index of
+  None -> hash-map/insert name ([kind]) index
+  Some kinds -> hash-map/insert name (kind : kinds) index
 
-seen-entry: String -> String -> HashMap String (List String) -> Bool
-seen-entry name kind seen = case hash-map-lookup name seen of
+seen-entry: String -> String -> HashMap String (list/List String) -> Bool
+seen-entry name kind seen = case hash-map/lookup name seen of
   None -> False
   Some kinds -> elem kind kinds
 
@@ -434,14 +439,14 @@ seen-entry name kind seen = case hash-map-lookup name seen of
 -- the source mentions the prelude families it names. A program that uses
 -- the builtin keeps those defining declarations, exactly as a source
 -- mention of the same family would.
-kernel-references: HashMap String Bool -> List Decl -> List String
+kernel-references: HashMap String Bool -> list/List Decl -> list/List String
 kernel-references used ds = case ds of
   [] -> []
   (DExternal s symbol category ty metadata) : rest ->
     (if referenced symbol used then
       float-arithmetic-references symbol <> (if category == "builtin" then
         (case field "scheme" metadata of
-          JStr text -> (case parse-scheme symbol (string-to-bytes text) of
+          JStr text -> (case parse-scheme symbol (to-bytes text) of
             Parsed scheme [] -> kernel-canonical-references (type-references scheme)
             other -> [])
           other -> [])
@@ -451,7 +456,7 @@ kernel-references used ds = case ds of
 -- A proved finite arithmetic upgrade must select an existing checked
 -- declaration. Keep that semantic dependency even without a source
 -- mention; aliases have already resolved to the defining global here.
-float-arithmetic-references: String -> List String
+float-arithmetic-references: String -> list/List String
 float-arithmetic-references symbol =
   if symbol == "i.data$2fmachine$2eadd$2df64" then ["i.data$2fmachine$2eadd$2dfinite$2df64"]
   else if symbol == "i.data$2fmachine$2esub$2df64" then ["i.data$2fmachine$2esub$2dfinite$2df64"]
@@ -462,17 +467,17 @@ float-arithmetic-references symbol =
   else if symbol == "i.data$2fmachine$2emul$2df32" then ["i.data$2fmachine$2emul$2dfinite$2df32"]
   else if symbol == "i.data$2fmachine$2ediv$2df32" then ["i.data$2fmachine$2ediv$2dfinite$2df32"]
   else []
-kernel-canonical-reference: String -> List String
-kernel-canonical-reference name = if elem name ["List", "Option", "Result"] then [interface-global (string-concat "data/core." name)] else []
-kernel-canonical-references: List String -> List String
+kernel-canonical-reference: String -> list/List String
+kernel-canonical-reference name = if elem name ["List", "Option", "Result"] then [interface-global (string/concat "data/core." name)] else []
+kernel-canonical-references: list/List String -> list/List String
 kernel-canonical-references names = concat-map kernel-canonical-reference names
 
-external-type: Span -> String -> String -> Json -> (Option TypeExpr, List Diagnostic)
+external-type: Span -> String -> String -> Json -> (Option TypeExpr, list/List Diagnostic)
 external-type s name kind metadata =
   if kind == "value" || kind == "constructor" || kind == "method" then case resolved-text metadata of
-    Some text -> case parse-scheme name (string-to-bytes text) of
+    Some text -> case parse-scheme name (to-bytes text) of
       Parsed ty [] -> case qualify-resolved metadata ty of (resolved, errors) -> (Some resolved, errors)
-      other -> (None, [Diagnostic "bootstrap.resolve" s (string-concat "cannot parse resolved scheme for " name)])
+      other -> (None, [Diagnostic "bootstrap.resolve" s (string/concat "cannot parse resolved scheme for " name)])
     None -> display-type s name kind metadata
   else display-type s name kind metadata
 
@@ -482,7 +487,7 @@ external-type s name kind metadata =
 -- `kernel-canonical-type` states the same rule for its own path).
 canonical-kernel-type: TypeExpr -> TypeExpr
 canonical-kernel-type syntax = case syntax of
-  TName sp name -> if name == "List" || name == "Option" || name == "Result" then TName sp (interface-global (string-concat "data/core." name)) else syntax
+  TName sp name -> if name == "List" || name == "Option" || name == "Result" then TName sp (interface-global (string/concat "data/core." name)) else syntax
   TForall sp qs body -> TForall sp qs (canonical-kernel-type body)
   TFun sp domain result -> TFun sp (canonical-kernel-type domain) (canonical-kernel-type result)
   TApp sp head args -> TApp sp (canonical-kernel-type head) (canonical-kernel-arguments args)
@@ -496,19 +501,19 @@ syntax-without-scheme: String -> Bool
 syntax-without-scheme name = case builtin-syntax-metadata name of
   Some owned -> (case field "scheme" owned of JStr text -> False; other -> True)
   None -> False
-display-type: Span -> String -> String -> Json -> (Option TypeExpr, List Diagnostic)
+display-type: Span -> String -> String -> Json -> (Option TypeExpr, list/List Diagnostic)
 display-type s name kind metadata =
   -- The owning kernel declaration decides whether syntax has a scheme.
   -- Infer checks the supplied metadata against that declaration.
   if kind == "builtin-syntax" && syntax-without-scheme name then (None, [])
   else if kind == "value" || kind == "constructor" || kind == "method" || kind == "builtin" || kind == "builtin-syntax" || kind == "builtin-constructor" then case field "scheme" metadata of
-    JStr text -> case parse-scheme name (string-to-bytes text) of
+    JStr text -> case parse-scheme name (to-bytes text) of
       Parsed ty [] -> (Some (canonical-kernel-type ty), [])
-      other -> (None, [Diagnostic "bootstrap.resolve" s (string-concat "cannot parse imported scheme for " name)])
-    other -> (None, [Diagnostic "bootstrap.resolve" s (string-concat "missing imported scheme for " name)])
+      other -> (None, [Diagnostic "bootstrap.resolve" s (string/concat "cannot parse imported scheme for " name)])
+    other -> (None, [Diagnostic "bootstrap.resolve" s (string/concat "missing imported scheme for " name)])
   else (None, [])
 
-type-references: TypeExpr -> List String
+type-references: TypeExpr -> list/List String
 type-references ty = case ty of
   TName s name -> [name]
   TNegate s x -> type-references x
@@ -538,7 +543,7 @@ type-references ty = case ty of
   TMultishotOp s ty -> type-references ty
   other -> []
 
-pat-references: Pat -> List String
+pat-references: Pat -> list/List String
 pat-references p = case p of
   PFamilyCon sp fallback candidate args -> fallback : (pat-references args)
   PCon s name args -> name : (pat-references args)
@@ -552,12 +557,12 @@ pat-references p = case p of
   PArg s x rest -> pat-references x <> pat-references rest
   other -> []
 
-patterns-references: List Pat -> List String
+patterns-references: list/List Pat -> list/List String
 patterns-references ps = concat-map pat-references ps
 
-expr-references: Expr -> List String
+expr-references: Expr -> list/List String
 expr-references e = case e of
-  EVar s name -> if name == "b.parMap" then [name, interface-global "data/array.array-from-list", interface-global "data/array.array-to-list"] else [name]
+  EVar s name -> if name == "b.parMap" then [name, interface-global "data/array.from-list", interface-global "data/array.to-list"] else [name]
   EClosedMutationQuote sp owner original operand -> expr-references operand
   -- The resolver keeps the bare predicate name only inside kernel decide.
   -- Elaborating that test needs the checked list constructors in scope.
@@ -573,8 +578,8 @@ expr-references e = case e of
   ETuple s args -> expr-references args
   EMap s args -> [global-data-core-nil, global-data-core-cons, interface-global "data/from-map.FromMap.from-map"] <> expr-references args
   ERange s args -> global-data-fromlist-fromlist-from-list : ((interface-global (case args of
-    EArg a lo (EArg b hi (EArgsEnd end)) -> "data/enum.enum-from-to"
-    other -> "data/enum.enum-from-then-to")) : (expr-references args))
+    EArg a lo (EArg b hi (EArgsEnd end)) -> "data/enum.from-to"
+    other -> "data/enum.from-then-to")) : (expr-references args))
   EList s args -> [global-data-core-nil, global-data-core-cons, global-data-fromlist-fromlist-from-list] <> expr-references args
   ESupplied s f a -> expr-references f <> expr-references a
   EApp s (EApp _ (EVar _ "#try-catch") body) arms -> [interface-global "effect/throw.try-result", interface-global "effect/throw.Trace", interface-global "effect/throw.caught-cause", global-data-core-ok, global-data-core-err] <> expr-references body <> expr-references arms
@@ -620,13 +625,13 @@ expr-references e = case e of
   EAlt s pat rhs rest -> pat-references pat <> expr-references rhs <> expr-references rest
   other -> []
 
-clause-references: List (List Pat, Expr) -> List String
+clause-references: list/List (list/List Pat, Expr) -> list/List String
 clause-references clauses = concat-map (\clause -> case clause of (ps, body) -> patterns-references ps <> expr-references body) clauses
 
-defined-instance-method: String -> List Decl -> Bool
+defined-instance-method: String -> list/List Decl -> Bool
 defined-instance-method name members = any (\member -> case member of DFun sp m clauses -> name == m; other -> False) members
 
-default-method-references: List Decl -> Json -> List String
+default-method-references: list/List Decl -> Json -> list/List String
 default-method-references members methods = case methods of
   JArr method rest ->
     let more = default-method-references members rest in
@@ -639,65 +644,65 @@ default-method-references members methods = case methods of
   other -> []
 
 data ImportedClasses = {
-  class-rows: List (String, Json),
+  class-rows: list/List (String, Json),
   indexed: HashMap String Json,
-  methods: HashMap String (Option (List (String, Nat, TypeExpr))),
+  methods: HashMap String (Option (list/List (String, Nat, TypeExpr))),
 
 }
 -- Keep document order for checks that visit all rows, and keep the first
 -- row for lookups, including when a class is re-exported.
-imported-classes: List Decl -> ImportedClasses
+imported-classes: list/List Decl -> ImportedClasses
 imported-classes ds = let newest = collect-class-rows ds [] in
-  ImportedClasses (reverse newest) (index-class-rows newest hash-map-empty) hash-map-empty
+  ImportedClasses (reverse newest) (index-class-rows newest empty) empty
 
-collect-class-rows: List Decl -> List (String, Json) -> List (String, Json)
+collect-class-rows: list/List Decl -> list/List (String, Json) -> list/List (String, Json)
 collect-class-rows ds found = case ds of
   [] -> found
   (DInterface s name hash metadata) : rest ->
     collect-class-rows rest (append-class-rows (field "signatures" (field "exports" metadata)) found)
   other : rest -> collect-class-rows rest found
 
-append-class-rows: Json -> List (String, Json) -> List (String, Json)
+append-class-rows: Json -> list/List (String, Json) -> list/List (String, Json)
 append-class-rows rows found = case rows of
   JArr row rest -> case field "identity" row of
     JStr identity -> append-class-rows rest ((interface-global identity, row) : found)
     other -> append-class-rows rest found
   other -> found
 
-index-class-rows: List (String, Json) -> HashMap String Json -> HashMap String Json
+index-class-rows: list/List (String, Json) -> HashMap String Json -> HashMap String Json
 index-class-rows rows indexed = case rows of
   [] -> indexed
-  (native, row) : rest -> index-class-rows rest (hash-map-insert native row indexed)
+  (native, row) : rest -> index-class-rows rest (hash-map/insert native row indexed)
 
 imported-class-row: String -> ImportedClasses -> Option Json
-imported-class-row name (ImportedClasses ordered indexed methods) = hash-map-lookup name indexed
+imported-class-row name (ImportedClasses ordered indexed methods) = hash-map/lookup name indexed
 
 -- Qualification depends on the defining row. Elaboration still needs
 -- the live kind environment, which can change at each source edit.
 prepare-imported-class-methods: ImportedClasses -> ImportedClasses
 prepare-imported-class-methods (ImportedClasses ordered indexed methods) =
-  ImportedClasses ordered indexed (prepare-class-method-rows ordered hash-map-empty)
+  ImportedClasses ordered indexed (prepare-class-method-rows ordered empty)
 
-imported-class-methods: String -> ImportedClasses -> Option (List (String, Nat, TypeExpr))
-imported-class-methods owner (ImportedClasses ordered indexed methods) = case hash-map-lookup owner methods of
+imported-class-methods: String -> ImportedClasses -> Option (list/List (String, Nat, TypeExpr))
+imported-class-methods owner (ImportedClasses ordered indexed methods) = case hash-map/lookup owner methods of
   Some prepared -> prepared
   None -> None
 
-prepare-class-method-rows: List (String, Json) -> HashMap String (Option (List (String, Nat, TypeExpr))) -> HashMap String (Option (List (String, Nat, TypeExpr)))
+prepare-class-method-rows: list/List (String, Json) -> HashMap String (Option (list/List (String, Nat, TypeExpr))) -> HashMap String (Option (list/List (String, Nat, TypeExpr)))
 prepare-class-method-rows rows prepared = case rows of
   [] -> prepared
-  (owner, row) : rest -> case hash-map-lookup owner prepared of
+  (owner, row) : rest -> case hash-map/lookup owner prepared of
     Some prior -> prepare-class-method-rows rest prepared
-    None -> prepare-class-method-rows rest (hash-map-insert owner (read-class-methods (field "methods" row)) prepared)
+    None -> prepare-class-method-rows rest (hash-map/insert owner (read-class-methods (field "methods" row)) prepared)
 
-read-class-methods: Json -> Option (List (String, Nat, TypeExpr))
+read-class-methods: Json -> Option (list/List (String, Nat, TypeExpr))
 read-class-methods rows = case rows of
   JArr row rest -> case (field "name" row, field "slot" row, resolved-text row) of
     (JStr name, JNum slot, Some text) | slot >= 0 ->
-      (case parse-scheme "resolved-interface" (string-to-bytes text) of
+      (case parse-scheme "resolved-interface" (to-bytes text) of
         Parsed ty [] -> (case qualify-resolved row ty of
           (qualified, []) -> (case read-class-methods rest of
-            Some methods -> Some ((name, nat-from-int slot, qualified) : methods)
+            Some methods -> Some ((name, from-int slot, qualified) : methods)
             None -> None)
           errors -> None)
         other -> None)
@@ -713,21 +718,21 @@ instance-class-name ty = case ty of
   TUsing sp requirements body -> instance-class-name body
   other -> None
 
-imported-law-references: Json -> List String
+imported-law-references: Json -> list/List String
 imported-law-references laws = case laws of
   JArr row rest -> (case portable-law-syntax zero (\identity -> Some identity) (field "syntax" row) of
     Some syntax -> law-references syntax
     None -> []) <> imported-law-references rest
   other -> []
 
-method-nominal-references: Json -> List String
+method-nominal-references: Json -> list/List String
 method-nominal-references nominals = case nominals of
   JArr row rest -> (case field "identity" row of
     JStr identity -> [interface-global identity]
     other -> []) <> method-nominal-references rest
   other -> []
 
-imported-method-nominal-references: Json -> List String
+imported-method-nominal-references: Json -> list/List String
 imported-method-nominal-references methods = case methods of
   JArr row rest -> method-nominal-references (field "nominals" (field "resolved" row))
     <> imported-method-nominal-references rest
@@ -736,20 +741,20 @@ imported-method-nominal-references methods = case methods of
 -- The source instance needs bindings for its class laws, method
 -- signature nominals, and omitted default methods. Loading an unrelated
 -- interface has no runtime demand.
-imported-class-references: List Decl -> List String
+imported-class-references: list/List Decl -> list/List String
 imported-class-references ds = seek-instance ds ds
 
-seek-instance: List Decl -> List Decl -> List String
+seek-instance: list/List Decl -> list/List Decl -> list/List String
 seek-instance all ds = case ds of
   [] -> []
   (DInstance sp flag name params head members) : rest -> class-references (imported-classes all) ds
   other : rest -> seek-instance all rest
 
-class-method-scheme-references: Json -> List String
+class-method-scheme-references: Json -> list/List String
 class-method-scheme-references rows = case rows of
   JArr row rest ->
     let refs = case resolved-text row of
-          Some text -> case parse-scheme "class-method-ref" (string-to-bytes text) of
+          Some text -> case parse-scheme "class-method-ref" (to-bytes text) of
             Parsed ty [] -> case qualify-resolved row ty of
               (qualified, _) -> type-references qualified
             other -> []
@@ -757,7 +762,7 @@ class-method-scheme-references rows = case rows of
     refs <> class-method-scheme-references rest
   other -> []
 
-class-references: ImportedClasses -> List Decl -> List String
+class-references: ImportedClasses -> list/List Decl -> list/List String
 class-references classes ds = case ds of
   [] -> []
   (DInstance sp flag name params head members) : rest ->
@@ -770,16 +775,16 @@ class-references classes ds = case ds of
       None -> []) <> class-references classes rest
   other : rest -> class-references classes rest
 
-ctor-references: List (String, TypeExpr) -> List String
+ctor-references: list/List (String, TypeExpr) -> list/List String
 ctor-references ctors = concat-map (\ctor -> case ctor of (name, ty) -> type-references ty) ctors
 
-param-references: List TypeParam -> List String
+param-references: list/List TypeParam -> list/List String
 param-references params = concat-map (\p -> case (p: TypeParam).kind of None -> []; Some ty -> type-references ty) params
 
 -- Keep the recursive list frame small. Putting this declaration match
 -- inside the traversal reserves every branch's native slots for every
 -- declaration still on the stack while collecting the following ones.
-law-references: LawSyntax -> List String
+law-references: LawSyntax -> list/List String
 law-references syntax = case syntax of
   LawForall parameters rest -> param-references parameters <> law-references rest
   LawUsing bounds rest -> type-references bounds <> law-references rest
@@ -787,7 +792,7 @@ law-references syntax = case syntax of
   LawEquation left right -> expr-references left <> expr-references right
   LawProposition ty -> type-references ty
 
-rewrite-proof-references: RewriteJustification -> List String
+rewrite-proof-references: RewriteJustification -> list/List String
 rewrite-proof-references evidence = case evidence of
   RewriteTerm (EVar sp word) ->
     if word == "verify" || word == "verify-lrat" || word == "verify-compiled-lrat" then []
@@ -796,7 +801,7 @@ rewrite-proof-references evidence = case evidence of
   RewriteLaw at owner member args -> owner : (expr-references (expr-spine at args))
 
 #[diverges]
-declaration-reference: Decl -> List String
+declaration-reference: Decl -> list/List String
 declaration-reference d = case d of
   DProof sp body -> declaration-reference body
   DSpec sp body -> declaration-reference body
@@ -855,11 +860,11 @@ declaration-reference d = case d of
   DHotpatch s hspec -> []
   other -> []
 
-type-family-eq-references: List TypeFamilyEq -> List String
+type-family-eq-references: list/List TypeFamilyEq -> list/List String
 type-family-eq-references eqs = concat-map (\eq -> case eq of
   TypeFamilyEq s head args rhs -> type-references args <> type-references rhs) eqs
 
-contract-clause-references: List ContractClause -> List String
+contract-clause-references: list/List ContractClause -> list/List String
 contract-clause-references clauses = concat-map (\first -> case first of
   ContractFormula s op body -> expr-references body
   ContractLeadsTo s op lhs rhs -> expr-references lhs <> expr-references rhs
@@ -868,20 +873,20 @@ contract-clause-references clauses = concat-map (\first -> case first of
   ContractAssumed s text -> []
   ContractAssumeFair s strong actions -> actions) clauses
 
-prim-justification-references: RewriteJustification -> List String
+prim-justification-references: RewriteJustification -> list/List String
 prim-justification-references evidence = case evidence of
   RewriteTerm (EVar sp word) ->
     if word == "verify" || word == "verify-lrat" || word == "verify-compiled-lrat" then []
     else rewrite-proof-references evidence
   other -> rewrite-proof-references evidence
 
-prim-body-references: List PrimBody -> List String
+prim-body-references: list/List PrimBody -> list/List String
 prim-body-references bodies = concat-map (\body -> case body of
   PrimBody sp family fragment unverified condition selected justification uses immediates ->
     ctor-references uses <> (case justification of Some evidence -> prim-justification-references evidence; None -> [])) bodies
 
 #[diverges]
-declaration-references: List Decl -> List String
+declaration-references: list/List Decl -> list/List String
 declaration-references ds = case ds of
   [] -> []
   d : rest -> declaration-reference d <> declaration-references rest

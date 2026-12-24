@@ -30,14 +30,16 @@
 -- Refusal texts are the seed's, verbatim, because a reader comparing the
 -- two compilers should see the same sentence for the same mistake.
 
+import data/list as list
+import data/bool as bool
 import cinch/ast
-import text/lex (span-start, span-end, span-line, span-col)
+import text/lex (span-start, span-end, span-col)
 import text/lex/token (Span)
 import cinch/host (host-triple, host-os, host-arch, host-libc)
 import data/char (is-ascii-digit)
 import data/list (reverse, elem, filter, find-map, all, any)
 import data/option (Option, None, Some)
-import data/string (pack, unpack, string-concat, string-concat-all, string-join)
+import data/string (pack, unpack, concat, concat-all, join)
 import effect/sequencing (ResultSequencing)
 import relation/eq (Eq)
 import text/show (Show, show, nat-to-string)
@@ -68,8 +70,8 @@ data TargetProfile = {
   word-size: Nat,
   endian: String,
   portable: Bool,
-  required: List String,
-  features: List String,
+  required: list/List String,
+  features: list/List String,
   prim-verify: String,
   jpl: Bool,
   proof-cache: Option String,
@@ -110,7 +112,7 @@ valid-prim-verify-mode mode = case mode of
   "off" -> True
   _ -> False
 
-profile-capabilities: TargetProfile -> List String
+profile-capabilities: TargetProfile -> list/List String
 profile-capabilities profile = let required = profile.required in
   required <> foldr (\feature rest -> if elem feature required then rest else feature : rest) [] (profile.features)
 
@@ -122,16 +124,16 @@ selection-arch p = if p.portable then "portable" else p.arch
 selectable-profile: (Option String, Bool) -> Result String TargetProfile
 selectable-profile options = case options of (wanted, portable) -> requested-profile (wanted, portable, [])
 
-requested-profile: (Option String, Bool, List String) -> Result String TargetProfile
+requested-profile: (Option String, Bool, list/List String) -> Result String TargetProfile
 requested-profile options = case options of
   (wanted, portable, required) -> configured-profile (wanted, portable, required, None)
 
-configured-profile: (seq: ResultSequencing String) => (Option String, Bool, List String, Option (List String)) -> Result String TargetProfile
+configured-profile: (seq: ResultSequencing String) => (Option String, Bool, list/List String, Option (list/List String)) -> Result String TargetProfile
 configured-profile (wanted, portable, required, features) = do
   profile <- target-profile wanted
   Ok (configure-platform profile portable required features)
 
-configure-platform: TargetProfile -> Bool -> List String -> Option (List String) -> TargetProfile
+configure-platform: TargetProfile -> Bool -> list/List String -> Option (list/List String) -> TargetProfile
 configure-platform profile portable required features = case profile of
   TargetProfile name triple os arch libc bits endian flag prior defaults pv jpl pc ro dt ->
     let chosen = case features of None -> defaults; Some explicit -> reverse explicit in
@@ -140,7 +142,7 @@ configure-platform profile portable required features = case profile of
 
 -- LLVM layouts for the triples accepted by profile-of-triple.
 target-ir-header: TargetProfile -> String
-target-ir-header profile = string-concat-all ["target triple = \"", profile.triple, "\"\ntarget datalayout = \"", target-layout (profile.arch) (profile.os), "\"\n"]
+target-ir-header profile = concat-all ["target triple = \"", profile.triple, "\"\ntarget datalayout = \"", target-layout (profile.arch) (profile.os), "\"\n"]
 target-layout: String -> String -> String
 target-layout arch system = case arch of
   "wasm32" -> "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
@@ -179,7 +181,7 @@ target-layout arch system = case arch of
 -- `emit-ir` work for every one of them on any host; `build` additionally
 -- needs the target's runtime archive and a linker that produces the
 -- target's objects; `run` executes only a program built for the host.
-supported-targets: List String
+supported-targets: list/List String
 supported-targets =
   ["aarch64-apple-darwin", "x86_64-apple-darwin",
   "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
@@ -250,9 +252,9 @@ triple-components triple =
 
 -- The refusal an unrecognised triple gets, naming the whole supported set.
 unsupported-target: String -> String
-unsupported-target triple = string-concat-all
+unsupported-target triple = concat-all
   ["unknown target `", triple, "`: cross compilation supports exactly these triples: ",
-  string-join supported-targets ", "]
+  join supported-targets ", "]
 
 -- | Word size in bits implied by a target architecture name.
 arch-word-size: String -> Nat
@@ -330,7 +332,7 @@ data WhenAtom = {
 }
 instance Eq_WhenAtom: Eq WhenAtom
   (==) a b = a.negated == b.negated && a.kind == b.kind && a.value == b.value
-  (/=) a b = not (a == b)
+  (/=) a b = bool/not (a == b)
 
 instance Show_WhenAtom: Show WhenAtom
   show a = atom-render a
@@ -361,13 +363,13 @@ lower-negated: (seq: ResultSequencing String) => Expr -> Result String WhenAtom
 lower-negated inner = do
   atom <- lower-atom inner
   if atom.negated then
-    Err (string-concat-all
+    Err (concat-all
       ["a `when` clause is negated once: `not (", atom-render-of atom.kind atom.value,
       ")` is the clause itself (", when-vocabulary, ")"])
     else Ok (WhenAtom True atom.kind atom.value)
 
 atom-render-of: String -> String -> String
-atom-render-of kind value = string-concat kind (string-concat " " value)
+atom-render-of kind value = concat kind (concat " " value)
 
 -- One clause, read off its surface term: `<atom> <name>`, or
 -- `not (<atom>)` for the negation.
@@ -396,7 +398,7 @@ atom-of kind value =
     "endian" -> case value of
       "little" -> Ok (WhenAtom False kind value)
       "big" -> Ok (WhenAtom False kind value)
-      _ -> Err (string-concat-all
+      _ -> Err (concat-all
         ["an `endian` atom is `little` or `big`, and `", value,
         "` is neither (primitive operations and inline target IR specification section 13)"])
     "word-size" ->
@@ -412,22 +414,22 @@ string-is-digits value = case unpack value of
 -- The atom as written, without its negation.
 atom-render: WhenAtom -> String
 atom-render atom =
-  if atom.negated then string-concat-all ["not (", atom-render-of atom.kind atom.value, ")"]
+  if atom.negated then concat-all ["not (", atom-render-of atom.kind atom.value, ")"]
   else atom-render-of atom.kind atom.value
 
 -- The target profile's value for this atom's component, spelled for an
 -- error's account of why the atom failed.
 atom-actual: WhenAtom -> TargetProfile -> String
 atom-actual atom profile = case atom.kind of
-  "arch" -> string-concat-all ["the target's arch is `", selection-arch profile, "`"]
-  "os" -> string-concat-all ["the target's os is `", profile.os, "`"]
-  "libc" -> string-concat-all ["the target links `", profile.libc, "`"]
-  "endian" -> string-concat-all ["the target's endian is `", profile.endian, "`"]
-  "word-size" -> string-concat-all ["the target's word size is ", nat-to-string profile.word-size, " bits"]
-  "target" -> string-concat-all ["the target's triple is `", profile.triple, "`"]
+  "arch" -> concat-all ["the target's arch is `", selection-arch profile, "`"]
+  "os" -> concat-all ["the target's os is `", profile.os, "`"]
+  "libc" -> concat-all ["the target links `", profile.libc, "`"]
+  "endian" -> concat-all ["the target's endian is `", profile.endian, "`"]
+  "word-size" -> concat-all ["the target's word size is ", nat-to-string profile.word-size, " bits"]
+  "target" -> concat-all ["the target's triple is `", profile.triple, "`"]
   _ -> case profile-capabilities profile of
     [] -> "the target profile carries no capability evidence"
-    caps -> string-concat "the target profile carries " (string-join caps ", ")
+    caps -> concat "the target profile carries " (join caps ", ")
 
 -- Does the atom name what the target profile is?
 atom-holds: WhenAtom -> TargetProfile -> Bool
@@ -447,7 +449,7 @@ atom-holds atom profile =
 atom-unmet: WhenAtom -> TargetProfile -> Option String
 atom-unmet atom profile =
   if atom-holds atom profile then None
-  else Some (string-concat-all ["`", atom-render atom, "` fails: ", atom-actual atom profile])
+  else Some (concat-all ["`", atom-render atom, "` fails: ", atom-actual atom profile])
 
 -- Do these two atoms read the same component of the profile?
 same-component: String -> String -> Bool
@@ -470,19 +472,19 @@ same-component kind other =
 atoms-contradict: WhenAtom -> WhenAtom -> Bool
 atoms-contradict a b = case (a, b) of
   (WhenAtom negated-a kind-a value-a, WhenAtom negated-b kind-b value-b) ->
-    if not (same-component kind-a kind-b) then False
+    if bool/not (same-component kind-a kind-b) then False
     else if kind-a == "Available" then
       -- A capability's component has no single value, so only its own
       -- negation contradicts it.
       negated-a /= negated-b
     else if value-a == value-b then negated-a /= negated-b
-    else not negated-a && not negated-b
+    else bool/not negated-a && bool/not negated-b
 
 -- --------------------------------------------------------------- conditions
 
 -- A `when` condition: the conjunction of its clauses. An empty condition
 -- holds everywhere, which is the unconditional import or declaration.
-condition-atoms: (seq: ResultSequencing String) => List Expr -> Result String (List WhenAtom)
+condition-atoms: (seq: ResultSequencing String) => list/List Expr -> Result String (list/List WhenAtom)
 condition-atoms clauses = case clauses of
   [] -> Ok []
   first : rest -> do
@@ -491,17 +493,17 @@ condition-atoms clauses = case clauses of
     Ok (atom : atoms)
 
 -- Does every atom hold in the target profile?
-condition-holds: (seq: ResultSequencing String) => List Expr -> TargetProfile -> Result String Bool
+condition-holds: (seq: ResultSequencing String) => list/List Expr -> TargetProfile -> Result String Bool
 condition-holds clauses profile = do
   atoms <- condition-atoms clauses
   Ok (atoms-hold atoms profile)
 
-atoms-hold: List WhenAtom -> TargetProfile -> Bool
+atoms-hold: list/List WhenAtom -> TargetProfile -> Bool
 atoms-hold atoms profile = all (\atom -> atom-holds atom profile) atoms
 
 -- The condition as written, its clauses joined as the conjunction they
 -- are: `os darwin and arch aarch64`.
-condition-render: (seq: ResultSequencing String) => List Expr -> Result String String
+condition-render: (seq: ResultSequencing String) => list/List Expr -> Result String String
 condition-render clauses = do
   atoms <- condition-atoms clauses
   Ok (render-atoms atoms)
@@ -509,7 +511,7 @@ condition-render clauses = do
 -- Canonical per-architecture ISA capability registry (1:1 parity with
 -- seed/src/isa.rs and seed/runtime/src/cpu_features.rs). Each architecture
 -- owns its own contiguous bitspace starting at bit 0 (mask = 1, 2, 4, ...).
-aarch64-isa-table: List (String, String)
+aarch64-isa-table: list/List (String, String)
 aarch64-isa-table =
   [ ("ArmAes", "+aes"), ("ArmPmull", "+aes"), ("ArmCrc32", "+crc"), ("ArmSha2", "+sha2"),
     ("ArmSha3", "+sha3"), ("ArmDotProd", "+dotprod"), ("ArmI8mm", "+i8mm"), ("ArmSve", "+sve"),
@@ -525,7 +527,7 @@ aarch64-isa-table =
     ("ArmSmeI16i64", "+sme-i16i64"), ("ArmSmeF64f64", "+sme-f64f64"), ("ArmSme2p1", "+sme2p1"),
     ("ArmSve2p1", "+sve2p1") ]
 
-amd64-isa-table: List (String, String)
+amd64-isa-table: list/List (String, String)
 amd64-isa-table =
   [ ("Sse3", "+sse3"), ("Ssse3", "+ssse3"), ("Sse41", "+sse4.1"), ("Sse42", "+sse4.2"),
     ("Popcnt", "+popcnt"), ("AesNi", "+aes"), ("Clmul", "+pclmul"), ("Avx", "+avx"),
@@ -542,7 +544,7 @@ amd64-isa-table =
     ("Sm3Ni", "+sm3"), ("Sm4Ni", "+sm4"), ("AmxTile", "+amx-tile"), ("AmxInt8", "+amx-int8"),
     ("AmxBf16", "+amx-bf16"), ("Avx10_1", "+avx10.1") ]
 
-isa-table-for-arch: String -> List (String, String)
+isa-table-for-arch: String -> list/List (String, String)
 isa-table-for-arch arch =
   if arch == "aarch64" || arch == "arm64" then aarch64-isa-table
   else if arch == "x86_64" || arch == "amd64" then amd64-isa-table
@@ -551,12 +553,12 @@ isa-table-for-arch arch =
 isa-short-name: String -> String
 isa-short-name name = isa-short-loop (unpack name) []
 
-isa-short-loop: List Char -> List Char -> String
+isa-short-loop: list/List Char -> list/List Char -> String
 isa-short-loop cs acc = case cs of
   [] -> pack (reverse acc)
   c : rest -> if c == '.' then isa-short-loop rest [] else isa-short-loop rest (c : acc)
 
-isa-lookup-bit: String -> List (String, String) -> Nat -> Nat
+isa-lookup-bit: String -> list/List (String, String) -> Nat -> Nat
 isa-lookup-bit name entries bit = case entries of
   [] -> 0
   (cap, _) : rest ->
@@ -573,10 +575,10 @@ isa-bit-set mask bit = bit /= 0 && ((mask / bit) % 2) == 1
 isa-or-bit: Nat -> Nat -> Nat
 isa-or-bit mask bit = if bit == 0 || isa-bit-set mask bit then mask else mask + bit
 
-isa-add-feat: String -> List String -> List String
+isa-add-feat: String -> list/List String -> list/List String
 isa-add-feat feat acc = if elem feat acc then acc else acc <> [feat]
 
-isa-collect-features: Nat -> List (String, String) -> Nat -> List String -> List String
+isa-collect-features: Nat -> list/List (String, String) -> Nat -> list/List String -> list/List String
 isa-collect-features mask entries bit acc = case entries of
   [] -> acc
   (_, feat) : rest ->
@@ -586,9 +588,9 @@ isa-collect-features mask entries bit acc = case entries of
 isa-llvm-features: String -> Nat -> String
 isa-llvm-features arch mask =
   if mask == 0 then ""
-  else string-join (isa-collect-features mask (isa-table-for-arch arch) 1 []) ","
+  else join (isa-collect-features mask (isa-table-for-arch arch) 1 []) ","
 
-atoms-runtime-isa-loop: List WhenAtom -> TargetProfile -> Nat -> Option Nat
+atoms-runtime-isa-loop: list/List WhenAtom -> TargetProfile -> Nat -> Option Nat
 atoms-runtime-isa-loop atoms profile acc = case atoms of
   [] -> if acc == 0 then None else Some acc
   atom : rest ->
@@ -599,73 +601,73 @@ atoms-runtime-isa-loop atoms profile acc = case atoms of
       if bit == 0 then None else atoms-runtime-isa-loop rest profile (isa-or-bit acc bit)
     else None
 
-condition-runtime-isa: List Expr -> TargetProfile -> Result String (Option Nat)
+condition-runtime-isa: list/List Expr -> TargetProfile -> Result String (Option Nat)
 condition-runtime-isa clauses profile =
   if profile.portable || profile.arch == "wasm32" || profile.arch == "wasm64" then Ok None
   else case condition-atoms clauses of
     Err message -> Err message
     Ok atoms -> Ok (atoms-runtime-isa-loop atoms profile 0)
 
-atoms-static-isa-loop: List WhenAtom -> TargetProfile -> Nat -> Nat
+atoms-static-isa-loop: list/List WhenAtom -> TargetProfile -> Nat -> Nat
 atoms-static-isa-loop atoms profile acc = case atoms of
   [] -> acc
   atom : rest ->
-    if not (atom.negated) && atom.kind == "Available" then
+    if bool/not (atom.negated) && atom.kind == "Available" then
       atoms-static-isa-loop rest profile (isa-or-bit acc (isa-capability-bit (profile.arch) (atom.value)))
     else atoms-static-isa-loop rest profile acc
 
-condition-static-isa: List Expr -> TargetProfile -> Result String Nat
+condition-static-isa: list/List Expr -> TargetProfile -> Result String Nat
 condition-static-isa clauses profile = case condition-atoms clauses of
   Err message -> Err message
   Ok atoms -> Ok (atoms-static-isa-loop atoms profile 0)
 
-render-atoms: List WhenAtom -> String
+render-atoms: list/List WhenAtom -> String
 render-atoms atoms = case atoms of
   [] -> ""
   [first] -> atom-render first
-  first : rest -> string-concat (atom-render first) (string-concat " and " (render-atoms rest))
+  first : rest -> concat (atom-render first) (concat " and " (render-atoms rest))
 
 -- The condition as an error names it: the clauses, or `no `when` clause`
 -- for the unconditional case.
-condition-describe: (seq: ResultSequencing String) => List Expr -> Result String String
+condition-describe: (seq: ResultSequencing String) => list/List Expr -> Result String String
 condition-describe clauses = do
   atoms <- condition-atoms clauses
   case atoms of
     [] -> Ok "no `when` clause"
-    other -> Ok (string-concat-all ["`", render-atoms other, "`"])
+    other -> Ok (concat-all ["`", render-atoms other, "`"])
 
 -- Can one target profile satisfy both conditions? The disjointness rule
 -- for a name two declarations define (modules specification section 11):
 -- `None` when some atom of one contradicts some atom of the other,
 -- otherwise the reason that leaves them both possible.
-overlap-reason: (seq: ResultSequencing String) => List Expr -> List Expr -> Result String (Option String)
+overlap-reason: (seq: ResultSequencing String) => list/List Expr -> list/List Expr -> Result String (Option String)
 overlap-reason clauses other = do
   atoms <- condition-atoms clauses
   others <- condition-atoms other
   if atoms-disjoint atoms others then Ok None
     else Ok (Some (overlap-account atoms others))
 
-atoms-disjoint: List WhenAtom -> List WhenAtom -> Bool
+atoms-disjoint: list/List WhenAtom -> list/List WhenAtom -> Bool
 atoms-disjoint atoms others = any (\atom -> any (atoms-contradict atom) others) atoms
 
 -- The reason two conditions overlap, naming the atom that holds under
 -- both when one does, and the absence of a contradicting atom when none
 -- does.
-overlap-account: List WhenAtom -> List WhenAtom -> String
+overlap-account: list/List WhenAtom -> list/List WhenAtom -> String
 overlap-account atoms others = case atoms of
   [] -> "one of them is unconditional, so it holds on every target"
   first : rest -> case others of
     [] -> "one of them is unconditional, so it holds on every target"
     other -> case shared-atom atoms others of
-      Some rendered -> string-concat-all ["the atom `", rendered, "` holds under both"]
+      Some rendered -> concat-all ["the atom `", rendered, "` holds under both"]
       None -> "no atom of one contradicts an atom of the other, so a target can satisfy both"
 
 -- The first atom of one condition that also appears in the other, which
 -- is the atom the refusal quotes as holding under both.
-shared-atom: List WhenAtom -> List WhenAtom -> Option String
+shared-atom: list/List WhenAtom -> list/List WhenAtom -> Option String
 shared-atom atoms others = find-map (\atom -> matching-atom atom others) atoms
 
-matching-atom: WhenAtom -> List WhenAtom -> Option String
+matching-atom: WhenAtom -> list/List WhenAtom -> Option String
 matching-atom atom others = case atom of
   WhenAtom negated kind value -> case others of
     [] -> None
@@ -699,7 +701,7 @@ definition-name d = case d of
 
 -- The module names an import contributes, which is what an export that
 -- names it has to stop naming once the import is gone.
-dropped-names: Decl -> List String
+dropped-names: Decl -> list/List String
 dropped-names d = case d of
   DImport s path mods alias members hidden args -> case alias of
     Some name -> path : ([name])
@@ -708,12 +710,12 @@ dropped-names d = case d of
 
 -- The declarations under a `when` wrapper, with the clauses that select
 -- them accumulated outermost first.
-collect-conditions: List Decl -> List Expr -> List (String, List Expr) -> List (String, List Expr)
+collect-conditions: list/List Decl -> list/List Expr -> list/List (String, list/List Expr) -> list/List (String, list/List Expr)
 collect-conditions decls clauses found = case decls of
   [] -> found
   first : rest -> collect-conditions rest clauses (collect-condition first clauses found)
 
-collect-condition: Decl -> List Expr -> List (String, List Expr) -> List (String, List Expr)
+collect-condition: Decl -> list/List Expr -> list/List (String, list/List Expr) -> list/List (String, list/List Expr)
 collect-condition decl clauses found = case decl of
   DConditional _ when inner -> collect-condition inner (clauses <> when) found
   other -> case definition-name other of
@@ -731,7 +733,7 @@ check-definition-disjointness m = case collect-groups (collect-conditions (modul
   Ok groups -> check-groups groups
 
 -- One entry per distinct (name, condition) pair, in source order.
-collect-groups: List (String, List Expr) -> List (String, String, List Expr) -> Result String (List (String, String, List Expr))
+collect-groups: list/List (String, list/List Expr) -> list/List (String, String, list/List Expr) -> Result String (list/List (String, String, list/List Expr))
 collect-groups found acc = case found of
   [] -> Ok (reverse acc)
   (name, clauses) : rest -> case condition-render clauses of
@@ -740,21 +742,21 @@ collect-groups found acc = case found of
       then collect-groups rest acc
       else collect-groups rest ((name, rendered, clauses) : acc)
 
-group-present: String -> String -> List (String, String, List Expr) -> Bool
+group-present: String -> String -> list/List (String, String, list/List Expr) -> Bool
 group-present name rendered groups = case groups of
   [] -> False
   (other-name, other-rendered, clauses) : rest ->
     (name == other-name && rendered == other-rendered)
       || group-present name rendered rest
 
-check-groups: List (String, String, List Expr) -> Result String Unit
+check-groups: list/List (String, String, list/List Expr) -> Result String Unit
 check-groups groups = case groups of
   [] -> Ok ()
   (name, rendered, clauses) : rest -> case check-against name clauses rest of
     Err message -> Err message
     Ok found -> check-groups rest
 
-check-against: String -> List Expr -> List (String, String, List Expr) -> Result String Unit
+check-against: String -> list/List Expr -> list/List (String, String, list/List Expr) -> Result String Unit
 check-against name clauses groups = case groups of
   [] -> Ok ()
   (other-name, other-rendered, other-clauses) : rest ->
@@ -763,7 +765,7 @@ check-against name clauses groups = case groups of
       Err message -> Err message
       Ok None -> check-against name clauses rest
       Ok (Some why) -> case (condition-describe clauses, condition-describe other-clauses) of
-        (Ok left, Ok right) -> Err (string-concat-all
+        (Ok left, Ok right) -> Err (concat-all
           ["two definitions of `", name, "` can apply to one target profile: ",
           left, " and ", right, " overlap, because ", why,
           ". A name may be defined twice only when no target profile satisfies both conditions, so that exactly one definition applies per target (modules specification section 11)"])
@@ -779,7 +781,7 @@ target-view profile m = choose-view profile m (module-decls m) False
 
 -- A conditional definition needs overlap and export checks. An ordinary
 -- module with guarded prim bodies only needs to select against the target.
-choose-view: TargetProfile -> Module -> List Decl -> Bool -> Result String Module
+choose-view: TargetProfile -> Module -> list/List Decl -> Bool -> Result String Module
 choose-view profile m decls has-guarded-prim = case decls of
   [] -> if has-guarded-prim then apply-view profile m [] else Ok m
   first : rest -> case first of
@@ -787,28 +789,28 @@ choose-view profile m decls has-guarded-prim = case decls of
     DPrim sp name ty spec-opt bodies -> choose-view profile m rest (has-guarded-prim || guarded-bodies bodies)
     other -> choose-view profile m rest has-guarded-prim
 
-guarded-bodies: List PrimBody -> Bool
+guarded-bodies: list/List PrimBody -> Bool
 guarded-bodies bodies = case bodies of
   [] -> False
   (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
     case when of [] -> guarded-bodies rest; clause : remaining -> True
 
-primitive-target: String -> List Expr -> TargetProfile -> Result String PrimTarget
+primitive-target: String -> list/List Expr -> TargetProfile -> Result String PrimTarget
 primitive-target family clauses profile = case condition-atoms clauses of
   Err message -> Err message
   Ok atoms -> (case failed-atoms atoms profile of
     [] -> Ok ApplicablePrimitive
-    reasons -> Ok (InapplicablePrimitive (string-concat-all ["the `", family, "` body's `when ", render-atoms atoms,
-      "` on ", profile.triple, ": ", string-join reasons ", "])))
+    reasons -> Ok (InapplicablePrimitive (concat-all ["the `", family, "` body's `when ", render-atoms atoms,
+      "` on ", profile.triple, ": ", join reasons ", "])))
 
-failed-atoms: List WhenAtom -> TargetProfile -> List String
+failed-atoms: list/List WhenAtom -> TargetProfile -> list/List String
 failed-atoms atoms profile = case atoms of
   [] -> []
   atom : rest -> case atom-unmet atom profile of
     None -> failed-atoms rest profile
     Some reason -> reason : (failed-atoms rest profile)
 
-select-bodies: TargetProfile -> List PrimBody -> List PrimBody -> Result String (List PrimBody)
+select-bodies: TargetProfile -> list/List PrimBody -> list/List PrimBody -> Result String (list/List PrimBody)
 select-bodies profile bodies acc = case bodies of
   [] -> Ok (reverse acc)
   (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
@@ -823,20 +825,20 @@ conditioned-view profile m = case check-definition-disjointness m of
     Err message -> Err message
     Ok dropped -> apply-view profile m dropped
 
-apply-view: TargetProfile -> Module -> List String -> Result String Module
+apply-view: TargetProfile -> Module -> list/List String -> Result String Module
 apply-view profile m dropped = case prune-decls profile dropped (module-decls m) [] of
   Err message -> Err message
   Ok kept -> Ok (Module (m.span) (m.name) (decl-spine (m.span) kept))
 
 -- The module names every false import would have contributed.
-dropped-modules: TargetProfile -> List Decl -> List String -> Result String (List String)
+dropped-modules: TargetProfile -> list/List Decl -> list/List String -> Result String (list/List String)
 dropped-modules profile decls acc = case decls of
   [] -> Ok acc
   first : rest -> case dropped-by-decl profile first acc of
     Err message -> Err message
     Ok next -> dropped-modules profile rest next
 
-dropped-by-decl: TargetProfile -> Decl -> List String -> Result String (List String)
+dropped-by-decl: TargetProfile -> Decl -> list/List String -> Result String (list/List String)
 dropped-by-decl profile decl acc = case decl of
   DConditional _ when inner -> case condition-holds when profile of
     Err message -> Err message
@@ -846,7 +848,7 @@ dropped-by-decl profile decl acc = case decl of
 
 -- The target's view of the declaration list, in source order, with every
 -- export that named a dropped module filtered out.
-prune-decls: TargetProfile -> List String -> List Decl -> List Decl -> Result String (List Decl)
+prune-decls: TargetProfile -> list/List String -> list/List Decl -> list/List Decl -> Result String (list/List Decl)
 prune-decls profile dropped decls acc = case decls of
   [] -> Ok (reverse acc)
   first : rest -> case prune-one profile dropped first of
@@ -854,7 +856,7 @@ prune-decls profile dropped decls acc = case decls of
     Ok None -> prune-decls profile dropped rest acc
     Ok (Some decl) -> prune-decls profile dropped rest (decl : acc)
 
-prune-one: TargetProfile -> List String -> Decl -> Result String (Option Decl)
+prune-one: TargetProfile -> list/List String -> Decl -> Result String (Option Decl)
 prune-one profile dropped d = case d of
   DConditional sp when inner -> case condition-holds when profile of
     Err message -> Err message
@@ -868,21 +870,21 @@ prune-one profile dropped d = case d of
 
 -- An export whose items all named a dropped module disappears entirely;
 -- one that still names something keeps only the surviving items.
-prune-export: List String -> Span -> String -> List ExportItem -> Option Decl
-prune-export dropped s text items = case filter (\item -> not (export-dropped dropped item)) items of
+prune-export: list/List String -> Span -> String -> list/List ExportItem -> Option Decl
+prune-export dropped s text items = case filter (\item -> bool/not (export-dropped dropped item)) items of
   [] -> None
   kept -> Some (DExport s text kept)
 
-export-dropped: List String -> ExportItem -> Bool
+export-dropped: list/List String -> ExportItem -> Bool
 export-dropped dropped item = case item of
   ExportModule sp name -> elem name dropped
   ExportName sp parts -> elem (export-qualifier parts) dropped
   ExportFull sp parts -> elem (export-qualifier parts) dropped
 
-export-qualifier: List String -> String
+export-qualifier: list/List String -> String
 export-qualifier parts = case reverse parts of
   [] -> ""
-  last : rest -> string-join (reverse rest) "."
+  last : rest -> join (reverse rest) "."
 
 -- The target's view of every module in a program.
 target-view-program: TargetProfile -> Program -> Result String Program
@@ -890,7 +892,7 @@ target-view-program profile program = case target-views profile (program.modules
   Err message -> Err message
   Ok modules -> Ok (Program (program.span) modules)
 
-target-views: TargetProfile -> List Module -> List Module -> Result String (List Module)
+target-views: TargetProfile -> list/List Module -> list/List Module -> Result String (list/List Module)
 target-views profile modules acc = case modules of
   [] -> Ok (reverse acc)
   first : rest -> case target-view profile first of

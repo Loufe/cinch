@@ -5,11 +5,16 @@
 -- critical flag), the other annotations in order, the lenient forms
 -- (separators, the basic date, a date with no time), and the error
 -- position accessor.
+import text/time/rfc9557 as rfc9557
+import data/time/offset as offset
+import data/time/zone as zone
+import data/bool as bool
+import data/string as string
 import data/list
 import data/machine
-import data/option
-import data/result
-import data/string
+import data/option hiding (map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, length, concat)
 import relation/eq
 import relation/ord
 import data/time/date (Date)
@@ -18,15 +23,20 @@ import data/time/time-of-day (TimeOfDay)
 import data/time/time-of-day as T
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
-import data/time/offset
-import data/time/zone
-import text/time/iso
-import text/time/rfc9557
+import data/time/offset (to-seconds)
+import data/time/zone (Unambiguous, name)
+import text/time/iso as iso
+import text/time/rfc9557 (
+  OffsetMismatch, TextNoOffset, TextZulu, TextNumeric, Annotation, annotation-key, annotation-value,
+  annotation-is-critical, ZonedText, parse-zoned-text, parse-zoned-text-lenient, zoned-text-date,
+  zoned-text-time, zoned-text-datetime, zoned-text-is-date-only, zoned-text-offset,
+  zoned-text-numeric-offset, zoned-text-is-zulu, zoned-text-zone-name, zoned-text-zone-offset,
+  zoned-text-fixed-zone, zoned-text-zone-is-critical, zoned-text-annotations)
 
 at: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> DateTime
 at y mo d h mi s ns = case D/date y mo d of
   None -> DT/min-datetime
-  Some day -> case T/time-of-day-checked h mi s ns of
+  Some day -> case T/checked h mi s ns of
     None -> DT/min-datetime
     Some t -> DT/datetime day t
 
@@ -43,13 +53,13 @@ reading-lenient s = case parse-zoned-text-lenient s of
 
 -- The offset as written: -1 none, -2 `Z`, otherwise 1000000 + seconds
 -- east; -9 on refusal.
-offset-code: Result Rfc9557Error ZonedText -> I64
+offset-code: Result rfc9557/Error ZonedText -> I64
 offset-code r = case r of
   Err _ -> -9
   Ok x -> case zoned-text-offset x of
-    ZonedTextNoOffset -> -1
-    ZonedTextZulu -> -2
-    ZonedTextNumeric o -> wrapping-add-i64 1000000 (offset-to-seconds o)
+    TextNoOffset -> -1
+    TextZulu -> -2
+    TextNumeric o -> wrapping-add-i64 1000000 (to-seconds o)
 
 written: String -> I64
 written s = offset-code (parse-zoned-text s)
@@ -58,7 +68,7 @@ written-lenient: String -> I64
 written-lenient s = offset-code (parse-zoned-text-lenient s)
 
 -- The zone annotation's name; "" for an offset, "?" on refusal.
-name-of: Result Rfc9557Error ZonedText -> String
+name-of: Result rfc9557/Error ZonedText -> String
 name-of r = case r of
   Err _ -> "?"
   Ok x -> case zoned-text-zone-name x of
@@ -67,21 +77,21 @@ name-of r = case r of
 
 -- The zone annotation's offset in seconds; 999999 for a name or a
 -- refusal.
-zone-seconds: Result Rfc9557Error ZonedText -> I64
+zone-seconds: Result rfc9557/Error ZonedText -> I64
 zone-seconds r = case r of
   Err _ -> 999999
   Ok x -> case zoned-text-zone-offset x of
     None -> 999999
-    Some o -> offset-to-seconds o
+    Some o -> to-seconds o
 
-fixed-name: Result Rfc9557Error ZonedText -> String
+fixed-name: Result rfc9557/Error ZonedText -> String
 fixed-name r = case r of
   Err _ -> "?"
   Ok x -> case zoned-text-fixed-zone x of
     None -> "none"
-    Some z -> zone-name z
+    Some z -> name z
 
-critical: Result Rfc9557Error ZonedText -> Bool
+critical: Result rfc9557/Error ZonedText -> Bool
 critical r = case r of
   Err _ -> False
   Ok x -> zoned-text-zone-is-critical x
@@ -94,16 +104,16 @@ check-parts = case parse-zoned-text "2026-11-12T15:36:00-05:00[America/New_York]
     if zoned-text-datetime x == at 2026 11 12 15 36 0 0
        && D/year (zoned-text-date x) == 2026 && D/month (zoned-text-date x) == 11
        && D/day (zoned-text-date x) == 12
-       && not (zoned-text-is-date-only x)
-       && not (zoned-text-is-zulu x)
-       && not (zoned-text-zone-is-critical x)
+       && bool/not (zoned-text-is-date-only x)
+       && bool/not (zoned-text-is-zulu x)
+       && bool/not (zoned-text-zone-is-critical x)
        && zone-seconds (Ok x) == 999999
        && name-of (Ok x) == "America/New_York"
        && fixed-name (Ok x) == "none"
        && offset-code (Ok x) == 982000
        && (case zoned-text-numeric-offset x of
              None -> False
-             Some o -> offset-to-seconds o == -18000)
+             Some o -> to-seconds o == -18000)
        && (case zoned-text-time x of
              None -> False
              Some t -> T/hour t == 15 && T/minute t == 36 && T/second t == 0)
@@ -149,7 +159,7 @@ check-zones =
      && name-of (parse-zoned-text "2026-01-01T00:00[America/Port-au-Prince]") == "America/Port-au-Prince"
      && name-of (parse-zoned-text "2026-01-01T00:00[!America/New_York]") == "America/New_York"
      && critical (parse-zoned-text "2026-01-01T00:00[!America/New_York]")
-     && not (critical (parse-zoned-text "2026-01-01T00:00[America/New_York]"))
+     && bool/not (critical (parse-zoned-text "2026-01-01T00:00[America/New_York]"))
      && name-of (parse-zoned-text "2026-01-01T00:00[+05:30]") == ""
      && zone-seconds (parse-zoned-text "2026-01-01T00:00[+05:30]") == 19800
      && zone-seconds (parse-zoned-text "2026-01-01T00:00[-03:30]") == -12600
@@ -167,13 +177,13 @@ check-zones =
 
 -- The annotations as `key=value` joined by `;`, critical ones with a
 -- leading `!`.
-show-annotations: List Rfc9557Annotation -> String
+show-annotations: List Annotation -> String
 show-annotations xs = case xs of
   Nil -> ""
   Cons a rest ->
-    string-concat (if rfc9557-annotation-is-critical a then "!" else "")
-      (string-concat (rfc9557-annotation-key a)
-        (string-concat "=" (string-concat (rfc9557-annotation-value a) (string-concat ";" (show-annotations rest)))))
+    string/concat (if annotation-is-critical a then "!" else "")
+      (string/concat (annotation-key a)
+        (string/concat "=" (string/concat (annotation-value a) (string/concat ";" (show-annotations rest)))))
 
 annotations-of: String -> String
 annotations-of s = case parse-zoned-text s of
@@ -219,15 +229,15 @@ check-lenient =
      && date-only "2026-11-12[America/New_York]"
      && date-only "20261112[+05:30]"
      && date-only "2026-11-12[UTC][u-ca=gregory]"
-     && not (date-only "2026-11-12T00:00[America/New_York]")
+     && bool/not (date-only "2026-11-12T00:00[America/New_York]")
      && reading-lenient "2026-11-12[America/New_York]" == at 2026 11 12 0 0 0 0
      && name-of (parse-zoned-text-lenient "2026-11-12[America/New_York]") == "America/New_York"
     then 0 else 16
 
-position: Result Rfc9557Error ZonedText -> I64
+position: Result rfc9557/Error ZonedText -> I64
 position r = case r of
   Ok _ -> -1
-  Err e -> case rfc9557-error-position e of
+  Err e -> case rfc9557/error-position e of
     None -> -2
     Some p -> p
 
@@ -250,9 +260,9 @@ check-positions =
      && position (parse-zoned-text "2024-07-13T19:09:59Z[a=b][UTC]") == 25
      && position (parse-zoned-text "2024-07-13T19:09:59Z[UTC][!a=b]") == 25
      && position (parse-zoned-text "2024-07-13T19:09:59Z[UTC][u-ca=hebrew]") == 25
-     && position (Err (Rfc9557OffsetMismatch offset-utc (Unambiguous offset-utc))) == -2
-     && position (Err (Rfc9557Ambiguous AmbiguityOutOfRange)) == -2
-     && position (Err Rfc9557OutOfRange) == -2
+     && position (Err (OffsetMismatch offset/utc (Unambiguous offset/utc))) == -2
+     && position (Err (rfc9557/Ambiguous zone/OutOfRange)) == -2
+     && position (Err rfc9557/OutOfRange) == -2
     then 0 else 32
 
 main: Int

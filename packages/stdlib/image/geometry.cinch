@@ -2,14 +2,17 @@
 -- rectangles, sub-raster clipping, and alpha-mask helpers with standard 2D
 -- image geometry contracts. Every declaration is pure and immutable.
 
+import image/raster as raster
+import data/nat as nat
 import data/bool
 import data/bytes
 import data/int
 import data/machine
-import data/nat
-import data/option
-import data/string
-import image/raster
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import image/raster (
+  Gray8, Gray16, Raster, raster, format, width, height, stride, pixels, palette, pixel-bytes, pixel)
 import relation/eq
 import text/show
 
@@ -19,7 +22,7 @@ export Rectangle (..), rect, rect-zero, rect-min, rect-max, rect-dx, rect-dy, re
 export rect-add, rect-sub, rect-inset, rect-intersect, rect-union
 export rect-empty, rect-eq, rect-overlaps, rect-in, rect-canon, rect-bounds, rect-string
 export SubRaster (..), raster-bounds, sub-raster, sub-raster-bounds, sub-raster-pixel, sub-raster-to-raster
-export alpha8-from-raster, alpha16-from-raster, raster-alpha-at
+export to-alpha8, to-alpha16, raster-alpha-at
 
 -- | A 2D signed coordinate pair `(X, Y)`.
 data Point
@@ -44,15 +47,15 @@ point-y p = case p of Point x y -> y
 
 -- | Vector sum `p + q`.
 point-add: Point -> Point -> Point
-point-add p q = case (p, q) of (Point px py, Point qx qy) -> Point (int-add px qx) (int-add py qy)
+point-add p q = case (p, q) of (Point px py, Point qx qy) -> Point (add px qx) (add py qy)
 
 -- | Vector difference `p - q`.
 point-sub: Point -> Point -> Point
-point-sub p q = case (p, q) of (Point px py, Point qx qy) -> Point (int-sub px qx) (int-sub py qy)
+point-sub p q = case (p, q) of (Point px py, Point qx qy) -> Point (sub px qx) (sub py qy)
 
 -- | Scale a point by an integer factor `k`.
 point-mul: Point -> Int -> Point
-point-mul p k = case p of Point x y -> Point (int-mul x k) (int-mul y k)
+point-mul p k = case p of Point x y -> Point (mul x k) (mul y k)
 
 -- | Divide a point's coordinates by `k` (truncating toward zero; dividing by 0 yields `(0, 0)`).
 point-div: Point -> Int -> Point
@@ -70,7 +73,7 @@ instance Eq_Point: Eq Point
 -- | Render a point as `(x,y)` in canonical coordinate notation.
 point-string: Point -> String
 point-string p = case p of
-  Point x y -> string-concat "(" (string-concat (int-to-string x) (string-concat "," (string-concat (int-to-string y) ")")))
+  Point x y -> concat "(" (concat (int-to-string x) (concat "," (concat (int-to-string y) ")")))
 
 -- | Whether `p` lies inside the half-open rectangle `r` (`Min.X <= X < Max.X` and `Min.Y <= Y < Max.Y`).
 point-in: Point -> Rectangle -> Bool
@@ -85,9 +88,9 @@ point-mod p r =
   if w <= 0 || h <= 0 then point-zero
   else case (p, r) of
     (Point px py, Rectangle (Point x0 y0) _) ->
-      let rx = pos-mod (int-sub px x0) w in
-      let ry = pos-mod (int-sub py y0) h in
-      Point (int-add rx x0) (int-add ry y0)
+      let rx = pos-mod (sub px x0) w in
+      let ry = pos-mod (sub py y0) h in
+      Point (add rx x0) (add ry y0)
 
 -- | A half-open 2D rectangle `[Min, Max)` with signed integer coordinates.
 data Rectangle
@@ -117,11 +120,11 @@ rect-max r = case r of Rectangle lo hi -> hi
 
 -- | Width `Max.X - Min.X`.
 rect-dx: Rectangle -> Int
-rect-dx r = case r of Rectangle (Point x0 _) (Point x1 _) -> int-sub x1 x0
+rect-dx r = case r of Rectangle (Point x0 _) (Point x1 _) -> sub x1 x0
 
 -- | Height `Max.Y - Min.Y`.
 rect-dy: Rectangle -> Int
-rect-dy r = case r of Rectangle (Point _ y0) (Point _ y1) -> int-sub y1 y0
+rect-dy r = case r of Rectangle (Point _ y0) (Point _ y1) -> sub y1 y0
 
 -- | Size `(Dx, Dy)` as a `Point`.
 rect-size: Rectangle -> Point
@@ -143,9 +146,9 @@ rect-sub r p = case r of Rectangle lo hi -> Rectangle (point-sub lo p) (point-su
 rect-inset: Rectangle -> Int -> Rectangle
 rect-inset r n = case r of
   Rectangle (Point x0 y0) (Point x1 y1) ->
-    let two-n = int-mul 2 n in
-    let xs = if int-sub x1 x0 < two-n then let m = trunc-div (int-add x0 x1) 2 in (m, m) else (int-add x0 n, int-sub x1 n) in
-    let ys = if int-sub y1 y0 < two-n then let m = trunc-div (int-add y0 y1) 2 in (m, m) else (int-add y0 n, int-sub y1 n) in
+    let two-n = mul 2 n in
+    let xs = if sub x1 x0 < two-n then let m = trunc-div (add x0 x1) 2 in (m, m) else (add x0 n, sub x1 n) in
+    let ys = if sub y1 y0 < two-n then let m = trunc-div (add y0 y1) 2 in (m, m) else (add y0 n, sub y1 n) in
     case (xs, ys) of ((nx0, nx1), (ny0, ny1)) -> Rectangle (Point nx0 ny0) (Point nx1 ny1)
 
 -- | Largest rectangle contained by both `r` and `s`, or `rect-zero` if disjoint.
@@ -206,11 +209,11 @@ rect-bounds r = r
 -- | Render a rectangle as `(x0,y0)-(x1,y1)`.
 rect-string: Rectangle -> String
 rect-string r = case r of
-  Rectangle lo hi -> string-concat (point-string lo) (string-concat "-" (point-string hi))
+  Rectangle lo hi -> concat (point-string lo) (concat "-" (point-string hi))
 
 -- | The bounding rectangle `[0, width) x [0, height)` of a `Raster`.
 raster-bounds: Raster -> Rectangle
-raster-bounds r = Rectangle point-zero (Point (nat-to-int (raster-width r)) (nat-to-int (raster-height r)))
+raster-bounds r = Rectangle point-zero (Point (to-int (width r)) (to-int (height r)))
 
 -- | A bounded sub-image view sharing an underlying `Raster` without copying pixels.
 data SubRaster
@@ -229,27 +232,27 @@ sub-raster-bounds sr = case sr of SubRaster _ b -> b
 sub-raster-pixel: SubRaster -> Int -> Int -> Option (Nat, Nat, Nat, Nat)
 sub-raster-pixel sr x y = case sr of
   SubRaster r b ->
-    if point-in (Point x y) b && x >= 0 && y >= 0 then raster-pixel r (nat-from-int x) (nat-from-int y)
+    if point-in (Point x y) b && x >= 0 && y >= 0 then pixel r (from-int x) (from-int y)
     else None
 
 -- | Materialize a `SubRaster` into an independent tight `Raster` of the same pixel format.
 sub-raster-to-raster: SubRaster -> Raster
 sub-raster-to-raster sr = case sr of
   SubRaster r b ->
-    if rect-empty b then raster-new (raster-format r) 0 0
+    if rect-empty b then raster/new (format r) 0 0
     else case b of
       Rectangle (Point x0 y0) (Point x1 y1) ->
-        let w = safe-nat (int-sub x1 x0) in
-        let h = safe-nat (int-sub y1 y0) in
-        let fmt = raster-format r in
+        let w = safe-nat (sub x1 x0) in
+        let h = safe-nat (sub y1 y0) in
+        let fmt = format r in
         let bpp = pixel-bytes fmt in
         let dst-stride = w * bpp in
-        let src-stride = raster-stride r in
-        let out = bytes-new (dst-stride * h) in
-        let copied = copy-sub-rows out (raster-pixels r) dst-stride src-stride (safe-nat x0 * bpp) (safe-nat y0) 0 h in
-        case raster fmt w h out (raster-palette r) of
+        let src-stride = stride r in
+        let out = new (dst-stride * h) in
+        let copied = copy-sub-rows out (pixels r) dst-stride src-stride (safe-nat x0 * bpp) (safe-nat y0) 0 h in
+        case raster fmt w h out (palette r) of
           Some res -> res
-          None -> raster-new fmt 0 0
+          None -> raster/new fmt 0 0
 
 -- | Copy each row of a sub-raster into tightly packed storage.
 copy-sub-rows: Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Unit
@@ -258,19 +261,19 @@ copy-sub-rows out src dst-stride src-stride x-byte-off y0 row h =
   else
     let src-off = (y0 + row) * src-stride + x-byte-off in
     let dst-off = row * dst-stride in
-    let done = if dst-off + dst-stride <= bytes-len out && src-off + dst-stride <= bytes-len src then bytes-copy-range out src dst-off src-off dst-stride else () in
+    let done = if dst-off + dst-stride <= len out && src-off + dst-stride <= len src then copy-range out src dst-off src-off dst-stride else () in
     copy-sub-rows out src dst-stride src-stride x-byte-off y0 (row + 1) h
 
 -- | Extract an 8-bit alpha mask (`Gray8` raster holding each pixel's 8-bit alpha channel).
-alpha8-from-raster: Raster -> Raster
-alpha8-from-raster r =
-  let w = raster-width r in
-  let h = raster-height r in
-  let out = bytes-new (w * h) in
+to-alpha8: Raster -> Raster
+to-alpha8 r =
+  let w = width r in
+  let h = height r in
+  let out = new (w * h) in
   let done = fill-alpha8 r out 0 0 w h in
-  case raster Gray8 w h out (bytes-new 0) of
+  case raster Gray8 w h out (new 0) of
     Some res -> res
-    None -> raster-new Gray8 0 0
+    None -> raster/new Gray8 0 0
 
 -- | Fill 8-bit alpha bytes for every pixel.
 #[diverges]
@@ -279,21 +282,21 @@ fill-alpha8 r out x y w h =
   if y >= h then ()
   else if x >= w then fill-alpha8 r out 0 (y + 1) w h
   else
-    let a = case raster-pixel r x y of Some (_, _, _, alpha16) -> nat-div alpha16 256; None -> 0 in
+    let a = case pixel r x y of Some (_, _, _, alpha16) -> nat/div alpha16 256; None -> 0 in
     let idx = y * w + x in
-    let written = if idx < bytes-len out && a < 256 then bytes-set out idx a else () in
+    let written = if idx < len out && a < 256 then set out idx a else () in
     fill-alpha8 r out (x + 1) y w h
 
 -- | Extract a 16-bit alpha mask (`Gray16` raster holding each pixel's big-endian 16-bit alpha).
-alpha16-from-raster: Raster -> Raster
-alpha16-from-raster r =
-  let w = raster-width r in
-  let h = raster-height r in
-  let out = bytes-new (w * h * 2) in
+to-alpha16: Raster -> Raster
+to-alpha16 r =
+  let w = width r in
+  let h = height r in
+  let out = new (w * h * 2) in
   let done = fill-alpha16 r out 0 0 w h in
-  case raster Gray16 w h out (bytes-new 0) of
+  case raster Gray16 w h out (new 0) of
     Some res -> res
-    None -> raster-new Gray16 0 0
+    None -> raster/new Gray16 0 0
 
 -- | Fill big-endian 16-bit alpha bytes for every pixel.
 #[diverges]
@@ -302,16 +305,16 @@ fill-alpha16 r out x y w h =
   if y >= h then ()
   else if x >= w then fill-alpha16 r out 0 (y + 1) w h
   else
-    let a = case raster-pixel r x y of Some (_, _, _, alpha16) -> alpha16; None -> 0 in
+    let a = case pixel r x y of Some (_, _, _, alpha16) -> alpha16; None -> 0 in
     let idx = (y * w + x) * 2 in
-    let hi = nat-div a 256 in
-    let lo = nat-rem a 256 in
-    let w0 = if idx + 1 < bytes-len out && hi < 256 && lo < 256 then let u = bytes-set out idx hi in bytes-set out (idx + 1) lo else () in
+    let hi = nat/div a 256 in
+    let lo = nat/rem a 256 in
+    let w0 = if idx + 1 < len out && hi < 256 && lo < 256 then let u = set out idx hi in set out (idx + 1) lo else () in
     fill-alpha16 r out (x + 1) y w h
 
 -- | Query the 16-bit alpha value at `(x, y)` (0 outside bounds).
 raster-alpha-at: Raster -> Nat -> Nat -> Nat
-raster-alpha-at r x y = case raster-pixel r x y of
+raster-alpha-at r x y = case pixel r x y of
   Some (_, _, _, a) -> a
   None -> 0
 
@@ -325,25 +328,25 @@ min-int a b = if a <= b then a else b
 
 -- | Convert a non-negative `Int` to `Nat`, clamping negatives to zero.
 safe-nat: Int -> Nat
-safe-nat x = if x >= 0 then nat-from-int x else 0
+safe-nat x = if x >= 0 then from-int x else 0
 
 -- | Total natural division returning 0 when divisor is 0.
 safe-nat-div: Nat -> Nat -> Nat
-safe-nat-div a b = if b > 0 then nat-div a b else 0
+safe-nat-div a b = if b > 0 then nat/div a b else 0
 
 -- | Signed integer division truncating toward zero (truncated integer division).
 trunc-div: Int -> Int -> Int
 trunc-div a b =
   let neg-a = a < 0 in
   let neg-b = b < 0 in
-  let ua = safe-nat (if neg-a then int-neg a else a) in
-  let ub = safe-nat (if neg-b then int-neg b else b) in
-  let q = nat-to-int (safe-nat-div ua ub) in
-  if neg-a /= neg-b then int-neg q else q
+  let ua = safe-nat (if neg-a then neg a else a) in
+  let ub = safe-nat (if neg-b then neg b else b) in
+  let q = to-int (safe-nat-div ua ub) in
+  if neg-a /= neg-b then neg q else q
 
 -- | Non-negative modulo in `[0, m)` for `m > 0`.
 pos-mod: Int -> Int -> Int
 pos-mod a m =
   let q = trunc-div a m in
-  let r = int-sub a (int-mul q m) in
-  if r < 0 then int-add r m else r
+  let r = sub a (mul q m) in
+  if r < 0 then add r m else r

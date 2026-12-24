@@ -10,6 +10,9 @@
 -- collide with a caller's `helper`. The caller's spliced syntax keeps its
 -- own bindings because a splice body is skipped by the rename and filled
 -- afterwards.
+import data/list as list
+import cinch/ast as ast
+import data/bool as bool
 import cinch/ast
 import cinch/parse/token (Fix)
 import cinch/parse/pattern (macro-argument-groups)
@@ -18,17 +21,17 @@ import cinch/parse (parse-tree-term, parse-tree-value-fields)
 import cinch/report (Diagnostic)
 import text/lex (span-start, LToken, Token, lt-span, lt-token, TPunct, TVar, TCon, TOp, TInt, TFloat, TWord, TTickName, TTickType)
 import text/lex/token (Span)
-import data/string (empty-string, string-concat-all, string-to-bytes, string-char-at, string-from-u64)
+import data/string (empty, concat-all, to-bytes, char-at, from-u64)
 import algebra/semigroup
 import data/char (is-ascii-upper, is-ascii-lower, is-ascii-digit)
-import data/list (list-length, foldr, find-map, lookup, concat-map, elem)
-import data/option (from-option)
+import data/list (length-nat, foldr, find-map, lookup, concat-map, elem)
+import data/option (from)
 
 max-nat: Nat -> Nat -> Nat
 max-nat a b = if a > b then a else b
 
-macro-token-budget: List MacroToken -> Nat
-macro-token-budget tokens = list-length tokens * 8 + 32
+macro-token-budget: list/List MacroToken -> Nat
+macro-token-budget tokens = length-nat tokens * 8 + 32
 
 expr-hygiene-depth: Expr -> Nat
 expr-hygiene-depth e = case e of
@@ -85,7 +88,7 @@ export rename-quoted-declarations, rename-type-references
 export hygienic-term-with, macro-argument-roles, pattern-names-of, walk-children, walk-one, walk-two
 export expand-error
 
-expand-error: forall a. Span -> String -> Result (List Diagnostic) a
+expand-error: forall a. Span -> String -> Result (list/List Diagnostic) a
 expand-error site message = Err [Diagnostic "bootstrap.expand" site message]
 
 -- ------------------------------------------------------------ detection
@@ -151,7 +154,7 @@ decl-has-macro-call d = case d of
   DDecl s x rest -> decl-has-macro-call x || decl-has-macro-call rest
   other -> False
 
-clauses-have-macro-call: List (List Pat, Expr) -> Bool
+clauses-have-macro-call: list/List (list/List Pat, Expr) -> Bool
 clauses-have-macro-call clauses = case clauses of
   [] -> False
   (patterns, body) : rest -> term-has-macro-call body || clauses-have-macro-call rest
@@ -162,44 +165,44 @@ definition-name-of: Decl -> String
 definition-name-of declaration = case declaration of
   DFun s name clauses -> name
   DSig s name ty -> name
-  other -> empty-string
+  other -> empty
 
 -- A `macro` declaration's parameter names, in clause order. The
 -- signature and the definition are separate marked declarations with the
 -- same name, so a caller passes the module's whole list and the
 -- definition behind the signature is what answers.
-macro-parameters: String -> List Decl -> List String
-macro-parameters name declarations = from-option [] (find-map (\d -> case d of
+macro-parameters: String -> list/List Decl -> list/List String
+macro-parameters name declarations = from [] (find-map (\d -> case d of
   DMacro s (DFun at n clauses) -> if n == name then Some (first-clause-parameters clauses) else None
   other -> None) declarations)
 
-first-clause-parameters: List (List Pat, Expr) -> List String
+first-clause-parameters: list/List (list/List Pat, Expr) -> list/List String
 first-clause-parameters clauses = case clauses of
   [] -> []
   (patterns, body) : rest -> pattern-names-of patterns
 
-pattern-names-of: List Pat -> List String
+pattern-names-of: list/List Pat -> list/List String
 pattern-names-of ps = concat-map pat-name-list ps
 
-pat-name-list: Pat -> List String
+pat-name-list: Pat -> list/List String
 pat-name-list p = case p of
   PVar s name -> [name]
   PWild s -> ["#wild"]
   PAs s name inner -> name : (pat-name-list inner)
   other -> ["#pattern"]
 
-template-of: String -> List Decl -> Option Expr
+template-of: String -> list/List Decl -> Option Expr
 template-of name declarations = syntax-template-of "" (\op -> False) name declarations
 
-syntax-template-of: String -> (String -> Bool) -> String -> List Decl -> Option Expr
+syntax-template-of: String -> (String -> Bool) -> String -> list/List Decl -> Option Expr
 syntax-template-of home available name declarations = macro-body home available name (macro-signature name declarations) declarations
 
-macro-signature: String -> List Decl -> Option TypeExpr
+macro-signature: String -> list/List Decl -> Option TypeExpr
 macro-signature name declarations = find-map (\d -> case d of
   DMacro site (DSig at declared ty) -> if declared == name then Some ty else None
   other -> None) declarations
 
-stage-parameters: String -> TypeExpr -> List Pat -> Option (List (String, String))
+stage-parameters: String -> TypeExpr -> list/List Pat -> Option (list/List (String, String))
 stage-parameters expected ty patterns = case (ty, patterns) of
   (TFun site (TName at domain) tail, (PVar arg param) : rest) | (domain == "Syntax") || domain == "Name" -> (case stage-parameters expected tail rest of
     Some names -> if elem param (map (\entry -> case entry of (name, sort) -> name) names) then None else Some ((param, domain) : names)
@@ -211,12 +214,12 @@ data DeclarationProducer
   | QuotedDeclarations: Decl -> DeclarationProducer
   | ConstructDeclarations: Expr -> DeclarationProducer
 
-declaration-macro: String -> List Decl -> Option (List (String, String), DeclarationProducer)
+declaration-macro: String -> list/List Decl -> Option (list/List (String, String), DeclarationProducer)
 declaration-macro name declarations = case macro-signature name declarations of
   Some ty -> declaration-template name ty declarations
   None -> None
 
-declaration-template: String -> TypeExpr -> List Decl -> Option (List (String, String), DeclarationProducer)
+declaration-template: String -> TypeExpr -> list/List Decl -> Option (list/List (String, String), DeclarationProducer)
 declaration-template name ty declarations = case declarations of
   (DDeclarationMacro site declared patterns template) : rest | (declared == name) -> (case stage-parameters "Declarations" ty patterns of
     Some params -> Some (params, QuotedDeclarations template)
@@ -229,7 +232,7 @@ declaration-template name ty declarations = case declarations of
 
 -- Only members of this retained quotation may be renamed. The lexical
 -- hygiene walk protects nested binders and skips caller-owned splices.
-quoted-members: Decl -> List String
+quoted-members: Decl -> list/List String
 quoted-members declaration = case declaration of
   DDecl at first rest -> quoted-members first <> quoted-members rest
   DData at name params members -> name : map (\entry -> case entry of (member, ty) -> member) members
@@ -242,34 +245,34 @@ quoted-members declaration = case declaration of
   DConditional at conditions inner -> quoted-members inner
   other -> case decl-name declaration of Some name -> [name]; None -> []
 
-rename-quoted-declarations: (String -> Option (List String)) -> List (String, Fix) -> Span -> String -> String -> Decl -> Result (List Diagnostic) Decl
+rename-quoted-declarations: (String -> Option (list/List String)) -> list/List (String, Fix) -> Span -> String -> String -> Decl -> Result (list/List Diagnostic) Decl
 rename-quoted-declarations roles fix site source replacement template =
   let members = quoted-members template in
-  let constructor = \name -> case string-char-at name 0 of Some first -> is-ascii-upper first; None -> False in
+  let constructor = \name -> case char-at name 0 of Some first -> is-ascii-upper first; None -> False in
   let identifier = \name -> case unpack name of
         first : rest -> (is-ascii-upper first || is-ascii-lower first || first == '_')
           && foldr (\char valid -> (is-ascii-upper char || is-ascii-lower char || is-ascii-digit char || char == '_' || char == '-' || char == '\'') && valid) True rest
         [] -> False in
-  if not (elem source members) then expand-error site "a declaration rename requires an owned member of this quotation"
+  if bool/not (elem source members) then expand-error site "a declaration rename requires an owned member of this quotation"
   else if source /= replacement && elem replacement members then expand-error site "a declaration rename collides with another member of this quotation"
-  else if not (identifier replacement) || constructor source /= constructor replacement then expand-error site "a declaration rename must preserve its constructor/value identifier kind"
+  else if bool/not (identifier replacement) || constructor source /= constructor replacement then expand-error site "a declaration rename must preserve its constructor/value identifier kind"
   else Ok (rename-quoted-member roles fix [(source, replacement), ("#declaration:" <> source, replacement)] template)
 
-renamed-reference: List (String, String) -> String -> String
+renamed-reference: list/List (String, String) -> String -> String
 renamed-reference names name = case lookup name names of Some replacement -> replacement; None -> name
-renamed-declaration: List (String, String) -> String -> String
+renamed-declaration: list/List (String, String) -> String -> String
 renamed-declaration names name = case lookup ("#declaration:" <> name) names of Some replacement -> replacement; None -> name
 
-shadow-parameters: List TypeParam -> List (String, String) -> List (String, String)
+shadow-parameters: list/List TypeParam -> list/List (String, String) -> list/List (String, String)
 shadow-parameters params names = case params of
   [] -> names
   param : rest -> shadow-parameters rest ((param.name, param.name) : names)
 
-renamed-parameter: List (String, String) -> TypeParam -> TypeParam
+renamed-parameter: list/List (String, String) -> TypeParam -> TypeParam
 renamed-parameter names param = TypeParam (param.span) (param.name)
   (case param.kind of None -> None; Some kind -> Some (rename-type-references names kind)) (param.is-implicit)
 
-rename-type-references: List (String, String) -> TypeExpr -> TypeExpr
+rename-type-references: list/List (String, String) -> TypeExpr -> TypeExpr
 rename-type-references names ty = case ty of
   TName at name -> TName at (renamed-reference names name)
   TIndex at name -> TIndex at (renamed-reference names name)
@@ -295,7 +298,7 @@ rename-type-references names ty = case ty of
   TAttrField at attr value -> TAttrField at attr (rename-type-references names value)
   other -> ty
 
-rename-quoted-member: (String -> Option (List String)) -> List (String, Fix) -> List (String, String) -> Decl -> Decl
+rename-quoted-member: (String -> Option (list/List String)) -> list/List (String, Fix) -> list/List (String, String) -> Decl -> Decl
 rename-quoted-member roles fix names declaration =
   let rename = renamed-declaration names in
   let annotation = rename-type-references names in
@@ -324,7 +327,7 @@ rename-quoted-member roles fix names declaration =
     other -> declaration
 
 
-walk-children: forall s. (Expr -> s -> Result (List Diagnostic) (Expr, s)) -> Expr -> s -> Result (List Diagnostic) (Expr, s)
+walk-children: forall s. (Expr -> s -> Result (list/List Diagnostic) (Expr, s)) -> Expr -> s -> Result (list/List Diagnostic) (Expr, s)
 walk-children visit e state = case e of
   ESplice s operand -> walk-one visit (ESplice s) operand state
   EFamilyCon s fallback candidate args -> walk-one visit (EFamilyCon s fallback candidate) args state
@@ -379,28 +382,28 @@ walk-children visit e state = case e of
         Ok (expanded-f, after) -> Ok (EIf s expanded-c expanded-t expanded-f, after)
   other -> Ok (e, state)
 
-walk-one: forall s. (Expr -> s -> Result (List Diagnostic) (Expr, s)) -> (Expr -> Expr) -> Expr -> s -> Result (List Diagnostic) (Expr, s)
+walk-one: forall s. (Expr -> s -> Result (list/List Diagnostic) (Expr, s)) -> (Expr -> Expr) -> Expr -> s -> Result (list/List Diagnostic) (Expr, s)
 walk-one visit build first state = case visit first state of
   Err errors -> Err errors
   Ok (expanded, next) -> Ok (build expanded, next)
 
-walk-two: forall s. (Expr -> s -> Result (List Diagnostic) (Expr, s)) -> (Expr -> Expr -> Expr) -> Expr -> Expr -> s -> Result (List Diagnostic) (Expr, s)
+walk-two: forall s. (Expr -> s -> Result (list/List Diagnostic) (Expr, s)) -> (Expr -> Expr -> Expr) -> Expr -> Expr -> s -> Result (list/List Diagnostic) (Expr, s)
 walk-two visit build first second state = case visit first state of
   Err errors -> Err errors
   Ok (left, next) -> walk-one visit (build left) second next
 -- Macro argument sorts come from the actual declared signature.
-macro-argument-roles: String -> List Decl -> Option (List String)
+macro-argument-roles: String -> list/List Decl -> Option (list/List String)
 macro-argument-roles name declarations = case macro-signature name declarations of
   Some ty -> Some (macro-arrow-roles ty)
   None -> None
-macro-arrow-roles: TypeExpr -> List String
+macro-arrow-roles: TypeExpr -> list/List String
 macro-arrow-roles ty = case ty of
   TForall at binders body -> macro-arrow-roles body
   TFun at (TName site sort) result -> sort : macro-arrow-roles result
   TFun at domain result -> "Other" : macro-arrow-roles result
   other -> []
 
-hygienic-term-with: (String -> Option (List String)) -> List (String, Fix) -> Expr -> Nat -> (Expr, Nat)
+hygienic-term-with: (String -> Option (list/List String)) -> list/List (String, Fix) -> Expr -> Nat -> (Expr, Nat)
 hygienic-term-with roles fix e serial = hygiene roles fix e [] serial
 
 -- Syntax operands use the existing token-tree parser and lexical hygiene
@@ -408,17 +411,17 @@ hygienic-term-with roles fix e serial = hygiene roles fix e [] serial
 -- Name operands, quoted symbols, strings and record labels keep their spans
 -- and spellings rather than undergoing textual substitution.
 #[decreases(fuel)]
-hygiene-macro-call-f: Nat -> (String -> Option (List String)) -> List (String, Fix) -> Span -> String -> List MacroToken -> List (String, String) -> Nat -> (Expr, Nat)
+hygiene-macro-call-f: Nat -> (String -> Option (list/List String)) -> list/List (String, Fix) -> Span -> String -> list/List MacroToken -> list/List (String, String) -> Nat -> (Expr, Nat)
 hygiene-macro-call-f fuel roles fix site path tokens names serial =
   if fuel == 0 then (EMacroCall site path tokens, serial)
   else case roles path of
     None -> (EMacroCall site path tokens, serial)
-    Some sorts -> let groups = macro-argument-groups (thaw-macro-tokens tokens) (list-length sorts) in
+    Some sorts -> let groups = macro-argument-groups (thaw-macro-tokens tokens) (length-nat sorts) in
       case hygiene-arguments-f (fuel - 1) roles fix sorts groups names serial of
         (changes, after) -> (EMacroCall site path (map (hygiene-source-token changes) tokens), after)
 
 #[decreases(fuel)]
-hygiene-arguments-f: Nat -> (String -> Option (List String)) -> List (String, Fix) -> List String -> List (List LToken) -> List (String, String) -> Nat -> (List (U64, String), Nat)
+hygiene-arguments-f: Nat -> (String -> Option (list/List String)) -> list/List (String, Fix) -> list/List String -> list/List (list/List LToken) -> list/List (String, String) -> Nat -> (list/List (U64, String), Nat)
 hygiene-arguments-f fuel roles fix sorts groups names serial =
   if fuel == 0 then ([], serial)
   else case (sorts, groups) of
@@ -432,7 +435,7 @@ hygiene-arguments-f fuel roles fix sorts groups names serial =
     (sort : rest, tokens : more) -> hygiene-arguments-f (fuel - 1) roles fix rest more names serial
     other -> ([], serial)
 
-hygiene-source-token: List (U64, String) -> MacroToken -> MacroToken
+hygiene-source-token: list/List (U64, String) -> MacroToken -> MacroToken
 hygiene-source-token changes (MacroToken site virtual token) =
   let replacement = lookup (span-start site) changes in
   MacroToken site virtual (case (token, replacement) of
@@ -440,7 +443,7 @@ hygiene-source-token changes (MacroToken site virtual token) =
     (MCon old, Some name) -> MCon name
     (MOp old, Some name) -> MOp name
     other -> token)
-pattern-spellings: Pat -> List (U64, String) -> List (U64, String)
+pattern-spellings: Pat -> list/List (U64, String) -> list/List (U64, String)
 pattern-spellings pattern changes = case pattern of
   PVar at name -> (span-start at, name) : changes
   PAs at name inner -> pattern-spellings inner ((span-start at, name) : changes)
@@ -455,7 +458,7 @@ pattern-spellings pattern changes = case pattern of
   PArg at first rest -> pattern-spellings rest (pattern-spellings first changes)
   other -> changes
 
-hygiene-spellings-walk: Expr -> List (U64, String) -> List (U64, String)
+hygiene-spellings-walk: Expr -> list/List (U64, String) -> list/List (U64, String)
 hygiene-spellings-walk term changes =
   let found = case term of
         EVar at name -> (span-start at, name) : changes
@@ -517,17 +520,17 @@ hygiene-spellings-walk term changes =
     EIf s c t f -> hygiene-spellings-walk f (hygiene-spellings-walk t (hygiene-spellings-walk c found))
     other -> found
 
-hygiene-spellings: Expr -> List (U64, String) -> Result (List Diagnostic) (Expr, List (U64, String))
+hygiene-spellings: Expr -> list/List (U64, String) -> Result (list/List Diagnostic) (Expr, list/List (U64, String))
 hygiene-spellings term changes = Ok (term, hygiene-spellings-walk term changes)
 
-name-macro: String -> List Decl -> Option (List (String, String), Expr)
+name-macro: String -> list/List Decl -> Option (list/List (String, String), Expr)
 name-macro = value-macro "Name"
 
-value-macro: String -> String -> List Decl -> Option (List (String, String), Expr)
+value-macro: String -> String -> list/List Decl -> Option (list/List (String, String), Expr)
 value-macro sort name declarations = case macro-signature name declarations of
   Some ty -> value-macro-body sort name ty declarations
   None -> None
-value-macro-body: String -> String -> TypeExpr -> List Decl -> Option (List (String, String), Expr)
+value-macro-body: String -> String -> TypeExpr -> list/List Decl -> Option (list/List (String, String), Expr)
 value-macro-body sort name ty declarations = case declarations of
   (DMacro site (DFun at declared [(patterns, rhs)])) : rest | (name == declared) -> (case stage-parameters sort ty patterns of
     Some params -> Some (params, rhs)
@@ -535,7 +538,7 @@ value-macro-body sort name ty declarations = case declarations of
   other : rest -> value-macro-body sort name ty rest
   [] -> None
 
-macro-body: String -> (String -> Bool) -> String -> Option TypeExpr -> List Decl -> Option Expr
+macro-body: String -> (String -> Bool) -> String -> Option TypeExpr -> list/List Decl -> Option Expr
 macro-body home available name declared-type declarations = case declarations of
   [] -> None
   (DMacro site (DFun at defined [(patterns, rhs)])) : rest -> if defined == name then
@@ -558,7 +561,7 @@ fixed-code-carrier ty = case ty of
   TApp at (TName head name) (TArg slot carrier (TArgsEnd end)) | (name == "Code") -> Some carrier
   other -> None
 
-syntax-inputs: String -> TypeExpr -> List Pat -> List String
+syntax-inputs: String -> TypeExpr -> list/List Pat -> list/List String
 syntax-inputs wanted ty patterns = case ty of
   TForall at binders body -> syntax-inputs wanted body patterns
   TFun at domain result -> (case patterns of
@@ -575,21 +578,21 @@ syntax-inputs wanted ty patterns = case ty of
 data SyntaxHandle
   | SyntaxHandle: String -> BindingSpelling -> SyntaxHandle
   | SyntaxCode: Expr -> SyntaxHandle
-find-handle: String -> List (String, SyntaxHandle) -> Option SyntaxHandle
+find-handle: String -> list/List (String, SyntaxHandle) -> Option SyntaxHandle
 find-handle name bindings = case lookup name bindings of
   Some (SyntaxHandle key spelling) -> Some (SyntaxHandle key spelling)
   other -> None
 
-syntax-handle: (String -> Bool) -> List String -> List (String, SyntaxHandle) -> Expr -> Option SyntaxHandle
+syntax-handle: (String -> Bool) -> list/List String -> list/List (String, SyntaxHandle) -> Expr -> Option SyntaxHandle
 syntax-handle available names handles value = case value of
   EVar at local -> find-handle local handles
   EApp at (EVar site op) (EVar arg param) | (op == "Syntax.newBinding") && available op && elem param names ->
-    Some (SyntaxHandle (string-concat-all ["#syntax-binding:", string-from-u64 (span-start at)]) (ParameterSpelling param))
+    Some (SyntaxHandle (concat-all ["#syntax-binding:", from-u64 (span-start at)]) (ParameterSpelling param))
   EApp at (EVar site op) (EApp arg (EVar ref-site convert) (ELitSym lit name)) | (op == "Syntax.newBinding") && available op && convert == "sym-to-name" && available convert ->
-    Some (SyntaxHandle (string-concat-all ["#syntax-binding:", string-from-u64 (span-start at)]) (LiteralSpelling name))
+    Some (SyntaxHandle (concat-all ["#syntax-binding:", from-u64 (span-start at)]) (LiteralSpelling name))
   other -> None
 
-code-template: String -> (String -> Bool) -> List String -> List String -> Expr -> Option Expr
+code-template: String -> (String -> Bool) -> list/List String -> list/List String -> Expr -> Option Expr
 code-template home available names inputs = scoped-template home available (\name -> False) names inputs [] []
 
 -- Closed code is checked against its declared carrier when it is spliced.
@@ -599,7 +602,7 @@ closed-code-template home available stage-value term = case term of
   EQuote at body -> None
   other -> scoped-template home available stage-value [] [] [] [] term
 
-template-name: (String -> Bool) -> List String -> Expr -> Option TemplateName
+template-name: (String -> Bool) -> list/List String -> Expr -> Option TemplateName
 template-name available inputs expr = case expr of
   EVar at param | elem param inputs -> Some (NameInput param)
   EApp at (EVar s op) (ELitSym lit spelling) | (op == "sym-to-name") && available op -> Some (NameText spelling)
@@ -612,15 +615,15 @@ template-name available inputs expr = case expr of
   other -> None
 
 data ReifyMode
-  | ReifyCustom: (Span -> Expr -> Result (List Diagnostic) (Option Expr)) -> ReifyMode
-  | ReifyScoped: String -> (String -> Bool) -> (String -> Bool) -> List String -> List String -> List (String, SyntaxHandle) -> List String -> ReifyMode
+  | ReifyCustom: (Span -> Expr -> Result (list/List Diagnostic) (Option Expr)) -> ReifyMode
+  | ReifyScoped: String -> (String -> Bool) -> (String -> Bool) -> list/List String -> list/List String -> list/List (String, SyntaxHandle) -> list/List String -> ReifyMode
 
-scoped-template: String -> (String -> Bool) -> (String -> Bool) -> List String -> List String -> List (String, SyntaxHandle) -> List String -> Expr -> Option Expr
+scoped-template: String -> (String -> Bool) -> (String -> Bool) -> list/List String -> list/List String -> list/List (String, SyntaxHandle) -> list/List String -> Expr -> Option Expr
 scoped-template home available stage-value names inputs handles introduced rhs =
   scoped-template-f (expr-hygiene-depth rhs * 2 + 32) home available stage-value names inputs handles introduced rhs
 
 #[decreases(fuel)]
-scoped-template-f: Nat -> String -> (String -> Bool) -> (String -> Bool) -> List String -> List String -> List (String, SyntaxHandle) -> List String -> Expr -> Option Expr
+scoped-template-f: Nat -> String -> (String -> Bool) -> (String -> Bool) -> list/List String -> list/List String -> list/List (String, SyntaxHandle) -> list/List String -> Expr -> Option Expr
 scoped-template-f fuel home available stage-value names inputs handles introduced rhs =
   if fuel == 0 then None
   else case rhs of
@@ -677,7 +680,7 @@ scoped-template-f fuel home available stage-value names inputs handles introduce
 -- identifier, so no source file can write this name and no caller
 -- binding can collide with it.
 internal-name: String -> Nat -> String
-internal-name base serial = string-concat-all ["#", base, "$", nat-to-string serial]
+internal-name base serial = concat-all ["#", base, "$", nat-to-string serial]
 
 -- Rename every binder this template introduces. `serial` threads the
 -- fresh counter so two binders of one spelling never share an internal
@@ -686,14 +689,14 @@ internal-name base serial = string-concat-all ["#", base, "$", nat-to-string ser
 hygienic-term: Expr -> Nat -> (Expr, Nat)
 hygienic-term e serial = hygiene (\path -> None) [] e [] serial
 
-hygienic-patterns: List Pat -> List (String, String) -> Nat -> (List Pat, List (String, String), Nat)
+hygienic-patterns: list/List Pat -> list/List (String, String) -> Nat -> (list/List Pat, list/List (String, String), Nat)
 hygienic-patterns ps renames serial = case ps of
   [] -> ([], renames, serial)
   p : rest -> case hygienic-pattern p renames serial of
     (renamed, inner, after) -> case hygienic-patterns rest inner after of
       (more, final, done) -> (renamed : more, final, done)
 
-hygienic-pattern: Pat -> List (String, String) -> Nat -> (Pat, List (String, String), Nat)
+hygienic-pattern: Pat -> list/List (String, String) -> Nat -> (Pat, list/List (String, String), Nat)
 hygienic-pattern p renames serial = case p of
   PVar s name -> let internal = internal-name name serial in
     (PVar s internal, (name, internal) : renames, serial + 1)
@@ -724,17 +727,17 @@ hygienic-pattern p renames serial = case p of
       (renamed-rest, final, done) -> (PArg s renamed-first renamed-rest, final, done)
   other -> (p, renames, serial)
 
-handle-identity: String -> List (String, String) -> String
+handle-identity: String -> list/List (String, String) -> String
 handle-identity key renames = case lookup key renames of Some internal -> internal; None -> key
 
 -- The rename walk. A splice body is skipped: it is the caller's syntax,
 -- not the template's, and it is filled after this walk.
-hygiene: (String -> Option (List String)) -> List (String, Fix) -> Expr -> List (String, String) -> Nat -> (Expr, Nat)
+hygiene: (String -> Option (list/List String)) -> list/List (String, Fix) -> Expr -> list/List (String, String) -> Nat -> (Expr, Nat)
 hygiene roles fix e renames serial =
   hygiene-f (expr-hygiene-depth e + 32) roles fix e renames serial
 
 #[decreases(fuel)]
-hygiene-f: Nat -> (String -> Option (List String)) -> List (String, Fix) -> Expr -> List (String, String) -> Nat -> (Expr, Nat)
+hygiene-f: Nat -> (String -> Option (list/List String)) -> list/List (String, Fix) -> Expr -> list/List (String, String) -> Nat -> (Expr, Nat)
 hygiene-f fuel roles fix e renames serial =
   if fuel == 0 then (e, serial)
   else case e of
@@ -858,7 +861,7 @@ hygiene-f fuel roles fix e renames serial =
     other -> (e, serial)
 
 #[decreases(fuel)]
-hygiene-bindings-f: Nat -> (String -> Option (List String)) -> List (String, Fix) -> Expr -> List (String, String) -> Nat -> (Expr, List (String, String), Nat)
+hygiene-bindings-f: Nat -> (String -> Option (list/List String)) -> list/List (String, Fix) -> Expr -> list/List (String, String) -> Nat -> (Expr, list/List (String, String), Nat)
 hygiene-bindings-f fuel roles fix bs renames serial =
   if fuel == 0 then (bs, renames, serial)
   else case bs of
@@ -873,20 +876,20 @@ hygiene-bindings-f fuel roles fix bs renames serial =
 -- under their internal spellings and the bodies are walked once the
 -- whole group's renames are known.
 #[decreases(fuel)]
-recursive-bindings-f: Nat -> (String -> Option (List String)) -> List (String, Fix) -> Expr -> List (String, String) -> Nat -> (Expr, List (String, String), Nat)
+recursive-bindings-f: Nat -> (String -> Option (list/List String)) -> list/List (String, Fix) -> Expr -> list/List (String, String) -> Nat -> (Expr, list/List (String, String), Nat)
 recursive-bindings-f fuel roles fix bs renames serial =
   if fuel == 0 then (bs, renames, serial)
   else case prebind bs renames serial of
     (group-renames, after-prebind) -> walk-recursive-f (fuel - 1) roles fix bs group-renames after-prebind
 
-prebind: Expr -> List (String, String) -> Nat -> (List (String, String), Nat)
+prebind: Expr -> list/List (String, String) -> Nat -> (list/List (String, String), Nat)
 prebind bs renames serial = case bs of
   EBinding s name rhs rest -> prebind rest ((name, internal-name name serial) : renames) (serial + 1)
   EBindingsEnd s -> (renames, serial)
   other -> (renames, serial)
 
 #[decreases(fuel)]
-walk-recursive-f: Nat -> (String -> Option (List String)) -> List (String, Fix) -> Expr -> List (String, String) -> Nat -> (Expr, List (String, String), Nat)
+walk-recursive-f: Nat -> (String -> Option (list/List String)) -> list/List (String, Fix) -> Expr -> list/List (String, String) -> Nat -> (Expr, list/List (String, String), Nat)
 walk-recursive-f fuel roles fix bs group-renames serial =
   if fuel == 0 then (bs, group-renames, serial)
   else case bs of
@@ -899,7 +902,7 @@ walk-recursive-f fuel roles fix bs group-renames serial =
     other -> (bs, group-renames, serial)
 
 #[decreases(fuel)]
-hygiene-alts-f: Nat -> (String -> Option (List String)) -> List (String, Fix) -> Expr -> List (String, String) -> Nat -> (Expr, Nat)
+hygiene-alts-f: Nat -> (String -> Option (list/List String)) -> list/List (String, Fix) -> Expr -> list/List (String, String) -> Nat -> (Expr, Nat)
 hygiene-alts-f fuel roles fix alts renames serial =
   if fuel == 0 then (alts, serial)
   else case alts of
@@ -913,14 +916,14 @@ hygiene-alts-f fuel roles fix alts renames serial =
 -- One argument group as an ordinary expression in the caller's scope and
 -- fixities. The tree is macro input until here; this is where it becomes
 -- a term, and the tokens already carry the spans the caller wrote.
-parse-group-term: List LToken -> List (String, Fix) -> Result (List Diagnostic) Expr
-parse-group-term tokens fix = case parse-tree-term tokens (string-to-bytes "") fix of
+parse-group-term: list/List LToken -> list/List (String, Fix) -> Result (list/List Diagnostic) Expr
+parse-group-term tokens fix = case parse-tree-term tokens (to-bytes "") fix of
   POk e rest -> case rest of
     [] -> Ok e
-    extra : more -> expand-error (lt-span extra) (string-concat-all ["a macro argument is not one expression: trailing `", token-text (lt-token extra), "`"])
+    extra : more -> expand-error (lt-span extra) (concat-all ["a macro argument is not one expression: trailing `", token-text (lt-token extra), "`"])
   PBad -> expand-error (group-span tokens) "a macro argument does not parse as an expression"
 
-group-span: List LToken -> Span
+group-span: list/List LToken -> Span
 group-span tokens = case tokens of
   first : rest -> lt-span first
   [] -> Span 0 0 1 1
@@ -943,10 +946,10 @@ token-text tok = case tok of
 -- group, parsed here and only here: a group the template never splices
 -- is never read as a term, so an ignored parameter costs nothing. Every
 -- other splice is left in place for the stage evaluator.
-fill-splices: Expr -> List (String, List LToken) -> List (String, Fix) -> Result (List Diagnostic) Expr
+fill-splices: Expr -> list/List (String, list/List LToken) -> list/List (String, Fix) -> Result (list/List Diagnostic) Expr
 fill-splices e groups fix = fill-splices-with (\site expression -> Ok None) e groups fix
 
-macro-name-argument: Span -> List LToken -> Result (List Diagnostic) String
+macro-name-argument: Span -> list/List LToken -> Result (list/List Diagnostic) String
 macro-name-argument site tokens = case tokens of
   [token] -> (case lt-token token of
     TVar name -> Ok name
@@ -957,14 +960,14 @@ macro-name-argument site tokens = case tokens of
     other -> expand-error site "a Name argument requires a single name")
   other -> expand-error site "a Name argument requires a single name"
 
-fill-name: Span -> TemplateName -> List (String, List LToken) -> Result (List Diagnostic) String
+fill-name: Span -> TemplateName -> list/List (String, list/List LToken) -> Result (list/List Diagnostic) String
 fill-name site name groups = case name of
   NameText literal -> Ok literal
   NameInput param -> (case take-group param groups of
     Some tokens -> macro-name-argument site tokens
     None -> expand-error site "missing Name argument for syntax construction")
   NameJoin first second -> (case (fill-name site first groups, fill-name site second groups) of
-    (Ok a, Ok b) -> Ok (string-concat-all [a, b])
+    (Ok a, Ok b) -> Ok (concat-all [a, b])
     (Err errors, other) -> Err errors
     (other, Err errors) -> Err errors)
 
@@ -975,7 +978,7 @@ caller-fields fields = case fields of
   ERecordField at label value rest -> ERecordField at label (EArgumentScope at value) (caller-fields rest)
   other -> fields
 
-binding-spelling: Span -> BindingSpelling -> List (String, List LToken) -> Result (List Diagnostic) BindingSpelling
+binding-spelling: Span -> BindingSpelling -> list/List (String, list/List LToken) -> Result (list/List Diagnostic) BindingSpelling
 binding-spelling site origin groups = case origin of
   LiteralSpelling name -> Ok origin
   ParameterSpelling param -> (case take-group param groups of
@@ -983,7 +986,7 @@ binding-spelling site origin groups = case origin of
     other -> expand-error site "Syntax.newBinding requires one Name argument")
 
 -- In a declaration name slot the argument must reify to one name.
-declaration-spelling: Span -> Expr -> List (String, List LToken) -> List (String, Fix) -> Result (List Diagnostic) String
+declaration-spelling: Span -> Expr -> list/List (String, list/List LToken) -> list/List (String, Fix) -> Result (list/List Diagnostic) String
 declaration-spelling site expression groups fix = case expression of
   EVar at param -> (case take-group param groups of
     None -> expand-error site "a name splice has no value"
@@ -995,12 +998,12 @@ declaration-spelling site expression groups fix = case expression of
   ELitSym at name -> Ok name
   other -> expand-error site "a name splice must name one declaration"
 
-fill-splices-with: (Span -> Expr -> Result (List Diagnostic) (Option Expr)) -> Expr -> List (String, List LToken) -> List (String, Fix) -> Result (List Diagnostic) Expr
+fill-splices-with: (Span -> Expr -> Result (list/List Diagnostic) (Option Expr)) -> Expr -> list/List (String, list/List LToken) -> list/List (String, Fix) -> Result (list/List Diagnostic) Expr
 fill-splices-with reify e groups fix =
   fill-splices-with-mode (expr-hygiene-depth e * 2 + 32) (ReifyCustom reify) e groups fix
 
 #[decreases(fuel)]
-fill-splices-with-mode: Nat -> ReifyMode -> Expr -> List (String, List LToken) -> List (String, Fix) -> Result (List Diagnostic) Expr
+fill-splices-with-mode: Nat -> ReifyMode -> Expr -> list/List (String, list/List LToken) -> list/List (String, Fix) -> Result (list/List Diagnostic) Expr
 fill-splices-with-mode fuel mode e groups fix =
   if fuel == 0 then Ok e
   else case e of
@@ -1115,7 +1118,7 @@ fill-splices-with-mode fuel mode e groups fix =
     other -> Ok e
 
 #[decreases(fuel)]
-fill-node: Nat -> ReifyMode -> (Expr -> Expr) -> Expr -> List (String, List LToken) -> List (String, Fix) -> Result (List Diagnostic) Expr
+fill-node: Nat -> ReifyMode -> (Expr -> Expr) -> Expr -> list/List (String, list/List LToken) -> list/List (String, Fix) -> Result (list/List Diagnostic) Expr
 fill-node fuel mode build spine groups fix =
   if fuel == 0 then Ok (build spine)
   else case fill-splices-with-mode (fuel - 1) mode spine groups fix of
@@ -1123,7 +1126,7 @@ fill-node fuel mode build spine groups fix =
     Ok filled -> Ok (build filled)
 
 #[decreases(fuel)]
-fill-two: Nat -> ReifyMode -> (Expr -> Expr -> Expr) -> Expr -> Expr -> List (String, List LToken) -> List (String, Fix) -> Result (List Diagnostic) Expr
+fill-two: Nat -> ReifyMode -> (Expr -> Expr -> Expr) -> Expr -> Expr -> list/List (String, list/List LToken) -> list/List (String, Fix) -> Result (list/List Diagnostic) Expr
 fill-two fuel mode build first second groups fix =
   if fuel == 0 then Ok (build first second)
   else case fill-splices-with-mode (fuel - 1) mode first groups fix of
@@ -1132,7 +1135,7 @@ fill-two fuel mode build first second groups fix =
       Err errors -> Err errors
       Ok filled-second -> Ok (build filled-first filled-second)
 
-fill-syntax-splice: Span -> Expr -> List (String, List LToken) -> List (String, Fix) -> Result (List Diagnostic) Expr
+fill-syntax-splice: Span -> Expr -> list/List (String, list/List LToken) -> list/List (String, Fix) -> Result (list/List Diagnostic) Expr
 fill-syntax-splice s expression groups fix = case expression of
   EDefinitionName at home parameter -> (case take-group parameter groups of
     Some [token] -> (case lt-token token of
@@ -1147,5 +1150,5 @@ fill-syntax-splice s expression groups fix = case expression of
     None -> Ok (ESplice s expression)
   other -> Ok (ESplice s expression)
 
-take-group: String -> List (String, List LToken) -> Option (List LToken)
+take-group: String -> list/List (String, list/List LToken) -> Option (list/List LToken)
 take-group name groups = lookup name groups

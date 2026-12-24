@@ -90,7 +90,7 @@ Projects using compile-time rules, custom lints, or instrumentation record their
 | `--print-link-plan` | `check`, `emit-ir`, `emit-object`, `build`, `run` | Print every native link contribution and its requesting package before linking. |
 | `--allow-raw-link <name>` | same | Consent to one package's raw linker flags (CLI form of `raw_link` in `.cinchpkg`). |
 | `--rebuild` | same | Recompute the package-store entry instead of reusing an existing one. |
-| `--` | `run` | Stop parsing compiler flags; forward remaining words to the program (`process-args`). |
+| `--` | `run` | Stop parsing compiler flags; forward remaining words to the program (`process/args`). |
 
 ## Targets and cross-compilation
 
@@ -118,8 +118,6 @@ These flags control optimization and memory-lowering passes when compiling or ru
 | `--stack-frame-limit <bytes>` | Maximum frame bytes reserved per unit for stack allocation (default `16384`). |
 | `--escape-report` | Print the per-class escape census after stack allocation (same as `CINCH_ESCAPE_REPORT=1`). |
 | `--no-reclaim` | Omit reference-counting operations (leak-everything baseline; same as `CINCH_RECLAIM=0`). |
-| `--emit-interface-optimisations` | Include unfoldings in the `.cpk` package (default for `emit-object`). |
-| `--interface-optimisations <pkg>` | Inline unfoldings from a separately built package at call sites. |
 
 Unrecognized words are not rejected as unknown flags: before the entry file they become the entry path, and after the entry file they pass through as program arguments. A recognized flag missing its value exits `2`.
 
@@ -208,7 +206,7 @@ main: Int
 main = if fib 10 == 55 then 0 else 1
 ```
 
-Command-line arguments passed after `<file.cinch>` in `cinch run` arrive via `process-args` (`effect/process`). Use `--` to pass arguments that look like compiler flags:
+Command-line arguments passed after `<file.cinch>` in `cinch run` arrive via `process/args` (`effect/process`). Use `--` to pass arguments that look like compiler flags:
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -222,9 +220,9 @@ count xs = case xs of
   Cons x rest -> 1 + count rest
 
 main: [IO r] Int
-main = case process-args of
+main = case process/args of
   Err e -> 99
-  Ok words -> nat-to-int (count words)
+  Ok words -> nat/to-int (count words)
 ```
 
 | Exit code | Meaning |

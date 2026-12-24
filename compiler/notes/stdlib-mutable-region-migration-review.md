@@ -16,7 +16,7 @@ This is a declaration-only static proposal, based on Root's genuine aggregate-in
 | `Data.Mutable.Heap` | `Heap (r :: Region) a` | None |
 | `Data.Mutable.HeapView` | `HeapView (r :: Region) a` | Scoped application callbacks |
 | `Data.Mutable.IndexMap` | `IndexMap (r :: Region) k v` | None |
-| `Data.Mutable.LinkedList` | `LinkedList (r :: Region) a`, `ListElement (r :: Region) a` | Both declarations together |
+| `Data.Mutable.LinkedList` | `LinkedList (r :: Region) a`, `linked-list/Element (r :: Region) a` | Both declarations together |
 | `Data.Mutable.LruCache` | `LruCache (r :: Region) k v` | `HashTable` |
 | `Data.Mutable.Ring` | `Ring (r :: Region) a` | None |
 | `Data.Mutable.UnionFind` | `UnionFind (r :: Region)` | None |
@@ -25,7 +25,7 @@ This is a declaration-only static proposal, based on Root's genuine aggregate-in
 
 The actual public headers export these type identities with hidden constructors. `HeapView` carries the role through the mutation rows of its private callback fields, rather than through raw storage alone. The proposed role does not add a runtime field. Key/value/element parameters remain ordinary `Type`; constructor field order, bodies, exports, rows and function signatures are byte-identical. Exact inverse declaration substitutions recover every original source byte.
 
-The seven private nominal types remain unchanged: `BTree.Pool`, `HashTable.Table`, `IndexMap.Dense`, `IndexMap.Index`, `LinkedList.ListNode`, `Ring.RingNode` and `Ring.RingArena`. Their parameters describe payloads or metadata, with no regional parameter to annotate. Public `LinkedListError`/`RingError` and their exported error constructors also remain unchanged. The private C839 `MapEntry (r :: Region)` is an additional local experiment already covered in the separate map proposal; it is not invented as a public header in this aggregate audit. Root's published modules do not yet include that map facade.
+The seven private nominal types remain unchanged: `BTree.Pool`, `HashTable.Table`, `IndexMap.Dense`, `IndexMap.Index`, `LinkedList.ListNode`, `Ring.RingNode` and `Ring.RingArena`. Their parameters describe payloads or metadata, with no regional parameter to annotate. Public `linked-list/Error`/`ring/Error` and their exported error constructors also remain unchanged. The private C839 `MapEntry (r :: Region)` is an additional local experiment already covered in the separate map proposal; it is not invented as a public header in this aggregate audit. Root's published modules do not yet include that map facade.
 
 `Data.Mutable` reexports the defining identities, so no replacement datatype is added there. HashTable/Var already have independently checked annotated copies in the qualified330/d91 C839 experiment, but the current Root defining sources are still implicit and this proposal does not promote those copies. Wrapper modules must be rechecked with coherent newly generated defining headers; combining a migrated wrapper with an authoritative historical `Type` dependency is not a valid shortcut.
 

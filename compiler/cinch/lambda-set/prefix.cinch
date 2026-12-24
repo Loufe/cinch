@@ -1,12 +1,14 @@
 -- Eliminate an imported partial with one exact application in a strict
 -- sequence. The prefix arguments stay at their original evaluation point.
+import data/hash-map as hash-map
+import data/list as list
 import cinch/core/syntax (CIf, CLet, CLocal, CUse, CoreTerm)
 import cinch/lambda-set/analysis (LssCtx, LssLam, LssLamKnown, LssVal, lss-bind-args-lr, lss-is-pure-spine)
 import cinch/nominal (GlobalSymbol)
 import cinch/ownership (term-uses-id)
 import cinch/partial-eval/domain (pe-has-usage-arrow, pe-rebuild-spine, pe-spine)
 import cinch/partial-eval/online (pe-wrap-lets)
-import data/hash-map (HashMap, hash-map-lookup)
+import data/hash-map (HashMap)
 import text/lex/token (Span)
 import algebra/semigroup
 
@@ -15,7 +17,7 @@ export fuse-prefix, fuse-callback
 -- Walk only through strict lets. Exactly one child may consume the local.
 -- No rewrites inside an alternative, lambda, handler or escaping value.
 #[diverges]
-saturate: Span -> Nat -> CoreTerm -> List CoreTerm -> Nat -> CoreTerm -> Option CoreTerm
+saturate: Span -> Nat -> CoreTerm -> list/List CoreTerm -> Nat -> CoreTerm -> Option CoreTerm
 saturate sp id worker prefix arity term = case term of
   CLet at ty key name sc rhs body | key /= id ->
     if term-uses-id id rhs then
@@ -27,7 +29,7 @@ saturate sp id worker prefix arity term = case term of
       Some rest -> Some (CLet at ty key name sc rhs rest)
       None -> None
   _ -> case pe-spine term [] of
-    (CLocal _ _ key _ [], args) | key == id && list-length prefix + list-length args == arity && not (any (term-uses-id id) args) ->
+    (CLocal _ _ key _ [], args) | key == id && length-nat prefix + length-nat args == arity && not (any (term-uses-id id) args) ->
       pe-rebuild-spine sp worker (prefix <> args)
     _ -> None
 
@@ -35,12 +37,12 @@ saturate sp id worker prefix arity term = case term of
 -- until the object table proves the entire chain stops before entry.
 -- Fuel bounds cycles. Never copy a formal into the caller.
 #[diverges]
-resolve-prefix: LssCtx -> Nat -> CoreTerm -> List CoreTerm -> Option (CoreTerm, List CoreTerm, Nat)
+resolve-prefix: LssCtx -> Nat -> CoreTerm -> list/List CoreTerm -> Option (CoreTerm, list/List CoreTerm, Nat)
 resolve-prefix ctx fuel head args = case head of
   CUse _ ty (GlobalSymbol name) role [] | not (pe-has-usage-arrow ty) ->
-    case hash-map-lookup name (ctx.defs-info) of
+    case hash-map/lookup name (ctx.defs-info) of
       Some info | info.eligible-target ->
-        let supplied = list-length args in
+        let supplied = length-nat args in
         if role == "external" && info.is-external && supplied > 0 && supplied < info.arity then
           Some (head, args, info.arity)
         else if role == "value" && fuel > 0 && supplied == info.arity then
@@ -85,7 +87,7 @@ fuse-prefix ctx nid term = case term of
 -- A closed callback set can have different capture counts. All arms must
 -- reach their first entry at the same argument, including captured slots.
 remaining: LssCtx -> LssLam -> Option Nat
-remaining ctx (LssLam name captured) = case hash-map-lookup name (ctx.defs-info) of
+remaining ctx (LssLam name captured) = case hash-map/lookup name (ctx.defs-info) of
   Some info | info.eligible-target ->
     let arity = info.arity in
     if captured <= arity then Some (arity - captured) else None
@@ -94,11 +96,11 @@ remaining ctx (LssLam name captured) = case hash-map-lookup name (ctx.defs-info)
 #[diverges]
 fuse-callback: LssCtx -> HashMap Nat LssVal -> Nat -> Span -> Nat -> CoreTerm -> CoreTerm -> Option (CoreTerm, Nat)
 fuse-callback ctx env nid sp id rhs body = case pe-spine rhs [] of
-  (CLocal _ ty key name [], args) | list-length args > 0 && lss-is-pure-spine rhs && not (pe-has-usage-arrow ty) ->
-    case hash-map-lookup key env of
+  (CLocal _ ty key name [], args) | length-nat args > 0 && lss-is-pure-spine rhs && not (pe-has-usage-arrow ty) ->
+    case hash-map/lookup key env of
       Some value -> case value.lams of
         LssLamKnown (first : rest) -> case remaining ctx first of
-          Some arity | list-length args < arity && all (\lam -> remaining ctx lam == Some arity) rest ->
+          Some arity | length-nat args < arity && all (\lam -> remaining ctx lam == Some arity) rest ->
             case lss-bind-args-lr sp nid args of
               (binds, prefix, next) -> case saturate sp id (CLocal sp ty key name []) prefix arity body of
                 Some result -> Some (pe-wrap-lets sp binds result, next)

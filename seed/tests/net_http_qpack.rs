@@ -129,12 +129,12 @@ fn net_http_qpack_registered_in_manifest_and_no_alloc_safe() {
             .unwrap_or_else(|| panic!("missing layout for {name} in {}", iface.module))
     }
 
-    assert_eq!(layout_of(codec_iface, "QpackIntResult").size, 16);
-    assert_eq!(layout_of(codec_iface, "QpackStrResult").size, 12);
-    assert_eq!(layout_of(codec_iface, "QpackPrefixResult").size, 24);
-    assert_eq!(layout_of(codec_iface, "QpackEncodeResult").size, 8);
-    assert_eq!(layout_of(codec_iface, "QpackDecodeResult").size, 32);
-    assert_eq!(layout_of(codec_iface, "QpackDecoderInst").size, 16);
+    assert_eq!(layout_of(codec_iface, "IntResult").size, 16);
+    assert_eq!(layout_of(codec_iface, "StrResult").size, 12);
+    assert_eq!(layout_of(codec_iface, "PrefixResult").size, 24);
+    assert_eq!(layout_of(codec_iface, "EncodeResult").size, 8);
+    assert_eq!(layout_of(codec_iface, "DecodeResult").size, 32);
+    assert_eq!(layout_of(codec_iface, "DecoderInst").size, 16);
 
     let assert_no_alloc = |iface: &cinch::interface::Iface, fn_name: &str| {
         let entry = iface
@@ -152,44 +152,44 @@ fn net_http_qpack_registered_in_manifest_and_no_alloc_safe() {
     };
 
     for f in [
-        "qpack-static-is-valid",
-        "qpack-static-name",
-        "qpack-static-value",
-        "qpack-static-name-len",
-        "qpack-static-value-len",
-        "qpack-static-known-header",
-        "qpack-static-from-known",
-        "qpack-static-is-sensitive",
-        "qpack-static-write-name-dma",
-        "qpack-static-write-value-dma",
-        "qpack-static-match-name-dma",
-        "qpack-static-match-exact-by-name-dma",
-        "qpack-static-match-known-exact-dma",
-        "qpack-static-match-pair-dma",
+        "static-is-valid",
+        "static-name",
+        "static-value",
+        "static-name-len",
+        "static-value-len",
+        "static-known-header",
+        "static-from-known",
+        "static-is-sensitive",
+        "static-write-name-dma",
+        "static-write-value-dma",
+        "static-match-name-dma",
+        "static-match-exact-by-name-dma",
+        "static-match-known-exact-dma",
+        "static-match-pair-dma",
     ] {
         assert_no_alloc(st_iface, f);
     }
 
     for f in [
-        "qpack-encode-int",
-        "qpack-decode-int",
-        "qpack-huffman-encoded-len",
-        "qpack-huffman-encode",
-        "qpack-huffman-decode",
-        "qpack-encode-string",
-        "qpack-decode-string",
-        "qpack-max-entries",
-        "qpack-encode-prefix",
-        "qpack-decode-prefix",
-        "qpack-table-set-capacity",
-        "qpack-table-insert",
-        "qpack-table-duplicate",
-        "qpack-process-encoder-stream",
-        "qpack-decode-decoder-inst",
-        "qpack-apply-decoder-inst",
-        "qpack-encode-section-zero-hol",
-        "qpack-decode-section-zero-hol",
-        "qpack-decode-section",
+        "encode-int",
+        "decode-int",
+        "huffman-encoded-len",
+        "huffman-encode",
+        "huffman-decode",
+        "encode-string",
+        "decode-string",
+        "max-entries",
+        "encode-prefix",
+        "decode-prefix",
+        "table-set-capacity",
+        "table-insert",
+        "table-duplicate",
+        "process-encoder-stream",
+        "decode-decoder-inst",
+        "apply-decoder-inst",
+        "encode-section-zero-hol",
+        "decode-section-zero-hol",
+        "decode-section",
     ] {
         assert_no_alloc(codec_iface, f);
     }

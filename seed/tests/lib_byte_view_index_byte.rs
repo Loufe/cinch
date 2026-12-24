@@ -346,7 +346,7 @@ fn byte_view_index_byte_has_canonical_documentation() {
     common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     let declaration = declarations
         .iter()
-        .find(|item| item.name == "byte-view-index-byte")
+        .find(|item| item.name == "index-byte")
         .unwrap();
     let doc = declaration.doc.as_ref().unwrap();
     assert!(!doc.legacy);

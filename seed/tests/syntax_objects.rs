@@ -577,7 +577,7 @@ fn native_captured_index_builtin_observations_keep_their_argument_carriers() {
         .replace("Bytes", "U32")
         .replace("length", "toNat")
         .replace(
-            "let payload = bytes-new 3 in use payload (Tag 42)",
+            "let payload = bytes/new 3 in use payload (Tag 42)",
             "use 3 (Tag 42)",
         );
     assert_eq!(
@@ -658,7 +658,7 @@ fn native_captured_index_polymorphic_function_keeps_argument_carriers() {
         .replace("(payload :: Int)", "(payload :: Bytes)")
         .replace(
             "main = use 7 (Tag 42)",
-            "main = let payload = bytes-new 3 in use payload (Tag 42)",
+            "main = let payload = bytes/new 3 in use payload (Tag 42)",
         );
     assert_eq!(
         run_source(&bytes).unwrap(),
@@ -689,7 +689,7 @@ fn native_captured_index_polymorphic_function_keeps_argument_carriers() {
         )
         .replace(
             "main = use 7 (Tag 42)",
-            "main = let bytes = bytes-new 3 in use 7 (Tag 20) + use-bytes bytes (Tag 22)",
+            "main = let bytes = bytes/new 3 in use 7 (Tag 20) + use-bytes bytes (Tag 22)",
         );
     assert_eq!(
         run_source(&independent).unwrap(),
@@ -845,7 +845,7 @@ fn native_syntax_api_once_evaluates_allocating_rhs_once() {
         run_source(source).unwrap(),
         42
     );
-    let out_of_bounds = source.replace("bytes-new 1", "bytes-new 0");
+    let out_of_bounds = source.replace("bytes/new 1", "bytes/new 0");
     let error = check_sources(&out_of_bounds, "native-syntax-empty-buffer.cinch")
         .err()
         .expect("preserving a real length fact must not invent one for an empty buffer")

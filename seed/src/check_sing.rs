@@ -1326,13 +1326,13 @@ impl Checker {
                         let is_promoted_or_op = self.uni.has_promoted_fn(&id)
                             || (vp.quals.is_empty()
                                 && (vp.name.text == "not"
-                                    || Self::promoted_binop_of(&vp.name.text).is_some()));
+                                    || self.promoted_binop(&vp.quals, &vp.name.text).is_some()));
                         if !is_promoted_or_op {
                             return false;
                         }
                     } else if vp.quals.is_empty()
                         && vp.name.text != "not"
-                        && Self::promoted_binop_of(&vp.name.text).is_none()
+                        && self.promoted_binop(&vp.quals, &vp.name.text).is_none()
                     {
                         return false;
                     }
@@ -1457,7 +1457,7 @@ impl Checker {
                             Ok((core, Ty::Adt("Sing".into(), vec![Ty::Bool, res_val])))
                         })());
                     }
-                    if let Some(op) = Self::promoted_binop_of(&vp.name.text) {
+                    if let Some(op) = self.promoted_binop(&vp.quals, &vp.name.text) {
                         if args.len() == 2 {
                             return Some((|| {
                                 use crate::promote::PBinOp;

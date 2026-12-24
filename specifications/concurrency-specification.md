@@ -200,7 +200,7 @@ D-numbers) that amend or interpret this chapter's normative text.
   (D424). The "approved STM effects" of section 7 are the empty set:
   a transaction's steps are pure, the `STM` label marks code that
   runs transactions, and no handler discharges it (D425). `do` for
-  transactions is the `StmSequencing` provider, whose continuations
+  transactions is the `stm/Sequencing` provider, whose continuations
   are checked as called many times, which is the rollback-safe
   ownership discipline (D426). A `TVar` handle is `Copy`; crossing a
   task boundary requires the value type to be shareable; a shared

@@ -1,0 +1,358 @@
+-- | Streaming file handles, extended file metadata (stat/lstat), symbolic links,
+-- permissions (`chmod`), working directory (`getwd`/`chdir`), and `Effect.Stream`
+-- / `Effect.Stream.Section` adapters under `[IO]`.
+
+import effect/fs as fs
+import effect/stream as stream
+import prim/sys as sys
+import data/bool
+import data/bytes
+import data/list
+import data/machine
+import data/nat
+import data/option hiding (from-list, map)
+import data/path (Path, from-string, to-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/fs (NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError)
+import effect/stream (ByteReader, ByteWriter, SystemError)
+import effect/stream/section (ByteReaderAt, reader-at, SeekOrigin, Start, Current, End)
+import effect/dispose (Dispose)
+import effect/throw (Throw)
+import prim/sys hiding (NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError)
+
+export File (..), file-handle
+export open-flag-read, open-flag-write, open-flag-create, open-flag-truncate, open-flag-append, open-flag-excl
+export open, create, open-flags, read, write, seek, read-at
+export flush, truncate, close
+export reader, writer, reader-at
+export StatKind (..)
+export Stat (..), stat-kind, stat-size, stat-mode, stat-mtime-ns, stat-is-dir, stat-is-symlink
+export fs-stat, fs-lstat, fs-symlink, fs-readlink, fs-chmod, fs-getwd, fs-chdir, fs-canonicalize
+export FileEffect, Handle (..), open!, read-bytes!, write-bytes!, sync-close!, with-file!
+
+-- | An open OS file handle owned by the runtime file handle table.
+data File
+  -- | Wrap the opaque runtime file handle word.
+  | File: I64 -> File
+
+-- | Extract the underlying runtime handle word of a `File`.
+file-handle: File -> I64
+file-handle f = case f of File h -> h
+
+-- | Open flag: read access (`1`).
+open-flag-read: I64
+open-flag-read = 1
+
+-- | Open flag: write access (`2`).
+open-flag-write: I64
+open-flag-write = 2
+
+-- | Open flag: create file if missing (`4`).
+open-flag-create: I64
+open-flag-create = 4
+
+-- | Open flag: truncate existing file to zero length (`8`).
+open-flag-truncate: I64
+open-flag-truncate = 8
+
+-- | Open flag: append writes to end of file (`16`).
+open-flag-append: I64
+open-flag-append = 16
+
+-- | Open flag: fail with `AlreadyExists` if file already exists (`32`, exclusive creation).
+open-flag-excl: I64
+open-flag-excl = 32
+
+-- | Detailed file kind distinguishing regular files, directories, symlinks, and special nodes.
+data StatKind
+  -- | Regular file.
+  | StatFile: StatKind
+  -- | Directory.
+  | StatDir: StatKind
+  -- | Symbolic link (returned by `fs-lstat`).
+  | StatSymlink: StatKind
+  -- | Other filesystem node (socket, FIFO, device).
+  | StatOther: StatKind
+
+-- | Extended file metadata: kind, byte size, Unix mode bits, and modification time in Unix nanoseconds.
+data Stat
+  -- | Kind, size in bytes, permission/mode bits, and mtime in Unix nanoseconds.
+  | Stat: StatKind -> U64 -> U32 -> I64 -> Stat
+
+-- | File kind reported by `fs-stat` or `fs-lstat`.
+stat-kind: Stat -> StatKind
+stat-kind st = case st of Stat k _ _ _ -> k
+
+-- | File size in bytes.
+stat-size: Stat -> U64
+stat-size st = case st of Stat _ sz _ _ -> sz
+
+-- | Unix permission bits (e.g. `0o644` = 420, `0o755` = 493).
+stat-mode: Stat -> U32
+stat-mode st = case st of Stat _ _ m _ -> m
+
+-- | Modification time in nanoseconds since the Unix epoch.
+stat-mtime-ns: Stat -> I64
+stat-mtime-ns st = case st of Stat _ _ _ mt -> mt
+
+-- | Whether the stat describes a directory.
+stat-is-dir: Stat -> Bool
+stat-is-dir st = case stat-kind st of StatDir -> True; other -> False
+
+-- | Whether the stat describes a symbolic link.
+stat-is-symlink: Stat -> Bool
+stat-is-symlink st = case stat-kind st of StatSymlink -> True; other -> False
+
+-- | Runtime streaming file and extended filesystem intrinsics.
+foreign import ccall "cinch.runtime.fsOpen" raw-fs-open: Bytes -> I64 -> I64 -> Result I64 I64
+-- | Read up to `max` bytes from a live file handle.
+foreign import ccall "cinch.runtime.fsFileRead" raw-fs-file-read: I64 -> Nat -> Result I64 Bytes
+-- | Write bytes to a live file handle.
+foreign import ccall "cinch.runtime.fsFileWrite" raw-fs-file-write: I64 -> Bytes -> Result I64 Nat
+-- | Reposition a live file handle cursor.
+foreign import ccall "cinch.runtime.fsFileSeek" raw-fs-file-seek: I64 -> I64 -> I64 -> Result I64 I64
+-- | Positional read at offset without advancing the handle cursor.
+foreign import ccall "cinch.runtime.fsFileReadAt" raw-fs-file-read-at: I64 -> I64 -> Nat -> Result I64 Bytes
+-- | Flush/sync buffered data for a live file handle.
+foreign import ccall "cinch.runtime.fsFileFlush" raw-fs-file-flush: I64 -> Result I64 Unit
+-- | Truncate or extend a live file handle to `size` bytes.
+foreign import ccall "cinch.runtime.fsFileTruncate" raw-fs-file-truncate: I64 -> I64 -> Result I64 Unit
+-- | Close a live file handle.
+foreign import ccall "cinch.runtime.fsFileClose" raw-fs-file-close: I64 -> Result I64 Unit
+-- | Stat or lstat a path, returning a 32-byte little-endian metadata record.
+foreign import ccall "cinch.runtime.fsStatExt" raw-fs-stat-ext: Bytes -> Bool -> Result I64 Bytes
+-- | Create a symbolic link at `link` pointing to `target`.
+foreign import ccall "cinch.runtime.fsSymlink" raw-fs-symlink: Bytes -> Bytes -> Result I64 Unit
+-- | Read the target path of a symbolic link.
+foreign import ccall "cinch.runtime.fsReadlink" raw-fs-readlink: Bytes -> Result I64 Bytes
+-- | Change POSIX permission bits on a path.
+foreign import ccall "cinch.runtime.fsChmod" raw-fs-chmod: Bytes -> I64 -> Result I64 Unit
+-- | Query the process current working directory.
+foreign import ccall "cinch.runtime.fsGetwd" raw-fs-getwd: Unit -> Result I64 Bytes
+-- | Change the process current working directory.
+foreign import ccall "cinch.runtime.fsChdir" raw-fs-chdir: Bytes -> Result I64 Unit
+-- | Resolve all symbolic links and relative segments to a canonical absolute path.
+foreign import ccall "cinch.runtime.fsCanonicalize" raw-fs-canonicalize: Bytes -> Result I64 Bytes
+
+-- | Map a positive platform error code to `Effect.Fs.FsError`.
+fs-err-code: I64 -> fs/Error
+fs-err-code c = case c of
+  1 -> NotFound
+  2 -> PermissionDenied
+  3 -> AlreadyExists
+  4 -> NotADirectory
+  5 -> IsADirectory
+  6 -> InvalidName
+  _ -> IoError
+
+-- | Map `FsError` to `SysError` for `Effect.Stream.StreamSystemError`.
+sys-err-of-fs: fs/Error -> Error
+sys-err-of-fs e = case e of
+  NotFound -> sys/NotFound
+  PermissionDenied -> sys/PermissionDenied
+  AlreadyExists -> sys/AlreadyExists
+  NotADirectory -> sys/NotADirectory
+  IsADirectory -> sys/IsADirectory
+  InvalidName -> sys/InvalidName
+  IoError -> sys/IoError
+
+-- | Open a file with explicit bitmask `flags` and Unix creation `mode` (0 uses OS default 0o666 masked by umask).
+open-flags: Path -> I64 -> U32 -> [IO] Result fs/Error File
+open-flags p flags mode =
+  case raw-fs-open (to-bytes (to-string p)) flags (u32-to-i64 mode) of
+    Err c -> Err (fs-err-code c)
+    Ok h -> Ok (File h)
+
+-- | Open an existing file for reading.
+open: Path -> [IO] Result fs/Error File
+open p = open-flags p open-flag-read 0
+
+-- | Create or truncate a file for reading and writing (mode `0o644`).
+create: Path -> [IO] Result fs/Error File
+create p = open-flags p (wrapping-add-i64 (wrapping-add-i64 (wrapping-add-i64 open-flag-read open-flag-write) open-flag-create) open-flag-truncate) 420
+
+-- | Read up to `max-bytes` from an open file (empty `Bytes` indicates EOF).
+read: File -> U64 -> [IO] Result fs/Error Bytes
+read f max-bytes = case f of
+  File h -> case checked-u64-to-i64 max-bytes of
+    None -> Err InvalidName
+    Some m64 ->
+      if 0 <= m64 then
+        case raw-fs-file-read h (from-i64 m64) of
+          Err c -> Err (fs-err-code c)
+          Ok bs -> Ok bs
+      else Err InvalidName
+
+-- | Write `bs` to an open file, returning the number of bytes written.
+write: File -> Bytes -> [IO] Result fs/Error U64
+write f bs = case f of
+  File h -> case raw-fs-file-write h bs of
+    Err c -> Err (fs-err-code c)
+    Ok n -> case checked-to-i64 n of
+      None -> Err IoError
+      Some n64 -> Ok (wrapping-i64-to-u64 n64)
+
+-- | Seek an open file relative to `SeekStart`, `SeekCurrent`, or `SeekEnd`, returning the new offset.
+seek: File -> SeekOrigin -> I64 -> [IO] Result fs/Error U64
+seek f origin offset = case f of
+  File h ->
+    let whence = (case origin of Start -> (0: I64); Current -> 1; End -> 2) in
+    case raw-fs-file-seek h offset whence of
+      Err c -> Err (fs-err-code c)
+      Ok pos -> if 0 <= pos then Ok (wrapping-i64-to-u64 pos) else Err IoError
+
+-- | Read up to `max-bytes` starting at absolute byte `offset` without moving the file cursor.
+read-at: File -> U64 -> U64 -> [IO] Result fs/Error Bytes
+read-at f offset max-bytes = case f of
+  File h -> case checked-u64-to-i64 offset of
+    None -> Err InvalidName
+    Some off64 -> case checked-u64-to-i64 max-bytes of
+      None -> Err InvalidName
+      Some m64 ->
+        if 0 <= m64 then
+          case raw-fs-file-read-at h off64 (from-i64 m64) of
+            Err c -> Err (fs-err-code c)
+            Ok bs -> Ok bs
+        else Err InvalidName
+
+-- | Flush and sync buffered data to storage.
+flush: File -> [IO] Result fs/Error Unit
+flush f = case f of
+  File h -> case raw-fs-file-flush h of
+    Err c -> Err (fs-err-code c)
+    Ok u -> Ok u
+
+-- | Truncate or extend an open file to `size` bytes.
+truncate: File -> U64 -> [IO] Result fs/Error Unit
+truncate f size = case f of
+  File h -> case checked-u64-to-i64 size of
+    None -> Err InvalidName
+    Some sz64 -> case raw-fs-file-truncate h sz64 of
+      Err c -> Err (fs-err-code c)
+      Ok u -> Ok u
+
+-- | Close an open file handle. Subsequent calls on the handle return `Err InvalidName`.
+close: File -> [IO] Result fs/Error Unit
+close f = case f of
+  File h -> case raw-fs-file-close h of
+    Err c -> Err (fs-err-code c)
+    Ok u -> Ok u
+
+-- | Adapt an open `File` as an `Effect.Stream.ByteReader` (borrows handle; caller closes it).
+#[diverges]
+reader: File -> ByteReader
+reader f = stream/reader (\n ->
+  case read f n of
+    Err e -> (Err (SystemError (sys-err-of-fs e)), reader f)
+    Ok chunk -> (Ok chunk, reader f))
+
+-- | Adapt an open `File` as an `Effect.Stream.ByteWriter` (borrows handle; caller closes it).
+#[diverges]
+writer: File -> ByteWriter
+writer f = stream/writer (\chunk ->
+  case write f chunk of
+    Err e -> (Err (SystemError (sys-err-of-fs e)), writer f)
+    Ok n -> (Ok n, writer f))
+
+-- | Adapt an open `File` as an `Effect.Stream.Section.ByteReaderAt` for random-access streaming (e.g. `Effect.Zip`).
+reader-at: File -> ByteReaderAt
+reader-at f = section/reader-at (\offset count ->
+  case read-at f offset count of
+    Err e -> Err (SystemError (sys-err-of-fs e))
+    Ok chunk -> Ok chunk)
+
+-- | Decode a 32-byte stat record returned by `cinch_fs_stat_ext`.
+decode-stat: Bytes -> Result fs/Error Stat
+decode-stat raw =
+  if len-i64 raw < 32 then Err IoError
+  else
+    let kind-code = load-le64-at raw 0 in
+    let kind = if eq-u64 kind-code 1 then StatFile else if eq-u64 kind-code 2 then StatDir else if eq-u64 kind-code 3 then StatSymlink else StatOther in
+    let sz = load-le64-at raw 8 in
+    let mode = wrapping-u64-to-u32 (load-le64-at raw 16) in
+    let mtime = wrapping-u64-to-i64 (load-le64-at raw 24) in
+    Ok (Stat kind sz mode mtime)
+
+-- | Query extended metadata following symbolic links (`stat`).
+fs-stat: Path -> [IO] Result fs/Error Stat
+fs-stat p = case raw-fs-stat-ext (to-bytes (to-string p)) True of
+  Err c -> Err (fs-err-code c)
+  Ok raw -> decode-stat raw
+
+-- | Query extended metadata without following a final symbolic link (`lstat`).
+fs-lstat: Path -> [IO] Result fs/Error Stat
+fs-lstat p = case raw-fs-stat-ext (to-bytes (to-string p)) False of
+  Err c -> Err (fs-err-code c)
+  Ok raw -> decode-stat raw
+
+-- | Create a symbolic link at `link-path` pointing to `dest`.
+fs-symlink: Path -> Path -> [IO] Result fs/Error Unit
+fs-symlink dest link-path = case raw-fs-symlink (to-bytes (to-string dest)) (to-bytes (to-string link-path)) of
+  Err c -> Err (fs-err-code c)
+  Ok u -> Ok u
+
+-- | Read the target of the symbolic link at `p`.
+fs-readlink: Path -> [IO] Result fs/Error Path
+fs-readlink p = case raw-fs-readlink (to-bytes (to-string p)) of
+  Err c -> Err (fs-err-code c)
+  Ok bs -> case from-bytes bs of
+    Some s -> Ok (from-string s)
+    None -> Err InvalidName
+
+-- | Change POSIX permission bits on `p`.
+fs-chmod: Path -> U32 -> [IO] Result fs/Error Unit
+fs-chmod p mode =
+  case raw-fs-chmod (to-bytes (to-string p)) (u32-to-i64 mode) of
+    Err c -> Err (fs-err-code c)
+    Ok u -> Ok u
+
+-- | Return the current working directory of this process.
+fs-getwd: [IO] Result fs/Error Path
+fs-getwd = case raw-fs-getwd () of
+  Err c -> Err (fs-err-code c)
+  Ok bs -> case from-bytes bs of
+    Some s -> Ok (from-string s)
+    None -> Err InvalidName
+
+-- | Change the current working directory of this process.
+fs-chdir: Path -> [IO] Result fs/Error Unit
+fs-chdir p = case raw-fs-chdir (to-bytes (to-string p)) of
+  Err c -> Err (fs-err-code c)
+  Ok u -> Ok u
+
+-- | Resolve all symbolic links and relative components to a canonical absolute path.
+fs-canonicalize: Path -> [IO] Result fs/Error Path
+fs-canonicalize p = case raw-fs-canonicalize (to-bytes (to-string p)) of
+  Err c -> Err (fs-err-code c)
+  Ok bs -> case from-bytes bs of
+    Some s -> Ok (from-string s)
+    None -> Err InvalidName
+
+-- =========================================================================
+-- Mockable fine-grained file effect surface (`#[direct] effect File`)
+-- =========================================================================
+
+data %1 Handle
+  | MkFileHandle: I64 -> Handle
+
+#[direct]
+effect FileEffect
+  open!: Path -> [FileEffect, Throw fs/Error] Handle
+  read-bytes!: Mut Handle -> [FileEffect, Throw fs/Error] Bytes
+  write-bytes!: Mut Handle -> Bytes -> [FileEffect, Throw fs/Error] Unit
+  sync-close!: Handle %1 -> [FileEffect] Unit
+
+with-file!:
+  forall a.
+  [FileEffect, Throw fs/Error] Handle ->
+  (forall (s: Region). Mut s Handle -> [FileEffect, Throw fs/Error] a) ->
+  [FileEffect, Throw fs/Error] a
+with-file! acquire body = do
+  using f <- acquire with (\h -> sync-close! h)
+  result <- body f
+  sync-close! f
+  pure result
+
+instance Dispose_FileHandle: Dispose Handle [FileEffect]
+  dispose h = sync-close! h

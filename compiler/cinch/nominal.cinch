@@ -1,23 +1,27 @@
 -- Definition-site nominal contracts. These private type facts grant no
 -- source names; only the interface's export table builds a source scope.
 
+import data/hash-map as hash-map
+import data/list as list
+import cinch/ast as ast
+import data/string as string
 import cinch/ast
 import cinch/builtin/names (array-type-name, cell-type-name, cell-effect-name)
 import cinch/report (Diagnostic)
 import cinch/document
 import text/lex/token (Span)
 import algebra/semigroup
-import data/bytes (bytes-len-i64, bytes-set-u8-at, bytes-new, bytes-set)
-import data/nat (nat-div, nat-rem, nat-from-i64)
+import data/bytes (len-i64, set-u8-at, new, set)
+import data/nat (div, rem, from-i64)
 import data/machine (eq-u8, wrapping-u8-to-i64, wrapping-shl-i64, wrapping-sub-i64, wrapping-add-i64, lt-i64, bit-and-i64, wrapping-shr-i64, wrapping-i64-to-u8)
-import data/char (char-from-code)
-import data/string (string-slice-bytes, string-get-u8-at, string-byte-length-i64, string-byte-length, string-from-bytes)
-import text/scan (string-starts-with)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (elem, all)
+import data/char (from-code)
+import data/string (slice-bytes, get-u8-at, byte-length-i64, byte-length, from-bytes)
+import text/scan (string-starts-with, string-split-on)
+import data/hash-map (HashMap, empty)
+import data/list (elem, all, reverse)
 
 export GlobalSymbol (..)
-export dotted-member, dotted-owner, source-global, object-global, decode-defining-global
+export definition-home, definition-member, names-definition, dotted-member, dotted-owner, source-global, object-global, decode-defining-global
 export interface-global, interface-identity, raw-interface-global, valid-raw-interface-global, encode-identity, decode-identity, resolved-entry-valid, resolved-nominals
 export resolved-text, qualify-resolved, kernel-type-name, qualify-refinement-predicate, resolved-measures
 export global-data-core-nil, global-data-core-cons, global-data-core-list, global-data-core-result, global-data-core-option, global-data-core-some, global-data-core-none, global-data-core-ok, global-data-core-err, global-data-string-string, global-data-string-length, global-data-fromlist-fromlist, global-data-fromlist-fromlist-from-list, global-relation-ord-ord, global-data-ordering-ordering, global-data-ordering-lt, global-data-ordering-eq, global-data-ordering-gt, global-algebra-arithmetic-nonzero, global-data-bool-not
@@ -54,10 +58,10 @@ text doc = case doc of JStr value -> value; other -> ""
 -- Callers pack the whole name once, without a numeral string (and its
 -- UTF-8 check) per character or a copy of the encoded suffix at every
 -- step.
-encode-identity: List Char -> List Char -> List Char
+encode-identity: list/List Char -> list/List Char -> list/List Char
 encode-identity chars rest = case chars of
   [] -> rest
-  c : more -> let code = char-code c in
+  c : more -> let code = code c in
     if plain-code code then c : (encode-identity more rest)
     else escaped-code code (encode-identity more rest)
 -- The decimal fallback this replaced spent four characters on every
@@ -65,16 +69,16 @@ encode-identity chars rest = case chars of
 -- `46_`, and the plain class is the whole difference on identifier text.
 plain-code: Nat -> Bool
 plain-code code = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code == 95
-escaped-code: Nat -> List Char -> List Char
+escaped-code: Nat -> list/List Char -> list/List Char
 escaped-code code rest =
   if code < 128 then escape-byte code rest
-  else if code < 2048 then escape-byte (192 + nat-div code 64) (escape-byte (128 + nat-rem code 64) rest)
-  else if code < 65536 then escape-byte (224 + nat-div code 4096)
-    (escape-byte (128 + nat-rem (nat-div code 64) 64) (escape-byte (128 + nat-rem code 64) rest))
-  else escape-byte (240 + nat-div code 262144) (escape-byte (128 + nat-rem (nat-div code 4096) 64)
-    (escape-byte (128 + nat-rem (nat-div code 64) 64) (escape-byte (128 + nat-rem code 64) rest)))
-escape-byte: Nat -> List Char -> List Char
-escape-byte byte rest = '$' : (hex-digit (nat-div byte 16)) : (hex-digit (nat-rem byte 16)) : rest
+  else if code < 2048 then escape-byte (192 + div code 64) (escape-byte (128 + rem code 64) rest)
+  else if code < 65536 then escape-byte (224 + div code 4096)
+    (escape-byte (128 + rem (div code 64) 64) (escape-byte (128 + rem code 64) rest))
+  else escape-byte (240 + div code 262144) (escape-byte (128 + rem (div code 4096) 64)
+    (escape-byte (128 + rem (div code 64) 64) (escape-byte (128 + rem code 64) rest)))
+escape-byte: Nat -> list/List Char -> list/List Char
+escape-byte byte rest = '$' : (hex-digit (div byte 16)) : (hex-digit (rem byte 16)) : rest
 hex-digit: Nat -> Char
 hex-digit n = if n < 10 then digit-char n
   else if n == 10 then 'a' else if n == 11 then 'b' else if n == 12 then 'c'
@@ -89,23 +93,23 @@ digit-char n = if n == 0 then '0' else if n == 1 then '1' else if n == 2 then '2
 -- `0x10FFFF` are all refused rather than guessed. An encoded run ends at
 -- the first character outside the grammar, which is how a name embedded in
 -- a longer spelling keeps its suffix.
-decode-char-len: List Char -> Nat
+decode-char-len: list/List Char -> Nat
 decode-char-len cs = case cs of [] -> 0; _ : rest -> 1 + decode-char-len rest
 
-decode-identity: List Char -> Option (String, List Char)
+decode-identity: list/List Char -> Option (String, list/List Char)
 decode-identity chars = case decode-run chars [] of
   Some (reversed, rest) -> Some (pack (reverse reversed), rest)
   None -> None
-decode-run: List Char -> List Char -> Option (List Char, List Char)
+decode-run: list/List Char -> list/List Char -> Option (list/List Char, list/List Char)
 decode-run chars reversed = decode-run-f (decode-char-len chars + 1) chars reversed
 
 #[decreases(fuel)]
-decode-run-f: Nat -> List Char -> List Char -> Option (List Char, List Char)
+decode-run-f: Nat -> list/List Char -> list/List Char -> Option (list/List Char, list/List Char)
 decode-run-f fuel chars reversed =
   if fuel == 0 then None
   else case chars of
     [] -> Some (reversed, [])
-    c : rest -> let code = char-code c in
+    c : rest -> let code = code c in
       if plain-code code then decode-run-f (fuel - 1) rest (c : reversed)
       else if code == 36 then (case hex-byte rest of
         Some (lead, more) -> (case decode-scalar lead more of
@@ -117,46 +121,46 @@ decode-run-f fuel chars reversed =
 -- field width, which is the same number for every value its width admits:
 -- `lead >= 194` for two bytes is `lead mod 32 = lead - 192`, and a
 -- continuation byte's `mod 64` is its `- 128`. That keeps every step total.
-decode-scalar: Nat -> List Char -> Option (Char, List Char)
+decode-scalar: Nat -> list/List Char -> Option (Char, list/List Char)
 decode-scalar lead chars =
   if lead < 128 then scalar-char lead 0 chars
   else if lead < 194 then None
   else if lead < 224 then (case continuation-byte chars of
-    Some (first, more) -> scalar-char ((nat-rem lead 32) * 64 + nat-rem first 64) 128 more
+    Some (first, more) -> scalar-char ((rem lead 32) * 64 + rem first 64) 128 more
     None -> None)
   else if lead < 240 then (case continuation-byte chars of
     Some (first, more) -> (case continuation-byte more of
-      Some (second, after) -> scalar-char ((nat-rem lead 16) * 4096 + (nat-rem first 64) * 64 + nat-rem second 64) 2048 after
+      Some (second, after) -> scalar-char ((rem lead 16) * 4096 + (rem first 64) * 64 + rem second 64) 2048 after
       None -> None)
     None -> None)
   else if lead < 245 then (case continuation-byte chars of
     Some (first, more) -> (case continuation-byte more of
       Some (second, after) -> (case continuation-byte after of
-        Some (third, done) -> scalar-char ((nat-rem lead 8) * 262144 + (nat-rem first 64) * 4096 + (nat-rem second 64) * 64 + nat-rem third 64) 65536 done
+        Some (third, done) -> scalar-char ((rem lead 8) * 262144 + (rem first 64) * 4096 + (rem second 64) * 64 + rem third 64) 65536 done
         None -> None)
       None -> None)
     None -> None)
   else None
-scalar-char: Nat -> Nat -> List Char -> Option (Char, List Char)
-scalar-char code minimum rest = if code < minimum then None else case char-from-code code of
+scalar-char: Nat -> Nat -> list/List Char -> Option (Char, list/List Char)
+scalar-char code minimum rest = if code < minimum then None else case from-code code of
   Some scalar -> Some (scalar, rest)
   None -> None
-continuation-byte: List Char -> Option (Nat, List Char)
+continuation-byte: list/List Char -> Option (Nat, list/List Char)
 continuation-byte chars = case chars of
-  c : rest -> if char-code c == 36 then (case hex-byte rest of
+  c : rest -> if code c == 36 then (case hex-byte rest of
     Some (byte, more) -> if byte >= 128 && byte < 192 then Some (byte, more) else None
     None -> None)
     else None
   [] -> None
-hex-byte: List Char -> Option (Nat, List Char)
+hex-byte: list/List Char -> Option (Nat, list/List Char)
 hex-byte chars = case hex-digit-code chars of
   Some (high, more) -> (case hex-digit-code more of
     Some (low, rest) -> Some (high * 16 + low, rest)
     None -> None)
   None -> None
-hex-digit-code: List Char -> Option (Nat, List Char)
+hex-digit-code: list/List Char -> Option (Nat, list/List Char)
 hex-digit-code chars = case chars of
-  c : rest -> let code = char-code c in
+  c : rest -> let code = code c in
     if code >= 48 && code <= 57 then Some (code - 48, rest)
     else if code >= 97 && code <= 102 then Some (code - 87, rest)
     else None
@@ -183,14 +187,14 @@ identity-escaped-size-f: Nat -> String -> I64 -> I64 -> I64 -> I64
 identity-escaped-size-f fuel input length at size =
   if fuel == 0 then size
   else if lt-i64 at length then
-    let code = classify-identity-byte (string-get-u8-at input at)
+    let code = classify-identity-byte (get-u8-at input at)
         next = if lt-i64 code 256 then wrapping-add-i64 size 1 else wrapping-add-i64 size 3
     in identity-escaped-size-f (fuel - 1) input length (wrapping-add-i64 at 1) next
   else size
 
 identity-escaped-size: String -> I64 -> I64
 identity-escaped-size input start =
-  identity-escaped-size-f (string-byte-length input) input (string-byte-length-i64 input) 0 start
+  identity-escaped-size-f (byte-length input) input (byte-length-i64 input) 0 start
 
 identity-digit: I64 -> U8
 identity-digit code =
@@ -204,38 +208,38 @@ write-identity-loop: Nat -> String -> I64 -> I64 -> Bytes -> I64 -> I64 -> Bool
 write-identity-loop fuel input length at output pos limit =
   if at == length then pos == limit
   else if fuel == 0 then False
-  else if 0 <= pos && pos < bytes-len-i64 output then
-    let code = classify-identity-byte (string-get-u8-at input at)
+  else if 0 <= pos && pos < len-i64 output then
+    let code = classify-identity-byte (get-u8-at input at)
         next = wrapping-add-i64 at 1
     in if lt-i64 code 256 then
-      let plain = bytes-set-u8-at output pos (wrapping-i64-to-u8 code) in
+      let plain = set-u8-at output pos (wrapping-i64-to-u8 code) in
       write-identity-loop (fuel - 1) input length next output (wrapping-add-i64 pos 1) limit
     else
       let hi = wrapping-add-i64 pos 1
           lo = wrapping-add-i64 pos 2
-      in if 0 <= hi && hi < bytes-len-i64 output && 0 <= lo && lo < bytes-len-i64 output then
-        let dollar = bytes-set-u8-at output pos 36
-            high = bytes-set-u8-at output hi (identity-digit (bit-and-i64 (wrapping-shr-i64 code 4) 15))
-            low = bytes-set-u8-at output lo (identity-digit (bit-and-i64 code 15))
+      in if 0 <= hi && hi < len-i64 output && 0 <= lo && lo < len-i64 output then
+        let dollar = set-u8-at output pos 36
+            high = set-u8-at output hi (identity-digit (bit-and-i64 (wrapping-shr-i64 code 4) 15))
+            low = set-u8-at output lo (identity-digit (bit-and-i64 code 15))
         in write-identity-loop (fuel - 1) input length next output (wrapping-add-i64 pos 3) limit
       else False
   else False
 
 write-identity-bytes: String -> Bytes -> I64 -> I64 -> Bool
 write-identity-bytes input output pos limit =
-  write-identity-loop (string-byte-length input) input (string-byte-length-i64 input) 0 output pos limit
+  write-identity-loop (byte-length input) input (byte-length-i64 input) 0 output pos limit
 
 identity-global-bytes: String -> Option String
 identity-global-bytes input =
-  let size = string-byte-length input in
+  let size = byte-length input in
   if size > 715827881 then None else
     let required = identity-escaped-size input 2
     in if 2 <= required then
-        let count = nat-from-i64 required
-            output = bytes-new count
-            first = bytes-set output 0 105
-            second = bytes-set output 1 46
-        in if write-identity-bytes input output 2 required then string-from-bytes output else None
+        let count = from-i64 required
+            output = new count
+            first = set output 0 105
+            second = set output 1 46
+        in if write-identity-bytes input output 2 required then from-bytes output else None
        else None
 interface-global: String -> String
 interface-global identity = case identity-global-bytes identity of
@@ -247,21 +251,21 @@ interface-global identity = case identity-global-bytes identity of
 -- fill both components directly in the final UTF-8 buffer.
 qualified-bytes: Bool -> String -> String -> Option String
 qualified-bytes source home member =
-  let n = string-byte-length home
-      m = string-byte-length member
+  let n = byte-length home
+      m = byte-length member
   in if n + m > 715827881 then None else
     let sep = identity-escaped-size home 2
         size = identity-escaped-size member (wrapping-add-i64 sep 1)
     in if 2 <= sep && sep < size then
-        let count = nat-from-i64 size
-            at = nat-from-i64 sep
-            output = bytes-new count
-            first = if source then bytes-set output 0 109 else bytes-set output 0 111
-            second = bytes-set output 1 46
-            dot = bytes-set output at 46
+        let count = from-i64 size
+            at = from-i64 sep
+            output = new count
+            first = if source then set output 0 109 else set output 0 111
+            second = set output 1 46
+            dot = set output at 46
         in if write-identity-bytes home output 2 sep &&
               write-identity-bytes member output (wrapping-add-i64 sep 1) size
-           then string-from-bytes output else None
+           then from-bytes output else None
        else None
 
 qualified-global: Bool -> String -> String -> String
@@ -279,7 +283,7 @@ object-global home member = qualified-global False home member
 raw-interface-global: String -> Option String
 raw-interface-global name =
   if string-starts-with "i." name then
-    case decoded-identity True (string-byte-length-i64 name) name of
+    case decoded-identity True (byte-length-i64 name) name of
       Ok identity -> Some identity
       Err _ -> None
   else None
@@ -299,7 +303,7 @@ raw-identity-size: Nat -> String -> I64 -> I64 -> I64 -> I64
 raw-identity-size fuel input end at size =
   if fuel == 0 || at >= end then size
   else
-    let step = if eq-u8 (string-get-u8-at input at) 36 then 3 else 1 in
+    let step = if eq-u8 (get-u8-at input at) 36 then 3 else 1 in
     raw-identity-size (fuel - 1) input end (wrapping-add-i64 at step) (wrapping-add-i64 size 1)
 
 raw-identity-hex: U8 -> I64
@@ -312,8 +316,8 @@ raw-identity-hex byte =
 -- denotes a malformed escape, including a noncanonical object spelling.
 unescape-byte: Bool -> String -> I64 -> I64
 unescape-byte canonical input at =
-  let high = raw-identity-hex (string-get-u8-at input (wrapping-add-i64 at 1))
-      low = raw-identity-hex (string-get-u8-at input (wrapping-add-i64 at 2))
+  let high = raw-identity-hex (get-u8-at input (wrapping-add-i64 at 1))
+      low = raw-identity-hex (get-u8-at input (wrapping-add-i64 at 2))
   in if high < 16 && low < 16 then
     let byte = wrapping-add-i64 (wrapping-shl-i64 high 4) low in
     if canonical && lt-i64 (classify-identity-byte (wrapping-i64-to-u8 byte)) 256 then -1 else byte
@@ -321,14 +325,14 @@ unescape-byte canonical input at =
 
 valid-raw-interface-global: String -> Bool
 valid-raw-interface-global name =
-  string-starts-with "i." name && valid-raw-identity-scan (string-byte-length name) name (string-byte-length-i64 name) 2
+  string-starts-with "i." name && valid-raw-identity-scan (byte-length name) name (byte-length-i64 name) 2
 #[decreases(fuel)]
 valid-raw-identity-scan: Nat -> String -> I64 -> I64 -> Bool
 valid-raw-identity-scan fuel name end at =
   if at == end then True
   else if fuel == 0 || at > end then False
   else
-    let code = string-get-u8-at name at in
+    let code = get-u8-at name at in
     if lt-i64 (classify-identity-byte code) 256 then valid-raw-identity-scan (fuel - 1) name end (wrapping-add-i64 at 1)
     else if eq-u8 code 36 && wrapping-add-i64 at 2 < end then
       let byte = unescape-byte True name at in
@@ -340,30 +344,30 @@ valid-raw-identity-scan fuel name end at =
 #[decreases(fuel)]
 write-raw-identity: Nat -> Bool -> I64 -> String -> I64 -> I64 -> Bytes -> I64 -> Bool
 write-raw-identity fuel canonical separator input end at output pos =
-  if at == end then pos == bytes-len-i64 output
+  if at == end then pos == len-i64 output
   else if fuel == 0 || at > end then False
-  else if 0 <= pos && pos < bytes-len-i64 output then
-    let code = string-get-u8-at input at in
+  else if 0 <= pos && pos < len-i64 output then
+    let code = get-u8-at input at in
     if lt-i64 (classify-identity-byte code) 256 || (at == separator && eq-u8 code 46) then
-      let written = bytes-set-u8-at output pos code in
+      let written = set-u8-at output pos code in
       write-raw-identity (fuel - 1) canonical separator input end (wrapping-add-i64 at 1) output (wrapping-add-i64 pos 1)
     else if eq-u8 code 36 && wrapping-add-i64 at 2 < end then
       let byte = unescape-byte canonical input at in
       if byte < 0 then False else
-        let written = bytes-set-u8-at output pos (wrapping-i64-to-u8 byte) in
+        let written = set-u8-at output pos (wrapping-i64-to-u8 byte) in
         write-raw-identity (fuel - 1) canonical separator input end (wrapping-add-i64 at 3) output (wrapping-add-i64 pos 1)
     else False
   else False
 
 decoded-identity: Bool -> I64 -> String -> Result String String
 decoded-identity canonical separator input =
-  let end = string-byte-length-i64 input
-      fuel = string-byte-length input
+  let end = byte-length-i64 input
+      fuel = byte-length input
       size = raw-identity-size fuel input end 2 0
   in if 0 <= size then
-      let output = bytes-new (nat-from-i64 size) in
+      let output = new (from-i64 size) in
       if write-raw-identity fuel canonical separator input end 2 output 0 then
-        (case string-from-bytes output of
+        (case from-bytes output of
           Some decoded -> Ok decoded
           None -> Err "invalid encoded defining identity")
       else Err "invalid encoded defining identity"
@@ -376,27 +380,52 @@ last-dot-byte: String -> Nat -> I64 -> Option Nat
 last-dot-byte name remaining end =
   if remaining == 0 then None else
     let at = wrapping-sub-i64 end 1 in
-    if eq-u8 (string-get-u8-at name at) 46 then Some (remaining - 1)
+    if eq-u8 (get-u8-at name at) 46 then Some (remaining - 1)
     else last-dot-byte name (remaining - 1) at
+
+-- | The compiler's tables name a library definition by its whole identity,
+-- `home.member`. The home is a slash path, so the first dot ends it even when
+-- the member is an operator. A name with no home is its own home and member.
+definition-home: String -> String
+definition-home identity = case string-split-on "." identity of
+  home : _ -> home
+  [] -> identity
+
+definition-member: String -> String
+definition-member identity =
+  let home = byte-length (definition-home identity) in
+  let size = byte-length identity in
+  if home == size then identity else slice-bytes identity (home + 1) size
+
+-- | Whether `written`, a name in source text with no scope to resolve it in
+-- (`concat`, `string/concat`), can name the library definition `identity`.
+names-definition: String -> String -> Bool
+names-definition written identity = case reverse (string-split-on "/" written) of
+  [member] -> member == definition-member identity
+  member : alias : _ -> member == definition-member identity
+    && (case reverse (string-split-on "/" (definition-home identity)) of
+      home : _ -> alias == home
+      [] -> False)
+  [] -> False
 
 dotted-member: String -> String
 dotted-member name =
-  let size = string-byte-length name in
-  case last-dot-byte name size (string-byte-length-i64 name) of
-    Some dot -> string-slice-bytes name (dot + 1) size
+  let size = byte-length name in
+  case last-dot-byte name size (byte-length-i64 name) of
+    Some dot -> slice-bytes name (dot + 1) size
     None -> name
 
 dotted-owner: String -> String -> String
 dotted-owner fallback name =
-  case last-dot-byte name (string-byte-length name) (string-byte-length-i64 name) of
-    Some dot -> string-slice-bytes name 0 dot
+  case last-dot-byte name (byte-length name) (byte-length-i64 name) of
+    Some dot -> slice-bytes name 0 dot
     None -> fallback
 
 #[decreases(fuel)]
 member-separator: Nat -> String -> I64 -> I64 -> I64
 member-separator fuel input end at =
   if fuel == 0 || at >= end then at
-  else if eq-u8 (string-get-u8-at input at) 46 then at
+  else if eq-u8 (get-u8-at input at) 46 then at
   else member-separator (fuel - 1) input end (wrapping-add-i64 at 1)
 
 -- The caller has recognized the i. or m. prefix. A literal separator is
@@ -405,8 +434,8 @@ member-separator fuel input end at =
 -- use escaped ASCII while object admission requires canonical spelling.
 decode-defining-global: Bool -> String -> Result String String
 decode-defining-global qualified name =
-  let end = string-byte-length-i64 name
-      separator = if qualified then member-separator (string-byte-length name) name end 2 else end
+  let end = byte-length-i64 name
+      separator = if qualified then member-separator (byte-length name) name end 2 else end
   in if qualified && separator >= end then Err "source defining identity has no member"
      else if separator == 2 then Err "empty encoded defining identity"
      else case decoded-identity False separator name of
@@ -438,7 +467,7 @@ global-data-core-ok = "i.data$2fcore$2eOk"  -- data/core.Ok
 global-data-core-err: String
 global-data-core-err = "i.data$2fcore$2eErr"  -- data/core.Err
 global-data-string-length: String
-global-data-string-length = "i.data$2fstring$2estring$2dlength"
+global-data-string-length = "i.data$2fstring$2elength"
 global-data-string-string: String
 global-data-string-string = "i.data$2fstring$2eString"  -- data/string.String
 global-data-fromlist-fromlist: String
@@ -586,18 +615,18 @@ kernel-type-name name = case name of
   "OffsetOf" -> True
   _ -> array-type-name name || cell-type-name name
 nonempty: Json -> Bool
-nonempty doc = case doc of JStr value -> string-byte-length value > 0; other -> False
+nonempty doc = case doc of JStr value -> byte-length value > 0; other -> False
 indexed-name: String -> HashMap String () -> Bool
-indexed-name name seen = case hash-map-lookup name seen of Some _ -> True; None -> False
+indexed-name name seen = case hash-map/lookup name seen of Some _ -> True; None -> False
 constructor-index: Json -> HashMap String () -> Nat -> Option (HashMap String (), Nat)
 constructor-index rows seen count = case rows of
-  JArr (JStr name) rest | string-byte-length name > 0 && not (indexed-name name seen) ->
-    constructor-index rest (hash-map-insert name () seen) (count + 1)
+  JArr (JStr name) rest | byte-length name > 0 && not (indexed-name name seen) ->
+    constructor-index rest (hash-map/insert name () seen) (count + 1)
   JArrEnd -> Some (seen, count)
   other -> None
-valid-parameters: Json -> Json -> List String -> Bool
+valid-parameters: Json -> Json -> list/List String -> Bool
 valid-parameters rows names seen = case (rows, names) of
-  (JArr row rest, JArr (JStr name) more) -> name == text (field "name" row) && string-byte-length name > 0 && not (elem name seen)
+  (JArr row rest, JArr (JStr name) more) -> name == text (field "name" row) && byte-length name > 0 && not (elem name seen)
     && nonempty (field "kind" row) && (case field "implicit" row of JBool value -> True; other -> False)
     && valid-parameters rest more (name : seen)
   (JArrEnd, JArrEnd) -> True
@@ -614,10 +643,10 @@ null-field name row = present name row && (case field name row of JNull -> True;
 usage-member: String -> Json -> Bool
 usage-member name rows = case rows of JArr (JStr first) rest -> name == first || usage-member name rest; other -> False
 -- | Reject executable or layout metadata in the dedicated usage-only constructor rows.
-usage-keys: Json -> List String -> Bool
+usage-keys: Json -> list/List String -> Bool
 usage-keys row seen = case row of
   JObj key value rest -> elem key ["identity", "fields", "result"] && not (elem key seen) && usage-keys rest (key : seen)
-  JObjEnd -> list-length seen == 3
+  JObjEnd -> length-nat seen == 3
   other -> False
 -- | Validate complete constructor coverage before a later typed field decoder can use the proof.
 usage-rows-valid: Json -> HashMap String () -> HashMap String () -> Nat -> Bool
@@ -625,39 +654,39 @@ usage-rows-valid rows constructors seen remaining = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
     remaining > 0 && usage-keys row [] && indexed-name identity constructors && not (indexed-name identity seen)
     && nonempty (field "result" row) && usage-strings (field "fields" row)
-    && usage-rows-valid rest constructors (hash-map-insert identity () seen) (saturating-sub remaining 1)
+    && usage-rows-valid rest constructors (hash-map/insert identity () seen) (saturating-sub remaining 1)
   JArrEnd -> remaining == 0
   other -> False
 -- | Keep field syntax nonempty; its carrier grammar is checked independently after kind admission.
 usage-strings: Json -> Bool
 usage-strings rows = case rows of JArr first rest -> nonempty first && usage-strings rest; JArrEnd -> True; other -> False
 -- | Keep a proof-bearing nominal limited to its complete defining identity and usage-only schema.
-usage-contract-keys: Json -> List String -> Bool
+usage-contract-keys: Json -> list/List String -> Bool
 usage-contract-keys row seen = case row of
   JObj key value rest -> elem key ["identity", "kind", "params", "parameters", "constructors", "refinement", "usage"]
     && not (elem key seen) && usage-contract-keys rest (key : seen)
-  JObjEnd -> list-length seen == 7
+  JObjEnd -> length-nat seen == 7
   other -> False
 -- | Absence preserves old metadata; a present proof must cover a nonempty data family completely.
 valid-nominal-body: Json -> Bool
 valid-nominal-body row = let kind = text (field "kind" row) in
   let usage = present "usage" row in
   if kind == "data" then null-field "refinement" row &&
-    (case constructor-index (field "constructors" row) hash-map-empty 0 of
+    (case constructor-index (field "constructors" row) empty 0 of
       None -> False
       Some (constructors, count) -> not usage ||
-        (count > 0 && usage-contract-keys row [] && usage-rows-valid (field "usage" row) constructors hash-map-empty count))
+        (count > 0 && usage-contract-keys row [] && usage-rows-valid (field "usage" row) constructors empty count))
   else not usage && (if kind == "refinement" then null-field "constructors" row && valid-refinement-row row
     else null-field "refinement" row && (kind == "opaque" || kind == "signature" || kind == "effect") && null-field "constructors" row)
 valid-nominal-entry: String -> Json -> Bool
-valid-nominal-entry identity row = string-byte-length identity > 0
+valid-nominal-entry identity row = byte-length identity > 0
   && valid-parameters (field "parameters" row) (field "params" row) []
   && valid-nominal-body row
 valid-nominals: Json -> HashMap String () -> Bool
 valid-nominals rows seen = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
     not (indexed-name identity seen) && valid-nominal-entry identity row
-    && valid-nominals rest (hash-map-insert identity () seen)
+    && valid-nominals rest (hash-map/insert identity () seen)
   JArrEnd -> True
   other -> False
 -- | Validate a standalone defining contract with the same rules as occurrence-resolved nominal rows.
@@ -666,7 +695,7 @@ nominal-entry-valid row = valid-nominal-entry (text (field "identity" row)) row
 resolved-entry-valid: Json -> Bool
 resolved-entry-valid metadata = present "resolved" metadata && (case field "resolved" metadata of
   JNull -> True
-  row -> nonempty (field "scheme" row) && valid-nominals (field "nominals" row) hash-map-empty && valid-measures (field "measures" row) [])
+  row -> nonempty (field "scheme" row) && valid-nominals (field "nominals" row) empty && valid-measures (field "measures" row) [])
 resolved-nominals: Json -> Json
 resolved-nominals metadata = case field "resolved" metadata of JNull -> JArrEnd; row -> append-rows (field "nominals" row) (measure-nominals (field "measures" row))
 append-rows: Json -> Json -> Json
@@ -675,11 +704,11 @@ resolved-measures: Json -> Json
 resolved-measures metadata = case field "measures" (field "resolved" metadata) of JNull -> JArrEnd; rows -> rows
 measure-nominals: Json -> Json
 measure-nominals rows = case rows of JArr row rest -> append-rows (field "nominals" (field "resolved" row)) (measure-nominals rest); other -> JArrEnd
-valid-measures: Json -> List String -> Bool
+valid-measures: Json -> list/List String -> Bool
 valid-measures rows seen = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
-    string-byte-length identity > 0 && not (elem identity seen) && nonempty (field "scheme" (field "resolved" row))
-    && valid-nominals (field "nominals" (field "resolved" row)) hash-map-empty
+    byte-length identity > 0 && not (elem identity seen) && nonempty (field "scheme" (field "resolved" row))
+    && valid-nominals (field "nominals" (field "resolved" row)) empty
     && (case field "measures" (field "resolved" row) of JNull -> True; JArrEnd -> True; other -> False)
     && present "total_body" row && (case field "total_body" row of JNull -> False; other -> True)
     && valid-measures rest (identity : seen)
@@ -696,7 +725,7 @@ measure-reference name rows = case rows of
   other -> False
 -- In an argument position a name can denote a constructor index. The
 -- elaborator subsequently checks its carrier and defining public table.
-qualify-argument: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-argument: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-argument refs locals argument = case argument of
   TName at name -> case qualify-name refs locals at name of
     (ty, []) -> (ty, [])
@@ -718,9 +747,9 @@ contains-identity: String -> Json -> Bool
 contains-identity identity rows = case rows of
   JArr row rest -> identity == text (field "identity" row) || contains-identity identity rest
   other -> False
-fail: Span -> String -> (TypeExpr, List Diagnostic)
+fail: Span -> String -> (TypeExpr, list/List Diagnostic)
 fail sp message = (TUnmodeled sp message, [Diagnostic "bootstrap.resolve" sp message])
-qualify-name: Json -> List String -> Span -> String -> (TypeExpr, List Diagnostic)
+qualify-name: Json -> list/List String -> Span -> String -> (TypeExpr, list/List Diagnostic)
 qualify-name refs locals sp name =
   if name == "Io" then (TName sp "b.Io", [])
   else if name == "Scope" then (TName sp "b.Scope", [])
@@ -731,22 +760,22 @@ qualify-name refs locals sp name =
   else if elem name locals || kernel-type-name name then (TName sp name, [])
   else if contains-identity name refs then (TName sp (interface-global name), [])
   else if name == "Box" then (TName sp "b.Box", [])
-  else fail sp (string-concat "resolved scheme contains an unbound type name: " name)
-quantified-names: TypeExpr -> List String
+  else fail sp (string/concat "resolved scheme contains an unbound type name: " name)
+quantified-names: TypeExpr -> list/List String
 quantified-names qs = case qs of TQuantifier s name only kind rest -> name : (quantified-names rest); other -> []
 -- Qualify carrier annotations before adding their binder to the scope.
 -- The elaborator checks their kinds; this traversal checks provenance
 -- and ensures that later quantifiers cannot appear in earlier carriers.
-qualify-kind: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-kind: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-kind refs locals ty = case ty of
   TNoKind _ -> (ty, [])
   TName s name -> if elem name ["Type", "Region", "Effect", "Row"] then (ty, []) else qualify refs locals ty
   TFun s a b -> case (qualify-kind refs locals a, qualify-kind refs locals b) of
     ((x, ex), (y, ey)) -> (TFun s x y, ex <> ey)
   other -> qualify refs locals ty
-qualify-quantifiers: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-quantifiers: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-quantifiers refs locals qs = case qs of
-  TQuantifier s name only kind rest -> if string-byte-length name == 0 || elem name locals then fail s "invalid resolved quantifier kinds or scope"
+  TQuantifier s name only kind rest -> if byte-length name == 0 || elem name locals then fail s "invalid resolved quantifier kinds or scope"
     else case (qualify-kind refs locals kind, qualify-quantifiers refs (name : locals) rest) of
       ((annotation, errors), (more, others)) -> (TQuantifier s name only annotation more, errors <> others)
   TQuantifiersEnd s -> (qs, [])
@@ -759,7 +788,7 @@ signature-in-rows name refs = case refs of
   other -> False
 constraint-head: TypeExpr -> String
 constraint-head ty = case ty of TName s name -> name; TApp s head args -> constraint-head head; other -> ""
-qualify-bounds: Json -> List String -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-bounds: Json -> list/List String -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-bounds refs locals seen bounds = case bounds of
   TBoundsEnd s -> (bounds, [])
   TBound s name class-app rest ->
@@ -772,7 +801,7 @@ qualify-bounds refs locals seen bounds = case bounds of
     else case (qualify refs locals class-app, qualify-bounds refs locals (if name == "" then seen else name : seen) rest) of
       ((app, errors), (more, others)) -> (TBound s name app more, errors <> others)
   other -> fail (type-expr-span bounds) "resolved context needs dictionary or proposition elaboration"
-qualify: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify refs locals ty = case ty of
   TName s name -> qualify-name refs locals s name
   TRefined s (TIndexLambda at name predicate) carrier -> case qualify refs locals carrier of
@@ -820,7 +849,7 @@ qualify refs locals ty = case ty of
   other -> fail (type-expr-span ty) "resolved scheme needs dictionary, effect or dependent elaboration"
 -- Predicate application heads are contracts, never implicit binders.
 -- The predicate qualifier separately checks the admitted vocabulary.
-anonymous-predicate-names: List String -> TypeExpr -> List String -> List String
+anonymous-predicate-names: list/List String -> TypeExpr -> list/List String -> list/List String
 anonymous-predicate-names locals syntax seen = case syntax of
   TName s name -> if elem name locals || elem name seen || elem name ["True", "False"] then seen else name : seen
   TInfix s op a b -> anonymous-predicate-names locals b (anonymous-predicate-names locals a seen)
@@ -828,21 +857,21 @@ anonymous-predicate-names locals syntax seen = case syntax of
   TApp s head args -> anonymous-predicate-names locals args seen
   TArg s first rest -> anonymous-predicate-names locals rest (anonymous-predicate-names locals first seen)
   other -> seen
-qualify-row: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-row: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-row refs locals row = case row of
   TRow s labels tails -> if all (\name -> elem name locals) tails then
     (case qualify-effects refs locals labels of (out, errors) -> (TRow s out tails, errors))
     else fail s "unbound resolved effect row tail"
   other -> fail (type-expr-span row) "resolved effect row needs open-row elaboration"
-qualify-effects: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-effects: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-effects refs locals labels = case labels of
   TArgsEnd s -> (labels, [])
   TArg s label rest -> case (qualify-effect refs locals label, qualify-effects refs locals rest) of
     ((out, errors), (more, others)) -> (TArg s out more, errors <> others)
   other -> fail (type-expr-span labels) "invalid resolved effect label spine"
-qualify-effect: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-effect: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-effect refs locals label = case label of
-  TName s name -> if cell-effect-name name then (TName s (string-concat "#kernel." name), [])
+  TName s name -> if cell-effect-name name then (TName s (string/concat "#kernel." name), [])
     else if elem name ["IO", "Diverge", "Blocking", "Global", "Fail", "Reentrant", "ThreadAffine"] then (label, [])
     else if contains-identity name refs then (TName s (interface-global name), [])
     else fail s "resolved effect label needs a kernel contract"
@@ -856,11 +885,11 @@ qualify-effect refs locals label = case label of
         (qargs, errors) -> (TApp s (TName h (interface-global name)) qargs, errors))
     else fail s "resolved effect label has an unknown identity or region"
   other -> fail (type-expr-span label) "resolved effect label needs region elaboration"
-qualify-resolved: Json -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-resolved: Json -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-resolved metadata ty = if resolved-entry-valid metadata then qualify (append-rows (resolved-nominals metadata) (measure-references (resolved-measures metadata))) [] ty
   else fail (type-expr-span ty) "invalid resolved nominal contract"
 
-contract-argument-names: TypeExpr -> List String
+contract-argument-names: TypeExpr -> list/List String
 contract-argument-names ty = case ty of
   TFun s (TBound b name carrier (TBoundsEnd end)) body -> name : (contract-argument-names body)
   TFunEff s (TBound b name carrier (TBoundsEnd end)) row body -> name : (contract-argument-names body)
@@ -876,7 +905,7 @@ resolved-predicate-syntax syntax = case syntax of
   TApp s (TName at name) (TArg first a (TArg second b (TArgsEnd end))) -> name == "Eq"
   TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> elem name ["Not", "NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"]
   other -> False
-qualify-predicate: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-predicate: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-predicate refs locals syntax = case syntax of
   TApp s (TName at name) (TArg first a (TArg second b (TArgsEnd end))) | (name == "Eq") ->
     case (qualify-predicate refs locals a, qualify-predicate refs locals b) of
@@ -910,10 +939,10 @@ qualify-predicate refs locals syntax = case syntax of
 
 -- A private defining template has a closed binder/parameter telescope.
 -- Decode its kernel operations using the same rule as resolved schemes.
-qualify-refinement-predicate: List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-refinement-predicate: list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-refinement-predicate locals syntax = qualify-predicate JArrEnd locals syntax
 
-qualify-predicate-args: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
+qualify-predicate-args: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-predicate-args refs locals arguments = case arguments of
   TArgsEnd sp -> (arguments, [])
   TArg sp first rest -> (case (qualify-predicate refs locals first, qualify-predicate-args refs locals rest) of

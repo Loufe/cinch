@@ -1,9 +1,11 @@
 -- Concrete countermodel realization over the caller's actual semantic graph.
 -- This is mathematical replay, not executable, physical, or LLVM authority.
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/nat (checked-div, checked-rem, checked-sub, saturating-sub, nat-to-int, nat-from-int)
-import data/int (int-sub)
-import data/string (string-concat-all)
+import data/hash-map as hash-map
+import data/list as list
+import data/hash-map (HashMap, empty)
+import data/nat (checked-div, checked-rem, checked-sub, saturating-sub, to-int, from-int)
+import data/int (sub)
+import data/string (concat-all)
 import text/show (nat-to-string)
 
 export ConcreteNode, ConcreteBool, ConcreteLiteral, ConcreteInput, ConcreteNot, ConcreteBoolBinary
@@ -35,7 +37,7 @@ data ConcreteValue
 data WitnessMemo
   | WitnessMemoData: HashMap Nat (Option ConcreteValue) -> WitnessMemo
 empty-witness-memo: WitnessMemo
-empty-witness-memo = WitnessMemoData hash-map-empty
+empty-witness-memo = WitnessMemoData empty
 
 power-two: Nat -> Nat
 power-two n = if n == 0 then 1 else 2 * power-two (n - 1)
@@ -44,18 +46,18 @@ residue width n = case checked-rem n (power-two width) of Some r -> r; None -> 0
 quotient: Nat -> Nat -> Nat
 quotient n d = case checked-div n d of Some q -> q; None -> 0
 signed-value: Nat -> Nat -> Int
-signed-value width n = if width == 0 then nat-to-int n else
-  if n < power-two (saturating-sub width 1) then nat-to-int n else int-sub (nat-to-int n) (nat-to-int (power-two width))
+signed-value width n = if width == 0 then to-int n else
+  if n < power-two (saturating-sub width 1) then to-int n else sub (to-int n) (to-int (power-two width))
 signed-word: Nat -> Int -> Nat
-signed-word width n = if n >= 0 then residue width (nat-from-int n) else
-  let magnitude = nat-from-int (0 - n) in
+signed-word width n = if n >= 0 then residue width (from-int n) else
+  let magnitude = from-int (0 - n) in
   let r = residue width magnitude in if r == 0 then 0 else saturating-sub (power-two width) r
 valid-word: Nat -> Nat -> Bool
 valid-word width n = width > 0 && n < power-two width
 boolean-word: Bool -> ConcreteValue
 boolean-word b = ConcreteWord 1 (if b then 1 else 0)
 remember: Nat -> ConcreteValue -> WitnessMemo -> WitnessMemo
-remember id value (WitnessMemoData memo) = WitnessMemoData (hash-map-insert id (Some value) memo)
+remember id value (WitnessMemoData memo) = WitnessMemoData (hash-map/insert id (Some value) memo)
 
 -- The input callback MUST return None for an unavailable assignment unless
 -- its owner explicitly elects a concrete default for that exact input.
@@ -66,12 +68,12 @@ evaluate-concrete lookup inputs id memo = evaluate-concrete-f 1000000 lookup inp
 evaluate-concrete-f: Nat -> (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> WitnessMemo -> Result String (ConcreteValue, WitnessMemo)
 evaluate-concrete-f fuel lookup inputs id (WitnessMemoData memo) =
   if fuel == 0 then Err "semantic graph evaluation depth exceeded"
-  else case hash-map-lookup id memo of
+  else case hash-map/lookup id memo of
     Some (Some value) -> Ok (value, WitnessMemoData memo)
     Some None -> Err "cyclic actual semantic graph"
     None -> case lookup id of
       None -> Err "missing actual semantic node"
-      Some node -> case evaluate-node-f (fuel - 1) lookup inputs node (WitnessMemoData (hash-map-insert id None memo)) of
+      Some node -> case evaluate-node-f (fuel - 1) lookup inputs node (WitnessMemoData (hash-map/insert id None memo)) of
         Err e -> Err e
         Ok (value, next) -> Ok (value, remember id value next)
 
@@ -168,7 +170,7 @@ swap-bytes bytes x acc = if bytes == 0 then acc else swap-bytes (bytes - 1) (quo
 unary: String -> Nat -> Nat -> Result String Nat
 unary op width x =
   if op == "not" then Ok (saturating-sub (saturating-sub (power-two width) 1) x)
-  else if op == "neg" then Ok (signed-word width (int-sub 0 (nat-to-int x)))
+  else if op == "neg" then Ok (signed-word width (sub 0 (to-int x)))
   else if op == "bitreverse" then Ok (reverse-bits width x 0)
   else if op == "ctpop" then Ok (popcount x)
   else if op == "cttz" then Ok (trailing-zeroes width x)
@@ -178,7 +180,7 @@ unary op width x =
 binary: String -> Nat -> Nat -> Nat -> Result String Nat
 binary op width x y =
   if op == "add" then Ok (residue width (x + y))
-  else if op == "sub" then Ok (signed-word width (int-sub (nat-to-int x) (nat-to-int y)))
+  else if op == "sub" then Ok (signed-word width (sub (to-int x) (to-int y)))
   else if op == "mul" then Ok (residue width (x * y))
   else if op == "and" || op == "or" || op == "xor" then Ok (bitwise op width x y)
   else if op == "shl" then Ok (if y >= width then 0 else residue width (x * power-two y))
@@ -243,16 +245,16 @@ check-natural lookup inputs low beyond n (ReplayStateData memo values slots root
   other -> Err "natural observation width mismatch"
 store-natural: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> Nat -> Nat -> Nat -> ReplayState -> Result String ReplayStep
 store-natural lookup inputs identity low beyond n state = case state of
-  ReplayStateData memo values slots roots -> case hash-map-lookup identity values of
+  ReplayStateData memo values slots roots -> case hash-map/lookup identity values of
     Some previous -> if previous /= n then Err "inconsistent duplicate natural identity provenance" else
       case check-natural lookup inputs low beyond n state of
         Err e -> Err e
         Ok checked -> Ok (ReplayContinue checked)
     None -> case check-natural lookup inputs low beyond n state of
       Err e -> Err e
-      Ok (ReplayStateData next old old-slots text) -> Ok (ReplayContinue (ReplayStateData next (hash-map-insert identity n old) old-slots text))
+      Ok (ReplayStateData next old old-slots text) -> Ok (ReplayContinue (ReplayStateData next (hash-map/insert identity n old) old-slots text))
 read-natural: Nat -> ReplayState -> Result String Nat
-read-natural identity (ReplayStateData memo values slots roots) = case hash-map-lookup identity values of
+read-natural identity (ReplayStateData memo values slots roots) = case hash-map/lookup identity values of
   None -> Err "missing imported, root, or operand natural provenance"
   Some n -> Ok n
 read-boolean: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> ReplayState -> Result String (Bool, ReplayState)
@@ -282,14 +284,14 @@ replay-arithmetic lookup inputs op reach identity low beyond a b state = case re
 replay-step: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> NaturalWitnessStep -> ReplayState -> Result String ReplayStep
 replay-step lookup inputs step state = case step of
   NaturalRoot identity slot low beyond -> case state of
-    ReplayStateData memo values slots roots -> case hash-map-lookup slot slots of
+    ReplayStateData memo values slots roots -> case hash-map/lookup slot slots of
       Some previous -> Err "duplicate root slot provenance"
       None -> case evaluate-pair lookup inputs low beyond memo of
         Err e -> Err e
         Ok (ConcreteWord 64 l, ConcreteWord 1 b, next) ->
           let n = l + (if b == 1 then power-two 64 else 0)
-              text = string-concat-all [roots, "root[", nat-to-string slot, "]#", nat-to-string identity, "=", nat-to-string n, "\n"]
-          in store-natural lookup inputs identity low beyond n (ReplayStateData next values (hash-map-insert slot identity slots) text)
+              text = concat-all [roots, "root[", nat-to-string slot, "]#", nat-to-string identity, "=", nat-to-string n, "\n"]
+          in store-natural lookup inputs identity low beyond n (ReplayStateData next values (hash-map/insert slot identity slots) text)
         other -> Err "root observation width mismatch"
   NaturalLiteral identity exact low beyond -> store-natural lookup inputs identity low beyond exact state
   NaturalAdd reach identity low beyond a b -> replay-arithmetic lookup inputs "add" reach identity low beyond a b state
@@ -334,7 +336,7 @@ replay-step lookup inputs step state = case step of
         Err e -> Err e
         Ok n -> store-natural lookup inputs identity low beyond n after
 
-replay: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> List NaturalWitnessStep -> ReplayState -> Result String NaturalWitnessResult
+replay: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> list/List NaturalWitnessStep -> ReplayState -> Result String NaturalWitnessResult
 replay lookup inputs index steps state = case steps of
   [] -> case state of ReplayStateData memo values slots roots -> Ok (NaturalTraceValidated roots index)
   step : rest -> case replay-step lookup inputs step state of
@@ -344,8 +346,8 @@ replay lookup inputs index steps state = case steps of
 -- Caller must consume the fault kind AND chronological index against its
 -- actual safety obligation. No successful result is a bitvector-only witness.
 -- Goal false is always re-evaluated in the same graph with the same model.
-realize-natural-witness: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> List NaturalWitnessStep -> Result String NaturalWitnessResult
+realize-natural-witness: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> list/List NaturalWitnessStep -> Result String NaturalWitnessResult
 realize-natural-witness lookup inputs goal steps = case evaluate-concrete lookup inputs goal empty-witness-memo of
   Err e -> Err e
-  Ok (ConcreteWord 1 0, memo) -> replay lookup inputs 0 steps (ReplayStateData memo hash-map-empty hash-map-empty "")
+  Ok (ConcreteWord 1 0, memo) -> replay lookup inputs 0 steps (ReplayStateData memo empty empty "")
   Ok other -> Err "actual goal does not concretely evaluate to false"

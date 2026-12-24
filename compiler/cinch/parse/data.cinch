@@ -7,9 +7,11 @@
 -- the checker consumes. The forms share the constructor/field grammar, so
 -- they live together rather than spread across the pragma module.
 
+import cinch/ast as ast
 import cinch/ast
 import cinch/report
-import text/lex (Span, span-start, span-end, span-line, span-col, Token, TVar, TCon, TOp, TInt, TStr
+import text/lex/token (spelling)
+import text/lex (Span, span-start, span-end, span-col, Token, TVar, TCon, TOp, TInt, TStr
   , TWord, TPunct, TAttr, TInnerAttr, TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt
   , TPrimFrag, TTickName, TTickType, TEOF, LToken, lt-virtual, lt-token)
 import data/bool
@@ -18,7 +20,7 @@ import data/char
 import data/list
 import data/nat
 import data/option (Option, None, Some)
-import data/string
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import algebra/semigroup
 import cinch/parse/type (token-budget, PBad, POk, Ps, bytes-to-string, is-colon-t, is-deriving-arg-start, is-punct-t
   , is-qual-slash-t, parse-params, parse-path, parse-type, parse-type-atom, sp-of, starts-type-atom)
@@ -536,23 +538,16 @@ parse-open-data sp toks src = case toks of
   other -> PBad
   [] -> PBad
 
--- `(scope = local | package | world)`, or no scope.
+-- `(scope = local | package | world)`, or no scope. A parenthesis that does
+-- not open a scope clause belongs to the type's own parameters.
 parse-open-scope: List LToken -> Ps String
 parse-open-scope toks = case toks of
-  open : rest ->
-    if is-punct-t (lt-token open) "(" then
-      (case rest of
-        kw : eq : value : rest2 ->
-          if is-word-t (lt-token kw) "scope" && is-punct-t (lt-token eq) "=" then
-            (case lt-token value of
-              TVar w -> case rest2 of
-                close : tail | is-punct-t (lt-token close) ")" -> POk w tail
-                other -> PBad
-              other -> PBad)
-          else PBad
+  open : kw : eq : value : close : tail
+    | is-punct-t (lt-token open) "(" && spelling (lt-token kw) == "scope" && spelling (lt-token eq) == "=" ->
+      (case lt-token value of
+        TVar w | is-punct-t (lt-token close) ")" -> POk w tail
         other -> PBad)
-    else POk "" toks
-  [] -> POk "" toks
+  other -> POk "" toks
 
 -- `extend Target | ctors ...`: constructor additions to an open data
 -- type. The target is a constructor path (`Shape` or `module/Shape`).
@@ -610,7 +605,7 @@ parse-trailing-deriving: List LToken -> Ps (List String)
 parse-trailing-deriving toks = case toks of
   t : rest | lt-virtual t && is-punct-t (lt-token t) ";" ->
     (case parse-deriving-clauses rest [] of
-      POk classes tail -> if list-length classes == 0 then POk [] toks else POk classes tail
+      POk classes tail -> if length-nat classes == 0 then POk [] toks else POk classes tail
       PBad -> POk [] toks)
   other -> parse-deriving-clauses toks []
 
@@ -618,5 +613,5 @@ parse-trailing-deriving toks = case toks of
 wrap-derives: Span -> List String -> Decl -> Decl
 wrap-derives sp classes d = case classes of
   [] -> d
-  _ -> DGeneratedGroup sp "__cinch_derive__" (string-join classes ",") d
+  _ -> DGeneratedGroup sp "__cinch_derive__" (join classes ",") d
 

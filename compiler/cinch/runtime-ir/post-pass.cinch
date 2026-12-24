@@ -1,4 +1,8 @@
 
+import data/hash-map as hash-map
+import data/list as list
+import data/bool as bool
+import data/string as string
 import cinch/nominal (GlobalSymbol)
 import cinch/ast (Module, module-decls, Decl, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
 import cinch/elaboration (CheckedProgram)
@@ -23,12 +27,12 @@ import algebra/semigroup
 import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with, string-ends-with, string-contains)
 import prim/machine (lt-i64, wrapping-add-i64)
-import data/string (string-find-byte-from, string-find-substring-from, string-byte-length-i64, string-byte-length, string-to-bytes, string-slice, unpack, StringBuilder, sb-with-capacity, sb-push-str, sb-finish)
-import data/bytes (bytes-len, bytes-get)
+import data/string (find-byte-from, find-substring-from, byte-length-i64, byte-length, to-bytes, slice, unpack, Builder, sb-with-capacity, sb-push-str, sb-finish)
+import data/bytes (len, get)
 import text/lex/token (Span)
-import text/lex (span-line)
+import text/lex (span-line as span-line)
 import cinch/ast (DSource)
-import data/array
+import data/array as data-array
 import data/array-list (arraylist-empty, arraylist-to-list)
 import cinch/lowering-scope (lowering-scope-allows-cross-def)
 import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists)
@@ -40,7 +44,7 @@ import cinch/document
 import cinch/target (TargetProfile, host-profile)
 import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition)
 
-import data/hash-map (HashMap, hash-map-empty, hash-map-is-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap)
 import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, constructor, definition-all-parameters, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, writer-program, ww-plan)
 import cinch/runtime-ir/llvm (class-owner, count-line-class-obj, count-line-leaf, immortal-word, instance-binding, is-immortal-enum-type, is-leaf-drop-type, is-published-monomorphic-dict, is-source-dict-name, method-at, method-own-classes, method-reference, request-shape-for, runtime-source-count, same-classes, unsupported)
 import cinch/runtime-ir/ownership (apply-words, builtin-known, count-line-class, emit-bubble-walk, external-prim-isa-mask, foreign-c-result, foreign-c-type-for, foreign-marshal-one, in-loop-locals, inline-body-shape, lookup-hints, name-listed, program-imported-borrows, typed-call, wide-refusal)
@@ -51,9 +55,9 @@ import cinch/runtime-ir/expr (apply-terms-class, expression)
 import cinch/runtime-ir/tail (proof-worker-stages-named, source-tail-clauses)
 import cinch/runtime-ir/workers (dispatch-demand, workers)
 
-export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-tuned
+export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-tuned
 
-program-data: ProgramInfo -> List CoreData
+program-data: ProgramInfo -> list/List CoreData
 program-data info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> datas
 json-field-pp: String -> Json -> Json
 json-field-pp key doc = case doc of
@@ -62,7 +66,7 @@ json-field-pp key doc = case doc of
 
 insert-mult-usage-pp: Option UsageShape -> HashMap String UsageShape -> HashMap String UsageShape
 insert-mult-usage-pp opt acc = case opt of
-  Some s -> hash-map-insert "#mult" s (hash-map-insert (s.name) s acc)
+  Some s -> hash-map/insert "#mult" s (hash-map/insert (s.name) s acc)
   None -> acc
 
 collect-iface-mult-rows: Json -> HashMap String UsageShape -> HashMap String UsageShape
@@ -79,7 +83,7 @@ external-decl-mult-shape name category metadata =
       _ -> None)
   else None
 
-collect-decl-mult-usage: List Decl -> HashMap String UsageShape -> HashMap String UsageShape
+collect-decl-mult-usage: list/List Decl -> HashMap String UsageShape -> HashMap String UsageShape
 collect-decl-mult-usage ds acc = case ds of
   [] -> acc
   (DDataMult _ name mult) : rest ->
@@ -90,12 +94,12 @@ collect-decl-mult-usage ds acc = case ds of
     collect-decl-mult-usage rest (insert-mult-usage-pp (external-decl-mult-shape name category metadata) acc)
   _ : rest -> collect-decl-mult-usage rest acc
 
-build-data-map-pp: List CoreData -> HashMap String CoreData -> HashMap String CoreData
+build-data-map-pp: list/List CoreData -> HashMap String CoreData -> HashMap String CoreData
 build-data-map-pp datas acc = case datas of
   [] -> acc
-  d : rest -> build-data-map-pp rest (hash-map-insert (core-data-name d) d acc)
+  d : rest -> build-data-map-pp rest (hash-map/insert (core-data-name d) d acc)
 
-seed-mult-ownership-flags: List CoreData -> HashMap String CoreData -> HashMap String UsageShape -> HashMap String Bool -> HashMap String Bool
+seed-mult-ownership-flags: list/List CoreData -> HashMap String CoreData -> HashMap String UsageShape -> HashMap String Bool -> HashMap String Bool
 seed-mult-ownership-flags datas dmap usage acc = case datas of
   [] -> acc
   d : rest ->
@@ -103,46 +107,46 @@ seed-mult-ownership-flags datas dmap usage acc = case datas of
         ctors = core-data-constructors d
         is-mult = (case declared-nominal-mult usage owner of UsageOne -> True; UsageAffine -> True; _ -> False)
         non-nullary = list-non-empty ctors && all (\c -> list-non-empty (core-constructor-fields c)) ctors
-        acc1 = if is-mult && non-nullary then hash-map-insert ("#uniq:" <> owner) True acc else acc
+        acc1 = if is-mult && non-nullary then hash-map/insert ("#uniq:" <> owner) True acc else acc
         acc2 = if is-mult && list-null (core-data-params d) && structural-type-is-deep-unique dmap usage [] 64 (UCon owner KType)
-          then hash-map-insert ("#deep:" <> owner) True acc1 else acc1
+          then hash-map/insert ("#deep:" <> owner) True acc1 else acc1
     in seed-mult-ownership-flags rest dmap usage acc2
 
-preserve-hash-flags: List (String, Bool) -> HashMap String Bool -> HashMap String Bool
+preserve-hash-flags: list/List (String, Bool) -> HashMap String Bool -> HashMap String Bool
 preserve-hash-flags pairs acc = case pairs of
   [] -> acc
   (k, True) : rest ->
     if string-starts-with "#uniq:" k || string-starts-with "#deep:" k then
-      preserve-hash-flags rest (hash-map-insert k True acc)
+      preserve-hash-flags rest (hash-map/insert k True acc)
     else preserve-hash-flags rest acc
   _ : rest -> preserve-hash-flags rest acc
 
-source-origins-of: List Decl -> List U64 -> List U64
+source-origins-of: list/List Decl -> list/List U64 -> list/List U64
 source-origins-of ds acc = case ds of
   [] -> acc
   DSource sp "#source-origin" _ : rest -> source-origins-of rest (span-line sp : acc)
   _ : rest -> source-origins-of rest acc
 
-index-bindings: CheckedProgram -> List CoreDefinition -> BindingIndex
+index-bindings: CheckedProgram -> list/List CoreDefinition -> BindingIndex
 index-bindings checked definitions =
   let elab = checked.elaboration
       bindings = reverse (elaboration-bindings elab)
-      callable = index-callable bindings (CallableBindings hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty)
-      (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map-empty hash-map-empty [] hash-map-empty) False
+      callable = index-callable bindings (CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty)
+      (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map/empty hash-map/empty [] hash-map/empty) False
       foreigns = if has-isa then propagate-foreign-isa definitions foreigns-raw else foreigns-raw
-      mult-usage = collect-decl-mult-usage (elaboration-declarations elab) hash-map-empty
+      mult-usage = collect-decl-mult-usage (elaboration-declarations elab) hash-map/empty
       datas = elaboration-data elab
-      seed-flags = seed-mult-ownership-flags datas (build-data-map-pp datas hash-map-empty) mult-usage hash-map-empty
-      init-own = OwnershipPlan hash-map-empty hash-map-empty hash-map-empty hash-map-empty False seed-flags
+      seed-flags = seed-mult-ownership-flags datas (build-data-map-pp datas hash-map/empty) mult-usage hash-map/empty
+      init-own = OwnershipPlan hash-map/empty hash-map/empty hash-map/empty hash-map/empty False seed-flags
       origins = foldl (\acc m -> source-origins-of (module-decls m) acc) [] (checked.surface.modules)
-  in BindingIndex callable foreigns (collect-function-hints (checked.surface.modules) None) (index-definitions (reverse definitions) hash-map-empty) init-own origins
+  in BindingIndex callable foreigns (collect-function-hints (checked.surface.modules) None) (index-definitions (reverse definitions) hash-map/empty) init-own origins
 with-ownership-plan: OwnershipPlan -> ProgramInfo -> ProgramInfo
 with-ownership-plan plan info = case info of
   ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions old origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request ->
     ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions plan origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request
-program-uses-view-proxies: List CoreDefinition -> Bool
+program-uses-view-proxies: list/List CoreDefinition -> Bool
 program-uses-view-proxies defs = any (\d -> clauses-use-view-proxies (d.clauses)) defs
-clauses-use-view-proxies: List CoreClause -> Bool
+clauses-use-view-proxies: list/List CoreClause -> Bool
 clauses-use-view-proxies clauses = any (\c -> case c of CoreClause _ _ body -> term-uses-view-proxies body) clauses
 
 #[diverges]
@@ -150,21 +154,21 @@ term-uses-view-proxies: CoreTerm -> Bool
 term-uses-view-proxies term = case term of
   CPrimitive _ _ op args -> string-starts-with "view-proxy-" op || term-uses-view-proxies args
   other -> any-runtime-child term-uses-view-proxies term
-same-ownership-plan: List CoreDefinition -> OwnershipPlan -> OwnershipPlan -> Bool
+same-ownership-plan: list/List CoreDefinition -> OwnershipPlan -> OwnershipPlan -> Bool
 same-ownership-plan definitions left right = case left of
   OwnershipPlan b1 fb1 c1 a1 m1 u1 -> case right of
     OwnershipPlan b2 fb2 c2 a2 m2 u2 ->
-      (if m1 then m2 else not m2)
+      (if m1 then m2 else bool/not m2)
       && same-borrow-modes definitions b1 b2
       && same-bool-maps definitions fb1 fb2
       && same-bool-maps definitions c1 c2
       && same-arena-phases definitions a1 a2
       && same-arena-phases definitions u1 u2
-prepend-binding: forall a. String -> a -> HashMap String (List a) -> HashMap String (List a)
-prepend-binding key value entries = case hash-map-lookup key entries of
-  Some found -> hash-map-insert key (value : found) entries
-  None -> hash-map-insert key [value] entries
-index-callable: List CheckedBinding -> CallableBindings -> CallableBindings
+prepend-binding: forall a. String -> a -> HashMap String (list/List a) -> HashMap String (list/List a)
+prepend-binding key value entries = case hash-map/lookup key entries of
+  Some found -> hash-map/insert key (value : found) entries
+  None -> hash-map/insert key [value] entries
+index-callable: list/List CheckedBinding -> CallableBindings -> CallableBindings
 index-callable bindings index = case bindings of
   [] -> index
   binding : rest -> case index of
@@ -172,26 +176,26 @@ index-callable bindings index = case bindings of
       let role = checked-role binding
           name = checked-name binding
           next-methods = if role == "method" then prepend-binding name binding methods else methods
-          next-externals = if role == "external" || (role == "constructor" && string-starts-with "i." name) then hash-map-insert name binding externals else externals
-          next-instances = if role == "instance" || role == "implicit-instance" then hash-map-insert name binding instances else instances
+          next-externals = if role == "external" || (role == "constructor" && string-starts-with "i." name) then hash-map/insert name binding externals else externals
+          next-instances = if role == "instance" || role == "implicit-instance" then hash-map/insert name binding instances else instances
       in case checked-body-binding binding of
         Some body -> let function = binding-function body in
-          index-callable rest (CallableBindings next-methods next-externals next-instances (hash-map-insert name function bodies) (hash-map-insert (binding-native body) function natives))
+          index-callable rest (CallableBindings next-methods next-externals next-instances (hash-map/insert name function bodies) (hash-map/insert (binding-native body) function natives))
         None -> index-callable rest (CallableBindings next-methods next-externals next-instances bodies natives)
-collect-function-hints: List Module -> Option (HashMap String FunctionHints) -> Option (HashMap String FunctionHints)
+collect-function-hints: list/List Module -> Option (HashMap String FunctionHints) -> Option (HashMap String FunctionHints)
 collect-function-hints modules hints = case modules of
   [] -> hints
   m : rest -> collect-function-hints rest (index-function-hints (module-decls m) hints)
-index-function-hints: List Decl -> Option (HashMap String FunctionHints) -> Option (HashMap String FunctionHints)
+index-function-hints: list/List Decl -> Option (HashMap String FunctionHints) -> Option (HashMap String FunctionHints)
 index-function-hints ds hints = case ds of
   [] -> hints
   (DInlineHint sp name (Ok hint)) : rest ->
     if hint == "simp" || hint == "rewrite" || hint == "no-alloc" || hint == "no-raw-ptr" || hint == "byval" || hint == "sret" || hint == "trust-contract" || hint == "diverges" || string-starts-with "trust-contract:" hint || string-starts-with "decreases:" hint || string-starts-with "recurrence:" hint || string-starts-with "allow:" hint || string-starts-with "deny:" hint || string-starts-with "alloc=" hint || string-starts-with "global-allocator=" hint || string-starts-with "specialize=" hint then index-function-hints rest hints
-    else let table = (case hints of Some entries -> entries; None -> hash-map-empty) in (case lookup-hints name table of
+    else let table = (case hints of Some entries -> entries; None -> hash-map/empty) in (case lookup-hints name table of
       FunctionHints inline cold loop mv -> let updated = if hint == "cold" then FunctionHints inline True loop mv else if hint == "multiversion" then FunctionHints inline cold loop True else FunctionHints hint cold loop mv in
-        index-function-hints rest (Some (hash-map-insert name updated table)))
-  (DUnrollHint sp name (Ok count)) : rest -> let table = (case hints of Some entries -> entries; None -> hash-map-empty) in (case lookup-hints name table of
-    FunctionHints inline cold loop mv -> index-function-hints rest (Some (hash-map-insert name (FunctionHints inline cold (Some count) mv) table)))
+        index-function-hints rest (Some (hash-map/insert name updated table)))
+  (DUnrollHint sp name (Ok count)) : rest -> let table = (case hints of Some entries -> entries; None -> hash-map/empty) in (case lookup-hints name table of
+    FunctionHints inline cold loop mv -> index-function-hints rest (Some (hash-map/insert name (FunctionHints inline cold (Some count) mv) table)))
   other : rest -> index-function-hints rest hints
 parse-specialize-depth: String -> Option Nat
 parse-specialize-depth hint =
@@ -200,80 +204,99 @@ parse-specialize-depth hint =
   else if hint == "specialize=3" then Some 3
   else if hint == "specialize=4" then Some 4
   else None
-collect-specialize-hints-decls: List Decl -> HashMap String Nat -> HashMap String Nat
+collect-specialize-hints-decls: list/List Decl -> HashMap String Nat -> HashMap String Nat
 collect-specialize-hints-decls ds acc = case ds of
   [] -> acc
   (DInlineHint _ name (Ok hint)) : rest ->
     let next = case parse-specialize-depth hint of
-          Some depth -> hash-map-insert name depth acc
+          Some depth -> hash-map/insert name depth acc
           None -> acc in
     collect-specialize-hints-decls rest next
   other : rest -> collect-specialize-hints-decls rest acc
-collect-specialize-hints: List Module -> HashMap String Nat -> HashMap String Nat
+collect-specialize-hints: list/List Module -> HashMap String Nat -> HashMap String Nat
 collect-specialize-hints modules acc = case modules of
   [] -> acc
   m : rest -> collect-specialize-hints rest (collect-specialize-hints-decls (module-decls m) acc)
-index-foreign-with-isa: List CheckedBinding -> ForeignBindings -> Bool -> (ForeignBindings, Bool)
+
+collect-inline-hints-decls: list/List Decl -> HashMap String String -> HashMap String String
+collect-inline-hints-decls ds acc = case ds of
+  [] -> acc
+  (DInlineHint _ name (Ok hint)) : rest ->
+    let next =
+          if hint == "noinline" || hint == "cold" then hash-map/insert name "noinline" acc
+          else if hint == "alwaysinline" || hint == "inlinehint" then
+            (case hash-map/lookup name acc of
+              Some "noinline" -> acc
+              _ -> hash-map/insert name hint acc)
+          else acc in
+    collect-inline-hints-decls rest next
+  other : rest -> collect-inline-hints-decls rest acc
+
+collect-inline-hints: list/List Module -> HashMap String String -> HashMap String String
+collect-inline-hints modules acc = case modules of
+  [] -> acc
+  m : rest -> collect-inline-hints rest (collect-inline-hints-decls (module-decls m) acc)
+index-foreign-with-isa: list/List CheckedBinding -> ForeignBindings -> Bool -> (ForeignBindings, Bool)
 index-foreign-with-isa bindings index has-isa = case bindings of
   [] -> (index, has-isa)
   binding : rest -> case index of
     ForeignBindings names symbols pointers isa-masks ->
       let bname = checked-name binding
           plan = checked-foreign-plan binding
-          next = hash-map-insert bname plan names
+          next = hash-map/insert bname plan names
       in case plan of
         None ->
           let emask = (case export-global bname of Ok plain -> external-prim-isa-mask (host-profile.arch) plain; Err err -> 0) in
-          let next-isa = if emask /= 0 then hash-map-insert bname emask isa-masks else isa-masks
+          let next-isa = if emask /= 0 then hash-map/insert bname emask isa-masks else isa-masks
               next-has = has-isa || emask /= 0
           in index-foreign-with-isa rest (ForeignBindings next symbols pointers next-isa) next-has
         Some abi ->
           let pmask = prim-plan-isa-mask abi
-              next-isa = if pmask /= 0 then hash-map-insert bname pmask isa-masks else isa-masks
+              next-isa = if pmask /= 0 then hash-map/insert bname pmask isa-masks else isa-masks
               next-has = has-isa || pmask /= 0
           in index-foreign-with-isa rest (ForeignBindings next (prepend-binding ((abi.boundary).symbol) abi symbols) (add-pointer-types ((abi.boundary).parameters) (add-pointer-type ((abi.boundary).result) pointers)) next-isa) next-has
-propagate-foreign-isa: List CoreDefinition -> ForeignBindings -> ForeignBindings
+propagate-foreign-isa: list/List CoreDefinition -> ForeignBindings -> ForeignBindings
 propagate-foreign-isa definitions fb = case fb of
   ForeignBindings names symbols pointers isa-seed ->
     ForeignBindings names symbols pointers (propagate-isa-rounds 4 definitions isa-seed)
 #[diverges]
-propagate-isa-rounds: Nat -> List CoreDefinition -> HashMap String Nat -> HashMap String Nat
+propagate-isa-rounds: Nat -> list/List CoreDefinition -> HashMap String Nat -> HashMap String Nat
 propagate-isa-rounds rounds definitions masks =
   if rounds == 0 then masks
   else case propagate-isa-pass definitions masks masks False of
     (next, changed) -> if changed then propagate-isa-rounds (rounds - 1) definitions next else next
-propagate-isa-pass: List CoreDefinition -> HashMap String Nat -> HashMap String Nat -> Bool -> (HashMap String Nat, Bool)
+propagate-isa-pass: list/List CoreDefinition -> HashMap String Nat -> HashMap String Nat -> Bool -> (HashMap String Nat, Bool)
 propagate-isa-pass definitions prev acc changed = case definitions of
   [] -> (acc, changed)
   d : rest ->
     let m = clauses-isa-mask-flat prev (d.clauses) 0 in
     if m == 0 then propagate-isa-pass rest prev acc changed
     else
-      let old = case hash-map-lookup (d.name) acc of Some v -> v; None -> 0 in
+      let old = case hash-map/lookup (d.name) acc of Some v -> v; None -> 0 in
       let combined = isa-mask-union old m in
       if combined == old then propagate-isa-pass rest prev acc changed
-      else propagate-isa-pass rest prev (hash-map-insert (d.name) combined acc) True
+      else propagate-isa-pass rest prev (hash-map/insert (d.name) combined acc) True
 #[diverges]
 term-isa-mask-flat: HashMap String Nat -> CoreTerm -> Nat
 term-isa-mask-flat masks term =
   let here = case term of
         CUse sp ty (GlobalSymbol name) role actuals ->
-          (case hash-map-lookup name masks of Some m -> m; None -> 0)
+          (case hash-map/lookup name masks of Some m -> m; None -> 0)
         CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence ->
-          (case hash-map-lookup name masks of Some m -> m; None -> 0)
+          (case hash-map/lookup name masks of Some m -> m; None -> 0)
         other -> 0 in
   isa-mask-union here (terms-isa-mask-flat masks (runtime-term-children term) 0)
 #[diverges]
-terms-isa-mask-flat: HashMap String Nat -> List CoreTerm -> Nat -> Nat
+terms-isa-mask-flat: HashMap String Nat -> list/List CoreTerm -> Nat -> Nat
 terms-isa-mask-flat masks terms acc = foldl (\acc first -> isa-mask-union acc (term-isa-mask-flat masks first)) acc terms
 
-clauses-isa-mask-flat: HashMap String Nat -> List CoreClause -> Nat -> Nat
+clauses-isa-mask-flat: HashMap String Nat -> list/List CoreClause -> Nat -> Nat
 clauses-isa-mask-flat masks clauses acc = case clauses of
   [] -> acc
   (CoreClause sp pats body) : rest -> clauses-isa-mask-flat masks rest (isa-mask-union acc (term-isa-mask-flat masks body))
-add-pointer-type: ForeignParameter -> List UType -> List UType
+add-pointer-type: ForeignParameter -> list/List UType -> list/List UType
 add-pointer-type parameter tail = if parameter.class == "ptr" then (parameter.parameter-type) : tail else tail
-add-pointer-types: List ForeignParameter -> List UType -> List UType
+add-pointer-types: list/List ForeignParameter -> list/List UType -> list/List UType
 add-pointer-types params tail = foldr add-pointer-type tail params
 
 with-tail-groups: HashMap String (Nat, Nat) -> ProgramInfo -> ProgramInfo
@@ -308,14 +331,14 @@ count-op-local duplicate ty value w = case word-class (w.context) ty of
   Some code | is-val-class code -> runtime-source-count duplicate True False (runtime-source-class code w) value w
   Some code ->
     if immortal-word value || is-immortal-enum-type (w.context) ty then runtime-source-count duplicate True False (runtime-source-class code w) value w
-    else if not duplicate && is-leaf-drop-type (w.context) ty then count-line-leaf (runtime-source-class code w) (code == 1) True value w
+    else if bool/not duplicate && is-leaf-drop-type (w.context) ty then count-line-leaf (runtime-source-class code w) (code == 1) True value w
     else count-line-class-obj (runtime-source-class code w) (code == 1) duplicate True value w
   None -> refuse w (Span 0 0 1 1) "reference operation needs a checked runtime representation"
-index-definitions: List CoreDefinition -> HashMap String WorkerBinding -> HashMap String WorkerBinding
+index-definitions: list/List CoreDefinition -> HashMap String WorkerBinding -> HashMap String WorkerBinding
 index-definitions reversed table = case reversed of
   [] -> table
-  d : rest -> index-definitions rest (hash-map-insert (d.name) (analyze-worker d) table)
-emit-bubble: List Local -> Writer -> Writer
+  d : rest -> index-definitions rest (hash-map/insert (d.name) (analyze-worker d) table)
+emit-bubble: list/List Local -> Writer -> Writer
 emit-bubble locals w =
   let emitted = emit-bubble-walk locals w in
   let (next, dead) = fresh emitted "evdead" in
@@ -334,14 +357,14 @@ operation-lambda sp ty domain result = CLambda sp ty
   (if erased-value-arrow ty then CPErasedValue sp domain 0 "#operation-argument" else CPWild sp domain)
   (operation-closure sp result)
 
-indirect-application: List CoreDefinition -> List Local -> Writer -> CoreTerm -> CoreTerm -> (Writer, String)
+indirect-application: list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> CoreTerm -> (Writer, String)
 indirect-application definitions locals w f x =
   let ret-class = (case word-class (w.context) (peel-arrows 1 (core-type f)) of Some c -> c; None -> 0) in
   case expression definitions locals w f of
     (callee, function) -> apply-terms-class definitions locals callee function [x] ret-class
-closed-method-unit: Writer -> String -> String -> Nat -> List UType -> String -> Option RuntimeUnit
+closed-method-unit: Writer -> String -> String -> Nat -> list/List UType -> String -> Option RuntimeUnit
 closed-method-unit w name owner slot actuals factory = case ((writer-program w).object, find-class owner ((writer-program w).classes), instance-binding factory (writer-program w)) of
-  (Some provider, Some description, Some binding) -> if not (method-reference name owner slot (writer-program w)) then None else
+  (Some provider, Some description, Some binding) -> if bool/not (method-reference name owner slot (writer-program w)) then None else
     (case (scheme-params (checked-scheme binding), scheme-requirements (checked-scheme binding), class-owner (scheme-body (checked-scheme binding)), method-at slot (description.methods)) of
       ([], [], Some actual-owner, Some member) -> if owner /= actual-owner then None else
         (case method-own-classes w member actuals of
@@ -349,16 +372,16 @@ closed-method-unit w name owner slot actuals factory = case ((writer-program w).
           other -> None)
       other -> None)
   other -> None
-request-shape: Span -> List Nat -> Writer -> (Writer, BlockShape)
+request-shape: Span -> list/List Nat -> Writer -> (Writer, BlockShape)
 request-shape sp classes w = request-shape-for sp classes 0 w
-static-closure: Span -> String -> List Nat -> Writer -> (Writer, String)
+static-closure: Span -> String -> list/List Nat -> Writer -> (Writer, String)
 static-closure sp name classes w = static-closure-with sp name classes 0 w
 foreign-c-type: ForeignParameter -> String
 foreign-c-type parameter = foreign-c-type-for "x86_64" parameter
-primitive-worker: String -> String -> List String -> String -> List Nat -> Writer -> Writer
+primitive-worker: String -> String -> list/List String -> String -> list/List Nat -> Writer -> Writer
 primitive-worker name result arguments body immediates w =
   primitive-worker-isa name result arguments body immediates "alwaysinline" "" w
-foreign-export-declarations: List ForeignParameter -> Nat -> List String
+foreign-export-declarations: list/List ForeignParameter -> Nat -> list/List String
 foreign-export-declarations parameters index = case parameters of
   [] -> []
   first : rest -> let tail = foreign-export-declarations rest (index + 1) in
@@ -366,7 +389,7 @@ foreign-export-declarations parameters index = case parameters of
 
 -- C supplies the incoming bits. Freeze them before a pointer check or
 -- conversion can use them in the checked worker. Unit has only a Cinch slot.
-foreign-export-arguments: Writer -> List ForeignParameter -> Nat -> (Writer, List (String, String))
+foreign-export-arguments: Writer -> list/List ForeignParameter -> Nat -> (Writer, list/List (String, String))
 foreign-export-arguments w parameters index = case parameters of
   [] -> (w, [])
   first : rest -> let ty = foreign-llvm-type first in
@@ -376,28 +399,28 @@ foreign-export-arguments w parameters index = case parameters of
     (case foreign-export-arguments converted rest (index + 1) of
       (done, tail) -> (done, (if ty == "i128" then "i128" else if ty == "ptr" && foreign-pointer (base (first.parameter-type)) then "ptr" else "i64", value) : tail))
 
-foreign-export-roots: List (String, ForeignPlan) -> List (String, List Nat)
+foreign-export-roots: list/List (String, ForeignPlan) -> list/List (String, list/List Nat)
 foreign-export-roots exports = map (\pair -> case pair of (name, plan) -> (name, [])) exports
 
-foreign-word-arguments: List (String, String) -> Bool
+foreign-word-arguments: list/List (String, String) -> Bool
 foreign-word-arguments args = all (\pair -> case pair of (ty, value) -> ty == "i64") args
 
 
 -- A curried source definition may return a closure before the C
 -- argument list is exhausted. Only word-sized values can cross __apply.
-call-export-worker: Writer -> String -> ForeignParameter -> List (String, String) -> (Writer, String)
+call-export-worker: Writer -> String -> ForeignParameter -> list/List (String, String) -> (Writer, String)
 call-export-worker w name result args = case worker-definition name w of
   None -> unsupported w (Span 0 0 1 1) "foreign export has no checked worker"
-  Some d -> let arity = list-length (definition-parameters d) in
+  Some d -> let arity = length-nat (definition-parameters d) in
     case split-at arity args of
-      (prefix, []) -> if list-length prefix /= arity then unsupported w (Span 0 0 1 1) "foreign export has too few arguments for its worker"
+      (prefix, []) -> if length-nat prefix /= arity then unsupported w (Span 0 0 1 1) "foreign export has too few arguments for its worker"
         else typed-call w (definition-result-llvm (w.context) d) (symbol name) prefix
-      (prefix, rest) -> if foreign-llvm-type result == "i128" || not (foreign-word-arguments rest) then
+      (prefix, rest) -> if foreign-llvm-type result == "i128" || bool/not (foreign-word-arguments rest) then
         unsupported w (Span 0 0 1 1) wide-refusal
         else (case typed-call w "i64" (symbol name) prefix of
           (called, closure) -> apply-words called closure (map (\arg -> case arg of (ty, value) -> value) rest))
 
-foreign-export-bridges: List (String, ForeignPlan) -> Writer -> Writer
+foreign-export-bridges: list/List (String, ForeignPlan) -> Writer -> Writer
 foreign-export-bridges exports w = case exports of
   [] -> w
   (name, plan) : rest -> let result = (plan.boundary).result in let params = (plan.boundary).parameters in
@@ -420,66 +443,66 @@ isa-union-bits a b bit acc =
   else let ha = (a % 2) == 1 in
        let hb = (b % 2) == 1 in
        isa-union-bits (a / 2) (b / 2) (bit * 2) (if ha || hb then acc + bit else acc)
-instance-definitions: List CoreInstance -> List CoreDefinition
+instance-definitions: list/List CoreInstance -> list/List CoreDefinition
 instance-definitions instances = concat-map (\first -> field-definitions (first.fields)) instances
-field-definitions: List CoreDictionaryField -> List CoreDefinition
+field-definitions: list/List CoreDictionaryField -> list/List CoreDefinition
 field-definitions fields = map (\first -> first.field-definition) fields
 
-match-fields: CorePattern -> String -> Nat -> String -> Writer -> (Writer, List Local)
+match-fields: CorePattern -> String -> Nat -> String -> Writer -> (Writer, list/List Local)
 match-fields fields pointer index failed w = match-fields-for None fields pointer index failed w
 #[diverges]
 term-nodes: CoreTerm -> Nat
 term-nodes term = 1 + term-nodes-any (runtime-term-children term)
 #[diverges]
-term-nodes-any: List CoreTerm -> Nat
+term-nodes-any: list/List CoreTerm -> Nat
 term-nodes-any terms = foldr (\first acc -> term-nodes first + acc) 0 terms
 
 definition-nodes: CoreDefinition -> Nat
 definition-nodes d = clause-nodes (d.clauses)
-clause-nodes: List CoreClause -> Nat
+clause-nodes: list/List CoreClause -> Nat
 clause-nodes clauses = foldr (\c acc -> case c of CoreClause sp patterns body -> term-nodes body + acc) 0 clauses
-program-nodes: List CoreDefinition -> Nat
+program-nodes: list/List CoreDefinition -> Nat
 program-nodes definitions = foldr (\first acc -> definition-nodes first + acc) 0 definitions
 
 -- The copy limit is the seed's: two percent of the program, never less
 -- than a thousand nodes, so a small program still admits its wrappers.
-inline-limit: List CoreDefinition -> Nat
+inline-limit: list/List CoreDefinition -> Nat
 inline-limit definitions = let total = program-nodes definitions in if total / 50 < 1000 then 1000 else total / 50
-inline-candidates: List CoreDefinition -> List (String, CoreTerm) -> List (String, CoreTerm)
+inline-candidates: list/List CoreDefinition -> list/List (String, CoreTerm) -> list/List (String, CoreTerm)
 inline-candidates definitions entries = case definitions of
   [] -> entries
   d : rest -> case inline-body-shape d of
     Some (patterns, body) -> if term-nodes body <= 40 then inline-candidates rest ((d.name, body) : entries) else inline-candidates rest entries
     None -> inline-candidates rest entries
-inline-admitted-names: List CoreDefinition -> List String
+inline-admitted-names: list/List CoreDefinition -> list/List String
 inline-admitted-names definitions = inline-class-names definitions (inline-spend definitions (inline-candidates definitions []) (inline-limit definitions) [])
 -- Admit entries while the budget lasts, then drop every entry whose body
 -- names an admitted entry, until nothing changes. The result names units
 -- no admitted unit reaches, so a copy can only reference units that are
 -- not copied, and no cycle of copies can exist.
-inline-spend: List CoreDefinition -> List (String, CoreTerm) -> Nat -> List String -> List String
+inline-spend: list/List CoreDefinition -> list/List (String, CoreTerm) -> Nat -> list/List String -> list/List String
 inline-spend definitions entries budget names = case entries of
   [] -> inline-settle definitions (inline-remove-referenced definitions names names []) names
   (name, body) : rest -> let cost = term-nodes body in
     if budget < cost then inline-spend definitions rest budget names else inline-spend definitions rest (budget - cost) (name : names)
 #[diverges]
-inline-settle: List CoreDefinition -> List String -> List String -> List String
-inline-settle definitions names previous = if list-length names == list-length previous then names else
+inline-settle: list/List CoreDefinition -> list/List String -> list/List String -> list/List String
+inline-settle definitions names previous = if length-nat names == length-nat previous then names else
   inline-settle definitions (inline-remove-referenced definitions names names []) names
-inline-remove-referenced: List CoreDefinition -> List String -> List String -> List String -> List String
+inline-remove-referenced: list/List CoreDefinition -> list/List String -> list/List String -> list/List String -> list/List String
 inline-remove-referenced definitions names admitted kept = case names of
   [] -> kept
   name : rest -> if inline-unit-references admitted definitions name then inline-remove-referenced definitions rest admitted kept else inline-remove-referenced definitions rest admitted (name : kept)
 #[diverges]
-term-refers: List String -> CoreTerm -> Bool
+term-refers: list/List String -> CoreTerm -> Bool
 term-refers names term = case term of
   CUse sp ty (GlobalSymbol name) role actuals -> name-listed name names || term-refers-any names (runtime-term-children term)
   CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> name-listed name names || term-refers-any names (runtime-term-children term)
   other -> term-refers-any names (runtime-term-children term)
 #[diverges]
-term-refers-any: List String -> List CoreTerm -> Bool
+term-refers-any: list/List String -> list/List CoreTerm -> Bool
 term-refers-any names terms = any (term-refers names) terms
-inline-unit-references: List String -> List CoreDefinition -> String -> Bool
+inline-unit-references: list/List String -> list/List CoreDefinition -> String -> Bool
 inline-unit-references names definitions name = case find (\d -> name == (d: CoreDefinition).name) definitions of
   Some d -> any (\c -> case c of CoreClause sp patterns body -> term-refers names body) (d.clauses)
   None -> False
@@ -561,28 +584,28 @@ inline-class-candidate d = case inline-body-shape d of
         Some shape -> if term-nodes body <= 12 then Some shape else None
         None -> None)
   None -> None
-inline-class-names: List CoreDefinition -> List String -> List String
+inline-class-names: list/List CoreDefinition -> list/List String -> list/List String
 inline-class-names definitions known = case definitions of
   [] -> known
   d : rest -> case inline-class-candidate d of
     Some shape -> inline-class-names rest ((d.name) : known)
     None -> inline-class-names rest known
-inline-name-map: List String -> HashMap String () -> HashMap String ()
-inline-name-map names acc = foldl (\acc first -> hash-map-insert first () acc) acc names
+inline-name-map: list/List String -> HashMap String () -> HashMap String ()
+inline-name-map names acc = foldl (\acc first -> hash-map/insert first () acc) acc names
 
-inline-plan: Bool -> List CoreDefinition -> ProgramInfo -> InlinePlan
-inline-plan enabled definitions info = if enabled then InlinePlan True (inline-name-map (inline-admitted-names definitions) hash-map-empty) [] else NoInline
+inline-plan: Bool -> list/List CoreDefinition -> ProgramInfo -> InlinePlan
+inline-plan enabled definitions info = if enabled then InlinePlan True (inline-name-map (inline-admitted-names definitions) hash-map/empty) [] else NoInline
 with-inline: InlinePlan -> Writer -> Writer
 with-inline plan w = case w of Writer next globals code errors layouts context blk ptrs ibounds -> Writer next globals code errors layouts (context-inline plan context) blk ptrs ibounds
 context-inline: InlinePlan -> RuntimeContext -> RuntimeContext
 context-inline plan context = case context of RuntimeContext info bounds rigids queue current -> RuntimeContext info bounds rigids queue plan
 program-arm-aes: ProgramInfo -> Bool
 program-arm-aes info = info.caps.caps-arm-aes
-parameter-words: List CorePattern -> Nat -> List String
+parameter-words: list/List CorePattern -> Nat -> list/List String
 parameter-words patterns index = case patterns of
   [] -> []
   first : rest -> (cat ["i64 %arg", nat-to-string index]) : (parameter-words rest (index + 1))
-match-parameters: List CorePattern -> Nat -> String -> Writer -> (Writer, List Local)
+match-parameters: list/List CorePattern -> Nat -> String -> Writer -> (Writer, list/List Local)
 match-parameters patterns index failed w = match-parameters-for None patterns index failed w
 prim-plan-isa-mask: ForeignPlan -> Nat
 prim-plan-isa-mask plan = case foreign-inline plan of
@@ -591,10 +614,10 @@ prim-plan-isa-mask plan = case foreign-inline plan of
       [] -> 0
       (RuntimePrimVariant mask feats frag) : rest -> mask)
   None -> 0
-proof-worker-stages: List CoreDefinition -> List Nat -> CoreDefinition -> List Local -> List Local -> Nat -> List UType -> List Nat -> Nat -> Writer -> Writer
+proof-worker-stages: list/List CoreDefinition -> list/List Nat -> CoreDefinition -> list/List Local -> list/List Local -> Nat -> list/List UType -> list/List Nat -> Nat -> Writer -> Writer
 proof-worker-stages definitions classes d prefix roots offset types arities rung w =
   proof-worker-stages-named definitions classes (specialized-name (d.name) classes) d prefix roots offset types arities rung w
-drop-prefix-versions: Nat -> List MethodVersion -> List MethodVersion
+drop-prefix-versions: Nat -> list/List MethodVersion -> list/List MethodVersion
 drop-prefix-versions n versions =
   if n == 0 then versions
   else case versions of
@@ -614,21 +637,21 @@ is-frame-alloca: Bool -> String -> Bool
 is-frame-alloca value-loop l =
   (value-loop || string-starts-with "  %fslot" l) && string-contains " = alloca " l
 
-collect-fn-lines: List String -> List String -> (List String, List String)
+collect-fn-lines: list/List String -> list/List String -> (list/List String, list/List String)
 collect-fn-lines ls acc = case ls of
   [] -> (reverse acc, [])
   l : rest ->
     if l == "}" then (reverse (l : acc), rest)
     else collect-fn-lines rest (l : acc)
 
-insert-after-entry: List String -> List String -> List String
+insert-after-entry: list/List String -> list/List String -> list/List String
 insert-after-entry ls fslots = case ls of
   [] -> []
   l : rest ->
     if l == "entry:" then l : (fslots <> rest)
     else l : (insert-after-entry rest fslots)
 
-hoist-frame-slots: List String -> List String
+hoist-frame-slots: list/List String -> list/List String
 hoist-frame-slots fn-lines =
   -- Direct resumption passes owned words across the back edge. Its
   -- evidence result and apply argument buffers are iteration-local.
@@ -638,7 +661,7 @@ hoist-frame-slots fn-lines =
     ([], _) -> fn-lines
     (fslots, kept) -> insert-after-entry kept fslots
 
-scan-leaf-body: List String -> Bool -> Bool -> Bool -> Bool -> (Bool, Bool, Bool, Bool)
+scan-leaf-body: list/List String -> Bool -> Bool -> Bool -> Bool -> (Bool, Bool, Bool, Bool)
 scan-leaf-body ls has-call has-loop has-store has-load = case ls of
   [] -> (has-call, has-loop, has-store, has-load)
   l : rest ->
@@ -650,24 +673,24 @@ scan-leaf-body ls has-call has-loop has-store has-load = case ls of
           ld = has-load || string-contains " = load " l
       in scan-leaf-body rest c lp st ld
 
-attach-fn-leaf-attrs: List String -> List String
+attach-fn-leaf-attrs: list/List String -> list/List String
 attach-fn-leaf-attrs fn-lines = case fn-lines of
   hdr : body ->
-    let hlen = string-length hdr in
-    if hlen >= 2 && string-starts-with "define " hdr && string-ends-with " {" hdr && not (string-contains "nofree" hdr) && not (string-contains "memory(" hdr) then
+    let hlen = string/length hdr in
+    if hlen >= 2 && string-starts-with "define " hdr && string-ends-with " {" hdr && bool/not (string-contains "nofree" hdr) && bool/not (string-contains "memory(" hdr) then
       case scan-leaf-body body False False False False of
         (True, _, _, _) -> fn-lines
         (False, has-loop, has-store, has-load) ->
           let a-ret = if has-loop then "" else " willreturn"
-              a-mem = if not has-store && not has-load then " memory(none)" else if not has-store then " memory(read)" else ""
-              prefix = string-slice hdr 0 (hlen - 2)
+              a-mem = if bool/not has-store && bool/not has-load then " memory(none)" else if bool/not has-store then " memory(read)" else ""
+              prefix = slice hdr 0 (hlen - 2)
               new-hdr = cat [prefix, " nofree", a-ret, a-mem, " {"]
           in new-hdr : body
     else fn-lines
   [] -> []
 
 #[diverges]
-process-unit-lines: List String -> Bool -> StringBuilder %1 -> StringBuilder
+process-unit-lines: list/List String -> Bool -> Builder %1 -> Builder
 process-unit-lines ls do-hoist sb = case ls of
   [] -> sb
   l : rest ->
@@ -680,7 +703,7 @@ process-unit-lines ls do-hoist sb = case ls of
     else
       process-unit-lines rest do-hoist (sb-push-str (sb-push-str sb l) "\n")
 
-push-ir-lines: List String -> StringBuilder %1 -> StringBuilder
+push-ir-lines: list/List String -> Builder %1 -> Builder
 push-ir-lines ls sb = case ls of
   [] -> sb
   l : rest -> push-ir-lines rest (sb-push-str (sb-push-str sb l) "\n")
@@ -692,12 +715,12 @@ push-ir-lines ls sb = case ls of
 #[diverges]
 unit-bodies-have-calls: String -> I64 -> Bytes -> Bytes -> Bytes -> Bool
 unit-bodies-have-calls ir start call-text close-text define-text =
-  let body = string-find-byte-from ir start (string-byte-length-i64 ir) 10 in
+  let body = find-byte-from ir start (byte-length-i64 ir) 10 in
   if lt-i64 body 0 then False else
-  let close = string-find-substring-from ir body close-text
-      site = string-find-substring-from ir body call-text in
-  if lt-i64 site 0 || not (lt-i64 site close) then False else
-  let next = string-find-substring-from ir (wrapping-add-i64 close 2) define-text in
+  let close = find-substring-from ir body close-text
+      site = find-substring-from ir body call-text in
+  if lt-i64 site 0 || bool/not (lt-i64 site close) then False else
+  let next = find-substring-from ir (wrapping-add-i64 close 2) define-text in
   lt-i64 next 0 || unit-bodies-have-calls ir (wrapping-add-i64 next 1) call-text close-text define-text
 
 finalize-unit-ir: String -> String
@@ -706,40 +729,40 @@ finalize-unit-ir ir =
   else
     let do-hoist = string-contains "%fslot" ir || string-contains "%value.loop" ir || string-contains "%evvs" ir
         has-def = string-contains "define " ir
-    in if not do-hoist && (not has-def ||
+    in if bool/not do-hoist && (bool/not has-def ||
           (string-starts-with "define " ir && string-ends-with "}\n" ir &&
-           unit-bodies-have-calls ir 0 (string-to-bytes "call ") (string-to-bytes "\n}\n") (string-to-bytes "\ndefine "))) then ir
+           unit-bodies-have-calls ir 0 (to-bytes "call ") (to-bytes "\n}\n") (to-bytes "\ndefine "))) then ir
     else
       let ls = string-split-on "\n" ir in
       -- Preserve trailing newline semantics: drop final empty element from split
       let trimmed = drop-trailing-empty ls in
-      sb-finish (process-unit-lines trimmed do-hoist (sb-with-capacity (nat-to-i64-clamped (string-byte-length ir + 64))))
+      sb-finish (process-unit-lines trimmed do-hoist (sb-with-capacity (nat-to-i64-clamped (byte-length ir + 64))))
 
-drop-trailing-empty: List String -> List String
+drop-trailing-empty: list/List String -> list/List String
 drop-trailing-empty ls = case ls of
   [] -> []
   [""] -> []
   x : rest -> x : (drop-trailing-empty rest)
 
-emit-one-demand: List CoreDefinition -> ProgramInfo -> InlinePlan -> Demand -> EmittedUnit
+emit-one-demand: list/List CoreDefinition -> ProgramInfo -> InlinePlan -> Demand -> EmittedUnit
 emit-one-demand definitions info plan demand =
   let key = demand-key demand in
-  let base-version-count = list-length (info.versions) in
-  let emitted-dict = case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && not (is-published-monomorphic-dict info name classes); other -> False in
-  let unit-writer = Writer 0 (GlobalOutput (sb-with-capacity 256) hash-map-empty [] (runtime-source-trace info)) (sb-with-capacity 512) [] (LayoutPlan [])
-        (RuntimeContext info [] [] (WorkerQueue arraylist-empty hash-map-empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" [] hash-map-empty in
+  let base-version-count = length-nat (info.versions) in
+  let emitted-dict = case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && bool/not (is-published-monomorphic-dict info name classes); other -> False in
+  let unit-writer = Writer 0 (GlobalOutput (sb-with-capacity 256) hash-map/empty [] (runtime-source-trace info)) (sb-with-capacity 512) [] (LayoutPlan [])
+        (RuntimeContext info [] [] (WorkerQueue arraylist-empty hash-map/empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" [] hash-map/empty in
   case dispatch-demand definitions demand unit-writer of
     Writer next (GlobalOutput own-globals defined shared source-trace) code errors (LayoutPlan layouts) (RuntimeContext after-info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) after-plan) blk ptrs ibounds ->
       let new-versions = drop-prefix-versions base-version-count (after-info.versions) in
       EmittedUnit key (sb-finish own-globals) (reverse shared) (finalize-unit-ir (sb-finish code)) serial (reverse errors) (reverse layouts) (arraylist-to-list pending) new-versions dict source-trace
 
-join-replaced-sb: String -> List String -> StringBuilder %1 -> StringBuilder
+join-replaced-sb: String -> list/List String -> Builder %1 -> Builder
 join-replaced-sb replacement parts sb = case parts of
   [] -> sb
   [only] -> sb-push-str sb only
   first : rest -> join-replaced-sb replacement rest (sb-push-str (sb-push-str sb first) replacement)
 
-join-replaced: String -> List String -> String
+join-replaced: String -> list/List String -> String
 join-replaced replacement parts = case parts of
   [] -> ""
   [only] -> only
@@ -747,7 +770,7 @@ join-replaced replacement parts = case parts of
 
 replace-placeholder: String -> String -> String -> String
 replace-placeholder needle replacement text =
-  if not (string-contains needle text) then text
+  if bool/not (string-contains needle text) then text
   else join-replaced replacement (string-split-on needle text)
 
 #[diverges]
@@ -761,21 +784,21 @@ renumber-meta-loop index count base text =
 
 renumber-meta: Nat -> Nat -> String -> String
 renumber-meta count base text =
-  if count == 0 || string-length text == 0 then text
+  if count == 0 || string/length text == 0 then text
   else renumber-meta-loop 0 count base text
 
-append-sb-text: String -> StringBuilder %1 -> StringBuilder
-append-sb-text text acc = if string-byte-length text == 0 then acc else sb-push-str acc text
+append-sb-text: String -> Builder %1 -> Builder
+append-sb-text text acc = if byte-length text == 0 then acc else sb-push-str acc text
 
-merge-shared-globals: List (String, String) -> GlobalOutput -> GlobalOutput
+merge-shared-globals: list/List (String, String) -> GlobalOutput -> GlobalOutput
 merge-shared-globals rows acc = case rows of
   [] -> acc
   (key, line-text) : rest -> case acc of
-    GlobalOutput output defined shared source-trace -> case hash-map-lookup key defined of
+    GlobalOutput output defined shared source-trace -> case hash-map/lookup key defined of
       Some written -> merge-shared-globals rest acc
-      None -> merge-shared-globals rest (GlobalOutput output (hash-map-insert key 1 defined) ((key, line-text) : shared) source-trace)
+      None -> merge-shared-globals rest (GlobalOutput output (hash-map/insert key 1 defined) ((key, line-text) : shared) source-trace)
 
-merge-unit-layouts: List (String, List BlockShape) -> List (String, List BlockShape) -> List (String, List BlockShape)
+merge-unit-layouts: list/List (String, list/List BlockShape) -> list/List (String, list/List BlockShape) -> list/List (String, list/List BlockShape)
 merge-unit-layouts incoming acc = case incoming of
   [] -> acc
   (key, descriptions) : rest ->
@@ -783,65 +806,65 @@ merge-unit-layouts incoming acc = case incoming of
       Some existing -> acc
       None -> (key, descriptions) : acc)
 
-layout-plan-lookup: String -> List (String, List BlockShape) -> Option (List BlockShape)
+layout-plan-lookup: String -> list/List (String, list/List BlockShape) -> Option (list/List BlockShape)
 layout-plan-lookup key rows = case rows of
   [] -> None
   (name, descriptions) : rest -> if key == name then Some descriptions else layout-plan-lookup key rest
 
-merge-unit-versions: List MethodVersion -> List MethodVersion -> List MethodVersion
+merge-unit-versions: list/List MethodVersion -> list/List MethodVersion -> list/List MethodVersion
 merge-unit-versions incoming acc = case incoming of
   [] -> acc
   (MethodVersion owner slot classes) : rest ->
     let next = if version-present owner slot classes acc then acc else acc <> [MethodVersion owner slot classes] in
     merge-unit-versions rest next
 
-enqueue-frontier-demands: Bool -> List Demand -> HashMap String Unit -> HashMap String Nat -> List Demand -> (HashMap String Unit, HashMap String Nat, List Demand)
+enqueue-frontier-demands: Bool -> list/List Demand -> HashMap String Unit -> HashMap String Nat -> list/List Demand -> (HashMap String Unit, HashMap String Nat, list/List Demand)
 enqueue-frontier-demands from-miss demands seen dirty-keys next-backwards = case demands of
   [] -> (seen, dirty-keys, next-backwards)
   d : rest ->
     let key = demand-key d in
-    let next-dirty = (if not from-miss then dirty-keys else case plain-demand d of
-          LambdaDemand name a b c p body -> hash-map-insert key 1 dirty-keys
-          RecursiveDemand member group a b c -> hash-map-insert key 1 dirty-keys
-          EvDispatchDemand name a b c ops -> hash-map-insert key 1 dirty-keys
+    let next-dirty = (if bool/not from-miss then dirty-keys else case plain-demand d of
+          LambdaDemand name a b c p body -> hash-map/insert key 1 dirty-keys
+          RecursiveDemand member group a b c -> hash-map/insert key 1 dirty-keys
+          EvDispatchDemand name a b c ops -> hash-map/insert key 1 dirty-keys
           other -> dirty-keys) in
-    case hash-map-lookup key seen of
+    case hash-map/lookup key seen of
       Some already -> enqueue-frontier-demands from-miss rest seen next-dirty next-backwards
-      None -> enqueue-frontier-demands from-miss rest (hash-map-insert key () seen) next-dirty (d : next-backwards)
+      None -> enqueue-frontier-demands from-miss rest (hash-map/insert key () seen) next-dirty (d : next-backwards)
 
 demand-cacheable: HashMap String Nat -> HashMap String Nat -> Demand -> Bool
 demand-cacheable dirty-names dirty-keys demand =
   let key = demand-key demand in
-  case hash-map-lookup key dirty-keys of
+  case hash-map/lookup key dirty-keys of
     Some marked -> False
     None -> case plain-demand demand of
-      Demand name classes -> (case hash-map-lookup name dirty-names of Some d -> False; None -> True)
-      CprDemand name classes -> (case hash-map-lookup name dirty-names of Some d -> False; None -> True)
-      CprWwDemand name classes -> (case hash-map-lookup name dirty-names of Some d -> False; None -> True)
-      CsrDemand name classes -> (case hash-map-lookup name dirty-names of Some d -> False; None -> True)
-      WwDemand name classes -> (case hash-map-lookup name dirty-names of Some d -> False; None -> True)
-      BorrowDemand name classes -> (case hash-map-lookup name dirty-names of Some d -> False; None -> True)
-      EvDemand name classes actuals -> (case hash-map-lookup name dirty-names of Some d -> False; None -> True)
+      Demand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
+      CprDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
+      CprWwDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
+      CsrDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
+      WwDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
+      BorrowDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
+      EvDemand name classes actuals -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
       DictionaryDemand name classes -> False
       other -> True
 
 -- Both map and parMap preserve input order. Record where to splice
 -- cached units back in, so only misses enter the worker pool and the
 -- results need no second hash index. Positions count all prior waves.
-partition-frontier-cache: HashMap String EmittedUnit -> HashMap String Nat -> HashMap String Nat -> List Demand -> Nat -> List (Nat, EmittedUnit) -> List Demand -> (List (Nat, EmittedUnit), List Demand)
+partition-frontier-cache: HashMap String EmittedUnit -> HashMap String Nat -> HashMap String Nat -> list/List Demand -> Nat -> list/List (Nat, EmittedUnit) -> list/List Demand -> (list/List (Nat, EmittedUnit), list/List Demand)
 partition-frontier-cache cache dirty-names dirty-keys frontier pos hits-rev misses-rev = case frontier of
   [] -> (reverse hits-rev, reverse misses-rev)
   d : rest ->
-    let hit = if demand-cacheable dirty-names dirty-keys d then hash-map-lookup (demand-key d) cache else None in
+    let hit = if demand-cacheable dirty-names dirty-keys d then hash-map/lookup (demand-key d) cache else None in
     case hit of
       Some unit -> partition-frontier-cache cache dirty-names dirty-keys rest (pos + 1) ((pos, unit) : hits-rev) misses-rev
       None -> partition-frontier-cache cache dirty-names dirty-keys rest (pos + 1) hits-rev (d : misses-rev)
 
 data FrontierState = {
   globals: GlobalOutput,
-  code: StringBuilder,
-  errors: List Diagnostic,
-  layouts: List (String, List BlockShape),
+  code: Builder,
+  errors: list/List Diagnostic,
+  layouts: list/List (String, list/List BlockShape),
   seen: HashMap String Unit,
   dict: Bool,
   serial: Nat,
@@ -852,7 +875,7 @@ data FrontierState = {
   reused-n: Nat,
 
 }
-merge-frontier-ordered: List (Nat, EmittedUnit) -> List EmittedUnit -> (FrontierState, List Demand) -> (FrontierState, List Demand)
+merge-frontier-ordered: list/List (Nat, EmittedUnit) -> list/List EmittedUnit -> (FrontierState, list/List Demand) -> (FrontierState, list/List Demand)
 merge-frontier-ordered hits fresh acc = case fresh of
   [] -> case hits of
     [] -> case acc of (state, backwards) -> (state, reverse backwards)
@@ -864,7 +887,7 @@ merge-frontier-ordered hits fresh acc = case fresh of
         if pos == state.emitted-n + state.reused-n then merge-frontier-ordered later fresh (merge-unit cached False acc)
         else merge-frontier-ordered hits rest (merge-unit unit True acc)
 
-merge-unit: EmittedUnit -> Bool -> (FrontierState, List Demand) -> (FrontierState, List Demand)
+merge-unit: EmittedUnit -> Bool -> (FrontierState, list/List Demand) -> (FrontierState, list/List Demand)
 merge-unit unit from-miss acc = case acc of
   (state, next-backwards) -> case state of
     FrontierState globals code errors layouts seen dict serial info collected dirty-keys emitted-n reused-n -> case unit of
@@ -880,24 +903,24 @@ merge-unit unit from-miss acc = case acc of
         let merged-info = with-versions merged-versions info in
         let merged-collected = case collected of
               None -> None
-              Some units -> Some (hash-map-insert ukey unit units) in
+              Some units -> Some (hash-map/insert ukey unit units) in
         let (next-seen, next-dirty, more-next) = enqueue-frontier-demands from-miss upending seen dirty-keys next-backwards in
         let next-state = FrontierState merged-globals merged-code merged-errors merged-layouts next-seen (dict || udict) (serial + umeta) merged-info merged-collected next-dirty (if from-miss then emitted-n + 1 else emitted-n) (if from-miss then reused-n else reused-n + 1) in
         (next-state, more-next)
 
 #[diverges]
-workers-frontier-loop: CompileTuning -> List CoreDefinition -> InlinePlan -> HashMap String EmittedUnit -> HashMap String Nat -> List Demand -> FrontierState -> FrontierState
+workers-frontier-loop: CompileTuning -> list/List CoreDefinition -> InlinePlan -> HashMap String EmittedUnit -> HashMap String Nat -> list/List Demand -> FrontierState -> FrontierState
 workers-frontier-loop tuning definitions plan cache dirty-names frontier state = case frontier of
   [] -> state
   first : rest -> case state of
     FrontierState globals code errors layouts seen dict serial info collected dirty-keys emitted-n reused-n ->
-      let (hits, misses) = if hash-map-is-empty cache then ([], frontier)
+      let (hits, misses) = if hash-map/is-empty cache then ([], frontier)
             else partition-frontier-cache cache dirty-names dirty-keys frontier (emitted-n + reused-n) [] [] in
       let fresh-units = case misses of
             [] -> []
             [only] -> [emit-one-demand definitions info plan only]
             many ->
-              let count = list-length many in
+              let count = length-nat many in
               if count < 16 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
               else
                 let width = tuning-chunk-size tuning count in
@@ -907,14 +930,14 @@ workers-frontier-loop tuning definitions plan cache dirty-names frontier state =
         (next-state, next-frontier) ->
           workers-frontier-loop tuning definitions plan cache dirty-names next-frontier next-state
 
-workers-frontier-tuned: Bool -> CompileTuning -> List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
+workers-frontier-tuned: Bool -> CompileTuning -> list/List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
 workers-frontier-tuned retain tuning definitions cache dirty-names w = case w of
   Writer next globals code errors (LayoutPlan layouts) (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) blk ptrs ibounds ->
     let initial-frontier = arraylist-to-list pending
-        start = FrontierState globals code errors layouts keys dict serial info (if retain then Some hash-map-empty else None) hash-map-empty 0 0
+        start = FrontierState globals code errors layouts keys dict serial info (if retain then Some hash-map/empty else None) hash-map/empty 0 0
     in case workers-frontier-loop tuning definitions plan cache dirty-names initial-frontier start of
       FrontierState fg fc fe fl fs fd fserial finfo collected fdirty emitted-n reused-n ->
-        (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue arraylist-empty fs fd "" fserial False (0, "", [])) plan) "entry" [] hash-map-empty, collected, emitted-n, reused-n)
+        (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue arraylist-empty fs fd "" fserial False (0, "", [])) plan) "entry" [] hash-map/empty, collected, emitted-n, reused-n)
 declarations: String
 declarations = declarations-counting False False True
 -- The four pooled parallel entries (runtime ABI 8). They are declared
@@ -927,7 +950,7 @@ par-declarations prefix = cat
    "declare i64 ", prefix, "par_tabulate(i64, i64, i64)\n",
    "declare i64 ", prefix, "par_map_array(i64, i64, i64)\n",
    "declare i64 ", prefix, "par_set_workers(i64)\n"]
-par-used: List CoreDefinition -> Bool
+par-used: list/List CoreDefinition -> Bool
 par-used definitions = any (\d -> any (\c -> case c of CoreClause sp patterns body -> term-par-used body) ((d: CoreDefinition).clauses)) definitions
 #[diverges]
 term-par-used: CoreTerm -> Bool
@@ -938,7 +961,7 @@ term-par-used term = case term of
 
 par-operation: String -> Bool
 par-operation op = op == "par-both" || op == "par-tabulate" || op == "par-map" || op == "par-workers"
-par-preamble: ProgramInfo -> List CoreDefinition -> String
+par-preamble: ProgramInfo -> list/List CoreDefinition -> String
 par-preamble info definitions = if par-used definitions then par-declarations (par-prefix info) else ""
 -- The module prelude. Debug counting swaps only the two count helpers,
 -- so every other declaration and every call site is the same bytes. An
@@ -1100,7 +1123,7 @@ declarations-counting-vp-arch arch debug reclaim concurrent has-vp =
     typed-alloc-shaped-var-helper "ctor" "34359738369" "@cinch_alloc_ctor(i64 %bytes, i64 %shape)",
     typed-alloc-shaped-var-helper "closure" "68719476737" "@cinch_alloc_shaped(i64 %bytes, i64 2, i64 %shape)",
     typed-alloc-shaped-var-helper "dict" "103079215105" "@cinch_alloc_shaped(i64 %bytes, i64 3, i64 %shape)"],
-  if not reclaim then "" else if debug then debug-count-helpers wasm else count-helpers-mt-vp wasm concurrent has-vp,
+  if bool/not reclaim then "" else if debug then debug-count-helpers wasm else count-helpers-mt-vp wasm concurrent has-vp,
   if has-vp then view-force-helper wasm reclaim debug else "",
   "declare i64 @cinch_int_from_nat(i64) nounwind\ndeclare i64 @cinch_bytes_copy(i64, i64, i64, i64, i64) nounwind\ndeclare i64 @cinch_bytes_data(i64) nounwind willreturn memory(read)\ndeclare i64 @cinch_sym_intern(i64, i64) nounwind\ndeclare noundef range(i64 -1, 2) i64 @cinch_bytes_compare(i64, i64) nounwind willreturn memory(read)\ndeclare noundef range(i64 0, 2) i64 @cinch_bytes_eq(i64, i64) nounwind willreturn memory(read)\ndeclare i64 @cinch_io_write(i64)\ndeclare i64 @cinch_io_sleep(i64)\ndeclare i64 @cinch_task_poll_cancel()\ndeclare i64 @cinch_scope_open()\ndeclare i64 @cinch_scope_close(i64)\ndeclare i64 @cinch_task_spawn(i64, i64)\ndeclare i64 @cinch_task_spawn_unique(i64, i64)\ndeclare i64 @cinch_task_join_all_or_cancel(i64, i64, i64, i64)\n",
   "declare i64 @cinch_array_from_list(i64, i64)\ndeclare i64 @cinch_array_replicate(i64, i64, i64)\ndeclare noundef range(i64 0, 9223372036854775807) i64 @cinch_array_len(i64) nounwind willreturn memory(read)\ndeclare i64 @cinch_array_has(i64, i64) nounwind willreturn memory(read)\ndeclare i64 @cinch_array_get(i64, i64)\ndeclare i64 @cinch_array_set(i64, i64, i64)\ndeclare i64 @cinch_array_set_inplace(i64, i64, i64)\ndeclare i64 @cinch_array_set_cow(i64, i64, i64)\ndeclare i64 @cinch_array_ensure_unique(i64)\ndeclare i64 @cinch_array_take_slot(i64, i64)\ndeclare i64 @cinch_array_put_slot(i64, i64, i64)\ndeclare i64 @cinch_array_slice(i64, i64, i64)\ndeclare i64 @cinch_array_append(i64, i64)\ndeclare i64 @cinch_array_tabulate_packed(i64, i64, i64)\ndeclare i64 @cinch_array_map_packed(i64, i64, i64)\ndeclare i64 @cinch_array_zip_with_packed(i64, i64, i64, i64)\ndeclare i64 @cinch_array_foldl_packed(i64, i64, i64)\ndeclare i64 @cinch_array_zip_binop_f32(i64, i64, i64)\ndeclare i64 @cinch_array_zip_binop_f64(i64, i64, i64)\ndeclare i64 @cinch_array_zip_binop_i32(i64, i64, i64)\ndeclare i64 @cinch_array_map_unary_f32(i64, i64, i64)\ndeclare i64 @cinch_array_reduce_f32(i64, i64)\ndeclare i64 @cinch_array_reduce_f64(i64, i64)\ndeclare i64 @cinch_array_reduce_i32(i64, i64)\ndeclare i64 @cinch_array_reduce_u32(i64, i64)\ndeclare i64 @cinch_array_reduce_i64(i64, i64)\ndeclare i64 @cinch_array_dot_f32(i64, i64, i64)\ndeclare i64 @cinch_array_dot_f64(i64, i64, i64)\ndeclare i64 @cinch_array_dot_i32(i64, i64)\ndeclare i64 @cinch_array_strided_dot_f32(i64, i64, i64, i64, i64, i64, i64, i64)\ndeclare i64 @cinch_array_fused_map_reduce_f32(i64, i64, i64, i64)\ndeclare i64 @cinch_array_row_reduce_f32(i64, i64, i64, i64)\ndeclare i64 @cinch_array_row_reduce_i32(i64, i64, i64, i64)\ndeclare i64 @cinch_array_scan_i32(i64, i64, i64)\ndeclare i64 @cinch_array_scan_u32(i64, i64, i64)\ndeclare i64 @cinch_array_filter_i32_gt(i64, i64)\ndeclare i64 @cinch_array_filter_packed(i64, i64)\ndeclare i64 @cinch_array_gather_f32(i64, i64, i64)\ndeclare i64 @cinch_array_gather_i32(i64, i64, i64)\ndeclare i64 @cinch_array_scatter_unique_u32(i64, i64, i64)\ndeclare i64 @cinch_array_scatter_combine_i32(i64, i64, i64, i64)\ndeclare i64 @cinch_array_histogram_u8(i64, i64)\ndeclare i64 @cinch_array_histogram_u32(i64, i64)\ndeclare i64 @cinch_array_histogram_batch_u8(i64, i64, i64, i64, i64)\ndeclare i64 @cinch_array_stencil2d_u8(i64, i64, i64, i64, i64, i64, i64, i64)\ndeclare i64 @cinch_array_stencil2d_f32(i64, i64, i64, i64, i64, i64, i64)\ndeclare i64 @cinch_array_segmented_reduce_f32(i64, i64, i64)\ndeclare i64 @cinch_array_spmv_csr_f32(i64, i64, i64, i64, i64)\ndeclare i64 @cinch_array_pack_strided_1d(i64, i64, i64, i64)\ndeclare i64 @cinch_array_pack_strided_2d(i64, i64, i64, i64, i64, i64)\ndeclare i64 @cinch_array_set_exec_mode(i64)\ndeclare i64 @cinch_array_last_report_bytes()\ndeclare i64 @cinch_array_fill_f32(i64, i64)\ndeclare i64 @cinch_array_fill_f64(i64, i64)\ndeclare i64 @cinch_array_scale_f64(i64, i64)\ndeclare i64 @cinch_array_row_broadcast_f32(i64, i64, i64)\ndeclare i64 @cinch_array_scatter_add_f32(i64, i64, i64, i64)\ndeclare i64 @cinch_array_stencil2d_adjoint_f32(i64, i64, i64, i64, i64, i64, i64)\ndeclare i64 @cinch_device_open(i64)\ndeclare i64 @cinch_device_close(i64)\ndeclare i64 @cinch_device_reset_telemetry(i64)\ndeclare i64 @cinch_device_upload_array(i64, i64)\ndeclare i64 @cinch_device_download_array(i64, i64, i64)\ndeclare i64 @cinch_device_buffer_free(i64)\ndeclare i64 @cinch_device_buffer_bytes(i64)\ndeclare i64 @cinch_device_dot_f32_bits(i64, i64, i64, i64, i64)\ndeclare i64 @cinch_device_scan_i32(i64, i64, i64, i64)\ndeclare i64 @cinch_device_filter_i32_gt_handle(i64, i64, i64, i64)\ndeclare i64 @cinch_device_row_reduce_f32(i64, i64, i64, i64)\ndeclare i64 @cinch_device_stencil_histogram_u8_arr(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)\ndeclare i64 @cinch_device_stencil2d_f32_arr(i64, i64, i64, i64, i64, i64, i64, i64)\ndeclare i64 @cinch_device_spmv_csr_f32(i64, i64, i64, i64, i64, i64, i64, i64)\ndeclare i64 @cinch_device_report_bytes(i64)\ndeclare i64 @cinch_tensor_reshape(i64, i64)\ndeclare i64 @cinch_tensor_shape(i64)\ndeclare i64 @cinch_tensor_data(i64)\ndeclare i64 @cinch_tensor_index(i64, i64)\ndeclare i64 @cinch_tensor_get(i64, i64)\ndeclare i64 @cinch_tensor_set(i64, i64, i64)\ndeclare i64 @cinch_columnar_column(i64)\ndeclare i64 @cinch_columnar_zip(i64, i64, i64)\ndeclare i64 @cinch_columnar_rows(i64)\ndeclare i64 @cinch_columnar_columns(i64)\ndeclare i64 @cinch_columnar_get(i64, i64)\ndeclare i64 @cinch_columnar_child(i64, i64)\ndeclare i64 @cinch_columnar_array(i64)\n",
@@ -1159,7 +1182,7 @@ count-helpers-mt-vp wasm32 concurrent has-vp =
     "  %p = inttoptr i64 %u to ptr\n  %hp = getelementptr inbounds i8, ptr %p, i64 -8\n", hdr-load,
     "  %top = shl i64 %h, 29\n  %nf = icmp slt i64 %top, 9223372035781033984\n  %pos = icmp sgt i64 %top, 0\n  %plain = and i1 %pos, %nf\n",
     "  br i1 %plain, label %inc, label %other\ninc:\n  %h1 = add i64 %h, 1\n  store i64 %h1, ptr %hp, align 8, !tbaa !10\n  br label %done\n",
-    if concurrent && not wasm32 then
+    if concurrent && bool/not wasm32 then
       "other:\n  %nz = icmp ne i64 %top, 0\n  %shared = and i1 %nz, %nf\n  br i1 %shared, label %mt, label %done\nmt:\n  %_mt = atomicrmw sub ptr %hp, i64 1 monotonic, align 8\n  br label %done\ndone:\n  ret void\n}\n"
     else if concurrent then
       "other:\n  %nz = icmp ne i64 %top, 0\n  %shared = and i1 %nz, %nf\n  br i1 %shared, label %mt, label %done\nmt:\n  call void @cinch_dup_mt(i64 %u)\n  br label %done\ndone:\n  ret void\n}\n"
@@ -1174,7 +1197,7 @@ count-helpers-mt-vp wasm32 concurrent has-vp =
     "  br i1 %plain, label %dec, label %other\ndec:\n  %h1 = sub i64 %h, 1\n  store i64 %h1, ptr %hp, align 8, !tbaa !10\n  br label %done\n",
     "other:\n  switch i64 %top, label %", if concurrent then "mt" else "done", " [\n    i64 0, label %done\n    i64 536870912, label %slow\n    i64 9223372036317904896, label %frame\n    i64 9223372035781033984, label %done\n  ]\n",
     "slow:\n  call void @cinch_drop_slow(i64 %u)\n  br label %done\nframe:\n  call void @cinch_frame_release(i64 %u)\n  br label %done\n",
-    if concurrent && not wasm32 then
+    if concurrent && bool/not wasm32 then
       "mt:\n  %mt_old = atomicrmw add ptr %hp, i64 1 release, align 8\n  %mt_top = shl i64 %mt_old, 29\n  %mt_last = icmp eq i64 %mt_top, -536870912\n  br i1 %mt_last, label %mt_rel, label %done\nmt_rel:\n  fence acquire\n  %mt_hi = and i64 %mt_old, -34359738368\n  %mt_fresh = or i64 %mt_hi, 1\n  store i64 %mt_fresh, ptr %hp, align 8, !tbaa !10\n  br label %slow\n"
     else if concurrent then "mt:\n  call void @cinch_drop_mt(i64 %u)\n  br label %done\n"
     else "",
@@ -1200,7 +1223,7 @@ count-helpers-mt-vp wasm32 concurrent has-vp =
     "  br i1 %plain, label %dec, label %other\ndec:\n  %h1 = sub i64 %h, 1\n  store i64 %h1, ptr %hp, align 8, !tbaa !10\n  br label %done\n",
     "other:\n  switch i64 %top, label %", if concurrent then "mt" else "done", " [\n    i64 0, label %done\n    i64 536870912, label %slow\n    i64 9223372036317904896, label %frame\n    i64 9223372035781033984, label %done\n  ]\n",
     "slow:\n  call void @cinch_free(i64 %u)\n  br label %done\nframe:\n  call void @cinch_frame_release(i64 %u)\n  br label %done\n",
-    if concurrent && not wasm32 then
+    if concurrent && bool/not wasm32 then
       "mt:\n  %mt_old = atomicrmw add ptr %hp, i64 1 release, align 8\n  %mt_top = shl i64 %mt_old, 29\n  %mt_last = icmp eq i64 %mt_top, -536870912\n  br i1 %mt_last, label %mt_rel, label %done\nmt_rel:\n  fence acquire\n  %mt_hi = and i64 %mt_old, -34359738368\n  %mt_fresh = or i64 %mt_hi, 1\n  store i64 %mt_fresh, ptr %hp, align 8, !tbaa !10\n  br label %slow\n"
     else if concurrent then "mt:\n  call void @cinch_drop_mt(i64 %u)\n  br label %done\n"
     else "",
@@ -1217,7 +1240,7 @@ count-helpers-mt-vp wasm32 concurrent has-vp =
     "  %p = inttoptr i64 %w to ptr\n  %hp = getelementptr inbounds i8, ptr %p, i64 -8\n", hdr-load,
     "  %top = shl i64 %h, 29\n  %nf = icmp slt i64 %top, 9223372035781033984\n  %pos = icmp sgt i64 %top, 0\n  %plain = and i1 %pos, %nf\n",
     "  br i1 %plain, label %inc, label %other\ninc:\n  %h1 = add i64 %h, 1\n  store i64 %h1, ptr %hp, align 8, !tbaa !10\n  br label %done\n",
-    if concurrent && not wasm32 then
+    if concurrent && bool/not wasm32 then
       "other:\n  %nz = icmp ne i64 %top, 0\n  %shared = and i1 %nz, %nf\n  br i1 %shared, label %mt, label %done\nmt:\n  %_mt = atomicrmw sub ptr %hp, i64 1 monotonic, align 8\n  br label %done\ndone:\n  ret void\n}\n"
     else if concurrent then
       "other:\n  %nz = icmp ne i64 %top, 0\n  %shared = and i1 %nz, %nf\n  br i1 %shared, label %mt, label %done\nmt:\n  call void @cinch_dup_mt(i64 %w)\n  br label %done\ndone:\n  ret void\n}\n"
@@ -1230,7 +1253,7 @@ count-helpers-mt-vp wasm32 concurrent has-vp =
     "  br i1 %plain, label %dec, label %other\ndec:\n  %h1 = sub i64 %h, 1\n  store i64 %h1, ptr %hp, align 8, !tbaa !10\n  br label %done\n",
     "other:\n  switch i64 %top, label %", if concurrent then "mt" else "done", " [\n    i64 0, label %done\n    i64 536870912, label %slow\n    i64 9223372036317904896, label %frame\n    i64 9223372035781033984, label %done\n  ]\n",
     "slow:\n  call void @cinch_drop_slow(i64 %w)\n  br label %done\nframe:\n  call void @cinch_frame_release(i64 %w)\n  br label %done\n",
-    if concurrent && not wasm32 then
+    if concurrent && bool/not wasm32 then
       "mt:\n  %mt_old = atomicrmw add ptr %hp, i64 1 release, align 8\n  %mt_top = shl i64 %mt_old, 29\n  %mt_last = icmp eq i64 %mt_top, -536870912\n  br i1 %mt_last, label %mt_rel, label %done\nmt_rel:\n  fence acquire\n  %mt_hi = and i64 %mt_old, -34359738368\n  %mt_fresh = or i64 %mt_hi, 1\n  store i64 %mt_fresh, ptr %hp, align 8, !tbaa !10\n  br label %slow\n"
     else if concurrent then "mt:\n  call void @cinch_drop_mt(i64 %w)\n  br label %done\n"
     else "",
@@ -1254,7 +1277,7 @@ count-helpers-mt-vp wasm32 concurrent has-vp =
     "  br i1 %plain, label %dec, label %other\ndec:\n  %h1 = sub i64 %h, 1\n  store i64 %h1, ptr %hp, align 8, !tbaa !10\n  br label %done\n",
     "other:\n  switch i64 %top, label %", if concurrent then "mt" else "done", " [\n    i64 0, label %done\n    i64 536870912, label %slow\n    i64 9223372036317904896, label %frame\n    i64 9223372035781033984, label %done\n  ]\n",
     "slow:\n  call void @cinch_free(i64 %w)\n  br label %done\nframe:\n  call void @cinch_frame_release(i64 %w)\n  br label %done\n",
-    if concurrent && not wasm32 then
+    if concurrent && bool/not wasm32 then
       "mt:\n  %mt_old = atomicrmw add ptr %hp, i64 1 release, align 8\n  %mt_top = shl i64 %mt_old, 29\n  %mt_last = icmp eq i64 %mt_top, -536870912\n  br i1 %mt_last, label %mt_rel, label %done\nmt_rel:\n  fence acquire\n  %mt_hi = and i64 %mt_old, -34359738368\n  %mt_fresh = or i64 %mt_hi, 1\n  store i64 %mt_fresh, ptr %hp, align 8, !tbaa !10\n  br label %slow\n"
     else if concurrent then "mt:\n  call void @cinch_drop_mt(i64 %w)\n  br label %done\n"
     else "",
@@ -1329,10 +1352,10 @@ apply-entry-with-linkage wasm32 linkage = cat [
   "define ", linkage, "i64 @__apply(i64 %closure, i64 %argc, ptr %argv)", function-open wasm32, "\nentry:\n",
   "  %self = inttoptr i64 %closure to ptr\n  %code = load i64, ptr %self\n  %function = inttoptr i64 %code to ptr\n",
   "  %result = call i64 %function(ptr %self, i64 %argc, ptr %argv)\n  ret i64 %result\n}\n"]
-rt-parse-nat-chars: List Char -> Nat -> Option Nat
+rt-parse-nat-chars: list/List Char -> Nat -> Option Nat
 rt-parse-nat-chars chars acc = case chars of
   [] -> Some acc
-  ch : rest -> let code = char-code ch in
+  ch : rest -> let code = code ch in
     if code < 48 || code > 57 then None
     else rt-parse-nat-chars rest (acc * 10 + (code - 48))
 
@@ -1342,11 +1365,11 @@ rt-round-page n =
       rem = base % 4096
   in if rem == 0 then base else if rem <= 4096 then base + (4096 - rem) else base
 
-rt-all-decls: List Module -> List Decl
+rt-all-decls: list/List Module -> list/List Decl
 rt-all-decls ms = concat-map module-decls ms
 
 
-rt-mod-global-alloc: List Decl -> Option String
+rt-mod-global-alloc: list/List Decl -> Option String
 rt-mod-global-alloc ds = case ds of
   [] -> None
   (DModuleProfile _ prof) : rest ->
@@ -1354,14 +1377,14 @@ rt-mod-global-alloc ds = case ds of
     else rt-mod-global-alloc rest
   other : rest -> rt-mod-global-alloc rest
 
-rt-find-global-hook: String -> List Decl -> Option String
+rt-find-global-hook: String -> list/List Decl -> Option String
 rt-find-global-hook wanted ds = case ds of
   [] -> None
   (DInlineHint _ name (Ok h)) : rest ->
     if h == wanted then Some name else rt-find-global-hook wanted rest
   other : rest -> rt-find-global-hook wanted rest
 
-rt-find-def-name: String -> List CoreDefinition -> Option String
+rt-find-def-name: String -> list/List CoreDefinition -> Option String
 rt-find-def-name wanted defs = case defs of
   [] -> None
   d : rest ->
@@ -1369,15 +1392,15 @@ rt-find-def-name wanted defs = case defs of
     if name == wanted || string-ends-with ("." <> wanted) name || string-ends-with ("." <> name) wanted then Some name
     else rt-find-def-name wanted rest
 
-rt-main-alloc-bound: String -> List Decl -> Nat
+rt-main-alloc-bound: String -> list/List Decl -> Nat
 rt-main-alloc-bound main-name ds = case ds of
   [] -> 0
   (DInlineHint _ name (Ok h)) : rest ->
     if name == main-name || string-ends-with ("." <> name) main-name || string-ends-with ("." <> main-name) name then
       if h == "alloc=once" then 1
       else if string-starts-with "alloc=bounded(" h then
-        let n = string-length h
-            inner = if n >= 15 then string-slice h 14 (n - 1) else ""
+        let n = string/length h
+            inner = if n >= 15 then slice h 14 (n - 1) else ""
         in case rt-parse-nat-chars (unpack inner) 0 of
           Some k -> k
           None -> rt-main-alloc-bound main-name rest
@@ -1385,7 +1408,7 @@ rt-main-alloc-bound main-name ds = case ds of
     else rt-main-alloc-bound main-name rest
   other : rest -> rt-main-alloc-bound main-name rest
 
-rt-find-foreign-sym: String -> List Decl -> Option String
+rt-find-foreign-sym: String -> list/List Decl -> Option String
 rt-find-foreign-sym wanted ds = case ds of
   [] -> None
   (DForeign _ dir _ c-sym name _) : rest ->
@@ -1393,7 +1416,7 @@ rt-find-foreign-sym wanted ds = case ds of
     else rt-find-foreign-sym wanted rest
   other : rest -> rt-find-foreign-sym wanted rest
 
-rt-resolve-hook-target: String -> List CoreDefinition -> List Decl -> (String, List (String, List Nat))
+rt-resolve-hook-target: String -> list/List CoreDefinition -> list/List Decl -> (String, list/List (String, list/List Nat))
 rt-resolve-hook-target raw defs ds =
   case rt-find-def-name raw defs of
     Some n -> (symbol n, [(n, [])])
@@ -1401,7 +1424,7 @@ rt-resolve-hook-target raw defs ds =
       Some c-sym -> ("@" <> c-sym, [])
       None -> (symbol raw, [(raw, [])])
 
-resolve-global-alloc-init: List Module -> List CoreDefinition -> String -> (String, Bool, List (String, List Nat))
+resolve-global-alloc-init: list/List Module -> list/List CoreDefinition -> String -> (String, Bool, list/List (String, list/List Nat))
 resolve-global-alloc-init mods defs main-name =
   let ds = rt-all-decls mods in
   case (rt-find-global-hook "global-allocator=alloc" ds, rt-find-global-hook "global-allocator=free" ds) of
@@ -1425,19 +1448,19 @@ resolve-global-alloc-init mods defs main-name =
               cap = rt-round-page (if raw-bytes < 65536 then 65536 else raw-bytes)
           in (cat ["  call void @cinch_startup_pool_configure(i64 ", nat-to-string cap, ")\n"], True, [])
         Some pol | string-starts-with "global-allocator=pool(" pol ->
-          let n = string-length pol in
-          let inner = if n >= 23 then string-slice pol 22 (n - 1) else "65536" in
+          let n = string/length pol in
+          let inner = if n >= 23 then slice pol 22 (n - 1) else "65536" in
           let cap = case rt-parse-nat-chars (unpack inner) 0 of
                 Some b -> rt-round-page b
                 None -> 65536 in
           (cat ["  call void @cinch_startup_pool_configure(i64 ", nat-to-string cap, ")\n"], True, [])
         other -> ("", False, [])
 
-entry-parameters: List Quant -> Bool
+entry-parameters: list/List Quant -> Bool
 entry-parameters qs = all (\q -> erased-kind ((q: Quant).kind)) qs
 
 entry-mode: CoreDefinition -> Option Nat
-entry-mode d = if not (entry-parameters (scheme-params (d.scheme))) || list-length (d.givens) > 0 then None else
+entry-mode d = if bool/not (entry-parameters (scheme-params (d.scheme))) || length-nat (d.givens) > 0 then None else
   if named (scheme-body (d.scheme)) "Int" && list-null (definition-parameters d) then Some 0 else
     let function = base (scheme-body (d.scheme)) in
     case thunk-parts function of
@@ -1449,33 +1472,33 @@ entry-mode d = if not (entry-parameters (scheme-params (d.scheme))) || list-leng
           UFunEff domain row result -> named domain "Unit" && named result "Int"
           UPi id name domain row result -> named domain "Unit" && named result "Int"
           other -> False) in
-        if not valid then None else if erased-value-arrow function then Some 3
+        if bool/not valid then None else if erased-value-arrow function then Some 3
         else if list-is-singleton (definition-parameters d) then Some 1 else if list-null (definition-parameters d) then Some 2 else None
 -- Resolved source names encode the owner and member separately. In particular,
 -- a dot inside either component cannot be mistaken for the member separator.
 -- Imported externals and instance methods are outside this definition list.
-runtime-entry: List CoreDefinition -> Option CoreDefinition -> Result (List Diagnostic) (Option CoreDefinition)
+runtime-entry: list/List CoreDefinition -> Option CoreDefinition -> Result (list/List Diagnostic) (Option CoreDefinition)
 runtime-entry definitions found = case definitions of
   [] -> Ok found
   d : rest -> let name = d.name in
-    if not (name == "main" || name == "Main.main" || name == "main.main" || qualified-entry-name name) then runtime-entry rest found
+    if bool/not (name == "main" || name == "Main.main" || name == "main.main" || qualified-entry-name name) then runtime-entry rest found
     else case found of
       None -> runtime-entry rest (Some d)
       Some prior -> case d of
         CoreDefinition sp n scheme openings givens private clauses ->
           Err [Diagnostic "bootstrap.check" sp "several modules of the entry file define `main`; the entry file's `main` is unique"]
 qualified-entry-name: String -> Bool
-qualified-entry-name name = let bytes = string-to-bytes name in let n = bytes-len bytes in
-  n > 7 && bytes-get bytes 0 == 109 && bytes-get bytes 1 == 46 &&
-    bytes-get bytes (n - 5) == 46 && bytes-get bytes (n - 4) == 109 && bytes-get bytes (n - 3) == 97 &&
-    bytes-get bytes (n - 2) == 105 && bytes-get bytes (n - 1) == 110
-export-symbol-conflict: String -> List CheckedBinding -> Bool
+qualified-entry-name name = let bytes = to-bytes name in let n = len bytes in
+  n > 7 && get bytes 0 == 109 && get bytes 1 == 46 &&
+    get bytes (n - 5) == 46 && get bytes (n - 4) == 109 && get bytes (n - 3) == 97 &&
+    get bytes (n - 2) == 105 && get bytes (n - 1) == 110
+export-symbol-conflict: String -> list/List CheckedBinding -> Bool
 export-symbol-conflict symbol bindings = any (\binding -> case checked-foreign-plan binding of
   Some plan -> symbol == (plan.boundary).symbol
   other -> False) bindings
 
 
-check-c-export-symbols: List (String, ForeignPlan) -> List String -> List CheckedBinding -> List Diagnostic
+check-c-export-symbols: list/List (String, ForeignPlan) -> list/List String -> list/List CheckedBinding -> list/List Diagnostic
 check-c-export-symbols exports claimed bindings = case exports of
   [] -> []
   (name, plan) : rest -> let tag = (plan.boundary).symbol in
@@ -1483,7 +1506,7 @@ check-c-export-symbols exports claimed bindings = case exports of
       [Diagnostic "bootstrap.check" (Span 0 0 1 1) (cat ["conflicting C symbol for foreign export: ", tag])]
     else check-c-export-symbols rest (tag : claimed) bindings
 
-check-runtime-entry: CheckedProgram -> Result (List Diagnostic) CheckedProgram
+check-runtime-entry: CheckedProgram -> Result (list/List Diagnostic) CheckedProgram
 check-runtime-entry checked = let typed = checked.elaboration in
   let bindings = elaboration-bindings typed in
   case runtime-entry (elaboration-core typed) None of
@@ -1504,7 +1527,7 @@ empty-writer: ProgramInfo -> Writer
 empty-writer info = empty-writer-with-plan info NoInline
 empty-writer-with-plan: ProgramInfo -> InlinePlan -> Writer
 empty-writer-with-plan info plan =
-  Writer 0 (GlobalOutput (sb-with-capacity 1024) hash-map-empty [] (runtime-source-trace info)) (sb-with-capacity 4096) [] (LayoutPlan []) (RuntimeContext info [] [] empty-queue plan) "entry" [] hash-map-empty
+  Writer 0 (GlobalOutput (sb-with-capacity 1024) hash-map/empty [] (runtime-source-trace info)) (sb-with-capacity 4096) [] (LayoutPlan []) (RuntimeContext info [] [] empty-queue plan) "entry" [] hash-map/empty
 -- Reached method vectors grow monotonically in a finite Raw/Obj/TObj
 -- space. Plan to a fixed point before emitting dictionary layouts, so
 -- every instance and every indirect projection uses one class slot table.
@@ -1512,34 +1535,34 @@ empty-writer-with-plan info plan =
 -- method versions settle. A pass that adds no version ran with exactly
 -- the versions a further pass would start from, so its writer is the
 -- emission itself.
-tail-groups-subset: List (String, (Nat, Nat)) -> HashMap String (Nat, Nat) -> Bool
+tail-groups-subset: list/List (String, (Nat, Nat)) -> HashMap String (Nat, Nat) -> Bool
 tail-groups-subset pairs target-map = all (\pair -> case pair of
-  (name, (a, b)) -> case hash-map-lookup name target-map of
+  (name, (a, b)) -> case hash-map/lookup name target-map of
     Some (x, y) -> a == x && b == y
     None -> False) pairs
 
 
 same-tail-groups: HashMap String (Nat, Nat) -> HashMap String (Nat, Nat) -> Bool
 same-tail-groups left right =
-  let left-rows = hash-map-to-list left
-      right-rows = hash-map-to-list right
-  in list-length left-rows == list-length right-rows && tail-groups-subset left-rows right
+  let left-rows = hash-map/to-list left
+      right-rows = hash-map/to-list right
+  in length-nat left-rows == length-nat right-rows && tail-groups-subset left-rows right
 
-same-method-versions: List MethodVersion -> List MethodVersion -> Bool
+same-method-versions: list/List MethodVersion -> list/List MethodVersion -> Bool
 same-method-versions left right = case left of
   [] -> case right of [] -> True; other -> False
   (MethodVersion a b c) : rest1 -> case right of
     (MethodVersion x y z) : rest2 -> a == x && b == y && same-classes c z && same-method-versions rest1 rest2
     [] -> False
 
-settled-workers: List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> Writer
+settled-workers: list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> Writer
 settled-workers definitions roots info = settled-workers-with-plan NoInline definitions roots info
-settled-workers-with-plan: InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> Writer
+settled-workers-with-plan: InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> Writer
 settled-workers-with-plan plan definitions roots info =
   settled-workers-with-plan-tuned default-tuning plan definitions roots info
-settled-workers-with-plan-tuned: CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> Writer
+settled-workers-with-plan-tuned: CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> Writer
 settled-workers-with-plan-tuned tuning plan definitions roots info =
-  case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map-empty of
+  case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map/empty of
     (emitted, cache, emitted-n, reused-n) -> emitted
 def-frame-borrow-unsafe: Writer -> CoreDefinition -> Bool
 def-frame-borrow-unsafe w0 d =
@@ -1555,57 +1578,57 @@ def-frame-borrow-unsafe w0 d =
   || (case csr-plan w0 d [] of Some _ -> True; None -> False)
   || (case ww-plan w0 d [] of Some _ -> True; None -> False)
 
-collect-frame-unsafe-defs: List CoreDefinition -> Writer -> HashMap String Bool -> HashMap String Bool
-collect-frame-unsafe-defs defs w0 acc = foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map-insert (d.name) True acc else acc) acc defs
+collect-frame-unsafe-defs: list/List CoreDefinition -> Writer -> HashMap String Bool -> HashMap String Bool
+collect-frame-unsafe-defs defs w0 acc = foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map/insert (d.name) True acc else acc) acc defs
 
 
 -- None means a one-shot build. Some empty-unit-ir-cache starts a
 -- resident session and must retain the first build for later edits.
-settled-workers-with-plan-cached: CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> Option UnitIrCache -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
+settled-workers-with-plan-cached: CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> Option UnitIrCache -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
 settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-names =
   let scope = tuning-lowering-scope tuning in
   let allow-cross-def = lowering-scope-allows-cross-def scope in
   let planned-tails = plan-tail-groups definitions info in
   let new-tails = planned-tails.tail-groups in
   let imported-borrows = program-imported-borrows planned-tails in
-  let new-borrows = if allow-cross-def then compute-borrow-modes definitions new-tails imported-borrows else hash-map-empty in
+  let new-borrows = if allow-cross-def then compute-borrow-modes definitions new-tails imported-borrows else hash-map/empty in
   let w0 = empty-writer-with-plan planned-tails NoInline in
-  let frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs definitions w0 hash-map-empty else hash-map-empty in
-  let new-frame-borrows = if allow-cross-def then compute-frame-borrows definitions new-borrows frame-unsafe else hash-map-empty in
-  let new-consumed = if allow-cross-def then compute-consumed-params definitions new-frame-borrows imported-borrows else hash-map-empty in
+  let frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs definitions w0 hash-map/empty else hash-map/empty in
+  let new-frame-borrows = if allow-cross-def then compute-frame-borrows definitions new-borrows frame-unsafe else hash-map/empty in
+  let new-consumed = if allow-cross-def then compute-consumed-params definitions new-frame-borrows imported-borrows else hash-map/empty in
   let new-arenas = compute-arena-phases definitions new-tails in
   let new-concurrent = program-uses-concurrency definitions in
-  let base-ret-uniq = preserve-hash-flags (hash-map-to-list (program-returns-unique info)) (if allow-cross-def then compute-returns-unique definitions else hash-map-empty) in
-  let new-ret-uniq = if program-uses-view-proxies definitions then hash-map-insert "#has-view-proxies" True base-ret-uniq else base-ret-uniq in
+  let base-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) (if allow-cross-def then compute-returns-unique definitions else hash-map/empty) in
+  let new-ret-uniq = if program-uses-view-proxies definitions then hash-map/insert "#has-view-proxies" True base-ret-uniq else base-ret-uniq in
   let new-ownership = OwnershipPlan new-borrows new-frame-borrows new-consumed new-arenas new-concurrent new-ret-uniq in
   let planned = with-ownership-plan new-ownership planned-tails in
   let usable = case (plan, cache) of
         (NoInline, Some (UnitIrCache old-units old-tails old-ownership old-versions old-count)) ->
           if old-count > 0 && same-tail-groups old-tails new-tails && same-ownership-plan definitions old-ownership new-ownership then
             (old-units, with-versions old-versions planned)
-          else (hash-map-empty, planned)
-        other -> (hash-map-empty, planned) in
+          else (hash-map/empty, planned)
+        other -> (hash-map/empty, planned) in
   let retain = case cache of None -> False; Some _ -> True in
   case usable of
     (seed-units, seeded-info) ->
       settle-method-versions-cached retain tuning plan definitions roots seeded-info seed-units dirty-names
 #[diverges]
-settle-method-versions-cached: Bool -> CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> HashMap String EmittedUnit -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
+settle-method-versions-cached: Bool -> CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> HashMap String EmittedUnit -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
 settle-method-versions-cached retain tuning plan definitions roots info seed-units dirty-names =
   case workers-frontier-tuned retain tuning definitions seed-units dirty-names (demand-roots roots (empty-writer-with-plan info plan)) of
     (emitted, collected, emitted-n, reused-n) ->
       let after-info = writer-program emitted in
-      if list-length (after-info.versions) == list-length (info.versions) then
+      if length-nat (after-info.versions) == length-nat (info.versions) then
         let next-cache = case collected of
               None -> empty-unit-ir-cache
               Some units -> UnitIrCache units (after-info.tail-groups) (program-ownership after-info) (after-info.versions) (emitted-n + reused-n) in
         (emitted, next-cache, emitted-n, reused-n)
       else
         -- Method versions grew: re-settle cleanly without stale cached units.
-        settle-method-versions-cached retain tuning plan definitions roots after-info hash-map-empty dirty-names
-root-symbols: List (String, List Nat) -> List String
+        settle-method-versions-cached retain tuning plan definitions roots after-info hash-map/empty dirty-names
+root-symbols: list/List (String, list/List Nat) -> list/List String
 root-symbols roots = case roots of [] -> []; (name, classes) : rest -> (specialized-name name classes) : (root-symbols rest)
-demand-roots: List (String, List Nat) -> Writer -> Writer
+demand-roots: list/List (String, list/List Nat) -> Writer -> Writer
 demand-roots roots w = case roots of
   [] -> w
   (name, classes) : rest -> demand-roots rest (case constructor name (writer-program w) of
@@ -1614,20 +1637,20 @@ demand-roots roots w = case roots of
 -- Group only direct, saturated source calls in return position. An
 -- edge through an erased stage, projected dictionary method, or external
 -- ABI has no shared internal worker. Checked source evidence is a word prefix.
-source-tail-arities: List CoreDefinition -> Writer -> HashMap String Nat
+source-tail-arities: list/List CoreDefinition -> Writer -> HashMap String Nat
 source-tail-arities definitions w = case definitions of
-  [] -> hash-map-empty
+  [] -> hash-map/empty
   d : rest ->
     let name = d.name
         parameters = definition-parameters d
-        arity = list-length parameters
+        arity = length-nat parameters
         arities = source-tail-arities rest w
-    in if arity == 0 || arity /= list-length (definition-all-parameters d) || builtin-known name || wide-definition d
+    in if arity == 0 || arity /= length-nat (definition-all-parameters d) || builtin-known name || wide-definition d
           || value-signature (w.context) d (pattern-types parameters) then arities else
       (case opening-value-types (d.openings) of
         [] -> case field-owner name ((writer-program w).instances) of
           None -> let context = runtime-givens w d in
-            if wide-givens context then arities else hash-map-insert name (list-length context + arity) arities
+            if wide-givens context then arities else hash-map/insert name (length-nat context + arity) arities
           Some _ -> arities
         other -> arities)
 
@@ -1637,47 +1660,47 @@ wide-definition: CoreDefinition -> Bool
 wide-definition d = case d.clauses of
   (CoreClause sp patterns body) : rest -> wide-scalar (core-type body) || wide-patterns patterns
   [] -> False
-wide-patterns: List CorePattern -> Bool
+wide-patterns: list/List CorePattern -> Bool
 wide-patterns patterns = any (\first -> wide-scalar (pattern-type first)) patterns
 
 -- | A concrete wide evidence value cannot cross the group's one-word argument slots.
-wide-givens: List CoreGiven -> Bool
+wide-givens: list/List CoreGiven -> Bool
 wide-givens givens = any (\first -> wide-scalar ((first: CoreGiven).ty)) givens
 
-source-tail-graphs: List CoreDefinition -> HashMap String Nat -> HashMap String (List String) -> HashMap String (List String) -> List String -> (HashMap String (List String), HashMap String (List String), List String)
+source-tail-graphs: list/List CoreDefinition -> HashMap String Nat -> HashMap String (list/List String) -> HashMap String (list/List String) -> list/List String -> (HashMap String (list/List String), HashMap String (list/List String), list/List String)
 source-tail-graphs definitions arities graph reversed vertices = case definitions of
   [] -> (graph, reversed, vertices)
   d : rest ->
     let name = d.name in
-    case hash-map-lookup name arities of
+    case hash-map/lookup name arities of
       Some arity ->
         let edges = source-tail-clauses arities (d.clauses) in
-        source-tail-graphs rest arities (hash-map-insert name edges graph) (reverse-graph-edges name edges reversed) (name : vertices)
+        source-tail-graphs rest arities (hash-map/insert name edges graph) (reverse-graph-edges name edges reversed) (name : vertices)
       None -> source-tail-graphs rest arities graph reversed vertices
 
-tail-group-width: HashMap String Nat -> List String -> Nat
+tail-group-width: HashMap String Nat -> list/List String -> Nat
 tail-group-width arities members = case members of
   [] -> 0
   name : rest ->
     let width = tail-group-width arities rest in
-    case hash-map-lookup name arities of Some count -> if count > width then count else width; None -> width
+    case hash-map/lookup name arities of Some count -> if count > width then count else width; None -> width
 
-record-tail-group: List String -> Nat -> Nat -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
+record-tail-group: list/List String -> Nat -> Nat -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
 record-tail-group members group width groups = case members of
   [] -> groups
-  name : rest -> record-tail-group rest group width (hash-map-insert name (group, width) groups)
+  name : rest -> record-tail-group rest group width (hash-map/insert name (group, width) groups)
 
-source-tail-group: HashMap String Nat -> HashMap String (List String) -> Nat -> String -> List String -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
+source-tail-group: HashMap String Nat -> HashMap String (list/List String) -> Nat -> String -> list/List String -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
 source-tail-group arities graph group _ members groups =
   let cyclic = case members of [member] -> exposed-worker member (graph-neighbors graph member); other -> True in
   if cyclic then record-tail-group members group (tail-group-width arities members) groups else groups
 
-plan-tail-groups: List CoreDefinition -> ProgramInfo -> ProgramInfo
+plan-tail-groups: list/List CoreDefinition -> ProgramInfo -> ProgramInfo
 plan-tail-groups definitions info =
   let arities = source-tail-arities definitions (empty-writer info) in
-  case source-tail-graphs definitions arities hash-map-empty hash-map-empty [] of
+  case source-tail-graphs definitions arities hash-map/empty hash-map/empty [] of
     (graph, reversed, vertices) ->
-      with-tail-groups (fold-graph-components graph reversed vertices (source-tail-group arities graph) hash-map-empty) info
+      with-tail-groups (fold-graph-components graph reversed vertices (source-tail-group arities graph) hash-map/empty) info
 
 -- The caller selects checked definitions and explicit Raw/Obj/TObj
 -- specializations. Every root and reached helper uses the same checked
@@ -1688,13 +1711,13 @@ plan-tail-groups definitions info =
 -- separate.
 -- The inliner is opt-in, as it is for a program: the plain entries emit
 -- every worker the roots reach, and a `-mode` entry takes the flag.
-emit-runtime-library-with-object: CheckedProgram -> Option RuntimeObject -> List (String, List Nat) -> Result (List Diagnostic) String
+emit-runtime-library-with-object: CheckedProgram -> Option RuntimeObject -> list/List (String, list/List Nat) -> Result (list/List Diagnostic) String
 emit-runtime-library-with-object checked provider roots = emit-runtime-library-with-object-mode False checked provider roots
-emit-runtime-library-with-object-mode: Bool -> CheckedProgram -> Option RuntimeObject -> List (String, List Nat) -> Result (List Diagnostic) String
+emit-runtime-library-with-object-mode: Bool -> CheckedProgram -> Option RuntimeObject -> list/List (String, list/List Nat) -> Result (list/List Diagnostic) String
 emit-runtime-library-with-object-mode inlining checked provider roots =
   let typed = checked.elaboration
       definitions = elaboration-core typed <> instance-definitions (elaboration-instances typed)
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some (root-symbols roots)) (elaboration-effects typed) hash-map-empty True (target-caps-of-wasm False) (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some (root-symbols roots)) (elaboration-effects typed) hash-map/empty True (target-caps-of-wasm False) (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
       plan = inline-plan inlining definitions info
       exports = checked-c-exports (elaboration-bindings typed)
   in case workers definitions (foreign-export-bridges exports (settled-workers-with-plan plan definitions (roots <> foreign-export-roots exports) info)) of
@@ -1703,19 +1726,19 @@ emit-runtime-library-with-object-mode inlining checked provider roots =
 -- Public ABI bridges and their metadata share this checked physical plan.
 -- The parameter prefix includes eager method values, dictionaries and
 -- quantified value indices; a proof stage returns an owned continuation.
-collect-program-test-attrs: List Module -> List (Span, String, TestSpec)
+collect-program-test-attrs: list/List Module -> list/List (Span, String, TestSpec)
 collect-program-test-attrs ms = concat-map (\m -> declaration-test-attrs (module-decls m)) ms
 
-index-test-names: List (Span, String, TestSpec) -> HashMap String Bool -> HashMap String Bool
-index-test-names attrs acc = foldl (\acc triple -> case triple of (sp, name, tspec) -> hash-map-insert name True acc) acc attrs
+index-test-names: list/List (Span, String, TestSpec) -> HashMap String Bool -> HashMap String Bool
+index-test-names attrs acc = foldl (\acc triple -> case triple of (sp, name, tspec) -> hash-map/insert name True acc) acc attrs
 
 
-term-test-boundary-errors: String -> HashMap String Bool -> CoreTerm -> List Diagnostic
+term-test-boundary-errors: String -> HashMap String Bool -> CoreTerm -> list/List Diagnostic
 term-test-boundary-errors caller test-set term = case term of
-  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map-lookup name test-set of
+  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map/lookup name test-set of
     Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference test-only definition `", display-global-name name, "`"])]
     None -> []
-  CQualifiedUse sp ty (GlobalSymbol name) role actuals evs -> case hash-map-lookup name test-set of
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evs -> case hash-map/lookup name test-set of
     Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference test-only definition `", display-global-name name, "`"])]
     None -> []
   CApply sp ty f x -> term-test-boundary-errors caller test-set f <> term-test-boundary-errors caller test-set x
@@ -1755,41 +1778,41 @@ term-test-boundary-errors caller test-set term = case term of
   CAlternative sp pat body rest -> term-test-boundary-errors caller test-set body <> term-test-boundary-errors caller test-set rest
   other -> []
 
-clauses-test-boundary-errors: String -> HashMap String Bool -> List CoreClause -> List Diagnostic
+clauses-test-boundary-errors: String -> HashMap String Bool -> list/List CoreClause -> list/List Diagnostic
 clauses-test-boundary-errors caller test-set clauses = concat-map (\c -> case c of CoreClause _ _ body -> term-test-boundary-errors caller test-set body) clauses
 
-defs-test-boundary-errors: HashMap String Bool -> List CoreDefinition -> List Diagnostic
+defs-test-boundary-errors: HashMap String Bool -> list/List CoreDefinition -> list/List Diagnostic
 defs-test-boundary-errors test-set defs = concat-map (\d ->
   let name = (d: CoreDefinition).name in
-  case hash-map-lookup name test-set of
+  case hash-map/lookup name test-set of
     Some _ -> []
     None -> clauses-test-boundary-errors name test-set d.clauses) defs
 
 
-check-test-boundary: CheckedProgram -> List Diagnostic
+check-test-boundary: CheckedProgram -> list/List Diagnostic
 check-test-boundary checked =
   let attrs = collect-program-test-attrs checked.surface.modules in
   case attrs of
     [] -> []
     _ : _ ->
-      let test-set = index-test-names attrs hash-map-empty in
+      let test-set = index-test-names attrs hash-map/empty in
       defs-test-boundary-errors test-set (elaboration-core checked.elaboration)
 
 -- Classify supported #[test] return types:
 -- Int, Bool, Unit, Result e a, Effect.Test.Check, List Effect.Test.Check.
-collect-program-bench-attrs: List Module -> List (Span, String, BenchSpec)
+collect-program-bench-attrs: list/List Module -> list/List (Span, String, BenchSpec)
 collect-program-bench-attrs ms = concat-map (\m -> declaration-bench-attrs (module-decls m)) ms
 
-index-bench-names: List (Span, String, BenchSpec) -> HashMap String Bool -> HashMap String Bool
-index-bench-names attrs acc = foldl (\acc triple -> case triple of (sp, name, bspec) -> hash-map-insert name True acc) acc attrs
+index-bench-names: list/List (Span, String, BenchSpec) -> HashMap String Bool -> HashMap String Bool
+index-bench-names attrs acc = foldl (\acc triple -> case triple of (sp, name, bspec) -> hash-map/insert name True acc) acc attrs
 
 
-term-bench-boundary-errors: String -> HashMap String Bool -> CoreTerm -> List Diagnostic
+term-bench-boundary-errors: String -> HashMap String Bool -> CoreTerm -> list/List Diagnostic
 term-bench-boundary-errors caller bench-set term = case term of
-  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map-lookup name bench-set of
+  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map/lookup name bench-set of
     Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference bench-only definition `", display-global-name name, "`"])]
     None -> []
-  CQualifiedUse sp ty (GlobalSymbol name) role actuals evs -> case hash-map-lookup name bench-set of
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evs -> case hash-map/lookup name bench-set of
     Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference bench-only definition `", display-global-name name, "`"])]
     None -> []
   CApply sp ty f x -> term-bench-boundary-errors caller bench-set f <> term-bench-boundary-errors caller bench-set x
@@ -1829,26 +1852,26 @@ term-bench-boundary-errors caller bench-set term = case term of
   CAlternative sp pat body rest -> term-bench-boundary-errors caller bench-set body <> term-bench-boundary-errors caller bench-set rest
   other -> []
 
-clauses-bench-boundary-errors: String -> HashMap String Bool -> List CoreClause -> List Diagnostic
+clauses-bench-boundary-errors: String -> HashMap String Bool -> list/List CoreClause -> list/List Diagnostic
 clauses-bench-boundary-errors caller bench-set clauses = concat-map (\c -> case c of CoreClause _ _ body -> term-bench-boundary-errors caller bench-set body) clauses
 
-defs-bench-boundary-errors: HashMap String Bool -> HashMap String Bool -> List CoreDefinition -> List Diagnostic
+defs-bench-boundary-errors: HashMap String Bool -> HashMap String Bool -> list/List CoreDefinition -> list/List Diagnostic
 defs-bench-boundary-errors bench-set test-set defs = concat-map (\d ->
   let name = (d: CoreDefinition).name in
-  let allowed = case hash-map-lookup name bench-set of
+  let allowed = case hash-map/lookup name bench-set of
         Some _ -> True
-        None -> case hash-map-lookup name test-set of Some _ -> True; None -> False in
+        None -> case hash-map/lookup name test-set of Some _ -> True; None -> False in
   if allowed then [] else clauses-bench-boundary-errors name bench-set d.clauses) defs
 
 
-check-bench-boundary: CheckedProgram -> List Diagnostic
+check-bench-boundary: CheckedProgram -> list/List Diagnostic
 check-bench-boundary checked =
   let attrs = collect-program-bench-attrs checked.surface.modules in
   case attrs of
     [] -> []
     _ : _ ->
-      let bench-set = index-bench-names attrs hash-map-empty
-          test-set = index-test-names (collect-program-test-attrs checked.surface.modules) hash-map-empty
+      let bench-set = index-bench-names attrs hash-map/empty
+          test-set = index-test-names (collect-program-test-attrs checked.surface.modules) hash-map/empty
       in defs-bench-boundary-errors bench-set test-set (elaboration-core checked.elaboration)
 
 runtime-source-export: String -> ForeignPlan -> Writer -> Writer

@@ -890,7 +890,7 @@ pub fn cinch_allocator_declarations() -> String {
     use bytes_layout::block as b;
     let mut source = format!(r#"
   import data/machine (bit-and-u64, bit-or-u64, wrapping-shl-u64, wrapping-shr-u64, wrapping-u64-to-u32, wrapping-i64-to-u64, u32-to-nat)
-  import data/nat (nat-rem, nat-div, nat-to-i64)
+  import data/nat (rem, div, to-i64)
 
   -- Pure formatting metadata is also available for logical/cross-target emission.
   export runtime-header-word, runtime-header-format
@@ -899,10 +899,10 @@ pub fn cinch_allocator_declarations() -> String {
     bit-or-u64 (bit-or-u64 (bit-and-u64 rc {rc_mask}) (wrapping-shl-u64 (bit-and-u64 kind {kind_mask}) {kind_shift})) (wrapping-shl-u64 (bit-and-u64 layout {layout_mask}) {layout_shift})
   runtime-header-format: Nat -> Nat -> Nat -> Nat
   runtime-header-format rc kind layout =
-    let r = nat-rem rc {rc_modulus} in
-    let k = nat-rem kind {kind_modulus} in
-    let l = nat-rem layout {layout_modulus} in
-    let word = runtime-header-word (wrapping-i64-to-u64 (nat-to-i64 r)) (wrapping-i64-to-u64 (nat-to-i64 k)) (wrapping-i64-to-u64 (nat-to-i64 l)) in
+    let r = rem rc {rc_modulus} in
+    let k = rem kind {kind_modulus} in
+    let l = rem layout {layout_modulus} in
+    let word = runtime-header-word (wrapping-i64-to-u64 (to-i64 r)) (wrapping-i64-to-u64 (to-i64 k)) (wrapping-i64-to-u64 (to-i64 l)) in
     runtime-u64-word-to-nat word
   runtime-u64-word-to-nat: U64 -> Nat
   runtime-u64-word-to-nat word = u32-to-nat (wrapping-u64-to-u32 word) + (u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 word 32))) * 4294967296
@@ -970,7 +970,7 @@ pub fn cinch_allocator_declarations() -> String {
   runtime-allocator-payload-bytes descriptor requested = case runtime-allocator-fixed-bytes descriptor of
     Some fixed -> Some fixed
     None -> if requested > {max_request} then None else
-      Some (if requested == 0 then {word} else (nat-div (requested + {round_add}) {word}) * {word})
+      Some (if requested == 0 then {word} else (div (requested + {round_add}) {word}) * {word})
 
   -- Both branches describe initialization only. Actual caller journal selects
   -- heap or arena; neither this function nor the descriptor proves that choice.
@@ -1181,7 +1181,7 @@ pub const RC_POINTER_TAG_MASK: u64 = 6;
 pub fn cinch_rc_declarations() -> String {
     use std::fmt::Write;
     use bytes_layout::block as b;
-    let mut source = String::from("\n  import data/list (nth, drop, list-length)\n  import data/nat (nat-from-i64)\n\n  -- Metadata only: current header, lifetime/generation, custody, storage and\n  -- every scanned descriptor/payload byte require the same-world journal.\n  export RuntimeRcDescriptor, runtime-builtin-cabi-leaf-rc\n  data RuntimeRcDescriptor\n    | ActualRuntimeRcDescriptor: RuntimeRcEntry -> RuntimeRcDescriptor\n  runtime-builtin-cabi-leaf-rc: RuntimeBuiltinCAbiLeaf -> Option RuntimeRcDescriptor\n  runtime-builtin-cabi-leaf-rc leaf = case runtime-builtin-cabi-leaf-operation leaf of\n");
+    let mut source = String::from("\n  import data/list (nth, drop, length-nat)\n  import data/nat (from-i64)\n\n  -- Metadata only: current header, lifetime/generation, custody, storage and\n  -- every scanned descriptor/payload byte require the same-world journal.\n  export RuntimeRcDescriptor, runtime-builtin-cabi-leaf-rc\n  data RuntimeRcDescriptor\n    | ActualRuntimeRcDescriptor: RuntimeRcEntry -> RuntimeRcDescriptor\n  runtime-builtin-cabi-leaf-rc: RuntimeBuiltinCAbiLeaf -> Option RuntimeRcDescriptor\n  runtime-builtin-cabi-leaf-rc leaf = case runtime-builtin-cabi-leaf-operation leaf of\n");
     for op in CABI_OPERATIONS {
         let Some(rc) = op.descriptor().rc else { continue };
         writeln!(source, "    {} -> Some (ActualRuntimeRcDescriptor {})", op.source_constructor(), rc.entry.source_constructor()).expect("String write");
@@ -1272,7 +1272,7 @@ pub fn cinch_rc_declarations() -> String {
   runtime-allocator-request-layout descriptor requested = case runtime-allocator-fixed-bytes descriptor of
     Some fixed -> runtime-allocator-representable-layout descriptor fixed
     None -> if requested < 0 then RuntimeAllocationInvalidSize else
-      case runtime-allocator-payload-bytes descriptor (nat-from-i64 requested) of
+      case runtime-allocator-payload-bytes descriptor (from-i64 requested) of
         None -> RuntimeAllocationImpossibleLayout
         Some payload -> runtime-allocator-representable-layout descriptor payload
   runtime-allocator-representable-layout: RuntimeAllocatorDescriptor -> Nat -> RuntimeAllocationRequest
@@ -1308,7 +1308,7 @@ fn cinch_rc_scan_declarations() -> String {
   runtime-rc-pow2: Nat -> Nat
   runtime-rc-pow2 exponent = if exponent == 0 then 1 else 2 * runtime-rc-pow2 (exponent - 1)
   runtime-rc-mask-words: Nat -> Nat
-  runtime-rc-mask-words mask = if mask == 0 then 0 else 1 + runtime-rc-mask-words (nat-div mask 2)
+  runtime-rc-mask-words mask = if mask == 0 then 0 else 1 + runtime-rc-mask-words (div mask 2)
   runtime-rc-words-valid: List Nat -> Bool
   runtime-rc-words-valid words = case words of
     Nil -> True
@@ -1317,23 +1317,23 @@ fn cinch_rc_scan_declarations() -> String {
     | ActualRuntimeShapeFormat: Nat -> Nat -> Nat -> Nat -> List Nat -> Bool -> RuntimeShapeFormat
   runtime-shape-format: Nat -> Nat -> Nat -> List Nat -> Option RuntimeShapeFormat
   runtime-shape-format kind field payload-bytes escape-words =
-    if payload-bytes == 0 || nat-rem payload-bytes {word} /= 0 || payload-bytes > {layout_max} || field > {layout_mask} then None else
+    if payload-bytes == 0 || rem payload-bytes {word} /= 0 || payload-bytes > {layout_max} || field > {layout_mask} then None else
     if kind /= {ctor} && kind /= {closure} && kind /= {dict} then None else
-    let payload-words = nat-div payload-bytes {word} in
+    let payload-words = div payload-bytes {word} in
     let prefix = if kind == {closure} then {closure_prefix} else if kind == {dict} then {dict_prefix} else 0 in
     if prefix > payload-words then None else
-    if nat-rem field {tag_modulus} == {escaped} then
+    if rem field {tag_modulus} == {escaped} then
       if not (runtime-rc-words-valid escape-words) then None else
       case nth {desc_words_word} escape-words of
         None -> None
         Some described ->
-          if list-length escape-words < {desc_mask_word} + nat-div (described + {mask_round}) {mask_bits} then None else
+          if length-nat escape-words < {desc_mask_word} + div (described + {mask_round}) {mask_bits} then None else
           Some (ActualRuntimeShapeFormat prefix payload-words described 0 (drop {desc_mask_word} escape-words) True)
     else
-      let mask = (nat-div field {tag_modulus}) * runtime-rc-pow2 prefix in
+      let mask = (div field {tag_modulus}) * runtime-rc-pow2 prefix in
       let limit = runtime-rc-pow2 (if payload-words < {mask_bits} then payload-words else {mask_bits}) in
       if limit == 0 then None else
-      if payload-words < {mask_bits} && nat-div mask limit /= 0 then None else
+      if payload-words < {mask_bits} && div mask limit /= 0 then None else
       Some (ActualRuntimeShapeFormat prefix payload-words payload-words mask Nil False)
   runtime-rc-scan-plan: RuntimeRcDescriptor -> Nat -> Nat -> Nat -> List Nat -> Nat -> Option RuntimeRcScanPlan
   runtime-rc-scan-plan descriptor kind field payload-bytes escape-words saved-count =
@@ -1345,8 +1345,8 @@ fn cinch_rc_scan_declarations() -> String {
           if words > payload-words || words > described then None else
           let counted-bound = runtime-rc-mask-words mask in
           Some (ActualRuntimeRcScanPlan (if escaped then words else if words > counted-bound then counted-bound else words) mask masks escaped RuntimeRcReleaseShapedStorage)
-    else if payload-bytes == 0 || nat-rem payload-bytes {word} /= 0 || payload-bytes > {layout_max} || field > {layout_mask} then None else
-    let payload-words = nat-div payload-bytes {word} in
+    else if payload-bytes == 0 || rem payload-bytes {word} /= 0 || payload-bytes > {layout_max} || field > {layout_mask} then None else
+    let payload-words = div payload-bytes {word} in
     if field == {layout_big} || field /= payload-words then None else
     if kind == {bytes} then Some (ActualRuntimeRcScanPlan 0 0 Nil False RuntimeRcReleaseBytesStorage) else
     if kind == {nat} then Some (ActualRuntimeRcScanPlan 0 0 Nil False RuntimeRcReleaseNatStorage) else
@@ -1361,18 +1361,18 @@ fn cinch_rc_scan_declarations() -> String {
   runtime-rc-scan-below below mask escape-words escaped =
     if below == 0 then Some Nil else
     let slot = below - 1 in
-    let code = if escaped then nth (nat-div slot {mask_bits}) escape-words else Some mask in
+    let code = if escaped then nth (div slot {mask_bits}) escape-words else Some mask in
     case code of
       None -> None
       Some bits ->
         -- Inline plans are bounded to one mask word; both forms use its bit index.
-        let bit = nat-rem slot {mask_bits} in
+        let bit = rem slot {mask_bits} in
         let divisor = runtime-rc-pow2 bit in
         if divisor == 0 then None else
         case runtime-rc-scan-below slot mask escape-words escaped of
           None -> None
           Some rest ->
-            if nat-rem (nat-div bits divisor) 2 == 0 then Some rest else
+            if rem (div bits divisor) 2 == 0 then Some rest else
             Some (Cons (slot * {word}, RuntimeRcTaggedChild) rest)
 
   export RuntimeAllocatorShapeStatus, RuntimeAllocatorCheckedShapeFault, RuntimeAllocatorUnsafeShapeMismatch, RuntimeAllocatorShapeCompatible
@@ -1399,8 +1399,8 @@ fn cinch_rc_scan_declarations() -> String {
     case runtime-allocator-representable-layout descriptor payload-bytes of
       RuntimeAllocationRepresentable payload total ->
         let escaped = runtime-allocator-uses-escape-descriptor descriptor in
-        let actual-field = if escaped then {escaped} else nat-rem (runtime-u64-word-to-nat field) {layout_modulus} in
-        if not escaped && nat-rem actual-field {tag_modulus} == {escaped} then RuntimeAllocatorUnsafeShapeMismatch else
+        let actual-field = if escaped then {escaped} else rem (runtime-u64-word-to-nat field) {layout_modulus} in
+        if not escaped && rem actual-field {tag_modulus} == {escaped} then RuntimeAllocatorUnsafeShapeMismatch else
         let actual-kind = runtime-u64-word-to-nat kind in
         case runtime-shape-format actual-kind actual-field payload-bytes escape-words of
           None -> RuntimeAllocatorUnsafeShapeMismatch

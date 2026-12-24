@@ -15,7 +15,7 @@
 --          `col-accounts-handle-oid`),
 --        * Live `information_schema.table_constraints` witnesses (`con-accounts-pkey`).
 --   3. `postgres/reflect` generates typed bindings from the same snapshot: the
---      `OrderState` enum (`Draft`, `Paid`, `Shipped`) with its `PgEnum` and
+--      `OrderState` enum (`Draft`, `Paid`, `Shipped`) with its `Enum` and
 --      `SqlCodec` instances, and the `accounts-table` descriptor with its
 --      `AccountsRow` record.
 --   4. At runtime, connects to the live PostgreSQL server and proves that every
@@ -24,31 +24,32 @@
 --      through the descriptor's full projection, and round-trips an
 --      `OrderState` through the server.
 
+import postgres/query as query
+import data/nat as nat
 import algebra/semigroup ((<>))
 import data/bool
 import data/bytes
 import data/int
 import data/machine
-import data/nat
-import data/option hiding (or-else)
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (or-else, from-list)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (
   ExtensionType, DomainType, EnumType, CompositeType, Expr, NotNull
 )
-import data/string
-import effect/env (env-get-or)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import effect/env (get-or)
 import effect/sql/backend (RowDecoder, decode-col)
-import effect/stm
+import effect/stm (STM)
 import function/combinators ((|>))
 import meta/compiler (decl, kebab-case)
 import postgres/catalog
 import postgres/conn (
-  PgConn, PgReadWrite, pg-v14, connect-pg-rw, close-pg, conn-query-one, pg-param, refresh-oid-registry
+  Conn, ReadWrite, v14, connect-pg-rw, close-pg, query-one, param, refresh-oid-registry
 )
-import postgres/io (PgConnectConfig, TcpEndpoint, default-pg-config)
+import postgres/io (ConnectConfig, TcpEndpoint, default-pg-config)
 import postgres/query (
-  ExprCtx, compile-insert, compile-select, from-table, pg-bind, pg-eq,
-  run-query-one, run-write, select-project, where-clause
+  ExprCtx, compile-insert, compile-select, from-table, run-one, run-write, select-project, where-clause
 )
 import postgres/reflect
 import postgres/types (OidRegistry, Postgres, enum-to-label, oid-int4, oid-text, resolve-type-oid)
@@ -65,7 +66,7 @@ snapshot live-db = ""
 --    user/extension type in `PgTypeFact`!
 meta rule emit-live-user-type-oids = do
   t <- PgTypeFact
-  guard (t.schema_name /= "pg_catalog" && not (string-has-prefix "_" t.type_name))
+  guard (t.schema_name /= "pg_catalog" && not (has-prefix "_" t.type_name))
   let fn-name = kebab-case t.schema_name <> "-" <> kebab-case t.type_name <> "-oid"
   insert PgOidDef {
     symbol = intern fn-name,
@@ -110,10 +111,10 @@ meta rule emit-live-constraint-defs = do
 #[diverges]
 parse-port-digits: Bytes -> I64 -> Nat -> Nat
 parse-port-digits bs pos acc =
-  let n = bytes-len-i64 bs in
+  let n = len-i64 bs in
   if pos >= n then acc
   else
-    let b = if 0 <= pos && pos < n then bytes-get-u8-at bs pos else 0 in
+    let b = if 0 <= pos && pos < n then get-u8-at bs pos else 0 in
     if b >= 48 && b <= 57 then
       parse-port-digits bs (wrapping-add-i64 pos 1) (acc * 10 + u8-to-nat (wrapping-sub-u8 b 48))
     else acc
@@ -129,47 +130,47 @@ account-id a = a.id
 typed-bindings:
   forall (r: Region) (ver: Nat).
   (140000 <= ver) =>
-  PgConn r ver PgReadWrite ->
+  Conn r ver ReadWrite ->
   OidRegistry ->
   [IO, STM] Int
 typed-bindings conn reg =
   let
     id = (900: I32)
     insert = compile-insert accounts-table [
-      ("id", (pg-bind reg id).node),
-      ("handle", (pg-bind reg "reflected").node)
+      ("id", (query/bind reg id).node),
+      ("handle", (query/bind reg "reflected").node)
     ] None
     lookup = compile-select (
       from-table accounts-table
-        |> where-clause (\a -> pg-eq (account-id a) (pg-bind reg id))
+        |> where-clause (\a -> query/eq (account-id a) (query/bind reg id))
         |> select-project accounts-table.full-projection)
   in case run-write conn insert of
     Err _ -> 20
     Ok _ ->
-      case run-query-one conn lookup of
+      case run-one conn lookup of
         Err _ -> 21
         Ok row ->
           if row.id /= id || row.handle-col /= "reflected" || is-some row.vip-note || is-some row.unused-blob then 22
           else
-            case conn-query-one conn "SELECT $1::order_state" [pg-param reg Paid] (decode-col 0: RowDecoder Postgres OrderState) of
+            case query-one conn "SELECT $1::order_state" [param reg Paid] (decode-col 0: RowDecoder Postgres OrderState) of
               Err _ -> 23
               Ok state -> if state == Paid then 0 else 24
 
 #[diverges]
 main: [IO, STM] Int
 main = do
-  p-res <- env-get-or "PG_LIVE_PRIMARY_PORT" "55419"
+  p-res <- get-or "PG_LIVE_PRIMARY_PORT" "55419"
   let p-str = case p-res of { Ok s -> s; Err _ -> "55419" }
-  let port = case checked-nat-to-i64 (parse-port-digits (string-to-bytes p-str) 0 0) of
+  let port = case nat/checked-to-i64 (parse-port-digits (to-bytes p-str) 0 0) of
         Some p -> if p > 0 then p else 55419
         None -> 55419
   let base = default-pg-config "cinch_app" "S3cr3t!PgMatrix#Cinch" "cinch_live"
-  let cfg = PgConnectConfig { ..base, endpoint = TcpEndpoint "127.0.0.1" port }
+  let cfg = ConnectConfig { ..base, endpoint = TcpEndpoint "127.0.0.1" port }
   if not con-accounts-pk-enforced || enum-to-label Draft /= "draft" || enum-to-label Shipped /= "shipped" then 10
     else if col-accounts-id-oid /= oid-int4 || col-accounts-handle-oid /= oid-text then 11
     else if col-custom-showcase-emb-oid /= ext-reloc-vector-oid || col-custom-showcase-geom-oid /= ext-reloc-geometry-oid then 12
     else
-      case connect-pg-rw pg-v14 cfg None of
+      case connect-pg-rw v14 cfg None of
         Err _ -> 13
         Ok (conn, _) -> do
           rc <- case refresh-oid-registry conn of

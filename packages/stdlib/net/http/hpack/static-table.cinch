@@ -7,18 +7,29 @@
 import data/bool
 import data/core
 import data/machine
-import net/http/types
+import net/http/types (
+  hdr-unknown, hdr-authority, hdr-method, hdr-path, hdr-scheme, hdr-status, hdr-accept,
+  hdr-accept-charset, hdr-accept-encoding, hdr-accept-language, hdr-accept-ranges,
+  hdr-access-control-allow-origin, hdr-age, hdr-allow, hdr-authorization, hdr-cache-control,
+  hdr-content-disposition, hdr-content-encoding, hdr-content-language, hdr-content-length,
+  hdr-content-location, hdr-content-range, hdr-content-type, hdr-cookie, hdr-date, hdr-etag,
+  hdr-expect, hdr-expires, hdr-from, hdr-host, hdr-if-match, hdr-if-modified-since, hdr-if-none-match,
+  hdr-if-range, hdr-if-unmodified-since, hdr-last-modified, hdr-link, hdr-location, hdr-max-forwards,
+  hdr-proxy-authenticate, hdr-proxy-authorization, hdr-range, hdr-referer, hdr-refresh,
+  hdr-retry-after, hdr-server, hdr-set-cookie, hdr-strict-transport-security, hdr-transfer-encoding,
+  hdr-user-agent, hdr-vary, hdr-via, hdr-www-authenticate, known-header-hpack-index,
+  known-header-wire-name, known-header-match-dma)
 import prim/atomic
 
-export hpack-static-table-len
-export HpackStaticMatch (..), hpack-static-match-none, hpack-static-match-make
-export hpack-static-name, hpack-static-value
-export hpack-static-name-len, hpack-static-value-len
-export hpack-static-from-known, hpack-static-to-known
-export hpack-static-write-name-dma, hpack-static-write-value-dma
-export hpack-static-match-known-dma, hpack-static-match-dma
-export hpack-is-sensitive-known, hpack-is-sensitive-name-dma
-export hpack-classify-name-fast-dma
+export static-table-len
+export StaticMatch (..), match-none, match-make
+export static-name, static-value
+export static-name-len, static-value-len
+export static-from-known, static-to-known
+export static-write-name-dma, static-write-value-dma
+export match-known-dma, match-dma
+export is-sensitive-known, is-sensitive-name-dma
+export classify-name-fast-dma
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] boolean & DMA helpers
@@ -146,14 +157,14 @@ dma-has-no-upper addr len i =
 -- | Number of entries in the RFC 7541 Appendix A HPACK static table (`1..61`).
 #[inline(always)]
 #[no-alloc]
-hpack-static-table-len: U32
-hpack-static-table-len = 61
+static-table-len: U32
+static-table-len = 61
 
 -- | 8-byte POD result from static table lookup:
 --   * `sm-index`: RFC 7541 static index (`1..61`), or `0` if not found.
 --   * `sm-exact`: `1` if both name and value matched, `0` if name-only or miss.
 #[repr(C, value)]
-data HpackStaticMatch = {
+data StaticMatch = {
   sm-index: U32,
   sm-exact: U8,
   sm-pad0: U8,
@@ -162,13 +173,13 @@ data HpackStaticMatch = {
 }
 #[inline(always)]
 #[no-alloc]
-hpack-static-match-none: Unit -> HpackStaticMatch
-hpack-static-match-none _ = HpackStaticMatch 0 0 0 0
+match-none: Unit -> StaticMatch
+match-none _ = StaticMatch 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-hpack-static-match-make: U32 -> U8 -> HpackStaticMatch
-hpack-static-match-make idx exact = HpackStaticMatch idx exact 0 0
+match-make: U32 -> U8 -> StaticMatch
+match-make idx exact = StaticMatch idx exact 0 0
 
 -- =========================================================================
 -- 2. O(1) KnownHeader <-> HPACK static index mapping
@@ -178,16 +189,16 @@ hpack-static-match-make idx exact = HpackStaticMatch idx exact 0 0
 -- HPACK static table index (`1..61`), or `0` if absent from HPACK static table.
 #[inline(always)]
 #[no-alloc]
-hpack-static-from-known: U8 -> U32
-hpack-static-from-known hdr-id = u8-to-u32 (known-header-hpack-index hdr-id)
+static-from-known: U8 -> U32
+static-from-known hdr-id = u8-to-u32 (known-header-hpack-index hdr-id)
 
 -- | Map an RFC 7541 HPACK static table index (`1..61`) to its canonical
 -- `Net.Http.Types.KnownHeader` ID (`0..59`), or `hdr-unknown` (`255`) if invalid.
 -- Lowered by LLVM to a single `.rodata` LUT load.
 #[inline(always)]
 #[no-alloc]
-hpack-static-to-known: U32 -> U8
-hpack-static-to-known idx = case idx of
+static-to-known: U32 -> U8
+static-to-known idx = case idx of
   1 -> hdr-authority
   2 -> hdr-method
   3 -> hdr-method
@@ -258,17 +269,17 @@ hpack-static-to-known idx = case idx of
 -- | Return the exact RFC 7541 Appendix A header name for static index `1..61`
 -- as an immortal (`rc == 0`) string literal, or `""` if out of range.
 #[no-alloc]
-hpack-static-name: U32 -> String
-hpack-static-name idx =
-  let k = hpack-static-to-known idx in
+static-name: U32 -> String
+static-name idx =
+  let k = static-to-known idx in
   if eq-u8 k hdr-unknown then ""
   else known-header-wire-name k
 
 -- | Return the exact RFC 7541 Appendix A header value for static index `1..61`
 -- as an immortal (`rc == 0`) string literal (`""` for empty-value entries).
 #[no-alloc]
-hpack-static-value: U32 -> String
-hpack-static-value idx = case idx of
+static-value: U32 -> String
+static-value idx = case idx of
   2 -> "GET"
   3 -> "POST"
   4 -> "/"
@@ -289,8 +300,8 @@ hpack-static-value idx = case idx of
 -- Lowered by LLVM to a single `.rodata` LUT load.
 #[inline(always)]
 #[no-alloc]
-hpack-static-name-len: U32 -> U32
-hpack-static-name-len idx = case idx of
+static-name-len: U32 -> U32
+static-name-len idx = case idx of
   1 -> 10
   2 -> 7
   3 -> 7
@@ -357,8 +368,8 @@ hpack-static-name-len idx = case idx of
 -- | Exact byte length of static entry `idx`'s value (`0` if empty or invalid).
 #[inline(always)]
 #[no-alloc]
-hpack-static-value-len: U32 -> U32
-hpack-static-value-len idx = case idx of
+static-value-len: U32 -> U32
+static-value-len idx = case idx of
   2 -> 3
   3 -> 4
   4 -> 1
@@ -555,9 +566,9 @@ write-static-name-hi idx dst =
 -- | Write static entry `idx`'s wire name into DMA `[dst, dst + cap)`.
 -- Returns bytes written on success, or `wrapping-add-u32 cap 1` on invalid index or overflow.
 #[no-alloc]
-hpack-static-write-name-dma: U32 -> I64 -> U32 -> [MVar] U32
-hpack-static-write-name-dma idx dst cap =
-  let n = hpack-static-name-len idx in
+static-write-name-dma: U32 -> I64 -> U32 -> [MVar] U32
+static-write-name-dma idx dst cap =
+  let n = static-name-len idx in
   if eq-u32 n 0 then wrapping-add-u32 cap 1
   else if gt-u32 n cap then wrapping-add-u32 cap 1
   else if le-u32 idx 30 then write-static-name-lo idx dst
@@ -567,12 +578,12 @@ hpack-static-write-name-dma idx dst cap =
 -- Returns bytes written (`0` for empty-value entries) on success, or
 -- `wrapping-add-u32 cap 1` on invalid index or overflow.
 #[no-alloc]
-hpack-static-write-value-dma: U32 -> I64 -> U32 -> [MVar] U32
-hpack-static-write-value-dma idx dst cap =
+static-write-value-dma: U32 -> I64 -> U32 -> [MVar] U32
+static-write-value-dma idx dst cap =
   if eq-u32 idx 0 then wrapping-add-u32 cap 1
   else if gt-u32 idx 61 then wrapping-add-u32 cap 1
   else
-    let n = hpack-static-value-len idx in
+    let n = static-value-len idx in
     if eq-u32 n 0 then 0
     else if gt-u32 n cap then wrapping-add-u32 cap 1
     else if eq-u32 idx 2 then dma-put3 dst 0 71 69 84             -- "GET"
@@ -607,39 +618,39 @@ hpack-static-write-value-dma idx dst cap =
 -- `:status`, `accept-encoding`, and empty-value static entries; name-only
 -- match (`sm-exact == 0`) otherwise; or `sm-index == 0` if not in HPACK static table.
 #[no-alloc]
-hpack-static-match-known-dma: U8 -> I64 -> U32 -> [MVar] HpackStaticMatch
-hpack-static-match-known-dma hdr-id val-addr val-len =
+match-known-dma: U8 -> I64 -> U32 -> [MVar] StaticMatch
+match-known-dma hdr-id val-addr val-len =
   if eq-u8 hdr-id hdr-method then
     if eq-u32 val-len 3 then
       if both (eq-u8 (dma-byte-at val-addr 0) 71)
         (both (eq-u8 (dma-byte-at val-addr 1) 69) (eq-u8 (dma-byte-at val-addr 2) 84))
-      then HpackStaticMatch 2 1 0 0
-      else HpackStaticMatch 2 0 0 0
+      then StaticMatch 2 1 0 0
+      else StaticMatch 2 0 0 0
     else if eq-u32 val-len 4 then
-      if dma-eq4-exact val-addr 0 80 79 83 84 then HpackStaticMatch 3 1 0 0
-      else HpackStaticMatch 2 0 0 0
-    else HpackStaticMatch 2 0 0 0
+      if dma-eq4-exact val-addr 0 80 79 83 84 then StaticMatch 3 1 0 0
+      else StaticMatch 2 0 0 0
+    else StaticMatch 2 0 0 0
   else if eq-u8 hdr-id hdr-path then
     if eq-u32 val-len 1 then
-      if eq-u8 (dma-byte-at val-addr 0) 47 then HpackStaticMatch 4 1 0 0
-      else HpackStaticMatch 4 0 0 0
+      if eq-u8 (dma-byte-at val-addr 0) 47 then StaticMatch 4 1 0 0
+      else StaticMatch 4 0 0 0
     else if eq-u32 val-len 11 then
       if both
         (dma-eq8-exact val-addr 0 47 105 110 100 101 120 46 104)
         (both (eq-u8 (dma-byte-at val-addr 8) 116)
           (both (eq-u8 (dma-byte-at val-addr 9) 109) (eq-u8 (dma-byte-at val-addr 10) 108)))
-      then HpackStaticMatch 5 1 0 0
-      else HpackStaticMatch 4 0 0 0
-    else HpackStaticMatch 4 0 0 0
+      then StaticMatch 5 1 0 0
+      else StaticMatch 4 0 0 0
+    else StaticMatch 4 0 0 0
   else if eq-u8 hdr-id hdr-scheme then
     if eq-u32 val-len 4 then
-      if dma-eq4-exact val-addr 0 104 116 116 112 then HpackStaticMatch 6 1 0 0
-      else HpackStaticMatch 6 0 0 0
+      if dma-eq4-exact val-addr 0 104 116 116 112 then StaticMatch 6 1 0 0
+      else StaticMatch 6 0 0 0
     else if eq-u32 val-len 5 then
       if both (dma-eq4-exact val-addr 0 104 116 116 112) (eq-u8 (dma-byte-at val-addr 4) 115)
-      then HpackStaticMatch 7 1 0 0
-      else HpackStaticMatch 6 0 0 0
-    else HpackStaticMatch 6 0 0 0
+      then StaticMatch 7 1 0 0
+      else StaticMatch 6 0 0 0
+    else StaticMatch 6 0 0 0
   else if eq-u8 hdr-id hdr-status then
     if eq-u32 val-len 3 then do
       c0 <- dma-byte-at val-addr 0
@@ -647,36 +658,36 @@ hpack-static-match-known-dma hdr-id val-addr val-len =
       c2 <- dma-byte-at val-addr 2
       if eq-u8 c1 48 then
           if eq-u8 c0 50 then
-            if eq-u8 c2 48 then HpackStaticMatch 8 1 0 0
-            else if eq-u8 c2 52 then HpackStaticMatch 9 1 0 0
-            else if eq-u8 c2 54 then HpackStaticMatch 10 1 0 0
-            else HpackStaticMatch 8 0 0 0
+            if eq-u8 c2 48 then StaticMatch 8 1 0 0
+            else if eq-u8 c2 52 then StaticMatch 9 1 0 0
+            else if eq-u8 c2 54 then StaticMatch 10 1 0 0
+            else StaticMatch 8 0 0 0
           else if eq-u8 c0 51 then
-            if eq-u8 c2 52 then HpackStaticMatch 11 1 0 0
-            else HpackStaticMatch 8 0 0 0
+            if eq-u8 c2 52 then StaticMatch 11 1 0 0
+            else StaticMatch 8 0 0 0
           else if eq-u8 c0 52 then
-            if eq-u8 c2 48 then HpackStaticMatch 12 1 0 0
-            else if eq-u8 c2 52 then HpackStaticMatch 13 1 0 0
-            else HpackStaticMatch 8 0 0 0
+            if eq-u8 c2 48 then StaticMatch 12 1 0 0
+            else if eq-u8 c2 52 then StaticMatch 13 1 0 0
+            else StaticMatch 8 0 0 0
           else if eq-u8 c0 53 then
-            if eq-u8 c2 48 then HpackStaticMatch 14 1 0 0
-            else HpackStaticMatch 8 0 0 0
-          else HpackStaticMatch 8 0 0 0
-        else HpackStaticMatch 8 0 0 0
-    else HpackStaticMatch 8 0 0 0
+            if eq-u8 c2 48 then StaticMatch 14 1 0 0
+            else StaticMatch 8 0 0 0
+          else StaticMatch 8 0 0 0
+        else StaticMatch 8 0 0 0
+    else StaticMatch 8 0 0 0
   else if eq-u8 hdr-id hdr-accept-encoding then
     if eq-u32 val-len 13 then
       if both
         (dma-eq8-exact val-addr 0 103 122 105 112 44 32 100 101)
         (both (dma-eq4-exact val-addr 8 102 108 97 116) (eq-u8 (dma-byte-at val-addr 12) 101))
-      then HpackStaticMatch 16 1 0 0
-      else HpackStaticMatch 16 0 0 0
-    else HpackStaticMatch 16 0 0 0
+      then StaticMatch 16 1 0 0
+      else StaticMatch 16 0 0 0
+    else StaticMatch 16 0 0 0
   else
     let base = known-header-hpack-index hdr-id in
-    if eq-u8 base 0 then HpackStaticMatch 0 0 0 0
-    else if eq-u32 val-len 0 then HpackStaticMatch (u8-to-u32 base) 1 0 0
-    else HpackStaticMatch (u8-to-u32 base) 0 0 0
+    if eq-u8 base 0 then StaticMatch 0 0 0 0
+    else if eq-u32 val-len 0 then StaticMatch (u8-to-u32 base) 1 0 0
+    else StaticMatch (u8-to-u32 base) 0 0 0
 
 -- | Single-pass fast lowercase header-name classifier for HPACK encoding.
 -- Returns packed `U32`:
@@ -685,8 +696,8 @@ hpack-static-match-known-dma hdr-id val-addr val-len =
 --   bit 16      : `1` if guaranteed all-lowercase (eligible for HPACK static table match)
 #[inline(always)]
 #[no-alloc]
-hpack-classify-name-fast-dma: I64 -> U32 -> [MVar] U32
-hpack-classify-name-fast-dma addr len =
+classify-name-fast-dma: I64 -> U32 -> [MVar] U32
+classify-name-fast-dma addr len =
   if eq-u32 len 7 then do
     w0 <- raw-load-u32 addr
     w1 <- raw-load-u32 (wrapping-add-i64 addr 3)
@@ -695,7 +706,7 @@ hpack-classify-name-fast-dma addr len =
       else if both (eq-u32 w0 0x6174733A) (eq-u32 w1 0x73757461) then bit-or-u32 0x10000 (u8-to-u32 hdr-status) -- ":status"
       else do
         k <- known-header-match-dma addr len
-        let sens = if hpack-is-sensitive-known k then 256 else 0
+        let sens = if is-sensitive-known k then 256 else 0
         lc <- if both (ne-u8 k hdr-unknown) (dma-has-no-upper addr len 0) then 0x10000 else 0
         bit-or-u32 (bit-or-u32 lc sens) (u8-to-u32 k)
   else if eq-u32 len 5 then
@@ -703,7 +714,7 @@ hpack-classify-name-fast-dma addr len =
       bit-or-u32 0x10000 (u8-to-u32 hdr-path)                                                                 -- ":path"
     else do
       k <- known-header-match-dma addr len
-      let sens = if hpack-is-sensitive-known k then 256 else 0
+      let sens = if is-sensitive-known k then 256 else 0
       lc <- if both (ne-u8 k hdr-unknown) (dma-has-no-upper addr len 0) then 0x10000 else 0
       bit-or-u32 (bit-or-u32 lc sens) (u8-to-u32 k)
   else if eq-u32 len 10 then do
@@ -713,7 +724,7 @@ hpack-classify-name-fast-dma addr len =
         bit-or-u32 0x10000 (u8-to-u32 hdr-authority)                                                            -- ":authority"
       else do
         k <- known-header-match-dma addr len
-        let sens = if hpack-is-sensitive-known k then 256 else 0
+        let sens = if is-sensitive-known k then 256 else 0
         lc <- if both (ne-u8 k hdr-unknown) (dma-has-no-upper addr len 0) then 0x10000 else 0
         bit-or-u32 (bit-or-u32 lc sens) (u8-to-u32 k)
   else if eq-u32 len 6 then do
@@ -725,30 +736,30 @@ hpack-classify-name-fast-dma addr len =
         bit-or-u32 0x10100 (u8-to-u32 hdr-cookie)                                                               -- "cookie" (sensitive!)
       else do
         k <- known-header-match-dma addr len
-        let sens = if hpack-is-sensitive-known k then 256 else 0
+        let sens = if is-sensitive-known k then 256 else 0
         lc <- if both (ne-u8 k hdr-unknown) (dma-has-no-upper addr len 0) then 0x10000 else 0
         bit-or-u32 (bit-or-u32 lc sens) (u8-to-u32 k)
   else do
     k <- known-header-match-dma addr len
-    let sens = if hpack-is-sensitive-known k then 256 else 0
+    let sens = if is-sensitive-known k then 256 else 0
     lc <- if both (ne-u8 k hdr-unknown) (dma-has-no-upper addr len 0) then 0x10000 else 0
     bit-or-u32 (bit-or-u32 lc sens) (u8-to-u32 k)
 
 -- | O(1) `#[no-alloc]` static table lookup from raw lowercase DMA name and value.
 #[no-alloc]
-hpack-static-match-dma: I64 -> U32 -> I64 -> U32 -> [MVar] HpackStaticMatch
-hpack-static-match-dma name-addr name-len val-addr val-len = do
-  info <- hpack-classify-name-fast-dma name-addr name-len
-  if eq-u32 (bit-and-u32 info 0x10000) 0 then HpackStaticMatch 0 0 0 0
-    else hpack-static-match-known-dma (wrapping-u32-to-u8 info) val-addr val-len
+match-dma: I64 -> U32 -> I64 -> U32 -> [MVar] StaticMatch
+match-dma name-addr name-len val-addr val-len = do
+  info <- classify-name-fast-dma name-addr name-len
+  if eq-u32 (bit-and-u32 info 0x10000) 0 then StaticMatch 0 0 0 0
+    else match-known-dma (wrapping-u32-to-u8 info) val-addr val-len
 
 -- | High-entropy / credential header classification for automatic RFC 7541
 -- §6.2.3 Never-Indexed policy (`Authorization`, `Cookie`, `Set-Cookie`,
 -- `Proxy-Authorization`).
 #[inline(always)]
 #[no-alloc]
-hpack-is-sensitive-known: U8 -> Bool
-hpack-is-sensitive-known hdr-id =
+is-sensitive-known: U8 -> Bool
+is-sensitive-known hdr-id =
   either-bool
     (either-bool (eq-u8 hdr-id hdr-authorization) (eq-u8 hdr-id hdr-cookie))
     (either-bool (eq-u8 hdr-id hdr-set-cookie) (eq-u8 hdr-id hdr-proxy-authorization))
@@ -758,6 +769,6 @@ hpack-is-sensitive-known hdr-id =
 -- `Proxy-Authorization`, case-insensitively).
 #[inline(always)]
 #[no-alloc]
-hpack-is-sensitive-name-dma: I64 -> U32 -> [MVar] Bool
-hpack-is-sensitive-name-dma name-addr name-len =
-  hpack-is-sensitive-known (known-header-match-dma name-addr name-len)
+is-sensitive-name-dma: I64 -> U32 -> [MVar] Bool
+is-sensitive-name-dma name-addr name-len =
+  is-sensitive-known (known-header-match-dma name-addr name-len)

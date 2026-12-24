@@ -1,12 +1,16 @@
 
+import engine/mem/slab as slab
 import data/bool
 import data/core
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/option
 import prim/atomic
 import engine/types
-import engine/mem/slab
+import engine/mem/slab (
+  RawSlab, raw-new, raw-slab-destroy, raw-slab-is-valid, raw-alloc, raw-free, raw-is-live,
+  raw-slab-slot-addr, raw-live-count, raw-capacity, raw-slab-stride, raw-slab-read-u64,
+  raw-slab-write-u64, new, alloc, free, set, is-live, live-count, capacity, next-gen)
 import engine/mem/arena
 
 #[no-alloc]
@@ -17,22 +21,22 @@ both-na a b = if a then b else eq-u32 0 1
 --    free, double-free rejection, ABA reuse rejection, generation wrap.
 test-raw-slab-functional: [IO, MVar] Int
 test-raw-slab-functional =
-  if ne-u32 (slab-next-gen 4294967295) 1 then 10
-  else if ne-u32 (slab-next-gen 1) 2 then 11
+  if ne-u32 (next-gen 4294967295) 1 then 10
+  else if ne-u32 (next-gen 1) 2 then 11
   else
-    let slab = raw-slab-new 3 64 in
+    let slab = raw-new 3 64 in
     if not (raw-slab-is-valid slab) then 12
-    else if ne-u32 (raw-slab-capacity slab) 3 then 13
+    else if ne-u32 (raw-capacity slab) 3 then 13
     else if ne-u32 (raw-slab-stride slab) 64 then 14
-    else if ne-u32 (raw-slab-live-count slab) 0 then 15
+    else if ne-u32 (raw-live-count slab) 0 then 15
     else
-      let h0 = raw-slab-alloc slab in
-      let h1 = raw-slab-alloc slab in
-      let h2 = raw-slab-alloc slab in
-      let h3 = raw-slab-alloc slab in
+      let h0 = raw-alloc slab in
+      let h1 = raw-alloc slab in
+      let h2 = raw-alloc slab in
+      let h3 = raw-alloc slab in
       if gen-handle-is-null h0 || gen-handle-is-null h1 || gen-handle-is-null h2 then 16
       else if not (gen-handle-is-null h3) then 17
-      else if ne-u32 (raw-slab-live-count slab) 3 then 18
+      else if ne-u32 (raw-live-count slab) 3 then 18
       else if not (raw-slab-write-u64 slab h0 0 1111111111) then 19
       else if not (raw-slab-write-u64 slab h1 0 2222222222) then 20
       else if not (raw-slab-write-u64 slab h2 8 3333333333) then 21
@@ -41,31 +45,31 @@ test-raw-slab-functional =
       else if ne-u64 (raw-slab-read-u64 slab h2 8) 3333333333 then 24
       else
         -- Free h1 and verify double-free rejection + stale-handle rejection
-        let f1 = raw-slab-free slab h1 in
-        let f1-dup = raw-slab-free slab h1 in
+        let f1 = raw-free slab h1 in
+        let f1-dup = raw-free slab h1 in
         if not f1 || f1-dup then 25
-        else if raw-slab-is-live slab h1 then 26
+        else if raw-is-live slab h1 then 26
         else if ne-u64 (raw-slab-slot-addr slab h1) 0 then 27
-        else if ne-u32 (raw-slab-live-count slab) 2 then 28
+        else if ne-u32 (raw-live-count slab) 2 then 28
         else
           -- ABA reuse: reallocating pops the freed slot with gen + 1!
-          let h1-new = raw-slab-alloc slab in
+          let h1-new = raw-alloc slab in
           if gen-handle-is-null h1-new then 29
           else if ne-u32 (gen-handle-idx h1-new) (gen-handle-idx h1) then 30
           else if eq-u32 (gen-handle-gen h1-new) (gen-handle-gen h1) then 31
-          else if raw-slab-is-live slab h1 then 32
+          else if raw-is-live slab h1 then 32
           else if ne-u64 (raw-slab-slot-addr slab h1) 0 then 33
-          else if raw-slab-free slab h1 then 34
+          else if raw-free slab h1 then 34
           else if raw-slab-write-u64 slab h1 0 999 then 35
-          else if not (raw-slab-is-live slab h1-new) then 36
+          else if not (raw-is-live slab h1-new) then 36
           else if eq-u64 (raw-slab-slot-addr slab h1-new) 0 then 37
           else if not (raw-slab-write-u64 slab h1-new 0 4444444444) then 38
           else if ne-u64 (raw-slab-read-u64 slab h1-new 0) 4444444444 then 39
-          else if not (raw-slab-free slab h0) then 40
-          else if not (raw-slab-free slab h1-new) then 41
-          else if not (raw-slab-free slab h2) then 42
-          else if ne-u32 (raw-slab-live-count slab) 0 then 43
-          else if raw-slab-free slab (gen-handle-null ()) then 44
+          else if not (raw-free slab h0) then 40
+          else if not (raw-free slab h1-new) then 41
+          else if not (raw-free slab h2) then 42
+          else if ne-u32 (raw-live-count slab) 0 then 43
+          else if raw-free slab (gen-handle-null ()) then 44
           else
             let err = raw-slab-destroy slab in
             if io-error-is-ok err then 0 else 45
@@ -84,33 +88,33 @@ is-none-list opt = case opt of
 --    verify clean RC release on free and no leaks).
 test-typed-slab: forall (r: Region). [Mut r] Int
 test-typed-slab =
-  let s = slab-new 2 in
-  if ne-u32 (slab-capacity s) 2 then 50
-  else if ne-u32 (slab-live-count s) 0 then 51
+  let s = new 2 in
+  if ne-u32 (capacity s) 2 then 50
+  else if ne-u32 (live-count s) 0 then 51
   else
-    let h0 = slab-alloc s (Cons 10 (Cons 20 Nil)) in
-    let h1 = slab-alloc s (Cons 30 Nil) in
-    let h2 = slab-alloc s Nil in
+    let h0 = alloc s (Cons 10 (Cons 20 Nil)) in
+    let h1 = alloc s (Cons 30 Nil) in
+    let h2 = alloc s Nil in
     if gen-handle-is-null h0 || gen-handle-is-null h1 then 52
     else if not (gen-handle-is-null h2) then 53
-    else if ne-u32 (slab-live-count s) 2 then 54
-    else if not (slab-set s h0 (Cons 99 Nil)) then 55
-    else if not (is-some-singleton 99 (slab-get s h0)) then 56
+    else if ne-u32 (live-count s) 2 then 54
+    else if not (set s h0 (Cons 99 Nil)) then 55
+    else if not (is-some-singleton 99 (slab/get s h0)) then 56
     else
-      let ok-free = is-some-singleton 99 (slab-free s h0) in
-      let dup-free = is-none-list (slab-free s h0) in
+      let ok-free = is-some-singleton 99 (free s h0) in
+      let dup-free = is-none-list (free s h0) in
       if not ok-free || not dup-free then 57
       else
-        let h0-new = slab-alloc s (Cons 77 Nil) in
+        let h0-new = alloc s (Cons 77 Nil) in
         if gen-handle-is-null h0-new then 58
         else if ne-u32 (gen-handle-idx h0-new) (gen-handle-idx h0) then 59
-        else if slab-is-live s h0 then 60
-        else if not (slab-is-live s h0-new) then 61
-        else if not (is-none-list (slab-get s h0)) then 62
+        else if is-live s h0 then 60
+        else if not (is-live s h0-new) then 61
+        else if not (is-none-list (slab/get s h0)) then 62
         else
-          let _ = slab-free s h0-new in
-          let _ = slab-free s h1 in
-          if eq-u32 (slab-live-count s) 0 then 0 else 63
+          let _ = free s h0-new in
+          let _ = free s h1 in
+          if eq-u32 (live-count s) 0 then 0 else 63
 
 -- 3. Functional BumpArena tests: 8/16/64 alignment, non-pow2 rejection,
 --    OOM rejection, mark/rewind, 1-write reset.
@@ -167,11 +171,11 @@ slab-hot-loop: RawSlab -> U32 -> U64 -> [MVar] U64
 slab-hot-loop slab rem acc =
   if eq-u32 rem 0 then acc
   else
-    let h = raw-slab-alloc slab in
+    let h = raw-alloc slab in
     let addr = raw-slab-slot-addr slab h in
     let ok-w = raw-slab-write-u64 slab h 0 (u32-to-u64 rem) in
     let v = raw-slab-read-u64 slab h 0 in
-    let ok-f = raw-slab-free slab h in
+    let ok-f = raw-free slab h in
     let ok-step = both-na (both-na (ne-u64 addr 0) ok-w) (both-na (eq-u64 v (u32-to-u64 rem)) ok-f) in
     let next-acc = if ok-step then wrapping-add-u64 acc 1 else acc in
     slab-hot-loop slab (wrapping-sub-u32 rem 1) next-acc
@@ -195,7 +199,7 @@ arena-hot-loop arena rem acc =
 
 test-zero-alloc-loop: [IO, MVar] Int
 test-zero-alloc-loop =
-  let slab = raw-slab-new 16 64 in
+  let slab = raw-new 16 64 in
   let arena = bump-arena-new 4096 in
   if not (raw-slab-is-valid slab) || not (bump-arena-is-valid arena) then 90
   else

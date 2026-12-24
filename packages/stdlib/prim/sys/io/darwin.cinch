@@ -13,12 +13,13 @@
 --   * Non-negative `I64` (or mapped address for `sys-mmap`): success value.
 --   * Negative `I64`: negated Darwin `errno` read immediately via `__error()`.
 
+import data/bytes as bytes
 import algebra/arithmetic
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
 
-export DarwinKevent (..), Iovec (..), SockAddrIn (..), Timespec (..)
+export Kevent (..), Iovec (..), SockAddrIn (..), Timespec (..)
 export af-inet, af-inet6, sock-stream, sock-dgram
 export sol-socket, so-reuseaddr, so-reuseport
 export ipproto-tcp, tcp-nodelay
@@ -30,17 +31,17 @@ export clock-realtime, clock-monotonic
 export prot-none, prot-read, prot-write
 export map-shared, map-private, map-anon
 export eintr, eagain, einprogress, enosys
-export sys-errno, io-is-err, io-errno
-export io-is-would-block, io-is-in-progress, io-is-interrupted
-export sys-kqueue, sys-kevent
-export sys-socket, sys-bind, sys-listen, sys-accept, sys-connect
-export sys-setsockopt, sys-getsockopt, sys-getsockname, sys-close, sys-fcntl
-export sys-read, sys-write, sys-readv, sys-writev
-export sys-sendto, sys-recvfrom, sys-sendmsg, sys-recvmsg
-export sys-pread, sys-pwrite, sys-sendfile
-export sys-mmap, sys-munmap, sys-open, sys-ftruncate, sys-fsync
-export sys-clock-gettime
-export sys-set-nonblocking, sys-sockaddr-in-loopback, sys-sockaddr-in-port, sys-held
+export sys-errno, is-err, errno
+export is-would-block, is-in-progress, is-interrupted
+export kqueue, kevent
+export socket, bind, listen, accept, connect
+export setsockopt, getsockopt, getsockname, close, fcntl
+export read, write, readv, writev
+export sendto, recvfrom, sendmsg, recvmsg
+export pread, pwrite, sendfile
+export mmap, munmap, open, ftruncate, fsync
+export clock-gettime
+export set-nonblocking, sockaddr-in-loopback, sockaddr-in-port, held
 
 -- ------------------------------------------------------------------
 -- Darwin kernel ABI structs (`#[repr(C)]`)
@@ -48,7 +49,7 @@ export sys-set-nonblocking, sys-sockaddr-in-loopback, sys-sockaddr-in-port, sys-
 
 -- | Darwin `struct kevent` (`<sys/event.h>` uses `#pragma pack(4)`: 32 bytes, align 4).
 #[repr(C, packed(4))]
-data DarwinKevent = {
+data Kevent = {
   ident: U64,
   filter: I16,
   flags: U16,
@@ -60,8 +61,8 @@ data DarwinKevent = {
 -- | POSIX / Darwin `struct iovec` (16 bytes, align 8).
 #[repr(C)]
 data Iovec = {
-  iov-base: U64,
-  iov-len: U64,
+  base: U64,
+  len: U64,
 
 }
 -- | Darwin `struct sockaddr_in` (16 bytes, align 4).
@@ -260,173 +261,173 @@ darwin-res-i64 r =
   if lt-i64 r 0 then darwin-neg-errno else r
 
 -- | True when a syscall return value encodes a negated Darwin `errno`.
-io-is-err: I64 -> Bool
-io-is-err r = lt-i64 r 0 && le-i64 -4095 r
+is-err: I64 -> Bool
+is-err r = lt-i64 r 0 && le-i64 -4095 r
 
 -- | Positive errno extracted from a negative syscall return (or `0` on success).
-io-errno: I64 -> I64
-io-errno r = if io-is-err r then wrapping-neg-i64 r else 0
+errno: I64 -> I64
+errno r = if is-err r then wrapping-neg-i64 r else 0
 
 -- | True when the call failed with `EAGAIN` / `EWOULDBLOCK`.
-io-is-would-block: I64 -> Bool
-io-is-would-block r = eq-i64 (io-errno r) eagain
+is-would-block: I64 -> Bool
+is-would-block r = eq-i64 (errno r) eagain
 
 -- | True when a non-blocking `connect` returned `EINPROGRESS`.
-io-is-in-progress: I64 -> Bool
-io-is-in-progress r = eq-i64 (io-errno r) einprogress
+is-in-progress: I64 -> Bool
+is-in-progress r = eq-i64 (errno r) einprogress
 
 -- | True when the call failed with `EINTR`.
-io-is-interrupted: I64 -> Bool
-io-is-interrupted r = eq-i64 (io-errno r) eintr
+is-interrupted: I64 -> Bool
+is-interrupted r = eq-i64 (errno r) eintr
 
 -- ------------------------------------------------------------------
 -- Effectful Darwin syscall wrappers
 -- ------------------------------------------------------------------
 
-sys-kqueue: [IO] I64
-sys-kqueue = darwin-res-i32 (c-kqueue)
+kqueue: [IO] I64
+kqueue = darwin-res-i32 (c-kqueue)
 
-sys-kevent: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-kevent kq changelist nchanges eventlist nevents timeout =
+kevent: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
+kevent kq changelist nchanges eventlist nevents timeout =
   darwin-res-i32 (c-kevent (wrapping-i64-to-i32 kq) changelist (wrapping-i64-to-i32 nchanges) eventlist (wrapping-i64-to-i32 nevents) timeout)
 
-sys-socket: I64 -> I64 -> I64 -> [IO] I64
-sys-socket domain ty proto =
+socket: I64 -> I64 -> I64 -> [IO] I64
+socket domain ty proto =
   darwin-res-i32 (c-socket (wrapping-i64-to-i32 domain) (wrapping-i64-to-i32 ty) (wrapping-i64-to-i32 proto))
 
-sys-bind: I64 -> I64 -> I64 -> [IO] I64
-sys-bind fd addr addrlen =
+bind: I64 -> I64 -> I64 -> [IO] I64
+bind fd addr addrlen =
   darwin-res-i32 (c-bind (wrapping-i64-to-i32 fd) addr (wrapping-i64-to-u32 addrlen))
 
-sys-listen: I64 -> I64 -> [IO] I64
-sys-listen fd backlog =
+listen: I64 -> I64 -> [IO] I64
+listen fd backlog =
   darwin-res-i32 (c-listen (wrapping-i64-to-i32 fd) (wrapping-i64-to-i32 backlog))
 
-sys-accept: I64 -> I64 -> I64 -> [IO] I64
-sys-accept fd addr addrlen =
+accept: I64 -> I64 -> I64 -> [IO] I64
+accept fd addr addrlen =
   darwin-res-i32 (c-accept (wrapping-i64-to-i32 fd) addr addrlen)
 
-sys-connect: I64 -> I64 -> I64 -> [IO] I64
-sys-connect fd addr addrlen =
+connect: I64 -> I64 -> I64 -> [IO] I64
+connect fd addr addrlen =
   darwin-res-i32 (c-connect (wrapping-i64-to-i32 fd) addr (wrapping-i64-to-u32 addrlen))
 
-sys-setsockopt: I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-setsockopt fd level optname optval optlen =
+setsockopt: I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
+setsockopt fd level optname optval optlen =
   darwin-res-i32 (c-setsockopt (wrapping-i64-to-i32 fd) (wrapping-i64-to-i32 level) (wrapping-i64-to-i32 optname) optval (wrapping-i64-to-u32 optlen))
 
-sys-getsockopt: I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-getsockopt fd level optname optval optlen =
+getsockopt: I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
+getsockopt fd level optname optval optlen =
   darwin-res-i32 (c-getsockopt (wrapping-i64-to-i32 fd) (wrapping-i64-to-i32 level) (wrapping-i64-to-i32 optname) optval optlen)
 
-sys-getsockname: I64 -> I64 -> I64 -> [IO] I64
-sys-getsockname fd addr addrlen =
+getsockname: I64 -> I64 -> I64 -> [IO] I64
+getsockname fd addr addrlen =
   darwin-res-i32 (c-getsockname (wrapping-i64-to-i32 fd) addr addrlen)
 
-sys-close: I64 -> [IO] I64
-sys-close fd = darwin-res-i32 (c-close (wrapping-i64-to-i32 fd))
+close: I64 -> [IO] I64
+close fd = darwin-res-i32 (c-close (wrapping-i64-to-i32 fd))
 
-sys-fcntl: I64 -> I64 -> I64 -> [IO] I64
-sys-fcntl fd cmd arg =
+fcntl: I64 -> I64 -> I64 -> [IO] I64
+fcntl fd cmd arg =
   darwin-res-i32 (c-fcntl (wrapping-i64-to-i32 fd) (wrapping-i64-to-i32 cmd) arg)
 
-sys-read: I64 -> I64 -> I64 -> [IO] I64
-sys-read fd buf count = darwin-res-i64 (c-read (wrapping-i64-to-i32 fd) buf count)
+read: I64 -> I64 -> I64 -> [IO] I64
+read fd buf count = darwin-res-i64 (c-read (wrapping-i64-to-i32 fd) buf count)
 
-sys-write: I64 -> I64 -> I64 -> [IO] I64
-sys-write fd buf count = darwin-res-i64 (c-write (wrapping-i64-to-i32 fd) buf count)
+write: I64 -> I64 -> I64 -> [IO] I64
+write fd buf count = darwin-res-i64 (c-write (wrapping-i64-to-i32 fd) buf count)
 
-sys-readv: I64 -> I64 -> I64 -> [IO] I64
-sys-readv fd iov iovcnt =
+readv: I64 -> I64 -> I64 -> [IO] I64
+readv fd iov iovcnt =
   darwin-res-i64 (c-readv (wrapping-i64-to-i32 fd) iov (wrapping-i64-to-i32 iovcnt))
 
-sys-writev: I64 -> I64 -> I64 -> [IO] I64
-sys-writev fd iov iovcnt =
+writev: I64 -> I64 -> I64 -> [IO] I64
+writev fd iov iovcnt =
   darwin-res-i64 (c-writev (wrapping-i64-to-i32 fd) iov (wrapping-i64-to-i32 iovcnt))
 
-sys-sendto: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-sendto fd buf len flags dest-addr addrlen =
+sendto: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
+sendto fd buf len flags dest-addr addrlen =
   darwin-res-i64 (c-sendto (wrapping-i64-to-i32 fd) buf len (wrapping-i64-to-i32 flags) dest-addr (wrapping-i64-to-u32 addrlen))
 
-sys-recvfrom: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-recvfrom fd buf len flags src-addr addrlen =
+recvfrom: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
+recvfrom fd buf len flags src-addr addrlen =
   darwin-res-i64 (c-recvfrom (wrapping-i64-to-i32 fd) buf len (wrapping-i64-to-i32 flags) src-addr addrlen)
 
-sys-sendmsg: I64 -> I64 -> I64 -> [IO] I64
-sys-sendmsg fd msg flags =
+sendmsg: I64 -> I64 -> I64 -> [IO] I64
+sendmsg fd msg flags =
   darwin-res-i64 (c-sendmsg (wrapping-i64-to-i32 fd) msg (wrapping-i64-to-i32 flags))
 
-sys-recvmsg: I64 -> I64 -> I64 -> [IO] I64
-sys-recvmsg fd msg flags =
+recvmsg: I64 -> I64 -> I64 -> [IO] I64
+recvmsg fd msg flags =
   darwin-res-i64 (c-recvmsg (wrapping-i64-to-i32 fd) msg (wrapping-i64-to-i32 flags))
 
-sys-pread: I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-pread fd buf count offset =
+pread: I64 -> I64 -> I64 -> I64 -> [IO] I64
+pread fd buf count offset =
   darwin-res-i64 (c-pread (wrapping-i64-to-i32 fd) buf count offset)
 
-sys-pwrite: I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-pwrite fd buf count offset =
+pwrite: I64 -> I64 -> I64 -> I64 -> [IO] I64
+pwrite fd buf count offset =
   darwin-res-i64 (c-pwrite (wrapping-i64-to-i32 fd) buf count offset)
 
-sys-sendfile: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-sendfile fd s offset len-ptr hdtr flags =
+sendfile: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
+sendfile fd s offset len-ptr hdtr flags =
   darwin-res-i32 (c-sendfile (wrapping-i64-to-i32 fd) (wrapping-i64-to-i32 s) offset len-ptr hdtr (wrapping-i64-to-i32 flags))
 
-sys-mmap: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
-sys-mmap addr len prot flags fd offset = do
+mmap: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO] I64
+mmap addr len prot flags fd offset = do
   r <- c-mmap addr len (wrapping-i64-to-i32 prot) (wrapping-i64-to-i32 flags) (wrapping-i64-to-i32 fd) offset
   if eq-i64 r -1 then darwin-neg-errno else r
 
-sys-munmap: I64 -> I64 -> [IO] I64
-sys-munmap addr len = darwin-res-i32 (c-munmap addr len)
+munmap: I64 -> I64 -> [IO] I64
+munmap addr len = darwin-res-i32 (c-munmap addr len)
 
-sys-open: I64 -> I64 -> I64 -> [IO] I64
-sys-open path flags mode =
+open: I64 -> I64 -> I64 -> [IO] I64
+open path flags mode =
   darwin-res-i32 (c-open path (wrapping-i64-to-i32 flags) (wrapping-i64-to-i32 mode))
 
-sys-ftruncate: I64 -> I64 -> [IO] I64
-sys-ftruncate fd len = darwin-res-i32 (c-ftruncate (wrapping-i64-to-i32 fd) len)
+ftruncate: I64 -> I64 -> [IO] I64
+ftruncate fd len = darwin-res-i32 (c-ftruncate (wrapping-i64-to-i32 fd) len)
 
-sys-fsync: I64 -> [IO] I64
-sys-fsync fd = darwin-res-i32 (c-fsync (wrapping-i64-to-i32 fd))
+fsync: I64 -> [IO] I64
+fsync fd = darwin-res-i32 (c-fsync (wrapping-i64-to-i32 fd))
 
-sys-clock-gettime: I64 -> I64 -> [IO] I64
-sys-clock-gettime clock-id tp =
+clock-gettime: I64 -> I64 -> [IO] I64
+clock-gettime clock-id tp =
   darwin-res-i32 (c-clock-gettime (wrapping-i64-to-i32 clock-id) tp)
 
 -- | Set `O_NONBLOCK` on an open descriptor using `F_GETFL` + `F_SETFL`.
-sys-set-nonblocking: I64 -> [IO] I64
-sys-set-nonblocking fd = do
-  flags <- sys-fcntl fd f-getfl 0
-  if io-is-err flags then flags else sys-fcntl fd f-setfl (bit-or-i64 flags o-nonblock)
+set-nonblocking: I64 -> [IO] I64
+set-nonblocking fd = do
+  flags <- fcntl fd f-getfl 0
+  if is-err flags then flags else fcntl fd f-setfl (bit-or-i64 flags o-nonblock)
 
 -- | Construct a 16-byte Darwin `struct sockaddr_in` for `127.0.0.1:port`.
-sys-sockaddr-in-loopback: U16 -> Bytes
-sys-sockaddr-in-loopback port =
-  let buf = bytes-new 16 in
+sockaddr-in-loopback: U16 -> Bytes
+sockaddr-in-loopback port =
+  let buf = new 16 in
   let p-hi = wrapping-u16-to-u8 (wrapping-shr-u16 port 8) in
   let p-lo = wrapping-u16-to-u8 port in
-  let w0 = bytes-set-u8 buf 0 16 in
-  let w1 = bytes-set-u8 buf 1 2 in
-  let w2 = bytes-set-u8 buf 2 p-hi in
-  let w3 = bytes-set-u8 buf 3 p-lo in
-  let w4 = bytes-set-u8 buf 4 127 in
-  let w5 = bytes-set-u8 buf 5 0 in
-  let w6 = bytes-set-u8 buf 6 0 in
-  let w7 = bytes-set-u8 buf 7 1 in
+  let w0 = set-u8 buf 0 16 in
+  let w1 = set-u8 buf 1 2 in
+  let w2 = set-u8 buf 2 p-hi in
+  let w3 = set-u8 buf 3 p-lo in
+  let w4 = set-u8 buf 4 127 in
+  let w5 = set-u8 buf 5 0 in
+  let w6 = set-u8 buf 6 0 in
+  let w7 = set-u8 buf 7 1 in
   buf
 
 -- | Decode the host-order TCP/UDP port from a 16-byte `sockaddr_in` buffer.
-sys-sockaddr-in-port: Bytes -> U16
-sys-sockaddr-in-port buf =
-  if 4 <= bytes-len buf then
-    let hi = u8-to-u16 (bytes-get-u8 buf 2) in
-    let lo = u8-to-u16 (bytes-get-u8 buf 3) in
+sockaddr-in-port: Bytes -> U16
+sockaddr-in-port buf =
+  if 4 <= bytes/len buf then
+    let hi = u8-to-u16 (get-u8 buf 2) in
+    let lo = u8-to-u16 (get-u8 buf 3) in
     bit-or-u16 (wrapping-shl-u16 hi 8) lo
   else 0
 
 -- | Keep `b` alive across a syscall that receives `bytes-data b`.
 foreign import ccall "cinch.runtime.keepAlive" sys-keep-alive: forall a. a -> Unit
 
-sys-held: forall a. Bytes -> a -> a
-sys-held b x = case sys-keep-alive b of
+held: forall a. Bytes -> a -> a
+held b x = case sys-keep-alive b of
   _ -> x

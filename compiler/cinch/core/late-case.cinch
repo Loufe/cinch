@@ -2,6 +2,7 @@
 -- has already been planned here: shrinking a body cannot buy another inline.
 -- The self-hosted matcher still has *nested* patterns at this point. Shared
 -- failures are the remaining rows of CCase, not CJoin (which joins tasks).
+import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CArgument, CArgumentsEnd, CCase, CChar, CGuard, CIf, CInt, CLet, CLocal, CPConstructor, CPDone, CPField, CPTuple, CPVar, CPWild, CPrimitive, CRequire, CTuple, CUnit, CUse, CorePattern, CoreTerm, core-type, any-term-child)
 import cinch/type (mono)
@@ -37,12 +38,12 @@ data Binding = { id: Nat, name: String, value: CoreTerm }
 bind: Span -> Binding -> CoreTerm -> CoreTerm
 bind sp (Binding id name value) body = CLet sp (core-type body) id name (mono (core-type value)) value body
 
-bind-all: Span -> List Binding -> CoreTerm -> CoreTerm
+bind-all: Span -> list/List Binding -> CoreTerm -> CoreTerm
 bind-all sp bindings body = case bindings of
   [] -> body
   first : rest -> bind sp first (bind-all sp rest body)
 
-instantiate: Nat -> List (Nat, Nat) -> List CorePattern -> List CoreTerm -> CoreTerm -> Option (Nat, List Binding, CoreTerm)
+instantiate: Nat -> list/List (Nat, Nat) -> list/List CorePattern -> list/List CoreTerm -> CoreTerm -> Option (Nat, list/List Binding, CoreTerm)
 instantiate next ren pats args body = case (pats, args) of
   ([], []) -> case pe-freshen-term next ren body of
     (copy, end) -> Some (end, [], copy)
@@ -64,7 +65,7 @@ constructed value = case value of
 
 -- A successful exposure must remove the call as well as the construction.
 -- Otherwise leave it alone, so normal CSR/CPR and call lowering still apply.
-expose: (String -> Option (List CorePattern, CoreTerm)) -> (Unit -> Nat) -> CoreTerm -> Option (Nat, List Binding, CoreTerm)
+expose: (String -> Option (list/List CorePattern, CoreTerm)) -> (Unit -> Nat) -> CoreTerm -> Option (Nat, list/List Binding, CoreTerm)
 expose lookup fresh value = case value of
   CApply _ _ _ _ -> case pe-spine value [] of
     (CUse _ _ (GlobalSymbol name) "value" [], args) -> case lookup name of
@@ -76,7 +77,7 @@ expose lookup fresh value = case value of
 identity-bearing: String -> Bool
 identity-bearing name = string-contains "MutCell" name || string-contains "Thunk" name || string-contains "Memo" name
 
-construction: CoreTerm -> Option (String, List CoreTerm)
+construction: CoreTerm -> Option (String, list/List CoreTerm)
 construction value = case value of
   CTuple _ _ fs -> case pe-arg-list fs of
     Some args -> Some ("", args)
@@ -108,7 +109,7 @@ data Test
 
 -- Tests are accumulated backwards. A nontrivial failure row must not be
 -- copied; combine the tag predicates and give that row a single successor.
-finish: Span -> List Test -> CoreTerm -> CoreTerm -> Option CoreTerm
+finish: Span -> list/List Test -> CoreTerm -> CoreTerm -> Option CoreTerm
 finish sp tests body rest = case tests of
   [] -> Some body
   first : more -> case rest of
@@ -126,7 +127,7 @@ cheap term = case term of
   CUse _ _ _ "constructor" _ -> True
   other -> False
 
-predicates: Span -> List Test -> CoreTerm -> Option CoreTerm
+predicates: Span -> list/List Test -> CoreTerm -> Option CoreTerm
 predicates sp tests ok = case tests of
   [] -> Some ok
   Tag flag positive : rest ->
@@ -134,7 +135,7 @@ predicates sp tests ok = case tests of
     in predicates sp rest (if positive then CIf sp pe-bool-ty flag ok no else CIf sp pe-bool-ty flag no ok)
   Match _ _ : rest -> None
 
-decisions: Span -> List Test -> CoreTerm -> CoreTerm -> CoreTerm
+decisions: Span -> list/List Test -> CoreTerm -> CoreTerm -> CoreTerm
 decisions sp tests body miss = case tests of
   [] -> body
   Tag flag positive : rest -> decisions sp rest (if positive then CIf sp (core-type body) flag body miss else CIf sp (core-type body) flag miss body) miss
@@ -165,7 +166,7 @@ split-payload sp next id name ty cond positive payload =
 -- them as let ids, keeping dependent references in the chosen arm intact.
 -- Fresh ids are only needed for temporaries and the producer's formals.
 #[diverges]
-fields: (String -> Option (List CorePattern, CoreTerm)) -> Span -> Nat -> List (CorePattern, List CoreTerm) -> List Test -> CoreTerm -> CoreTerm -> Option CoreTerm
+fields: (String -> Option (list/List CorePattern, CoreTerm)) -> Span -> Nat -> list/List (CorePattern, list/List CoreTerm) -> list/List Test -> CoreTerm -> CoreTerm -> Option CoreTerm
 fields lookup sp next work tests body rest = case work of
   [] -> finish sp tests body rest
   (CPDone _, []) : more -> fields lookup sp next more tests body rest
@@ -184,7 +185,7 @@ fields lookup sp next work tests body rest = case work of
   other -> None
 
 #[diverges]
-nested-field: (String -> Option (List CorePattern, CoreTerm)) -> Span -> Nat -> List (CorePattern, List CoreTerm) -> List Test -> CoreTerm -> CoreTerm -> CorePattern -> String -> CorePattern -> CoreTerm -> Option CoreTerm
+nested-field: (String -> Option (list/List CorePattern, CoreTerm)) -> Span -> Nat -> list/List (CorePattern, list/List CoreTerm) -> list/List Test -> CoreTerm -> CoreTerm -> CorePattern -> String -> CorePattern -> CoreTerm -> Option CoreTerm
 nested-field lookup sp next todo tests body rest pat name nested arg =
   let (fresh, binds, value) = case expose lookup (\_ -> next) arg of
         Some opened -> opened
@@ -204,7 +205,7 @@ nested-field lookup sp next todo tests body rest pat name nested arg =
           Some inner -> Some (bind sp (Binding next "#field" arg) inner)
           None -> None
 
-select: (String -> Option (List CorePattern, CoreTerm)) -> Span -> Nat -> String -> List CoreTerm -> CoreTerm -> Option CoreTerm
+select: (String -> Option (list/List CorePattern, CoreTerm)) -> Span -> Nat -> String -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
 select lookup sp next name args alts = case alts of
   CAlternative _ (CPConstructor _ _ candidate _ _ ps) body rest | name /= "" ->
     if candidate /= name then select lookup sp next name args rest
@@ -215,7 +216,7 @@ select lookup sp next name args alts = case alts of
     case args of [] -> Some body; other -> None
   other -> None
 
-fold-value: (String -> Option (List CorePattern, CoreTerm)) -> Span -> Nat -> CoreTerm -> CoreTerm -> Option CoreTerm
+fold-value: (String -> Option (list/List CorePattern, CoreTerm)) -> Span -> Nat -> CoreTerm -> CoreTerm -> Option CoreTerm
 fold-value lookup sp next value alts = case construction value of
   Some (name, args) -> select lookup sp next name args alts
   None -> case value of
@@ -227,7 +228,7 @@ fold-value lookup sp next value alts = case construction value of
       other -> None
     other -> None
 
-cancel-construction: (String -> Option (List CorePattern, CoreTerm)) -> (Unit -> Nat) -> Span -> CoreTerm -> CoreTerm -> Option Nat -> Option CoreTerm
+cancel-construction: (String -> Option (list/List CorePattern, CoreTerm)) -> (Unit -> Nat) -> Span -> CoreTerm -> CoreTerm -> Option Nat -> Option CoreTerm
 cancel-construction lookup fresh sp value alts bound =
   let result = if constructed value then fold-value lookup sp (fresh ()) value alts
         else case expose lookup fresh value of

@@ -111,7 +111,7 @@ fn vector_check_expr(v: &Value) -> String {
                 .iter()
                 .map(|x| format!("GobInt {}", i64_expr(x.as_str().unwrap())))
                 .collect();
-            format!("check-one {hex_wire} (gob-slice [{}])", elems.join(", "))
+            format!("check-one {hex_wire} (gob/slice [{}])", elems.join(", "))
         }
         "slice_str" => {
             let elems: Vec<String> = exp
@@ -120,7 +120,7 @@ fn vector_check_expr(v: &Value) -> String {
                 .iter()
                 .map(|x| format!("GobString {}", lit(x.as_str().unwrap())))
                 .collect();
-            format!("check-one {hex_wire} (gob-slice [{}])", elems.join(", "))
+            format!("check-one {hex_wire} (gob/slice [{}])", elems.join(", "))
         }
         "slice_nested" => {
             let outer: Vec<String> = exp
@@ -134,10 +134,10 @@ fn vector_check_expr(v: &Value) -> String {
                         .iter()
                         .map(|x| format!("GobInt {}", i64_expr(x.as_str().unwrap())))
                         .collect();
-                    format!("gob-slice [{}]", inner.join(", "))
+                    format!("gob/slice [{}]", inner.join(", "))
                 })
                 .collect();
-            format!("check-one {hex_wire} (gob-slice [{}])", outer.join(", "))
+            format!("check-one {hex_wire} (gob/slice [{}])", outer.join(", "))
         }
         "array_int" => {
             let elems: Vec<String> = exp
@@ -146,7 +146,7 @@ fn vector_check_expr(v: &Value) -> String {
                 .iter()
                 .map(|x| format!("GobInt {}", i64_expr(x.as_str().unwrap())))
                 .collect();
-            format!("check-one {hex_wire} (gob-array [{}])", elems.join(", "))
+            format!("check-one {hex_wire} (gob/array [{}])", elems.join(", "))
         }
         "array_uint" => {
             let elems: Vec<String> = exp
@@ -155,7 +155,7 @@ fn vector_check_expr(v: &Value) -> String {
                 .iter()
                 .map(|x| format!("GobUint {}", u64_expr(x.as_str().unwrap())))
                 .collect();
-            format!("check-one {hex_wire} (gob-array [{}])", elems.join(", "))
+            format!("check-one {hex_wire} (gob/array [{}])", elems.join(", "))
         }
         "map_str_int" => {
             let mut pairs: Vec<String> = exp
@@ -177,11 +177,11 @@ fn vector_check_expr(v: &Value) -> String {
             pairs.sort();
             format!("check-map {hex_wire} [{}]", pairs.join(", "))
         }
-        "struct_empty" => format!("check-one {hex_wire} (gob-struct \"Empty\" [])"),
+        "struct_empty" => format!("check-one {hex_wire} (gob/struct \"Empty\" [])"),
         "struct_point" => {
             let x = i64_expr(exp["X"].as_str().unwrap());
             let y = i64_expr(exp["Y"].as_str().unwrap());
-            format!("check-one {hex_wire} (gob-struct \"Point\" [(\"X\", GobInt {x}), (\"Y\", GobInt {y})])")
+            format!("check-one {hex_wire} (gob/struct \"Point\" [(\"X\", GobInt {x}), (\"Y\", GobInt {y})])")
         }
         "struct_outer" => {
             let title = lit(exp["Title"].as_str().unwrap());
@@ -191,7 +191,7 @@ fn vector_check_expr(v: &Value) -> String {
             let ec = i64_expr(exp["Extra"]["Code"].as_str().unwrap());
             let el = lit(exp["Extra"]["Label"].as_str().unwrap());
             format!(
-                "check-one {hex_wire} (gob-struct \"Outer\" [(\"Title\", GobString {title}), (\"Inner\", gob-struct \"Inner\" [(\"Code\", GobInt {ic}), (\"Label\", GobString {il})]), (\"Count\", GobInt {cnt}), (\"Extra\", gob-struct \"Inner\" [(\"Code\", GobInt {ec}), (\"Label\", GobString {el})])])"
+                "check-one {hex_wire} (gob/struct \"Outer\" [(\"Title\", GobString {title}), (\"Inner\", gob/struct \"Inner\" [(\"Code\", GobInt {ic}), (\"Label\", GobString {il})]), (\"Count\", GobInt {cnt}), (\"Extra\", gob/struct \"Inner\" [(\"Code\", GobInt {ec}), (\"Label\", GobString {el})])])"
             )
         }
         "struct_person" => {
@@ -213,7 +213,7 @@ fn vector_check_expr(v: &Value) -> String {
                 .map(|(k, v)| format!("(GobString {}, GobString {})", lit(k), lit(v.as_str().unwrap())))
                 .collect();
             format!(
-                "check-one {hex_wire} (gob-struct \"Person\" [(\"Name\", GobString {name}), (\"Age\", GobInt {age}), (\"Active\", GobBool {active}), (\"Score\", GobFloat {score}), (\"Tag\", GobBytes (must-hex {tag})), (\"Scores\", gob-slice [{}]), (\"Meta\", gob-map [{}])])",
+                "check-one {hex_wire} (gob/struct \"Person\" [(\"Name\", GobString {name}), (\"Age\", GobInt {age}), (\"Active\", GobBool {active}), (\"Score\", GobFloat {score}), (\"Tag\", GobBytes (must-hex {tag})), (\"Scores\", gob/slice [{}]), (\"Meta\", gob/map [{}])])",
                 scores.join(", "),
                 meta.join(", ")
             )
@@ -228,7 +228,7 @@ fn vector_check_expr(v: &Value) -> String {
                 .collect();
             let note = lit(exp["Note"].as_str().unwrap());
             format!(
-                "check-one {hex_wire} (gob-struct \"WithArray\" [(\"Id\", GobInt {id}), (\"Fixed\", gob-array [{}]), (\"Note\", GobString {note})])",
+                "check-one {hex_wire} (gob/struct \"WithArray\" [(\"Id\", GobInt {id}), (\"Fixed\", gob/array [{}]), (\"Note\", GobString {note})])",
                 fixed.join(", ")
             )
         }
@@ -240,17 +240,17 @@ fn vector_check_expr(v: &Value) -> String {
                 .map(|p| {
                     let x = i64_expr(p["X"].as_str().unwrap());
                     let y = i64_expr(p["Y"].as_str().unwrap());
-                    format!("gob-struct \"Point\" [(\"X\", GobInt {x}), (\"Y\", GobInt {y})]")
+                    format!("gob/struct \"Point\" [(\"X\", GobInt {x}), (\"Y\", GobInt {y})]")
                 })
                 .collect();
-            format!("check-one {hex_wire} (gob-slice [{}])", pts.join(", "))
+            format!("check-one {hex_wire} (gob/slice [{}])", pts.join(", "))
         }
         "struct_with_complex" => {
             let c = exp["C"].as_array().unwrap();
             let zc = exp["ZeroC"].as_array().unwrap();
             let u = u64_expr(exp["U"].as_str().unwrap());
             format!(
-                "check-one {hex_wire} (gob-struct \"WithComplex\" [(\"C\", GobComplex {} {}), (\"ZeroC\", GobComplex {} {}), (\"U\", GobUint {u})])",
+                "check-one {hex_wire} (gob/struct \"WithComplex\" [(\"C\", GobComplex {} {}), (\"ZeroC\", GobComplex {} {}), (\"U\", GobUint {u})])",
                 f64_bits_expr(c[0].as_str().unwrap()),
                 f64_bits_expr(c[1].as_str().unwrap()),
                 f64_bits_expr(zc[0].as_str().unwrap()),
@@ -265,14 +265,14 @@ fn vector_check_expr(v: &Value) -> String {
                 .map(|p| {
                     let x = i64_expr(p["X"].as_str().unwrap());
                     let y = i64_expr(p["Y"].as_str().unwrap());
-                    format!("gob-struct \"Point\" [(\"X\", GobInt {x}), (\"Y\", GobInt {y})]")
+                    format!("gob/struct \"Point\" [(\"X\", GobInt {x}), (\"Y\", GobInt {y})]")
                 })
                 .collect();
             format!("check-stream {hex_wire} [{}]", pts.join(", "))
         }
         "stream_mixed" => {
             format!(
-                "check-stream {hex_wire} [GobInt (wrapping-neg-i64 42), GobString \"hello\", gob-struct \"Point\" [(\"X\", GobInt 3), (\"Y\", GobInt 4)], GobBool True, gob-struct \"Point\" [(\"X\", GobInt 5), (\"Y\", GobInt 6)], gob-slice [GobInt 7, GobInt 8], gob-slice [GobInt 9]]"
+                "check-stream {hex_wire} [GobInt (wrapping-neg-i64 42), GobString \"hello\", gob/struct \"Point\" [(\"X\", GobInt 3), (\"Y\", GobInt 4)], GobBool True, gob/struct \"Point\" [(\"X\", GobInt 5), (\"Y\", GobInt 6)], gob/slice [GobInt 7, GobInt 8], gob/slice [GobInt 9]]"
             )
         }
         other => panic!("unhandled vector category: {other}"),

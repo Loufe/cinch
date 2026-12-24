@@ -389,17 +389,15 @@ fn reaches(functions: &std::collections::BTreeMap<&str, &str>, wanted: &str) -> 
 /// Complete collectors and genuine mutation-effect traversal retain actual packed/scalar code on every target.
 #[test]
 fn fields_complete_adapter_compiles_for_wasm_arm_and_big_endian() {
-    let source = [
-        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
-        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
-        include_str!("../../packages/stdlib/data/bytes/view.cinch"),
-        include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
-        include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
-        include_str!("../../packages/stdlib/data/mutable/var.cinch"),
-        FIELDS,
-        include_str!("fixtures/byte-fields-portable.cinch"),
-    ]
-    .join("\n");
+    let modules = [
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("data/bytes/utf8.cinch", include_str!("../../packages/stdlib/data/bytes/utf8.cinch")),
+        ("data/bytes/view.cinch", include_str!("../../packages/stdlib/data/bytes/view.cinch")),
+        ("data/unicode/tables.cinch", include_str!("../../packages/stdlib/data/unicode/tables.cinch")),
+        ("data/unicode/kernel.cinch", include_str!("../../packages/stdlib/data/unicode/kernel.cinch")),
+        ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
+        ("data/bytes/fields.cinch", FIELDS),
+    ];
     let directory = tempfile::tempdir().unwrap().keep();
     for (triple, arch, endian) in [
         ("wasm32-unknown-unknown", "wasm32", "little"),
@@ -418,20 +416,7 @@ fn fields_complete_adapter_compiles_for_wasm_arm_and_big_endian() {
             profile.endian = endian.into();
             profile
         });
-        let text = source.clone();
-        let result = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                let program = cinch::driver::check_sources_profile(
-                    &text,
-                    "byte-fields-full.cinch",
-                    &profile,
-                )?;
-                cinch::codegen::emit_for(&profile, &program)
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        let result = common::project_ir("lib_byte_fields", &modules, include_str!("fixtures/byte-fields-portable.cinch"), &profile);
         let ir = result.unwrap_or_else(|error| {
             panic!("{triple}: {error:?}; retained {}", directory.display())
         });
@@ -439,20 +424,20 @@ fn fields_complete_adapter_compiles_for_wasm_arm_and_big_endian() {
         std::fs::write(&file, &ir).unwrap();
         let functions = definitions(&ir);
         for symbol in [
-            "Data.Bytes.Fields.collect-space",
-            "Data.Bytes.Fields.collect-with",
-            "Data.Bytes.Fields.visit-with",
-            "Data.Bytes.Fields.scan-space",
-            "Data.Bytes.Fields.scan-with",
-            "Data.Bytes.View.ascii-space-blocks",
-            "Data.Bytes.View.ascii-space-tail",
+            "data/bytes/fields.collect-space",
+            "data/bytes/fields.collect-with",
+            "data/bytes/fields.visit-with",
+            "data/bytes/fields.scan-space",
+            "data/bytes/fields.scan-with",
+            "data/bytes/view.ascii-space-blocks",
+            "data/bytes/view.ascii-space-tail",
             "cinch.runtime.bytesLoadU128",
             "cinch.runtime.bytesGetU8At",
-            "Prim.Wide.simd-u8x16-cmplt.llvm",
-            "Prim.Wide.simd-u8x16-cmpeq.llvm",
-            "Prim.Wide.simd-u8x16-movemask.llvm",
-            "Data.Bytes.Utf8.utf8-decode-between",
-            "Data.Unicode.Kernel.unicode-is-space-code",
+            "prim/wide.simd-u8x16-cmplt.llvm",
+            "prim/wide.simd-u8x16-cmpeq.llvm",
+            "prim/wide.simd-u8x16-movemask.llvm",
+            "data/bytes/utf8.utf8-decode-between",
+            "data/unicode/kernel.unicode-is-space-code",
         ] {
             assert!(
                 reaches(&functions, symbol),
@@ -466,11 +451,11 @@ fn fields_complete_adapter_compiles_for_wasm_arm_and_big_endian() {
         if endian == "big" {
             assert!(load128.contains("@llvm.bswap.i128"));
         }
-        let cmplt = functions["Prim.Wide.simd-u8x16-cmplt.llvm"];
+        let cmplt = functions["prim/wide.simd-u8x16-cmplt.llvm"];
         assert!(cmplt.contains("icmp ult <16 x i8>") && !cmplt.contains("store "));
-        let cmpeq = functions["Prim.Wide.simd-u8x16-cmpeq.llvm"];
+        let cmpeq = functions["prim/wide.simd-u8x16-cmpeq.llvm"];
         assert!(cmpeq.contains("icmp eq <16 x i8>") && !cmpeq.contains("store "));
-        let movemask = functions["Prim.Wide.simd-u8x16-movemask.llvm"];
+        let movemask = functions["prim/wide.simd-u8x16-movemask.llvm"];
         assert!(movemask.contains("bitcast <16 x i1>") && !movemask.contains("store "));
         let output = std::process::Command::new(
             std::env::var("CINCH_CLANG").unwrap_or_else(|_| "clang".into()),

@@ -101,7 +101,7 @@ fn sha512_checkpoint_errors_match_independent_variant_and_size_checks() {
 /// Retained states, mutable inputs, digest outputs and error messages remain isolated and exact.
 #[test]
 fn sha512_state_buffers_and_retained_branches_are_independent() {
-    run("aliases 7 && aliases 4 && aliases 5 && sha512-state-error-message InvalidSha512StateIdentifier == \"SHA-512 state identifier is invalid\" && sha512-state-error-message (InvalidSha512StateSize 204 203) == \"SHA-512 state requires 204 bytes; received 203\"");
+    run("aliases 7 && aliases 4 && aliases 5 && sha512/state-error-message InvalidSha512StateIdentifier == \"SHA-512 state identifier is invalid\" && sha512/state-error-message (InvalidSha512StateSize 204 203) == \"SHA-512 state requires 204 bytes; received 203\"");
 }
 
 /// Explicit and generic writes and bounded copies retain advanced source handles and reject zero chunks.

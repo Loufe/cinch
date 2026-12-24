@@ -82,9 +82,9 @@ fn lit(s: &str) -> String {
 
 fn suite_ctor(name: &str) -> &'static str {
     match name {
-        "TLS_AES_128_GCM_SHA256" => "TlsAes128GcmSha256",
-        "TLS_AES_256_GCM_SHA384" => "TlsAes256GcmSha384",
-        "TLS_CHACHA20_POLY1305_SHA256" => "TlsChacha20Poly1305Sha256",
+        "TLS_AES_128_GCM_SHA256" => "Aes128GcmSha256",
+        "TLS_AES_256_GCM_SHA384" => "Aes256GcmSha384",
+        "TLS_CHACHA20_POLY1305_SHA256" => "Chacha20Poly1305Sha256",
         other => panic!("unknown suite: {other}"),
     }
 }

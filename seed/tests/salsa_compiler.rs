@@ -47,7 +47,7 @@ fn project(tag: &str, main_src: &str) -> PathBuf {
     let compiler_dir = root.join("compiler");
     let prelude_text = root.join("packages/stdlib/Text");
 
-    for m in ["Lex", "Scan", "Parse", "Json", "Builder", "StringBuilder"] {
+    for m in ["Lex", "Scan", "Parse", "Json", "Builder", "Builder"] {
         let src = prelude_text.join(format!("{m}.cinch"));
         if src.exists() {
             std::fs::copy(&src, dir.join(format!("Text.{m}.cinch")))

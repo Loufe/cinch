@@ -6,15 +6,15 @@
 
 import algebra/semigroup (Semigroup, (<>))
 import data/bool
-import data/int
+import data/int hiding (rem)
 import data/bytes
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/sql
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/sql (Value, SqlNull, SqlBool, SqlInt, SqlFloat, SqlString, SqlBytes, SqlTimestamp)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 import function/combinators (($), (|>))
 import relation/eq (Eq, (==), (/=))
@@ -26,7 +26,7 @@ export JoinNull, JoinNull3, JoinNull4, NullValue
 export PlaceholderStyle (..)
 export IdentQuoteStyle (..)
 export quote-ident, format-placeholder
-export SqlDialect, dialect-name, dialect-placeholder-style, dialect-quote-style
+export Dialect, name, placeholder-style, quote-style
 export SupportsReturning, supports-returning-tag
 export SupportsOnConflict, supports-on-conflict-tag
 export SupportsOnDuplicateKey, supports-on-duplicate-key-tag
@@ -45,12 +45,12 @@ export NullPolicy, StrictNull, AlwaysNullable, TotalNotNull
 export DynamicValue
 export DynNull, DynBool, DynI16, DynI32, DynI64, DynI128
 export DynU8, DynU16, DynU32, DynU64, DynU128
-export DynF32, DynF64, DynDecimal, DynText, DynBytes, DynUuid, DynTimestamp
-export DynArray, DynCustom
+export DynF32, DynF64, Decimal, Text, Bytes, Uuid, Timestamp
+export DynArray, Custom
 export from-sql-value, is-dyn-null, dyn-type-label
 export OpFixity, PrefixOp, InfixOp, PostfixOp
 export SortDir, Asc, Desc
-export NullsOrder, NullsDefault, NullsFirst, NullsLast
+export NullsOrder, Default, First, Last
 export OrderItem (..), asc, desc, asc-nulls-last, desc-nulls-last
 export FrameBound, UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing
 export WindowSpec (..), empty-window, partition-by, order-window-by, rows-between
@@ -154,10 +154,10 @@ instance Eq IdentQuoteStyle
 -- | Escape occurrences of byte `quote-byte` inside `src` by doubling it.
 escape-quote-loop: Bytes -> U8 -> I64 -> Nat -> List U8 -> List U8
 escape-quote-loop src quote-byte idx rem acc =
-  if rem == 0 || idx < 0 || idx >= bytes-len-i64 src then reverse acc
+  if rem == 0 || idx < 0 || idx >= len-i64 src then reverse acc
   else
     let
-      b = bytes-get-u8-at src idx
+      b = get-u8-at src idx
       next-acc = if b == quote-byte then quote-byte : quote-byte : acc else b : acc
     in escape-quote-loop src quote-byte (wrapping-add-i64 idx 1) (rem - 1) next-acc
 
@@ -167,8 +167,8 @@ write-u8-list: Bytes -> I64 -> List U8 -> Unit
 write-u8-list dst idx xs = case xs of
   Nil -> ()
   Cons b rest ->
-    if 0 <= idx && idx < bytes-len-i64 dst then
-      let _ = bytes-set-u8-at dst idx b in
+    if 0 <= idx && idx < len-i64 dst then
+      let _ = set-u8-at dst idx b in
       write-u8-list dst (wrapping-add-i64 idx 1) rest
     else ()
 
@@ -183,11 +183,11 @@ quote-ident: IdentQuoteStyle -> String -> String
 quote-ident style ident =
   let
     qb = (case style of { DoubleQuoteIdent -> 34; BacktickQuoteIdent -> 96 }: U8)
-    raw = string-to-bytes ident
-    framed = (qb : escape-quote-loop raw qb 0 (bytes-len raw) Nil) <> [qb]
-    out = bytes-new (list-nat-len framed)
+    raw = to-bytes ident
+    framed = (qb : escape-quote-loop raw qb 0 (len raw) Nil) <> [qb]
+    out = new (list-nat-len framed)
     _ = write-u8-list out 0 framed
-  in case string-from-bytes out of
+  in case from-bytes out of
     Some s -> s
     None -> ident
 
@@ -199,13 +199,13 @@ format-placeholder style idx1 = case style of
   ColonNamed -> ":p" <> show idx1
 
 -- | Core dialect metadata implemented by `Postgres`, `MySql`, `MariaDb`, `Sqlite`, etc.
-signature SqlDialect d
+signature Dialect d
   -- | Canonical engine identifier (`"postgres"`, `"mysql"`, `"sqlite"`).
-  dialect-name: d -> String
+  name: d -> String
   -- | Parameter placeholder rendering convention.
-  dialect-placeholder-style: d -> PlaceholderStyle
+  placeholder-style: d -> PlaceholderStyle
   -- | Identifier quoting convention.
-  dialect-quote-style: d -> IdentQuoteStyle
+  quote-style: d -> IdentQuoteStyle
 
 -- | Witness that dialect `d` supports `INSERT/UPDATE/DELETE ... RETURNING` (PostgreSQL, MariaDB 10.5+, SQLite 3.35+).
 signature SupportsReturning d
@@ -374,30 +374,30 @@ data DynamicValue
   -- | IEEE-754 64-bit float (`DOUBLE PRECISION` / `float8`).
   | DynF64 F64
   -- | Arbitrary-precision exact decimal (`unscaled * 10^exponent` over bignum `Int`).
-  | DynDecimal Int Int
+  | Decimal Int Int
   -- | Validated UTF-8 text (`TEXT` / `VARCHAR` / `JSON`).
-  | DynText String
+  | Text String
   -- | Raw binary payload (`BYTEA` / `BLOB` / `VARBINARY`).
-  | DynBytes Bytes
+  | Bytes Bytes
   -- | 128-bit RFC 9562 UUID stored as `(hi_u64, lo_u64)` in network order.
-  | DynUuid U64 U64
+  | Uuid U64 U64
   -- | Unix epoch nanosecond or microsecond timestamp.
-  | DynTimestamp I64
+  | Timestamp I64
   -- | Homogeneous or heterogeneous SQL array / multiset.
   | DynArray (List DynamicValue)
   -- | Extension, domain, range, or spatial wire payload (`schema`, `typname`, `wire_bytes`).
-  | DynCustom String String Bytes
+  | Custom String String Bytes
 
 -- | Lift a legacy `SqlValue` losslessly into `DynamicValue`.
-from-sql-value: SqlValue -> DynamicValue
+from-sql-value: Value -> DynamicValue
 from-sql-value v = case v of
   SqlNull -> DynNull
   SqlBool b -> DynBool b
   SqlInt n -> DynI64 n
   SqlFloat f -> DynF64 f
-  SqlString s -> DynText s
-  SqlBytes bs -> DynBytes bs
-  SqlTimestamp ts -> DynTimestamp ts
+  SqlString s -> Text s
+  SqlBytes bs -> Bytes bs
+  SqlTimestamp ts -> Timestamp ts
 
 -- | Report whether a `DynamicValue` is `DynNull`.
 is-dyn-null: DynamicValue -> Bool
@@ -421,13 +421,13 @@ dyn-type-label v = case v of
   DynU128 _ -> "UINT16"
   DynF32 _ -> "FLOAT4"
   DynF64 _ -> "FLOAT8"
-  DynDecimal _ _ -> "NUMERIC"
-  DynText _ -> "TEXT"
-  DynBytes _ -> "BYTEA"
-  DynUuid _ _ -> "UUID"
-  DynTimestamp _ -> "TIMESTAMPTZ"
+  Decimal _ _ -> "NUMERIC"
+  Text _ -> "TEXT"
+  Bytes _ -> "BYTEA"
+  Uuid _ _ -> "UUID"
+  Timestamp _ -> "TIMESTAMPTZ"
   DynArray _ -> "ARRAY"
-  DynCustom sch nm _ -> if sch == "" then nm else sch <> "." <> nm
+  Custom sch nm _ -> if sch == "" then nm else sch <> "." <> nm
 
 -- =========================================================================
 -- 4. Declarative Extension Function, Operator, Aggregate & Table-Fn DSL
@@ -452,11 +452,11 @@ data SortDir
 -- | Null placement modifier in `ORDER BY`.
 data NullsOrder
   -- | Engine default null ordering.
-  | NullsDefault
+  | Default
   -- | `NULLS FIRST`.
-  | NullsFirst
+  | First
   -- | `NULLS LAST`.
-  | NullsLast
+  | Last
 
 -- | Untyped ordering item record used inside `ORDER BY`, aggregates, and window frames.
 data OrderItem = {
@@ -533,19 +533,19 @@ coalesce2 e1 e2 = Expr { node = CoalesceNode [e1.node, e2.node] }
 
 -- | Build an ascending `ORDER BY` item from any typed `Expr`.
 asc: forall d s (n: Nullity) a. Expr d s n a -> OrderItem
-asc e = OrderItem { expr = e.node, dir = Asc, nulls = NullsDefault }
+asc e = OrderItem { expr = e.node, dir = Asc, nulls = Default }
 
 -- | Build a descending `ORDER BY` item from any typed `Expr`.
 desc: forall d s (n: Nullity) a. Expr d s n a -> OrderItem
-desc e = OrderItem { expr = e.node, dir = Desc, nulls = NullsDefault }
+desc e = OrderItem { expr = e.node, dir = Desc, nulls = Default }
 
 -- | Build an ascending `NULLS LAST` `ORDER BY` item.
 asc-nulls-last: forall d s (n: Nullity) a. Expr d s n a -> OrderItem
-asc-nulls-last e = OrderItem { expr = e.node, dir = Asc, nulls = NullsLast }
+asc-nulls-last e = OrderItem { expr = e.node, dir = Asc, nulls = Last }
 
 -- | Build a descending `NULLS LAST` `ORDER BY` item.
 desc-nulls-last: forall d s (n: Nullity) a. Expr d s n a -> OrderItem
-desc-nulls-last e = OrderItem { expr = e.node, dir = Desc, nulls = NullsLast }
+desc-nulls-last e = OrderItem { expr = e.node, dir = Desc, nulls = Last }
 
 -- | Empty window specification (`OVER ()`).
 empty-window: WindowSpec

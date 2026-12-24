@@ -9,22 +9,25 @@
 --   cinch pkg licenses [--project DIR] [--json] [--check] [--allow "..."] [--deny "..."]
 --   cinch pkg sbom [--project DIR] [--format spdx|cyclonedx] [-o PATH]
 
+import data/path as path
+import data/bytes as bytes
+import data/bool as bool
 import algebra/semigroup ((<>))
 import cinch/pkg/install (PkgFlags, parse-pkg-flags, run-pkg-add, run-pkg-install, run-pkg-publish)
 import cinch/pkg/licenses (run-licenses-cli, run-sbom-cli)
 import cinch/pkg/lock (LockEntry, VerifyReport, read-lock-entries, verify-lock, verify-lock-slsa)
 import cinch/pkg/manifest (format-pkg-info, parse-package-manifest, target-facts-of)
-import data/bytes (bytes-len)
+import data/bytes (len)
 import data/list (List, reverse)
 import data/machine (wrapping-add-i64, wrapping-sub-i64)
-import data/nat (nat-to-i64, saturating-sub)
+import data/nat (to-i64, saturating-sub)
 import data/option (Option, None, Some)
-import data/path (path-dirname, path-from-string, path-join, path-to-string)
-import data/string (string-from-bytes, string-join, string-to-bytes)
-import effect/env (env-lookup)
-import effect/fs (fs-read)
-import effect/process (command, process-run)
-import prim/sys (sys-write)
+import data/path (dirname, from-string, to-string)
+import data/string (from-bytes, join, to-bytes)
+import effect/env as env
+import effect/fs (read)
+import effect/process (command, run)
+import prim/sys (write)
 import text/scan (string-contains, string-strip)
 import text/show (nat-to-string)
 
@@ -42,21 +45,21 @@ pkg-usage =
   <> "  cinch pkg sbom [--project DIR] [--format spdx|cyclonedx] [-o PATH]\n"
 
 write-stdout: String -> [IO] Unit
-write-stdout s = case ioWrite (string-to-bytes s) of _ -> ()
+write-stdout s = case ioWrite (to-bytes s) of _ -> ()
 
 #[diverges]
 write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
 write-fd-loop fd buf i =
-  let len = nat-to-i64 (bytes-len buf) in
+  let len = to-i64 (bytes/len buf) in
   case i < len of
     False -> ()
-    True -> case sys-write fd buf i (wrapping-sub-i64 len i) of
+    True -> case write fd buf i (wrapping-sub-i64 len i) of
       Err _ -> ()
       Ok 0 -> ()
       Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
 
 write-stderr: String -> [IO] Unit
-write-stderr s = write-fd-loop 2 (string-to-bytes s) 0
+write-stderr s = write-fd-loop 2 (to-bytes s) 0
 
 fail-pkg: String -> [IO] Int
 fail-pkg msg = do
@@ -72,38 +75,38 @@ ancestor-stdlib-paths: String -> Nat -> List String -> List String
 ancestor-stdlib-paths dir depth acc =
   if depth == 0 then reverse acc
   else
-    let c1 = path-to-string (path-join (path-from-string dir) (path-from-string "packages/stdlib/package.toml"))
-        c2 = path-to-string (path-join (path-from-string dir) (path-from-string "package.toml"))
+    let c1 = to-string (path/join (from-string dir) (from-string "packages/stdlib/package.toml"))
+        c2 = to-string (path/join (from-string dir) (from-string "package.toml"))
         next-acc = c2 : c1 : acc
     in if dir == "." || dir == "/" || dir == "" then reverse next-acc
        else
-         let up = path-dirname (path-from-string dir) in
+         let up = dirname (from-string dir) in
          if up == dir then reverse next-acc
          else ancestor-stdlib-paths up (saturating-sub depth 1) next-acc
 
 find-first-readable: List String -> [IO] Option String
 find-first-readable xs = case xs of
   [] -> None
-  p : rest -> case fs-read (path-from-string p) of
-    Ok bs -> case string-from-bytes bs of
+  p : rest -> case read (from-string p) of
+    Ok bs -> case from-bytes bs of
       Some txt -> Some txt
       None -> find-first-readable rest
     Err _ -> find-first-readable rest
 
 exe-stdlib-candidates: [IO] List String
 exe-stdlib-candidates =
-  case process-run (command (path-from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
-    Ok (0, bs) -> case string-from-bytes bs of
+  case run (command (from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
+    Ok (0, bs) -> case from-bytes bs of
       Some raw ->
         let exe = string-strip raw in
-        if exe == "" then [] else ancestor-stdlib-paths (path-dirname (path-from-string exe)) 8 []
+        if exe == "" then [] else ancestor-stdlib-paths (dirname (from-string exe)) 8 []
       None -> []
     _ -> []
 
 load-stdlib-manifest: [IO] Result String String
 load-stdlib-manifest = do
-  e-base <- env-lookup "CINCH_BASE"
-  e-std <- env-lookup "CINCH_STDLIB"
+  e-base <- env/lookup "CINCH_BASE"
+  e-std <- env/lookup "CINCH_STDLIB"
   exe-cands <- exe-stdlib-candidates
   let from-base = case e-base of Ok (Some b) | b /= "" -> [b <> "/package.toml"]; _ -> []
       from-std = case e-std of Ok (Some s) | s /= "" -> [s <> "/package.toml"]; _ -> []
@@ -128,22 +131,22 @@ read-pkg-manifest-for-info project name =
           Err _ -> None
     case locked-opt of
       Some e ->
-        let mp = path-to-string (path-join (path-from-string project) (path-from-string (e.le-source-dir <> "/package.toml"))) in
-        case fs-read (path-from-string mp) of
-          Ok bs -> case string-from-bytes bs of Some t -> Ok t; None -> Err ("invalid UTF-8 in `" <> mp <> "`")
+        let mp = to-string (path/join (from-string project) (from-string (e.le-source-dir <> "/package.toml"))) in
+        case read (from-string mp) of
+          Ok bs -> case from-bytes bs of Some t -> Ok t; None -> Err ("invalid UTF-8 in `" <> mp <> "`")
           Err _ -> Err ("cannot read `" <> mp <> "`")
       None ->
-        let root-mp = path-to-string (path-join (path-from-string project) (path-from-string "package.toml")) in
-        case fs-read (path-from-string root-mp) of
-          Ok bs -> case string-from-bytes bs of
+        let root-mp = to-string (path/join (from-string project) (from-string "package.toml")) in
+        case read (from-string root-mp) of
+          Ok bs -> case from-bytes bs of
             Some t -> case parse-package-manifest t of
               Ok mf | mf.pkg-name == name -> Ok t
               _ ->
-                if not (string-contains "/" name) then Err (name <> ": a package name is namespace/name")
+                if bool/not (string-contains "/" name) then Err (name <> ": a package name is namespace/name")
                 else Err (name <> " is not installed in this project")
             None -> Err ("invalid UTF-8 in `" <> root-mp <> "`")
           Err _ ->
-            if not (string-contains "/" name) then Err (name <> ": a package name is namespace/name")
+            if bool/not (string-contains "/" name) then Err (name <> ": a package name is namespace/name")
             else Err (name <> " is not installed in this project")
 
 run-info: List String -> [IO] Int
@@ -171,7 +174,7 @@ format-verify-report rep =
   let hdr = "verified " <> nat-to-string rep.vr-packages <> " package(s)\n"
       lvls = case rep.vr-levels of
         [] -> ""
-        xs -> string-join (prefix-prov xs) "\n" <> "\n"
+        xs -> join (prefix-prov xs) "\n" <> "\n"
   in hdr <> lvls
 
 prefix-prov: List String -> List String

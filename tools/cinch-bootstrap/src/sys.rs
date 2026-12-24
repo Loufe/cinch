@@ -93,7 +93,11 @@ pub fn wait_child_measured(child: Child, started: Instant) -> io::Result<ProcUsa
     let wall_ms = started.elapsed().as_millis() as u64;
     let exit_status = ExitStatus::from_raw(status);
     Ok(ProcUsage {
-        exit_code: exit_status.code().unwrap_or(1),
+        // An ordinary refusal (1) is expected by some bootstrap probes.
+        // A compiler terminated by a signal must never satisfy those probes.
+        exit_code: exit_status.code().unwrap_or_else(|| {
+            exit_status.signal().map_or(1, |signal| 128 + signal)
+        }),
         wall_ms,
         user_cpu_ms: timeval_ms(usage.ru_utime),
         sys_cpu_ms: timeval_ms(usage.ru_stime),
@@ -573,4 +577,13 @@ fn walk_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 /// Check if string is exact lowercase hex of length `len`.
 pub fn is_hex_len(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+#[test]
+fn measured_signal_is_distinct_from_a_compiler_refusal() {
+    let signaled = run_command_measured(Command::new("sh").args(["-c", "kill -TERM $$"])).unwrap();
+    assert_eq!(signaled.exit_code, 143);
+    let refused = run_command_measured(Command::new("sh").args(["-c", "exit 1"])).unwrap();
+    assert_eq!(refused.exit_code, 1);
 }

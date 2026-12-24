@@ -2,23 +2,24 @@
 -- API key: 2 | Valid versions: 1-10 | Flexible versions: 6+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (KafkaString, mk-kafka-string, KafkaArray, empty-kafka-array)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-i16-be, put-i32-be, put-i64-be, run-put-with, get-i16-be, get-i32-be,
+  get-i64-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
 export ListOffsetsPartitionResponse (..), default-list-offsets-partition-response, put-list-offsets-partition-response, get-list-offsets-partition-response, ListOffsetsTopicResponse (..), default-list-offsets-topic-response
-export put-list-offsets-topic-response, get-list-offsets-topic-response, ListOffsetsResponse (..), default-list-offsets-response, put-list-offsets-response, get-list-offsets-response
-export encode-list-offsets-response, decode-list-offsets-response, list-offsets-response-meta, list-offsets-response-min-version, list-offsets-response-max-version
+export put-list-offsets-topic-response, get-list-offsets-topic-response, ListOffsetsResponse (..), default, put, get
+export encode, decode, list-offsets-response-meta, min-version, max-version
 
 data ListOffsetsPartitionResponse = {
   partition-index: I32,
@@ -40,7 +41,7 @@ put-list-offsets-partition-response ver bb0 msg =
   let bb5 = if ge-i16 ver 4 then put-i32-be bb4 msg.leader-epoch else bb4 in
   if ge-i16 ver 6 then put-empty-tagged-fields bb5 else bb5
 
-get-list-offsets-partition-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (ListOffsetsPartitionResponse, I64)
+get-list-offsets-partition-response: I16 -> Bytes -> I64 -> I64 -> Result Error (ListOffsetsPartitionResponse, I64)
 get-list-offsets-partition-response ver buf p0 end =
   case get-i32-be buf p0 end of
     Err e -> Err e
@@ -76,7 +77,7 @@ put-list-offsets-topic-response ver bb0 msg =
   let bb2 = (put-versioned-array ver 6 (put-list-offsets-partition-response ver)) bb1 msg.partitions in
   if ge-i16 ver 6 then put-empty-tagged-fields bb2 else bb2
 
-get-list-offsets-topic-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (ListOffsetsTopicResponse, I64)
+get-list-offsets-topic-response: I16 -> Bytes -> I64 -> I64 -> Result Error (ListOffsetsTopicResponse, I64)
 get-list-offsets-topic-response ver buf p0 end =
   case get-versioned-string ver 6 buf p0 end of
     Err e -> Err e
@@ -94,17 +95,17 @@ data ListOffsetsResponse = {
   topics: KafkaArray ListOffsetsTopicResponse,
 
 }
-default-list-offsets-response: ListOffsetsResponse
-default-list-offsets-response = ListOffsetsResponse { throttle-time-ms = 0, topics = empty-kafka-array }
+default: ListOffsetsResponse
+default = ListOffsetsResponse { throttle-time-ms = 0, topics = empty-kafka-array }
 
-put-list-offsets-response: I16 -> BytesBuilder %1 -> ListOffsetsResponse -> BytesBuilder
-put-list-offsets-response ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> ListOffsetsResponse -> BytesBuilder
+put ver bb0 msg =
   let bb1 = if ge-i16 ver 2 then put-i32-be bb0 msg.throttle-time-ms else bb0 in
   let bb2 = (put-versioned-array ver 6 (put-list-offsets-topic-response ver)) bb1 msg.topics in
   if ge-i16 ver 6 then put-empty-tagged-fields bb2 else bb2
 
-get-list-offsets-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (ListOffsetsResponse, I64)
-get-list-offsets-response ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (ListOffsetsResponse, I64)
+get ver buf p0 end =
   case (if ge-i16 ver 2 then get-i32-be buf p0 end else Ok (0, p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -116,32 +117,32 @@ get-list-offsets-response ver buf p0 end =
             Ok p-tags ->
               Ok (ListOffsetsResponse { throttle-time-ms = v0, topics = v1 }, p-tags)
 
-list-offsets-response-min-version: I16
-list-offsets-response-min-version = 1
+min-version: I16
+min-version = 1
 
-list-offsets-response-max-version: I16
-list-offsets-response-max-version = 10
+max-version: I16
+max-version = 10
 
-list-offsets-response-meta: MessageMeta
-list-offsets-response-meta = MessageMeta { api-key = 2, min-version = 1, max-version = 10, flexible-version = Some 6 }
+list-offsets-response-meta: Meta
+list-offsets-response-meta = Meta { api-key = 2, min-version = 1, max-version = 10, flexible-version = Some 6 }
 
-encode-list-offsets-response: I16 -> ListOffsetsResponse -> Result WireError Bytes
-encode-list-offsets-response ver msg =
+encode: I16 -> ListOffsetsResponse -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 1 && le-i16 ver 10 then
-    Ok (run-wire-put-with (put-list-offsets-response ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "ListOffsetsResponse" ver)
+    Err (UnsupportedVersion "ListOffsetsResponse" ver)
 
-decode-list-offsets-response: I16 -> Bytes -> Result WireError ListOffsetsResponse
-decode-list-offsets-response ver buf =
+decode: I16 -> Bytes -> Result Error ListOffsetsResponse
+decode ver buf =
   if ge-i16 ver 1 && le-i16 ver 10 then
-    run-wire-get (get-list-offsets-response ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "ListOffsetsResponse" ver)
+    Err (UnsupportedVersion "ListOffsetsResponse" ver)
 
-instance KafkaMessage_ListOffsetsResponse: KafkaMessage ListOffsetsResponse
+instance KafkaMessage_ListOffsetsResponse: Message ListOffsetsResponse
   message-meta _ = list-offsets-response-meta
 
 instance WireCodec_ListOffsetsResponse: WireCodec ListOffsetsResponse
-  wire-encode ver msg = encode-list-offsets-response ver msg
-  wire-decode ver buf = decode-list-offsets-response ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

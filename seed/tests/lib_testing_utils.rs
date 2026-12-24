@@ -167,7 +167,7 @@ fn fs_test_matches_reference_vectors() {
         let mod_time = spec["mod_time"].as_i64().unwrap();
         let is_dir = if spec["is_dir"].as_bool().unwrap() { "True" } else { "False" };
         files_list = format!(
-            "(Cons ({}, MapFile (string-to-bytes {}) {} {} {}) {})",
+            "(Cons ({}, fs/MapFile (string/to-bytes {}) {} {} {}) {})",
             cinch_str(path), cinch_str(data), mode, mod_time, is_dir, files_list
         );
     }
@@ -178,7 +178,7 @@ fn fs_test_matches_reference_vectors() {
     for tc in fs_v["valid_path"].as_array().unwrap() {
         let p = tc["path"].as_str().unwrap();
         let valid = if tc["valid"].as_bool().unwrap() { "True" } else { "False" };
-        checks.push(format!("(fs-valid-path {} == {})", cinch_str(p), valid));
+        checks.push(format!("(fs/valid-path {} == {})", cinch_str(p), valid));
     }
 
     // 2. ReadFile vectors (11 cases)

@@ -1,69 +1,81 @@
 
-import crypto/tls
-import crypto/x509
+import crypto/tls as tls
+import net/http/client as client
+import data/mutable/var as var
+import data/bytes as bytes
+import data/string as string
+import crypto/tls (
+  load-x509-key-pair, config-with-server-name, config-with-roots, config-with-certificate,
+  config-with-alpn, config-with-now, state-server-name)
+import crypto/x509 (cert-pool-new, cert-pool-append-pem)
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/list
 import data/machine
-import data/mutable/var
-import data/nat
-import data/option
-import data/result
-import data/string
-import engine/reactor/darwin
+import data/mutable/var (Var, read, write)
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import engine/reactor/darwin (tcp-listen-reuseport, tcp-accept-nonblock, close-fd, recv-dma, send-dma)
 import engine/types
-import net/http/client
+import net/http/client (
+  err-ssrf-blocked, err-redirect-downgrade, IpAddr, ip-is-v6, parse-resolved-addrs, tls-stats,
+  fetch-url, fetch-url-coop, config-with-ssrf, config-with-alpn-h2, Response)
 import net/http/client/policy
-import net/tls/fast
+import net/tls/fast (
+  record-ok, Conn, fast-conn-destroy, fast-conn-is-valid, fast-conn-seal-in-place,
+  fast-conn-open-in-place, Handshake, fast-server-new, fast-server-feed,
+  fast-server-handshake-complete, fast-server-state, fast-server-handoff)
 import prim/atomic
 
 data TlsSlotState
   | SlotIdle: TlsSlotState
-  | SlotHs: Fd -> TlsFastHandshake -> TlsSlotState
-  | SlotEst: Fd -> TlsFastConn -> String -> U32 -> U32 -> TlsSlotState
+  | SlotHs: Fd -> Handshake -> TlsSlotState
+  | SlotEst: Fd -> Conn -> String -> U32 -> U32 -> TlsSlotState
 
 make-entropy: U8 -> Bytes
 make-entropy seed =
-  let b = bytes-new 64 in
+  let b = new 64 in
   let _ = fill-ent b 0 64 seed in
   b
 
 fill-ent: Bytes -> Nat -> Nat -> U8 -> Unit
 fill-ent b i n seed =
   if i >= n then ()
-  else if i < bytes-len b then
-    let _ = bytes-set-u8 b i (wrapping-add-u8 (wrapping-i64-to-u8 (nat-to-i64 i)) seed) in
+  else if i < bytes/len b then
+    let _ = set-u8 b i (wrapping-add-u8 (wrapping-i64-to-u8 (to-i64 i)) seed) in
     fill-ent b (i + 1) n seed
   else ()
 
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then do
-    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+  else if i < bytes/len src then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
     copy-bytes-to-dma src (i + 1) dst n
   else ()
 
 copy-str-to-dma: String -> I64 -> [MVar] U32
 copy-str-to-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = bytes/len b
   _ <- copy-bytes-to-dma b 0 dst n
-  wrapping-i64-to-u32 (bytes-len-i64 b)
+  wrapping-i64-to-u32 (len-i64 b)
 
 dma-to-bytes: I64 -> U32 -> [MVar] Bytes
 dma-to-bytes src len = do
   let n = u32-to-nat len
-  let b = bytes-new n
+  let b = new n
   _ <- copy-dma-loop src b 0 n
   b
 
 copy-dma-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-loop src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    v <- raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i))
-    let _ = bytes-set-u8 dst i v
+  else if i < bytes/len dst then do
+    v <- raw-load-u8 (wrapping-add-i64 src (to-i64 i))
+    let _ = set-u8 dst i v
     copy-dma-loop src dst (i + 1) n
   else ()
 
@@ -99,7 +111,7 @@ send-all-nb: Fd -> I64 -> U32 -> U32 -> [IO, MVar] Unit
 send-all-nb fd addr off len =
   if ge-u32 off len then ()
   else do
-    nw <- darwin-send-dma fd (wrapping-add-i64 addr (u32-to-i64 off)) (wrapping-sub-u32 len off)
+    nw <- send-dma fd (wrapping-add-i64 addr (u32-to-i64 off)) (wrapping-sub-u32 len off)
     if gt-i32 nw 0 then send-all-nb fd addr (wrapping-add-u32 off (wrapping-i32-to-u32 nw)) len
       else ()
 
@@ -110,7 +122,7 @@ data SrvDecRes = {
   sdr-pad: U32,
 
 }
-srv-decrypt-loop: TlsFastConn -> I64 -> I64 -> U32 -> U32 -> [MVar] SrvDecRes
+srv-decrypt-loop: Conn -> I64 -> I64 -> U32 -> U32 -> [MVar] SrvDecRes
 srv-decrypt-loop fast rx-wire rx-plain wlen plen =
   if lt-u32 wlen 5 then SrvDecRes wlen plen False 0
   else do
@@ -121,21 +133,21 @@ srv-decrypt-loop fast rx-wire rx-plain wlen plen =
     case lt-u32 wlen tot of
       True -> SrvDecRes wlen plen False 0
       False -> do
-        rec <- tls-fast-conn-open-in-place fast rx-wire tot
+        rec <- fast-conn-open-in-place fast rx-wire tot
         let rem = wrapping-sub-u32 wlen tot
-        if not (tls-fast-record-ok rec) then SrvDecRes 0 plen True 0
-          else if eq-u8 rec.rec-inner-type 21 then SrvDecRes 0 plen True 0
+        if not (record-ok rec) then SrvDecRes 0 plen True 0
+          else if eq-u8 rec.inner-type 21 then SrvDecRes 0 plen True 0
           else do
-            let pay-len = if eq-u8 rec.rec-inner-type 23 then rec.rec-payload-len else 0
-            _ <- copy-dma-raw (wrapping-add-i64 rx-plain (u32-to-i64 plen)) rec.rec-addr pay-len
+            let pay-len = if eq-u8 rec.inner-type 23 then rec.payload-len else 0
+            _ <- copy-dma-raw (wrapping-add-i64 rx-plain (u32-to-i64 plen)) rec.addr pay-len
             _ <- if gt-u32 rem 0 then shift-left rx-wire 0 tot rem else ()
             srv-decrypt-loop fast rx-wire rx-plain rem (wrapping-add-u32 plen pay-len)
 
 bytes-contains-str: Bytes -> String -> Bool
 bytes-contains-str hay needle-s =
-  let nb = string-to-bytes needle-s in
-  let hlen = bytes-len hay in
-  let nlen = bytes-len nb in
+  let nb = to-bytes needle-s in
+  let hlen = bytes/len hay in
+  let nlen = bytes/len nb in
   if nlen == 0 then True
   else if hlen < nlen then False
   else bytes-find-loop hay nb 0 (hlen - nlen) nlen
@@ -149,79 +161,79 @@ bytes-find-loop hay nb pos lim nlen =
 bytes-match-at: Bytes -> Bytes -> Nat -> Nat -> Nat -> Bool
 bytes-match-at hay nb pos i nlen =
   if i >= nlen then True
-  else if pos + i < bytes-len hay && i < bytes-len nb then
-    if ne-u8 (bytes-get-u8 hay (pos + i)) (bytes-get-u8 nb i) then False
+  else if pos + i < bytes/len hay && i < bytes/len nb then
+    if ne-u8 (get-u8 hay (pos + i)) (get-u8 nb i) then False
     else bytes-match-at hay nb pos (i + 1) nlen
   else False
 
 bytes-to-str: Bytes -> String
-bytes-to-str b = case string-from-bytes b of Some s -> s; None -> ""
+bytes-to-str b = case from-bytes b of Some s -> s; None -> ""
 
 str-eq: String -> String -> Bool
-str-eq a b = eq-i64 (string-compare a b) 0
+str-eq a b = eq-i64 (string/compare a b) 0
 
 -- Tick a single TLS connection slot (allows 2 concurrent open TLS sessions for SNI isolation test!)
 tick-slot: forall r.
-     Fd -> TlsConfig -> I64 -> Var r TlsSlotState -> Var r U32
+     Fd -> tls/Config -> I64 -> Var r TlsSlotState -> Var r U32
   -> (String -> Bytes -> [IO, Mut r, MVar] String)
   -> [IO, Mut r, MVar] Unit
 tick-slot lfd srv-cfg buf v-slot v-acc responder = do
   let rx-wire = buf
   let rx-plain = wrapping-add-i64 buf 20480
   let tx-wire = wrapping-add-i64 buf 40960
-  st <- var-read v-slot
+  st <- read v-slot
   case st of
     SlotIdle -> do
-      acc-res <- darwin-tcp-accept-nonblock lfd
+      acc-res <- tcp-accept-nonblock lfd
       case acc-res of
         Err _ -> ()
         Ok cfd -> do
-          prev-acc <- var-read v-acc
+          prev-acc <- read v-acc
           let nacc = wrapping-add-u32 prev-acc 1
-          _ <- var-write v-acc nacc
-          case tls-fast-server-new srv-cfg (make-entropy (wrapping-add-u8 31 (wrapping-u32-to-u8 nacc))) of
+          _ <- write v-acc nacc
+          case fast-server-new srv-cfg (make-entropy (wrapping-add-u8 31 (wrapping-u32-to-u8 nacc))) of
             Err _ -> do
-              _ <- darwin-close-fd cfd
+              _ <- close-fd cfd
               ()
-            Ok hs -> var-write v-slot (SlotHs cfd hs)
+            Ok hs -> write v-slot (SlotHs cfd hs)
     SlotHs cfd hs -> do
-      nr <- darwin-recv-dma cfd rx-wire 16384
+      nr <- recv-dma cfd rx-wire 16384
       case gt-i32 nr 0 of
         True -> do
           chunk <- dma-to-bytes rx-wire (wrapping-i32-to-u32 nr)
-          case tls-fast-server-feed hs chunk of
+          case fast-server-feed hs chunk of
             Err _ -> do
-              _ <- darwin-close-fd cfd
-              var-write v-slot SlotIdle
+              _ <- close-fd cfd
+              write v-slot SlotIdle
             Ok (hs2, wire-out, app-out, _) -> do
-              let wlen = wrapping-i64-to-u32 (bytes-len-i64 wire-out)
+              let wlen = wrapping-i64-to-u32 (len-i64 wire-out)
               _ <- if gt-u32 wlen 0 then send-all-nb cfd (bytes-data wire-out) 0 wlen else ()
-              let _kw = bytes-len wire-out
-              case tls-fast-server-handshake-complete hs2 of
+              let _kw = bytes/len wire-out
+              case fast-server-handshake-complete hs2 of
                 True -> do
-                  fast <- tls-fast-server-handoff hs2
-                  let sni = tls-state-server-name (tls-fast-server-state hs2)
-                  case tls-fast-conn-is-valid fast of
+                  fast <- fast-server-handoff hs2
+                  let sni = state-server-name (fast-server-state hs2)
+                  case fast-conn-is-valid fast of
                     True -> do
-                      let alen = wrapping-i64-to-u32 (bytes-len-i64 app-out)
+                      let alen = wrapping-i64-to-u32 (len-i64 app-out)
                       _ <- if gt-u32 alen 0 then copy-bytes-to-dma app-out 0 rx-plain (u32-to-nat alen) else ()
-                      var-write v-slot (SlotEst cfd fast sni 0 alen)
+                      write v-slot (SlotEst cfd fast sni 0 alen)
                     False -> do
-                      _ <- darwin-close-fd cfd
-                      var-write v-slot SlotIdle
-                False -> var-write v-slot (SlotHs cfd hs2)
+                      _ <- close-fd cfd
+                      write v-slot SlotIdle
+                False -> write v-slot (SlotHs cfd hs2)
         False ->
           if eq-i32 nr 0 then do
-            _ <- darwin-close-fd cfd
-            var-write v-slot SlotIdle
+            _ <- close-fd cfd
+            write v-slot SlotIdle
           else ()
     SlotEst cfd fast sni wlen0 plen0 -> do
-      nr <- darwin-recv-dma cfd (wrapping-add-i64 rx-wire (u32-to-i64 wlen0)) (saturating-sub-u32 20480 wlen0)
+      nr <- recv-dma cfd (wrapping-add-i64 rx-wire (u32-to-i64 wlen0)) (saturating-sub-u32 20480 wlen0)
       case eq-i32 nr 0 of
         True -> do
-          _ <- tls-fast-conn-destroy fast
-          _ <- darwin-close-fd cfd
-          var-write v-slot SlotIdle
+          _ <- fast-conn-destroy fast
+          _ <- close-fd cfd
+          write v-slot SlotIdle
         False -> do
           let wlen1 = if gt-i32 nr 0 then wrapping-add-u32 wlen0 (wrapping-i32-to-u32 nr) else wlen0
           dres <- srv-decrypt-loop fast rx-wire rx-plain wlen1 plen0
@@ -229,9 +241,9 @@ tick-slot lfd srv-cfg buf v-slot v-acc responder = do
           let plen2 = dres.sdr-plen
           case dres.sdr-closed of
             True -> do
-              _ <- tls-fast-conn-destroy fast
-              _ <- darwin-close-fd cfd
-              var-write v-slot SlotIdle
+              _ <- fast-conn-destroy fast
+              _ <- close-fd cfd
+              write v-slot SlotIdle
             False -> do
               hend <- find-hdr-end rx-plain 0 plen2
               case gt-u32 hend 0 of
@@ -239,175 +251,175 @@ tick-slot lfd srv-cfg buf v-slot v-acc responder = do
                   raw-req <- dma-to-bytes rx-plain hend
                   resp-s <- responder sni raw-req
                   rlen <- copy-str-to-dma resp-s (wrapping-add-i64 tx-wire 5)
-                  tw <- tls-fast-conn-seal-in-place fast tx-wire rlen 23
+                  tw <- fast-conn-seal-in-place fast tx-wire rlen 23
                   _ <- if gt-u32 tw 0 then send-all-nb cfd tx-wire 0 tw else ()
                   let rem = saturating-sub-u32 plen2 hend
                   _ <- if gt-u32 rem 0 then shift-left rx-plain 0 hend rem else ()
-                  var-write v-slot (SlotEst cfd fast sni wlen2 rem)
+                  write v-slot (SlotEst cfd fast sni wlen2 rem)
                 False ->
-                  var-write v-slot (SlotEst cfd fast sni wlen2 plen2)
+                  write v-slot (SlotEst cfd fast sni wlen2 plen2)
 
 cleanup-slot: forall r. Var r TlsSlotState -> [IO, Mut r, MVar] Unit
 cleanup-slot v = do
-  st <- var-read v
+  st <- read v
   case st of
     SlotIdle -> ()
     SlotHs fd _ -> do
-      _ <- darwin-close-fd fd
-      var-write v SlotIdle
+      _ <- close-fd fd
+      write v SlotIdle
     SlotEst fd fast _ _ _ -> do
-      _ <- tls-fast-conn-destroy fast
-      _ <- darwin-close-fd fd
-      var-write v SlotIdle
+      _ <- fast-conn-destroy fast
+      _ <- close-fd fd
+      write v SlotIdle
 
-is-err-code: Result U8 ClientResponse -> U8 -> Bool
+is-err-code: Result U8 Response -> U8 -> Bool
 is-err-code r want = case r of
   Err e -> eq-u8 e want
   Ok _ -> False
 
-is-ip-err: Result U8 ClientIpAddr -> U8 -> Bool
+is-ip-err: Result U8 IpAddr -> U8 -> Bool
 is-ip-err r want = case r of
   Err e -> eq-u8 e want
   Ok _ -> False
 
 run-test: forall r. [IO r, IO, Mut r, MVar] Int
 run-test = do
-  let root-pem = string-to-bytes __ED_ROOT__
-  let chain-pem = string-to-bytes __ED_CHAIN__
-  let key-pem = string-to-bytes __ED_KEY__
+  let root-pem = to-bytes __ED_ROOT__
+  let chain-pem = to-bytes __ED_CHAIN__
+  let key-pem = to-bytes __ED_KEY__
   case cert-pool-append-pem cert-pool-new root-pem of
-    (roots, _) -> case tls-load-x509-key-pair chain-pem key-pem of
+    (roots, _) -> case load-x509-key-pair chain-pem key-pem of
       Err _ -> 10
       Ok cert -> do
-        let srv-cfg = tls-config-with-alpn ["http/1.1"] (tls-config-with-certificate cert tls-config-default)
-        let cli-tls = tls-config-with-now __VALID_NOW__ (tls-config-with-roots roots tls-config-default)
+        let srv-cfg = config-with-alpn ["http/1.1"] (config-with-certificate cert tls/config-default)
+        let cli-tls = config-with-now __VALID_NOW__ (config-with-roots roots tls/config-default)
 
         -- =================================================================
         -- Check 1: Default SsrfPolicy blocks IPv4, IPv6, IPv4-mapped IPv6,
         --          localhost, and multi-record DNS with any blocked IP!
         -- =================================================================
-        hc-def-res <- http-client-new (http-client-config-default ())
+        hc-def-res <- client/new (client/config-default ())
         case hc-def-res of
           Err _ -> 11
           Ok hc-def -> do
-            r1 <- http-client-fetch-url hc-def (Some cli-tls) "GET" "https://169.254.169.254/latest/meta-data/" Nil None
-            r2 <- http-client-fetch-url hc-def (Some cli-tls) "GET" "https://127.0.0.1:443/" Nil None
-            r3 <- http-client-fetch-url hc-def (Some cli-tls) "GET" "https://localhost:443/" Nil None
-            r4 <- http-client-fetch-url hc-def (Some cli-tls) "GET" "https://[::1]:443/" Nil None
-            r5 <- http-client-fetch-url hc-def (Some cli-tls) "GET" "https://[fe80::1]:443/" Nil None
-            r6 <- http-client-fetch-url hc-def (Some cli-tls) "GET" "https://[fc00::1]:443/" Nil None
-            r7 <- http-client-fetch-url hc-def (Some cli-tls) "GET" "https://[::ffff:169.254.169.254]:443/" Nil None
-            let b1 = is-err-code r1 client-err-ssrf-blocked
-            let b2 = is-err-code r2 client-err-ssrf-blocked
-            let b3 = is-err-code r3 client-err-ssrf-blocked
-            let b4 = is-err-code r4 client-err-ssrf-blocked
-            let b5 = is-err-code r5 client-err-ssrf-blocked
-            let b6 = is-err-code r6 client-err-ssrf-blocked
-            let b7 = is-err-code r7 client-err-ssrf-blocked
-            let sp-def = ssrf-policy-default ()
+            r1 <- fetch-url hc-def (Some cli-tls) "GET" "https://169.254.169.254/latest/meta-data/" Nil None
+            r2 <- fetch-url hc-def (Some cli-tls) "GET" "https://127.0.0.1:443/" Nil None
+            r3 <- fetch-url hc-def (Some cli-tls) "GET" "https://localhost:443/" Nil None
+            r4 <- fetch-url hc-def (Some cli-tls) "GET" "https://[::1]:443/" Nil None
+            r5 <- fetch-url hc-def (Some cli-tls) "GET" "https://[fe80::1]:443/" Nil None
+            r6 <- fetch-url hc-def (Some cli-tls) "GET" "https://[fc00::1]:443/" Nil None
+            r7 <- fetch-url hc-def (Some cli-tls) "GET" "https://[::ffff:169.254.169.254]:443/" Nil None
+            let b1 = is-err-code r1 err-ssrf-blocked
+            let b2 = is-err-code r2 err-ssrf-blocked
+            let b3 = is-err-code r3 err-ssrf-blocked
+            let b4 = is-err-code r4 err-ssrf-blocked
+            let b5 = is-err-code r5 err-ssrf-blocked
+            let b6 = is-err-code r6 err-ssrf-blocked
+            let b7 = is-err-code r7 err-ssrf-blocked
+            let sp-def = ssrf-default ()
             -- Multi-record DNS: public first, blocked second (IPv4 or IPv6 or IPv4-mapped IPv6) MUST STILL BLOCK!
-            let d1 = is-ip-err (http-client-parse-resolved-addrs sp-def (string-to-bytes "93.184.216.34:443\n169.254.169.254:443\n")) client-err-ssrf-blocked
-            let d2 = is-ip-err (http-client-parse-resolved-addrs sp-def (string-to-bytes "93.184.216.34:443\n[::1]:443\n")) client-err-ssrf-blocked
-            let d3 = is-ip-err (http-client-parse-resolved-addrs sp-def (string-to-bytes "93.184.216.34:443\n[fe80::1]:443\n")) client-err-ssrf-blocked
-            let d4 = is-ip-err (http-client-parse-resolved-addrs sp-def (string-to-bytes "93.184.216.34:443\n[::ffff:127.0.0.1]:443\n")) client-err-ssrf-blocked
+            let d1 = is-ip-err (parse-resolved-addrs sp-def (to-bytes "93.184.216.34:443\n169.254.169.254:443\n")) err-ssrf-blocked
+            let d2 = is-ip-err (parse-resolved-addrs sp-def (to-bytes "93.184.216.34:443\n[::1]:443\n")) err-ssrf-blocked
+            let d3 = is-ip-err (parse-resolved-addrs sp-def (to-bytes "93.184.216.34:443\n[fe80::1]:443\n")) err-ssrf-blocked
+            let d4 = is-ip-err (parse-resolved-addrs sp-def (to-bytes "93.184.216.34:443\n[::ffff:127.0.0.1]:443\n")) err-ssrf-blocked
             -- Clean dual-stack public DNS succeeds (IPv4 preferred when both public; IPv6 when IPv6-only)
-            let d5 = (case http-client-parse-resolved-addrs sp-def (string-to-bytes "93.184.216.34:443\n[2606:2800:220:1:248:1893:25c8:1946]:443\n") of
-              Ok ip -> not (client-ip-is-v6 ip) && eq-u32 ip.cip-v4 (ssrf-ipv4-from-octets 93 184 216 34)
+            let d5 = (case parse-resolved-addrs sp-def (to-bytes "93.184.216.34:443\n[2606:2800:220:1:248:1893:25c8:1946]:443\n") of
+              Ok ip -> not (ip-is-v6 ip) && eq-u32 ip.cip-v4 (ssrf-ipv4-from-octets 93 184 216 34)
               Err _ -> False)
-            let d6 = (case http-client-parse-resolved-addrs sp-def (string-to-bytes "[2606:2800:220:1:248:1893:25c8:1946]:443\n") of
-              Ok ip -> client-ip-is-v6 ip && ne-u64 ip.cip-v6-hi 0
+            let d6 = (case parse-resolved-addrs sp-def (to-bytes "[2606:2800:220:1:248:1893:25c8:1946]:443\n") of
+              Ok ip -> ip-is-v6 ip && ne-u64 ip.cip-v6-hi 0
               Err _ -> False)
-            _ <- http-client-destroy hc-def
+            _ <- client/destroy hc-def
             if not (b1 && b2 && b3 && b4 && b5 && b6 && b7) then 20
               else if not (d1 && d2 && d3 && d4 && d5 && d6) then 21
               else do
                 -- =============================================================
                 -- Checks 2, 3, 4: Live Loopback HTTPS Security Tests
                 -- =============================================================
-                la <- darwin-tcp-listen-reuseport 0 16
+                la <- tcp-listen-reuseport 0 16
                 case la of
                   Err _ -> 12
                   Ok (lfd-a, port-a) -> do
-                    lb <- darwin-tcp-listen-reuseport 0 16
+                    lb <- tcp-listen-reuseport 0 16
                     case lb of
                       Err _ -> do
-                        _ <- darwin-close-fd lfd-a
+                        _ <- close-fd lfd-a
                         13
                       Ok (lfd-b, port-b) -> do
-                        lp <- darwin-tcp-listen-reuseport 0 16
+                        lp <- tcp-listen-reuseport 0 16
                         case lp of
                           Err _ -> do
-                            _ <- darwin-close-fd lfd-a
-                            _ <- darwin-close-fd lfd-b
+                            _ <- close-fd lfd-a
+                            _ <- close-fd lfd-b
                             14
                           Ok (lfd-plain, port-plain) -> do
-                            let ccfg = http-client-config-with-alpn-h2 False
-                                         (http-client-config-with-ssrf (ssrf-policy-allow-loopback ())
-                                           (http-client-config-default ()))
-                            hc-res <- http-client-new ccfg
+                            let ccfg = config-with-alpn-h2 False
+                                         (config-with-ssrf (ssrf-policy-allow-loopback ())
+                                           (client/config-default ()))
+                            hc-res <- client/new ccfg
                             case hc-res of
                               Err _ -> do
-                                _ <- darwin-close-fd lfd-a
-                                _ <- darwin-close-fd lfd-b
-                                _ <- darwin-close-fd lfd-plain
+                                _ <- close-fd lfd-a
+                                _ <- close-fd lfd-b
+                                _ <- close-fd lfd-plain
                                 15
                               Ok hc -> do
                                 buf-a1 <- engine-dma-alloc 65536 4096
                                 buf-a2 <- engine-dma-alloc 65536 4096
                                 buf-b1 <- engine-dma-alloc 65536 4096
-                                v-a1 <- var-new SlotIdle
-                                v-a2 <- var-new SlotIdle
-                                v-b1 <- var-new SlotIdle
-                                v-acc-a <- var-new (0: U32)
-                                v-acc-b <- var-new (0: U32)
-                                v-plain-hit <- var-new False
-                                v-b-leaked <- var-new False
-                                v-b-had-safe <- var-new False
+                                v-a1 <- var/new SlotIdle
+                                v-a2 <- var/new SlotIdle
+                                v-b1 <- var/new SlotIdle
+                                v-acc-a <- var/new (0: U32)
+                                v-acc-b <- var/new (0: U32)
+                                v-plain-hit <- var/new False
+                                v-b-leaked <- var/new False
+                                v-b-had-safe <- var/new False
 
-                                let loc-down = string-concat "http://127.0.0.1:" (string-concat (string-from-u64 (u16-to-u64 port-plain)) "/plain")
-                                let loc-cross = string-concat "https://127.0.0.1:" (string-concat (string-from-u64 (u16-to-u64 port-b)) "/secret")
+                                let loc-down = string/concat "http://127.0.0.1:" (string/concat (from-u64 (u16-to-u64 port-plain)) "/plain")
+                                let loc-cross = string/concat "https://127.0.0.1:" (string/concat (from-u64 (u16-to-u64 port-b)) "/secret")
                                 let resp-a = (\sni raw-req ->
                                   if bytes-contains-str raw-req "/downgrade" then
-                                    string-concat "HTTP/1.1 302 Found\r\nLocation: " (string-concat loc-down "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    string/concat "HTTP/1.1 302 Found\r\nLocation: " (string/concat loc-down "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                   else if bytes-contains-str raw-req "/cross" then
-                                    string-concat "HTTP/1.1 302 Found\r\nLocation: " (string-concat loc-cross "\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                                    string/concat "HTTP/1.1 302 Found\r\nLocation: " (string/concat loc-cross "\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
                                   else
-                                    let slen = string-from-u64 (wrapping-i64-to-u64 (string-byte-length-i64 sni)) in
-                                    string-concat "HTTP/1.1 200 OK\r\nContent-Length: " (string-concat slen (string-concat "\r\nConnection: keep-alive\r\n\r\n" sni)))
+                                    let slen = from-u64 (wrapping-i64-to-u64 (byte-length-i64 sni)) in
+                                    string/concat "HTTP/1.1 200 OK\r\nContent-Length: " (string/concat slen (string/concat "\r\nConnection: keep-alive\r\n\r\n" sni)))
                                 let resp-b = (\_ raw-req -> do
                                   let leaked = bytes-contains-str raw-req "top-secret"
                                                  | bytes-contains-str raw-req "Authorization"
                                                  | bytes-contains-str raw-req "authorization"
                                                  | bytes-contains-str raw-req "sid=abc"
                                                  | bytes-contains-str raw-req "Cookie"
-                                  _ <- var-write v-b-leaked leaked
-                                  _ <- var-write v-b-had-safe (bytes-contains-str raw-req "keep-me")
+                                  _ <- write v-b-leaked leaked
+                                  _ <- write v-b-had-safe (bytes-contains-str raw-req "keep-me")
                                   "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\ncross-ok!")
 
                                 let tick-all = (\_ -> do
-                                  acc-p <- darwin-tcp-accept-nonblock lfd-plain
+                                  acc-p <- tcp-accept-nonblock lfd-plain
                                   _ <- (case acc-p of
                                     Ok pfd -> do
-                                      _ <- var-write v-plain-hit True
-                                      _ <- darwin-close-fd pfd
+                                      _ <- write v-plain-hit True
+                                      _ <- close-fd pfd
                                       ()
                                     Err _ -> ())
                                   _ <- tick-slot lfd-a srv-cfg (wrapping-u64-to-i64 buf-a1) v-a1 v-acc-a resp-a
                                   _ <- tick-slot lfd-a srv-cfg (wrapping-u64-to-i64 buf-a2) v-a2 v-acc-a resp-a
                                   tick-slot lfd-b srv-cfg (wrapping-u64-to-i64 buf-b1) v-b1 v-acc-b resp-b)
 
-                                let base-a = string-concat "https://127.0.0.1:" (string-from-u64 (u16-to-u64 port-a))
+                                let base-a = string/concat "https://127.0.0.1:" (from-u64 (u16-to-u64 port-a))
 
                                 -- Check 2: `https:// -> http://` downgrade blocked!
-                                r-down <- http-client-fetch-url-coop hc (Some cli-tls) "GET" (string-concat base-a "/downgrade") Nil None tick-all True
-                                plain-hit <- var-read v-plain-hit
-                                let ok-down = is-err-code r-down client-err-redirect-downgrade && not plain-hit
+                                r-down <- fetch-url-coop hc (Some cli-tls) "GET" (string/concat base-a "/downgrade") Nil None tick-all True
+                                plain-hit <- read v-plain-hit
+                                let ok-down = is-err-code r-down err-redirect-downgrade && not plain-hit
 
                                 -- Check 3: Cross-origin HTTPS redirect strips Authorization & Cookie, keeps X-Safe!
                                 let hdrs-cross = [("Authorization", "Bearer top-secret"), ("Cookie", "sid=abc"), ("X-Safe", "keep-me")]
-                                r-cross <- http-client-fetch-url-coop hc (Some cli-tls) "GET" (string-concat base-a "/cross") hdrs-cross None tick-all True
-                                b-leaked <- var-read v-b-leaked
-                                b-safe <- var-read v-b-had-safe
+                                r-cross <- fetch-url-coop hc (Some cli-tls) "GET" (string/concat base-a "/cross") hdrs-cross None tick-all True
+                                b-leaked <- read v-b-leaked
+                                b-safe <- read v-b-had-safe
                                 let ok-cross = (case r-cross of
                                   Err _ -> False
                                   Ok resp ->
@@ -419,26 +431,26 @@ run-test = do
                                       && b-safe)
 
                                 -- Release Check 2/3 client pool so both lfd-a server slots are free for Check 4
-                                _ <- http-client-destroy hc
+                                _ <- client/destroy hc
                                 _ <- tick-all ()
                                 _ <- tick-all ()
 
                                 -- Check 4: SNI / origin mismatch NEVER reuses another host's pooled TLS connection!
                                 -- Use a fresh HttpClient to count exact SNI handshakes & pool hits.
                                 ok-sni <- (do
-                                  sni-res <- http-client-new ccfg
+                                  sni-res <- client/new ccfg
                                   case sni-res of
                                     Err _ -> False
                                     Ok hc-sni -> do
-                                      let tls-sni1 = tls-config-with-server-name "ed25519.test" cli-tls
-                                      let tls-sni2 = tls-config-with-server-name "localhost" cli-tls
-                                      let id-url = string-concat base-a "/id"
-                                      q1 <- http-client-fetch-url-coop hc-sni (Some tls-sni1) "GET" id-url Nil None tick-all True
-                                      q2 <- http-client-fetch-url-coop hc-sni (Some tls-sni2) "GET" id-url Nil None tick-all True
-                                      q3 <- http-client-fetch-url-coop hc-sni (Some tls-sni1) "GET" id-url Nil None tick-all True
-                                      q4 <- http-client-fetch-url-coop hc-sni (Some tls-sni2) "GET" id-url Nil None tick-all True
-                                      st-sni <- http-client-tls-stats hc-sni
-                                      _ <- http-client-destroy hc-sni
+                                      let tls-sni1 = config-with-server-name "ed25519.test" cli-tls
+                                      let tls-sni2 = config-with-server-name "localhost" cli-tls
+                                      let id-url = string/concat base-a "/id"
+                                      q1 <- fetch-url-coop hc-sni (Some tls-sni1) "GET" id-url Nil None tick-all True
+                                      q2 <- fetch-url-coop hc-sni (Some tls-sni2) "GET" id-url Nil None tick-all True
+                                      q3 <- fetch-url-coop hc-sni (Some tls-sni1) "GET" id-url Nil None tick-all True
+                                      q4 <- fetch-url-coop hc-sni (Some tls-sni2) "GET" id-url Nil None tick-all True
+                                      st-sni <- tls-stats hc-sni
+                                      _ <- client/destroy hc-sni
                                       let ok1 = (case q1 of Ok r -> not r.cresp-reused-conn && str-eq (bytes-to-str r.cresp-body) "ed25519.test"; Err _ -> False)
                                       let ok2 = (case q2 of Ok r -> not r.cresp-reused-conn && str-eq (bytes-to-str r.cresp-body) "localhost"; Err _ -> False)
                                       let ok3 = (case q3 of Ok r -> r.cresp-reused-conn && str-eq (bytes-to-str r.cresp-body) "ed25519.test"; Err _ -> False)
@@ -453,9 +465,9 @@ run-test = do
                                 _ <- engine-dma-free buf-a1 65536
                                 _ <- engine-dma-free buf-a2 65536
                                 _ <- engine-dma-free buf-b1 65536
-                                _ <- darwin-close-fd lfd-a
-                                _ <- darwin-close-fd lfd-b
-                                _ <- darwin-close-fd lfd-plain
+                                _ <- close-fd lfd-a
+                                _ <- close-fd lfd-b
+                                _ <- close-fd lfd-plain
 
                                 if not ok-down then 22
                                   else if not ok-cross then 23

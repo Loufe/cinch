@@ -55,11 +55,11 @@ fn checked_anonymous_contracts_survive_facades() {
     let fixed = get(&a, "fixed").expect("checked machine-value comparisons retain their actual carrier");
     assert!(fixed.scheme.contains("I64") && fixed.scheme.contains(">= 0"), "{}", fixed.scheme);
     let natural = read("data/nat");
-    let remainder = get(&natural, "nat-rem").expect("real checked remainder result closes its refined argument");
+    let remainder = get(&natural, "rem").expect("real checked remainder result closes its refined argument");
     assert!(remainder.scheme.contains("cinch-result < d") && remainder.scheme.contains("algebra/arithmetic.NonZero Nat"), "{}", remainder.scheme);
     assert!(remainder.nominals.iter().any(|row| row.identity == "algebra/arithmetic.NonZero" && row.refinement.is_some()));
     let bytes = read("data/bytes");
-    let allocated = get(&bytes, "bytes-new").expect("checked byte-length primitive closes the allocation promise");
+    let allocated = get(&bytes, "new").expect("checked byte-length primitive closes the allocation promise");
     assert_eq!(allocated.scheme, "((n: Nat) -> { cinch-result: Bytes | (b.bytesLen cinch-result) == n })");
     assert!(allocated.nominals.is_empty(), "kernel observation must not invent a nominal type");
     let mut changed = facade.clone();

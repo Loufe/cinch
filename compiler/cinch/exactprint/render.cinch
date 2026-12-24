@@ -1,0 +1,83 @@
+-- | cinch/exactprint/render: apply byte-span edits to a source buffer.
+--
+-- Edits are sorted by descending start offset. Every byte outside the edited
+-- spans is copied verbatim from the original buffer; an invalid or overlapping
+-- edit set is rejected before any output is produced.
+
+import data/bytes as bytes
+import cinch/exactprint/types
+import data/bool (not)
+import data/list (List, Nil, Cons, sort-by, reverse, map, concat)
+import data/machine (eq-u64, gt-u64, wrapping-i64-to-u64)
+import data/nat (checked-to-i64)
+import data/ordering (Ordering, LT, EQ, GT)
+import data/string (from-bytes, to-bytes, concat-all, empty)
+import text/lex (bytes-slice)
+import text/lex/token (Span, span-start, span-end)
+
+export render-file, roundtrip-ok
+
+data NormEdit = {
+  ne-span: Span,
+  ne-start: U64,
+  ne-end: U64,
+  ne-repl: String,
+}
+
+norm-edit: ExactEdit -> NormEdit
+norm-edit e = case e of
+  ReplaceSpan sp text -> NormEdit sp (span-start sp) (span-end sp) text
+  InsertAt at text -> NormEdit (Span at at 1 1) at at text
+  DeleteSpan sp -> NormEdit sp (span-start sp) (span-end sp) ""
+
+edit-compare: NormEdit -> NormEdit -> Ordering
+edit-compare a b =
+  if gt-u64 a.ne-start b.ne-start then LT
+  else if eq-u64 a.ne-start b.ne-start then
+    if gt-u64 a.ne-end b.ne-end then LT
+    else if eq-u64 a.ne-end b.ne-end then EQ else GT
+  else GT
+
+bytes-to-text: Bytes -> Result ExactError String
+bytes-to-text b = case from-bytes b of
+  Some s -> Ok s
+  None -> Err (NonUtf8Source "<slice>")
+
+slice-text: Bytes -> U64 -> U64 -> Result ExactError String
+slice-text src start end = bytes-to-text (bytes-slice src start end)
+
+append-slice: Bytes -> U64 -> U64 -> List String -> Result ExactError (List String)
+append-slice src start end acc = case slice-text src start end of
+  Err e -> Err e
+  Ok s -> if s == "" then Ok acc else Ok (s : acc)
+
+render-loop: Bytes -> List NormEdit -> U64 -> List String -> Result ExactError String
+render-loop src edits cursor acc = case edits of
+  Nil -> case append-slice src 0 cursor acc of
+    Err e -> Err e
+    Ok chunks -> Ok (concat-all chunks)
+  Cons e rest ->
+    if gt-u64 e.ne-start e.ne-end then Err (InvalidEditSpan e.ne-span)
+    else if gt-u64 e.ne-end cursor then Err (OverlappingEdit e.ne-span (Span e.ne-start e.ne-end 1 1))
+    else case append-slice src e.ne-end cursor acc of
+      Err err -> Err err
+      Ok with-kept ->
+        if e.ne-repl == "" then render-loop src rest e.ne-start with-kept
+        else render-loop src rest e.ne-start (e.ne-repl : with-kept)
+
+render-file: ConcreteFile -> List ExactEdit -> Result ExactError Bytes
+render-file file edits =
+  let sorted = sort-by edit-compare (map norm-edit edits)
+  in case render-loop file.concrete-source sorted (nat-u64 (bytes/len file.concrete-source)) [] of
+    Err e -> Err e
+    Ok text -> Ok (to-bytes text)
+
+nat-u64: Nat -> U64
+nat-u64 n = case checked-to-i64 n of
+  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
+  None -> 0
+
+roundtrip-ok: ConcreteFile -> Bool
+roundtrip-ok file = case render-loop file.concrete-source [] (nat-u64 (bytes/len file.concrete-source)) [] of
+  Err e -> False
+  Ok rendered -> rendered == file.concrete-text

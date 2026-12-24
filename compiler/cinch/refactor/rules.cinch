@@ -1,0 +1,152 @@
+-- | cinch/refactor/rules: parse version-1 codemod rule files.
+
+import algebra/semigroup ((<>))
+import cinch/library (SelectedPlugin)
+import data/json (Json, JNull, JBool, JNum, JFloat, JStr, JArr, JObj, JArrEnd, JObjEnd)
+import text/json (parse-json)
+import cinch/refactor/types
+import data/bool (not)
+import data/list (List, Nil, Cons, map, reverse)
+import data/option (Option, None, Some)
+import data/result (Result, Ok, Err)
+import data/string (from-bytes, to-bytes)
+import effect/fs (read)
+import data/path (from-string)
+import text/parse (Outcome, Parsed, Failed, render-bundle)
+
+export load-rule-file, parse-rule-file, parse-rule-json, parse-rename-rule-json
+
+json-field: String -> Json -> Option Json
+json-field key doc = case doc of
+  JObj k v rest -> if k == key then Some v else json-field key rest
+  JObjEnd -> None
+  _ -> None
+
+json-string: String -> Json -> Result String String
+json-string key doc = case json-field key doc of
+  Some (JStr s) -> Ok s
+  Some other -> Err ("rule field `" <> key <> "` must be a string")
+  None -> Err ("missing rule field `" <> key <> "`")
+
+json-string-default: String -> String -> Json -> String
+json-string-default key fallback doc = case json-field key doc of
+  Some (JStr s) -> s
+  other -> fallback
+
+json-array-items: Json -> List Json
+json-array-items value = case value of
+  JArr item rest -> item : json-array-items rest
+  JArrEnd -> []
+  other -> []
+
+json-string-list: Json -> Result String (List String)
+json-string-list value = json-string-list-loop (json-array-items value) []
+
+json-string-list-loop: List Json -> List String -> Result String (List String)
+json-string-list-loop items acc = case items of
+  [] -> Ok (reverse acc)
+  item : more -> case item of
+    JStr s -> json-string-list-loop more (s : acc)
+    other -> Err "expected array of strings"
+
+parse-rename-op: Json -> Result String CodemodOp
+parse-rename-op obj = case (json-string "module" obj, json-string "kind" obj, json-string "from" obj, json-string "to" obj) of
+  (Ok mod-name, Ok kind, Ok from, Ok to) ->
+    if kind == "value" || kind == "type" || kind == "class" || kind == "constructor" || kind == "field" then
+      Ok (RenameOperation (RenameOp mod-name kind from to (json-string-default "owner" "" obj)))
+    else Err ("unknown rename kind `" <> kind <> "`")
+  (Err e, rest, more, final) -> Err e
+  (left, Err e, more, final) -> Err e
+  (left, right, Err e, final) -> Err e
+  (left, right, third, Err e) -> Err e
+
+parse-qualify-op: Json -> Result String CodemodOp
+parse-qualify-op obj = case (json-string "module" obj, json-string "alias" obj, json-field "files" obj) of
+  (Ok mod-name, Ok alias, Some files-json) -> case json-string-list files-json of
+    Err e -> Err e
+    Ok files -> Ok (QualifyOperation (QualifyOp mod-name alias files))
+  (Ok mod-name, Ok alias, None) -> Ok (QualifyOperation (QualifyOp mod-name alias []))
+  (Err e, rest, files) -> Err e
+  (left, Err e, files) -> Err e
+
+parse-op: Json -> Result String CodemodOp
+parse-op obj = case json-field "op" obj of
+  Some (JStr "rename") -> parse-rename-op obj
+  Some (JStr "qualify") -> parse-qualify-op obj
+  Some (JStr other) -> Err ("unknown codemod op `" <> other <> "`")
+  _ -> Err "rule operation is missing `op`"
+
+parse-ops: List Json -> List CodemodOp -> Result String (List CodemodOp)
+parse-ops items acc = case items of
+  [] -> Ok (reverse acc)
+  item : rest -> case parse-op item of
+    Err e -> Err e
+    Ok op -> parse-ops rest (op : acc)
+
+parse-plugin: Json -> Result String SelectedPlugin
+parse-plugin obj = case (json-string "module" obj, json-string "entry" obj) of
+  (Ok mod-name, Ok entry) -> Ok (SelectedPlugin mod-name entry [])
+  (Err e, rest) -> Err e
+  (left, Err e) -> Err e
+
+parse-plugins: List Json -> List SelectedPlugin -> Result String (List SelectedPlugin)
+parse-plugins items acc = case items of
+  [] -> Ok (reverse acc)
+  item : rest -> case parse-plugin item of
+    Err e -> Err e
+    Ok p -> parse-plugins rest (p : acc)
+
+parse-rules-array: Json -> Result String (List CodemodOp)
+parse-rules-array doc = case json-field "operations" doc of
+  None -> Ok []
+  Some value -> parse-ops (json-array-items value) []
+
+parse-plugins-array: Json -> Result String (List SelectedPlugin)
+parse-plugins-array doc = case json-field "plugins" doc of
+  None -> Ok []
+  Some value -> parse-plugins (json-array-items value) []
+
+parse-sweep-globs: Json -> List String
+parse-sweep-globs doc = case json-field "text_sweep" doc of
+  None -> []
+  Some sweep -> case json-field "globs" sweep of
+    Some globs -> case json-string-list globs of Ok xs -> xs; Err _ -> []
+    None -> []
+
+parse-sweep-bool: String -> Bool -> Json -> Bool
+parse-sweep-bool key fallback doc = case json-field "text_sweep" doc of
+  None -> fallback
+  Some sweep -> case json-field key sweep of
+    Some (JBool b) -> b
+    other -> fallback
+
+parse-rename-rule-json: String -> Json -> Result String RuleFile
+parse-rename-rule-json module-name doc = case json-field "module" doc of
+  Some (JStr m) -> case (json-string "from" doc, json-string "to" doc) of
+    (Ok from, Ok to) -> Ok (RuleFile 1 [RenameOperation (RenameOp module-name "value" from to (json-string-default "owner" "" doc))] [] [] False False)
+    (Err e, rest) -> Err e
+    (left, Err e) -> Err e
+  _ -> Err "rename rule requires module"
+
+parse-rule-json: String -> Json -> Result String RuleFile
+parse-rule-json path doc = case json-field "version" doc of
+  Some (JNum n) ->
+    if n == 1 then
+      case parse-rules-array doc of
+        Err e -> Err ("cinch codemod: " <> path <> ": " <> e)
+        Ok ops -> case parse-plugins-array doc of
+          Err e -> Err ("cinch codemod: " <> path <> ": " <> e)
+          Ok plugins -> Ok (RuleFile 1 ops plugins (parse-sweep-globs doc) (parse-sweep-bool "kebab_identifiers" True doc) (parse-sweep-bool "qualified_paths" True doc))
+    else Err ("cinch codemod: " <> path <> ": unsupported version (expected 1)")
+  other -> Err ("cinch codemod: " <> path <> ": unsupported or missing version (expected 1)")
+
+parse-rule-file: String -> Bytes -> Result String RuleFile
+parse-rule-file path bytes = case parse-json path bytes of
+  Failed bundle -> Err (render-bundle bundle)
+  Parsed doc [] -> parse-rule-json path doc
+  Parsed doc errs -> Err ("parse errors in rule file")
+
+load-rule-file: String -> [IO r] Result String RuleFile
+load-rule-file path = case read (from-string path) of
+  Err e -> Err ("cannot read rule file `" <> path <> "`")
+  Ok bytes -> parse-rule-file path bytes

@@ -26,7 +26,7 @@ export function run(command, args, options = {}) {
   // Match subprocess's negative signal return codes, rather than treating a killed
   // process as a successful null status.
   result.status ??= -(os.constants.signals[result.signal] ?? 1);
-  result.stdout = result.stdout.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  result.stdout = (result.stdout ?? '').replaceAll('\r\n', '\n').replaceAll('\r', '\n');
   result.stderr = result.stderr.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
   return result;
 }

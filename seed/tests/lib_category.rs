@@ -188,7 +188,7 @@ fn applicative_void_when_and_unless() {
     );
 }
 
-/// `ap` (the `Control.Monad` name for `(<*>)`) and `replicate-m`: the
+/// `ap` (the `Control.Monad` name for `(<*>)`) and `applicative/replicate`: the
 /// repetition's result count and order are the observed values, and
 /// count 0 reports the empty list without running the action (a failing
 /// action repeated zero times still succeeds).

@@ -3,24 +3,26 @@
 -- and ncurses extended user capabilities (`Tc`, `RGB`, `setrgbf`, `Ms`, `Smulx`,
 -- `Setulc`, `Su`, `Sync`) with zero C/ncurses FFI dependencies.
 
+import data/bytes as bytes
+import data/string as string
 import algebra/arithmetic
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/char
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/path
-import data/result
-import data/string
-import effect/fs (fs-read)
+import data/option hiding (from-list, map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/fs (read)
 import relation/eq
 import relation/ord
 
 export Terminfo (..)
-export terminfo-parse, terminfo-ext-bool, terminfo-ext-num, terminfo-ext-str
-export terminfo-search-paths, terminfo-load-term
+export parse, ext-bool, ext-num, ext-str
+export search-paths, load-term
 
 data Terminfo = {
   ti-names: String,
@@ -44,18 +46,18 @@ data Terminfo = {
 -- ------------------------------------------------------------------
 
 ti-u8: Bytes -> Nat -> Nat
-ti-u8 bs i = if i < bytes-len bs then bytes-get bs i else 0
+ti-u8 bs i = if i < bytes/len bs then get bs i else 0
 
 ti-u16: Bytes -> Nat -> Nat
 ti-u16 bs i =
-  if i + 2 <= bytes-len bs then
-    bytes-get bs i + bytes-get bs (i + 1) * 256
+  if i + 2 <= bytes/len bs then
+    get bs i + get bs (i + 1) * 256
   else 0
 
 -- Signed 16-bit little-endian -> Option Nat (None when negative, i.e. -1 absent / -2 cancelled)
 ti-i16-opt: Bytes -> Nat -> Option Nat
 ti-i16-opt bs i =
-  if i + 2 <= bytes-len bs then
+  if i + 2 <= bytes/len bs then
     let v = ti-u16 bs i in
     if v >= 32768 then None else Some v
   else None
@@ -63,11 +65,11 @@ ti-i16-opt bs i =
 -- Signed 32-bit little-endian -> Option Nat (None when negative)
 ti-i32-opt: Bytes -> Nat -> Option Nat
 ti-i32-opt bs i =
-  if i + 4 <= bytes-len bs then
-    let b0 = bytes-get bs i in
-    let b1 = bytes-get bs (i + 1) in
-    let b2 = bytes-get bs (i + 2) in
-    let b3 = bytes-get bs (i + 3) in
+  if i + 4 <= bytes/len bs then
+    let b0 = get bs i in
+    let b1 = get bs (i + 1) in
+    let b2 = get bs (i + 2) in
+    let b3 = get bs (i + 3) in
     if b3 >= 128 then None
     else Some (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216)
   else None
@@ -84,17 +86,17 @@ ti-find-nul bs i end =
 
 ti-slice-str: Bytes -> Nat -> Nat -> String
 ti-slice-str bs start len =
-  if len == 0 || start + len > bytes-len bs then ""
+  if len == 0 || start + len > bytes/len bs then ""
   else
-    let out = bytes-new len in
-    let _cp = bytes-copy-range out bs 0 start len in
-    case string-from-bytes out of
+    let out = new len in
+    let _cp = copy-range out bs 0 start len in
+    case from-bytes out of
       Some s -> s
       None -> ""
 
 ti-cstr: Bytes -> Nat -> Nat -> Option String
 ti-cstr bs start end =
-  if start >= end || end > bytes-len bs then None
+  if start >= end || end > bytes/len bs then None
   else case ti-find-nul bs start end of
     None -> None
     Some nul -> Some (ti-slice-str bs start (saturating-sub nul start))
@@ -146,7 +148,7 @@ ti-read-ext-bools bs bvals-base eb name-offs-base name-tbl-base etbl-end i acc =
   else
     let nm = ti-ext-name-at bs name-offs-base name-tbl-base etbl-end i in
     let b = ti-u8 bs (bvals-base + i) == 1 in
-    let acc2 = if string-byte-length nm > 0 then Cons (nm, b) acc else acc in
+    let acc2 = if byte-length nm > 0 then Cons (nm, b) acc else acc in
     ti-read-ext-bools bs bvals-base eb name-offs-base name-tbl-base etbl-end (i + 1) acc2
 
 ti-read-ext-nums: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> List (String, Nat) -> List (String, Nat)
@@ -155,7 +157,7 @@ ti-read-ext-nums bs nvals-base nw eb en name-offs-base name-tbl-base etbl-end i 
   else
     let nm = ti-ext-name-at bs name-offs-base name-tbl-base etbl-end (eb + i) in
     let acc2 =
-          if string-byte-length nm > 0 then
+          if byte-length nm > 0 then
             case ti-num-opt bs (nvals-base + i * nw) nw of
               Some v -> Cons (nm, v) acc
               None -> acc
@@ -169,7 +171,7 @@ ti-read-ext-strs bs svals-base eb en es name-offs-base etbl-base name-tbl-base e
   else
     let nm = ti-ext-name-at bs name-offs-base name-tbl-base etbl-end (eb + en + i) in
     let acc2 =
-          if string-byte-length nm > 0 then
+          if byte-length nm > 0 then
             case ti-i16-opt bs (svals-base + i * 2) of
               None -> acc
               Some rel ->
@@ -195,29 +197,29 @@ ti-lookup-str key xs = case xs of
   Nil -> None
   Cons (k, v) rest -> if k == key then Some v else ti-lookup-str key rest
 
-terminfo-ext-bool: String -> Terminfo -> Option Bool
-terminfo-ext-bool key ti = ti-lookup-bool key ti.ti-ext-bools
+ext-bool: String -> Terminfo -> Option Bool
+ext-bool key ti = ti-lookup-bool key ti.ti-ext-bools
 
-terminfo-ext-num: String -> Terminfo -> Option Nat
-terminfo-ext-num key ti = ti-lookup-num key ti.ti-ext-nums
+ext-num: String -> Terminfo -> Option Nat
+ext-num key ti = ti-lookup-num key ti.ti-ext-nums
 
-terminfo-ext-str: String -> Terminfo -> Option String
-terminfo-ext-str key ti = ti-lookup-str key ti.ti-ext-strs
+ext-str: String -> Terminfo -> Option String
+ext-str key ti = ti-lookup-str key ti.ti-ext-strs
 
 ti-bool-true: Option Bool -> Bool
 ti-bool-true o = case o of Some True -> True; _ -> False
 
 ti-str-nonempty: Option String -> Bool
-ti-str-nonempty o = case o of Some s -> string-byte-length s > 0; None -> False
+ti-str-nonempty o = case o of Some s -> byte-length s > 0; None -> False
 
 ti-opt-is-some: forall a. Option a -> Bool
 ti-opt-is-some o = case o of Some _ -> True; None -> False
 
 -- | Parse a compiled ncurses `terminfo` binary entry (both legacy 16-bit `0x011A`
 -- and extended 32-bit `0x021E` formats, including extended `user_caps`).
-terminfo-parse: Bytes -> Option Terminfo
-terminfo-parse bs =
-  let total = bytes-len bs in
+parse: Bytes -> Option Terminfo
+parse bs =
+  let total = bytes/len bs in
   if total < 12 then None
   else
     let magic = ti-u16 bs 0 in
@@ -335,7 +337,7 @@ ti-hex-digit d =
   else "f"
 
 ti-byte-hex: Nat -> String
-ti-byte-hex b = string-concat (ti-hex-digit (b / 16)) (ti-hex-digit (b % 16))
+ti-byte-hex b = string/concat (ti-hex-digit (b / 16)) (ti-hex-digit (b % 16))
 
 ti-safe-term-loop: Bytes -> Nat -> Nat -> Bool
 ti-safe-term-loop bs i len =
@@ -351,11 +353,11 @@ ti-split-colon-loop: Bytes -> Nat -> Nat -> Nat -> List String -> List String
 ti-split-colon-loop bs start i len acc =
   if i >= len then
     let seg = ti-slice-str bs start (saturating-sub len start) in
-    let acc2 = if string-byte-length seg > 0 then Cons seg acc else acc in
+    let acc2 = if byte-length seg > 0 then Cons seg acc else acc in
     reverse acc2
   else if ti-u8 bs i == 58 then
     let seg = ti-slice-str bs start (saturating-sub i start) in
-    let acc2 = if string-byte-length seg > 0 then Cons seg acc else acc in
+    let acc2 = if byte-length seg > 0 then Cons seg acc else acc in
     ti-split-colon-loop bs (i + 1) (i + 1) len acc2
   else ti-split-colon-loop bs start (i + 1) len acc
 
@@ -368,33 +370,33 @@ ti-expand-dirs: String -> String -> String -> List String -> List String
 ti-expand-dirs term-name first-ch first-hex dirs = case dirs of
   Nil -> Nil
   Cons dir rest ->
-    let p-char = string-concat-all [dir, "/", first-ch, "/", term-name] in
-    let p-hex = string-concat-all [dir, "/", first-hex, "/", term-name] in
+    let p-char = concat-all [dir, "/", first-ch, "/", term-name] in
+    let p-hex = concat-all [dir, "/", first-hex, "/", term-name] in
     Cons p-char (Cons p-hex (ti-expand-dirs term-name first-ch first-hex rest))
 
 -- | Compute standard ncurses search paths for `term-name` given `TERMINFO`,
 -- `HOME`, and `TERMINFO_DIRS`, covering both Linux (`x/xterm`) and macOS (`78/xterm`).
-terminfo-search-paths: String -> Option String -> Option String -> Option String -> List String
-terminfo-search-paths term-name env-terminfo env-home env-dirs =
-  let bs = string-to-bytes term-name in
-  let len = bytes-len bs in
+search-paths: String -> Option String -> Option String -> Option String -> List String
+search-paths term-name env-terminfo env-home env-dirs =
+  let bs = to-bytes term-name in
+  let len = bytes/len bs in
   if len == 0 || not (ti-safe-term-loop bs 0 len) then Nil
   else
     let b0 = ti-u8 bs 0 in
     let first-ch = ti-slice-str bs 0 1 in
     let first-hex = ti-byte-hex b0 in
     let d-env = case env-terminfo of
-          Some p -> if string-byte-length p > 0 then [p] else Nil
+          Some p -> if byte-length p > 0 then [p] else Nil
           None -> Nil
     in
     let d-home = case env-home of
-          Some h -> if string-byte-length h > 0 then [string-concat h "/.terminfo"] else Nil
+          Some h -> if byte-length h > 0 then [string/concat h "/.terminfo"] else Nil
           None -> Nil
     in
     let d-extra = case env-dirs of
           Some ds ->
-            let dbs = string-to-bytes ds in
-            ti-split-colon-loop dbs 0 0 (bytes-len dbs) Nil
+            let dbs = to-bytes ds in
+            ti-split-colon-loop dbs 0 0 (bytes/len dbs) Nil
           None -> Nil
     in
     let d-sys = ["/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo"] in
@@ -405,15 +407,15 @@ ti-try-paths: List String -> [IO] Option Terminfo
 ti-try-paths paths = case paths of
   Nil -> None
   Cons p rest ->
-    case fs-read (path-from-string p) of
+    case read (from-string p) of
       Ok bs ->
-        case terminfo-parse bs of
+        case parse bs of
           Some ti -> Some ti
           None -> ti-try-paths rest
       Err _ -> ti-try-paths rest
 
 -- | Locate and parse the compiled `terminfo` entry for `term-name` from the
 -- local filesystem (returns `None` cleanly on Wasm/Windows or unknown `TERM`).
-terminfo-load-term: String -> Option String -> Option String -> Option String -> [IO] Option Terminfo
-terminfo-load-term term-name env-terminfo env-home env-dirs =
-  ti-try-paths (terminfo-search-paths term-name env-terminfo env-home env-dirs)
+load-term: String -> Option String -> Option String -> Option String -> [IO] Option Terminfo
+load-term term-name env-terminfo env-home env-dirs =
+  ti-try-paths (search-paths term-name env-terminfo env-home env-dirs)

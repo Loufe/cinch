@@ -13,218 +13,226 @@
 -- `SqlMemoryStore` contain only shareable representations and may be captured
 -- across tasks alongside `sql-open-with-gate`.
 
+import data/sql as sql
+import data/string as string
 import algebra/semigroup
 import data/bool
 import data/bytes
 import data/list
 import data/machine
-import data/nat (nat-from-i64)
-import data/option hiding (or-else)
-import data/result
-import data/sql
-import data/string
-import effect/stm
+import data/nat (from-i64)
+import data/option hiding (or-else, from-list, map)
+import data/result hiding (from, map)
+import data/sql (
+  Value, SqlNull, SqlBool, SqlInt, SqlFloat, SqlString, SqlBytes, SqlTimestamp, value-type-name,
+  NamedArg, Positional, Named, arg-value, TxOptions, tx-options-default, tx-read-only, ColumnType,
+  column-type, ExecResult, exec-result, Error, ErrNoRows, ErrTxDone, ErrConnDone, ErrPoolClosed,
+  ErrBadConn, ErrDriver, ErrSkip, Row)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/stm (
+  STM, atomically, retry, stm-pure, stm-bind, stm-then, tvar-read, tvar-write, tvar-modify, tvar-swap,
+  tvar-new-io, tvar-read-io)
 import effect/dispose (bracket)
 import effect/throw (Throw, throw)
 import relation/eq
 
 export Sql, Tx (..), begin-tx!, exec-tx!, query-tx!, commit-tx!, rollback-tx!, with-tx!
-export SqlDriverRows, MkSqlDriverRows, sql-driver-rows
+export DriverRows, MkSqlDriverRows, driver-rows
 export driver-rows-columns, driver-rows-column-types, driver-rows-next, driver-rows-close
-export SqlDriverStmt, MkSqlDriverStmt, sql-driver-stmt
+export DriverStmt, MkSqlDriverStmt, driver-stmt
 export driver-stmt-exec, driver-stmt-query, driver-stmt-close, driver-stmt-num-input
-export SqlDriverTx, MkSqlDriverTx, sql-driver-tx, driver-tx-commit, driver-tx-rollback
-export SqlDriverConn, MkSqlDriverConn, sql-driver-conn
+export DriverTx, MkSqlDriverTx, driver-tx, driver-tx-commit, driver-tx-rollback
+export DriverConn, MkSqlDriverConn, driver-conn
 export driver-conn-ping, driver-conn-exec, driver-conn-query, driver-conn-prepare, driver-conn-begin, driver-conn-close
-export SqlDriver, MkSqlDriver, sql-driver, driver-open
-export SqlDbStats, MkSqlDbStats
+export SqlDriver, MkSqlDriver, driver, driver-open
+export DbStats, MkSqlDbStats
 export stats-max-open-connections, stats-open-connections, stats-in-use, stats-idle
 export stats-wait-count, stats-max-idle-closed
-export SqlPoolGate, sql-pool-gate-new, sql-pool-gate-set-max-open, sql-pool-gate-set-max-idle
-export sql-pool-gate-stats, sql-pool-gate-close
-export SqlDb, sql-open, sql-open-with-gate
-export sql-db-set-max-open-conns, sql-db-set-max-idle-conns, sql-db-stats
-export sql-db-ping, sql-db-close
-export sql-db-exec, sql-db-query, sql-db-query-row, sql-db-prepare
-export sql-db-begin, sql-db-begin-tx
-export SqlRows, sql-rows-columns, sql-rows-column-types, sql-rows-next, sql-rows-all, sql-rows-close
-export SqlStmt, sql-stmt-exec, sql-stmt-query, sql-stmt-query-row, sql-stmt-close
-export SqlTx, sql-tx-exec, sql-tx-query, sql-tx-query-row, sql-tx-prepare, sql-tx-commit, sql-tx-rollback
-export SqlMemoryStore, sql-memory-store-new, sql-memory-store-open-count, sql-memory-store-close-count
-export sql-memory-driver, sql-memory-driver-new
+export PoolGate, pool-gate-new, pool-gate-set-max-open, pool-gate-set-max-idle
+export pool-gate-stats, pool-gate-close
+export Db, open, open-with-gate
+export db-set-max-open-conns, db-set-max-idle-conns, db-stats
+export db-ping, db-close
+export db-exec, db-query, db-query-row, db-prepare
+export db-begin, db-begin-tx
+export Rows, rows-columns, rows-column-types, rows-next, rows-all, sql-rows-close
+export Stmt, sql-stmt-exec, sql-stmt-query, stmt-query-row, sql-stmt-close
+export SqlTx, tx-exec, tx-query, tx-query-row, tx-prepare, tx-commit, tx-rollback
+export MemoryStore, memory-store-new, memory-store-open-count, memory-store-close-count
+export memory-driver, memory-driver-new
 
 -- ---------------------------------------------------------------------------
 -- Driver protocol
 -- ---------------------------------------------------------------------------
 
 -- | Low-level row cursor supplied by a database driver.
-data SqlDriverRows
+data DriverRows
   -- | Callbacks for column names, column metadata, next row, and cursor close.
   | MkSqlDriverRows:
     ( [IO, STM] List String) ->
-    ( [IO, STM] List SqlColumnType) ->
-    ( [IO, STM] Result SqlError (Option (List SqlValue))) ->
-    ( [IO, STM] Result SqlError Unit) ->
-    SqlDriverRows
+    ( [IO, STM] List ColumnType) ->
+    ( [IO, STM] Result Error (Option (List Value))) ->
+    ( [IO, STM] Result Error Unit) ->
+    DriverRows
 
 -- | Construct a driver row cursor from its callbacks.
-sql-driver-rows:
+driver-rows:
   ( [IO, STM] List String) ->
-  ( [IO, STM] List SqlColumnType) ->
-  ( [IO, STM] Result SqlError (Option (List SqlValue))) ->
-  ( [IO, STM] Result SqlError Unit) ->
-  SqlDriverRows
-sql-driver-rows cols col-types next close = MkSqlDriverRows cols col-types next close
+  ( [IO, STM] List ColumnType) ->
+  ( [IO, STM] Result Error (Option (List Value))) ->
+  ( [IO, STM] Result Error Unit) ->
+  DriverRows
+driver-rows cols col-types next close = MkSqlDriverRows cols col-types next close
 
 -- | Fetch column names from a driver row cursor.
-driver-rows-columns: SqlDriverRows -> [IO, STM] List String
+driver-rows-columns: DriverRows -> [IO, STM] List String
 driver-rows-columns r = case r of
   MkSqlDriverRows cols _ _ _ -> cols
 
 -- | Fetch column metadata from a driver row cursor.
-driver-rows-column-types: SqlDriverRows -> [IO, STM] List SqlColumnType
+driver-rows-column-types: DriverRows -> [IO, STM] List ColumnType
 driver-rows-column-types r = case r of
   MkSqlDriverRows _ col-types _ _ -> col-types
 
 -- | Advance a driver row cursor to the next row, returning `Ok None` at end of set.
-driver-rows-next: SqlDriverRows -> [IO, STM] Result SqlError (Option (List SqlValue))
+driver-rows-next: DriverRows -> [IO, STM] Result Error (Option (List Value))
 driver-rows-next r = case r of
   MkSqlDriverRows _ _ next _ -> next
 
 -- | Close a driver row cursor.
-driver-rows-close: SqlDriverRows -> [IO, STM] Result SqlError Unit
+driver-rows-close: DriverRows -> [IO, STM] Result Error Unit
 driver-rows-close r = case r of
   MkSqlDriverRows _ _ _ close -> close
 
 -- | Low-level prepared statement bound to a single driver connection.
-data SqlDriverStmt
+data DriverStmt
   -- | Callbacks for exec, query, close, and declared placeholder count (`-1` if unknown).
   | MkSqlDriverStmt:
-    (List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult) ->
-    (List SqlNamedArg -> [IO, STM] Result SqlError SqlDriverRows) ->
-    ( [IO, STM] Result SqlError Unit) ->
+    (List NamedArg -> [IO, STM] Result Error ExecResult) ->
+    (List NamedArg -> [IO, STM] Result Error DriverRows) ->
+    ( [IO, STM] Result Error Unit) ->
     I64 ->
-    SqlDriverStmt
+    DriverStmt
 
 -- | Construct a driver prepared statement.
-sql-driver-stmt:
-  (List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult) ->
-  (List SqlNamedArg -> [IO, STM] Result SqlError SqlDriverRows) ->
-  ( [IO, STM] Result SqlError Unit) ->
+driver-stmt:
+  (List NamedArg -> [IO, STM] Result Error ExecResult) ->
+  (List NamedArg -> [IO, STM] Result Error DriverRows) ->
+  ( [IO, STM] Result Error Unit) ->
   I64 ->
-  SqlDriverStmt
-sql-driver-stmt exec query close num-input = MkSqlDriverStmt exec query close num-input
+  DriverStmt
+driver-stmt exec query close num-input = MkSqlDriverStmt exec query close num-input
 
 -- | Execute a driver prepared statement without returning rows.
-driver-stmt-exec: SqlDriverStmt -> List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult
+driver-stmt-exec: DriverStmt -> List NamedArg -> [IO, STM] Result Error ExecResult
 driver-stmt-exec s args = case s of
   MkSqlDriverStmt exec _ _ _ -> exec args
 
 -- | Execute a driver prepared statement that returns rows.
-driver-stmt-query: SqlDriverStmt -> List SqlNamedArg -> [IO, STM] Result SqlError SqlDriverRows
+driver-stmt-query: DriverStmt -> List NamedArg -> [IO, STM] Result Error DriverRows
 driver-stmt-query s args = case s of
   MkSqlDriverStmt _ query _ _ -> query args
 
 -- | Close a driver prepared statement.
-driver-stmt-close: SqlDriverStmt -> [IO, STM] Result SqlError Unit
+driver-stmt-close: DriverStmt -> [IO, STM] Result Error Unit
 driver-stmt-close s = case s of
   MkSqlDriverStmt _ _ close _ -> close
 
 -- | Return the expected placeholder count for a driver statement (`-1` if unknown).
-driver-stmt-num-input: SqlDriverStmt -> I64
+driver-stmt-num-input: DriverStmt -> I64
 driver-stmt-num-input s = case s of
   MkSqlDriverStmt _ _ _ n -> n
 
 -- | Low-level transaction handle bound to a single driver connection.
-data SqlDriverTx
+data DriverTx
   -- | Callbacks for committing and rolling back the transaction.
   | MkSqlDriverTx:
-    ( [IO, STM] Result SqlError Unit) ->
-    ( [IO, STM] Result SqlError Unit) ->
-    SqlDriverTx
+    ( [IO, STM] Result Error Unit) ->
+    ( [IO, STM] Result Error Unit) ->
+    DriverTx
 
 -- | Construct a driver transaction handle.
-sql-driver-tx:
-  ( [IO, STM] Result SqlError Unit) ->
-  ( [IO, STM] Result SqlError Unit) ->
-  SqlDriverTx
-sql-driver-tx commit rollback = MkSqlDriverTx commit rollback
+driver-tx:
+  ( [IO, STM] Result Error Unit) ->
+  ( [IO, STM] Result Error Unit) ->
+  DriverTx
+driver-tx commit rollback = MkSqlDriverTx commit rollback
 
 -- | Commit a driver transaction.
-driver-tx-commit: SqlDriverTx -> [IO, STM] Result SqlError Unit
+driver-tx-commit: DriverTx -> [IO, STM] Result Error Unit
 driver-tx-commit tx = case tx of
   MkSqlDriverTx commit _ -> commit
 
 -- | Roll back a driver transaction.
-driver-tx-rollback: SqlDriverTx -> [IO, STM] Result SqlError Unit
+driver-tx-rollback: DriverTx -> [IO, STM] Result Error Unit
 driver-tx-rollback tx = case tx of
   MkSqlDriverTx _ rollback -> rollback
 
 -- | Low-level connection to a database backend. Used by at most one caller at a time.
-data SqlDriverConn
+data DriverConn
   -- | Callbacks for ping, exec, query, prepare, begin transaction, and close.
   | MkSqlDriverConn:
-    ( [IO, STM] Result SqlError Unit) ->
-    (String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult) ->
-    (String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlDriverRows) ->
-    (String -> [IO, STM] Result SqlError SqlDriverStmt) ->
-    (SqlTxOptions -> [IO, STM] Result SqlError SqlDriverTx) ->
-    ( [IO, STM] Result SqlError Unit) ->
-    SqlDriverConn
+    ( [IO, STM] Result Error Unit) ->
+    (String -> List NamedArg -> [IO, STM] Result Error ExecResult) ->
+    (String -> List NamedArg -> [IO, STM] Result Error DriverRows) ->
+    (String -> [IO, STM] Result Error DriverStmt) ->
+    (TxOptions -> [IO, STM] Result Error DriverTx) ->
+    ( [IO, STM] Result Error Unit) ->
+    DriverConn
 
 -- | Construct a driver connection from its operation callbacks.
-sql-driver-conn:
-  ( [IO, STM] Result SqlError Unit) ->
-  (String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult) ->
-  (String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlDriverRows) ->
-  (String -> [IO, STM] Result SqlError SqlDriverStmt) ->
-  (SqlTxOptions -> [IO, STM] Result SqlError SqlDriverTx) ->
-  ( [IO, STM] Result SqlError Unit) ->
-  SqlDriverConn
-sql-driver-conn ping exec query prepare begin close =
+driver-conn:
+  ( [IO, STM] Result Error Unit) ->
+  (String -> List NamedArg -> [IO, STM] Result Error ExecResult) ->
+  (String -> List NamedArg -> [IO, STM] Result Error DriverRows) ->
+  (String -> [IO, STM] Result Error DriverStmt) ->
+  (TxOptions -> [IO, STM] Result Error DriverTx) ->
+  ( [IO, STM] Result Error Unit) ->
+  DriverConn
+driver-conn ping exec query prepare begin close =
   MkSqlDriverConn ping exec query prepare begin close
 
 -- | Verify that a driver connection is alive.
-driver-conn-ping: SqlDriverConn -> [IO, STM] Result SqlError Unit
+driver-conn-ping: DriverConn -> [IO, STM] Result Error Unit
 driver-conn-ping c = case c of
   MkSqlDriverConn ping _ _ _ _ _ -> ping
 
 -- | Execute a non-query statement directly on a driver connection.
-driver-conn-exec: SqlDriverConn -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult
+driver-conn-exec: DriverConn -> String -> List NamedArg -> [IO, STM] Result Error ExecResult
 driver-conn-exec c q args = case c of
   MkSqlDriverConn _ exec _ _ _ _ -> exec q args
 
 -- | Execute a row-returning query directly on a driver connection.
-driver-conn-query: SqlDriverConn -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlDriverRows
+driver-conn-query: DriverConn -> String -> List NamedArg -> [IO, STM] Result Error DriverRows
 driver-conn-query c q args = case c of
   MkSqlDriverConn _ _ query _ _ _ -> query q args
 
 -- | Prepare a statement on a driver connection.
-driver-conn-prepare: SqlDriverConn -> String -> [IO, STM] Result SqlError SqlDriverStmt
+driver-conn-prepare: DriverConn -> String -> [IO, STM] Result Error DriverStmt
 driver-conn-prepare c q = case c of
   MkSqlDriverConn _ _ _ prepare _ _ -> prepare q
 
 -- | Start a transaction on a driver connection.
-driver-conn-begin: SqlDriverConn -> SqlTxOptions -> [IO, STM] Result SqlError SqlDriverTx
+driver-conn-begin: DriverConn -> TxOptions -> [IO, STM] Result Error DriverTx
 driver-conn-begin c opts = case c of
   MkSqlDriverConn _ _ _ _ begin _ -> begin opts
 
 -- | Close a driver connection and release its backend resources.
-driver-conn-close: SqlDriverConn -> [IO, STM] Result SqlError Unit
+driver-conn-close: DriverConn -> [IO, STM] Result Error Unit
 driver-conn-close c = case c of
   MkSqlDriverConn _ _ _ _ _ close -> close
 
 -- | Explicit database driver value that opens connections from a DSN string.
 data SqlDriver
   -- | Callback that opens one fresh connection for the given DSN.
-  | MkSqlDriver: (String -> [IO, STM] Result SqlError SqlDriverConn) -> SqlDriver
+  | MkSqlDriver: (String -> [IO, STM] Result Error DriverConn) -> SqlDriver
 
 -- | Construct a database driver from its connection-opening callback.
-sql-driver: (String -> [IO, STM] Result SqlError SqlDriverConn) -> SqlDriver
-sql-driver open-fn = MkSqlDriver open-fn
+driver: (String -> [IO, STM] Result Error DriverConn) -> SqlDriver
+driver open-fn = MkSqlDriver open-fn
 
 -- | Open one fresh connection using a driver and DSN string.
-driver-open: SqlDriver -> String -> [IO, STM] Result SqlError SqlDriverConn
+driver-open: SqlDriver -> String -> [IO, STM] Result Error DriverConn
 driver-open drv dsn = case drv of
   MkSqlDriver open-fn -> open-fn dsn
 
@@ -233,42 +241,42 @@ driver-open drv dsn = case drv of
 -- ---------------------------------------------------------------------------
 
 -- | Snapshot of connection pool limits, utilization, and lifetime counters.
-data SqlDbStats
+data DbStats
   -- | Max open limit, open connections, in-use connections, idle connections, wait count, and max-idle closed count.
-  | MkSqlDbStats: U64 -> U64 -> U64 -> U64 -> I64 -> I64 -> SqlDbStats
+  | MkSqlDbStats: U64 -> U64 -> U64 -> U64 -> I64 -> I64 -> DbStats
 
 -- | Maximum open connections permitted (`0` means unlimited).
-stats-max-open-connections: SqlDbStats -> U64
+stats-max-open-connections: DbStats -> U64
 stats-max-open-connections s = case s of
   MkSqlDbStats max-open _ _ _ _ _ -> max-open
 
 -- | Total established connections currently tracked by the pool (in-use plus idle).
-stats-open-connections: SqlDbStats -> U64
+stats-open-connections: DbStats -> U64
 stats-open-connections s = case s of
   MkSqlDbStats _ open _ _ _ _ -> open
 
 -- | Number of connections currently checked out for queries or transactions.
-stats-in-use: SqlDbStats -> U64
+stats-in-use: DbStats -> U64
 stats-in-use s = case s of
   MkSqlDbStats _ _ in-use _ _ _ -> in-use
 
 -- | Number of idle connections retained in the pool.
-stats-idle: SqlDbStats -> U64
+stats-idle: DbStats -> U64
 stats-idle s = case s of
   MkSqlDbStats _ _ _ idle _ _ -> idle
 
 -- | Cumulative count of connection checkouts that blocked waiting for a slot.
-stats-wait-count: SqlDbStats -> I64
+stats-wait-count: DbStats -> I64
 stats-wait-count s = case s of
   MkSqlDbStats _ _ _ _ waits _ -> waits
 
 -- | Cumulative count of healthy connections closed due to the max-idle limit.
-stats-max-idle-closed: SqlDbStats -> I64
+stats-max-idle-closed: DbStats -> I64
 stats-max-idle-closed s = case s of
   MkSqlDbStats _ _ _ _ _ idle-closed -> idle-closed
 
 -- | Structural equality instance for `SqlDbStats`.
-instance Eq_SqlDbStats: Eq SqlDbStats
+instance Eq_SqlDbStats: Eq DbStats
   (==) a b = case (a, b) of
     (MkSqlDbStats m1 o1 u1 i1 w1 c1, MkSqlDbStats m2 o2 u2 i2 w2 c2) ->
       m1 == m2 && o1 == o2 && u1 == u2 && i1 == i2 && w1 == w2 && c1 == c2
@@ -281,34 +289,34 @@ data PoolGateState
 
 -- | Shareable STM coordination gate for connection pool limits and stats.
 -- Contains only shareable scalars and a `TVar`, so it may be shared across concurrent tasks.
-data SqlPoolGate
+data PoolGate
   -- | Transactional cell storing the current pool gate state.
-  | MkSqlPoolGate: TVar PoolGateState -> SqlPoolGate
+  | MkSqlPoolGate: TVar PoolGateState -> PoolGate
 
 -- | Allocate a new pool coordination gate with unlimited max open connections and default max idle of 2.
-sql-pool-gate-new: [STM] SqlPoolGate
-sql-pool-gate-new = MkSqlPoolGate (tvar-new-io (MkPoolGateState 0 2 0 0 0 False 0 0))
+pool-gate-new: [STM] PoolGate
+pool-gate-new = MkSqlPoolGate (tvar-new-io (MkPoolGateState 0 2 0 0 0 False 0 0))
 
 -- | Extract the underlying transactional cell of a pool gate.
-gate-var: SqlPoolGate -> TVar PoolGateState
+gate-var: PoolGate -> TVar PoolGateState
 gate-var g = case g of
   MkSqlPoolGate tv -> tv
 
 -- | Project `SqlDbStats` from internal gate state.
-gate-state-stats: PoolGateState -> SqlDbStats
+gate-state-stats: PoolGateState -> DbStats
 gate-state-stats st = case st of
   MkPoolGateState max-open _ open in-use idle _ waits idle-closed ->
     MkSqlDbStats max-open open in-use idle waits idle-closed
 
 -- | Read a consistent snapshot of pool statistics from a shared gate.
-sql-pool-gate-stats: SqlPoolGate -> [STM] SqlDbStats
-sql-pool-gate-stats g = gate-state-stats (tvar-read-io (gate-var g))
+pool-gate-stats: PoolGate -> [STM] DbStats
+pool-gate-stats g = gate-state-stats (tvar-read-io (gate-var g))
 
 -- | Update the maximum open connections limit on a shared pool gate.
 -- Reduces `max-idle` if the new positive limit is smaller than `max-idle`.
 #[diverges]
-sql-pool-gate-set-max-open: SqlPoolGate -> U64 -> [STM] Unit
-sql-pool-gate-set-max-open g n =
+pool-gate-set-max-open: PoolGate -> U64 -> [STM] Unit
+pool-gate-set-max-open g n =
   atomically (tvar-modify (gate-var g) (\st -> case st of
     MkPoolGateState _ max-idle open in-use idle closed waits idle-closed ->
       let new-idle = if n > 0 && max-idle > n then n else max-idle in
@@ -317,8 +325,8 @@ sql-pool-gate-set-max-open g n =
 -- | Update the maximum idle connections limit on a shared pool gate.
 -- Clamps the limit to `max-open` when `max-open > 0`.
 #[diverges]
-sql-pool-gate-set-max-idle: SqlPoolGate -> U64 -> [STM] Unit
-sql-pool-gate-set-max-idle g n =
+pool-gate-set-max-idle: PoolGate -> U64 -> [STM] Unit
+pool-gate-set-max-idle g n =
   atomically (tvar-modify (gate-var g) (\st -> case st of
     MkPoolGateState max-open _ open in-use idle closed waits idle-closed ->
       let clamped = if max-open > 0 && n > max-open then max-open else n in
@@ -326,36 +334,36 @@ sql-pool-gate-set-max-idle g n =
 
 -- | Mark a shared pool gate as closed, waking any waiting acquirers.
 #[diverges]
-sql-pool-gate-close: SqlPoolGate -> [STM] Unit
-sql-pool-gate-close g =
+pool-gate-close: PoolGate -> [STM] Unit
+pool-gate-close g =
   atomically (tvar-modify (gate-var g) (\st -> case st of
     MkPoolGateState max-open max-idle open in-use idle _ waits idle-closed ->
       MkPoolGateState max-open max-idle open in-use idle True waits idle-closed))
 
 -- | Connection pool handle backed by an explicit driver and STM coordination.
-data SqlDb
+data Db
   -- | Driver, DSN string, coordination gate, idle connection stack, and shared-gate flag.
-  | MkSqlDb: SqlDriver -> String -> SqlPoolGate -> TVar (List SqlDriverConn) -> Bool -> SqlDb
+  | MkSqlDb: SqlDriver -> String -> PoolGate -> TVar (List DriverConn) -> Bool -> Db
 
 -- | Open a connection pool lazily for the given driver and DSN string.
 -- Does not open a backend connection until `sql-db-ping` or a query executes.
-sql-open: SqlDriver -> String -> [STM] Result SqlError SqlDb
-sql-open drv dsn = do
-  gate <- sql-pool-gate-new
+open: SqlDriver -> String -> [STM] Result Error Db
+open drv dsn = do
+  gate <- pool-gate-new
   idle <- tvar-new-io Nil
   Ok (MkSqlDb drv dsn gate idle False)
 
 -- | Open a pool handle participating in a shared `SqlPoolGate` across concurrent tasks.
 -- Connections checked out through a shared gate are closed on release so their slot returns immediately to waiting tasks.
-sql-open-with-gate: SqlPoolGate -> SqlDriver -> String -> [STM] Result SqlError SqlDb
-sql-open-with-gate gate drv dsn = do
+open-with-gate: PoolGate -> SqlDriver -> String -> [STM] Result Error Db
+open-with-gate gate drv dsn = do
   idle <- tvar-new-io Nil
   Ok (MkSqlDb drv dsn gate idle True)
 
 -- | Return a consistent snapshot of the pool's current statistics.
-sql-db-stats: SqlDb -> [STM] SqlDbStats
-sql-db-stats db = case db of
-  MkSqlDb _ _ gate _ _ -> sql-pool-gate-stats gate
+db-stats: Db -> [STM] DbStats
+db-stats db = case db of
+  MkSqlDb _ _ gate _ _ -> pool-gate-stats gate
 
 -- | Convert a `U64` to `I64`, clamping values above `max-bound-i64`.
 u64-to-i64-clamped: U64 -> I64
@@ -380,7 +388,7 @@ split-keep k xs kept =
     Cons x rest -> split-keep (wrapping-sub-u64 k 1) rest (Cons x kept)
 
 -- | Close a list of driver connections, returning the first error encountered.
-close-conns: List SqlDriverConn -> Result SqlError Unit -> [IO, STM] Result SqlError Unit
+close-conns: List DriverConn -> Result Error Unit -> [IO, STM] Result Error Unit
 close-conns conns first-err = case conns of
   Nil -> first-err
   Cons c rest -> do
@@ -389,7 +397,7 @@ close-conns conns first-err = case conns of
     close-conns rest next-err
 
 -- | STM transaction adjusting `max-idle` and draining excess idle connections.
-stm-set-max-idle: TVar PoolGateState -> TVar (List SqlDriverConn) -> U64 -> STM (List SqlDriverConn)
+stm-set-max-idle: TVar PoolGateState -> TVar (List DriverConn) -> U64 -> STM (List DriverConn)
 stm-set-max-idle gvar ivar n =
   stm-bind (tvar-read gvar) (\st -> case st of
     MkPoolGateState max-open _ open in-use idle-count closed waits idle-closed ->
@@ -408,7 +416,7 @@ stm-set-max-idle gvar ivar n =
                 (stm-pure evict))))
 
 -- | STM transaction adjusting `max-open`, clamping `max-idle`, and draining excess idle connections.
-stm-set-max-open: TVar PoolGateState -> TVar (List SqlDriverConn) -> U64 -> STM (List SqlDriverConn)
+stm-set-max-open: TVar PoolGateState -> TVar (List DriverConn) -> U64 -> STM (List DriverConn)
 stm-set-max-open gvar ivar n =
   stm-bind (tvar-read gvar) (\st -> case st of
     MkPoolGateState _ max-idle open in-use idle-count closed waits idle-closed ->
@@ -429,8 +437,8 @@ stm-set-max-open gvar ivar n =
 -- | Set the maximum number of open connections (`0` means unlimited).
 -- If positive and lower than `max-idle`, reduces `max-idle` and closes surplus idle connections.
 #[diverges]
-sql-db-set-max-open-conns: SqlDb -> U64 -> [IO, STM] Unit
-sql-db-set-max-open-conns db n = case db of
+db-set-max-open-conns: Db -> U64 -> [IO, STM] Unit
+db-set-max-open-conns db n = case db of
   MkSqlDb _ _ gate ivar _ -> do
     evicted <- atomically (stm-set-max-open (gate-var gate) ivar n)
     case close-conns evicted (Ok ()) of
@@ -439,8 +447,8 @@ sql-db-set-max-open-conns db n = case db of
 -- | Set the maximum number of idle connections retained in the pool (`0` retains none).
 -- Clamped to `max-open` when `max-open > 0`, closing any surplus idle connections immediately.
 #[diverges]
-sql-db-set-max-idle-conns: SqlDb -> U64 -> [IO, STM] Unit
-sql-db-set-max-idle-conns db n = case db of
+db-set-max-idle-conns: Db -> U64 -> [IO, STM] Unit
+db-set-max-idle-conns db n = case db of
   MkSqlDb _ _ gate ivar _ -> do
     evicted <- atomically (stm-set-max-idle (gate-var gate) ivar n)
     case close-conns evicted (Ok ()) of
@@ -451,16 +459,16 @@ data AcquireStep
   -- | The pool has been closed.
   | AcquireClosed: AcquireStep
   -- | An idle connection was popped from the pool.
-  | AcquireReused: SqlDriverConn -> AcquireStep
+  | AcquireReused: DriverConn -> AcquireStep
   -- | A fresh connection slot was reserved; caller must open via driver.
   | AcquireOpenNew: AcquireStep
   -- | An idle connection was evicted to make room for a fresh connection; caller must close it then open a new one.
-  | AcquireReplaceIdle: SqlDriverConn -> AcquireStep
+  | AcquireReplaceIdle: DriverConn -> AcquireStep
   -- | All slots are currently in use; caller must block until one frees up.
   | AcquireMustWait: AcquireStep
 
 -- | Non-blocking STM acquisition attempt that records `wait-count` when no slot is immediately available.
-stm-try-acquire: TVar PoolGateState -> TVar (List SqlDriverConn) -> Bool -> STM AcquireStep
+stm-try-acquire: TVar PoolGateState -> TVar (List DriverConn) -> Bool -> STM AcquireStep
 stm-try-acquire gvar ivar allow-cached =
   stm-bind (tvar-read gvar) (\st -> case st of
     MkPoolGateState max-open max-idle open in-use idle-count closed waits idle-closed ->
@@ -501,7 +509,7 @@ stm-try-acquire gvar ivar allow-cached =
                 (stm-pure AcquireMustWait)))
 
 -- | Blocking STM acquisition that retries until the pool closes or a slot opens.
-stm-wait-acquire: TVar PoolGateState -> TVar (List SqlDriverConn) -> Bool -> STM AcquireStep
+stm-wait-acquire: TVar PoolGateState -> TVar (List DriverConn) -> Bool -> STM AcquireStep
 stm-wait-acquire gvar ivar allow-cached =
   stm-bind (tvar-read gvar) (\st -> case st of
     MkPoolGateState max-open max-idle open in-use idle-count closed waits idle-closed ->
@@ -545,10 +553,10 @@ abort-reserved-slot gvar =
 
 -- | Complete an acquisition step outside STM, opening a fresh driver connection if needed.
 #[diverges]
-finish-acquire: SqlDb -> AcquireStep -> [IO, STM] Result SqlError SqlDriverConn
+finish-acquire: Db -> AcquireStep -> [IO, STM] Result Error DriverConn
 finish-acquire db step = case db of
   MkSqlDb drv dsn gate _ _ -> case step of
-    AcquireClosed -> Err SqlErrPoolClosed
+    AcquireClosed -> Err ErrPoolClosed
     AcquireReused c -> Ok c
     AcquireOpenNew -> case driver-open drv dsn of
       Ok c -> Ok c
@@ -560,11 +568,11 @@ finish-acquire db step = case db of
           Ok c -> Ok c
           Err e -> case abort-reserved-slot (gate-var gate) of
             _ -> Err e
-    AcquireMustWait -> Err SqlErrPoolClosed
+    AcquireMustWait -> Err ErrPoolClosed
 
 -- | Acquire a connection from the pool, waiting if `max-open` is reached.
 #[diverges]
-acquire-conn: SqlDb -> Bool -> [IO, STM] Result SqlError SqlDriverConn
+acquire-conn: Db -> Bool -> [IO, STM] Result Error DriverConn
 acquire-conn db allow-cached = case db of
   MkSqlDb _ _ gate ivar _ -> do
     step <- atomically (stm-try-acquire (gate-var gate) ivar allow-cached)
@@ -576,7 +584,7 @@ acquire-conn db allow-cached = case db of
 
 -- | STM transaction returning a connection to the idle stack or releasing its slot.
 -- Returns `True` when the caller must close the connection outside STM.
-stm-release-conn: TVar PoolGateState -> TVar (List SqlDriverConn) -> Bool -> SqlDriverConn -> Bool -> STM Bool
+stm-release-conn: TVar PoolGateState -> TVar (List DriverConn) -> Bool -> DriverConn -> Bool -> STM Bool
 stm-release-conn gvar ivar shared-gate conn keep =
   stm-bind (tvar-read gvar) (\st -> case st of
     MkPoolGateState max-open max-idle open in-use idle-count closed waits idle-closed ->
@@ -597,7 +605,7 @@ stm-release-conn gvar ivar shared-gate conn keep =
 
 -- | Return a checked-out connection to the pool, closing it when unhealthy or over the idle limit.
 #[diverges]
-release-conn: SqlDb -> SqlDriverConn -> Bool -> [IO, STM] Unit
+release-conn: Db -> DriverConn -> Bool -> [IO, STM] Unit
 release-conn db conn keep = case db of
   MkSqlDb _ _ gate ivar shared-gate -> do
     should-close <- atomically (stm-release-conn (gate-var gate) ivar shared-gate conn keep)
@@ -607,7 +615,7 @@ release-conn db conn keep = case db of
       False -> ()
 
 -- | STM transaction marking the pool closed and draining all idle connections.
-stm-close-pool: TVar PoolGateState -> TVar (List SqlDriverConn) -> STM (List SqlDriverConn)
+stm-close-pool: TVar PoolGateState -> TVar (List DriverConn) -> STM (List DriverConn)
 stm-close-pool gvar ivar =
   stm-bind (tvar-read gvar) (\st -> case st of
     MkPoolGateState max-open max-idle open in-use idle-count _ waits idle-closed ->
@@ -622,17 +630,17 @@ stm-close-pool gvar ivar =
 -- | Close the database pool, preventing new operations and closing all idle connections.
 -- Idempotent when called more than once.
 #[diverges]
-sql-db-close: SqlDb -> [IO, STM] Result SqlError Unit
-sql-db-close db = case db of
+db-close: Db -> [IO, STM] Result Error Unit
+db-close db = case db of
   MkSqlDb _ _ gate ivar _ -> do
     idle-conns <- atomically (stm-close-pool (gate-var gate) ivar)
     close-conns idle-conns (Ok ())
 
 -- | Execute a non-query statement on a single connection, falling back to prepare on `SqlErrSkip`.
-exec-on-conn: SqlDriverConn -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult
+exec-on-conn: DriverConn -> String -> List NamedArg -> [IO, STM] Result Error ExecResult
 exec-on-conn conn query args =
   case driver-conn-exec conn query args of
-    Err SqlErrSkip ->
+    Err ErrSkip ->
       case driver-conn-prepare conn query of
         Err e -> Err e
         Ok stmt -> do
@@ -643,11 +651,11 @@ exec-on-conn conn query args =
 
 -- | Execute a query on a single connection, falling back to prepare on `SqlErrSkip`.
 -- Returns the driver rows plus an optional fallback statement that must close with the rows.
-query-on-conn: SqlDriverConn -> String -> List SqlNamedArg -> [IO, STM] Result SqlError (SqlDriverRows, Option SqlDriverStmt)
+query-on-conn: DriverConn -> String -> List NamedArg -> [IO, STM] Result Error (DriverRows, Option DriverStmt)
 query-on-conn conn query args =
   case driver-conn-query conn query args of
     Ok drows -> Ok (drows, None)
-    Err SqlErrSkip ->
+    Err ErrSkip ->
       case driver-conn-prepare conn query of
         Err e -> Err e
         Ok stmt ->
@@ -664,7 +672,7 @@ max-bad-conn-retries = 2
 -- | Run a connection action with up to 2 automatic retries on `SqlErrBadConn`.
 -- Attempt 0 may reuse an idle connection; retries open fresh connections.
 #[diverges]
-with-retry: forall a. SqlDb -> U64 -> (SqlDriverConn -> [IO, STM] Result SqlError a) -> [IO, STM] Result SqlError a
+with-retry: forall a. Db -> U64 -> (DriverConn -> [IO, STM] Result Error a) -> [IO, STM] Result Error a
 with-retry db attempt action =
   let allow-cached = eq-u64 attempt 0 in
   case acquire-conn db allow-cached of
@@ -673,43 +681,43 @@ with-retry db attempt action =
       case action conn of
         Ok v -> case release-conn db conn True of
           _ -> Ok v
-        Err SqlErrBadConn ->
+        Err ErrBadConn ->
           case release-conn db conn False of
             _ -> if lt-u64 attempt max-bad-conn-retries then with-retry db (wrapping-add-u64 attempt 1) action
-                 else Err SqlErrBadConn
+                 else Err ErrBadConn
         Err e -> case release-conn db conn True of
           _ -> Err e
 
 -- | Verify connectivity to the database, establishing a connection if necessary.
 -- Retries automatically on `SqlErrBadConn`.
 #[diverges]
-sql-db-ping: SqlDb -> [IO, STM] Result SqlError Unit
-sql-db-ping db = with-retry db 0 (\conn -> driver-conn-ping conn)
+db-ping: Db -> [IO, STM] Result Error Unit
+db-ping db = with-retry db 0 (\conn -> driver-conn-ping conn)
 
 -- | Execute a statement that does not return rows, retrying on `SqlErrBadConn`.
 #[diverges]
-sql-db-exec: SqlDb -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult
-sql-db-exec db query args = with-retry db 0 (\conn -> exec-on-conn conn query args)
+db-exec: Db -> String -> List NamedArg -> [IO, STM] Result Error ExecResult
+db-exec db query args = with-retry db 0 (\conn -> exec-on-conn conn query args)
 
 -- ---------------------------------------------------------------------------
 -- Rows cursor
 -- ---------------------------------------------------------------------------
 
 -- | Active query result cursor. Must be exhausted or closed to release its connection.
-data SqlRows
+data Rows
   -- | Underlying driver rows, cached column names, closed flag, and cleanup hook taking connection health.
   | MkSqlRows:
-    SqlDriverRows ->
+    DriverRows ->
     List String ->
     TVar Bool ->
-    (Bool -> [IO, STM] Result SqlError Unit) ->
-    SqlRows
+    (Bool -> [IO, STM] Result Error Unit) ->
+    Rows
 
 -- | Wrap a driver row cursor with cached column names and an idempotent close hook.
 make-sql-rows:
-  SqlDriverRows ->
-  (Bool -> [IO, STM] Result SqlError Unit) ->
-  [IO, STM] SqlRows
+  DriverRows ->
+  (Bool -> [IO, STM] Result Error Unit) ->
+  [IO, STM] Rows
 make-sql-rows drows on-close = do
   cols <- driver-rows-columns drows
   closed-var <- tvar-new-io False
@@ -725,7 +733,7 @@ claim-close-flag flag =
 
 -- | Internal close helper propagating connection health to the release hook.
 #[diverges]
-close-rows-internal: SqlRows -> Bool -> [IO, STM] Result SqlError Unit
+close-rows-internal: Rows -> Bool -> [IO, STM] Result Error Unit
 close-rows-internal rows healthy = case rows of
   MkSqlRows drows _ closed-var on-close -> do
     claimed <- claim-close-flag closed-var
@@ -740,51 +748,51 @@ close-rows-internal rows healthy = case rows of
 
 -- | Close a row cursor and return any associated connection to the pool. Idempotent.
 #[diverges]
-sql-rows-close: SqlRows -> [IO, STM] Result SqlError Unit
+sql-rows-close: Rows -> [IO, STM] Result Error Unit
 sql-rows-close rows = close-rows-internal rows True
 
 -- | Return the column names of a result set.
-sql-rows-columns: SqlRows -> [IO, STM] List String
-sql-rows-columns rows = case rows of
+rows-columns: Rows -> [IO, STM] List String
+rows-columns rows = case rows of
   MkSqlRows _ cols _ _ -> cols
 
 -- | Return detailed column metadata for a result set.
-sql-rows-column-types: SqlRows -> [IO, STM] List SqlColumnType
-sql-rows-column-types rows = case rows of
+rows-column-types: Rows -> [IO, STM] List ColumnType
+rows-column-types rows = case rows of
   MkSqlRows drows _ _ _ -> driver-rows-column-types drows
 
 -- | Read the next row from the cursor. Automatically closes the cursor on EOF or error.
 #[diverges]
-sql-rows-next: SqlRows -> [IO, STM] Result SqlError (Option SqlRow)
-sql-rows-next rows = case rows of
+rows-next: Rows -> [IO, STM] Result Error (Option Row)
+rows-next rows = case rows of
   MkSqlRows drows cols closed-var _ ->
     if tvar-read-io closed-var then Ok None
     else case driver-rows-next drows of
-      Ok (Some vals) -> Ok (Some (sql-row cols vals))
+      Ok (Some vals) -> Ok (Some (sql/row cols vals))
       Ok None -> case close-rows-internal rows True of
         Err e -> Err e
         Ok _ -> Ok None
-      Err SqlErrBadConn -> case close-rows-internal rows False of
-        _ -> Err SqlErrBadConn
+      Err ErrBadConn -> case close-rows-internal rows False of
+        _ -> Err ErrBadConn
       Err e -> case close-rows-internal rows True of
         _ -> Err e
 
 -- | Tail-recursive accumulator draining a row cursor until EOF or error.
 #[diverges]
-collect-rows: SqlRows -> List SqlRow -> [IO, STM] Result SqlError (List SqlRow)
-collect-rows rows acc = case sql-rows-next rows of
+collect-rows: Rows -> List Row -> [IO, STM] Result Error (List Row)
+collect-rows rows acc = case rows-next rows of
   Err e -> Err e
   Ok None -> Ok (reverse acc)
   Ok (Some row) -> collect-rows rows (Cons row acc)
 
 -- | Materialize all remaining rows into a list and close the cursor.
 #[diverges]
-sql-rows-all: SqlRows -> [IO, STM] Result SqlError (List SqlRow)
-sql-rows-all rows = collect-rows rows Nil
+rows-all: Rows -> [IO, STM] Result Error (List Row)
+rows-all rows = collect-rows rows Nil
 
 -- | Execute a query on a pool with automatic `SqlErrBadConn` retries.
 #[diverges]
-db-query-attempt: SqlDb -> String -> List SqlNamedArg -> U64 -> [IO, STM] Result SqlError SqlRows
+db-query-attempt: Db -> String -> List NamedArg -> U64 -> [IO, STM] Result Error Rows
 db-query-attempt db query args attempt =
   let allow-cached = eq-u64 attempt 0 in
   case acquire-conn db allow-cached of
@@ -800,26 +808,26 @@ db-query-attempt db query args attempt =
               release-conn db conn healthy
               stmt-res)
             Ok rows
-        Err SqlErrBadConn ->
+        Err ErrBadConn ->
           case release-conn db conn False of
             _ -> if lt-u64 attempt max-bad-conn-retries then db-query-attempt db query args (wrapping-add-u64 attempt 1)
-                 else Err SqlErrBadConn
+                 else Err ErrBadConn
         Err e -> case release-conn db conn True of
           _ -> Err e
 
 -- | Execute a query returning a streaming row cursor, retrying on `SqlErrBadConn`.
 #[diverges]
-sql-db-query: SqlDb -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlRows
-sql-db-query db query args = db-query-attempt db query args 0
+db-query: Db -> String -> List NamedArg -> [IO, STM] Result Error Rows
+db-query db query args = db-query-attempt db query args 0
 
 -- | Take the first row from a cursor and close it, returning `SqlErrNoRows` when empty.
 #[diverges]
-take-single-row: SqlRows -> [IO, STM] Result SqlError SqlRow
-take-single-row rows = case sql-rows-next rows of
+take-single-row: Rows -> [IO, STM] Result Error Row
+take-single-row rows = case rows-next rows of
   Err e -> case sql-rows-close rows of
     _ -> Err e
   Ok None -> case sql-rows-close rows of
-    _ -> Err SqlErrNoRows
+    _ -> Err ErrNoRows
   Ok (Some row) -> case sql-rows-close rows of
     Err e -> Err e
     Ok _ -> Ok row
@@ -827,8 +835,8 @@ take-single-row rows = case sql-rows-next rows of
 -- | Execute a query expected to return at most one row and automatically close its cursor.
 -- Returns `Err SqlErrNoRows` when the query yields no rows.
 #[diverges]
-sql-db-query-row: SqlDb -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlRow
-sql-db-query-row db query args = case sql-db-query db query args of
+db-query-row: Db -> String -> List NamedArg -> [IO, STM] Result Error Row
+db-query-row db query args = case db-query db query args of
   Err e -> Err e
   Ok rows -> take-single-row rows
 
@@ -837,16 +845,16 @@ sql-db-query-row db query args = case sql-db-query db query args of
 -- ---------------------------------------------------------------------------
 
 -- | A prepared statement bound either to a connection pool or an active transaction.
-data SqlStmt
+data Stmt
   -- | Pool-scoped prepared statement: query text, pool reference, and closed flag.
-  | PoolStmt: SqlDb -> String -> TVar Bool -> SqlStmt
+  | PoolStmt: Db -> String -> TVar Bool -> Stmt
   -- | Transaction-scoped prepared statement: transaction done flag, driver statement, and closed flag.
-  | TxStmt: TVar Bool -> SqlDriverStmt -> TVar Bool -> SqlStmt
+  | TxStmt: TVar Bool -> DriverStmt -> TVar Bool -> Stmt
 
 -- | Prepare a statement against the pool, validating it on a connection immediately.
 #[diverges]
-sql-db-prepare: SqlDb -> String -> [IO, STM] Result SqlError SqlStmt
-sql-db-prepare db query =
+db-prepare: Db -> String -> [IO, STM] Result Error Stmt
+db-prepare db query =
   case with-retry db 0 (\conn ->
     case driver-conn-prepare conn query of
       Err e -> Err e
@@ -858,17 +866,17 @@ sql-db-prepare db query =
 
 -- | Execute a pool-scoped prepared statement on a checked-out connection with retry.
 #[diverges]
-pool-stmt-query-attempt: SqlDb -> String -> List SqlNamedArg -> U64 -> [IO, STM] Result SqlError SqlRows
+pool-stmt-query-attempt: Db -> String -> List NamedArg -> U64 -> [IO, STM] Result Error Rows
 pool-stmt-query-attempt db query args attempt =
   let allow-cached = eq-u64 attempt 0 in
   case acquire-conn db allow-cached of
     Err e -> Err e
     Ok conn ->
       case driver-conn-prepare conn query of
-        Err SqlErrBadConn ->
+        Err ErrBadConn ->
           case release-conn db conn False of
             _ -> if lt-u64 attempt max-bad-conn-retries then pool-stmt-query-attempt db query args (wrapping-add-u64 attempt 1)
-                 else Err SqlErrBadConn
+                 else Err ErrBadConn
         Err e -> case release-conn db conn True of
           _ -> Err e
         Ok drv-stmt ->
@@ -879,11 +887,11 @@ pool-stmt-query-attempt db query args attempt =
                 release-conn db conn healthy
                 r1)
               Ok rows
-            Err SqlErrBadConn ->
+            Err ErrBadConn ->
               case driver-stmt-close drv-stmt of
                 _ -> case release-conn db conn False of
                   _ -> if lt-u64 attempt max-bad-conn-retries then pool-stmt-query-attempt db query args (wrapping-add-u64 attempt 1)
-                       else Err SqlErrBadConn
+                       else Err ErrBadConn
             Err e ->
               case driver-stmt-close drv-stmt of
                 _ -> case release-conn db conn True of
@@ -891,10 +899,10 @@ pool-stmt-query-attempt db query args attempt =
 
 -- | Execute a prepared statement without returning rows.
 #[diverges]
-sql-stmt-exec: SqlStmt -> List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult
+sql-stmt-exec: Stmt -> List NamedArg -> [IO, STM] Result Error ExecResult
 sql-stmt-exec stmt args = case stmt of
   PoolStmt db query closed-var ->
-    if tvar-read-io closed-var then Err (SqlErrDriver "sql: statement is closed")
+    if tvar-read-io closed-var then Err (ErrDriver "sql: statement is closed")
     else with-retry db 0 (\conn ->
       case driver-conn-prepare conn query of
         Err e -> Err e
@@ -903,34 +911,34 @@ sql-stmt-exec stmt args = case stmt of
           case driver-stmt-close drv-stmt of
             _ -> res)
   TxStmt tx-done drv-stmt closed-var ->
-    if tvar-read-io tx-done then Err SqlErrTxDone
-    else if tvar-read-io closed-var then Err (SqlErrDriver "sql: statement is closed")
+    if tvar-read-io tx-done then Err ErrTxDone
+    else if tvar-read-io closed-var then Err (ErrDriver "sql: statement is closed")
     else driver-stmt-exec drv-stmt args
 
 -- | Execute a prepared statement returning a row cursor.
 #[diverges]
-sql-stmt-query: SqlStmt -> List SqlNamedArg -> [IO, STM] Result SqlError SqlRows
+sql-stmt-query: Stmt -> List NamedArg -> [IO, STM] Result Error Rows
 sql-stmt-query stmt args = case stmt of
   PoolStmt db query closed-var ->
-    if tvar-read-io closed-var then Err (SqlErrDriver "sql: statement is closed")
+    if tvar-read-io closed-var then Err (ErrDriver "sql: statement is closed")
     else pool-stmt-query-attempt db query args 0
   TxStmt tx-done drv-stmt closed-var ->
-    if tvar-read-io tx-done then Err SqlErrTxDone
-    else if tvar-read-io closed-var then Err (SqlErrDriver "sql: statement is closed")
+    if tvar-read-io tx-done then Err ErrTxDone
+    else if tvar-read-io closed-var then Err (ErrDriver "sql: statement is closed")
     else case driver-stmt-query drv-stmt args of
       Err e -> Err e
       Ok drows -> Ok (make-sql-rows drows (\_ -> Ok ()))
 
 -- | Execute a prepared statement expected to return a single row, closing the cursor automatically.
 #[diverges]
-sql-stmt-query-row: SqlStmt -> List SqlNamedArg -> [IO, STM] Result SqlError SqlRow
-sql-stmt-query-row stmt args = case sql-stmt-query stmt args of
+stmt-query-row: Stmt -> List NamedArg -> [IO, STM] Result Error Row
+stmt-query-row stmt args = case sql-stmt-query stmt args of
   Err e -> Err e
   Ok rows -> take-single-row rows
 
 -- | Close a prepared statement. Idempotent.
 #[diverges]
-sql-stmt-close: SqlStmt -> [IO, STM] Result SqlError Unit
+sql-stmt-close: Stmt -> [IO, STM] Result Error Unit
 sql-stmt-close stmt = case stmt of
   PoolStmt _ _ closed-var ->
     case claim-close-flag closed-var of
@@ -946,11 +954,11 @@ sql-stmt-close stmt = case stmt of
 -- | An active database transaction pinning one pooled connection until commit or rollback.
 data SqlTx
   -- | Owning pool, pinned connection, driver tx handle, finished flag, and tracked tx statements.
-  | MkSqlTx: SqlDb -> SqlDriverConn -> SqlDriverTx -> TVar Bool -> TVar (List SqlStmt) -> SqlTx
+  | MkSqlTx: Db -> DriverConn -> DriverTx -> TVar Bool -> TVar (List Stmt) -> SqlTx
 
 -- | Attempt to begin a transaction on a pooled connection with `SqlErrBadConn` retries.
 #[diverges]
-begin-tx-attempt: SqlDb -> SqlTxOptions -> U64 -> [IO, STM] Result SqlError SqlTx
+begin-tx-attempt: Db -> TxOptions -> U64 -> [IO, STM] Result Error SqlTx
 begin-tx-attempt db opts attempt =
   let allow-cached = eq-u64 attempt 0 in
   case acquire-conn db allow-cached of
@@ -961,26 +969,26 @@ begin-tx-attempt db opts attempt =
           done-var <- tvar-new-io False
           stmts-var <- tvar-new-io Nil
           Ok (MkSqlTx db conn drv-tx done-var stmts-var)
-        Err SqlErrBadConn ->
+        Err ErrBadConn ->
           case release-conn db conn False of
             _ -> if lt-u64 attempt max-bad-conn-retries then begin-tx-attempt db opts (wrapping-add-u64 attempt 1)
-                 else Err SqlErrBadConn
+                 else Err ErrBadConn
         Err e -> case release-conn db conn True of
           _ -> Err e
 
 -- | Begin a transaction with default options (`IsolationDefault`, read-write).
 #[diverges]
-sql-db-begin: SqlDb -> [IO, STM] Result SqlError SqlTx
-sql-db-begin db = sql-db-begin-tx db sql-tx-options-default
+db-begin: Db -> [IO, STM] Result Error SqlTx
+db-begin db = db-begin-tx db tx-options-default
 
 -- | Begin a transaction with explicit isolation and read-only options.
 #[diverges]
-sql-db-begin-tx: SqlDb -> SqlTxOptions -> [IO, STM] Result SqlError SqlTx
-sql-db-begin-tx db opts = begin-tx-attempt db opts 0
+db-begin-tx: Db -> TxOptions -> [IO, STM] Result Error SqlTx
+db-begin-tx db opts = begin-tx-attempt db opts 0
 
 -- | Close all statements tracked by a finishing transaction.
 #[diverges]
-close-tx-stmts: List SqlStmt -> [IO, STM] Unit
+close-tx-stmts: List Stmt -> [IO, STM] Unit
 close-tx-stmts stmts = case stmts of
   Nil -> ()
   Cons s rest -> case sql-stmt-close s of
@@ -988,18 +996,18 @@ close-tx-stmts stmts = case stmts of
 
 -- | Execute a non-query statement within an active transaction.
 #[diverges]
-sql-tx-exec: SqlTx -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlExecResult
-sql-tx-exec tx query args = case tx of
+tx-exec: SqlTx -> String -> List NamedArg -> [IO, STM] Result Error ExecResult
+tx-exec tx query args = case tx of
   MkSqlTx _ conn _ done-var _ ->
-    if tvar-read-io done-var then Err SqlErrTxDone
+    if tvar-read-io done-var then Err ErrTxDone
     else exec-on-conn conn query args
 
 -- | Execute a query within an active transaction. Closing the rows does not release the transaction's connection.
 #[diverges]
-sql-tx-query: SqlTx -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlRows
-sql-tx-query tx query args = case tx of
+tx-query: SqlTx -> String -> List NamedArg -> [IO, STM] Result Error Rows
+tx-query tx query args = case tx of
   MkSqlTx _ conn _ done-var _ ->
-    if tvar-read-io done-var then Err SqlErrTxDone
+    if tvar-read-io done-var then Err ErrTxDone
     else case query-on-conn conn query args of
       Err e -> Err e
       Ok pair -> case pair of
@@ -1011,17 +1019,17 @@ sql-tx-query tx query args = case tx of
 
 -- | Execute a single-row query within an active transaction, returning `SqlErrNoRows` when empty.
 #[diverges]
-sql-tx-query-row: SqlTx -> String -> List SqlNamedArg -> [IO, STM] Result SqlError SqlRow
-sql-tx-query-row tx query args = case sql-tx-query tx query args of
+tx-query-row: SqlTx -> String -> List NamedArg -> [IO, STM] Result Error Row
+tx-query-row tx query args = case tx-query tx query args of
   Err e -> Err e
   Ok rows -> take-single-row rows
 
 -- | Prepare a statement bound to an active transaction.
 #[diverges]
-sql-tx-prepare: SqlTx -> String -> [IO, STM] Result SqlError SqlStmt
-sql-tx-prepare tx query = case tx of
+tx-prepare: SqlTx -> String -> [IO, STM] Result Error Stmt
+tx-prepare tx query = case tx of
   MkSqlTx _ conn _ done-var stmts-var ->
-    if tvar-read-io done-var then Err SqlErrTxDone
+    if tvar-read-io done-var then Err ErrTxDone
     else case driver-conn-prepare conn query of
       Err e -> Err e
       Ok drv-stmt -> do
@@ -1033,34 +1041,34 @@ sql-tx-prepare tx query = case tx of
 -- | Commit an active transaction and release its connection back to the pool.
 -- Returns `Err SqlErrTxDone` if the transaction was already committed or rolled back.
 #[diverges]
-sql-tx-commit: SqlTx -> [IO, STM] Result SqlError Unit
-sql-tx-commit tx = case tx of
+tx-commit: SqlTx -> [IO, STM] Result Error Unit
+tx-commit tx = case tx of
   MkSqlTx db conn drv-tx done-var stmts-var -> do
     claimed <- claim-close-flag done-var
     case claimed of
-      False -> Err SqlErrTxDone
+      False -> Err ErrTxDone
       True -> do
         stmts <- atomically (tvar-swap stmts-var Nil)
         close-tx-stmts stmts
         res <- driver-tx-commit drv-tx
-        let healthy = case res of Err SqlErrBadConn -> False; _ -> True
+        let healthy = case res of Err ErrBadConn -> False; _ -> True
         release-conn db conn healthy
         res
 
 -- | Roll back an active transaction and release its connection back to the pool.
 -- Returns `Err SqlErrTxDone` if the transaction was already committed or rolled back.
 #[diverges]
-sql-tx-rollback: SqlTx -> [IO, STM] Result SqlError Unit
-sql-tx-rollback tx = case tx of
+tx-rollback: SqlTx -> [IO, STM] Result Error Unit
+tx-rollback tx = case tx of
   MkSqlTx db conn drv-tx done-var stmts-var -> do
     claimed <- claim-close-flag done-var
     case claimed of
-      False -> Err SqlErrTxDone
+      False -> Err ErrTxDone
       True -> do
         stmts <- atomically (tvar-swap stmts-var Nil)
         close-tx-stmts stmts
         res <- driver-tx-rollback drv-tx
-        let healthy = case res of Err SqlErrBadConn -> False; _ -> True
+        let healthy = case res of Err ErrBadConn -> False; _ -> True
         release-conn db conn healthy
         res
 
@@ -1097,23 +1105,23 @@ data MemDbState
 
 -- | Shareable transactional in-memory database store.
 -- Contains only shareable types and a `TVar`, so concurrent tasks may share one store safely.
-data SqlMemoryStore
+data MemoryStore
   -- | Transactional cell storing the database tables and connection counters.
-  | MkSqlMemoryStore: TVar MemDbState -> SqlMemoryStore
+  | MkSqlMemoryStore: TVar MemDbState -> MemoryStore
 
 -- | Create an empty shareable in-memory SQL store.
-sql-memory-store-new: [STM] SqlMemoryStore
-sql-memory-store-new = MkSqlMemoryStore (tvar-new-io (MkMemDbState Nil 0 0))
+memory-store-new: [STM] MemoryStore
+memory-store-new = MkSqlMemoryStore (tvar-new-io (MkMemDbState Nil 0 0))
 
 -- | Return the total number of driver connections opened against a memory store.
-sql-memory-store-open-count: SqlMemoryStore -> [STM] I64
-sql-memory-store-open-count store = case store of
+memory-store-open-count: MemoryStore -> [STM] I64
+memory-store-open-count store = case store of
   MkSqlMemoryStore tv -> case tvar-read-io tv of
     MkMemDbState _ opens _ -> opens
 
 -- | Return the total number of driver connections closed against a memory store.
-sql-memory-store-close-count: SqlMemoryStore -> [STM] I64
-sql-memory-store-close-count store = case store of
+memory-store-close-count: MemoryStore -> [STM] I64
+memory-store-close-count store = case store of
   MkSqlMemoryStore tv -> case tvar-read-io tv of
     MkMemDbState _ _ closes -> closes
 
@@ -1123,21 +1131,21 @@ bytes-to-u8s-go b i rem acc =
   if rem == 0 || le-i64 i 0 then acc
   else
     let idx = wrapping-sub-i64 i 1 in
-    if 0 <= idx && idx < bytes-len-i64 b then
-      bytes-to-u8s-go b idx (rem - 1) (Cons (bytes-get-u8-at b idx) acc)
+    if 0 <= idx && idx < len-i64 b then
+      bytes-to-u8s-go b idx (rem - 1) (Cons (get-u8-at b idx) acc)
     else acc
 
 -- | Convert a byte buffer into a shareable byte list.
 bytes-to-u8s: Bytes -> List U8
-bytes-to-u8s b = bytes-to-u8s-go b (bytes-len-i64 b) (bytes-len b) Nil
+bytes-to-u8s b = bytes-to-u8s-go b (len-i64 b) (len b) Nil
 
 -- | Convert a `String` into a shareable UTF-8 byte list.
 str-to-u8s: String -> List U8
-str-to-u8s s = bytes-to-u8s (string-to-bytes s)
+str-to-u8s s = bytes-to-u8s (to-bytes s)
 
 -- | Convert a UTF-8 byte list back into a `String`.
 u8s-to-str: List U8 -> String
-u8s-to-str xs = case string-from-bytes (bytes-from-u8s xs) of
+u8s-to-str xs = case from-bytes (from-u8s xs) of
   Some s -> s
   None -> ""
 
@@ -1152,7 +1160,7 @@ u8-list-eq a b = case a of
     Cons y ry -> eq-u8 x y && u8-list-eq rx ry
 
 -- | Convert a `SqlValue` into its shareable `MemVal` representation.
-sql-to-mem: SqlValue -> MemVal
+sql-to-mem: Value -> MemVal
 sql-to-mem v = case v of
   SqlNull -> MemNull
   SqlBool b -> MemBool b
@@ -1163,14 +1171,14 @@ sql-to-mem v = case v of
   SqlTimestamp ts -> MemTimestamp ts
 
 -- | Convert a `MemVal` back into a `SqlValue`.
-mem-to-sql: MemVal -> SqlValue
+mem-to-sql: MemVal -> Value
 mem-to-sql v = case v of
   MemNull -> SqlNull
   MemBool b -> SqlBool b
   MemInt n -> SqlInt n
   MemFloat f -> SqlFloat f
   MemString xs -> SqlString (u8s-to-str xs)
-  MemBytes xs -> SqlBytes (bytes-from-u8s xs)
+  MemBytes xs -> SqlBytes (from-u8s xs)
   MemTimestamp ts -> SqlTimestamp ts
 
 -- | Structural equality on `MemVal` for WHERE predicate matching.
@@ -1186,7 +1194,7 @@ mem-val-eq a b = case (a, b) of
   _ -> False
 
 -- | Map a list of `MemVal` cells back to `SqlValue`.
-mem-row-to-sql: List MemVal -> List SqlValue
+mem-row-to-sql: List MemVal -> List Value
 mem-row-to-sql xs = map mem-to-sql xs
 
 -- | Map a list of byte-list column names back to `String`.
@@ -1202,19 +1210,19 @@ ascii-upper-byte b =
 -- | Convert an ASCII string to uppercase for keyword matching.
 ascii-upper-into: Bytes -> Bytes -> I64 -> Nat -> Unit
 ascii-upper-into dst src i rem =
-  if rem > 0 && 0 <= i && i < bytes-len-i64 src && i < bytes-len-i64 dst then
-    let u = bytes-set-u8-at dst i (ascii-upper-byte (bytes-get-u8-at src i)) in
+  if rem > 0 && 0 <= i && i < len-i64 src && i < len-i64 dst then
+    let u = set-u8-at dst i (ascii-upper-byte (get-u8-at src i)) in
     ascii-upper-into dst src (wrapping-add-i64 i 1) (rem - 1)
   else ()
 
 -- | Return an uppercase ASCII copy of a string.
 ascii-upper: String -> String
 ascii-upper s =
-  let src = string-to-bytes s in
-  let n = bytes-len-i64 src in
-  let dst = bytes-new (nat-from-i64 n) in
-  let u = ascii-upper-into dst src 0 (bytes-len src) in
-  case string-from-bytes dst of
+  let src = to-bytes s in
+  let n = len-i64 src in
+  let dst = new (from-i64 n) in
+  let u = ascii-upper-into dst src 0 (len src) in
+  case from-bytes dst of
     Some t -> t
     None -> ""
 
@@ -1229,14 +1237,14 @@ is-punct-byte b = eq-u8 b 40 || eq-u8 b 41 || eq-u8 b 44 || eq-u8 b 61
 -- | Slice `[start, end)` from a byte buffer as UTF-8 text.
 slice-text: Bytes -> I64 -> I64 -> String
 slice-text b start end =
-  if 0 <= start && start <= end && end <= bytes-len-i64 b then
-    let ns = nat-from-i64 start in
-    let ne = nat-from-i64 end in
-    if ne <= bytes-len b && ns <= ne then
+  if 0 <= start && start <= end && end <= len-i64 b then
+    let ns = from-i64 start in
+    let ne = from-i64 end in
+    if ne <= len b && ns <= ne then
       let n = ne - ns in
-      let out = bytes-new n in
-      let copied = bytes-copy-range out b 0 ns n in
-      case string-from-bytes out of
+      let out = new n in
+      let copied = copy-range out b 0 ns n in
+      case from-bytes out of
         Some s -> s
         None -> ""
     else ""
@@ -1245,8 +1253,8 @@ slice-text b start end =
 -- | Scan a non-separator, non-punctuation token starting at `i`.
 scan-word-end: Bytes -> I64 -> Nat -> I64
 scan-word-end b i rem =
-  if rem > 0 && 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if rem > 0 && 0 <= i && i < len-i64 b then
+    let c = get-u8-at b i in
     if is-sep-byte c || is-punct-byte c then i
     else scan-word-end b (wrapping-add-i64 i 1) (rem - 1)
   else i
@@ -1254,8 +1262,8 @@ scan-word-end b i rem =
 -- | Tokenize a SQL statement into words and punctuation tokens `(`, `)`, `,`, `=`.
 tokenize-go: Bytes -> I64 -> Nat -> List String -> List String
 tokenize-go b i rem acc =
-  if rem > 0 && 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if rem > 0 && 0 <= i && i < len-i64 b then
+    let c = get-u8-at b i in
     let i1 = wrapping-add-i64 i 1 in
     if is-sep-byte c then tokenize-go b i1 (rem - 1) acc
     else if is-punct-byte c then
@@ -1268,28 +1276,28 @@ tokenize-go b i rem acc =
 -- | Tokenize a mini-SQL query string.
 tokenize-sql: String -> List String
 tokenize-sql q =
-  let b = string-to-bytes q in
-  tokenize-go b 0 (bytes-len b) Nil
+  let b = to-bytes q in
+  tokenize-go b 0 (len b) Nil
 -- | Check whether a token begins with a specific ASCII byte.
 starts-with-byte: String -> U8 -> Bool
 starts-with-byte s code =
-  let b = string-to-bytes s in
-  if 0 < bytes-len-i64 b then eq-u8 (bytes-get-u8-at b 0) code else False
+  let b = to-bytes s in
+  if 0 < len-i64 b then eq-u8 (get-u8-at b 0) code else False
 
 -- | Drop the first byte of a string.
 drop-first-byte: String -> String
 drop-first-byte s =
-  let b = string-to-bytes s in
-  let n = bytes-len-i64 b in
+  let b = to-bytes s in
+  let n = len-i64 b in
   if 0 < n then slice-text b 1 n else ""
 
 -- | Parse a positive 1-based decimal index after `$` (e.g. `$1` -> `Some 0`).
 parse-pos-digits: Bytes -> I64 -> Nat -> U64 -> Option U64
 parse-pos-digits b i rem acc =
-  if 0 <= i && i < bytes-len-i64 b then
+  if 0 <= i && i < len-i64 b then
     if rem == 0 then None
     else
-      let c = bytes-get-u8-at b i in
+      let c = get-u8-at b i in
       if ge-u8 c 48 && le-u8 c 57 then
         let d = u8-to-u64 (wrapping-sub-u8 c 48) in
         case checked-mul-u64 acc 10 of
@@ -1300,49 +1308,49 @@ parse-pos-digits b i rem acc =
       else None
   else if eq-u64 acc 0 then None else Some (wrapping-sub-u64 acc 1)
 -- | Look up a named argument by parameter name.
-find-named-arg: List SqlNamedArg -> String -> Option SqlValue
+find-named-arg: List NamedArg -> String -> Option Value
 find-named-arg args name = case args of
   Nil -> None
   Cons a rest -> case a of
-    SqlNamed n v -> if n == name then Some v else find-named-arg rest name
-    SqlPositional _ -> find-named-arg rest name
+    Named n v -> if n == name then Some v else find-named-arg rest name
+    Positional _ -> find-named-arg rest name
 
 -- | Look up the `idx`-th argument (0-based) in the argument list.
-nth-arg-value: List SqlNamedArg -> U64 -> Option SqlValue
+nth-arg-value: List NamedArg -> U64 -> Option Value
 nth-arg-value args idx = case args of
   Nil -> None
   Cons a rest ->
-    if eq-u64 idx 0 then Some (sql-arg-value a)
+    if eq-u64 idx 0 then Some (arg-value a)
     else nth-arg-value rest (wrapping-sub-u64 idx 1)
 
 -- | Resolve a placeholder token (`?`, `$N`, `@name`, `:name`) against `args` and current positional cursor.
-resolve-placeholder: String -> List SqlNamedArg -> U64 -> Result SqlError (SqlValue, U64)
+resolve-placeholder: String -> List NamedArg -> U64 -> Result Error (Value, U64)
 resolve-placeholder tok args pos =
   if tok == "?" then
     case nth-arg-value args pos of
       Some v -> Ok (v, wrapping-add-u64 pos 1)
-      None -> Err (SqlErrDriver "missing positional parameter")
+      None -> Err (ErrDriver "missing positional parameter")
   else if starts-with-byte tok 64 || starts-with-byte tok 58 then
     let name = drop-first-byte tok in
     case find-named-arg args name of
       Some v -> Ok (v, pos)
-      None -> Err (SqlErrDriver (string-concat "missing named parameter: " name))
+      None -> Err (ErrDriver (string/concat "missing named parameter: " name))
   else if starts-with-byte tok 36 then
-    let rest = string-to-bytes (drop-first-byte tok) in
-    case parse-pos-digits rest 0 (bytes-len rest) 0 of
+    let rest = to-bytes (drop-first-byte tok) in
+    case parse-pos-digits rest 0 (len rest) 0 of
       Some idx -> case nth-arg-value args idx of
         Some v -> Ok (v, pos)
-        None -> Err (SqlErrDriver (string-concat "missing positional parameter: " tok))
-      None -> Err (SqlErrDriver (string-concat "invalid placeholder: " tok))
+        None -> Err (ErrDriver (string/concat "missing positional parameter: " tok))
+      None -> Err (ErrDriver (string/concat "invalid placeholder: " tok))
   else if ascii-upper tok == "NULL" then
     Ok (SqlNull, pos)
   else
-    Err (SqlErrDriver (string-concat "unsupported literal or placeholder: " tok))
+    Err (ErrDriver (string/concat "unsupported literal or placeholder: " tok))
 
 -- | Parse a comma-separated list inside parentheses `(...)` up to `)`.
-parse-paren-items: List String -> List String -> Result SqlError (List String, List String)
+parse-paren-items: List String -> List String -> Result Error (List String, List String)
 parse-paren-items toks acc = case toks of
-  Nil -> Err (SqlErrDriver "unterminated parenthesized list")
+  Nil -> Err (ErrDriver "unterminated parenthesized list")
   Cons t rest ->
     if t == ")" then Ok (reverse acc, rest)
     else if t == "," then parse-paren-items rest acc
@@ -1368,25 +1376,25 @@ data MemCmd
   | CmdFail: MemCmd
 
 -- | Parse an optional `WHERE <col> = <placeholder>` clause.
-parse-where: List String -> Result SqlError (Option (String, String))
+parse-where: List String -> Result Error (Option (String, String))
 parse-where toks = case toks of
   Nil -> Ok None
   Cons kw (Cons col (Cons eq (Cons ph Nil))) ->
     if ascii-upper kw == "WHERE" && eq == "=" then Ok (Some (col, ph))
-    else Err (SqlErrDriver "invalid WHERE clause")
-  _ -> Err (SqlErrDriver "invalid trailing SQL clause")
+    else Err (ErrDriver "invalid WHERE clause")
+  _ -> Err (ErrDriver "invalid trailing SQL clause")
 
 -- | Collect comma-separated column names until `FROM`.
-parse-select-cols: List String -> List String -> Result SqlError (List String, List String)
+parse-select-cols: List String -> List String -> Result Error (List String, List String)
 parse-select-cols toks acc = case toks of
-  Nil -> Err (SqlErrDriver "expected FROM in SELECT")
+  Nil -> Err (ErrDriver "expected FROM in SELECT")
   Cons t rest ->
     if ascii-upper t == "FROM" then Ok (reverse acc, rest)
     else if t == "," then parse-select-cols rest acc
     else parse-select-cols rest (Cons t acc)
 
 -- | Parse non-COUNT `SELECT * FROM ...` or `SELECT c1, c2 FROM ...` clauses.
-parse-select-general: List String -> Result SqlError MemCmd
+parse-select-general: List String -> Result Error MemCmd
 parse-select-general rest = case rest of
   Cons star (Cons kfrom (Cons tbl tail-toks)) ->
     if star == "*" && ascii-upper kfrom == "FROM" then
@@ -1401,7 +1409,7 @@ parse-select-general rest = case rest of
             Cons tbl2 tail2 -> case parse-where tail2 of
               Err e -> Err e
               Ok wh -> Ok (CmdSelect tbl2 cols wh)
-            Nil -> Err (SqlErrDriver "missing table name in SELECT")
+            Nil -> Err (ErrDriver "missing table name in SELECT")
   _ ->
     case parse-select-cols rest Nil of
       Err e -> Err e
@@ -1410,14 +1418,14 @@ parse-select-general rest = case rest of
           Cons tbl2 tail2 -> case parse-where tail2 of
             Err e -> Err e
             Ok wh -> Ok (CmdSelect tbl2 cols wh)
-          Nil -> Err (SqlErrDriver "missing table name in SELECT")
+          Nil -> Err (ErrDriver "missing table name in SELECT")
 
 -- | Parse a mini-SQL statement string into a structured command.
-parse-mem-cmd: String -> Result SqlError MemCmd
+parse-mem-cmd: String -> Result Error MemCmd
 parse-mem-cmd query =
   let toks = tokenize-sql query in
   case toks of
-    Nil -> Err (SqlErrDriver "empty SQL statement")
+    Nil -> Err (ErrDriver "empty SQL statement")
     Cons kw rest ->
       let up = ascii-upper kw in
       if up == "FAIL" then Ok CmdFail
@@ -1429,15 +1437,15 @@ parse-mem-cmd query =
                 Err e -> Err e
                 Ok pair -> case pair of
                   (cols, Nil) -> Ok (CmdCreateTable tbl cols)
-                  _ -> Err (SqlErrDriver "unexpected tokens after CREATE TABLE")
-            else Err (SqlErrDriver "expected CREATE TABLE <name> (<cols>)")
-          _ -> Err (SqlErrDriver "expected CREATE TABLE <name> (<cols>)"))
+                  _ -> Err (ErrDriver "unexpected tokens after CREATE TABLE")
+            else Err (ErrDriver "expected CREATE TABLE <name> (<cols>)")
+          _ -> Err (ErrDriver "expected CREATE TABLE <name> (<cols>)"))
       else if up == "DROP" then
         (case rest of
           Cons k2 (Cons tbl Nil) ->
             if ascii-upper k2 == "TABLE" then Ok (CmdDropTable tbl)
-            else Err (SqlErrDriver "expected DROP TABLE <name>")
-          _ -> Err (SqlErrDriver "expected DROP TABLE <name>"))
+            else Err (ErrDriver "expected DROP TABLE <name>")
+          _ -> Err (ErrDriver "expected DROP TABLE <name>"))
       else if up == "INSERT" then
         (case rest of
           Cons k2 (Cons tbl after-tbl) ->
@@ -1449,12 +1457,12 @@ parse-mem-cmd query =
                       Err e -> Err e
                       Ok pair -> case pair of
                         (phs, Nil) -> Ok (CmdInsert tbl phs)
-                        _ -> Err (SqlErrDriver "unexpected tokens after INSERT VALUES")
-                  else Err (SqlErrDriver "expected INSERT INTO <table> VALUES (...)")
+                        _ -> Err (ErrDriver "unexpected tokens after INSERT VALUES")
+                  else Err (ErrDriver "expected INSERT INTO <table> VALUES (...)")
                 Nil -> Ok (CmdInsert tbl Nil)
-                _ -> Err (SqlErrDriver "expected INSERT INTO <table> VALUES (...)"))
-            else Err (SqlErrDriver "expected INSERT INTO <table> VALUES (...)")
-          _ -> Err (SqlErrDriver "expected INSERT INTO <table> VALUES (...)"))
+                _ -> Err (ErrDriver "expected INSERT INTO <table> VALUES (...)"))
+            else Err (ErrDriver "expected INSERT INTO <table> VALUES (...)")
+          _ -> Err (ErrDriver "expected INSERT INTO <table> VALUES (...)"))
       else if up == "SELECT" then
         (case rest of
           Cons c1 (Cons lp (Cons star (Cons rp (Cons kfrom (Cons tbl tail-toks))))) ->
@@ -1471,8 +1479,8 @@ parse-mem-cmd query =
               case parse-where tail-toks of
                 Err e -> Err e
                 Ok wh -> Ok (CmdUpdate tbl col ph wh)
-            else Err (SqlErrDriver "expected UPDATE <table> SET <col> = <param> [WHERE ...]")
-          _ -> Err (SqlErrDriver "expected UPDATE <table> SET <col> = <param> [WHERE ...]"))
+            else Err (ErrDriver "expected UPDATE <table> SET <col> = <param> [WHERE ...]")
+          _ -> Err (ErrDriver "expected UPDATE <table> SET <col> = <param> [WHERE ...]"))
       else if up == "DELETE" then
         (case rest of
           Cons kfrom (Cons tbl tail-toks) ->
@@ -1480,9 +1488,9 @@ parse-mem-cmd query =
               case parse-where tail-toks of
                 Err e -> Err e
                 Ok wh -> Ok (CmdDelete tbl wh)
-            else Err (SqlErrDriver "expected DELETE FROM <table> [WHERE ...]")
-          _ -> Err (SqlErrDriver "expected DELETE FROM <table> [WHERE ...]"))
-      else Err (SqlErrDriver (string-concat "unsupported SQL statement: " query))
+            else Err (ErrDriver "expected DELETE FROM <table> [WHERE ...]")
+          _ -> Err (ErrDriver "expected DELETE FROM <table> [WHERE ...]"))
+      else Err (ErrDriver (string/concat "unsupported SQL statement: " query))
 
 -- | Count placeholder tokens in a parsed command for `driver-stmt-num-input`.
 cmd-num-input: MemCmd -> I64
@@ -1505,7 +1513,7 @@ cmd-num-input cmd = case cmd of
   CmdFail -> 0
 
 -- | Resolve a list of placeholder tokens into `MemVal` cells.
-resolve-placeholders: List String -> List SqlNamedArg -> U64 -> List MemVal -> Result SqlError (List MemVal)
+resolve-placeholders: List String -> List NamedArg -> U64 -> List MemVal -> Result Error (List MemVal)
 resolve-placeholders phs args pos acc = case phs of
   Nil -> Ok (reverse acc)
   Cons ph rest -> case resolve-placeholder ph args pos of
@@ -1584,12 +1592,12 @@ project-row row idxs acc = case idxs of
     project-row row rest (Cons v acc)
 
 -- | Resolve requested column names into zero-based column indices.
-resolve-col-idxs: List (List U8) -> List String -> List U64 -> Result SqlError (List U64)
+resolve-col-idxs: List (List U8) -> List String -> List U64 -> Result Error (List U64)
 resolve-col-idxs table-cols req acc = case req of
   Nil -> Ok (reverse acc)
   Cons name rest -> case find-mem-col-idx table-cols (str-to-u8s name) 0 of
     Some idx -> resolve-col-idxs table-cols rest (Cons idx acc)
-    None -> Err (SqlErrDriver (string-concat "unknown column: " name))
+    None -> Err (ErrDriver (string/concat "unknown column: " name))
 
 -- | Update matching rows in a table, returning updated rows and affected row count.
 update-mem-rows: List (List MemVal) -> U64 -> MemVal -> Option (U64, MemVal) -> List (List MemVal) -> I64 -> (List (List MemVal), I64)
@@ -1622,57 +1630,57 @@ delete-mem-rows rows pred acc count = case rows of
     else delete-mem-rows rest pred (Cons r acc) count
 
 -- | Resolve an optional WHERE clause against a table's column list and query arguments.
-resolve-where-pred: List (List U8) -> Option (String, String) -> List SqlNamedArg -> U64 -> Result SqlError (Option (U64, MemVal))
+resolve-where-pred: List (List U8) -> Option (String, String) -> List NamedArg -> U64 -> Result Error (Option (U64, MemVal))
 resolve-where-pred cols wh args pos = case wh of
   None -> Ok None
   Some pair -> case pair of
     (col-name, ph) -> case find-mem-col-idx cols (str-to-u8s col-name) 0 of
-      None -> Err (SqlErrDriver (string-concat "unknown WHERE column: " col-name))
+      None -> Err (ErrDriver (string/concat "unknown WHERE column: " col-name))
       Some idx -> case resolve-placeholder ph args pos of
         Err e -> Err e
         Ok vp -> case vp of
           (v, _) -> Ok (Some (idx, sql-to-mem v))
 
 -- | Execute a mutating command on a list of tables, returning updated tables and execution summary.
-apply-mem-exec: List MemTable -> MemCmd -> List SqlNamedArg -> Result SqlError (List MemTable, SqlExecResult)
+apply-mem-exec: List MemTable -> MemCmd -> List NamedArg -> Result Error (List MemTable, ExecResult)
 apply-mem-exec tables cmd args = case cmd of
-  CmdFail -> Err (SqlErrDriver "forced failure")
+  CmdFail -> Err (ErrDriver "forced failure")
   CmdCreateTable name cols ->
     let tname = str-to-u8s name in
     case find-table tables tname of
-      Some _ -> Err (SqlErrDriver (string-concat "table already exists: " name))
+      Some _ -> Err (ErrDriver (string/concat "table already exists: " name))
       None ->
         let u8cols = map str-to-u8s cols in
         let tbl = MkMemTable tname u8cols Nil 1 in
-        Ok (Cons tbl tables, sql-exec-result None (Some 0))
+        Ok (Cons tbl tables, exec-result None (Some 0))
   CmdDropTable name ->
     case remove-table tables (str-to-u8s name) Nil of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
-      Some next -> Ok (next, sql-exec-result None (Some 0))
+      None -> Err (ErrDriver (string/concat "no such table: " name))
+      Some next -> Ok (next, exec-result None (Some 0))
   CmdInsert name phs ->
     let tname = str-to-u8s name in
     case find-table tables tname of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (ErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable tn cols rows next-id ->
-          let resolved = (if is-empty phs then Ok (map (\a -> sql-to-mem (sql-arg-value a)) args)
+          let resolved = (if is-empty phs then Ok (map (\a -> sql-to-mem (arg-value a)) args)
             else resolve-placeholders phs args 0 Nil) in
           case resolved of
             Err e -> Err e
             Ok vals ->
               if ne-u64 (list-len-u64 vals 0) (list-len-u64 cols 0) then
-                Err (SqlErrDriver "column count does not match value count")
+                Err (ErrDriver "column count does not match value count")
               else
                 let updated = MkMemTable tn cols (rows <> [vals]) (wrapping-add-i64 next-id 1) in
-                Ok (replace-table tables updated Nil, sql-exec-result (Some next-id) (Some 1))
+                Ok (replace-table tables updated Nil, exec-result (Some next-id) (Some 1))
   CmdUpdate name set-col set-ph wh ->
     let tname = str-to-u8s name in
     case find-table tables tname of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (ErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable tn cols rows next-id ->
           case find-mem-col-idx cols (str-to-u8s set-col) 0 of
-            None -> Err (SqlErrDriver (string-concat "unknown column: " set-col))
+            None -> Err (ErrDriver (string/concat "unknown column: " set-col))
             Some set-idx ->
               case resolve-placeholder set-ph args 0 of
                 Err e -> Err e
@@ -1684,11 +1692,11 @@ apply-mem-exec tables cmd args = case cmd of
                         case update-mem-rows rows set-idx (sql-to-mem sv) pred Nil 0 of
                           (new-rows, cnt) ->
                             let updated = MkMemTable tn cols new-rows next-id in
-                            Ok (replace-table tables updated Nil, sql-exec-result None (Some cnt))
+                            Ok (replace-table tables updated Nil, exec-result None (Some cnt))
   CmdDelete name wh ->
     let tname = str-to-u8s name in
     case find-table tables tname of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (ErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable tn cols rows next-id ->
           case resolve-where-pred cols wh args 0 of
@@ -1697,40 +1705,40 @@ apply-mem-exec tables cmd args = case cmd of
               case delete-mem-rows rows pred Nil 0 of
                 (new-rows, cnt) ->
                   let updated = MkMemTable tn cols new-rows next-id in
-                  Ok (replace-table tables updated Nil, sql-exec-result None (Some cnt))
-  _ -> Err (SqlErrDriver "statement does not support exec")
+                  Ok (replace-table tables updated Nil, exec-result None (Some cnt))
+  _ -> Err (ErrDriver "statement does not support exec")
 
 -- | Infer a database type name for a column from the first non-null cell in result rows.
-infer-col-type-name: List (List SqlValue) -> U64 -> String
+infer-col-type-name: List (List Value) -> U64 -> String
 infer-col-type-name rows idx = case rows of
   Nil -> "ANY"
   Cons r rest -> case nth-value-sql r idx of
     None -> infer-col-type-name rest idx
     Some SqlNull -> infer-col-type-name rest idx
-    Some v -> sql-value-type-name v
+    Some v -> value-type-name v
 
 -- | Look up the `idx`-th `SqlValue` in a list.
-nth-value-sql: List SqlValue -> U64 -> Option SqlValue
+nth-value-sql: List Value -> U64 -> Option Value
 nth-value-sql xs idx = case xs of
   Nil -> None
   Cons x rest -> if eq-u64 idx 0 then Some x else nth-value-sql rest (wrapping-sub-u64 idx 1)
 
 -- | Build `SqlColumnType` metadata for result columns.
-build-col-types: List String -> List (List SqlValue) -> U64 -> List SqlColumnType -> List SqlColumnType
+build-col-types: List String -> List (List Value) -> U64 -> List ColumnType -> List ColumnType
 build-col-types cols rows idx acc = case cols of
   Nil -> reverse acc
   Cons name rest ->
     let tname = infer-col-type-name rows idx in
-    let ct = sql-column-type name tname (Some True) None None None in
+    let ct = column-type name tname (Some True) None None None in
     build-col-types rest rows (wrapping-add-u64 idx 1) (Cons ct acc)
 
 -- | Execute a read-only query command against a snapshot of tables.
-apply-mem-query: List MemTable -> MemCmd -> List SqlNamedArg -> Result SqlError (List String, List SqlColumnType, List (List SqlValue))
+apply-mem-query: List MemTable -> MemCmd -> List NamedArg -> Result Error (List String, List ColumnType, List (List Value))
 apply-mem-query tables cmd args = case cmd of
-  CmdFail -> Err (SqlErrDriver "forced failure")
+  CmdFail -> Err (ErrDriver "forced failure")
   CmdCount name wh ->
     case find-table tables (str-to-u8s name) of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (ErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable _ cols rows _ ->
           case resolve-where-pred cols wh args 0 of
@@ -1738,11 +1746,11 @@ apply-mem-query tables cmd args = case cmd of
             Ok pred ->
               let matched = filter-mem-rows rows pred Nil in
               let cnt = u64-to-i64-clamped (list-len-u64 matched 0) in
-              let ct = sql-column-type "count" "INT" (Some False) None None None in
+              let ct = column-type "count" "INT" (Some False) None None None in
               Ok (["count"], [ct], [[SqlInt cnt]])
   CmdSelect name req-cols wh ->
     case find-table tables (str-to-u8s name) of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (ErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable _ cols rows _ ->
           case resolve-where-pred cols wh args 0 of
@@ -1761,7 +1769,7 @@ apply-mem-query tables cmd args = case cmd of
                     let projected = map (\r -> mem-row-to-sql (project-row r idxs Nil)) matched in
                     let col-types = build-col-types req-cols projected 0 Nil in
                     Ok (req-cols, col-types, projected)
-  _ -> Err (SqlErrDriver "statement does not return rows")
+  _ -> Err (ErrDriver "statement does not return rows")
 
 -- | Active transaction snapshot inside an in-memory driver connection.
 data MemTxState
@@ -1770,10 +1778,10 @@ data MemTxState
 
 -- | Build a driver row cursor over materialized rows.
 #[diverges]
-make-mem-driver-rows: List String -> List SqlColumnType -> List (List SqlValue) -> [STM] SqlDriverRows
+make-mem-driver-rows: List String -> List ColumnType -> List (List Value) -> [STM] DriverRows
 make-mem-driver-rows cols col-types rows = do
   state-var <- tvar-new-io (Some rows)
-  sql-driver-rows
+  driver-rows
     cols
     col-types
     (atomically (stm-bind (tvar-read state-var) (\st -> case st of
@@ -1785,13 +1793,13 @@ make-mem-driver-rows cols col-types rows = do
 
 -- | Execute a parsed command on an in-memory connection (autocommit or inside active tx).
 #[diverges]
-mem-conn-exec-cmd: TVar MemDbState -> TVar Bool -> TVar (Option MemTxState) -> MemCmd -> List SqlNamedArg -> [STM] Result SqlError SqlExecResult
+mem-conn-exec-cmd: TVar MemDbState -> TVar Bool -> TVar (Option MemTxState) -> MemCmd -> List NamedArg -> [STM] Result Error ExecResult
 mem-conn-exec-cmd db-var closed-var tx-var cmd args =
-  if tvar-read-io closed-var then Err SqlErrConnDone
+  if tvar-read-io closed-var then Err ErrConnDone
   else
     atomically (stm-bind (tvar-read tx-var) (\tx-opt -> case tx-opt of
       Some (MkMemTxState snap ro _) ->
-        if ro then stm-pure (Err (SqlErrDriver "read-only transaction"))
+        if ro then stm-pure (Err (ErrDriver "read-only transaction"))
         else case apply-mem-exec snap cmd args of
           Err e -> stm-pure (Err e)
           Ok pair -> case pair of
@@ -1808,11 +1816,11 @@ mem-conn-exec-cmd db-var closed-var tx-var cmd args =
 
 -- | Execute a parsed query command on an in-memory connection (autocommit or inside active tx).
 #[diverges]
-mem-conn-query-cmd: TVar MemDbState -> TVar Bool -> TVar (Option MemTxState) -> MemCmd -> List SqlNamedArg -> [STM] Result SqlError SqlDriverRows
+mem-conn-query-cmd: TVar MemDbState -> TVar Bool -> TVar (Option MemTxState) -> MemCmd -> List NamedArg -> [STM] Result Error DriverRows
 mem-conn-query-cmd db-var closed-var tx-var cmd args = do
   closed <- tvar-read-io closed-var
   case closed of
-    True -> Err SqlErrConnDone
+    True -> Err ErrConnDone
     False -> do
       tables <- atomically (stm-bind (tvar-read tx-var) (\tx-opt -> case tx-opt of
         Some (MkMemTxState snap _ _) -> stm-pure snap
@@ -1827,9 +1835,9 @@ mem-conn-query-cmd db-var closed-var tx-var cmd args = do
 
 -- | Construct a driver connection backed by a shared `SqlMemoryStore`.
 #[diverges]
-open-mem-conn: SqlMemoryStore -> String -> [IO, STM] Result SqlError SqlDriverConn
+open-mem-conn: MemoryStore -> String -> [IO, STM] Result Error DriverConn
 open-mem-conn store dsn =
-  if dsn == "fail-open" then Err (SqlErrDriver "failed to open connection")
+  if dsn == "fail-open" then Err (ErrDriver "failed to open connection")
   else case store of
     MkSqlMemoryStore db-var -> do
       atomically (tvar-modify db-var (\st -> case st of
@@ -1845,32 +1853,32 @@ open-mem-conn store dsn =
               Err e -> Err e
               Ok cmd -> mem-conn-query-cmd db-var closed-var tx-var cmd args)
       let prepare-fn = (\query ->
-            if tvar-read-io closed-var then Err SqlErrConnDone
+            if tvar-read-io closed-var then Err ErrConnDone
             else case parse-mem-cmd query of
               Err e -> Err e
               Ok cmd -> do
                 stmt-closed <- tvar-new-io False
                 let s-exec = (\args ->
-                      if tvar-read-io stmt-closed then Err (SqlErrDriver "sql: statement is closed")
+                      if tvar-read-io stmt-closed then Err (ErrDriver "sql: statement is closed")
                       else mem-conn-exec-cmd db-var closed-var tx-var cmd args)
                 let s-query = (\args ->
-                      if tvar-read-io stmt-closed then Err (SqlErrDriver "sql: statement is closed")
+                      if tvar-read-io stmt-closed then Err (ErrDriver "sql: statement is closed")
                       else mem-conn-query-cmd db-var closed-var tx-var cmd args)
-                Ok (sql-driver-stmt s-exec s-query (case atomically (tvar-write stmt-closed True) of { _ -> Ok () }) (cmd-num-input cmd)))
+                Ok (driver-stmt s-exec s-query (case atomically (tvar-write stmt-closed True) of { _ -> Ok () }) (cmd-num-input cmd)))
       let begin-fn = (\opts ->
-            if tvar-read-io closed-var then Err SqlErrConnDone
+            if tvar-read-io closed-var then Err ErrConnDone
             else do
               started <- atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
                 Some _ -> stm-pure False
                 None -> stm-bind (tvar-read db-var) (\db-st -> case db-st of
                   MkMemDbState ts _ _ ->
-                    stm-then (tvar-write tx-var (Some (MkMemTxState ts (sql-tx-read-only opts) False))) (stm-pure True))))
+                    stm-then (tvar-write tx-var (Some (MkMemTxState ts (tx-read-only opts) False))) (stm-pure True))))
               case started of
-                False -> Err (SqlErrDriver "transaction already active")
+                False -> Err (ErrDriver "transaction already active")
                 True ->
-                  Ok (sql-driver-tx
+                  Ok (driver-tx
                     (atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
-                      None -> stm-pure (Err SqlErrTxDone)
+                      None -> stm-pure (Err ErrTxDone)
                       Some (MkMemTxState snap _ dirty) ->
                         stm-then
                           (tvar-write tx-var None)
@@ -1881,10 +1889,10 @@ open-mem-conn store dsn =
                               (stm-pure (Ok ()))
                            else stm-pure (Ok ())))))
                     (atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
-                      None -> stm-pure (Err SqlErrTxDone)
+                      None -> stm-pure (Err ErrTxDone)
                       Some _ -> stm-then (tvar-write tx-var None) (stm-pure (Ok ())))))))
-      Ok (sql-driver-conn
-        (if tvar-read-io closed-var then Err SqlErrConnDone else Ok ())
+      Ok (driver-conn
+        (if tvar-read-io closed-var then Err ErrConnDone else Ok ())
         exec-fn
         query-fn
         prepare-fn
@@ -1898,12 +1906,12 @@ open-mem-conn store dsn =
         else Ok ()))
 
 -- | Create an in-memory transactional driver backed by an explicit `SqlMemoryStore`.
-sql-memory-driver: SqlMemoryStore -> SqlDriver
-sql-memory-driver store = sql-driver (\dsn -> open-mem-conn store dsn)
+memory-driver: MemoryStore -> SqlDriver
+memory-driver store = driver (\dsn -> open-mem-conn store dsn)
 
 -- | Create an in-memory transactional driver backed by a fresh private store.
-sql-memory-driver-new: [STM] SqlDriver
-sql-memory-driver-new = sql-memory-driver sql-memory-store-new
+memory-driver-new: [STM] SqlDriver
+memory-driver-new = memory-driver memory-store-new
 
 -- =========================================================================
 -- Mockable fine-grained SQL effect surface (`#[direct] effect Sql`)
@@ -1918,10 +1926,10 @@ data %1 Tx
 -- intercept these directly without `IO r`.
 #[direct]
 effect Sql
-  begin-tx!: [Sql, Throw SqlError] Tx
-  exec-tx!: Mut Tx -> String -> [Sql, Throw SqlError] Unit
-  query-tx!: Mut Tx -> String -> [Sql, Throw SqlError] (List SqlRow)
-  commit-tx!: Tx %1 -> [Sql, Throw SqlError] Unit
+  begin-tx!: [Sql, Throw Error] Tx
+  exec-tx!: Mut Tx -> String -> [Sql, Throw Error] Unit
+  query-tx!: Mut Tx -> String -> [Sql, Throw Error] (List Row)
+  commit-tx!: Tx %1 -> [Sql, Throw Error] Unit
   rollback-tx!: Tx %1 -> [Sql] Unit
 
 -- | Run a transaction body with automatic rollback on domain `Throw` and
@@ -1930,8 +1938,8 @@ effect Sql
 -- the handle with `commit-tx!`, so the cleanup is statically elided.
 with-tx!:
   forall a.
-  [Sql, Throw SqlError] Tx ->
-  (forall (s: Region). Mut s Tx -> [Sql, Throw SqlError] a) ->
-  [Sql, Throw SqlError] a
+  [Sql, Throw Error] Tx ->
+  (forall (s: Region). Mut s Tx -> [Sql, Throw Error] a) ->
+  [Sql, Throw Error] a
 with-tx! acquire body =
   bracket acquire (\tx -> rollback-tx! tx) (\tx -> commit-tx! tx) body

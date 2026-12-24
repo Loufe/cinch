@@ -9,18 +9,20 @@
 -- 2^130 - 5 once per block and fully at the end in constant time with no data-dependent branches. Tags are
 -- compared in constant time and nothing is decrypted before the tag verifies. Every returned buffer is fresh.
 
+import data/bytes as bytes
+import data/bool as bool
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
+import data/bytes hiding (set, len)
 import data/list
 import data/machine
-import data/nat
-import data/result
-import data/string
+import data/nat hiding (rem, sub, add)
+import data/result hiding (map)
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import data/wide (WrappingAddU128, WrappingMulU128, bit-or-u128, bit-xor-u128, simd-u32x4-add, simd-u32x4-pack, simd-u32x4-rotl, simd-u32x4-splat, simd-u64x2-add, simd-u64x2-pack, simd-u64x2-shl, simd-u64x2-shr, u64-to-u128, u8-to-u128, wrapping-shl-u128, wrapping-shr-u128, wrapping-u128-to-u32, wrapping-u128-to-u64)
-import crypto/constant-time (constant-bytes-equal)
+import crypto/constant-time (bytes-equal)
 
-export ChaChaError, ChaChaKeySize, ChaChaNonceSize, ChaChaTooLarge, ChaChaAuthentication, chacha-error-message
+export ChaChaError, ChaKeySize, ChaNonceSize, ChaTooLarge, ChaAuthentication, chacha-error-message
 export chacha20-xor, xchacha20-xor, hchacha20, poly1305-mac, poly1305-verify
 export chacha20poly1305-seal, chacha20poly1305-open, xchacha20poly1305-seal, xchacha20poly1305-open
 export chacha-key-size, chacha-nonce-size, xchacha-nonce-size, poly1305-tag-size
@@ -28,21 +30,21 @@ export chacha-key-size, chacha-nonce-size, xchacha-nonce-size, poly1305-tag-size
 -- | Why a ChaCha20 or Poly1305 operation was refused.
 data ChaChaError
   -- | The key is not 32 bytes (its length is given).
-  | ChaChaKeySize: Nat -> ChaChaError
+  | ChaKeySize: Nat -> ChaChaError
   -- | The nonce has the wrong length (its length is given).
-  | ChaChaNonceSize: Nat -> ChaChaError
+  | ChaNonceSize: Nat -> ChaChaError
   -- | The message would run the 32-bit block counter past its end.
-  | ChaChaTooLarge: ChaChaError
+  | ChaTooLarge: ChaChaError
   -- | The tag does not authenticate the ciphertext and additional data.
-  | ChaChaAuthentication: ChaChaError
+  | ChaAuthentication: ChaChaError
 
 -- | A readable description of an error.
 chacha-error-message: ChaChaError -> String
 chacha-error-message e = case e of
-  ChaChaKeySize n -> "chacha20: key must be 32 bytes"
-  ChaChaNonceSize n -> "chacha20: wrong nonce size"
-  ChaChaTooLarge -> "chacha20: message too large for the block counter"
-  ChaChaAuthentication -> "chacha20poly1305: message authentication failed"
+  ChaKeySize n -> "chacha20: key must be 32 bytes"
+  ChaNonceSize n -> "chacha20: wrong nonce size"
+  ChaTooLarge -> "chacha20: message too large for the block counter"
+  ChaAuthentication -> "chacha20poly1305: message authentication failed"
 
 -- | Key bytes.
 chacha-key-size: Nat
@@ -157,45 +159,45 @@ sigma-row = simd-u32x4-pack 1634760805 857760878 2036477234 1797285236
 -- | Sixteen bytes as a little-endian U128 (missing bytes read as zero).
 get128: Bytes -> Nat -> U128
 get128 b o =
-  if o + 16 <= bytes-len b then bytes-load-u128 b o
+  if o + 16 <= bytes/len b then load-u128 b o
   else tail128 b o 0 (0: U128)
 
 -- | The bytes from o + i onwards (below the buffer end and o + 16) placed into an accumulator.
 tail128: Bytes -> Nat -> Nat -> U128 -> U128
 tail128 b o i acc =
-  if i >= 16 || o + i >= bytes-len b then acc
-  else tail128 b o (i + 1) (acc | (u8-to-u128 (bytes-get-u8 b (o + i)) << word (8 * i)))
+  if i >= 16 || o + i >= bytes/len b then acc
+  else tail128 b o (i + 1) (acc | (u8-to-u128 (get-u8 b (o + i)) << word (8 * i)))
 
 -- | A value below 2^32 as a 32-bit word.
 #[inline(always)]
 word: Nat -> U32
-word n = if n < 4294967296 then wrapping-i64-to-u32 (nat-to-i64 n) else 0
+word n = if n < 4294967296 then wrapping-i64-to-u32 (to-i64 n) else 0
 
 -- | Store the first n (at most 16) bytes of a U128 at an offset, as far as they fit.
 put128: Bytes -> Nat -> U128 -> Nat -> Unit
 put128 b o v n =
-  if n >= 16 && o + 16 <= bytes-len b then bytes-store-u128 b o v
+  if n >= 16 && o + 16 <= bytes/len b then store-u128 b o v
   else put-bytes b o v 0 n
 
 -- | Store bytes i onwards (below n) of a U128 one at a time.
 put-bytes: Bytes -> Nat -> U128 -> Nat -> Nat -> Unit
 put-bytes b o v i n = if i >= n || i >= 16 then ()
   else do
-    if o + i < bytes-len b then bytes-set-u8 b (o + i) (wrapping-u64-to-u8 (wrapping-u128-to-u64 (v >> word (8 * i)))) else ()
+    if o + i < bytes/len b then set-u8 b (o + i) (wrapping-u64-to-u8 (wrapping-u128-to-u64 (v >> word (8 * i)))) else ()
     put-bytes b o v (i + 1) n
 
 -- | A U128 as sixteen fresh bytes.
 bytes-of128: U128 -> Bytes
 bytes-of128 v = do
-  let out = bytes-new 16
-  bytes-store-u128 out 0 v
+  let out = new 16
+  store-u128 out 0 v
   out
 
 -- | Copy a range into a fresh buffer.
 slice: Bytes -> Nat -> Nat -> Bytes
 slice b o n = do
-  let out = bytes-new n
-  if o + n <= bytes-len b then bytes-copy-range out b 0 o n else ()
+  let out = new n
+  if o + n <= bytes/len b then copy-range out b 0 o n else ()
   out
 
 -- | Saturating subtraction.
@@ -208,9 +210,9 @@ minus a b = if b <= a then a - b else 0
 counter-row: Nat -> Bytes -> Nat -> U128
 counter-row counter nonce o =
   let w0 = word counter
-      n0 = if o + 4 <= bytes-len nonce then bytes-load-le32 nonce o else 0
-      n1 = if o + 8 <= bytes-len nonce then bytes-load-le32 nonce (o + 4) else 0
-      n2 = if o + 12 <= bytes-len nonce then bytes-load-le32 nonce (o + 8) else 0
+      n0 = if o + 4 <= bytes/len nonce then load-le32 nonce o else 0
+      n1 = if o + 8 <= bytes/len nonce then load-le32 nonce (o + 4) else 0
+      n2 = if o + 12 <= bytes/len nonce then load-le32 nonce (o + 8) else 0
   in simd-u32x4-pack w0 n0 n1 n2
 
 -- | The next block counter (lane 0 incremented modulo 2^32 without carrying into lane 1).
@@ -225,36 +227,36 @@ bump row = simd-u32x4-add row (simd-u32x4-pack 1 0 0 0)
 -- | XOR a message with the ChaCha20 keystream for a 32-byte key and 12-byte nonce, starting at a block counter.
 chacha20-xor: Bytes -> Bytes -> Nat -> Bytes -> Result ChaChaError Bytes
 chacha20-xor key nonce counter input =
-  if not (bytes-len key == 32) then Err (ChaChaKeySize (bytes-len key))
-  else if not (bytes-len nonce == 12) then Err (ChaChaNonceSize (bytes-len nonce))
-  else if counter + nat-div (bytes-len input + 63) 64 > 4294967296 then Err ChaChaTooLarge
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 12) then Err (ChaNonceSize (bytes/len nonce))
+  else if counter + div (bytes/len input + 63) 64 > 4294967296 then Err ChaTooLarge
   else Ok (keystream-xor (get128 key 0) (get128 key 16) nonce 0 counter input)
 
 -- | XOR with the keystream of the key halves and the nonce at an offset, from a block counter.
 keystream-xor: U128 -> U128 -> Bytes -> Nat -> Nat -> Bytes -> Bytes
 keystream-xor k0 k1 nonce no counter input = do
-  let n = bytes-len input
-      out = bytes-new n
+  let n = bytes/len input
+      out = new n
   keystream-xor-prefix-into k0 k1 nonce no counter input n out
   out
 
 -- | XOR `input` with the ChaCha20 keystream directly into the prefix `out[0..bytes-len input]`.
-keystream-xor-into: (bytes-len input <= bytes-len out) => U128 -> U128 -> Bytes -> Nat -> Nat -> (input: Bytes) -> (out: Bytes) -> Unit
+keystream-xor-into: (bytes/len input <= bytes/len out) => U128 -> U128 -> Bytes -> Nat -> Nat -> (input: Bytes) -> (out: Bytes) -> Unit
 keystream-xor-into k0 k1 nonce no counter input out =
-  keystream-xor-prefix-into k0 k1 nonce no counter input (bytes-len input) out
+  keystream-xor-prefix-into k0 k1 nonce no counter input (bytes/len input) out
 
 -- | XOR prefix `input[0..len]` with the ChaCha20 keystream directly into `out[0..len]`.
-keystream-xor-prefix-into: (len <= bytes-len input, len <= bytes-len out) => U128 -> U128 -> Bytes -> Nat -> Nat -> (input: Bytes) -> (len: Nat) -> (out: Bytes) -> Unit
+keystream-xor-prefix-into: (len <= bytes/len input, len <= bytes/len out) => U128 -> U128 -> Bytes -> Nat -> Nat -> (input: Bytes) -> (len: Nat) -> (out: Bytes) -> Unit
 keystream-xor-prefix-into k0 k1 nonce no counter input len out =
-  let end = nat-to-i64 len in
+  let end = to-i64 len in
   if 512 <= len then
     let lim16-n = len - 16
-        lim16 = nat-to-i64 lim16-n
+        lim16 = to-i64 lim16-n
         lim512-n = len - 512
-        lim512 = nat-to-i64 lim512-n
-        n0 = if no + 4 <= bytes-len nonce then bytes-load-le32 nonce no else 0
-        n1 = if no + 8 <= bytes-len nonce then bytes-load-le32 nonce (no + 4) else 0
-        n2 = if no + 12 <= bytes-len nonce then bytes-load-le32 nonce (no + 8) else 0
+        lim512 = to-i64 lim512-n
+        n0 = if no + 4 <= bytes/len nonce then load-le32 nonce no else 0
+        n1 = if no + 8 <= bytes/len nonce then load-le32 nonce (no + 4) else 0
+        n2 = if no + 12 <= bytes/len nonce then load-le32 nonce (no + 8) else 0
         k0l = wrapping-u128-to-u64 k0
         k0h = wrapping-u128-to-u64 (k0 >> 64)
         k1l = wrapping-u128-to-u64 k1
@@ -262,7 +264,7 @@ keystream-xor-prefix-into k0 k1 nonce no counter input len out =
     in xor-blocks-x8 k0l k0h k1l k1h n0 n1 n2 (word counter) input out lim16-n lim16 lim512 0 end
   else if 64 <= len then
     let lim16-n = len - 16
-        lim16 = nat-to-i64 lim16-n
+        lim16 = to-i64 lim16-n
         row3 = counter-row counter nonce no
     in xor-blocks-fast k0 k1 row3 input out lim16-n lim16 0 end
   else if 0 < len then
@@ -273,7 +275,7 @@ keystream-xor-prefix-into k0 k1 nonce no counter input len out =
 -- | Pure-NEON 4x4 U32 transpose and 128-bit XOR across four blocks (64-byte stride) into `out`.
 #[inline(always)]
 #[no-alloc]
-chacha4-xor-row-bytes: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out, 0 <= o0, o0 <= lim16, 0 <= o1, o1 <= lim16, 0 <= o2, o2 <= lim16, 0 <= o3, o3 <= lim16) => (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> (o0: I64) -> (o1: I64) -> (o2: I64) -> (o3: I64) -> U128 -> U128 -> U128 -> U128 -> Unit
+chacha4-xor-row-bytes: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out, 0 <= o0, o0 <= lim16, 0 <= o1, o1 <= lim16, 0 <= o2, o2 <= lim16, 0 <= o3, o3 <= lim16) => (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> (o0: I64) -> (o1: I64) -> (o2: I64) -> (o3: I64) -> U128 -> U128 -> U128 -> U128 -> Unit
 chacha4-xor-row-bytes input out lim16-n lim16 o0 o1 o2 o3 x0 x1 x2 x3 =
   let lo0 = simd-u64x2-shr (simd-u64x2-shl x0 32) 32 in
   let t0 = simd-u64x2-add lo0 (simd-u64x2-shl x1 32) in
@@ -287,15 +289,15 @@ chacha4-xor-row-bytes input out lim16-n lim16 o0 o1 o2 o3 x0 x1 x2 x3 =
   let m1 = simd-u64x2-pack (wrapping-u128-to-u64 t1) (wrapping-u128-to-u64 t3) in
   let m2 = simd-u64x2-pack (wrapping-u128-to-u64 (wrapping-shr-u128 t0 64)) (wrapping-u128-to-u64 (wrapping-shr-u128 t2 64)) in
   let m3 = simd-u64x2-pack (wrapping-u128-to-u64 (wrapping-shr-u128 t1 64)) (wrapping-u128-to-u64 (wrapping-shr-u128 t3 64)) in
-  let w0 = bytes-store-u128-at out o0 (chacha-xor-v4 (bytes-load-u128-at input o0) m0) in
-  let w1 = bytes-store-u128-at out o1 (chacha-xor-v4 (bytes-load-u128-at input o1) m1) in
-  let w2 = bytes-store-u128-at out o2 (chacha-xor-v4 (bytes-load-u128-at input o2) m2) in
-  bytes-store-u128-at out o3 (chacha-xor-v4 (bytes-load-u128-at input o3) m3)
+  let w0 = store-u128-at out o0 (chacha-xor-v4 (load-u128-at input o0) m0) in
+  let w1 = store-u128-at out o1 (chacha-xor-v4 (load-u128-at input o1) m1) in
+  let w2 = store-u128-at out o2 (chacha-xor-v4 (load-u128-at input o2) m2) in
+  store-u128-at out o3 (chacha-xor-v4 (load-u128-at input o3) m3)
 
 -- | Feed-forward and 4x4 transposed XOR store for four ChaCha20 blocks (256 bytes, single combined bounds check).
 #[inline(always)]
 #[no-alloc]
-chacha4-finalize-bytes: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out) => U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
+chacha4-finalize-bytes: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out) => U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
 chacha4-finalize-bytes k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 =
   let o0 = o in let o1 = wrapping-add-i64 o 64 in let o2 = wrapping-add-i64 o 128 in let o3 = wrapping-add-i64 o 192 in
   let p0 = wrapping-add-i64 o 16 in let p1 = wrapping-add-i64 o 80 in let p2 = wrapping-add-i64 o 144 in let p3 = wrapping-add-i64 o 208 in
@@ -319,7 +321,7 @@ chacha4-finalize-bytes k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o v0
 #[inline(always)]
 #[no-alloc]
 #[decreases(rem, 0)]
-c8-diag-b: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out) => { r: U32 | 1 <= r } -> U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
+c8-diag-b: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out) => { r: U32 | 1 <= r } -> U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
 c8-diag-b rem k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 =
   let e0 = simd-u32x4-add v0 v5 in let h3 = simd-u32x4-rotl (chacha-xor-v4 v15 e0) 16 in let g2 = simd-u32x4-add v10 h3 in let f1 = simd-u32x4-rotl (chacha-xor-v4 v5 g2) 12 in
   let e0b = simd-u32x4-add e0 f1 in let h3b = simd-u32x4-rotl (chacha-xor-v4 h3 e0b) 8 in let g2b = simd-u32x4-add g2 h3b in let f1b = simd-u32x4-rotl (chacha-xor-v4 f1 g2b) 7 in
@@ -335,7 +337,7 @@ c8-diag-b rem k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o x0 x1 x2 x3
 #[inline(always)]
 #[no-alloc]
 #[decreases(rem, 1)]
-c8-diag-a: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out) => { r: U32 | 1 <= r } -> U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
+c8-diag-a: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out) => { r: U32 | 1 <= r } -> U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
 c8-diag-a rem k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 y10 y11 y12 y13 y14 y15 =
   let e0 = simd-u32x4-add v0 v5 in let h3 = simd-u32x4-rotl (chacha-xor-v4 v15 e0) 16 in let g2 = simd-u32x4-add v10 h3 in let f1 = simd-u32x4-rotl (chacha-xor-v4 v5 g2) 12 in
   let e0b = simd-u32x4-add e0 f1 in let h3b = simd-u32x4-rotl (chacha-xor-v4 h3 e0b) 8 in let g2b = simd-u32x4-add g2 h3b in let f1b = simd-u32x4-rotl (chacha-xor-v4 f1 g2b) 7 in
@@ -351,7 +353,7 @@ c8-diag-a rem k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o v0 v1 v2 v3
 #[inline(always)]
 #[no-alloc]
 #[decreases(rem, 2)]
-c8-col-b: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out) => { r: U32 | 1 <= r } -> U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
+c8-col-b: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out) => { r: U32 | 1 <= r } -> U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
 c8-col-b rem k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 =
   let a0 = simd-u32x4-add v0 v4 in let d0 = simd-u32x4-rotl (chacha-xor-v4 v12 a0) 16 in let c0 = simd-u32x4-add v8 d0 in let b0 = simd-u32x4-rotl (chacha-xor-v4 v4 c0) 12 in
   let a0b = simd-u32x4-add a0 b0 in let d0b = simd-u32x4-rotl (chacha-xor-v4 d0 a0b) 8 in let c0b = simd-u32x4-add c0 d0b in let b0b = simd-u32x4-rotl (chacha-xor-v4 b0 c0b) 7 in
@@ -368,7 +370,7 @@ c8-col-b rem k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o x0 x1 x2 x3 
 #[no-alloc]
 #[unroll(0)]
 #[decreases(rem, 3)]
-c8-col-a: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out) => U32 -> U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
+c8-col-a: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out) => U32 -> U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
 c8-col-a rem k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 y10 y11 y12 y13 y14 y15 =
   if 1 <= rem then
     let a0 = simd-u32x4-add v0 v4 in let d0 = simd-u32x4-rotl (chacha-xor-v4 v12 a0) 16 in let c0 = simd-u32x4-add v8 d0 in let b0 = simd-u32x4-rotl (chacha-xor-v4 v4 c0) 12 in
@@ -389,7 +391,7 @@ c8-col-a rem k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 o v0 v1 v2 v3 
 #[no-alloc]
 #[unroll(0)]
 #[diverges]
-xor-blocks-x8: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out) => U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> I64 -> Unit
+xor-blocks-x8: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out) => U64 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> U32 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> I64 -> Unit
 xor-blocks-x8 k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 lim512 o end =
   if le-i64 0 o then
     if le-i64 o lim512 then
@@ -424,7 +426,7 @@ xor-blocks-x8 k0l k0h k1l k1h n0 n1 n2 ctr input out lim16-n lim16 lim512 o end 
 -- split across 4+4+2 `#[inline(always)]` stages (zero inner-loop i128 phis, zero spills).
 #[inline(never)]
 #[decreases(lim16 + 64 - o, 2)]
-xor-blocks-fast: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out) => U128 -> U128 -> U128 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> Unit
+xor-blocks-fast: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out) => U128 -> U128 -> U128 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> Unit
 xor-blocks-fast k0 k1 i3 input out lim16-n lim16 o end =
   let o1 = wrapping-add-i64 o 16 in
   let o2 = wrapping-add-i64 o 32 in
@@ -467,7 +469,7 @@ xor-blocks-fast k0 k1 i3 input out lim16-n lim16 o end =
 -- | Second stage (double rounds 5 through 8) of the unrolled ChaCha20 full-block loop.
 #[inline(always)]
 #[decreases(lim16 + 64 - o, 1)]
-xor-blocks-s2: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out, 0 <= o, o <= lim16, 0 <= o1, o1 <= lim16, 0 <= o2, o2 <= lim16, 0 <= o3, o3 <= lim16) => U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> (o: I64) -> (o1: I64) -> (o2: I64) -> (o3: I64) -> I64 -> Unit
+xor-blocks-s2: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out, 0 <= o, o <= lim16, 0 <= o1, o1 <= lim16, 0 <= o2, o2 <= lim16, 0 <= o3, o3 <= lim16) => U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> (o: I64) -> (o1: I64) -> (o2: I64) -> (o3: I64) -> I64 -> Unit
 xor-blocks-s2 k0 k1 i3 a b c d input out lim16-n lim16 o o1 o2 o3 end =
   -- Double round 5
   let a = simd-u32x4-add a b in let d = simd-u32x4-rotl (chacha-xor-v4 d a) 16 in let c = simd-u32x4-add c d in let b = simd-u32x4-rotl (chacha-xor-v4 b c) 12 in
@@ -502,7 +504,7 @@ xor-blocks-s2 k0 k1 i3 a b c d input out lim16-n lim16 o o1 o2 o3 end =
 -- | Final stage (double rounds 9 through 10, feed-forward, and 64-byte XOR store) of the ChaCha20 full-block loop.
 #[inline(always)]
 #[decreases(lim16 + 64 - o, 0)]
-xor-blocks-s3: (lim16-n + 16 <= bytes-len input, lim16-n + 16 <= bytes-len out, 0 <= o, o <= lim16, 0 <= o1, o1 <= lim16, 0 <= o2, o2 <= lim16, 0 <= o3, o3 <= lim16) => U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> (o: I64) -> (o1: I64) -> (o2: I64) -> (o3: I64) -> I64 -> Unit
+xor-blocks-s3: (lim16-n + 16 <= bytes/len input, lim16-n + 16 <= bytes/len out, 0 <= o, o <= lim16, 0 <= o1, o1 <= lim16, 0 <= o2, o2 <= lim16, 0 <= o3, o3 <= lim16) => U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> (input: Bytes) -> (out: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> (o: I64) -> (o1: I64) -> (o2: I64) -> (o3: I64) -> I64 -> Unit
 xor-blocks-s3 k0 k1 i3 a b c d input out lim16-n lim16 o o1 o2 o3 end =
   -- Double round 9
   let a = simd-u32x4-add a b in let d = simd-u32x4-rotl (chacha-xor-v4 d a) 16 in let c = simd-u32x4-add c d in let b = simd-u32x4-rotl (chacha-xor-v4 b c) 12 in
@@ -523,10 +525,10 @@ xor-blocks-s3 k0 k1 i3 a b c d input out lim16-n lim16 o o1 o2 o3 end =
   let s1 = simd-u32x4-add b k0 in
   let s2 = simd-u32x4-add c k1 in
   let s3 = simd-u32x4-add d i3 in
-  let w0 = bytes-store-u128-at out o (chacha-xor-v4 (bytes-load-u128-at input o) s0) in
-  let w1 = bytes-store-u128-at out o1 (chacha-xor-v4 (bytes-load-u128-at input o1) s1) in
-  let w2 = bytes-store-u128-at out o2 (chacha-xor-v4 (bytes-load-u128-at input o2) s2) in
-  let w3 = bytes-store-u128-at out o3 (chacha-xor-v4 (bytes-load-u128-at input o3) s3) in
+  let w0 = store-u128-at out o (chacha-xor-v4 (load-u128-at input o) s0) in
+  let w1 = store-u128-at out o1 (chacha-xor-v4 (load-u128-at input o1) s1) in
+  let w2 = store-u128-at out o2 (chacha-xor-v4 (load-u128-at input o2) s2) in
+  let w3 = store-u128-at out o3 (chacha-xor-v4 (load-u128-at input o3) s3) in
   if le-i64 o 9223372036854775743 then xor-blocks-fast k0 k1 (bump i3) input out lim16-n lim16 (wrapping-add-i64 o 64) end else ()
 
 -- | Pure-NEON 20-round straight-line ChaCha20 tail block (1..63 bytes), zero vector spills.
@@ -638,12 +640,12 @@ xor-row-i64 input out o end ks i =
   if i >= 16 then ()
   else
     let pos = with (add = WrappingAddI64) in o + i in
-    if pos < end && 0 <= pos && pos < bytes-len-i64 input && pos < bytes-len-i64 out then
+    if pos < end && 0 <= pos && pos < len-i64 input && pos < len-i64 out then
       with (add = WrappingAddI64) in do
         let shift = wrapping-i64-to-u32 (i << 3)
             kb = wrapping-u64-to-u8 (wrapping-u128-to-u64 (ks >> shift))
-            b = bytes-get-u8-at input pos ^ kb
-        bytes-set-u8-at out pos b
+            b = get-u8-at input pos ^ kb
+        set-u8-at out pos b
         xor-row-i64 input out o end ks (i + 1)
     else ()
 
@@ -651,24 +653,24 @@ xor-row-i64 input out o end ks i =
 -- rounds without the final addition, as a 32-byte subkey.
 hchacha20: Bytes -> Bytes -> Result ChaChaError Bytes
 hchacha20 key nonce =
-  if not (bytes-len key == 32) then Err (ChaChaKeySize (bytes-len key))
-  else if bytes-len nonce < 16 then Err (ChaChaNonceSize (bytes-len nonce))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bytes/len nonce < 16 then Err (ChaNonceSize (bytes/len nonce))
   else Ok (subkey key nonce)
 
 -- | The HChaCha20 subkey for a valid key and nonce.
 subkey: Bytes -> Bytes -> Bytes
 subkey key nonce = do
-  let out = bytes-new 32
+  let out = new 32
   hchacha-rounds 10 sigma-row (get128 key 0) (get128 key 16) (get128 nonce 0) out
   out
 
 -- | Run remaining ChaCha20 double-rounds for HChaCha20 and store rows 0 and 3 into a 32-byte subkey.
 #[diverges]
-hchacha-rounds: (bytes-len out == 32) => I64 -> U128 -> U128 -> U128 -> U128 -> (out: Bytes) -> Unit
+hchacha-rounds: (bytes/len out == 32) => I64 -> U128 -> U128 -> U128 -> U128 -> (out: Bytes) -> Unit
 hchacha-rounds rem a b c d out =
   if rem == 0 then do
-    bytes-store-u128-at out 0 a
-    bytes-store-u128-at out 16 d
+    store-u128-at out 0 a
+    store-u128-at out 16 d
   else
     with (sub = WrappingSubI64) in
     let a1 = simd-u32x4-add a b
@@ -699,15 +701,15 @@ hchacha-rounds rem a b c d out =
 -- the first sixteen nonce bytes, with four zero bytes and the last eight nonce bytes as its nonce.
 xchacha20-xor: Bytes -> Bytes -> Nat -> Bytes -> Result ChaChaError Bytes
 xchacha20-xor key nonce counter input =
-  if not (bytes-len key == 32) then Err (ChaChaKeySize (bytes-len key))
-  else if not (bytes-len nonce == 24) then Err (ChaChaNonceSize (bytes-len nonce))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 24) then Err (ChaNonceSize (bytes/len nonce))
   else chacha20-xor (subkey key nonce) (short-nonce nonce) counter input
 
 -- | Four zero bytes then the last eight bytes of an extended nonce.
 short-nonce: Bytes -> Bytes
 short-nonce nonce = do
-  let out = bytes-new 12
-  if bytes-len nonce == 24 then bytes-copy-range out nonce 4 16 8 else ()
+  let out = new 12
+  if bytes/len nonce == 24 then copy-range out nonce 4 16 8 else ()
   out
 
 -- ---------------------------------------------------------------------
@@ -717,12 +719,12 @@ short-nonce nonce = do
 -- | The Poly1305 tag of a message under a 32-byte one-time key.
 poly1305-mac: Bytes -> Bytes -> Result ChaChaError Bytes
 poly1305-mac key message =
-  if not (bytes-len key == 32) then Err (ChaChaKeySize (bytes-len key))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
   else Ok (bytes-of128 (mac key message))
 
 -- | Whether a tag authenticates a message under a one-time key, compared in constant time.
 poly1305-verify: Bytes -> Bytes -> Bytes -> Bool
-poly1305-verify key message tag = bytes-len key == 32 && bytes-len tag == 16 && constant-bytes-equal (bytes-of128 (mac key message)) tag
+poly1305-verify key message tag = bytes/len key == 32 && bytes/len tag == 16 && bytes-equal (bytes-of128 (mac key message)) tag
 
 -- | Clamped low 64-bit limb of Poly1305 r (mask 0x0ffffffc0fffffff).
 clamp-r0: U128 -> U64
@@ -810,7 +812,7 @@ poly-canon h0 h1 h2 =
       g1 = wrapping-u128-to-u64 g1w
       g2 = u2 + wrapping-u128-to-u64 (g1w >> 64)
       mask = negate (g2 >> 2)
-      nmask = bit-not mask
+      nmask = not mask
       r0 = (g0 & mask) | (u0 & nmask)
       r1 = (g1 & mask) | (u1 & nmask)
       r2 = ((g2 & 3) & mask) | (u2 & nmask)
@@ -940,16 +942,16 @@ poly-step4 r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 h0 h1 h2 m0 m1
 #[inline(never)]
 #[unroll(0)]
 #[diverges]
-absorb-mac-x4: (lim16-n + 16 <= bytes-len message) => U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U128 -> (message: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> U64 -> U64 -> U64 -> U128
+absorb-mac-x4: (lim16-n + 16 <= bytes/len message) => U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U128 -> (message: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> U64 -> U64 -> U64 -> U128
 absorb-mac-x4 r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 s1 s message lim16-n lim16 o end h0 h1 h2 =
   let o1 = with (add = WrappingAddI64) in o + 16
       o2 = with (add = WrappingAddI64) in o + 32
       o3 = with (add = WrappingAddI64) in o + 48
   in if 0 <= o && o <= lim16 && 0 <= o1 && o1 <= lim16 && 0 <= o2 && o2 <= lim16 && 0 <= o3 && o3 <= lim16 then
-    let m0 = bytes-load-u128-at message o
-        m1 = bytes-load-u128-at message o1
-        m2 = bytes-load-u128-at message o2
-        m3 = bytes-load-u128-at message o3
+    let m0 = load-u128-at message o
+        m1 = load-u128-at message o1
+        m2 = load-u128-at message o2
+        m3 = load-u128-at message o3
         next-o = with (add = WrappingAddI64) in o + 64
     in case poly-step4 r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 h0 h1 h2 m0 m1 m2 m3 of
       PolyAcc nh0 nh1 nh2 ->
@@ -960,16 +962,16 @@ absorb-mac-x4 r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 s1 s messag
 #[inline(never)]
 #[unroll(0)]
 #[diverges]
-absorb-padded-x4: (lim16-n + 16 <= bytes-len msg) => U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> (msg: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> U64 -> U64 -> U64 -> PolyAcc
+absorb-padded-x4: (lim16-n + 16 <= bytes/len msg) => U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> (msg: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> U64 -> U64 -> U64 -> PolyAcc
 absorb-padded-x4 r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 s1 msg lim16-n lim16 o end h0 h1 h2 =
   let o1 = with (add = WrappingAddI64) in o + 16
       o2 = with (add = WrappingAddI64) in o + 32
       o3 = with (add = WrappingAddI64) in o + 48
   in if 0 <= o && o <= lim16 && 0 <= o1 && o1 <= lim16 && 0 <= o2 && o2 <= lim16 && 0 <= o3 && o3 <= lim16 then
-    let m0 = bytes-load-u128-at msg o
-        m1 = bytes-load-u128-at msg o1
-        m2 = bytes-load-u128-at msg o2
-        m3 = bytes-load-u128-at msg o3
+    let m0 = load-u128-at msg o
+        m1 = load-u128-at msg o1
+        m2 = load-u128-at msg o2
+        m3 = load-u128-at msg o3
         next-o = with (add = WrappingAddI64) in o + 64
     in case poly-step4 r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 h0 h1 h2 m0 m1 m2 m3 of
       PolyAcc nh0 nh1 nh2 ->
@@ -984,27 +986,27 @@ mac key message =
       r1 = clamp-r1 rk
       s1 = poly-s1 r1
       s = get128 key 16
-      n = bytes-len message
-      end = bytes-len-i64 message
+      n = bytes/len message
+      end = len-i64 message
   in if 64 <= n then
     let lim16-n = n - 16
-        lim16 = nat-to-i64 lim16-n
+        lim16 = to-i64 lim16-n
     in case poly-init-powers r0 r1 of
       PolyPowers r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 ->
         absorb-mac-x4 r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 s1 s message lim16-n lim16 0 end 0 0 0
   else if 16 <= n then
     let lim16-n = n - 16
-        lim16 = nat-to-i64 lim16-n
+        lim16 = to-i64 lim16-n
     in absorb-mac-blocks r0 r1 s1 s message lim16-n lim16 0 end 0 0 0
   else absorb-mac-tail r0 r1 s1 s message 0 0 0 0
 
 -- | Absorb all complete 16-byte blocks with unboxed I64 offsets (zero Nat ops), then finalize with any partial tail.
 #[inline(never)]
 #[diverges]
-absorb-mac-blocks: (lim16-n + 16 <= bytes-len message) => U64 -> U64 -> U64 -> U128 -> (message: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> U64 -> U64 -> U64 -> U128
+absorb-mac-blocks: (lim16-n + 16 <= bytes/len message) => U64 -> U64 -> U64 -> U128 -> (message: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> U64 -> U64 -> U64 -> U128
 absorb-mac-blocks r0 r1 s1 s message lim16-n lim16 o end h0 h1 h2 =
   if 0 <= o && o <= lim16 then
-    let m = bytes-load-u128-at message o
+    let m = load-u128-at message o
         m0 = wrapping-u128-to-u64 m
         m1 = wrapping-u128-to-u64 (m >> 64)
         next-o = with (add = WrappingAddI64) in o + 16
@@ -1012,16 +1014,16 @@ absorb-mac-blocks r0 r1 s1 s message lim16-n lim16 o end h0 h1 h2 =
       PolyAcc nh0 nh1 nh2 ->
         absorb-mac-blocks r0 r1 s1 s message lim16-n lim16 next-o end nh0 nh1 nh2
   else if o < end && 0 <= o then
-    absorb-mac-tail r0 r1 s1 s message (nat-from-i64 o) h0 h1 h2
+    absorb-mac-tail r0 r1 s1 s message (from-i64 o) h0 h1 h2
   else poly-finish h0 h1 h2 s
 
 -- | Absorb a trailing 0..15 byte Poly1305 message tail with 0x01 sentinel and finalize.
 #[inline(never)]
 absorb-mac-tail: U64 -> U64 -> U64 -> U128 -> Bytes -> Nat -> U64 -> U64 -> U64 -> U128
 absorb-mac-tail r0 r1 s1 s message o h0 h1 h2 =
-  if o >= bytes-len message then poly-finish h0 h1 h2 s
+  if o >= bytes/len message then poly-finish h0 h1 h2 s
   else
-    let n = minus (bytes-len message) o
+    let n = minus (bytes/len message) o
         m = get128 message o | (u64-to-u128 1 << word (8 * n))
         m0 = wrapping-u128-to-u64 m
         m1 = wrapping-u128-to-u64 (m >> 64)
@@ -1067,29 +1069,29 @@ tail128-end b o end i acc =
   if i >= 16 then acc
   else
     let pos = with (add = WrappingAddI64) in o + i in
-    if pos < end && 0 <= pos && pos < bytes-len-i64 b then
+    if pos < end && 0 <= pos && pos < len-i64 b then
       let shift = wrapping-i64-to-u32 (i << 3)
           next-i = with (add = WrappingAddI64) in i + 1
-      in tail128-end b o end next-i (acc | (u8-to-u128 (bytes-get-u8-at b pos) << shift))
+      in tail128-end b o end next-i (acc | (u8-to-u128 (get-u8-at b pos) << shift))
     else acc
 
 -- | Absorb a prefix `msg[0..len)` as zero-padded sixteen-byte blocks, all with the 2^128 bit.
-absorb-padded-prefix: (len <= bytes-len msg) => U64 -> U64 -> U64 -> (msg: Bytes) -> (len: Nat) -> U64 -> U64 -> U64 -> PolyAcc
+absorb-padded-prefix: (len <= bytes/len msg) => U64 -> U64 -> U64 -> (msg: Bytes) -> (len: Nat) -> U64 -> U64 -> U64 -> PolyAcc
 absorb-padded-prefix r0 r1 s1 msg len h0 h1 h2 =
   if 64 <= len then
     let lim16-n = len - 16
-        lim16 = nat-to-i64 lim16-n
-        end = nat-to-i64 len
+        lim16 = to-i64 lim16-n
+        end = to-i64 len
     in case poly-init-powers r0 r1 of
       PolyPowers r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 ->
         absorb-padded-x4 r40 r41 r42 r30 r31 r32 r20 r21 r22 r10 r11 tlo thi t2 s1 msg lim16-n lim16 0 end h0 h1 h2
   else if 16 <= len then
     let lim16-n = len - 16
-        lim16 = nat-to-i64 lim16-n
-        end = nat-to-i64 len
+        lim16 = to-i64 lim16-n
+        end = to-i64 len
     in absorb-padded-blocks r0 r1 s1 msg lim16-n lim16 0 end h0 h1 h2
   else if 0 < len then
-    let end = nat-to-i64 len
+    let end = to-i64 len
         m = tail128-end msg 0 end 0 (0: U128)
     in poly-step r0 r1 s1 h0 h1 h2 (wrapping-u128-to-u64 m) (wrapping-u128-to-u64 (m >> 64)) 1
   else PolyAcc h0 h1 h2
@@ -1097,10 +1099,10 @@ absorb-padded-prefix r0 r1 s1 msg len h0 h1 h2 =
 -- | Absorb complete 16-byte blocks with unboxed I64 offsets (zero Nat ops), then one zero-padded tail if present.
 #[inline(never)]
 #[diverges]
-absorb-padded-blocks: (lim16-n + 16 <= bytes-len msg) => U64 -> U64 -> U64 -> (msg: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> U64 -> U64 -> U64 -> PolyAcc
+absorb-padded-blocks: (lim16-n + 16 <= bytes/len msg) => U64 -> U64 -> U64 -> (msg: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> U64 -> U64 -> U64 -> PolyAcc
 absorb-padded-blocks r0 r1 s1 msg lim16-n lim16 o end h0 h1 h2 =
   if 0 <= o && o <= lim16 then
-    let m = bytes-load-u128-at msg o
+    let m = load-u128-at msg o
         m0 = wrapping-u128-to-u64 m
         m1 = wrapping-u128-to-u64 (m >> 64)
         next-o = with (add = WrappingAddI64) in o + 16
@@ -1138,7 +1140,7 @@ poly-finish h0 h1 h2 s =
       g1 = wrapping-u128-to-u64 g1t
       g2 = f2 + wrapping-u128-to-u64 (g1t >> 64)
       mask = negate (g2 >> 2)
-      nmask = bit-not mask
+      nmask = not mask
       o0 = (g0 & mask) | (f0 & nmask)
       o1 = (g1 & mask) | (f1 & nmask)
   in simd-u64x2-pack o0 o1 + s
@@ -1148,14 +1150,14 @@ poly-finish h0 h1 h2 s =
 -- ---------------------------------------------------------------------
 
 -- | The AEAD tag over `aad` and prefix `ct[0..ct-len]`.
-aead-tag-prefix: (ct-len <= bytes-len ct) => U128 -> U128 -> Bytes -> Nat -> Bytes -> (ct: Bytes) -> (ct-len: Nat) -> U128
+aead-tag-prefix: (ct-len <= bytes/len ct) => U128 -> U128 -> Bytes -> Nat -> Bytes -> (ct: Bytes) -> (ct-len: Nat) -> U128
 aead-tag-prefix k0 k1 nonce no aad ct ct-len =
   let row0 = counter-row 0 nonce no in
   aead-otk-rounds 10 sigma-row k0 k1 row0 sigma-row k0 k1 row0 aad ct ct-len
 
 -- | Run remaining ChaCha20 double-rounds for AEAD block 0, derive one-time Poly1305 key (r, s), and compute tag.
 #[diverges]
-aead-otk-rounds: (ct-len <= bytes-len ct) => I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Bytes -> (ct: Bytes) -> (ct-len: Nat) -> U128
+aead-otk-rounds: (ct-len <= bytes/len ct) => I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Bytes -> (ct: Bytes) -> (ct-len: Nat) -> U128
 aead-otk-rounds rem i0 i1 i2 i3 a b c d aad ct ct-len =
   if rem == 0 then
     let rk = simd-u32x4-add a i0
@@ -1163,9 +1165,9 @@ aead-otk-rounds rem i0 i1 i2 i3 a b c d aad ct ct-len =
         r0 = clamp-r0 rk
         r1 = clamp-r1 rk
         s1 = poly-s1 r1
-    in case absorb-padded-prefix r0 r1 s1 aad (bytes-len aad) 0 0 0 of
+    in case absorb-padded-prefix r0 r1 s1 aad (bytes/len aad) 0 0 0 of
       PolyAcc h0 h1 h2 -> case absorb-padded-prefix r0 r1 s1 ct ct-len h0 h1 h2 of
-        PolyAcc l0 l1 l2 -> case poly-step r0 r1 s1 l0 l1 l2 (u64-of (bytes-len aad)) (u64-of ct-len) 1 of
+        PolyAcc l0 l1 l2 -> case poly-step r0 r1 s1 l0 l1 l2 (u64-of (bytes/len aad)) (u64-of ct-len) 1 of
           PolyAcc f0 f1 f2 -> poly-finish f0 f1 f2 s
   else
     with (sub = WrappingSubI64) in
@@ -1195,54 +1197,54 @@ aead-otk-rounds rem i0 i1 i2 i3 a b c d aad ct ct-len =
 
 -- | A number below 2^63 as a 64-bit word (zero otherwise; larger lengths are refused before this is reached).
 u64-of: Nat -> U64
-u64-of n = if n < 9223372036854775808 then wrapping-i64-to-u64 (nat-to-i64 n) else 0
+u64-of n = if n < 9223372036854775808 then wrapping-i64-to-u64 (to-i64 n) else 0
 
 -- | Encrypt and authenticate: the ciphertext followed by the sixteen-byte tag.
 chacha20poly1305-seal: Bytes -> Bytes -> Bytes -> Bytes -> Result ChaChaError Bytes
 chacha20poly1305-seal key nonce plaintext aad =
-  if not (bytes-len key == 32) then Err (ChaChaKeySize (bytes-len key))
-  else if not (bytes-len nonce == 12) then Err (ChaChaNonceSize (bytes-len nonce))
-  else if bytes-len plaintext > 274877906880 then Err ChaChaTooLarge
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 12) then Err (ChaNonceSize (bytes/len nonce))
+  else if bytes/len plaintext > 274877906880 then Err ChaTooLarge
   else Ok (seal-with (get128 key 0) (get128 key 16) nonce 0 plaintext aad)
 
 -- | Seal under key halves and the nonce at an offset in one allocation (no ciphertext copy).
 seal-with: U128 -> U128 -> Bytes -> Nat -> Bytes -> Bytes -> Bytes
 seal-with k0 k1 nonce no plaintext aad = do
-  let n = bytes-len plaintext
-      out = bytes-new (n + 16)
+  let n = bytes/len plaintext
+      out = new (n + 16)
   keystream-xor-into k0 k1 nonce no 1 plaintext out
   let tag = aead-tag-prefix k0 k1 nonce no aad out n
-  bytes-store-u128 out n tag
+  store-u128 out n tag
   out
 
 -- | Verify and decrypt a sealed message; nothing is decrypted unless the tag verifies.
 chacha20poly1305-open: Bytes -> Bytes -> Bytes -> Bytes -> Result ChaChaError Bytes
 chacha20poly1305-open key nonce sealed aad =
-  if not (bytes-len key == 32) then Err (ChaChaKeySize (bytes-len key))
-  else if not (bytes-len nonce == 12) then Err (ChaChaNonceSize (bytes-len nonce))
-  else if bytes-len sealed < 16 then Err ChaChaAuthentication
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 12) then Err (ChaNonceSize (bytes/len nonce))
+  else if bytes/len sealed < 16 then Err ChaAuthentication
   else open-with (get128 key 0) (get128 key 16) nonce 0 sealed aad
 
 -- | Open under key halves and the nonce at an offset in one allocation (no ciphertext copy).
 open-with: U128 -> U128 -> Bytes -> Nat -> Bytes -> Bytes -> Result ChaChaError Bytes
 open-with k0 k1 nonce no sealed aad =
-  let n = minus (bytes-len sealed) 16 in
-  if n + 16 <= bytes-len sealed && (aead-tag-prefix k0 k1 nonce no aad sealed n ^ bytes-load-u128 sealed n) == 0 then do
-    let out = bytes-new n
+  let n = minus (bytes/len sealed) 16 in
+  if n + 16 <= bytes/len sealed && (aead-tag-prefix k0 k1 nonce no aad sealed n ^ load-u128 sealed n) == 0 then do
+    let out = new n
     keystream-xor-prefix-into k0 k1 nonce no 1 sealed n out
     Ok out
-  else Err ChaChaAuthentication
+  else Err ChaAuthentication
 
 -- | XChaCha20-Poly1305 sealing with a 24-byte nonce.
 xchacha20poly1305-seal: Bytes -> Bytes -> Bytes -> Bytes -> Result ChaChaError Bytes
 xchacha20poly1305-seal key nonce plaintext aad =
-  if not (bytes-len key == 32) then Err (ChaChaKeySize (bytes-len key))
-  else if not (bytes-len nonce == 24) then Err (ChaChaNonceSize (bytes-len nonce))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 24) then Err (ChaNonceSize (bytes/len nonce))
   else chacha20poly1305-seal (subkey key nonce) (short-nonce nonce) plaintext aad
 
 -- | XChaCha20-Poly1305 opening with a 24-byte nonce.
 xchacha20poly1305-open: Bytes -> Bytes -> Bytes -> Bytes -> Result ChaChaError Bytes
 xchacha20poly1305-open key nonce sealed aad =
-  if not (bytes-len key == 32) then Err (ChaChaKeySize (bytes-len key))
-  else if not (bytes-len nonce == 24) then Err (ChaChaNonceSize (bytes-len nonce))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 24) then Err (ChaNonceSize (bytes/len nonce))
   else chacha20poly1305-open (subkey key nonce) (short-nonce nonce) sealed aad

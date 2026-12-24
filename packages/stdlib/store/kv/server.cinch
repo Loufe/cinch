@@ -20,40 +20,50 @@
 --     `DECR`, `EXPIRE`, `TTL`, `EXISTS`, `MGET`, `MSET`, `HELLO`, `QUIT`) over
 --     DMA buffers with zero heap allocations.
 
+import store/kv/engine as engine
 import data/bool
 import data/core
 import data/machine
 import data/option
-import engine/reactor/darwin
-import engine/ring/spsc
+import engine/reactor/darwin (recv-dma, send-dma)
+import engine/ring/spsc (
+  PopEnvelope, CoreMesh, pop-envelope-empty, pop-envelope-is-some, pop-envelope-msg, core-mesh-send,
+  core-mesh-recv-unboxed)
 import engine/types
 import prim/atomic
-import store/kv/engine
-import store/kv/resp
+import store/kv/engine (
+  err-full, err-not-int, err-oob, Shard, owner-core, shard-set-now-ms, parse-i64-dma, shard-get,
+  shard-exists, shard-ttl, shard-incr, shard-decr, shard-set, shard-set-px, shard-del, shard-pexpire,
+  shard-expire)
+import store/kv/resp (
+  need-more, err-buf-overflow, cmd-get, cmd-set, cmd-del, cmd-mget, cmd-mset, cmd-incr, cmd-decr,
+  cmd-expire, cmd-ttl, cmd-exists, cmd-ping, cmd-hello, cmd-quit, CmdView, load-arg, load-cmd,
+  extract-pipeline-batch, write-ok, write-pong, write-null-v2, write-null-v3, write-int,
+  write-bulk-raw, write-array-header, write-map-header)
 
 -- Cross-core message kinds, reply kinds, and slot geometry constants
-export kv-msg-req, kv-msg-reply
-export kv-rep-ok, kv-rep-bulk, kv-rep-null, kv-rep-int, kv-rep-err
-export kv-xcore-slot-bytes, kv-xcore-max-key, kv-xcore-max-val
+export msg-req, msg-reply
+export rep-ok, rep-bulk, rep-null, rep-int, rep-err
+export xcore-slot-bytes, xcore-max-key, xcore-max-val
 
 -- Pre-allocated cross-core request/reply DMA slot pool
-export KvXCorePool (..), kv-xcore-pool-new, kv-xcore-pool-destroy
-export kv-xcore-slot-alloc, kv-xcore-slot-free, kv-xcore-slot-addr
-export kv-xcore-slot-key-addr, kv-xcore-slot-val-addr
+export XCorePool (..), xcore-pool-new, xcore-pool-destroy
+export xcore-slot-alloc, xcore-slot-free, xcore-slot-addr
+export xcore-slot-key-addr, xcore-slot-val-addr
 
 -- Share-nothing per-core mesh server node & connection result POD
-export KvMeshServer (..), KvConnResult (..), kv-conn-result-empty
-export kv-mesh-server-new, kv-mesh-server-core, kv-mesh-server-shard
+export MeshServer (..), ConnResult (..), conn-result-empty
+export mesh-server-new, mesh-server-core, mesh-server-shard
 
 -- Cross-core SPSC forwarding & owner-core inbox execution
-export kv-mesh-pack-req, kv-mesh-submit-remote
-export kv-mesh-exec-envelope, kv-mesh-poll-inbox
-export kv-mesh-remote-exec-sync
+export mesh-pack-req, mesh-submit-remote
+export mesh-exec-envelope, mesh-poll-inbox
+export mesh-remote-exec-sync
 
 -- Pipelined RESP2/RESP3 local & mesh-aware connection handlers + Darwin helper
-export kv-exec-cmd-local-dma
-export kv-server-handle-conn-dma, kv-mesh-handle-conn-dma
-export kv-darwin-serve-once
+export exec-cmd-local-dma
+export server-handle-conn-dma, mesh-handle-conn-dma
+export darwin-serve-once
 
 -- =========================================================================
 -- 1. Constants & Internal #[no-alloc] Helpers
@@ -62,62 +72,62 @@ export kv-darwin-serve-once
 -- | `MsgEnvelope.msg-kind` tag for a cross-core KV request (`origin -> owner`).
 #[inline(always)]
 #[no-alloc]
-kv-msg-req: U32
-kv-msg-req = 101
+msg-req: U32
+msg-req = 101
 
 -- | `MsgEnvelope.msg-kind` tag for a cross-core KV reply (`owner -> origin`).
 #[inline(always)]
 #[no-alloc]
-kv-msg-reply: U32
-kv-msg-reply = 102
+msg-reply: U32
+msg-reply = 102
 
 -- | Reply payload kind: `+OK\r\n`.
 #[inline(always)]
 #[no-alloc]
-kv-rep-ok: U8
-kv-rep-ok = 0
+rep-ok: U8
+rep-ok = 0
 
 -- | Reply payload kind: bulk string stored in slot value area.
 #[inline(always)]
 #[no-alloc]
-kv-rep-bulk: U8
-kv-rep-bulk = 1
+rep-bulk: U8
+rep-bulk = 1
 
 -- | Reply payload kind: null (`$-1\r\n` in RESP2, `_\r\n` in RESP3).
 #[inline(always)]
 #[no-alloc]
-kv-rep-null: U8
-kv-rep-null = 2
+rep-null: U8
+rep-null = 2
 
 -- | Reply payload kind: signed 64-bit integer in `msg-w3`.
 #[inline(always)]
 #[no-alloc]
-kv-rep-int: U8
-kv-rep-int = 3
+rep-int: U8
+rep-int = 3
 
 -- | Reply payload kind: RESP error code in `msg-w3`.
 #[inline(always)]
 #[no-alloc]
-kv-rep-err: U8
-kv-rep-err = 4
+rep-err: U8
+rep-err = 4
 
 -- | Fixed byte size of each cross-core DMA request/reply slot (`1024` bytes).
 #[inline(always)]
 #[no-alloc]
-kv-xcore-slot-bytes: U32
-kv-xcore-slot-bytes = 1024
+xcore-slot-bytes: U32
+xcore-slot-bytes = 1024
 
 -- | Maximum inline key bytes per cross-core slot (`256` bytes).
 #[inline(always)]
 #[no-alloc]
-kv-xcore-max-key: U32
-kv-xcore-max-key = 256
+xcore-max-key: U32
+xcore-max-key = 256
 
 -- | Maximum inline value/reply bytes per cross-core slot (`768` bytes).
 #[inline(always)]
 #[no-alloc]
-kv-xcore-max-val: U32
-kv-xcore-max-val = 768
+xcore-max-val: U32
+xcore-max-val = 768
 
 -- | Sentinel freelist index for exhausted cross-core slot pool.
 #[inline(always)]
@@ -229,8 +239,8 @@ resp-write-err-full base pos cap =
 #[no-alloc]
 resp-write-null-proto: I64 -> U32 -> U32 -> U8 -> [MVar] U32
 resp-write-null-proto base pos cap proto-ver =
-  if ge-u8 proto-ver 3 then resp-write-null-v3 base pos cap
-  else resp-write-null-v2 base pos cap
+  if ge-u8 proto-ver 3 then write-null-v3 base pos cap
+  else write-null-v2 base pos cap
 
 -- | Write `HELLO` handshake response (`*4\r\n$6\r\nserver\r\n$5\r\ncinch\r\n$5\r\nproto\r\n:2\r\n`
 -- or `%2\r\n...` for RESP3, 42 bytes) directly into TX DMA buffer (`#[no-alloc]`).
@@ -239,7 +249,7 @@ resp-write-hello: I64 -> U32 -> U32 -> U8 -> [MVar] U32
 resp-write-hello base pos cap proto-ver =
   if gt-u32 48 (saturating-sub-u32 cap pos) then wrapping-add-u32 cap 1
   else do
-    p0 <- if ge-u8 proto-ver 3 then resp-write-map-header base pos cap 2 else resp-write-array-header base pos cap 4
+    p0 <- if ge-u8 proto-ver 3 then write-map-header base pos cap 2 else write-array-header base pos cap 4
     p1 <- sv-put4 base p0 36 54 13 10        -- "$6\r\n"
     p2 <- sv-put4 base p1 115 101 114 118    -- "serv"
     p3 <- sv-put4 base p2 101 114 13 10      -- "er\r\n"
@@ -282,7 +292,7 @@ match-opt2-ci ptr len c0 c1 =
 -- | Pre-allocated DMA pool of fixed 1024-byte cross-core request/reply slots,
 -- partitioned per origin core so each core allocates and frees its own slots
 -- without locks or heap allocations.
-data KvXCorePool = {
+data XCorePool = {
   -- | Base address of the 4 KiB-aligned DMA pool slab.
   xp-base: I64,
   -- | Total mapped byte size of the pool slab.
@@ -329,8 +339,8 @@ sv-align-up v align =
 
 -- | Allocate a `KvXCorePool` with `slots-per-core` 1024-byte slots for each
 -- of `num-cores` share-nothing workers.
-kv-xcore-pool-new: U32 -> U32 -> [IO, MVar] Option KvXCorePool
-kv-xcore-pool-new num-cores slots-per-core =
+xcore-pool-new: U32 -> U32 -> [IO, MVar] Option XCorePool
+xcore-pool-new num-cores slots-per-core =
   if eq-u32 num-cores 0 || eq-u32 slots-per-core 0 then None
   else do
     let
@@ -348,12 +358,12 @@ kv-xcore-pool-new num-cores slots-per-core =
           base = wrapping-u64-to-i64 raw
           next-base = wrapping-add-i64 base (wrapping-u64-to-i64 next-off)
         init-xcore-all-cores base next-base 0 num-cores slots-per-core
-        atomic-fence-release
-        Some (KvXCorePool base total-bytes next-off slots-off num-cores slots-per-core)
+        fence-release
+        Some (XCorePool base total-bytes next-off slots-off num-cores slots-per-core)
 
 -- | Release the DMA slab owned by `pool`.
-kv-xcore-pool-destroy: KvXCorePool -> [IO, MVar] Unit
-kv-xcore-pool-destroy pool =
+xcore-pool-destroy: XCorePool -> [IO, MVar] Unit
+xcore-pool-destroy pool =
   if eq-i64 pool.xp-base 0 then ()
   else do
     engine-dma-free (wrapping-i64-to-u64 pool.xp-base) pool.xp-total-bytes
@@ -362,8 +372,8 @@ kv-xcore-pool-destroy pool =
 -- | Acquire one pre-allocated slot index (`0..slots-per-core-1`) owned by
 -- `origin-core`, or `4294967295` if exhausted (`#[no-alloc]`).
 #[no-alloc]
-kv-xcore-slot-alloc: KvXCorePool -> U16 -> [MVar] U32
-kv-xcore-slot-alloc pool origin-core =
+xcore-slot-alloc: XCorePool -> U16 -> [MVar] U32
+xcore-slot-alloc pool origin-core =
   let c = u16-to-u32 origin-core in
   if ge-u32 c pool.xp-cores then xslot-none
   else do
@@ -380,8 +390,8 @@ kv-xcore-slot-alloc pool origin-core =
 
 -- | Release slot `slot-id` back to `origin-core`'s private freelist (`#[no-alloc]`).
 #[no-alloc]
-kv-xcore-slot-free: KvXCorePool -> U16 -> U32 -> [MVar] Unit
-kv-xcore-slot-free pool origin-core slot-id =
+xcore-slot-free: XCorePool -> U16 -> U32 -> [MVar] Unit
+xcore-slot-free pool origin-core slot-id =
   let c = u16-to-u32 origin-core in
   if sv-or (ge-u32 c pool.xp-cores) (ge-u32 slot-id pool.xp-slots-per-core) then ()
   else do
@@ -396,29 +406,29 @@ kv-xcore-slot-free pool origin-core slot-id =
 -- | Compute raw byte address of slot `(origin-core, slot-id)` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-kv-xcore-slot-addr: KvXCorePool -> U16 -> U32 -> I64
-kv-xcore-slot-addr pool origin-core slot-id =
+xcore-slot-addr: XCorePool -> U16 -> U32 -> I64
+xcore-slot-addr pool origin-core slot-id =
   let gidx = wrapping-add-u32 (wrapping-mul-u32 (u16-to-u32 origin-core) pool.xp-slots-per-core) slot-id in
   wrapping-add-i64 (wrapping-add-i64 pool.xp-base (wrapping-u64-to-i64 pool.xp-slots-off)) (wrapping-shl-i64 (u32-to-i64 gidx) 10)
 
 -- | Raw DMA address of the 256-byte key area inside slot `(origin-core, slot-id)`.
 #[inline(always)]
 #[no-alloc]
-kv-xcore-slot-key-addr: KvXCorePool -> U16 -> U32 -> I64
-kv-xcore-slot-key-addr pool origin-core slot-id =
-  kv-xcore-slot-addr pool origin-core slot-id
+xcore-slot-key-addr: XCorePool -> U16 -> U32 -> I64
+xcore-slot-key-addr pool origin-core slot-id =
+  xcore-slot-addr pool origin-core slot-id
 
 -- | Raw DMA address of the 768-byte value/reply area inside slot `(origin-core, slot-id)`.
 #[inline(always)]
 #[no-alloc]
-kv-xcore-slot-val-addr: KvXCorePool -> U16 -> U32 -> I64
-kv-xcore-slot-val-addr pool origin-core slot-id =
-  wrapping-add-i64 (kv-xcore-slot-addr pool origin-core slot-id) 256
+xcore-slot-val-addr: XCorePool -> U16 -> U32 -> I64
+xcore-slot-val-addr pool origin-core slot-id =
+  wrapping-add-i64 (xcore-slot-addr pool origin-core slot-id) 256
 
 -- | Increment and return `origin-core`'s monotonic cross-core sequence number (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-next-xcore-seq: KvXCorePool -> U16 -> [MVar] U64
+next-xcore-seq: XCorePool -> U16 -> [MVar] U64
 next-xcore-seq pool origin-core = do
   let sa = wrapping-add-i64 (wrapping-add-i64 pool.xp-base (wrapping-shl-i64 (u32-to-i64 (u16-to-u32 origin-core)) 7)) 8
   cur <- raw-load-u64 sa
@@ -432,7 +442,7 @@ next-xcore-seq pool origin-core = do
 -- | Per-core handle to a share-nothing multi-core RESP2/RESP3 KV server node
 -- combining its exclusively owned `KvShard`, shared `CoreMesh` SPSC topology,
 -- and pre-allocated `KvXCorePool`.
-data KvMeshServer = {
+data MeshServer = {
   -- | Logical core ID raw value of this worker node.
   ks-core-raw: U16,
   -- | Alignment padding.
@@ -440,60 +450,60 @@ data KvMeshServer = {
   -- | Total number of shards/cores in the cluster (`>= 1`).
   ks-num-cores: U32,
   -- | Core-local SwissTable + slab KV shard owned exclusively by `ks-core-raw`.
-  ks-shard: KvShard,
+  ks-shard: Shard,
   -- | All-to-all lock-free SPSC `CoreMesh` for cross-core forwarding.
   ks-mesh: CoreMesh,
   -- | Pre-allocated DMA pool for cross-core request/reply payloads.
-  ks-xpool: KvXCorePool,
+  ks-xpool: XCorePool,
 
 }
 -- | Construct a per-core `KvMeshServer` handle (allocated once at worker startup).
 #[inline(always)]
-kv-mesh-server-new: CoreId -> U32 -> KvShard -> CoreMesh -> KvXCorePool -> KvMeshServer
-kv-mesh-server-new cid num-cores shard mesh xpool =
-  KvMeshServer cid.core-id-raw 0 num-cores shard mesh xpool
+mesh-server-new: CoreId -> U32 -> Shard -> CoreMesh -> XCorePool -> MeshServer
+mesh-server-new cid num-cores shard mesh xpool =
+  MeshServer cid.core-id-raw 0 num-cores shard mesh xpool
 
 -- | Return the owning `CoreId` of `srv` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-kv-mesh-server-core: KvMeshServer -> CoreId
-kv-mesh-server-core srv = core-id srv.ks-core-raw
+mesh-server-core: MeshServer -> CoreId
+mesh-server-core srv = core-id srv.ks-core-raw
 
 -- | Return the core-local `KvShard` of `srv` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-kv-mesh-server-shard: KvMeshServer -> KvShard
-kv-mesh-server-shard srv = srv.ks-shard
+mesh-server-shard: MeshServer -> Shard
+mesh-server-shard srv = srv.ks-shard
 
 -- | 24-byte POD summary returned by `kv-server-handle-conn-dma` and
 -- `kv-mesh-handle-conn-dma` (`#[no-alloc]`).
 #[repr(C, value)]
-data KvConnResult = {
+data ConnResult = {
   -- | Terminal parser status (`resp-ok`, `resp-need-more`, or `resp-err-*`).
-  kcr-status: U8,
+  status: U8,
   -- | Updated connection RESP protocol version (`2` or `3`).
-  kcr-proto: U8,
+  proto: U8,
   -- | `1` if client issued `QUIT`, `0` otherwise.
-  kcr-should-close: U8,
+  should-close: U8,
   -- | Alignment padding.
-  kcr-pad: U8,
+  pad: U8,
   -- | Total RX bytes consumed from the connection buffer.
-  kcr-rx-consumed: U32,
+  rx-consumed: U32,
   -- | Total coalesced RESP response bytes written into the TX buffer.
-  kcr-tx-written: U32,
+  tx-written: U32,
   -- | Total RESP commands executed in this batch.
-  kcr-cmds-handled: U32,
+  cmds-handled: U32,
   -- | Number of commands executed locally on this core's shard.
-  kcr-local-ops: U32,
+  local-ops: U32,
   -- | Number of commands forwarded cross-core via `CoreMesh` SPSC.
-  kcr-remote-ops: U32,
+  remote-ops: U32,
 
 }
 -- | Construct an empty `KvConnResult` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-kv-conn-result-empty: U8 -> KvConnResult
-kv-conn-result-empty proto = KvConnResult resp-need-more proto 0 0 0 0 0 0 0
+conn-result-empty: U8 -> ConnResult
+conn-result-empty proto = ConnResult need-more proto 0 0 0 0 0 0 0
 
 -- =========================================================================
 -- 4. Cross-Core SPSC Request/Reply Packing & Owner-Core Execution
@@ -503,11 +513,11 @@ kv-conn-result-empty proto = KvConnResult resp-need-more proto 0 0 0 0 0 0 0
 -- `(origin-core, slot-id)` for command `op-cmd` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-kv-mesh-pack-req: U16 -> U16 -> U64 -> U32 -> U8 -> U64 -> U32 -> U32 -> MsgEnvelope
-kv-mesh-pack-req origin-raw owner-raw seq slot-id op-cmd ttl-ms klen vlen =
+mesh-pack-req: U16 -> U16 -> U64 -> U32 -> U8 -> U64 -> U32 -> U32 -> MsgEnvelope
+mesh-pack-req origin-raw owner-raw seq slot-id op-cmd ttl-ms klen vlen =
   let packed-slot = bit-or-u64 (wrapping-shl-u64 (u16-to-u64 origin-raw) 32) (u32-to-u64 slot-id) in
   msg-envelope-make
-    kv-msg-req
+    msg-req
     (core-id origin-raw)
     (core-id owner-raw)
     seq
@@ -522,30 +532,30 @@ kv-mesh-pack-req origin-raw owner-raw seq slot-id op-cmd ttl-ms klen vlen =
 -- `MsgEnvelope` over `CoreMesh` SPSC from `srv.ks-core` to `owner-raw`.
 -- Returns the acquired `slot-id` (`< slots-per-core`) on success, or
 -- `4294967295` if the slot pool or SPSC ring is full or payload exceeds slot bounds.
-kv-mesh-submit-remote: KvMeshServer -> U16 -> U8 -> I64 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
-kv-mesh-submit-remote srv owner-raw op-cmd key-addr key-len val-addr val-len ttl-ms =
-  if sv-or (gt-u32 key-len kv-xcore-max-key) (gt-u32 val-len kv-xcore-max-val) then xslot-none
+mesh-submit-remote: MeshServer -> U16 -> U8 -> I64 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
+mesh-submit-remote srv owner-raw op-cmd key-addr key-len val-addr val-len ttl-ms =
+  if sv-or (gt-u32 key-len xcore-max-key) (gt-u32 val-len xcore-max-val) then xslot-none
   else do
     let origin-raw = srv.ks-core-raw
-    slot-id <- kv-xcore-slot-alloc srv.ks-xpool origin-raw
+    slot-id <- xcore-slot-alloc srv.ks-xpool origin-raw
     if eq-u32 slot-id xslot-none then xslot-none
       else do
         let
-          kdst = kv-xcore-slot-key-addr srv.ks-xpool origin-raw slot-id
-          vdst = kv-xcore-slot-val-addr srv.ks-xpool origin-raw slot-id
+          kdst = xcore-slot-key-addr srv.ks-xpool origin-raw slot-id
+          vdst = xcore-slot-val-addr srv.ks-xpool origin-raw slot-id
         if gt-u32 key-len 0 then sv-copy-dma kdst key-addr key-len else ()
         if gt-u32 val-len 0 then sv-copy-dma vdst val-addr val-len else ()
         seq <- next-xcore-seq srv.ks-xpool origin-raw
-        let env = kv-mesh-pack-req origin-raw owner-raw seq slot-id op-cmd ttl-ms key-len val-len
+        let env = mesh-pack-req origin-raw owner-raw seq slot-id op-cmd ttl-ms key-len val-len
         if core-mesh-send srv.ks-mesh (core-id origin-raw) (core-id owner-raw) env then slot-id
           else do
-            kv-xcore-slot-free srv.ks-xpool origin-raw slot-id
+            xcore-slot-free srv.ks-xpool origin-raw slot-id
             xslot-none
 
 -- | Execute one inbound `kv-msg-req` `MsgEnvelope` exclusively on `srv`'s
 -- local `KvShard` and return the corresponding `kv-msg-reply` `MsgEnvelope`.
-kv-mesh-exec-envelope: KvMeshServer -> MsgEnvelope -> [MVar] MsgEnvelope
-kv-mesh-exec-envelope srv req =
+mesh-exec-envelope: MeshServer -> MsgEnvelope -> [MVar] MsgEnvelope
+mesh-exec-envelope srv req =
   let origin-raw = req.msg-src in
   let self-raw = srv.ks-core-raw in
   let slot-id = wrapping-u64-to-u32 req.msg-w0 in
@@ -553,53 +563,53 @@ kv-mesh-exec-envelope srv req =
   let ttl-ms = req.msg-w2 in
   let klen = wrapping-u64-to-u32 req.msg-w4 in
   let vlen = wrapping-u64-to-u32 req.msg-w5 in
-  let kaddr = kv-xcore-slot-key-addr srv.ks-xpool origin-raw slot-id in
-  let vaddr = kv-xcore-slot-val-addr srv.ks-xpool origin-raw slot-id in
+  let kaddr = xcore-slot-key-addr srv.ks-xpool origin-raw slot-id in
+  let vaddr = xcore-slot-val-addr srv.ks-xpool origin-raw slot-id in
   let sh = srv.ks-shard in
   if eq-u8 op-cmd cmd-get then do
-    gr <- kv-shard-get sh kaddr klen
+    gr <- shard-get sh kaddr klen
     if ne-u8 gr.kv-found 0 then
-        if le-u32 gr.kv-val-len kv-xcore-max-val then do
+        if le-u32 gr.kv-val-len xcore-max-val then do
           if gt-u32 gr.kv-val-len 0 then sv-copy-dma vaddr gr.kv-val-addr gr.kv-val-len else ()
-          msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-bulk) (u8-to-u64 kv-ok) 0 (u32-to-u64 gr.kv-val-len) 0
+          msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-bulk) (u8-to-u64 engine/ok) 0 (u32-to-u64 gr.kv-val-len) 0
         else
-          msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-err) (u8-to-u64 kv-err-oob) (u8-to-u64 kv-err-oob) 0 0
+          msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-err) (u8-to-u64 err-oob) (u8-to-u64 err-oob) 0 0
       else
-        msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-null) (u8-to-u64 kv-ok) 0 0 0
+        msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-null) (u8-to-u64 engine/ok) 0 0 0
   else if eq-u8 op-cmd cmd-set then do
     st <- (
-      if gt-u64 ttl-ms 0 then kv-shard-set-px sh kaddr klen vaddr vlen ttl-ms
-      else kv-shard-set sh kaddr klen vaddr vlen)
-    if eq-u8 st kv-ok then
-        msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-ok) (u8-to-u64 kv-ok) 0 0 0
+      if gt-u64 ttl-ms 0 then shard-set-px sh kaddr klen vaddr vlen ttl-ms
+      else shard-set sh kaddr klen vaddr vlen)
+    if eq-u8 st engine/ok then
+        msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-ok) (u8-to-u64 engine/ok) 0 0 0
       else
-        msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-err) (u8-to-u64 st) (u8-to-u64 st) 0 0
+        msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-err) (u8-to-u64 st) (u8-to-u64 st) 0 0
   else if eq-u8 op-cmd cmd-del then do
-    d <- kv-shard-del sh kaddr klen
-    msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-int) (u8-to-u64 kv-ok) (u8-to-u64 d) 0 0
+    d <- shard-del sh kaddr klen
+    msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-int) (u8-to-u64 engine/ok) (u8-to-u64 d) 0 0
   else if eq-u8 op-cmd cmd-incr then do
-    ir <- kv-shard-incr sh kaddr klen
-    if eq-u8 ir.kv-int-status kv-ok then
-        msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-int) (u8-to-u64 kv-ok) (wrapping-i64-to-u64 ir.kv-int-val) 0 0
+    ir <- shard-incr sh kaddr klen
+    if eq-u8 ir.kv-int-status engine/ok then
+        msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-int) (u8-to-u64 engine/ok) (wrapping-i64-to-u64 ir.kv-int-val) 0 0
       else
-        msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-err) (u8-to-u64 ir.kv-int-status) (u8-to-u64 ir.kv-int-status) 0 0
+        msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-err) (u8-to-u64 ir.kv-int-status) (u8-to-u64 ir.kv-int-status) 0 0
   else if eq-u8 op-cmd cmd-decr then do
-    ir <- kv-shard-decr sh kaddr klen
-    if eq-u8 ir.kv-int-status kv-ok then
-        msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-int) (u8-to-u64 kv-ok) (wrapping-i64-to-u64 ir.kv-int-val) 0 0
+    ir <- shard-decr sh kaddr klen
+    if eq-u8 ir.kv-int-status engine/ok then
+        msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-int) (u8-to-u64 engine/ok) (wrapping-i64-to-u64 ir.kv-int-val) 0 0
       else
-        msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-err) (u8-to-u64 ir.kv-int-status) (u8-to-u64 ir.kv-int-status) 0 0
+        msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-err) (u8-to-u64 ir.kv-int-status) (u8-to-u64 ir.kv-int-status) 0 0
   else if eq-u8 op-cmd cmd-expire then do
-    ok <- kv-shard-pexpire sh kaddr klen ttl-ms
-    msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-int) (u8-to-u64 kv-ok) (u8-to-u64 ok) 0 0
+    ok <- shard-pexpire sh kaddr klen ttl-ms
+    msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-int) (u8-to-u64 engine/ok) (u8-to-u64 ok) 0 0
   else if eq-u8 op-cmd cmd-ttl then do
-    t <- kv-shard-ttl sh kaddr klen
-    msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-int) (u8-to-u64 kv-ok) (wrapping-i64-to-u64 t) 0 0
+    t <- shard-ttl sh kaddr klen
+    msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-int) (u8-to-u64 engine/ok) (wrapping-i64-to-u64 t) 0 0
   else if eq-u8 op-cmd cmd-exists then do
-    ex <- kv-shard-exists sh kaddr klen
-    msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-int) (u8-to-u64 kv-ok) (u8-to-u64 ex) 0 0
+    ex <- shard-exists sh kaddr klen
+    msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-int) (u8-to-u64 engine/ok) (u8-to-u64 ex) 0 0
   else
-    msg-envelope-make kv-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 kv-rep-err) (u8-to-u64 kv-err-oob) (u8-to-u64 kv-err-oob) 0 0
+    msg-envelope-make msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0 (u8-to-u64 rep-err) (u8-to-u64 err-oob) (u8-to-u64 err-oob) 0 0
 
 -- | Spin-push reply `MsgEnvelope` back to `dst`, yielding with `cpu-pause ()`
 -- if the return ring is momentarily full.
@@ -615,7 +625,7 @@ push-reply-spin mesh src dst reply budget =
 -- envelopes, executing each on `srv`'s local `KvShard` and pushing its
 -- `kv-msg-reply` back over `CoreMesh` SPSC.
 #[diverges]
-poll-peer-inbox: KvMeshServer -> U32 -> U32 -> U32 -> [MVar] U32
+poll-peer-inbox: MeshServer -> U32 -> U32 -> U32 -> [MVar] U32
 poll-peer-inbox srv peer rem handled =
   if eq-u32 rem 0 then handled
   else do
@@ -624,8 +634,8 @@ poll-peer-inbox srv peer rem handled =
     if not (pop-envelope-is-some pop) then handled
       else
         let msg = pop-envelope-msg pop in
-        if eq-u32 msg.msg-kind kv-msg-req then do
-          reply <- kv-mesh-exec-envelope srv msg
+        if eq-u32 msg.msg-kind msg-req then do
+          reply <- mesh-exec-envelope srv msg
           push-reply-spin srv.ks-mesh self-cid (core-id msg.msg-src) reply 1000000
           poll-peer-inbox srv peer (wrapping-sub-u32 rem 1) (wrapping-add-u32 handled 1)
         else
@@ -636,7 +646,7 @@ poll-peer-inbox srv peer rem handled =
 -- `budget-per-peer` inbound cross-core requests per peer and returning total
 -- requests executed on this core's shard.
 #[diverges]
-poll-all-peers-loop: KvMeshServer -> U32 -> U32 -> U32 -> [MVar] U32
+poll-all-peers-loop: MeshServer -> U32 -> U32 -> U32 -> [MVar] U32
 poll-all-peers-loop srv peer budget acc =
   if ge-u32 peer srv.ks-num-cores then acc
   else if eq-u32 peer (u16-to-u32 srv.ks-core-raw) then
@@ -647,8 +657,8 @@ poll-all-peers-loop srv peer budget acc =
 
 -- | Drain inbound cross-core requests from all peer SPSC rings in `CoreMesh`,
 -- executing each on `srv`'s owned `KvShard` and sending replies back.
-kv-mesh-poll-inbox: KvMeshServer -> U32 -> [MVar] U32
-kv-mesh-poll-inbox srv budget-per-peer =
+mesh-poll-inbox: MeshServer -> U32 -> [MVar] U32
+mesh-poll-inbox srv budget-per-peer =
   if lt-u32 srv.ks-num-cores 2 then 0
   else poll-all-peers-loop srv 0 budget-per-peer 0
 
@@ -656,16 +666,16 @@ kv-mesh-poll-inbox srv budget-per-peer =
 -- pumping any inbound requests arriving from `owner-raw` (and other peers)
 -- so bidirectional cross-core SPSC forwarding can never deadlock!
 #[diverges]
-await-reply-loop: KvMeshServer -> U16 -> U32 -> U32 -> [MVar] PopEnvelope
+await-reply-loop: MeshServer -> U16 -> U32 -> U32 -> [MVar] PopEnvelope
 await-reply-loop srv owner-raw slot-id spins = do
   let self-cid = core-id srv.ks-core-raw
   pop <- core-mesh-recv-unboxed srv.ks-mesh (core-id owner-raw) self-cid
   if pop-envelope-is-some pop then
       let msg = pop-envelope-msg pop in
-      if eq-u32 msg.msg-kind kv-msg-reply then pop
-      else if eq-u32 msg.msg-kind kv-msg-req then do
+      if eq-u32 msg.msg-kind msg-reply then pop
+      else if eq-u32 msg.msg-kind msg-req then do
         -- Peer simultaneously sent us a request; service it immediately to guarantee deadlock-freedom!
-        reply <- kv-mesh-exec-envelope srv msg
+        reply <- mesh-exec-envelope srv msg
         push-reply-spin srv.ks-mesh self-cid (core-id msg.msg-src) reply 1000000
         await-reply-loop srv owner-raw slot-id spins
       else await-reply-loop srv owner-raw slot-id spins
@@ -679,31 +689,31 @@ await-reply-loop srv owner-raw slot-id spins = do
 -- `CoreMesh` SPSC, actively servicing any concurrent peer requests to stay
 -- deadlock-free, and encode the returned reply directly into `tx-base`.
 -- Frees the acquired `KvXCorePool` slot before returning updated `tx-pos`.
-kv-mesh-remote-exec-sync: KvMeshServer -> U16 -> U8 -> I64 -> U32 -> I64 -> U32 -> U64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32
-kv-mesh-remote-exec-sync srv owner-raw op-cmd key-addr key-len val-addr val-len ttl-ms tx-base tx-pos tx-cap proto-ver = do
+mesh-remote-exec-sync: MeshServer -> U16 -> U8 -> I64 -> U32 -> I64 -> U32 -> U64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32
+mesh-remote-exec-sync srv owner-raw op-cmd key-addr key-len val-addr val-len ttl-ms tx-base tx-pos tx-cap proto-ver = do
   let origin-raw = srv.ks-core-raw
-  slot-id <- kv-mesh-submit-remote srv owner-raw op-cmd key-addr key-len val-addr val-len ttl-ms
+  slot-id <- mesh-submit-remote srv owner-raw op-cmd key-addr key-len val-addr val-len ttl-ms
   if eq-u32 slot-id xslot-none then resp-write-err-full tx-base tx-pos tx-cap
     else do
       rep <- await-reply-loop srv owner-raw slot-id 20000000
       if not (pop-envelope-is-some rep) then do
-          _fr <- kv-xcore-slot-free srv.ks-xpool origin-raw slot-id
+          _fr <- xcore-slot-free srv.ks-xpool origin-raw slot-id
           resp-write-err-generic tx-base tx-pos tx-cap
         else do
           let
             rkind = wrapping-u64-to-u8 rep.pop-w1
             rint = wrapping-u64-to-i64 rep.pop-w3
             rlen = wrapping-u64-to-u32 rep.pop-w4
-            vaddr = kv-xcore-slot-val-addr srv.ks-xpool origin-raw slot-id
+            vaddr = xcore-slot-val-addr srv.ks-xpool origin-raw slot-id
           next-pos <- (
-            if eq-u8 rkind kv-rep-ok then resp-write-ok tx-base tx-pos tx-cap
-            else if eq-u8 rkind kv-rep-bulk then resp-write-bulk-raw tx-base tx-pos tx-cap vaddr rlen
-            else if eq-u8 rkind kv-rep-null then resp-write-null-proto tx-base tx-pos tx-cap proto-ver
-            else if eq-u8 rkind kv-rep-int then resp-write-int tx-base tx-pos tx-cap rint
-            else if eq-u64 rep.pop-w3 (u8-to-u64 kv-err-not-int) then resp-write-err-not-int tx-base tx-pos tx-cap
-            else if eq-u64 rep.pop-w3 (u8-to-u64 kv-err-full) then resp-write-err-full tx-base tx-pos tx-cap
+            if eq-u8 rkind rep-ok then write-ok tx-base tx-pos tx-cap
+            else if eq-u8 rkind rep-bulk then write-bulk-raw tx-base tx-pos tx-cap vaddr rlen
+            else if eq-u8 rkind rep-null then resp-write-null-proto tx-base tx-pos tx-cap proto-ver
+            else if eq-u8 rkind rep-int then write-int tx-base tx-pos tx-cap rint
+            else if eq-u64 rep.pop-w3 (u8-to-u64 err-not-int) then resp-write-err-not-int tx-base tx-pos tx-cap
+            else if eq-u64 rep.pop-w3 (u8-to-u64 err-full) then resp-write-err-full tx-base tx-pos tx-cap
             else resp-write-err-generic tx-base tx-pos tx-cap)
-          kv-xcore-slot-free srv.ks-xpool origin-raw slot-id
+          xcore-slot-free srv.ks-xpool origin-raw slot-id
           next-pos
 
 -- =========================================================================
@@ -718,13 +728,13 @@ parse-set-ttl-opt rx-base args-addr arg-off argc =
   if le-u32 argc 3 then 0
   else if ne-u32 argc 5 then -1
   else do
-    opt-sp <- resp-load-arg args-addr (wrapping-add-u32 arg-off 3)
-    val-sp <- resp-load-arg args-addr (wrapping-add-u32 arg-off 4)
+    opt-sp <- load-arg args-addr (wrapping-add-u32 arg-off 3)
+    val-sp <- load-arg args-addr (wrapping-add-u32 arg-off 4)
     let
       opt-ptr = wrapping-add-i64 rx-base (u32-to-i64 opt-sp.span-off)
       val-ptr = wrapping-add-i64 rx-base (u32-to-i64 val-sp.span-off)
-    parsed <- kv-parse-i64-dma val-ptr val-sp.span-len
-    if sv-or (ne-u8 parsed.kv-int-status kv-ok) (le-i64 parsed.kv-int-val 0) then -1
+    parsed <- parse-i64-dma val-ptr val-sp.span-len
+    if sv-or (ne-u8 parsed.kv-int-status engine/ok) (le-i64 parsed.kv-int-val 0) then -1
       else if match-opt2-ci opt-ptr opt-sp.span-len 101 120 then
         -- "ex" -> seconds * 1000
         wrapping-u64-to-i64 (saturating-mul-u64 (wrapping-i64-to-u64 parsed.kv-int-val) 1000)
@@ -735,77 +745,77 @@ parse-set-ttl-opt rx-base args-addr arg-off argc =
 
 -- | Multi-key loop for local `DEL` counting deleted keys.
 #[diverges]
-exec-del-local-loop: KvShard -> I64 -> I64 -> U32 -> U32 -> U32 -> U64 -> [MVar] U64
+exec-del-local-loop: Shard -> I64 -> I64 -> U32 -> U32 -> U32 -> U64 -> [MVar] U64
 exec-del-local-loop sh rx-base args-addr arg-off i argc deleted =
   if ge-u32 i argc then deleted
   else do
-    sp <- resp-load-arg args-addr (wrapping-add-u32 arg-off i)
+    sp <- load-arg args-addr (wrapping-add-u32 arg-off i)
     let kaddr = wrapping-add-i64 rx-base (u32-to-i64 sp.span-off)
-    d <- kv-shard-del sh kaddr sp.span-len
+    d <- shard-del sh kaddr sp.span-len
     exec-del-local-loop sh rx-base args-addr arg-off (wrapping-add-u32 i 1) argc (wrapping-add-u64 deleted (u8-to-u64 d))
 
 -- | Multi-key loop for local `EXISTS` counting live keys.
 #[no-alloc]
 #[diverges]
-exec-exists-local-loop: KvShard -> I64 -> I64 -> U32 -> U32 -> U32 -> U64 -> [MVar] U64
+exec-exists-local-loop: Shard -> I64 -> I64 -> U32 -> U32 -> U32 -> U64 -> [MVar] U64
 exec-exists-local-loop sh rx-base args-addr arg-off i argc found =
   if ge-u32 i argc then found
   else do
-    sp <- resp-load-arg args-addr (wrapping-add-u32 arg-off i)
+    sp <- load-arg args-addr (wrapping-add-u32 arg-off i)
     let kaddr = wrapping-add-i64 rx-base (u32-to-i64 sp.span-off)
-    ex <- kv-shard-exists sh kaddr sp.span-len
+    ex <- shard-exists sh kaddr sp.span-len
     exec-exists-local-loop sh rx-base args-addr arg-off (wrapping-add-u32 i 1) argc (wrapping-add-u64 found (u8-to-u64 ex))
 
 -- | Multi-key loop for local `MGET` writing array elements into `tx-base`.
 #[no-alloc]
 #[diverges]
-exec-mget-local-loop: KvShard -> I64 -> I64 -> U32 -> U32 -> U32 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32
+exec-mget-local-loop: Shard -> I64 -> I64 -> U32 -> U32 -> U32 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32
 exec-mget-local-loop sh rx-base args-addr arg-off i argc tx-base tx-pos tx-cap proto-ver =
   if ge-u32 i argc then tx-pos
   else if gt-u32 tx-pos tx-cap then tx-pos
   else do
-    sp <- resp-load-arg args-addr (wrapping-add-u32 arg-off i)
+    sp <- load-arg args-addr (wrapping-add-u32 arg-off i)
     let kaddr = wrapping-add-i64 rx-base (u32-to-i64 sp.span-off)
-    gr <- kv-shard-get sh kaddr sp.span-len
+    gr <- shard-get sh kaddr sp.span-len
     p1 <- (
-      if ne-u8 gr.kv-found 0 then resp-write-bulk-raw tx-base tx-pos tx-cap gr.kv-val-addr gr.kv-val-len
+      if ne-u8 gr.kv-found 0 then write-bulk-raw tx-base tx-pos tx-cap gr.kv-val-addr gr.kv-val-len
       else resp-write-null-proto tx-base tx-pos tx-cap proto-ver)
     exec-mget-local-loop sh rx-base args-addr arg-off (wrapping-add-u32 i 1) argc tx-base p1 tx-cap proto-ver
 
 -- | Multi-key loop for local `MSET`.
 #[diverges]
-exec-mset-local-loop: KvShard -> I64 -> I64 -> U32 -> U32 -> U32 -> [MVar] U8
+exec-mset-local-loop: Shard -> I64 -> I64 -> U32 -> U32 -> U32 -> [MVar] U8
 exec-mset-local-loop sh rx-base args-addr arg-off i argc =
-  if ge-u32 i argc then kv-ok
+  if ge-u32 i argc then engine/ok
   else do
-    ksp <- resp-load-arg args-addr (wrapping-add-u32 arg-off i)
-    vsp <- resp-load-arg args-addr (wrapping-add-u32 arg-off (wrapping-add-u32 i 1))
+    ksp <- load-arg args-addr (wrapping-add-u32 arg-off i)
+    vsp <- load-arg args-addr (wrapping-add-u32 arg-off (wrapping-add-u32 i 1))
     let
       kaddr = wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)
       vaddr = wrapping-add-i64 rx-base (u32-to-i64 vsp.span-off)
-    st <- kv-shard-set sh kaddr ksp.span-len vaddr vsp.span-len
-    if ne-u8 st kv-ok then st
+    st <- shard-set sh kaddr ksp.span-len vaddr vsp.span-len
+    if ne-u8 st engine/ok then st
       else exec-mset-local-loop sh rx-base args-addr arg-off (wrapping-add-u32 i 2) argc
 
 -- | Execute one parsed `RespCmdView` directly against local shard `sh` and
 -- append its RESP2/RESP3 wire response into `tx-base[tx-pos..tx-cap)`.
 -- Returns updated `tx-pos` (or `> tx-cap` on TX buffer overflow).
-kv-exec-cmd-local-dma: KvShard -> RespCmdView -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32
-kv-exec-cmd-local-dma sh cv rx-base args-addr tx-base tx-pos tx-cap proto-ver =
+exec-cmd-local-dma: Shard -> CmdView -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32
+exec-cmd-local-dma sh cv rx-base args-addr tx-base tx-pos tx-cap proto-ver =
   let cmd = cv.rc-cmd in
   let argc = cv.rc-argc in
   let aoff = cv.rc-arg-offset in
   if eq-u8 cmd cmd-ping then
-    if eq-u32 argc 1 then resp-write-pong tx-base tx-pos tx-cap
+    if eq-u32 argc 1 then write-pong tx-base tx-pos tx-cap
     else do
-      sp <- resp-load-arg args-addr (wrapping-add-u32 aoff 1)
-      resp-write-bulk-raw tx-base tx-pos tx-cap (wrapping-add-i64 rx-base (u32-to-i64 sp.span-off)) sp.span-len
+      sp <- load-arg args-addr (wrapping-add-u32 aoff 1)
+      write-bulk-raw tx-base tx-pos tx-cap (wrapping-add-i64 rx-base (u32-to-i64 sp.span-off)) sp.span-len
   else if eq-u8 cmd cmd-get then
     if ne-u32 argc 2 then resp-write-err-generic tx-base tx-pos tx-cap
     else do
-      ksp <- resp-load-arg args-addr (wrapping-add-u32 aoff 1)
-      gr <- kv-shard-get sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len
-      if ne-u8 gr.kv-found 0 then resp-write-bulk-raw tx-base tx-pos tx-cap gr.kv-val-addr gr.kv-val-len
+      ksp <- load-arg args-addr (wrapping-add-u32 aoff 1)
+      gr <- shard-get sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len
+      if ne-u8 gr.kv-found 0 then write-bulk-raw tx-base tx-pos tx-cap gr.kv-val-addr gr.kv-val-len
         else resp-write-null-proto tx-base tx-pos tx-cap proto-ver
   else if eq-u8 cmd cmd-set then
     if lt-u32 argc 3 then resp-write-err-generic tx-base tx-pos tx-cap
@@ -813,104 +823,104 @@ kv-exec-cmd-local-dma sh cv rx-base args-addr tx-base tx-pos tx-cap proto-ver =
       ttl-ms <- parse-set-ttl-opt rx-base args-addr aoff argc
       if lt-i64 ttl-ms 0 then resp-write-err-generic tx-base tx-pos tx-cap
         else do
-          ksp <- resp-load-arg args-addr (wrapping-add-u32 aoff 1)
-          vsp <- resp-load-arg args-addr (wrapping-add-u32 aoff 2)
+          ksp <- load-arg args-addr (wrapping-add-u32 aoff 1)
+          vsp <- load-arg args-addr (wrapping-add-u32 aoff 2)
           let
             kaddr = wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)
             vaddr = wrapping-add-i64 rx-base (u32-to-i64 vsp.span-off)
           st <- (
-            if gt-i64 ttl-ms 0 then kv-shard-set-px sh kaddr ksp.span-len vaddr vsp.span-len (wrapping-i64-to-u64 ttl-ms)
-            else kv-shard-set sh kaddr ksp.span-len vaddr vsp.span-len)
-          if eq-u8 st kv-ok then resp-write-ok tx-base tx-pos tx-cap
+            if gt-i64 ttl-ms 0 then shard-set-px sh kaddr ksp.span-len vaddr vsp.span-len (wrapping-i64-to-u64 ttl-ms)
+            else shard-set sh kaddr ksp.span-len vaddr vsp.span-len)
+          if eq-u8 st engine/ok then write-ok tx-base tx-pos tx-cap
             else resp-write-err-full tx-base tx-pos tx-cap
   else if eq-u8 cmd cmd-del then
     if lt-u32 argc 2 then resp-write-err-generic tx-base tx-pos tx-cap
     else do
       d <- exec-del-local-loop sh rx-base args-addr aoff 1 argc 0
-      resp-write-int tx-base tx-pos tx-cap (wrapping-u64-to-i64 d)
+      write-int tx-base tx-pos tx-cap (wrapping-u64-to-i64 d)
   else if eq-u8 cmd cmd-incr then
     if ne-u32 argc 2 then resp-write-err-generic tx-base tx-pos tx-cap
     else do
-      ksp <- resp-load-arg args-addr (wrapping-add-u32 aoff 1)
-      ir <- kv-shard-incr sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len
-      if eq-u8 ir.kv-int-status kv-ok then resp-write-int tx-base tx-pos tx-cap ir.kv-int-val
-        else if eq-u8 ir.kv-int-status kv-err-full then resp-write-err-full tx-base tx-pos tx-cap
+      ksp <- load-arg args-addr (wrapping-add-u32 aoff 1)
+      ir <- shard-incr sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len
+      if eq-u8 ir.kv-int-status engine/ok then write-int tx-base tx-pos tx-cap ir.kv-int-val
+        else if eq-u8 ir.kv-int-status err-full then resp-write-err-full tx-base tx-pos tx-cap
         else resp-write-err-not-int tx-base tx-pos tx-cap
   else if eq-u8 cmd cmd-decr then
     if ne-u32 argc 2 then resp-write-err-generic tx-base tx-pos tx-cap
     else do
-      ksp <- resp-load-arg args-addr (wrapping-add-u32 aoff 1)
-      ir <- kv-shard-decr sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len
-      if eq-u8 ir.kv-int-status kv-ok then resp-write-int tx-base tx-pos tx-cap ir.kv-int-val
-        else if eq-u8 ir.kv-int-status kv-err-full then resp-write-err-full tx-base tx-pos tx-cap
+      ksp <- load-arg args-addr (wrapping-add-u32 aoff 1)
+      ir <- shard-decr sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len
+      if eq-u8 ir.kv-int-status engine/ok then write-int tx-base tx-pos tx-cap ir.kv-int-val
+        else if eq-u8 ir.kv-int-status err-full then resp-write-err-full tx-base tx-pos tx-cap
         else resp-write-err-not-int tx-base tx-pos tx-cap
   else if eq-u8 cmd cmd-expire then
     if ne-u32 argc 3 then resp-write-err-generic tx-base tx-pos tx-cap
     else do
-      ksp <- resp-load-arg args-addr (wrapping-add-u32 aoff 1)
-      tsp <- resp-load-arg args-addr (wrapping-add-u32 aoff 2)
-      pr <- kv-parse-i64-dma (wrapping-add-i64 rx-base (u32-to-i64 tsp.span-off)) tsp.span-len
-      if ne-u8 pr.kv-int-status kv-ok then resp-write-err-not-int tx-base tx-pos tx-cap
+      ksp <- load-arg args-addr (wrapping-add-u32 aoff 1)
+      tsp <- load-arg args-addr (wrapping-add-u32 aoff 2)
+      pr <- parse-i64-dma (wrapping-add-i64 rx-base (u32-to-i64 tsp.span-off)) tsp.span-len
+      if ne-u8 pr.kv-int-status engine/ok then resp-write-err-not-int tx-base tx-pos tx-cap
         else do
           let secs = if le-i64 pr.kv-int-val 0 then 0 else wrapping-i64-to-u64 pr.kv-int-val
-          ok <- kv-shard-expire sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len secs
-          resp-write-int tx-base tx-pos tx-cap (u8-to-i64 ok)
+          ok <- shard-expire sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len secs
+          write-int tx-base tx-pos tx-cap (u8-to-i64 ok)
   else if eq-u8 cmd cmd-ttl then
     if ne-u32 argc 2 then resp-write-err-generic tx-base tx-pos tx-cap
     else do
-      ksp <- resp-load-arg args-addr (wrapping-add-u32 aoff 1)
-      t <- kv-shard-ttl sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len
-      resp-write-int tx-base tx-pos tx-cap t
+      ksp <- load-arg args-addr (wrapping-add-u32 aoff 1)
+      t <- shard-ttl sh (wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)) ksp.span-len
+      write-int tx-base tx-pos tx-cap t
   else if eq-u8 cmd cmd-exists then
     if lt-u32 argc 2 then resp-write-err-generic tx-base tx-pos tx-cap
     else do
       ex <- exec-exists-local-loop sh rx-base args-addr aoff 1 argc 0
-      resp-write-int tx-base tx-pos tx-cap (wrapping-u64-to-i64 ex)
+      write-int tx-base tx-pos tx-cap (wrapping-u64-to-i64 ex)
   else if eq-u8 cmd cmd-mget then
     if lt-u32 argc 2 then resp-write-err-generic tx-base tx-pos tx-cap
     else do
       let nkeys = wrapping-sub-u32 argc 1
-      p0 <- resp-write-array-header tx-base tx-pos tx-cap nkeys
+      p0 <- write-array-header tx-base tx-pos tx-cap nkeys
       exec-mget-local-loop sh rx-base args-addr aoff 1 argc tx-base p0 tx-cap proto-ver
   else if eq-u8 cmd cmd-mset then
     if sv-or (lt-u32 argc 3) (ne-u32 (bit-and-u32 (wrapping-sub-u32 argc 1) 1) 0) then
       resp-write-err-generic tx-base tx-pos tx-cap
     else do
       st <- exec-mset-local-loop sh rx-base args-addr aoff 1 argc
-      if eq-u8 st kv-ok then resp-write-ok tx-base tx-pos tx-cap
+      if eq-u8 st engine/ok then write-ok tx-base tx-pos tx-cap
         else resp-write-err-full tx-base tx-pos tx-cap
   else if eq-u8 cmd cmd-hello then
     resp-write-hello tx-base tx-pos tx-cap proto-ver
   else if eq-u8 cmd cmd-quit then
-    resp-write-ok tx-base tx-pos tx-cap
+    write-ok tx-base tx-pos tx-cap
   else
     resp-write-err-generic tx-base tx-pos tx-cap
 
 -- | Determine updated RESP protocol version for `HELLO [2|3]`.
 #[no-alloc]
-next-proto-for-cmd: RespCmdView -> I64 -> I64 -> U8 -> [MVar] U8
+next-proto-for-cmd: CmdView -> I64 -> I64 -> U8 -> [MVar] U8
 next-proto-for-cmd cv rx-base args-addr cur-proto =
   if sv-and (eq-u8 cv.rc-cmd cmd-hello) (ge-u32 cv.rc-argc 2) then do
-    sp <- resp-load-arg args-addr (wrapping-add-u32 cv.rc-arg-offset 1)
-    pr <- kv-parse-i64-dma (wrapping-add-i64 rx-base (u32-to-i64 sp.span-off)) sp.span-len
-    if sv-and (eq-u8 pr.kv-int-status kv-ok) (eq-i64 pr.kv-int-val 3) then 3
-      else if sv-and (eq-u8 pr.kv-int-status kv-ok) (eq-i64 pr.kv-int-val 2) then 2
+    sp <- load-arg args-addr (wrapping-add-u32 cv.rc-arg-offset 1)
+    pr <- parse-i64-dma (wrapping-add-i64 rx-base (u32-to-i64 sp.span-off)) sp.span-len
+    if sv-and (eq-u8 pr.kv-int-status engine/ok) (eq-i64 pr.kv-int-val 3) then 3
+      else if sv-and (eq-u8 pr.kv-int-status engine/ok) (eq-i64 pr.kv-int-val 2) then 2
       else cur-proto
   else cur-proto
 
 -- | Loop executing a pipelined batch of local commands from `cmds-buf`.
 #[diverges]
-handle-local-batch-loop: KvShard -> I64 -> I64 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U8 -> U8 -> U32 -> U8 -> [MVar] KvConnResult
+handle-local-batch-loop: Shard -> I64 -> I64 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U8 -> U8 -> U32 -> U8 -> [MVar] ConnResult
 handle-local-batch-loop sh rx-base cmds-buf args-buf i count tx-base tx-pos tx-cap proto should-close consumed status =
   if ge-u32 i count then
-    KvConnResult status proto should-close 0 consumed tx-pos i i 0
+    ConnResult status proto should-close 0 consumed tx-pos i i 0
   else do
-    cv <- resp-load-cmd cmds-buf i
+    cv <- load-cmd cmds-buf i
     proto2 <- next-proto-for-cmd cv rx-base args-buf proto
     let close2 = if eq-u8 cv.rc-cmd cmd-quit then 1 else should-close
-    next-tx <- kv-exec-cmd-local-dma sh cv rx-base args-buf tx-base tx-pos tx-cap proto2
+    next-tx <- exec-cmd-local-dma sh cv rx-base args-buf tx-base tx-pos tx-cap proto2
     if gt-u32 next-tx tx-cap then
-        KvConnResult resp-err-buf-overflow proto2 close2 0 consumed tx-pos i i 0
+        ConnResult err-buf-overflow proto2 close2 0 consumed tx-pos i i 0
       else
         handle-local-batch-loop sh rx-base cmds-buf args-buf (wrapping-add-u32 i 1) count tx-base next-tx tx-cap proto2 close2 (wrapping-add-u32 consumed cv.rc-consumed) status
 
@@ -919,12 +929,12 @@ handle-local-batch-loop sh rx-base cmds-buf args-buf i count tx-base tx-pos tx-c
 -- `tx-base[0..tx-cap)` with zero heap allocations.
 -- `cmds-buf` holds up to 64 `RespCmdView` slots (`1536B`), `args-buf` holds
 -- up to 256 `ByteSpan` slots (`4096B`).
-kv-server-handle-conn-dma: KvShard -> I64 -> U32 -> I64 -> U32 -> I64 -> I64 -> U8 -> U64 -> [MVar] KvConnResult
-kv-server-handle-conn-dma sh rx-base rx-len tx-base tx-cap cmds-buf args-buf proto-ver now-ms = do
-  kv-shard-set-now-ms sh now-ms
-  br <- resp-extract-pipeline-batch rx-base 0 rx-len 0 cmds-buf 64 args-buf 256 32
+server-handle-conn-dma: Shard -> I64 -> U32 -> I64 -> U32 -> I64 -> I64 -> U8 -> U64 -> [MVar] ConnResult
+server-handle-conn-dma sh rx-base rx-len tx-base tx-cap cmds-buf args-buf proto-ver now-ms = do
+  shard-set-now-ms sh now-ms
+  br <- extract-pipeline-batch rx-base 0 rx-len 0 cmds-buf 64 args-buf 256 32
   if eq-u32 br.rb-parsed-count 0 then
-      KvConnResult br.rb-status proto-ver 0 0 0 0 0 0 0
+      ConnResult br.rb-status proto-ver 0 0 0 0 0 0 0
     else
       handle-local-batch-loop sh rx-base cmds-buf args-buf 0 br.rb-parsed-count tx-base 0 tx-cap proto-ver 0 0 br.rb-status
 
@@ -938,7 +948,7 @@ pack-tx-rem tx-pos was-remote =
 -- | Mesh-aware execution of a single-key command, routing via `kv-owner-core`
 -- either to local `srv.ks-shard` (zero synchronization!) or cross-core over
 -- `CoreMesh` SPSC to the owning core. Returns `pack-tx-rem next-tx was-remote`.
-exec-cmd-mesh-single: KvMeshServer -> RespCmdView -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U64
+exec-cmd-mesh-single: MeshServer -> CmdView -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U64
 exec-cmd-mesh-single srv cv rx-base args-addr tx-base tx-pos tx-cap proto-ver =
   let cmd = cv.rc-cmd in
   let argc = cv.rc-argc in
@@ -946,69 +956,69 @@ exec-cmd-mesh-single srv cv rx-base args-addr tx-base tx-pos tx-cap proto-ver =
   let self-raw = srv.ks-core-raw in
   -- Commands without a single key (PING, HELLO, QUIT, MGET, MSET) or single-core mode:
   if sv-or (lt-u32 srv.ks-num-cores 2) (sv-or (eq-u8 cmd cmd-ping) (sv-or (eq-u8 cmd cmd-hello) (eq-u8 cmd cmd-quit))) then
-    pack-tx-rem (kv-exec-cmd-local-dma srv.ks-shard cv rx-base args-addr tx-base tx-pos tx-cap proto-ver) 0
+    pack-tx-rem (exec-cmd-local-dma srv.ks-shard cv rx-base args-addr tx-base tx-pos tx-cap proto-ver) 0
   else if sv-and (ge-u32 argc 2) (sv-or (eq-u8 cmd cmd-get) (sv-or (eq-u8 cmd cmd-incr) (sv-or (eq-u8 cmd cmd-decr) (sv-or (eq-u8 cmd cmd-ttl) (sv-or (eq-u8 cmd cmd-set) (sv-or (eq-u8 cmd cmd-expire) (sv-and (eq-u32 argc 2) (sv-or (eq-u8 cmd cmd-del) (eq-u8 cmd cmd-exists))))))))) then do
-    ksp <- resp-load-arg args-addr (wrapping-add-u32 aoff 1)
+    ksp <- load-arg args-addr (wrapping-add-u32 aoff 1)
     let kaddr = wrapping-add-i64 rx-base (u32-to-i64 ksp.span-off)
-    owner <- kv-owner-core kaddr ksp.span-len srv.ks-num-cores
+    owner <- owner-core kaddr ksp.span-len srv.ks-num-cores
     if eq-u16 owner self-raw then
         -- Local-key fast path: direct shard access with zero synchronization!
-        pack-tx-rem (kv-exec-cmd-local-dma srv.ks-shard cv rx-base args-addr tx-base tx-pos tx-cap proto-ver) 0
+        pack-tx-rem (exec-cmd-local-dma srv.ks-shard cv rx-base args-addr tx-base tx-pos tx-cap proto-ver) 0
       else if eq-u8 cmd cmd-set then
         if lt-u32 argc 3 then pack-tx-rem (resp-write-err-generic tx-base tx-pos tx-cap) 1
         else do
           ttl-ms <- parse-set-ttl-opt rx-base args-addr aoff argc
           if lt-i64 ttl-ms 0 then pack-tx-rem (resp-write-err-generic tx-base tx-pos tx-cap) 1
             else do
-              vsp <- resp-load-arg args-addr (wrapping-add-u32 aoff 2)
+              vsp <- load-arg args-addr (wrapping-add-u32 aoff 2)
               let vaddr = wrapping-add-i64 rx-base (u32-to-i64 vsp.span-off)
-              pack-tx-rem (kv-mesh-remote-exec-sync srv owner cmd-set kaddr ksp.span-len vaddr vsp.span-len (wrapping-i64-to-u64 ttl-ms) tx-base tx-pos tx-cap proto-ver) 1
+              pack-tx-rem (mesh-remote-exec-sync srv owner cmd-set kaddr ksp.span-len vaddr vsp.span-len (wrapping-i64-to-u64 ttl-ms) tx-base tx-pos tx-cap proto-ver) 1
       else if eq-u8 cmd cmd-expire then
         if ne-u32 argc 3 then pack-tx-rem (resp-write-err-generic tx-base tx-pos tx-cap) 1
         else do
-          tsp <- resp-load-arg args-addr (wrapping-add-u32 aoff 2)
-          pr <- kv-parse-i64-dma (wrapping-add-i64 rx-base (u32-to-i64 tsp.span-off)) tsp.span-len
-          if ne-u8 pr.kv-int-status kv-ok then pack-tx-rem (resp-write-err-not-int tx-base tx-pos tx-cap) 1
+          tsp <- load-arg args-addr (wrapping-add-u32 aoff 2)
+          pr <- parse-i64-dma (wrapping-add-i64 rx-base (u32-to-i64 tsp.span-off)) tsp.span-len
+          if ne-u8 pr.kv-int-status engine/ok then pack-tx-rem (resp-write-err-not-int tx-base tx-pos tx-cap) 1
             else
               let ms = if le-i64 pr.kv-int-val 0 then 0 else saturating-mul-u64 (wrapping-i64-to-u64 pr.kv-int-val) 1000 in
-              pack-tx-rem (kv-mesh-remote-exec-sync srv owner cmd-expire kaddr ksp.span-len 0 0 ms tx-base tx-pos tx-cap proto-ver) 1
+              pack-tx-rem (mesh-remote-exec-sync srv owner cmd-expire kaddr ksp.span-len 0 0 ms tx-base tx-pos tx-cap proto-ver) 1
       else
-        pack-tx-rem (kv-mesh-remote-exec-sync srv owner cmd kaddr ksp.span-len 0 0 0 tx-base tx-pos tx-cap proto-ver) 1
+        pack-tx-rem (mesh-remote-exec-sync srv owner cmd kaddr ksp.span-len 0 0 0 tx-base tx-pos tx-cap proto-ver) 1
   else if sv-and (eq-u8 cmd cmd-mget) (ge-u32 argc 2) then do
     let nkeys = wrapping-sub-u32 argc 1
-    p0 <- resp-write-array-header tx-base tx-pos tx-cap nkeys
+    p0 <- write-array-header tx-base tx-pos tx-cap nkeys
     exec-mget-mesh-loop srv rx-base args-addr aoff 1 argc tx-base p0 tx-cap proto-ver 0
   else
-    pack-tx-rem (kv-exec-cmd-local-dma srv.ks-shard cv rx-base args-addr tx-base tx-pos tx-cap proto-ver) 0
+    pack-tx-rem (exec-cmd-local-dma srv.ks-shard cv rx-base args-addr tx-base tx-pos tx-cap proto-ver) 0
 
 -- | Mesh-aware `MGET` dispatching each key to its deterministic owner core.
 #[diverges]
-exec-mget-mesh-loop: KvMeshServer -> I64 -> I64 -> U32 -> U32 -> U32 -> I64 -> U32 -> U32 -> U8 -> U8 -> [MVar] U64
+exec-mget-mesh-loop: MeshServer -> I64 -> I64 -> U32 -> U32 -> U32 -> I64 -> U32 -> U32 -> U8 -> U8 -> [MVar] U64
 exec-mget-mesh-loop srv rx-base args-addr aoff i argc tx-base tx-pos tx-cap proto-ver any-remote =
   if ge-u32 i argc then pack-tx-rem tx-pos any-remote
   else if gt-u32 tx-pos tx-cap then pack-tx-rem tx-pos any-remote
   else do
-    sp <- resp-load-arg args-addr (wrapping-add-u32 aoff i)
+    sp <- load-arg args-addr (wrapping-add-u32 aoff i)
     let kaddr = wrapping-add-i64 rx-base (u32-to-i64 sp.span-off)
-    owner <- kv-owner-core kaddr sp.span-len srv.ks-num-cores
+    owner <- owner-core kaddr sp.span-len srv.ks-num-cores
     if eq-u16 owner srv.ks-core-raw then do
-        gr <- kv-shard-get srv.ks-shard kaddr sp.span-len
+        gr <- shard-get srv.ks-shard kaddr sp.span-len
         p1 <- (
-          if ne-u8 gr.kv-found 0 then resp-write-bulk-raw tx-base tx-pos tx-cap gr.kv-val-addr gr.kv-val-len
+          if ne-u8 gr.kv-found 0 then write-bulk-raw tx-base tx-pos tx-cap gr.kv-val-addr gr.kv-val-len
           else resp-write-null-proto tx-base tx-pos tx-cap proto-ver)
         exec-mget-mesh-loop srv rx-base args-addr aoff (wrapping-add-u32 i 1) argc tx-base p1 tx-cap proto-ver any-remote
       else do
-        p1 <- kv-mesh-remote-exec-sync srv owner cmd-get kaddr sp.span-len 0 0 0 tx-base tx-pos tx-cap proto-ver
+        p1 <- mesh-remote-exec-sync srv owner cmd-get kaddr sp.span-len 0 0 0 tx-base tx-pos tx-cap proto-ver
         exec-mget-mesh-loop srv rx-base args-addr aoff (wrapping-add-u32 i 1) argc tx-base p1 tx-cap proto-ver 1
 
 -- | Loop executing a pipelined batch through `KvMeshServer`.
 #[diverges]
-handle-mesh-batch-loop: KvMeshServer -> I64 -> I64 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U8 -> U8 -> U32 -> U32 -> U32 -> U8 -> [MVar] KvConnResult
+handle-mesh-batch-loop: MeshServer -> I64 -> I64 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U8 -> U8 -> U32 -> U32 -> U32 -> U8 -> [MVar] ConnResult
 handle-mesh-batch-loop srv rx-base cmds-buf args-buf i count tx-base tx-pos tx-cap proto should-close consumed local-ops remote-ops status =
   if ge-u32 i count then
-    KvConnResult status proto should-close 0 consumed tx-pos i local-ops remote-ops
+    ConnResult status proto should-close 0 consumed tx-pos i local-ops remote-ops
   else do
-    cv <- resp-load-cmd cmds-buf i
+    cv <- load-cmd cmds-buf i
     proto2 <- next-proto-for-cmd cv rx-base args-buf proto
     let close2 = if eq-u8 cv.rc-cmd cmd-quit then 1 else should-close
     packed <- exec-cmd-mesh-single srv cv rx-base args-buf tx-base tx-pos tx-cap proto2
@@ -1016,7 +1026,7 @@ handle-mesh-batch-loop srv rx-base cmds-buf args-buf i count tx-base tx-pos tx-c
       next-tx = wrapping-u64-to-u32 packed
       was-remote = wrapping-u64-to-u8 (wrapping-shr-u64 packed 32)
     if gt-u32 next-tx tx-cap then
-        KvConnResult resp-err-buf-overflow proto2 close2 0 consumed tx-pos i local-ops remote-ops
+        ConnResult err-buf-overflow proto2 close2 0 consumed tx-pos i local-ops remote-ops
       else
         let nl = if eq-u8 was-remote 0 then wrapping-add-u32 local-ops 1 else local-ops in
         let nr = if ne-u8 was-remote 0 then wrapping-add-u32 remote-ops 1 else remote-ops in
@@ -1025,12 +1035,12 @@ handle-mesh-batch-loop srv rx-base cmds-buf args-buf i count tx-base tx-pos tx-c
 -- | Share-nothing multi-core pipelined RESP2/RESP3 connection handler:
 -- routes local keys straight to `srv.ks-shard` and remote keys over
 -- `CoreMesh` SPSC to their owning core.
-kv-mesh-handle-conn-dma: KvMeshServer -> I64 -> U32 -> I64 -> U32 -> I64 -> I64 -> U8 -> U64 -> [MVar] KvConnResult
-kv-mesh-handle-conn-dma srv rx-base rx-len tx-base tx-cap cmds-buf args-buf proto-ver now-ms = do
-  kv-shard-set-now-ms srv.ks-shard now-ms
-  br <- resp-extract-pipeline-batch rx-base 0 rx-len 0 cmds-buf 64 args-buf 256 32
+mesh-handle-conn-dma: MeshServer -> I64 -> U32 -> I64 -> U32 -> I64 -> I64 -> U8 -> U64 -> [MVar] ConnResult
+mesh-handle-conn-dma srv rx-base rx-len tx-base tx-cap cmds-buf args-buf proto-ver now-ms = do
+  shard-set-now-ms srv.ks-shard now-ms
+  br <- extract-pipeline-batch rx-base 0 rx-len 0 cmds-buf 64 args-buf 256 32
   if eq-u32 br.rb-parsed-count 0 then
-      KvConnResult br.rb-status proto-ver 0 0 0 0 0 0 0
+      ConnResult br.rb-status proto-ver 0 0 0 0 0 0 0
     else
       handle-mesh-batch-loop srv rx-base cmds-buf args-buf 0 br.rb-parsed-count tx-base 0 tx-cap proto-ver 0 0 0 0 br.rb-status
 
@@ -1046,7 +1056,7 @@ send-all-dma fd buf sent total budget =
   else if eq-u32 budget 0 then sv-false
   else do
     let rem = wrapping-sub-u32 total sent
-    nw <- darwin-send-dma fd (wrapping-add-i64 buf (u32-to-i64 sent)) rem
+    nw <- send-dma fd (wrapping-add-i64 buf (u32-to-i64 sent)) rem
     if gt-i32 nw 0 then send-all-dma fd buf (wrapping-add-u32 sent (wrapping-i32-to-u32 nw)) total budget
       else if sv-or (eq-i32 nw (-35)) (eq-i32 nw (-4)) then do
         cpu-pause
@@ -1057,25 +1067,25 @@ send-all-dma fd buf sent total budget =
 -- execute -> coalesced write cycle on client descriptor `cfd`, updating the
 -- unconsumed byte count stored at `rx-used-addr`.
 -- Returns number of commands handled (`>= 0`), or `-1` on EOF/close.
-kv-darwin-serve-once: KvMeshServer -> Fd -> I64 -> U32 -> I64 -> I64 -> U32 -> I64 -> I64 -> I64 -> U64 -> [IO, MVar] I32
-kv-darwin-serve-once srv cfd rx-base rx-cap rx-used-addr tx-base tx-cap cmds-buf args-buf proto-addr now-ms = do
+darwin-serve-once: MeshServer -> Fd -> I64 -> U32 -> I64 -> I64 -> U32 -> I64 -> I64 -> I64 -> U64 -> [IO, MVar] I32
+darwin-serve-once srv cfd rx-base rx-cap rx-used-addr tx-base tx-cap cmds-buf args-buf proto-addr now-ms = do
   used <- raw-load-u32 rx-used-addr
   let free = saturating-sub-u32 rx-cap used
-  nr <- if gt-u32 free 0 then darwin-recv-dma cfd (wrapping-add-i64 rx-base (u32-to-i64 used)) free else (-35)
+  nr <- if gt-u32 free 0 then recv-dma cfd (wrapping-add-i64 rx-base (u32-to-i64 used)) free else (-35)
   if eq-i32 nr 0 then -1
     else
       let total-rx = if gt-i32 nr 0 then wrapping-add-u32 used (wrapping-i32-to-u32 nr) else used in
       if eq-u32 total-rx 0 then 0
       else do
         proto <- raw-load-u8 proto-addr
-        res <- kv-mesh-handle-conn-dma srv rx-base total-rx tx-base tx-cap cmds-buf args-buf proto now-ms
-        raw-store-u8 proto-addr res.kcr-proto
-        if gt-u32 res.kcr-tx-written 0 then send-all-dma cfd tx-base 0 res.kcr-tx-written 100000 else sv-true
-        let rem = saturating-sub-u32 total-rx res.kcr-rx-consumed
+        res <- mesh-handle-conn-dma srv rx-base total-rx tx-base tx-cap cmds-buf args-buf proto now-ms
+        raw-store-u8 proto-addr res.proto
+        if gt-u32 res.tx-written 0 then send-all-dma cfd tx-base 0 res.tx-written 100000 else sv-true
+        let rem = saturating-sub-u32 total-rx res.rx-consumed
         (
-          if sv-and (gt-u32 rem 0) (gt-u32 res.kcr-rx-consumed 0) then
-            sv-copy-dma rx-base (wrapping-add-i64 rx-base (u32-to-i64 res.kcr-rx-consumed)) rem
+          if sv-and (gt-u32 rem 0) (gt-u32 res.rx-consumed 0) then
+            sv-copy-dma rx-base (wrapping-add-i64 rx-base (u32-to-i64 res.rx-consumed)) rem
           else ())
         raw-store-u32 rx-used-addr rem
-        if ne-u8 res.kcr-should-close 0 then -1
-          else wrapping-u32-to-i32 res.kcr-cmds-handled
+        if ne-u8 res.should-close 0 then -1
+          else wrapping-u32-to-i32 res.cmds-handled

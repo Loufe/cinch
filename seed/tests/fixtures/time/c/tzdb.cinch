@@ -4,31 +4,34 @@
 -- zones found under their names, a database directory that does not
 -- exist, and the system zone and `zoned-now`, which must answer
 -- something coherent on any machine.
+import data/time/zone as time-zone
+import data/time/offset as offset
+import data/bool as bool
 import data/machine
 import data/option
-import data/result
+import data/result hiding (from, map)
 import data/string
 import relation/eq
 import relation/ord
-import data/time/timestamp
-import data/time/offset
-import data/time/zone
-import data/time/zone/tzif
-import data/time/zoned
+import data/time/timestamp (Timestamp, from-unix-nanos)
+import data/time/offset (Offset, to-seconds)
+import data/time/zone (offset-info-offset, Zone, offset-at, to-datetime, info-at-unix-seconds)
+import data/time/zone/tzif (BadMagic)
+import data/time/zoned (Zoned, timestamp, time-zone, offset, datetime, year)
 import effect/time/zone
 
 db: TzDb
 db = tzdb-at "tests/fixtures/time/c/tzif"
 
 -- 0 found, 1 invalid name, 2 not found, 3 unreadable, 4 malformed.
-code: Result TzLookupError TimeZone -> I64
+code: Result TzLookupError Zone -> I64
 code r = case r of
   Ok _ -> 0
   Err e -> case e of
-    TzInvalidName -> 1
-    TzNotFound -> 2
-    TzUnreadable _ -> 3
-    TzMalformed _ -> 4
+    InvalidName -> 1
+    NotFound -> 2
+    Unreadable _ -> 3
+    Malformed _ -> 4
 
 -- 1: the name grammar.
 check-names: Int
@@ -38,37 +41,37 @@ check-names =
      && tzdb-valid-name "America/Argentina/Buenos_Aires"
      && tzdb-valid-name "America/Port-au-Prince"
      && tzdb-valid-name "a.b/c" && tzdb-valid-name "..." && tzdb-valid-name "x/..y"
-     && tzdb-valid-name (string-repeat 255 "a")
-     && not (tzdb-valid-name "")
-     && not (tzdb-valid-name "../etc/passwd")
-     && not (tzdb-valid-name "/etc/localtime")
-     && not (tzdb-valid-name "America/../../etc/passwd")
-     && not (tzdb-valid-name "America/..")
-     && not (tzdb-valid-name "America/")
-     && not (tzdb-valid-name "/")
-     && not (tzdb-valid-name "America//New_York")
-     && not (tzdb-valid-name ".")
-     && not (tzdb-valid-name "..")
-     && not (tzdb-valid-name "America/.")
-     && not (tzdb-valid-name "./UTC")
-     && not (tzdb-valid-name "America/New York")
-     && not (tzdb-valid-name "UTC\n")
-     && not (tzdb-valid-name "America\\New_York")
-     && not (tzdb-valid-name "Europe/Z\u{fc}rich")
-     && not (tzdb-valid-name ":UTC")
-     && not (tzdb-valid-name "~/UTC")
-     && not (tzdb-valid-name (string-repeat 256 "a"))
+     && tzdb-valid-name (repeat 255 "a")
+     && bool/not (tzdb-valid-name "")
+     && bool/not (tzdb-valid-name "../etc/passwd")
+     && bool/not (tzdb-valid-name "/etc/localtime")
+     && bool/not (tzdb-valid-name "America/../../etc/passwd")
+     && bool/not (tzdb-valid-name "America/..")
+     && bool/not (tzdb-valid-name "America/")
+     && bool/not (tzdb-valid-name "/")
+     && bool/not (tzdb-valid-name "America//New_York")
+     && bool/not (tzdb-valid-name ".")
+     && bool/not (tzdb-valid-name "..")
+     && bool/not (tzdb-valid-name "America/.")
+     && bool/not (tzdb-valid-name "./UTC")
+     && bool/not (tzdb-valid-name "America/New York")
+     && bool/not (tzdb-valid-name "UTC\n")
+     && bool/not (tzdb-valid-name "America\\New_York")
+     && bool/not (tzdb-valid-name "Europe/Z\u{fc}rich")
+     && bool/not (tzdb-valid-name ":UTC")
+     && bool/not (tzdb-valid-name "~/UTC")
+     && bool/not (tzdb-valid-name (repeat 256 "a"))
     then 0 else 1
 
-malformed-magic: Result TzLookupError TimeZone -> Bool
+malformed-magic: Result TzLookupError Zone -> Bool
 malformed-magic r = case r of
   Ok _ -> False
   Err e -> case e of
-    TzInvalidName -> False
-    TzNotFound -> False
-    TzUnreadable _ -> False
-    TzMalformed why -> case why of
-      TzifBadMagic -> True
+    InvalidName -> False
+    NotFound -> False
+    Unreadable _ -> False
+    Malformed why -> case why of
+      BadMagic -> True
       _ -> False
 
 -- 2: lookups refused: names that would leave the directory are
@@ -90,11 +93,11 @@ check-refusals u =
      && malformed-magic (tzdb-lookup db "README")
     then 0 else 2
 
-found: Result TzLookupError TimeZone -> String -> I64 -> Bool
+found: Result TzLookupError Zone -> String -> I64 -> Bool
 found r name secs = case r of
   Err _ -> False
-  Ok z -> zone-name z == name
-    && offset-to-seconds (offset-info-offset (zone-info-at-unix-seconds z 1793572200)) == secs
+  Ok z -> time-zone/name z == name
+    && to-seconds (offset-info-offset (info-at-unix-seconds z 1793572200)) == secs
 
 -- 4: every shipped zone, under the name it was asked for, with its
 -- offset at 2026-11-01T22:30Z.
@@ -122,37 +125,37 @@ check-databases u =
     then 0 else 8
 
 in-range: Offset -> Bool
-in-range o = min-offset <= o && o <= max-offset
+in-range o = offset/min <= o && o <= offset/max
 
 source-fits: SystemZone -> Bool
 source-fits s = case system-zone-source s of
-  SystemFromEtcTimezone -> tzdb-valid-name (zone-name (system-zone-time-zone s))
-  SystemFromEtcLocaltime -> zone-name (system-zone-time-zone s) == "Etc/Unknown"
-  SystemFallbackUtc -> zone-name (system-zone-time-zone s) == "UTC"
+  FromEtcTimezone -> tzdb-valid-name (time-zone/name (system-zone-time s))
+  FromEtcLocaltime -> time-zone/name (system-zone-time s) == "Etc/Unknown"
+  FallbackUtc -> time-zone/name (system-zone-time s) == "UTC"
 
 -- 2020-01-01T00:00:00Z.
 y2020: Timestamp
-y2020 = timestamp-from-unix-nanos 1577836800000000000
+y2020 = from-unix-nanos 1577836800000000000
 
 sane: Zoned -> Bool
 sane x =
-  zoned-timestamp x > y2020 && in-range (zoned-offset x)
-  && zoned-offset x == zone-offset-at (zoned-time-zone x) (zoned-timestamp x)
-  && zoned-datetime x == zone-to-datetime (zoned-time-zone x) (zoned-timestamp x)
-  && zoned-year x >= 2020
+  timestamp x > y2020 && in-range (offset x)
+  && offset x == offset-at (time-zone x) (timestamp x)
+  && datetime x == to-datetime (time-zone x) (timestamp x)
+  && year x >= 2020
 
 -- 16: the system zone is whatever this machine has, but it is
 -- coherent with where it was found; `zoned-now` reads the clock.
-check-system: forall r. (io: Io r) => TimeZone -> [IO] Int
+check-system: forall r. (io: Io r) => Zone -> [IO] Int
 check-system ny =
   let s = system-time-zone-source () in
-  let z = system-time-zone () in
+  let z = system-time () in
   let here = zoned-now-system () in
   let there = zoned-now ny in
-  if source-fits s && zone-name z == zone-name (system-zone-time-zone s)
+  if source-fits s && time-zone/name z == time-zone/name (system-zone-time s)
      && sane here && sane there
-     && zone-name (zoned-time-zone there) == "America/New_York"
-     && zone-name (zoned-time-zone here) == zone-name z
+     && time-zone/name (time-zone there) == "America/New_York"
+     && time-zone/name (time-zone here) == time-zone/name z
     then 0 else 16
 
 main: [IO] Int

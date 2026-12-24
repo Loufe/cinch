@@ -3,30 +3,41 @@
 -- where an RFC 9557 annotation would start), `iso-expect-end`, the
 -- length functions and writers into a caller's buffer, the exactly
 -- sized pieces, `iso-error-position`, and the Scan readers and writers.
+import text/time/scan as scan
+import text/time/iso as iso
 import data/machine
 import data/option
-import data/result
+import data/result hiding (from, map)
 import data/string
-import data/bytes
+import data/bytes hiding (from-list, compare, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, len, new)
 import relation/eq
 import relation/ord
-import text/time/iso
-import text/time/scan
+import text/time/iso (
+  Error, UnexpectedEnd, ExpectedDigit, ExpectedDash, ExpectedColon, ExpectedTimeSeparator, MissingTime,
+  UnexpectedTime, TrailingInput, NegativeZeroYear, YearOutOfRange, MonthOutOfRange, DayOutOfRange,
+  HourOutOfRange, MinuteOutOfRange, SecondOutOfRange, LeapSecond, EmptyFraction, FractionTooLong,
+  MissingOffset, ExpectedOffset, OffsetOutOfRange, TimestampOutOfRange, error-position, Mode, Strict,
+  Lenient, offset-seconds, parse-date-at, parse-time-at, parse-datetime-at, parse-offset-at,
+  parse-timestamp-at, expect-end, date-length, write-date, time-length, write-time, offset-length,
+  write-offset, offset-in-range, iso-date-bytes, iso-time-bytes, iso-datetime-bytes, offset-bytes)
+import text/time/scan (
+  bytes-of-string, string-of-bytes, byte-at, digit-at, digits, count-digits, lower-at, is-space, new,
+  put-byte, put-digits, put-bytes, quot, rem)
 import data/time/date (Date)
 import data/time/date as D
 import data/time/time-of-day (TimeOfDay)
 import data/time/time-of-day as T
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
-import data/time/timestamp
+import data/time/timestamp (to-unix-seconds)
 
 ymd: I64 -> I64 -> I64 -> Date
 ymd y m d = case D/date y m d of
-  None -> D/min-date
+  None -> D/min
   Some x -> x
 
 hmsn: I64 -> I64 -> I64 -> I64 -> TimeOfDay
-hmsn h m s ns = case T/time-of-day-checked h m s ns of
+hmsn h m s ns = case T/checked h m s ns of
   None -> T/midnight
   Some t -> t
 
@@ -34,88 +45,88 @@ at: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> DateTime
 at y mo d h mi s ns = DT/datetime (ymd y mo d) (hmsn h mi s ns)
 
 -- A refusal as `constructor number * 1000 + position`; -1 for `Ok`.
-code: IsoError -> I64
+code: Error -> I64
 code e = case e of
-  IsoUnexpectedEnd p -> wrapping-add-i64 1000 p
-  IsoExpectedDigit p -> wrapping-add-i64 2000 p
-  IsoExpectedDash p -> wrapping-add-i64 3000 p
-  IsoExpectedColon p -> wrapping-add-i64 4000 p
-  IsoExpectedTimeSeparator p -> wrapping-add-i64 5000 p
-  IsoMissingTime p -> wrapping-add-i64 6000 p
-  IsoUnexpectedTime p -> wrapping-add-i64 7000 p
-  IsoTrailingInput p -> wrapping-add-i64 8000 p
-  IsoNegativeZeroYear p -> wrapping-add-i64 9000 p
-  IsoYearOutOfRange p -> wrapping-add-i64 10000 p
-  IsoMonthOutOfRange p -> wrapping-add-i64 11000 p
-  IsoDayOutOfRange p -> wrapping-add-i64 12000 p
-  IsoHourOutOfRange p -> wrapping-add-i64 13000 p
-  IsoMinuteOutOfRange p -> wrapping-add-i64 14000 p
-  IsoSecondOutOfRange p -> wrapping-add-i64 15000 p
-  IsoLeapSecond p -> wrapping-add-i64 16000 p
-  IsoEmptyFraction p -> wrapping-add-i64 17000 p
-  IsoFractionTooLong p -> wrapping-add-i64 18000 p
-  IsoMissingOffset p -> wrapping-add-i64 19000 p
-  IsoExpectedOffset p -> wrapping-add-i64 20000 p
-  IsoOffsetOutOfRange p -> wrapping-add-i64 21000 p
-  IsoTimestampOutOfRange p -> wrapping-add-i64 22000 p
+  UnexpectedEnd p -> wrapping-add-i64 1000 p
+  ExpectedDigit p -> wrapping-add-i64 2000 p
+  ExpectedDash p -> wrapping-add-i64 3000 p
+  ExpectedColon p -> wrapping-add-i64 4000 p
+  ExpectedTimeSeparator p -> wrapping-add-i64 5000 p
+  MissingTime p -> wrapping-add-i64 6000 p
+  UnexpectedTime p -> wrapping-add-i64 7000 p
+  TrailingInput p -> wrapping-add-i64 8000 p
+  NegativeZeroYear p -> wrapping-add-i64 9000 p
+  YearOutOfRange p -> wrapping-add-i64 10000 p
+  MonthOutOfRange p -> wrapping-add-i64 11000 p
+  DayOutOfRange p -> wrapping-add-i64 12000 p
+  HourOutOfRange p -> wrapping-add-i64 13000 p
+  MinuteOutOfRange p -> wrapping-add-i64 14000 p
+  SecondOutOfRange p -> wrapping-add-i64 15000 p
+  LeapSecond p -> wrapping-add-i64 16000 p
+  EmptyFraction p -> wrapping-add-i64 17000 p
+  FractionTooLong p -> wrapping-add-i64 18000 p
+  MissingOffset p -> wrapping-add-i64 19000 p
+  ExpectedOffset p -> wrapping-add-i64 20000 p
+  OffsetOutOfRange p -> wrapping-add-i64 21000 p
+  TimestampOutOfRange p -> wrapping-add-i64 22000 p
 
 text: Bytes -> String
-text b = scan-string-of-bytes b
+text b = string-of-bytes b
 
-date-at: IsoMode -> String -> I64 -> Date -> I64 -> Bool
-date-at mode s i d next = case iso-parse-date-at mode (scan-bytes-of-string s) i of
+date-at: Mode -> String -> I64 -> Date -> I64 -> Bool
+date-at mode s i d next = case parse-date-at mode (bytes-of-string s) i of
   Err _ -> False
   Ok p -> case p of
     (x, j) -> x == d && j == next
 
-time-at: IsoMode -> String -> I64 -> TimeOfDay -> I64 -> Bool
-time-at mode s i t next = case iso-parse-time-at mode (scan-bytes-of-string s) i of
+time-at: Mode -> String -> I64 -> TimeOfDay -> I64 -> Bool
+time-at mode s i t next = case parse-time-at mode (bytes-of-string s) i of
   Err _ -> False
   Ok p -> case p of
     (x, j) -> x == t && j == next
 
-datetime-at: IsoMode -> String -> I64 -> DateTime -> I64 -> Bool
-datetime-at mode s i t next = case iso-parse-datetime-at mode (scan-bytes-of-string s) i of
+datetime-at: Mode -> String -> I64 -> DateTime -> I64 -> Bool
+datetime-at mode s i t next = case parse-datetime-at mode (bytes-of-string s) i of
   Err _ -> False
   Ok p -> case p of
     (x, j) -> x == t && j == next
 
-offset-at: IsoMode -> String -> I64 -> I64 -> I64 -> Bool
-offset-at mode s i off next = case iso-parse-offset-at mode (scan-bytes-of-string s) i of
+offset-at: Mode -> String -> I64 -> I64 -> I64 -> Bool
+offset-at mode s i off next = case parse-offset-at mode (bytes-of-string s) i of
   Err _ -> False
   Ok p -> case p of
-    (o, j) -> iso-offset-seconds o == off && j == next
+    (o, j) -> offset-seconds o == off && j == next
 
-offset-refusal: IsoMode -> String -> I64 -> I64
-offset-refusal mode s i = case iso-parse-offset-at mode (scan-bytes-of-string s) i of
+offset-refusal: Mode -> String -> I64 -> I64
+offset-refusal mode s i = case parse-offset-at mode (bytes-of-string s) i of
   Ok _ -> -1
   Err e -> code e
 
 timestamp-at: String -> I64 -> I64 -> I64 -> I64 -> Bool
-timestamp-at s i unix off next = case iso-parse-timestamp-at IsoStrict (scan-bytes-of-string s) i of
+timestamp-at s i unix off next = case parse-timestamp-at Strict (bytes-of-string s) i of
   Err _ -> False
   Ok p -> case p of
     (v, j) -> case v of
-      (ts, o) -> timestamp-to-unix-seconds ts == unix && iso-offset-seconds o == off && j == next
+      (ts, o) -> to-unix-seconds ts == unix && offset-seconds o == off && j == next
 
 check-cursor-date-time: Int
 check-cursor-date-time =
-  if date-at IsoStrict "x=2024-02-29;" 2 (ymd 2024 2 29) 12 && date-at IsoStrict "2024-02-29T10:00" 0 (ymd 2024 2 29) 10
-     && date-at IsoLenient "on 20240229." 3 (ymd 2024 2 29) 11 && date-at IsoStrict "-000044-03-15[u-ca=iso8601]" 0 (ymd (-44) 3 15) 13
-     && time-at IsoStrict "at 10:30:15.25Z" 3 (hmsn 10 30 15 250000000) 14 && time-at IsoStrict "10:30+01:00" 0 (hmsn 10 30 0 0) 5
-     && time-at IsoStrict "10:30:15:99" 0 (hmsn 10 30 15 0) 8 && time-at IsoLenient "23:59:60]" 0 (hmsn 23 59 59 0) 8
+  if date-at Strict "x=2024-02-29;" 2 (ymd 2024 2 29) 12 && date-at Strict "2024-02-29T10:00" 0 (ymd 2024 2 29) 10
+     && date-at Lenient "on 20240229." 3 (ymd 2024 2 29) 11 && date-at Strict "-000044-03-15[u-ca=iso8601]" 0 (ymd (-44) 3 15) 13
+     && time-at Strict "at 10:30:15.25Z" 3 (hmsn 10 30 15 250000000) 14 && time-at Strict "10:30+01:00" 0 (hmsn 10 30 0 0) 5
+     && time-at Strict "10:30:15:99" 0 (hmsn 10 30 15 0) 8 && time-at Lenient "23:59:60]" 0 (hmsn 23 59 59 0) 8
   then 0 else 1
 
 check-cursor-datetime-offset: Int
 check-cursor-datetime-offset =
-  if datetime-at IsoStrict "2024-02-29T10:00:00[Europe/Amsterdam]" 0 (at 2024 2 29 10 0 0 0) 19
-     && datetime-at IsoLenient "<2024-02-29 10:00>" 1 (at 2024 2 29 10 0 0 0) 17
-     && offset-at IsoStrict "Z[UTC]" 0 0 1 && offset-at IsoStrict "+05:30[Asia/Kolkata]" 0 19800 6
-     && offset-at IsoStrict "xx-03:30" 2 (-12600) 8 && offset-at IsoStrict "+00:19:32[Europe/Amsterdam]" 0 1172 9
-     && offset-at IsoLenient "z" 0 0 1 && offset-at IsoStrict "+25:59:59" 0 93599 9 && offset-at IsoStrict "-25:59:59" 0 (-93599) 9
-     && offset-refusal IsoStrict "z" 0 == 20000 && offset-refusal IsoStrict "" 0 == 19000
-     && offset-refusal IsoStrict "+26:00" 0 == 21000 && offset-refusal IsoStrict "[UTC]" 0 == 20000
-     && offset-refusal IsoStrict "ab" 5 == 19005
+  if datetime-at Strict "2024-02-29T10:00:00[Europe/Amsterdam]" 0 (at 2024 2 29 10 0 0 0) 19
+     && datetime-at Lenient "<2024-02-29 10:00>" 1 (at 2024 2 29 10 0 0 0) 17
+     && offset-at Strict "Z[UTC]" 0 0 1 && offset-at Strict "+05:30[Asia/Kolkata]" 0 19800 6
+     && offset-at Strict "xx-03:30" 2 (-12600) 8 && offset-at Strict "+00:19:32[Europe/Amsterdam]" 0 1172 9
+     && offset-at Lenient "z" 0 0 1 && offset-at Strict "+25:59:59" 0 93599 9 && offset-at Strict "-25:59:59" 0 (-93599) 9
+     && offset-refusal Strict "z" 0 == 20000 && offset-refusal Strict "" 0 == 19000
+     && offset-refusal Strict "+26:00" 0 == 21000 && offset-refusal Strict "[UTC]" 0 == 20000
+     && offset-refusal Strict "ab" 5 == 19005
   then 0 else 2
 
 check-cursor-timestamp: Int
@@ -127,89 +138,89 @@ check-cursor-timestamp =
 
 expect-date: String -> I64
 expect-date s =
-  let b = scan-bytes-of-string s in
-  case iso-expect-end b (iso-parse-date-at IsoStrict b 0) of
+  let b = bytes-of-string s in
+  case expect-end b (parse-date-at Strict b 0) of
     Ok _ -> -1
     Err e -> code e
 
 check-expect-end: Int
 check-expect-end =
   if expect-date "2024-02-29" == -1 && expect-date "2024-02-29T10:00" == 8010 && expect-date "2024-02-29[x]" == 8010
-     && iso-error-position (IsoMissingOffset 19) == 19 && iso-error-position (IsoTrailingInput 7) == 7
-     && iso-error-position (IsoLeapSecond 17) == 17 && iso-error-position (IsoTimestampOutOfRange 0) == 0
-     && iso-error-position (IsoUnexpectedTime 10) == 10 && iso-error-position (IsoDayOutOfRange 8) == 8
+     && error-position (MissingOffset 19) == 19 && error-position (TrailingInput 7) == 7
+     && error-position (LeapSecond 17) == 17 && error-position (TimestampOutOfRange 0) == 0
+     && error-position (UnexpectedTime 10) == 10 && error-position (DayOutOfRange 8) == 8
   then 0 else 8
 
 -- Lengths agree with what the writers advance by, and writers fill a
 -- caller's buffer in place.
 check-writers: Int
 check-writers =
-  let b = scan-new 40 in
-  let p0 = scan-put-byte b 0 91 in
-  let p1 = iso-write-date b p0 (ymd 2026 11 13) in
-  let p2 = scan-put-byte b p1 84 in
-  let p3 = iso-write-time b p2 3 (hmsn 17 30 5 987654321) in
-  let p4 = iso-write-offset b p3 19800 in
-  let p5 = scan-put-byte b p4 93 in
+  let b = new 40 in
+  let p0 = put-byte b 0 91 in
+  let p1 = write-date b p0 (ymd 2026 11 13) in
+  let p2 = put-byte b p1 84 in
+  let p3 = write-time b p2 3 (hmsn 17 30 5 987654321) in
+  let p4 = write-offset b p3 19800 in
+  let p5 = put-byte b p4 93 in
   if p1 == 11 && p3 == 24 && p4 == 30 && p5 == 31
-     && text (scan-take b p5) == "[2026-11-13T17:30:05.987+05:30]"
-     && iso-date-length (ymd 2026 11 13) == 10 && iso-date-length (ymd (-44) 3 15) == 13 && iso-date-length (ymd 0 1 1) == 10
-     && iso-time-length 0 == 8 && iso-time-length 1 == 10 && iso-time-length 9 == 18
-     && iso-offset-length 19800 == 6 && iso-offset-length (-12600) == 6 && iso-offset-length 1172 == 9 && iso-offset-length 0 == 6
-     && iso-fraction-digits (hmsn 1 2 3 0) == 0 && iso-fraction-digits (hmsn 1 2 3 500000000) == 1
-     && iso-fraction-digits (hmsn 1 2 3 1000) == 6 && iso-fraction-digits (hmsn 1 2 3 1) == 9
-     && iso-offset-in-range 93599 && iso-offset-in-range (-93599) && not-in 93600 && not-in (-93600)
+     && text (scan/take b p5) == "[2026-11-13T17:30:05.987+05:30]"
+     && date-length (ymd 2026 11 13) == 10 && date-length (ymd (-44) 3 15) == 13 && date-length (ymd 0 1 1) == 10
+     && time-length 0 == 8 && time-length 1 == 10 && time-length 9 == 18
+     && offset-length 19800 == 6 && offset-length (-12600) == 6 && offset-length 1172 == 9 && offset-length 0 == 6
+     && iso/fraction-digits (hmsn 1 2 3 0) == 0 && iso/fraction-digits (hmsn 1 2 3 500000000) == 1
+     && iso/fraction-digits (hmsn 1 2 3 1000) == 6 && iso/fraction-digits (hmsn 1 2 3 1) == 9
+     && offset-in-range 93599 && offset-in-range (-93599) && not-in 93600 && not-in (-93600)
   then 0 else 16
 
 not-in: I64 -> Bool
-not-in off = if iso-offset-in-range off then False else True
+not-in off = if offset-in-range off then False else True
 
 check-pieces: Int
 check-pieces =
   if text (iso-date-bytes (ymd (-44) 3 15)) == "-000044-03-15" && text (iso-date-bytes (ymd 2026 11 13)) == "2026-11-13"
      && text (iso-time-bytes (hmsn 17 30 0 0)) == "17:30:00" && text (iso-time-bytes (hmsn 17 30 0 120000000)) == "17:30:00.12"
      && text (iso-datetime-bytes (at 2026 11 13 17 30 0 0)) == "2026-11-13T17:30:00"
-     && text (iso-offset-bytes 19800) == "+05:30" && text (iso-offset-bytes (-12600)) == "-03:30"
-     && text (iso-offset-bytes 0) == "+00:00" && text (iso-offset-bytes (-1)) == "-00:00:01"
-     && text (iso-offset-bytes 93599) == "+25:59:59" && text (iso-offset-bytes 93600) == ""
-     && scan-length (iso-time-bytes (hmsn 17 30 0 120000000)) == 11
+     && text (offset-bytes 19800) == "+05:30" && text (offset-bytes (-12600)) == "-03:30"
+     && text (offset-bytes 0) == "+00:00" && text (offset-bytes (-1)) == "-00:00:01"
+     && text (offset-bytes 93599) == "+25:59:59" && text (offset-bytes 93600) == ""
+     && scan/length (iso-time-bytes (hmsn 17 30 0 120000000)) == 11
   then 0 else 32
 
 check-scan-read: Int
 check-scan-read =
-  let b = scan-bytes-of-string "2024-x 0123456789Ab" in
-  if scan-length b == 19 && scan-byte-at b 0 == 50 && scan-byte-at b 4 == 45 && scan-byte-at b 19 == -1
-     && scan-byte-at b (-1) == -1 && scan-byte-at b 9223372036854775807 == -1
-     && scan-digit-at b 0 == 2 && scan-digit-at b 4 == -1 && scan-digit-at b 19 == -1
-     && scan-digits b 0 4 == 2024 && scan-digits b 0 5 == -1 && scan-digits b 7 10 == 123456789
-     && scan-digits b 16 2 == -1 && scan-digits b 0 0 == -1 && scan-digits b 0 19 == -1
-     && scan-count-digits b 0 9 == 4 && scan-count-digits b 7 3 == 3 && scan-count-digits b 7 99 == 10
-     && scan-count-digits b 4 9 == 0 && scan-count-digits b 19 9 == 0
-     && scan-lower-at b 17 == 97 && scan-lower-at b 18 == 98 && scan-lower-at b 0 == 50 && scan-lower-at b 19 == -1
-     && scan-is-space 32 && scan-is-space 9 && scan-is-space 10 && scan-is-space 13 && scan-is-space 65 == False
-     && scan-is-space (-1) == False
+  let b = bytes-of-string "2024-x 0123456789Ab" in
+  if scan/length b == 19 && byte-at b 0 == 50 && byte-at b 4 == 45 && byte-at b 19 == -1
+     && byte-at b (-1) == -1 && byte-at b 9223372036854775807 == -1
+     && digit-at b 0 == 2 && digit-at b 4 == -1 && digit-at b 19 == -1
+     && digits b 0 4 == 2024 && digits b 0 5 == -1 && digits b 7 10 == 123456789
+     && digits b 16 2 == -1 && digits b 0 0 == -1 && digits b 0 19 == -1
+     && count-digits b 0 9 == 4 && count-digits b 7 3 == 3 && count-digits b 7 99 == 10
+     && count-digits b 4 9 == 0 && count-digits b 19 9 == 0
+     && lower-at b 17 == 97 && lower-at b 18 == 98 && lower-at b 0 == 50 && lower-at b 19 == -1
+     && is-space 32 && is-space 9 && is-space 10 && is-space 13 && is-space 65 == False
+     && is-space (-1) == False
   then 0 else 64
 
 check-scan-write: Int
 check-scan-write =
-  let b = scan-new 12 in
-  let p = scan-put-digits b 0 4 2024 in
-  let q = scan-put-byte b p 45 in
-  let r = scan-put-digits b q 3 7 in
-  let s = scan-put-digits b r 2 12345 in
-  let t = scan-put-digits b s 0 9 in
-  let u = scan-put-digits b t 2 (-5) in
-  let v = scan-put-byte b 12 65 in
-  let w = scan-put-byte b (-3) 65 in
-  let c = scan-new 4 in
-  let x = scan-put-bytes c 1 b 0 2 in
-  let y = scan-put-bytes c 3 b 0 2 in
+  let b = new 12 in
+  let p = put-digits b 0 4 2024 in
+  let q = put-byte b p 45 in
+  let r = put-digits b q 3 7 in
+  let s = put-digits b r 2 12345 in
+  let t = put-digits b s 0 9 in
+  let u = put-digits b t 2 (-5) in
+  let v = put-byte b 12 65 in
+  let w = put-byte b (-3) 65 in
+  let c = new 4 in
+  let x = put-bytes c 1 b 0 2 in
+  let y = put-bytes c 3 b 0 2 in
   if p == 4 && q == 5 && r == 8 && s == 10 && t == 10 && u == 12 && v == 13 && w == -2 && x == 3
-     && text b == "2024-0074500" && text (scan-take b 4) == "2024" && text (scan-take b 99) == "2024-0074500"
-     && text (scan-take b 0) == "" && scan-length (scan-new (-1)) == 0
-     && scan-byte-at c 0 == 0 && scan-byte-at c 1 == 50 && scan-byte-at c 2 == 48 && scan-byte-at c 3 == 0
-     && scan-quot 17 5 == 3 && scan-rem 17 5 == 2 && scan-quot (-17) 5 == -3 && scan-rem (-17) 5 == -2
-     && scan-pow10 0 == 1 && scan-pow10 3 == 1000 && scan-pow10 9 == 1000000000 && scan-pow10 (-1) == 1 && scan-pow10 12 == 1000000000
+     && text b == "2024-0074500" && text (scan/take b 4) == "2024" && text (scan/take b 99) == "2024-0074500"
+     && text (scan/take b 0) == "" && scan/length (new (-1)) == 0
+     && byte-at c 0 == 0 && byte-at c 1 == 50 && byte-at c 2 == 48 && byte-at c 3 == 0
+     && quot 17 5 == 3 && rem 17 5 == 2 && quot (-17) 5 == -3 && rem (-17) 5 == -2
+     && scan/pow10 0 == 1 && scan/pow10 3 == 1000 && scan/pow10 9 == 1000000000 && scan/pow10 (-1) == 1 && scan/pow10 12 == 1000000000
   then 0 else 128
 
 main: Int

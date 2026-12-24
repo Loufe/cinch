@@ -200,7 +200,7 @@ impl Checker {
             &module,
             id.parts().map(|(_, n)| n).unwrap_or(&id.symbol()),
             &eq_refs,
-            &|head, site| self.termination_vocab(&module, head, Some(site)),
+            &|quals, head, site| self.termination_vocab(&module, quals, head, Some(site)),
         );
         if facts.self_calls.is_empty() {
             return Err(Error::at(

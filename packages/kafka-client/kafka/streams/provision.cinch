@@ -1,83 +1,86 @@
 -- | Provision and validate actual broker topics before restoring any task.
 -- Existing internal topics must retain compaction-only policy and exact source
 -- partition counts; a successful CreateTopics acknowledgement is not enough.
+import kafka/errors as errors
+import data/string as string
+import data/list as list
 import data/bool
-import data/bytes
+import data/bytes hiding (get-u8)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat
-import data/option
-import data/result
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
 import algebra/semigroup
-import data/string
-import kafka/errors
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import kafka/errors (NetworkError, SerializationError, mk-kafka-error)
 import kafka/protocol/primitives
-import kafka/protocol/wire
+import kafka/protocol/wire (error-message)
 import kafka/protocol/generated/describe-configs-request as DReq
 import kafka/protocol/generated/describe-configs-response as DResp
 import kafka/network/cluster
 import kafka/client/config
-import kafka/client/admin-client
+import kafka/client/admin-client (NewTopic, TopicOpResult, create-topics, from-pool)
 import kafka/client/metadata
-import kafka/streams/topology
-import kafka/streams/checkpoint
+import kafka/streams/topology (StateStoreSpec, TopologyTask)
+import kafka/streams/checkpoint as checkpoint
 
-export streams-provision, streams-source-counts
+export provision, source-counts
 
 same: String -> String -> Bool
-same a b = eq-i64 (string-compare a b) 0
+same a b = eq-i64 (string/compare a b) 0
 
-contains: String -> List String -> Bool
+contains: String -> list/List String -> Bool
 contains name names = case names of
-  Nil -> False
-  Cons other rest -> same name other || contains name rest
+  list/Nil -> False
+  list/Cons other rest -> same name other || contains name rest
 
-source-names: List TopologyTask -> List String
+source-names: list/List TopologyTask -> list/List String
 source-names plans = case plans of
-  Nil -> Nil
-  Cons plan rest -> (<>) plan.source-topics (source-names rest)
+  list/Nil -> list/Nil
+  list/Cons plan rest -> (<>) plan.source-topics (source-names rest)
 
-names-of-counts: List (String, I32) -> List String
+names-of-counts: list/List (String, I32) -> list/List String
 names-of-counts counts = case counts of
-  Nil -> Nil
-  Cons (name, _) rest -> Cons name (names-of-counts rest)
+  list/Nil -> list/Nil
+  list/Cons (name, _) rest -> list/Cons name (names-of-counts rest)
 
 
-topic-count: ClusterMetadata -> String -> Result KafkaError I32
-topic-count metadata name = case metadata-find-topic metadata name of
+topic-count: ClusterMetadata -> String -> Result errors/Error I32
+topic-count metadata name = case find-topic metadata name of
   None -> Err (mk-kafka-error NetworkError "Metadata omitted a requested Streams topic")
   Some topic ->
-    if not (eq-i16 topic.error-code 0) then Err (kafka-error-from-code topic.error-code "Streams topic metadata")
+    if not (eq-i16 topic.error-code 0) then Err (errors/from-code topic.error-code "Streams topic metadata")
     else
-      let count = metadata-partition-count metadata name in
+      let count = partition-count metadata name in
       if le-i32 count 0 then Err (mk-kafka-error NetworkError "Streams topic has no partitions") else Ok count
 
-count-sources: ClusterMetadata -> List String -> Result KafkaError (List (String, I32))
+count-sources: ClusterMetadata -> list/List String -> Result errors/Error (list/List (String, I32))
 count-sources metadata names = case names of
-  Nil -> Ok Nil
-  Cons name rest -> case topic-count metadata name of
+  list/Nil -> Ok list/Nil
+  list/Cons name rest -> case topic-count metadata name of
     Err e -> Err e
     Ok count -> case count-sources metadata rest of
       Err e -> Err e
-      Ok more -> Ok (Cons (name, count) more)
+      Ok more -> Ok (list/Cons (name, count) more)
 
-streams-source-counts: forall (r: Region). BrokerPool r -> List TopologyTask -> [IO, Mut r, Cancel r] Result KafkaError (List (String, I32))
-streams-source-counts pool plans =
+source-counts: forall (r: Region). BrokerPool r -> list/List TopologyTask -> [IO, Mut r, Cancel r] Result errors/Error (list/List (String, I32))
+source-counts pool plans =
   let names = source-names plans in
   case pool-refresh-metadata pool names of
     Err e -> Err e
     Ok metadata -> count-sources metadata names
 
-lookup-count: String -> List (String, I32) -> Option I32
+lookup-count: String -> list/List (String, I32) -> Option I32
 lookup-count name counts = case counts of
-  Nil -> None
-  Cons (other, count) rest -> if same name other then Some count else lookup-count name rest
+  list/Nil -> None
+  list/Cons (other, count) rest -> if same name other then Some count else lookup-count name rest
 
-same-counts: List String -> List (String, I32) -> I32 -> Bool
+same-counts: list/List String -> list/List (String, I32) -> I32 -> Bool
 same-counts names counts expected = case names of
-  Nil -> True
-  Cons name rest -> case lookup-count name counts of
+  list/Nil -> True
+  list/Cons name rest -> case lookup-count name counts of
     None -> False
     Some count -> eq-i32 count expected && same-counts rest counts expected
 
@@ -87,12 +90,12 @@ compact-topic name count = NewTopic {
   configs = [("cleanup.policy", Some "compact")]
 }
 
-store-topics: String -> TopologyTask -> List String -> I32 -> List StateStoreSpec -> Result KafkaError (List NewTopic)
+store-topics: String -> TopologyTask -> list/List String -> I32 -> list/List StateStoreSpec -> Result errors/Error (list/List NewTopic)
 store-topics app plan sources count stores = case stores of
-  Nil -> Ok Nil
-  Cons store rest ->
+  list/Nil -> Ok list/Nil
+  list/Cons store rest ->
     let topic = (case store.changelog-topic of
-      None -> string-concat app (string-concat "-" (string-concat store.store-name "-changelog"))
+      None -> string/concat app (string/concat "-" (string/concat store.store-name "-changelog"))
       Some declared -> declared) in
     let source-backed = (case store.changelog-topic of
       None -> False
@@ -101,136 +104,136 @@ store-topics app plan sources count stores = case stores of
     else if not source-backed && (same topic "" || contains topic sources) then Err (mk-kafka-error SerializationError "dedicated Streams changelog collides with a source topic")
     else case store-topics app plan sources count rest of
       Err e -> Err e
-      Ok more -> Ok (if source-backed then more else Cons (compact-topic topic count) more)
+      Ok more -> Ok (if source-backed then more else list/Cons (compact-topic topic count) more)
 
-internal-topics: String -> List TopologyTask -> List String -> List (String, I32) -> Result KafkaError (List NewTopic)
+internal-topics: String -> list/List TopologyTask -> list/List String -> list/List (String, I32) -> Result errors/Error (list/List NewTopic)
 internal-topics app plans sources counts = case plans of
-  Nil -> Ok Nil
-  Cons plan rest -> case plan.source-topics of
-    Nil -> Err (mk-kafka-error SerializationError "Streams task has no source")
-    Cons first _ -> case lookup-count first counts of
+  list/Nil -> Ok list/Nil
+  list/Cons plan rest -> case plan.source-topics of
+    list/Nil -> Err (mk-kafka-error SerializationError "Streams task has no source")
+    list/Cons first _ -> case lookup-count first counts of
       None -> Err (mk-kafka-error NetworkError "Streams source metadata missing")
       Some count ->
         if not (same-counts plan.source-topics counts count) then Err (mk-kafka-error SerializationError "connected Streams task sources are not co-partitioned")
         else
-          let marker = checkpoint-topic app plan in
+          let marker = checkpoint/topic app plan in
           if contains marker sources then Err (mk-kafka-error SerializationError "Streams checkpoint topic collides with a source")
           else case store-topics app plan sources count plan.task-stores of
             Err e -> Err e
             Ok stores -> case internal-topics app rest sources counts of
               Err e -> Err e
-              Ok more -> Ok (Cons (compact-topic marker count) ((<>) stores more))
+              Ok more -> Ok (list/Cons (compact-topic marker count) ((<>) stores more))
 
-unique-internal: List NewTopic -> List String -> Bool
+unique-internal: list/List NewTopic -> list/List String -> Bool
 unique-internal topics seen = case topics of
-  Nil -> True
-  Cons topic rest -> not (contains topic.name seen) && unique-internal rest (Cons topic.name seen)
+  list/Nil -> True
+  list/Cons topic rest -> not (contains topic.name seen) && unique-internal rest (list/Cons topic.name seen)
 
-topic-names: List NewTopic -> List String
+topic-names: list/List NewTopic -> list/List String
 topic-names topics = case topics of
-  Nil -> Nil
-  Cons topic rest -> Cons topic.name (topic-names rest)
+  list/Nil -> list/Nil
+  list/Cons topic rest -> list/Cons topic.name (topic-names rest)
 
-op-result-count: String -> List TopicOpResult -> Nat
+op-result-count: String -> list/List TopicOpResult -> Nat
 op-result-count name results = case results of
-  Nil -> 0
-  Cons result rest -> (if same name result.name then 1 else 0) + op-result-count name rest
+  list/Nil -> 0
+  list/Cons result rest -> (if same name result.name then 1 else 0) + op-result-count name rest
 
-check-op-errors: List TopicOpResult -> Result KafkaError Unit
+check-op-errors: list/List TopicOpResult -> Result errors/Error Unit
 check-op-errors results = case results of
-  Nil -> Ok ()
-  Cons result rest ->
+  list/Nil -> Ok ()
+  list/Cons result rest ->
     if eq-i16 result.error-code 0 || eq-i16 result.error-code 36 then check-op-errors rest
-    else Err (kafka-error-from-code result.error-code "Streams CreateTopics")
+    else Err (errors/from-code result.error-code "Streams CreateTopics")
 
-check-created-topics: List NewTopic -> List TopicOpResult -> Result KafkaError Unit
+check-created-topics: list/List NewTopic -> list/List TopicOpResult -> Result errors/Error Unit
 check-created-topics topics results = case topics of
-  Nil -> check-op-errors results
-  Cons topic rest ->
+  list/Nil -> check-op-errors results
+  list/Cons topic rest ->
     if op-result-count topic.name results == 1 then check-created-topics rest results
     else Err (mk-kafka-error NetworkError "CreateTopics omitted or duplicated an internal topic result")
 
-check-partitions: ClusterMetadata -> List NewTopic -> Result KafkaError Unit
+check-partitions: ClusterMetadata -> list/List NewTopic -> Result errors/Error Unit
 check-partitions metadata topics = case topics of
-  Nil -> Ok ()
-  Cons topic rest -> case topic-count metadata topic.name of
+  list/Nil -> Ok ()
+  list/Cons topic rest -> case topic-count metadata topic.name of
     Err e -> Err e
     Ok count ->
       if eq-i32 count topic.num-partitions then check-partitions metadata rest
       else Err (mk-kafka-error SerializationError "internal Streams topic has a different partition count")
 
-config-resources: List NewTopic -> List DReq/DescribeConfigsResource
+config-resources: list/List NewTopic -> list/List DReq/DescribeConfigsResource
 config-resources topics = case topics of
-  Nil -> Nil
-  Cons topic rest -> Cons (DReq/DescribeConfigsResource {
+  list/Nil -> list/Nil
+  list/Cons topic rest -> list/Cons (DReq/DescribeConfigsResource {
     resource-type = 2, resource-name = mk-kafka-string topic.name,
     configuration-keys = mk-kafka-array [mk-kafka-string "cleanup.policy"]
   }) (config-resources rest)
 
-check-config-errors: List DResp/DescribeConfigsResult -> Result KafkaError Unit
+check-config-errors: list/List DResp/DescribeConfigsResult -> Result errors/Error Unit
 check-config-errors results = case results of
-  Nil -> Ok ()
-  Cons result rest ->
+  list/Nil -> Ok ()
+  list/Cons result rest ->
     if eq-i16 result.error-code 0 then check-config-errors rest
-    else Err (kafka-error-from-code result.error-code "Streams DescribeConfigs")
+    else Err (errors/from-code result.error-code "Streams DescribeConfigs")
 
-decode-configs: Bytes -> Result KafkaError (List DResp/DescribeConfigsResult)
-decode-configs body = case DResp/decode-describe-configs-response 1 body of
-  Err e -> Err (mk-kafka-error SerializationError (wire-error-message e))
+decode-configs: Bytes -> Result errors/Error (list/List DResp/DescribeConfigsResult)
+decode-configs body = case DResp/decode 1 body of
+  Err e -> Err (mk-kafka-error SerializationError (error-message e))
   Ok response ->
-    let results = kafka-array-items response.results in
+    let results = array-items response.results in
     case check-config-errors results of
       Err e -> Err e
       Ok _ -> Ok results
 
-compact-config-count: List DResp/DescribeConfigsResourceResult -> Nat
+compact-config-count: list/List DResp/DescribeConfigsResourceResult -> Nat
 compact-config-count configs = case configs of
-  Nil -> 0
-  Cons config rest ->
-    (if same (kafka-string-or "" config.name) "cleanup.policy" && same (kafka-string-or "" config.value) "compact" && not config.is-sensitive then 1 else 0) + compact-config-count rest
+  list/Nil -> 0
+  list/Cons config rest ->
+    (if same (string-or "" config.name) "cleanup.policy" && same (string-or "" config.value) "compact" && not config.is-sensitive then 1 else 0) + compact-config-count rest
 
-cleanup-config-count: List DResp/DescribeConfigsResourceResult -> Nat
+cleanup-config-count: list/List DResp/DescribeConfigsResourceResult -> Nat
 cleanup-config-count configs = case configs of
-  Nil -> 0
-  Cons config rest -> (if same (kafka-string-or "" config.name) "cleanup.policy" then 1 else 0) + cleanup-config-count rest
+  list/Nil -> 0
+  list/Cons config rest -> (if same (string-or "" config.name) "cleanup.policy" then 1 else 0) + cleanup-config-count rest
 
-compact-result-count: String -> List DResp/DescribeConfigsResult -> Nat
+compact-result-count: String -> list/List DResp/DescribeConfigsResult -> Nat
 compact-result-count name results = case results of
-  Nil -> 0
-  Cons result rest ->
-    (if eq-i8 result.resource-type 2 && same (kafka-string-or "" result.resource-name) name && compact-config-count (kafka-array-items result.configs) == 1 && cleanup-config-count (kafka-array-items result.configs) == 1 then 1 else 0) + compact-result-count name rest
+  list/Nil -> 0
+  list/Cons result rest ->
+    (if eq-i8 result.resource-type 2 && same (string-or "" result.resource-name) name && compact-config-count (array-items result.configs) == 1 && cleanup-config-count (array-items result.configs) == 1 then 1 else 0) + compact-result-count name rest
 
-check-compaction: List NewTopic -> List DResp/DescribeConfigsResult -> Result KafkaError Unit
+check-compaction: list/List NewTopic -> list/List DResp/DescribeConfigsResult -> Result errors/Error Unit
 check-compaction topics results = case topics of
-  Nil -> Ok ()
-  Cons topic rest ->
+  list/Nil -> Ok ()
+  list/Cons topic rest ->
     if compact-result-count topic.name results == 1 then check-compaction rest results
     else Err (mk-kafka-error SerializationError "internal Streams topic must have cleanup.policy=compact, without delete")
 
-validate-compaction: forall (r: Region). BrokerPool r -> List NewTopic -> [IO, Mut r, Cancel r] Result KafkaError Unit
+validate-compaction: forall (r: Region). BrokerPool r -> list/List NewTopic -> [IO, Mut r, Cancel r] Result errors/Error Unit
 validate-compaction pool topics =
   let request = DReq/DescribeConfigsRequest {
     resources = mk-kafka-array (config-resources topics), include-synonyms = False, include-documentation = False
   } in
-  case DReq/encode-describe-configs-request 1 request of
-    Err e -> Err (mk-kafka-error SerializationError (wire-error-message e))
+  case DReq/encode 1 request of
+    Err e -> Err (mk-kafka-error SerializationError (error-message e))
     Ok body -> case pool-rpc-any pool DReq/describe-configs-request-meta 1 body decode-configs 3 100 of
       Err e -> Err e
       Ok results ->
-        if not (list-length results == list-length topics) then Err (mk-kafka-error NetworkError "DescribeConfigs returned an incomplete internal topic set")
+        if not (length-nat results == length-nat topics) then Err (mk-kafka-error NetworkError "DescribeConfigs returned an incomplete internal topic set")
         else check-compaction topics results
 
-streams-provision: forall (r: Region). BrokerPool r -> String -> List TopologyTask -> [IO, Mut r, Cancel r] Result KafkaError Unit
-streams-provision pool app plans = case streams-source-counts pool plans of
+provision: forall (r: Region). BrokerPool r -> String -> list/List TopologyTask -> [IO, Mut r, Cancel r] Result errors/Error Unit
+provision pool app plans = case source-counts pool plans of
   Err e -> Err e
   Ok counts -> case internal-topics app plans (names-of-counts counts) counts of
     Err e -> Err e
     Ok topics ->
-      if not (unique-internal topics Nil) then Err (mk-kafka-error SerializationError "internal Streams topics collide across stores/checkpoints")
-      else case admin-create-topics (admin-from-pool default-admin-config pool) topics of
+      if not (unique-internal topics list/Nil) then Err (mk-kafka-error SerializationError "internal Streams topics collide across stores/checkpoints")
+      else case create-topics (from-pool default-admin pool) topics of
         Err e -> Err e
         Ok results ->
-          if not (list-length topics == list-length results) then Err (mk-kafka-error NetworkError "CreateTopics returned an incomplete internal topic set")
+          if not (length-nat topics == length-nat results) then Err (mk-kafka-error NetworkError "CreateTopics returned an incomplete internal topic set")
           else case check-created-topics topics results of
             Err e -> Err e
             Ok _ -> case pool-refresh-metadata pool (topic-names topics) of

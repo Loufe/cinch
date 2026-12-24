@@ -65,41 +65,42 @@
 --   one read, not a filled length: `net-read` returns what one platform
 --     call produced, never a loop to fill the requested size.
 
+import data/bool as bool
 import data/bytes
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import effect/throw (Throw)
 import effect/dispose (Dispose)
 
-export NetError (..)
+export Error (..)
 export Socket (..), socket-handle
 export Listener (..), listener-handle
 export UdpSocket (..), udp-socket-handle
-export net-connect, net-connect-timeout, net-read, net-read-timeout, net-write, net-close, net-resolve
-export net-connect-until, net-read-until, net-write-until
-export net-connect-deadline, net-read-deadline, net-write-deadline
-export net-set-read-timeout, net-set-write-timeout
-export net-listen, net-accept, net-listener-addr, net-listener-close, net-udp-send
-export net-udp-bind, net-udp-recv-from, net-udp-recv-from-timeout, net-udp-send-to
-export net-udp-addr, net-udp-close, net-udp-set-read-timeout, net-udp-set-write-timeout
-export net-unix-connect, net-unix-listen, net-unix-dgram-send
+export connect, connect-timeout, read, read-timeout, write, close, net-resolve
+export connect-until, read-until, write-until
+export connect-deadline, read-deadline, write-deadline
+export set-read-timeout, set-write-timeout
+export listen, accept, listener-addr, listener-close, udp-send
+export udp-bind, udp-recv-from, udp-recv-from-timeout, udp-send-to
+export udp-addr, udp-close, udp-set-read-timeout, udp-set-write-timeout
+export unix-connect, unix-listen, unix-dgram-send
 export TypedSocket (..)
-export net-typed-connect, net-typed-listen, net-typed-accept
-export net-typed-read, net-typed-write, net-typed-close, net-typed-listener-close, net-typed-phase
-export NetEffect, SocketHandle (..), net-connect!, net-read!, net-write!, net-close!
+export typed-connect, typed-listen, typed-accept
+export typed-read, typed-write, typed-close, typed-listener-close, typed-phase
+export NetEffect, SocketHandle (..), connect!, read!, write!, close!
 
 
 -- Named platform failures, plus network deadline/cancellation codes 8/9.
-data NetError
-  | NetNotFound: NetError
-  | NetPermissionDenied: NetError
-  | NetInvalidArgument: NetError
-  | NetIoError: NetError
-  | NetTimedOut: NetError
-  | NetCancelled: NetError
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | InvalidArgument: Error
+  | IoError: Error
+  | TimedOut: Error
+  | Cancelled: Error
 
 -- An open TCP or Unix stream connection, as the runtime's socket handle word (kept
 -- as the runtime's `I64`: it only ever goes back to the runtime).
@@ -163,32 +164,32 @@ foreign import ccall "cinch.runtime.netResolve" raw-net-resolve: Bytes -> I64 ->
 -- 0 permits deadline-bounded cleanup; every other value is invalid.
 
 -- The boundary code as the named vocabulary.
-net-error-code: I64 -> NetError
+net-error-code: I64 -> Error
 net-error-code c = case c of
-  1 -> NetNotFound
-  2 -> NetPermissionDenied
-  6 -> NetInvalidArgument
-  8 -> NetTimedOut
-  9 -> NetCancelled
-  _ -> NetIoError
+  1 -> NotFound
+  2 -> PermissionDenied
+  6 -> InvalidArgument
+  8 -> TimedOut
+  9 -> Cancelled
+  _ -> IoError
 
 -- | Exact private conversion from `U64` to `Nat` for Stage-0 `cinch.runtime.net*` intrinsics.
 u64-to-nat: U64 -> Nat
 u64-to-nat w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    add (mul hi 4294967296) lo
 
 -- | Guarded private conversion from `Nat` to `U64` (saturating at `max-bound-u64`).
 nat-to-u64: Nat -> U64
-nat-to-u64 n = case checked-nat-to-i64 n of
+nat-to-u64 n = case checked-to-i64 n of
   Some i -> if lt-i64 i 0 then 0 else wrapping-i64-to-u64 i
   None ->
-    let hi = nat-div n 4294967296 in
-    let lo = nat-rem n 4294967296 in
-    case (checked-nat-to-i64 hi, checked-nat-to-i64 lo) of
+    let hi = div n 4294967296 in
+    let lo = rem n 4294967296 in
+    case (checked-to-i64 hi, checked-to-i64 lo) of
       (Some h, Some l) ->
         if lt-i64 h 0 || gt-i64 h 4294967295 || lt-i64 l 0 then max-bound-u64
         else bit-or-u64 (wrapping-shl-u64 (wrapping-i64-to-u64 h) 32) (wrapping-i64-to-u64 l)
@@ -198,232 +199,232 @@ nat-to-u64 n = case checked-nat-to-i64 n of
 -- the open socket, or the named error. The name is resolved by the
 -- platform resolver. A port past the `I64` range is invalid like any
 -- other port past 65535.
-net-connect: String -> U64 -> [IO] Result NetError Socket
-net-connect host port = case checked-u64-to-i64 port of
-  None -> Err NetInvalidArgument
-  Some p -> case raw-net-connect (string-to-bytes host) p of
+connect: String -> U64 -> [IO] Result Error Socket
+connect host port = case checked-u64-to-i64 port of
+  None -> Err InvalidArgument
+  Some p -> case raw-net-connect (to-bytes host) p of
     Err c -> Err (net-error-code c)
     Ok h -> Ok (Socket h)
 
 -- | Connect to a numeric IP before an absolute monotonic nanosecond
 -- deadline, observing structured task cancellation. DNS is not performed.
-net-connect-until: forall r. String -> U64 -> I64 -> [IO, Cancel r] Result NetError Socket
-net-connect-until host port deadline = case checked-u64-to-i64 port of
-  None -> Err NetInvalidArgument
-  Some p -> case raw-net-connect-until (string-to-bytes host) p deadline 1 of
+connect-until: forall r. String -> U64 -> I64 -> [IO, Cancel r] Result Error Socket
+connect-until host port deadline = case checked-u64-to-i64 port of
+  None -> Err InvalidArgument
+  Some p -> case raw-net-connect-until (to-bytes host) p deadline 1 of
     Err c -> Err (net-error-code c)
     Ok h -> Ok (Socket h)
 
 -- | Numeric-only connect for bounded cleanup, ignoring task cancellation
 -- but never the absolute monotonic nanosecond deadline.
-net-connect-deadline: String -> U64 -> I64 -> [IO] Result NetError Socket
-net-connect-deadline host port deadline = case checked-u64-to-i64 port of
-  None -> Err NetInvalidArgument
-  Some p -> case raw-net-connect-until (string-to-bytes host) p deadline 0 of
+connect-deadline: String -> U64 -> I64 -> [IO] Result Error Socket
+connect-deadline host port deadline = case checked-u64-to-i64 port of
+  None -> Err InvalidArgument
+  Some p -> case raw-net-connect-until (to-bytes host) p deadline 0 of
     Err c -> Err (net-error-code c)
     Ok h -> Ok (Socket h)
 
 -- | Connect to `(host, port)` over TCP with a timeout in milliseconds (`0` disables timeout).
-net-connect-timeout: String -> U64 -> U64 -> [IO] Result NetError Socket
-net-connect-timeout host port timeout-ms = case (checked-u64-to-i64 port, checked-u64-to-i64 timeout-ms) of
-  (Some p, Some ms) -> case raw-net-connect-timeout (string-to-bytes host) p ms of
+connect-timeout: String -> U64 -> U64 -> [IO] Result Error Socket
+connect-timeout host port timeout-ms = case (checked-u64-to-i64 port, checked-u64-to-i64 timeout-ms) of
+  (Some p, Some ms) -> case raw-net-connect-timeout (to-bytes host) p ms of
     Err c -> Err (net-error-code c)
     Ok h -> Ok (Socket h)
-  other -> Err NetInvalidArgument
+  other -> Err InvalidArgument
 
 -- | Configure a read timeout in milliseconds (`0` clears) on a TCP or Unix stream socket.
-net-set-read-timeout: Socket -> U64 -> [IO] Result NetError Unit
-net-set-read-timeout s timeout-ms = case s of
+set-read-timeout: Socket -> U64 -> [IO] Result Error Unit
+set-read-timeout s timeout-ms = case s of
   Socket h -> case checked-u64-to-i64 timeout-ms of
-    None -> Err NetInvalidArgument
+    None -> Err InvalidArgument
     Some ms -> case raw-net-set-read-timeout h ms of
       Err c -> Err (net-error-code c)
       Ok u -> Ok u
 
 -- | Configure a write timeout in milliseconds (`0` clears) on a TCP or Unix stream socket.
-net-set-write-timeout: Socket -> U64 -> [IO] Result NetError Unit
-net-set-write-timeout s timeout-ms = case s of
+set-write-timeout: Socket -> U64 -> [IO] Result Error Unit
+set-write-timeout s timeout-ms = case s of
   Socket h -> case checked-u64-to-i64 timeout-ms of
-    None -> Err NetInvalidArgument
+    None -> Err InvalidArgument
     Some ms -> case raw-net-set-write-timeout h ms of
       Err c -> Err (net-error-code c)
       Ok u -> Ok u
 -- | Bind a TCP listener on `host` (UTF-8 host text) and `port` (`0` for an
 -- OS-assigned ephemeral port). Returns the bound `Listener` or a named error.
-net-listen: String -> U64 -> [IO] Result NetError Listener
-net-listen host port = case checked-u64-to-i64 port of
-  None -> Err NetInvalidArgument
-  Some p -> case raw-net-listen (string-to-bytes host) p of
+listen: String -> U64 -> [IO] Result Error Listener
+listen host port = case checked-u64-to-i64 port of
+  None -> Err InvalidArgument
+  Some p -> case raw-net-listen (to-bytes host) p of
     Err c -> Err (net-error-code c)
     Ok h -> Ok (Listener h)
 
 -- | Accept one incoming TCP or Unix stream connection on `listener`, returning a connected `Socket`.
-net-accept: Listener -> [IO] Result NetError Socket
-net-accept l = case l of
+accept: Listener -> [IO] Result Error Socket
+accept l = case l of
   Listener h -> case raw-net-accept h of
     Err c -> Err (net-error-code c)
     Ok s -> Ok (Socket s)
 
 -- | Return the bound local address (`<ip>:<port>` or Unix socket path) of `listener` as UTF-8 text.
-net-listener-addr: Listener -> [IO] Result NetError String
-net-listener-addr l = case l of
+listener-addr: Listener -> [IO] Result Error String
+listener-addr l = case l of
   Listener h -> case raw-net-listener-addr h of
     Err c -> Err (net-error-code c)
-    Ok bs -> case string-from-bytes bs of
+    Ok bs -> case from-bytes bs of
       Some s -> Ok s
-      None -> Err NetIoError
+      None -> Err IoError
 
 -- | Close a TCP or Unix listener; subsequent operations on it return `Err NetInvalidArgument`.
-net-listener-close: Listener -> [IO] Result NetError Unit
-net-listener-close l = case l of
+listener-close: Listener -> [IO] Result Error Unit
+listener-close l = case l of
   Listener h -> case raw-net-listener-close h of
     Err c -> Err (net-error-code c)
     Ok u -> Ok u
 
 -- | Send one UDP datagram containing `payload` to `(host, port)`.
-net-udp-send: String -> U64 -> Bytes -> [IO] Result NetError U64
-net-udp-send host port payload = case checked-u64-to-i64 port of
-  None -> Err NetInvalidArgument
-  Some p -> case raw-net-udp-send (string-to-bytes host) p payload of
+udp-send: String -> U64 -> Bytes -> [IO] Result Error U64
+udp-send host port payload = case checked-u64-to-i64 port of
+  None -> Err InvalidArgument
+  Some p -> case raw-net-udp-send (to-bytes host) p payload of
     Err c -> Err (net-error-code c)
     Ok n -> Ok (nat-to-u64 n)
 
 -- | Bind a UDP socket on `(host, port)` (`0` requests an ephemeral port).
-net-udp-bind: String -> U64 -> [IO] Result NetError UdpSocket
-net-udp-bind host port = case checked-u64-to-i64 port of
-  None -> Err NetInvalidArgument
-  Some p -> case raw-net-udp-bind (string-to-bytes host) p of
+udp-bind: String -> U64 -> [IO] Result Error UdpSocket
+udp-bind host port = case checked-u64-to-i64 port of
+  None -> Err InvalidArgument
+  Some p -> case raw-net-udp-bind (to-bytes host) p of
     Err c -> Err (net-error-code c)
     Ok h -> Ok (UdpSocket h)
 
 -- | Split `<peer>\n<payload>` bytes returned by `cinch_net_udp_recv_from`.
-split-udp-packet: Bytes -> Result NetError (String, Bytes)
-split-udp-packet raw = split-udp-at raw 0 (bytes-len-i64 raw)
+split-udp-packet: Bytes -> Result Error (String, Bytes)
+split-udp-packet raw = split-udp-at raw 0 (len-i64 raw)
 
 -- | Locate the first newline byte separating peer address and datagram payload.
-split-udp-at: Bytes -> I64 -> I64 -> Result NetError (String, Bytes)
+split-udp-at: Bytes -> I64 -> I64 -> Result Error (String, Bytes)
 split-udp-at raw i n =
-  if not (0 <= i && i < n && i < bytes-len-i64 raw) then Err NetIoError
-  else if eq-u8 (bytes-get-u8-at raw i) 10 then
-    let ni = nat-from-i64 i in
-    let peer-bytes = bytes-new ni in
-    let d1 = if ni > 0 && ni <= bytes-len raw then bytes-copy-range peer-bytes raw 0 0 ni else () in
-    let body-len = bytes-len raw - (ni + 1) in
-    let body-bytes = bytes-new body-len in
-    let d2 = if body-len > 0 && ni + 1 + body-len <= bytes-len raw then bytes-copy-range body-bytes raw 0 (ni + 1) body-len else () in
-    case string-from-bytes peer-bytes of
+  if bool/not (0 <= i && i < n && i < len-i64 raw) then Err IoError
+  else if eq-u8 (get-u8-at raw i) 10 then
+    let ni = from-i64 i in
+    let peer-bytes = new ni in
+    let d1 = if ni > 0 && ni <= len raw then copy-range peer-bytes raw 0 0 ni else () in
+    let body-len = len raw - (ni + 1) in
+    let body-bytes = new body-len in
+    let d2 = if body-len > 0 && ni + 1 + body-len <= len raw then copy-range body-bytes raw 0 (ni + 1) body-len else () in
+    case from-bytes peer-bytes of
       Some peer -> Ok (peer, body-bytes)
-      None -> Err NetIoError
+      None -> Err IoError
   else split-udp-at raw (wrapping-add-i64 i 1) n
 
 -- | Receive one UDP datagram (up to `max` bytes), returning `(peer-addr, payload)`.
-net-udp-recv-from: UdpSocket -> U64 -> [IO] Result NetError (String, Bytes)
-net-udp-recv-from u max = case u of
+udp-recv-from: UdpSocket -> U64 -> [IO] Result Error (String, Bytes)
+udp-recv-from u max = case u of
   UdpSocket h -> case raw-net-udp-recv-from h (u64-to-nat max) of
     Err c -> Err (net-error-code c)
     Ok raw -> split-udp-packet raw
 
 -- | Receive one UDP datagram distinguishing read timeouts as `Err NetTimedOut`.
-net-udp-recv-from-timeout: UdpSocket -> U64 -> [IO] Result NetError (String, Bytes)
-net-udp-recv-from-timeout u max = case u of
+udp-recv-from-timeout: UdpSocket -> U64 -> [IO] Result Error (String, Bytes)
+udp-recv-from-timeout u max = case u of
   UdpSocket h -> case raw-net-udp-recv-from h (u64-to-nat max) of
     Err c -> Err (net-error-code c)
     Ok raw -> split-udp-packet raw
 
 -- | Send a UDP datagram from a bound `UdpSocket` to `(host, port)`.
-net-udp-send-to: UdpSocket -> String -> U64 -> Bytes -> [IO] Result NetError U64
-net-udp-send-to u host port payload = case u of
+udp-send-to: UdpSocket -> String -> U64 -> Bytes -> [IO] Result Error U64
+udp-send-to u host port payload = case u of
   UdpSocket h -> case checked-u64-to-i64 port of
-    None -> Err NetInvalidArgument
-    Some p -> case raw-net-udp-send-to h (string-to-bytes host) p payload of
+    None -> Err InvalidArgument
+    Some p -> case raw-net-udp-send-to h (to-bytes host) p payload of
       Err c -> Err (net-error-code c)
       Ok n -> Ok (nat-to-u64 n)
 
 -- | Return the bound local `<ip>:<port>` address of a `UdpSocket`.
-net-udp-addr: UdpSocket -> [IO] Result NetError String
-net-udp-addr u = case u of
+udp-addr: UdpSocket -> [IO] Result Error String
+udp-addr u = case u of
   UdpSocket h -> case raw-net-udp-addr h of
     Err c -> Err (net-error-code c)
-    Ok bs -> case string-from-bytes bs of
+    Ok bs -> case from-bytes bs of
       Some s -> Ok s
-      None -> Err NetIoError
+      None -> Err IoError
 
 -- | Configure a read timeout in milliseconds (`0` clears) on a bound `UdpSocket`.
-net-udp-set-read-timeout: UdpSocket -> U64 -> [IO] Result NetError Unit
-net-udp-set-read-timeout u timeout-ms = case u of
+udp-set-read-timeout: UdpSocket -> U64 -> [IO] Result Error Unit
+udp-set-read-timeout u timeout-ms = case u of
   UdpSocket h -> case checked-u64-to-i64 timeout-ms of
-    None -> Err NetInvalidArgument
+    None -> Err InvalidArgument
     Some ms -> case raw-net-set-read-timeout h ms of
       Err c -> Err (net-error-code c)
       Ok ok -> Ok ok
 
 -- | Configure a write timeout in milliseconds (`0` clears) on a bound `UdpSocket`.
-net-udp-set-write-timeout: UdpSocket -> U64 -> [IO] Result NetError Unit
-net-udp-set-write-timeout u timeout-ms = case u of
+udp-set-write-timeout: UdpSocket -> U64 -> [IO] Result Error Unit
+udp-set-write-timeout u timeout-ms = case u of
   UdpSocket h -> case checked-u64-to-i64 timeout-ms of
-    None -> Err NetInvalidArgument
+    None -> Err InvalidArgument
     Some ms -> case raw-net-set-write-timeout h ms of
       Err c -> Err (net-error-code c)
       Ok ok -> Ok ok
 
 -- | Close a bound `UdpSocket`.
-net-udp-close: UdpSocket -> [IO] Result NetError Unit
-net-udp-close u = case u of
+udp-close: UdpSocket -> [IO] Result Error Unit
+udp-close u = case u of
   UdpSocket h -> case raw-net-udp-close h of
     Err c -> Err (net-error-code c)
     Ok ok -> Ok ok
 
 -- | Connect to a Unix domain stream socket at `socket-path`.
-net-unix-connect: String -> [IO] Result NetError Socket
-net-unix-connect socket-path = case raw-net-unix-connect (string-to-bytes socket-path) of
+unix-connect: String -> [IO] Result Error Socket
+unix-connect socket-path = case raw-net-unix-connect (to-bytes socket-path) of
   Err c -> Err (net-error-code c)
   Ok h -> Ok (Socket h)
 
 -- | Bind a Unix domain stream listener at `socket-path` (accept with `net-accept`).
-net-unix-listen: String -> [IO] Result NetError Listener
-net-unix-listen socket-path = case raw-net-unix-listen (string-to-bytes socket-path) of
+unix-listen: String -> [IO] Result Error Listener
+unix-listen socket-path = case raw-net-unix-listen (to-bytes socket-path) of
   Err c -> Err (net-error-code c)
   Ok h -> Ok (Listener h)
 
 -- | Send one Unix domain datagram to `socket-path` (e.g. `/dev/log`).
-net-unix-dgram-send: String -> Bytes -> [IO] Result NetError U64
-net-unix-dgram-send socket-path payload = case raw-net-unix-dgram-send (string-to-bytes socket-path) payload of
+unix-dgram-send: String -> Bytes -> [IO] Result Error U64
+unix-dgram-send socket-path payload = case raw-net-unix-dgram-send (to-bytes socket-path) payload of
   Err c -> Err (net-error-code c)
   Ok n -> Ok (nat-to-u64 n)
 
 -- Read up to `max` bytes of the socket: `Ok` of what one platform
 -- call produced (empty at the end of the stream), or the named error.
-net-read: Socket -> U64 -> [IO] Result NetError Bytes
-net-read s max = case s of
+read: Socket -> U64 -> [IO] Result Error Bytes
+read s max = case s of
   Socket h -> case raw-net-read h (u64-to-nat max) of
     Err c -> Err (net-error-code c)
     Ok b -> Ok b
 
 -- | Read up to `max` bytes before an absolute monotonic nanosecond
 -- deadline, observing cancellation. An empty success means end of stream.
-net-read-until: forall r. Socket -> U64 -> I64 -> [IO, Cancel r] Result NetError Bytes
-net-read-until s max deadline = case s of
+read-until: forall r. Socket -> U64 -> I64 -> [IO, Cancel r] Result Error Bytes
+read-until s max deadline = case s of
   Socket h -> case raw-net-read-until h (u64-to-nat max) deadline 1 of
     Err c -> Err (net-error-code c)
     Ok b -> Ok b
 
 -- | Read for bounded cleanup, ignoring cancellation but not the deadline.
-net-read-deadline: Socket -> U64 -> I64 -> [IO] Result NetError Bytes
-net-read-deadline s max deadline = case s of
+read-deadline: Socket -> U64 -> I64 -> [IO] Result Error Bytes
+read-deadline s max deadline = case s of
   Socket h -> case raw-net-read-until h (u64-to-nat max) deadline 0 of
     Err c -> Err (net-error-code c)
     Ok b -> Ok b
 
 -- | Read up to `max` bytes of a socket, distinguishing read timeouts as `Err NetTimedOut`.
-net-read-timeout: Socket -> U64 -> [IO] Result NetError Bytes
-net-read-timeout s max = case s of
+read-timeout: Socket -> U64 -> [IO] Result Error Bytes
+read-timeout s max = case s of
   Socket h -> case raw-net-read h (u64-to-nat max) of
     Err c -> Err (net-error-code c)
     Ok b -> Ok b
 -- Write `bs` to the socket: the byte count (the whole buffer goes),
 -- or the named error.
-net-write: Socket -> Bytes -> [IO] Result NetError U64
-net-write s bs = case s of
+write: Socket -> Bytes -> [IO] Result Error U64
+write s bs = case s of
   Socket h -> case raw-net-write h bs of
     Err c -> Err (net-error-code c)
     Ok n -> Ok (nat-to-u64 n)
@@ -431,24 +432,24 @@ net-write s bs = case s of
 -- | Write the whole buffer before an absolute monotonic nanosecond
 -- deadline, observing cancellation. Failure may follow a partial write;
 -- callers must not replay a failed frame on the same byte stream.
-net-write-until: forall r. Socket -> Bytes -> I64 -> [IO, Cancel r] Result NetError U64
-net-write-until s bs deadline = case s of
+write-until: forall r. Socket -> Bytes -> I64 -> [IO, Cancel r] Result Error U64
+write-until s bs deadline = case s of
   Socket h -> case raw-net-write-until h bs deadline 1 of
     Err c -> Err (net-error-code c)
     Ok n -> Ok (nat-to-u64 n)
 
 -- | Whole-buffer write for bounded cleanup. Cancellation is ignored,
 -- the absolute deadline is retained, and failure may follow partial I/O.
-net-write-deadline: Socket -> Bytes -> I64 -> [IO] Result NetError U64
-net-write-deadline s bs deadline = case s of
+write-deadline: Socket -> Bytes -> I64 -> [IO] Result Error U64
+write-deadline s bs deadline = case s of
   Socket h -> case raw-net-write-until h bs deadline 0 of
     Err c -> Err (net-error-code c)
     Ok n -> Ok (nat-to-u64 n)
 
 -- Close the socket: the handle is gone afterwards, so every later
 -- operation on it is `Err NetInvalidArgument`.
-net-close: Socket -> [IO] Result NetError Unit
-net-close s = case s of
+close: Socket -> [IO] Result Error Unit
+close s = case s of
   Socket h -> case raw-net-close h of
     Err c -> Err (net-error-code c)
     Ok u -> Ok u
@@ -457,10 +458,10 @@ net-close s = case s of
 -- `<ip>:<port>` line per resolved address (each newline terminated,
 -- an IPv6 address bracketed), or the named error. The empty result is
 -- an empty buffer: the resolver answered with no address.
-net-resolve: String -> U64 -> [IO] Result NetError Bytes
+net-resolve: String -> U64 -> [IO] Result Error Bytes
 net-resolve host port = case checked-u64-to-i64 port of
-  None -> Err NetInvalidArgument
-  Some p -> case raw-net-resolve (string-to-bytes host) p of
+  None -> Err InvalidArgument
+  Some p -> case raw-net-resolve (to-bytes host) p of
     Err c -> Err (net-error-code c)
     Ok b -> Ok b
 
@@ -468,59 +469,59 @@ net-resolve host port = case checked-u64-to-i64 port of
 -- Rigid-index GADT refinement makes use-after-close and wrong-phase I/O
 -- (e.g. reading a listener or accepting on a connected stream) compile-time errors.
 data TypedSocket (phase: Nat)
-  | TypedSocketClosed: TypedSocket 0
-  | TypedSocketListening: Listener -> TypedSocket 1
-  | TypedSocketConnected: Socket -> TypedSocket 2
+  | Closed: TypedSocket 0
+  | Listening: Listener -> TypedSocket 1
+  | Connected: Socket -> TypedSocket 2
 
 -- | Connect to `(host, port)`, returning a phase-`2` (`Connected`) typed socket.
-net-typed-connect: String -> U64 -> [IO] Result NetError (TypedSocket 2)
-net-typed-connect host port = case net-connect host port of
+typed-connect: String -> U64 -> [IO] Result Error (TypedSocket 2)
+typed-connect host port = case connect host port of
   Err e -> Err e
-  Ok s -> Ok (TypedSocketConnected s)
+  Ok s -> Ok (Connected s)
 
 -- | Bind a TCP listener on `(host, port)`, returning a phase-`1` (`Listening`) typed socket.
-net-typed-listen: String -> U64 -> [IO] Result NetError (TypedSocket 1)
-net-typed-listen host port = case net-listen host port of
+typed-listen: String -> U64 -> [IO] Result Error (TypedSocket 1)
+typed-listen host port = case listen host port of
   Err e -> Err e
-  Ok l -> Ok (TypedSocketListening l)
+  Ok l -> Ok (Listening l)
 
 -- | Accept one inbound connection exclusively from a phase-`1` (`Listening`) typed socket.
-net-typed-accept: TypedSocket 1 -> [IO] Result NetError (TypedSocket 2)
-net-typed-accept sock = case sock of
-  TypedSocketListening l -> case net-accept l of
+typed-accept: TypedSocket 1 -> [IO] Result Error (TypedSocket 2)
+typed-accept sock = case sock of
+  Listening l -> case accept l of
     Err e -> Err e
-    Ok s -> Ok (TypedSocketConnected s)
+    Ok s -> Ok (Connected s)
 
 -- | Read up to `max` bytes exclusively from a phase-`2` (`Connected`) typed socket.
-net-typed-read: TypedSocket 2 -> U64 -> [IO] Result NetError Bytes
-net-typed-read sock max = case sock of
-  TypedSocketConnected s -> net-read s max
+typed-read: TypedSocket 2 -> U64 -> [IO] Result Error Bytes
+typed-read sock max = case sock of
+  Connected s -> read s max
 
 -- | Write `bs` exclusively to a phase-`2` (`Connected`) typed socket.
-net-typed-write: TypedSocket 2 -> Bytes -> [IO] Result NetError U64
-net-typed-write sock bs = case sock of
-  TypedSocketConnected s -> net-write s bs
+typed-write: TypedSocket 2 -> Bytes -> [IO] Result Error U64
+typed-write sock bs = case sock of
+  Connected s -> write s bs
 
 -- | Close a phase-`2` (`Connected`) typed socket, transitioning to phase `0` (`Closed`).
-net-typed-close: TypedSocket 2 -> [IO] Result NetError (TypedSocket 0)
-net-typed-close sock = case sock of
-  TypedSocketConnected s -> case net-close s of
+typed-close: TypedSocket 2 -> [IO] Result Error (TypedSocket 0)
+typed-close sock = case sock of
+  Connected s -> case close s of
     Err e -> Err e
-    Ok _ -> Ok TypedSocketClosed
+    Ok _ -> Ok Closed
 
 -- | Close a phase-`1` (`Listening`) typed socket, transitioning to phase `0` (`Closed`).
-net-typed-listener-close: TypedSocket 1 -> [IO] Result NetError (TypedSocket 0)
-net-typed-listener-close sock = case sock of
-  TypedSocketListening l -> case net-listener-close l of
+typed-listener-close: TypedSocket 1 -> [IO] Result Error (TypedSocket 0)
+typed-listener-close sock = case sock of
+  Listening l -> case listener-close l of
     Err e -> Err e
-    Ok _ -> Ok TypedSocketClosed
+    Ok _ -> Ok Closed
 
 -- | Inspect the lifecycle phase tag across any `TypedSocket ph`.
-net-typed-phase: forall (ph: Nat). TypedSocket ph -> U64
-net-typed-phase sock = case sock of
-  TypedSocketClosed -> 0
-  TypedSocketListening _ -> 1
-  TypedSocketConnected _ -> 2
+typed-phase: forall (ph: Nat). TypedSocket ph -> U64
+typed-phase sock = case sock of
+  Closed -> 0
+  Listening _ -> 1
+  Connected _ -> 2
 
 -- =========================================================================
 -- Mockable fine-grained network effect surface (`#[direct] effect Net`)
@@ -531,10 +532,10 @@ data %1 SocketHandle
 
 #[direct]
 effect NetEffect
-  net-connect!: Bytes -> I64 -> [NetEffect, Throw NetError] SocketHandle
-  net-read!: Mut SocketHandle -> Nat -> [NetEffect, Throw NetError] Bytes
-  net-write!: Mut SocketHandle -> Bytes -> [NetEffect, Throw NetError] Nat
-  net-close!: SocketHandle %1 -> [NetEffect] Unit
+  connect!: Bytes -> I64 -> [NetEffect, Throw Error] SocketHandle
+  read!: Mut SocketHandle -> Nat -> [NetEffect, Throw Error] Bytes
+  write!: Mut SocketHandle -> Bytes -> [NetEffect, Throw Error] Nat
+  close!: SocketHandle %1 -> [NetEffect] Unit
 
 instance Dispose_SocketHandle: Dispose SocketHandle [NetEffect]
-  dispose h = net-close! h
+  dispose h = close! h

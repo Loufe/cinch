@@ -32,51 +32,51 @@ DRIVER = r'''
   bench-needle :: String -> Bytes
   bench-needle name = if name == "prefix" then input 4 257
     else if name == "dense" then input 3 17 else if name == "periodic" then input 6 17
-    else let raw = bytes-new 17 in let written = if 0 < bytes-len raw then bytes-set raw 0 254 else () in raw
+    else let raw = bytes/new 17 in let written = if 0 < bytes/len raw then bytes/set raw 0 254 else () in raw
   -- | Represent an absent match with an independent length-plus-one sentinel.
-  offset :: ByteView -> Option U64 -> Nat
-  offset view result = case result of None -> u64-to-nat (byte-view-length view) + 1; Some at -> u64-to-nat at
+  offset :: view/View -> Option U64 -> Nat
+  offset view result = case result of None -> u64-to-nat (view/byte-length view) + 1; Some at -> u64-to-nat at
   -- | Mutate one checked input byte before every public query so repeated work cannot be hoisted.
   mutate :: String -> Bytes -> Nat -> Unit
-  mutate name raw i = let middle = nat-div (bytes-len raw) 2 in
-    if middle < bytes-len raw then
-      let odd = nat-rem i 2 == 1 in
+  mutate name raw i = let middle = nat/div (bytes/len raw) 2 in
+    if middle < bytes/len raw then
+      let odd = nat/rem i 2 == 1 in
       let byte = ((if name == "sparse" then (if odd then 255 else 254)
         else if name == "prefix" then (if odd then 97 else 98)
-        else if odd then 255 else fixture-byte (if name == "dense" then 3 else 6) (bytes-len raw) middle) :: InRange 0 255 Nat) in
-      bytes-set raw middle byte
+        else if odd then 255 else fixture-byte (if name == "dense" then 3 else 6) (bytes/len raw) middle) :: InRange 0 255 Nat) in
+      bytes/set raw middle byte
     else ()
   -- | Observe complete first, overlapping-last, nonoverlapping-count and retained cut projections.
-  operation :: String -> ByteView -> BytePattern -> Nat
-  operation kind view pattern = if kind == "index" then offset view (byte-view-index-pattern view pattern)
-    else if kind == "last" then offset view (byte-view-last-index-pattern view pattern)
-    else if kind == "count" then u64-to-nat (byte-view-count-pattern view pattern)
-    else let first = offset view (byte-view-index-pattern view pattern) in
-      let last = offset view (byte-view-last-index-pattern view pattern) in
-      let count = u64-to-nat (byte-view-count-pattern view pattern) in
-      let cut = case byte-view-cut-last-pattern view pattern of None -> 0; Some (before, after) -> u64-to-nat (byte-view-length before) * 17 + u64-to-nat (byte-view-length after) * 31 in
+  operation :: String -> view/View -> view/Pattern -> Nat
+  operation kind view pattern = if kind == "index" then offset view (view/index-pattern view pattern)
+    else if kind == "last" then offset view (view/last-index-pattern view pattern)
+    else if kind == "count" then u64-to-nat (view/count-pattern view pattern)
+    else let first = offset view (view/index-pattern view pattern) in
+      let last = offset view (view/last-index-pattern view pattern) in
+      let count = u64-to-nat (view/count-pattern view pattern) in
+      let cut = case view/cut-last-pattern view pattern of None -> 0; Some (before, after) -> u64-to-nat (view/byte-length before) * 17 + u64-to-nat (view/byte-length after) * 31 in
       first + last * 257 + count * 65537 + cut
-        + (if byte-view-has-prefix-pattern view pattern then 1048576 else 0)
-        + (if byte-view-has-suffix-pattern view pattern then 16777216 else 0)
+        + (if view/has-prefix-pattern view pattern then 1048576 else 0)
+        + (if view/has-suffix-pattern view pattern then 16777216 else 0)
   -- | Sequence checked mutations and public observations in a tail loop with retained owners.
-  work :: String -> String -> Bytes -> ByteView -> BytePattern -> Nat -> Nat -> Nat -> Nat
+  work :: String -> String -> Bytes -> view/View -> view/Pattern -> Nat -> Nat -> Nat -> Nat
   work kind name raw view pattern left i total = if left == 0 then total else
     let changed = mutate name raw i in let value = operation kind view pattern in
-    let accumulated = nat-rem (total + value) 1000000007 in
+    let accumulated = nat/rem (total + value) 1000000007 in
     let remaining = left - 1 in let following = i + 1 in work kind name raw view pattern remaining following accumulated
   -- | Measure only changed public queries; all input setup, digests and retained-owner teardown are outside timing.
   measure :: forall r. using (io :: Io r) => String -> String -> Nat -> Nat ->{IO r} Int
-  measure kind name size iterations = let raw = bench-input name size in let view = bytes-view raw in
-    let needle = bench-needle name in let pattern = bytes-compile-pattern needle in
-    let original = hex-encode (sha256-bytes raw) in
+  measure kind name size iterations = let raw = bench-input name size in let view = view/view raw in
+    let needle = bench-needle name in let pattern = view/compile-pattern needle in
+    let original = hex/encode (sha256-bytes raw) in
     let start = clock-monotonic-ns () in let checksum = work kind name raw view pattern iterations 0 0 in
-    let end = clock-monotonic-ns () in let retained = hex-encode (sha256-bytes raw) in
-    let stable = hex-encode (sha256-bytes (byte-pattern-bytes pattern)) in
-    let out = string-concat-all [string-from-u64 (saturating-sub-u64 end start)," ",nat-to-string checksum," ",original," ",retained," ",stable,"\n"] in
-    let printed = ioWrite (string-to-bytes out) in 0
+    let end = clock-monotonic-ns () in let retained = hex/encode (sha256-bytes raw) in
+    let stable = hex/encode (sha256-bytes (byte-pattern-bytes pattern)) in
+    let out = string/concat-all [string/from-u64 (saturating-sub-u64 end start)," ",nat-to-string checksum," ",original," ",retained," ",stable,"\n"] in
+    let printed = ioWrite (string/to-bytes out) in 0
   -- | Resolve runtime workload arguments before all clock readings.
   main :: Unit ->{IO r} Int
-  main unit = with (io = newIO ()) in case process-args () of
+  main unit = with (io = newIO ()) in case process/args () of
     Ok (Cons kind (Cons name (Cons size (Cons iterations Nil)))) -> measure kind name (decimal size) (decimal iterations)
     other -> 2
 '''
@@ -110,7 +110,7 @@ def scalar_source(text: str) -> str:
         last = text.index('  -- | Extend a matched prefix', first)
         text = text[:first] + '''  -- | Route initial starts directly through the equivalent scalar linear traversal.
   search-first-candidates :: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> U64 -> I64
-  search-first-candidates base begin end needle size table repeated = search-first base begin end needle size table repeated 0
+  search-first-candidates base begin end needle size table repeated = search/first base begin end needle size table repeated 0
 
 ''' + text[last:]
     return text

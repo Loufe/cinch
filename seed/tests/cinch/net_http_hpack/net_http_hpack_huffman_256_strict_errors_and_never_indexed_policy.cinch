@@ -1,28 +1,35 @@
 
+import net/http/hpack/codec as codec
 import data/bool
 import data/bytes
 import data/core
 import data/machine
-import data/string
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import engine/types
-import net/http/types
+import net/http/types (hdr-authorization, hdr-cookie, hdr-proxy-authorization, hdr-set-cookie)
 import net/http/hpack/static-table
 import net/http/hpack/huffman
-import net/http/hpack/codec
+import net/http/hpack/codec (
+  err-truncated, err-int-overflow, err-invalid-prefix, err-invalid-index, err-table-size-exceeds-limit,
+  err-table-size-after-header, flag-never-indexed, str-auto, header-read-at, encode-int-raw,
+  decode-int-raw, decode-int-u32-raw, dyn-max-size, dyn-count, dyn-insert, encoder-new-with-huff,
+  encoder-destroy, encoder-valid, encoder-dyn-table, encoder-set-max-table-size,
+  encode-table-size-update, encode-header, decoder-new-with-huff, decoder-destroy, decoder-valid,
+  decoder-dyn-table, decode-block)
 import prim/atomic
 
 write-str-loop: Bytes -> I64 -> I64 -> I64 -> [MVar] U32
 write-str-loop b i n dst =
-  case 0 <= i && i < bytes-len-i64 b && lt-i64 i n of
+  case 0 <= i && i < len-i64 b && lt-i64 i n of
     True -> do
-      _ <- raw-store-u8 (wrapping-add-i64 dst i) (bytes-get-u8-at b i)
+      _ <- raw-store-u8 (wrapping-add-i64 dst i) (get-u8-at b i)
       write-str-loop b (wrapping-add-i64 i 1) n dst
     False -> wrapping-i64-to-u32 n
 
 write-str: I64 -> String -> [MVar] U32
 write-str dst s =
-  let b = string-to-bytes s in
-  write-str-loop b 0 (bytes-len-i64 b) dst
+  let b = to-bytes s in
+  write-str-loop b 0 (len-i64 b) dst
 
 dma-eq-bytes: I64 -> I64 -> U32 -> U32 -> [MVar] Bool
 dma-eq-bytes a b i n =
@@ -39,16 +46,16 @@ fill-all256 dst i =
     _ <- raw-store-u8 (wrapping-add-i64 dst (u32-to-i64 i)) (wrapping-u32-to-u8 i)
     fill-all256 dst (wrapping-add-u32 i 1)
 
-test-single-bytes: HpackHuffmanTable -> I64 -> I64 -> I64 -> U32 -> [MVar] Bool
+test-single-bytes: Table -> I64 -> I64 -> I64 -> U32 -> [MVar] Bool
 test-single-bytes huff src enc-buf dec-buf sym =
   if ge-u32 sym 256 then True
   else do
     let b = wrapping-u32-to-u8 sym
     _ <- raw-store-u8 src b
-    elen <- hpack-huffman-encode-len huff src 1
-    elen-p <- hpack-huffman-encode-len-pure src 1
-    er <- hpack-huffman-encode-raw huff src 1 enc-buf 16
-    dr <- hpack-huffman-decode-raw huff enc-buf er.hr-len dec-buf 16
+    elen <- huffman-encode-len huff src 1
+    elen-p <- huffman-encode-len-pure src 1
+    er <- huffman-encode-raw huff src 1 enc-buf 16
+    dr <- huffman-decode-raw huff enc-buf er.hr-len dec-buf 16
     dec0 <- raw-load-u8 dec-buf
     let ok = (
       eq-u32 elen elen-p
@@ -58,14 +65,14 @@ test-single-bytes huff src enc-buf dec-buf sym =
     if ok then test-single-bytes huff src enc-buf dec-buf (wrapping-add-u32 sym 1)
       else False
 
-test-huffman-all-and-errors: HpackHuffmanTable -> I64 -> [MVar] Int
+test-huffman-all-and-errors: Table -> I64 -> [MVar] Int
 test-huffman-all-and-errors huff base = do
   let src = base
   let enc-buf = wrapping-add-i64 base 512
   let dec-buf = wrapping-add-i64 base 2048
   -- 1. Empty string round-trip
-  e0 <- hpack-huffman-encode-raw huff src 0 enc-buf 64
-  d0 <- hpack-huffman-decode-raw huff enc-buf 0 dec-buf 64
+  e0 <- huffman-encode-raw huff src 0 enc-buf 64
+  d0 <- huffman-decode-raw huff enc-buf 0 dec-buf 64
   case not (eq-u32 e0.hr-status huff-ok && eq-u32 e0.hr-len 0 && eq-u32 d0.hr-status huff-ok && eq-u32 d0.hr-len 0) of
     True -> 20
     False -> do
@@ -75,9 +82,9 @@ test-huffman-all-and-errors huff base = do
         False -> do
           -- 2. All 256 bytes concatenated round-trip
           _ <- fill-all256 src 0
-          elen-all <- hpack-huffman-encode-len huff src 256
-          er-all <- hpack-huffman-encode-raw huff src 256 enc-buf 1024
-          dr-all <- hpack-huffman-decode-raw huff enc-buf er-all.hr-len dec-buf 512
+          elen-all <- huffman-encode-len huff src 256
+          er-all <- huffman-encode-raw huff src 256 enc-buf 1024
+          dr-all <- huffman-decode-raw huff enc-buf er-all.hr-len dec-buf 512
           eq-all <- dma-eq-bytes src dec-buf 0 256
           if ne-u32 er-all.hr-status huff-ok then 221
             else if ne-u32 er-all.hr-len elen-all then 222
@@ -90,25 +97,25 @@ test-huffman-all-and-errors huff base = do
             else do
               -- 3. Reject EOS symbol (0xFF 0xFF 0xFF 0xFF)
               _ <- raw-store-u32 enc-buf 4294967295
-              r-eos <- hpack-huffman-decode-raw huff enc-buf 4 dec-buf 64
+              r-eos <- huffman-decode-raw huff enc-buf 4 dec-buf 64
               -- 4. Reject EOS after a valid symbol ('0' = 00000 + 30 ones -> 0x07 0xFF 0xFF 0xFF 0xFF)
               _ <- raw-store-u8 enc-buf 0x07
               _ <- raw-store-u32 (wrapping-add-i64 enc-buf 1) 4294967295
-              r-eos2 <- hpack-huffman-decode-raw huff enc-buf 5 dec-buf 64
+              r-eos2 <- huffman-decode-raw huff enc-buf 5 dec-buf 64
               -- 5. Reject non-1 padding ('0' = 00000 + 110 = 0x06, and 00000 + 000 = 0x00)
               _ <- raw-store-u8 enc-buf 0x06
-              r-pad1 <- hpack-huffman-decode-raw huff enc-buf 1 dec-buf 64
+              r-pad1 <- huffman-decode-raw huff enc-buf 1 dec-buf 64
               _ <- raw-store-u8 enc-buf 0x00
-              r-pad2 <- hpack-huffman-decode-raw huff enc-buf 1 dec-buf 64
+              r-pad2 <- huffman-decode-raw huff enc-buf 1 dec-buf 64
               -- 6. Reject padding > 7 bits (single 0xFF = 8 ones, and 0x07 0xFF = '0' + 11 ones)
               _ <- raw-store-u8 enc-buf 0xFF
-              r-pad3 <- hpack-huffman-decode-raw huff enc-buf 1 dec-buf 64
+              r-pad3 <- huffman-decode-raw huff enc-buf 1 dec-buf 64
               _ <- raw-store-u8 enc-buf 0x07
               _ <- raw-store-u8 (wrapping-add-i64 enc-buf 1) 0xFF
-              r-pad4 <- hpack-huffman-decode-raw huff enc-buf 2 dec-buf 64
+              r-pad4 <- huffman-decode-raw huff enc-buf 2 dec-buf 64
               -- 7. Reject output buffer overflow cleanly
               _ <- raw-store-u8 enc-buf 0x07 -- decodes to "0" (1B)
-              r-ovf <- hpack-huffman-decode-raw huff enc-buf 1 dec-buf 0
+              r-ovf <- huffman-decode-raw huff enc-buf 1 dec-buf 0
               if ne-u32 r-eos.hr-status huff-err-eos then 23
                 else if ne-u32 r-eos2.hr-status huff-err-eos then 24
                 else if ne-u32 r-pad1.hr-status huff-err-padding then 25
@@ -129,146 +136,146 @@ fill-byte dst i v n =
 test-int-errors: I64 -> [MVar] Int
 test-int-errors buf = do
   -- Invalid prefix bits 0 and 9
-  r0 <- hpack-decode-int-raw buf 0 4 0
-  r9 <- hpack-decode-int-raw buf 0 4 9
-  w0 <- hpack-encode-int-raw buf 0 4 0 0 1
+  r0 <- decode-int-raw buf 0 4 0
+  r9 <- decode-int-raw buf 0 4 9
+  w0 <- encode-int-raw buf 0 4 0 0 1
   -- Truncated varint: 0x1F alone, and 0x1F 0x80
   _ <- raw-store-u8 buf 0x1F
-  rt1 <- hpack-decode-int-raw buf 0 1 5
+  rt1 <- decode-int-raw buf 0 1 5
   _ <- raw-store-u8 (wrapping-add-i64 buf 1) 0x80
-  rt2 <- hpack-decode-int-raw buf 0 2 5
+  rt2 <- decode-int-raw buf 0 2 5
   -- DoS zero-padded overlong continuation: 0x1F followed by 12 x 0x80 + 0x00
   _ <- fill-byte (wrapping-add-i64 buf 1) 0 0x80 12
   _ <- raw-store-u8 (wrapping-add-i64 buf 13) 0x00
-  rovf1 <- hpack-decode-int-raw buf 0 14 5
+  rovf1 <- decode-int-raw buf 0 14 5
   -- U64 overflow: 0xFF followed by 10 x 0xFF + 0x01
   _ <- fill-byte buf 0 0xFF 11
   _ <- raw-store-u8 (wrapping-add-i64 buf 11) 0x01
-  rovf2 <- hpack-decode-int-raw buf 0 12 8
+  rovf2 <- decode-int-raw buf 0 12 8
   -- U32 cap overflow (valid U64 = 5000000000 > 2^31 - 1)
-  wbig <- hpack-encode-int-raw buf 0 32 5 0 5000000000
-  dbig64 <- hpack-decode-int-raw buf 0 wbig.hw-next-pos 5
-  dbig32 <- hpack-decode-int-u32-raw buf 0 wbig.hw-next-pos 5
-  if ne-u32 r0.hi-status hpack-err-invalid-prefix then 30
-    else if ne-u32 r9.hi-status hpack-err-invalid-prefix then 31
-    else if ne-u32 w0.hw-status hpack-err-invalid-prefix then 32
-    else if ne-u32 rt1.hi-status hpack-err-truncated then 33
-    else if ne-u32 rt2.hi-status hpack-err-truncated then 34
-    else if ne-u32 rovf1.hi-status hpack-err-int-overflow then 35
-    else if ne-u32 rovf2.hi-status hpack-err-int-overflow then 36
-    else if not (eq-u32 wbig.hw-status hpack-ok && eq-u32 dbig64.hi-status hpack-ok && eq-u64 dbig64.hi-value 5000000000) then 37
-    else if ne-u32 dbig32.hi-status hpack-err-int-overflow then 38
+  wbig <- encode-int-raw buf 0 32 5 0 5000000000
+  dbig64 <- decode-int-raw buf 0 wbig.hw-next-pos 5
+  dbig32 <- decode-int-u32-raw buf 0 wbig.hw-next-pos 5
+  if ne-u32 r0.hi-status err-invalid-prefix then 30
+    else if ne-u32 r9.hi-status err-invalid-prefix then 31
+    else if ne-u32 w0.hw-status err-invalid-prefix then 32
+    else if ne-u32 rt1.hi-status err-truncated then 33
+    else if ne-u32 rt2.hi-status err-truncated then 34
+    else if ne-u32 rovf1.hi-status err-int-overflow then 35
+    else if ne-u32 rovf2.hi-status err-int-overflow then 36
+    else if not (eq-u32 wbig.hw-status codec/ok && eq-u32 dbig64.hi-status codec/ok && eq-u64 dbig64.hi-value 5000000000) then 37
+    else if ne-u32 dbig32.hi-status err-int-overflow then 38
     else 0
 
 -- Test protocol error cases, dynamic table size updates, §4.4 eviction safety, and Never-Indexed policy
-test-codec-errors-and-policy: HpackHuffmanTable -> I64 -> [IO, MVar] Int
+test-codec-errors-and-policy: Table -> I64 -> [IO, MVar] Int
 test-codec-errors-and-policy huff base = do
   let wire = base
   let hdrs = wrapping-add-i64 base 1024
   let text = wrapping-add-i64 base 2048
   let scratch = wrapping-add-i64 base 4096
-  dec <- hpack-decoder-new-with-huff 256 huff
-  case not (hpack-decoder-valid dec) of
+  dec <- decoder-new-with-huff 256 huff
+  case not (decoder-valid dec) of
     True -> 40
     False -> do
       -- 1. Index 0 (`0x80`) MUST be rejected
       _ <- raw-store-u8 wire 0x80
-      r-idx0 <- hpack-decode-block dec wire 1 hdrs 16 text 1024
+      r-idx0 <- decode-block dec wire 1 hdrs 16 text 1024
       -- 2. Dynamic index out of range (`0xBE` = index 62 when empty) MUST be rejected
       _ <- raw-store-u8 wire 0xBE
-      r-idx62 <- hpack-decode-block dec wire 1 hdrs 16 text 1024
+      r-idx62 <- decode-block dec wire 1 hdrs 16 text 1024
       -- 3. Dynamic table size update > SETTINGS_HEADER_TABLE_SIZE (257 > 256) MUST be rejected
-      wu <- hpack-encode-table-size-update wire 0 64 257
-      r-sz-big <- hpack-decode-block dec wire wu.hw-next-pos hdrs 16 text 1024
+      wu <- encode-table-size-update wire 0 64 257
+      r-sz-big <- decode-block dec wire wu.hw-next-pos hdrs 16 text 1024
       -- 4. Dynamic table size update AFTER a header representation (`0x82` then `0x20` = size 0) MUST be rejected
       _ <- raw-store-u8 wire 0x82
-      wu2 <- hpack-encode-table-size-update wire 1 64 0
-      r-sz-after <- hpack-decode-block dec wire wu2.hw-next-pos hdrs 16 text 1024
+      wu2 <- encode-table-size-update wire 1 64 0
+      r-sz-after <- decode-block dec wire wu2.hw-next-pos hdrs 16 text 1024
       -- 5. Valid multi-update at start of block (`256 -> 64 -> 128`) followed by `:method: GET`
-      ua <- hpack-encode-table-size-update wire 0 64 64
-      ub <- hpack-encode-table-size-update wire ua.hw-next-pos 64 128
+      ua <- encode-table-size-update wire 0 64 64
+      ub <- encode-table-size-update wire ua.hw-next-pos 64 128
       _ <- raw-store-u8 (wrapping-add-i64 wire (u32-to-i64 ub.hw-next-pos)) 0x82
-      r-sz-ok <- hpack-decode-block dec wire (wrapping-add-u32 ub.hw-next-pos 1) hdrs 16 text 1024
-      let dd = hpack-decoder-dyn-table dec
-      sz-after-ok <- hpack-dyn-max-size dd
+      r-sz-ok <- decode-block dec wire (wrapping-add-u32 ub.hw-next-pos 1) hdrs 16 text 1024
+      let dd = decoder-dyn-table dec
+      sz-after-ok <- dyn-max-size dd
       -- 6. RFC 7541 §4.4: Insert entry larger than cur-max-size (128B) clears table without error!
       nlen-a <- write-str scratch "x-key"
       vlen-a <- write-str (wrapping-add-i64 scratch 64) "val"
-      _ <- hpack-dyn-insert dd scratch nlen-a (wrapping-add-i64 scratch 64) vlen-a
-      cnt-before <- hpack-dyn-count dd
+      _ <- dyn-insert dd scratch nlen-a (wrapping-add-i64 scratch 64) vlen-a
+      cnt-before <- dyn-count dd
       _ <- fill-byte (wrapping-add-i64 scratch 256) 0 97 120 -- 120 + 5 + 32 = 157 > 128
-      ins-big <- hpack-dyn-insert dd scratch nlen-a (wrapping-add-i64 scratch 256) 120
-      cnt-after <- hpack-dyn-count dd
-      _ <- hpack-decoder-destroy dec
-      if ne-u32 r-idx0.hd-status hpack-err-invalid-index then 41
-        else if ne-u32 r-idx62.hd-status hpack-err-invalid-index then 42
-        else if ne-u32 r-sz-big.hd-status hpack-err-table-size-exceeds-limit then 43
-        else if ne-u32 r-sz-after.hd-status hpack-err-table-size-after-header then 44
-        else if not (eq-u32 r-sz-ok.hd-status hpack-ok && eq-u32 r-sz-ok.hd-header-count 1 && eq-u32 sz-after-ok 128) then 45
-        else if not (eq-u32 cnt-before 1 && eq-u32 ins-big hpack-ok && eq-u32 cnt-after 0) then 46
+      ins-big <- dyn-insert dd scratch nlen-a (wrapping-add-i64 scratch 256) 120
+      cnt-after <- dyn-count dd
+      _ <- decoder-destroy dec
+      if ne-u32 r-idx0.hd-status err-invalid-index then 41
+        else if ne-u32 r-idx62.hd-status err-invalid-index then 42
+        else if ne-u32 r-sz-big.hd-status err-table-size-exceeds-limit then 43
+        else if ne-u32 r-sz-after.hd-status err-table-size-after-header then 44
+        else if not (eq-u32 r-sz-ok.hd-status codec/ok && eq-u32 r-sz-ok.hd-header-count 1 && eq-u32 sz-after-ok 128) then 45
+        else if not (eq-u32 cnt-before 1 && eq-u32 ins-big codec/ok && eq-u32 cnt-after 0) then 46
         else do
           -- 7. Automatic high-entropy Never-Indexed policy test (`hpack-mode-auto`)
           --    + encoder multi-resize min+max emission test!
-          enc <- hpack-encoder-new-with-huff 4096 hpack-str-auto huff
-          case not (hpack-encoder-valid enc) of
+          enc <- encoder-new-with-huff 4096 str-auto huff
+          case not (encoder-valid enc) of
             True -> 47
             False -> do
-              dec2 <- hpack-decoder-new-with-huff 4096 huff
-              case not (hpack-decoder-valid dec2) of
+              dec2 <- decoder-new-with-huff 4096 huff
+              case not (decoder-valid dec2) of
                 True -> do
-                  _ <- hpack-encoder-destroy enc
+                  _ <- encoder-destroy enc
                   48
                 False -> do
                   -- Trigger two resizes before emitting block: 4096 -> 128 -> 512
-                  rs1 <- hpack-encoder-set-max-table-size enc 128
-                  rs2 <- hpack-encoder-set-max-table-size enc 512
+                  rs1 <- encoder-set-max-table-size enc 128
+                  rs2 <- encoder-set-max-table-size enc 512
                   -- Encode all 4 sensitive headers in `hpack-mode-auto`
                   n1 <- write-str scratch "authorization"
                   v1 <- write-str (wrapping-add-i64 scratch 64) "Bearer secret-jwt-token"
-                  w1 <- hpack-encode-header enc scratch n1 (wrapping-add-i64 scratch 64) v1 wire 0 512
+                  w1 <- encode-header enc scratch n1 (wrapping-add-i64 scratch 64) v1 wire 0 512
                   n2 <- write-str scratch "cookie"
                   v2 <- write-str (wrapping-add-i64 scratch 64) "sid=deadbeef"
-                  w2 <- hpack-encode-header enc scratch n2 (wrapping-add-i64 scratch 64) v2 wire w1.hw-next-pos 512
+                  w2 <- encode-header enc scratch n2 (wrapping-add-i64 scratch 64) v2 wire w1.hw-next-pos 512
                   n3 <- write-str scratch "set-cookie"
                   v3 <- write-str (wrapping-add-i64 scratch 64) "sid=cafebabe; HttpOnly"
-                  w3 <- hpack-encode-header enc scratch n3 (wrapping-add-i64 scratch 64) v3 wire w2.hw-next-pos 512
+                  w3 <- encode-header enc scratch n3 (wrapping-add-i64 scratch 64) v3 wire w2.hw-next-pos 512
                   n4 <- write-str scratch "proxy-authorization"
                   v4 <- write-str (wrapping-add-i64 scratch 64) "Basic dXNlcjpwYXNz"
-                  w4 <- hpack-encode-header enc scratch n4 (wrapping-add-i64 scratch 64) v4 wire w3.hw-next-pos 512
+                  w4 <- encode-header enc scratch n4 (wrapping-add-i64 scratch 64) v4 wire w3.hw-next-pos 512
                   -- Decode block and verify:
                   --   * Decoder dynamic table max-size updated to 512
                   --   * ZERO sensitive headers inserted into encoder OR decoder dynamic table!
                   --   * ALL 4 decoded headers carry `hpack-flag-never-indexed`!
-                  dr <- hpack-decode-block dec2 wire w4.hw-next-pos hdrs 16 text 1024
-                  h0 <- hpack-header-read-at hdrs 0
-                  h1 <- hpack-header-read-at hdrs 1
-                  h2 <- hpack-header-read-at hdrs 2
-                  h3 <- hpack-header-read-at hdrs 3
-                  enc-cnt <- hpack-dyn-count (hpack-encoder-dyn-table enc)
-                  dec-cnt <- hpack-dyn-count (hpack-decoder-dyn-table dec2)
-                  dec-max <- hpack-dyn-max-size (hpack-decoder-dyn-table dec2)
-                  _ <- hpack-decoder-destroy dec2
-                  _ <- hpack-encoder-destroy enc
-                  if not (eq-u32 rs1 hpack-ok && eq-u32 rs2 hpack-ok) then 49
-                    else if not (eq-u32 w4.hw-status hpack-ok && eq-u32 dr.hd-status hpack-ok && eq-u32 dr.hd-header-count 4) then 50
+                  dr <- decode-block dec2 wire w4.hw-next-pos hdrs 16 text 1024
+                  h0 <- header-read-at hdrs 0
+                  h1 <- header-read-at hdrs 1
+                  h2 <- header-read-at hdrs 2
+                  h3 <- header-read-at hdrs 3
+                  enc-cnt <- dyn-count (encoder-dyn-table enc)
+                  dec-cnt <- dyn-count (decoder-dyn-table dec2)
+                  dec-max <- dyn-max-size (decoder-dyn-table dec2)
+                  _ <- decoder-destroy dec2
+                  _ <- encoder-destroy enc
+                  if not (eq-u32 rs1 codec/ok && eq-u32 rs2 codec/ok) then 49
+                    else if not (eq-u32 w4.hw-status codec/ok && eq-u32 dr.hd-status codec/ok && eq-u32 dr.hd-header-count 4) then 50
                     else if not (eq-u32 enc-cnt 0 && eq-u32 dec-cnt 0 && eq-u32 dec-max 512) then 51
                     else if not (
-                      eq-u8 h0.hh-known hdr-authorization && eq-u8 h0.hh-flags hpack-flag-never-indexed
-                      && eq-u8 h1.hh-known hdr-cookie && eq-u8 h1.hh-flags hpack-flag-never-indexed
-                      && eq-u8 h2.hh-known hdr-set-cookie && eq-u8 h2.hh-flags hpack-flag-never-indexed
-                      && eq-u8 h3.hh-known hdr-proxy-authorization && eq-u8 h3.hh-flags hpack-flag-never-indexed) then 52
+                      eq-u8 h0.known hdr-authorization && eq-u8 h0.flags flag-never-indexed
+                      && eq-u8 h1.known hdr-cookie && eq-u8 h1.flags flag-never-indexed
+                      && eq-u8 h2.known hdr-set-cookie && eq-u8 h2.flags flag-never-indexed
+                      && eq-u8 h3.known hdr-proxy-authorization && eq-u8 h3.flags flag-never-indexed) then 52
                     else 0
 
 main: [IO, MVar] Int
 main = do
-  huff <- hpack-huffman-table-new ()
-  case not (hpack-huffman-table-valid huff) of
+  huff <- table-new ()
+  case not (table-valid huff) of
     True -> 1
     False -> do
       slab <- engine-dma-alloc 8192 4096
       case eq-u64 slab 0 of
         True -> do
-          _ <- hpack-huffman-table-destroy huff
+          _ <- table-destroy huff
           2
         False -> do
           let base = wrapping-u64-to-i64 slab
@@ -276,5 +283,5 @@ main = do
           r2 <- if r1 /= 0 then r1 else test-int-errors base
           r3 <- if r2 /= 0 then r2 else test-codec-errors-and-policy huff base
           _ <- engine-dma-free slab 8192
-          _ <- hpack-huffman-table-destroy huff
+          _ <- table-destroy huff
           r3

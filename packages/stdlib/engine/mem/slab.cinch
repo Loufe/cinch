@@ -20,30 +20,32 @@
 -- Formal safety, deadlock-freedom, liveness, and abstract-map refinement proofs
 -- live in `Engine.Mem.Slab.Spec` (M1 `SlabMachine`).
 
+import data/mutable/array as array
+import data/mutable/var as var
 import data/bool
 import data/core
 import data/machine
 import data/nat
 import data/option
-import data/mutable/array
-import data/mutable/var
+import data/mutable/array (MutArray)
+import data/mutable/var (Var, read, write)
 import prim/atomic
 import engine/types
 
 -- Raw DMA-backed POD generational slab
 export RawSlab (..)
-export raw-slab-new, raw-slab-destroy, raw-slab-is-valid
-export raw-slab-alloc, raw-slab-free, raw-slab-is-live, raw-slab-slot-addr
-export raw-slab-live-count, raw-slab-capacity, raw-slab-stride
+export raw-new, raw-slab-destroy, raw-slab-is-valid
+export raw-alloc, raw-free, raw-is-live, raw-slab-slot-addr
+export raw-live-count, raw-capacity, raw-slab-stride
 export raw-slab-read-u64, raw-slab-write-u64, raw-slab-read-u32, raw-slab-write-u32
 
 -- Typed region-indexed generational slab
 export Slab
-export slab-new, slab-alloc, slab-free, slab-get, slab-set
-export slab-is-live, slab-live-count, slab-capacity
+export new, alloc, free, get, set
+export is-live, live-count, capacity
 
 -- Pure generation helper
-export slab-next-gen
+export next-gen
 
 -- =========================================================================
 -- 0. Internal constants & #[no-alloc] helpers
@@ -99,8 +101,8 @@ not-na b = if b then bool-false else bool-true
 -- is never issued and `gen-handle-null ()` is never live.
 #[inline(always)]
 #[no-alloc]
-slab-next-gen: U32 -> U32
-slab-next-gen g =
+next-gen: U32 -> U32
+next-gen g =
   let g1 = wrapping-add-u32 g 1 in
   if eq-u32 g1 0 then 1 else g1
 
@@ -156,8 +158,8 @@ raw-slab-is-valid slab = ne-u64 slab.raw-slab-base 0
 -- | Fixed slot capacity of `slab`.
 #[inline(always)]
 #[no-alloc]
-raw-slab-capacity: RawSlab -> U32
-raw-slab-capacity slab = slab.raw-slab-cap
+raw-capacity: RawSlab -> U32
+raw-capacity slab = slab.raw-slab-cap
 
 -- | Byte stride per slot (aligned up to a multiple of 8 bytes).
 #[inline(always)]
@@ -181,8 +183,8 @@ raw-slab-init-meta base idx cap =
 -- stride `stride-bytes` (rounded up to an 8-byte boundary).
 -- Returns an invalid slab (`raw-slab-is-valid s == False`) if `cap == 0`,
 -- `stride-bytes == 0`, arithmetic overflows, or DMA mapping fails.
-raw-slab-new: U32 -> U32 -> [IO, MVar] RawSlab
-raw-slab-new cap stride-bytes =
+raw-new: U32 -> U32 -> [IO, MVar] RawSlab
+raw-new cap stride-bytes =
   if eq-u32 cap 0 || gt-u32 cap slab-max-cap then raw-slab-empty ()
   else
     let aligned-stride = align-stride-u32 stride-bytes in
@@ -222,8 +224,8 @@ raw-slab-destroy slab =
 -- | Allocate one slot in O(1) with zero heap allocation.
 -- Returns `gen-handle-null ()` when `slab` is full or invalid.
 #[no-alloc]
-raw-slab-alloc: RawSlab -> [MVar] GenHandle
-raw-slab-alloc slab =
+raw-alloc: RawSlab -> [MVar] GenHandle
+raw-alloc slab =
   if eq-u64 slab.raw-slab-base 0 then gen-handle-null ()
   else do
     let hdr = wrapping-u64-to-i64 slab.raw-slab-base
@@ -245,8 +247,8 @@ raw-slab-alloc slab =
 -- non-zero generation. Rejects null handles, out-of-bounds indices, freed
 -- slots, and stale ABA handles.
 #[no-alloc]
-raw-slab-is-live: RawSlab -> GenHandle -> [MVar] Bool
-raw-slab-is-live slab h =
+raw-is-live: RawSlab -> GenHandle -> [MVar] Bool
+raw-is-live slab h =
   if eq-u64 slab.raw-slab-base 0 then bool-false
   else if gen-handle-is-null h then bool-false
   else
@@ -265,8 +267,8 @@ raw-slab-is-live slab h =
 -- Returns `False` on double-free, stale generation, null handle, or
 -- out-of-bounds index.
 #[no-alloc]
-raw-slab-free: RawSlab -> GenHandle -> [MVar] Bool
-raw-slab-free slab h =
+raw-free: RawSlab -> GenHandle -> [MVar] Bool
+raw-free slab h =
   if eq-u64 slab.raw-slab-base 0 then bool-false
   else if gen-handle-is-null h then bool-false
   else
@@ -283,7 +285,7 @@ raw-slab-free slab h =
         False -> do
           let hdr = wrapping-u64-to-i64 slab.raw-slab-base
           old-head <- raw-load-u32 hdr
-          let next-g = slab-next-gen cur-gen
+          let next-g = next-gen cur-gen
           _ <- raw-store-u32 maddr next-g
           _ <- raw-store-u32 (wrapping-add-i64 maddr 4) old-head
           _ <- raw-store-u32 hdr idx
@@ -297,7 +299,7 @@ raw-slab-free slab h =
 #[no-alloc]
 raw-slab-slot-addr: RawSlab -> GenHandle -> [MVar] U64
 raw-slab-slot-addr slab h =
-  if raw-slab-is-live slab h then
+  if raw-is-live slab h then
     let idx = gen-handle-idx h in
     let slot-off = wrapping-mul-u64 (u32-to-u64 idx) (u32-to-u64 slab.raw-slab-stride) in
     wrapping-add-u64 (wrapping-add-u64 slab.raw-slab-base slab.raw-slab-data-off) slot-off
@@ -305,8 +307,8 @@ raw-slab-slot-addr slab h =
 
 -- | Return the current number of live slots in `slab`.
 #[no-alloc]
-raw-slab-live-count: RawSlab -> [MVar] U32
-raw-slab-live-count slab =
+raw-live-count: RawSlab -> [MVar] U32
+raw-live-count slab =
   if eq-u64 slab.raw-slab-base 0 then 0
   else raw-load-u32 (wrapping-add-i64 (wrapping-u64-to-i64 slab.raw-slab-base) 4)
 
@@ -378,32 +380,32 @@ slab-init-freelist nexts idx cap =
   else do
     let next-idx = wrapping-add-u32 idx 1
     let next-val = if eq-u32 next-idx cap then slab-none else next-idx
-    _ <- mut-array-set nexts (u32-to-u64 idx) next-val
+    _ <- array/set nexts (u32-to-u64 idx) next-val
     slab-init-freelist nexts next-idx cap
 
 -- | Create a new region-indexed typed generational slab with fixed capacity `cap`.
-slab-new: forall (r: Region) a. U32 -> [Mut r] Slab r a
-slab-new cap = do
+new: forall (r: Region) a. U32 -> [Mut r] Slab r a
+new cap = do
   let safe-cap = if gt-u32 cap slab-max-cap then 0 else cap
   let init-head = if eq-u32 safe-cap 0 then slab-none else 0
-  free-head <- var-new init-head
-  live-var <- var-new 0
+  free-head <- var/new init-head
+  live-var <- var/new 0
   let n = u32-to-u64 safe-cap
-  gens <- mut-array-new n 1
-  nexts <- mut-array-new n slab-none
-  vals <- mut-array-new n None
+  gens <- array/new n 1
+  nexts <- array/new n slab-none
+  vals <- array/new n None
   _ <- slab-init-freelist nexts 0 safe-cap
   MkSlab safe-cap free-head live-var gens nexts vals
 
 -- | Fixed capacity of `slab`.
-slab-capacity: forall (r: Region) a. Slab r a -> U32
-slab-capacity s = case s of
+capacity: forall (r: Region) a. Slab r a -> U32
+capacity s = case s of
   MkSlab cap _ _ _ _ _ -> cap
 
 -- | Number of currently live slots in `slab`.
-slab-live-count: forall (r: Region) a. Slab r a -> [Mut r] U32
-slab-live-count s = case s of
-  MkSlab _ _ live-var _ _ _ -> var-read live-var
+live-count: forall (r: Region) a. Slab r a -> [Mut r] U32
+live-count s = case s of
+  MkSlab _ _ live-var _ _ _ -> read live-var
 
 unwrap-u32-or: U32 -> Option U32 -> U32
 unwrap-u32-or fallback opt = case opt of
@@ -417,26 +419,26 @@ unwrap-opt-opt opt = case opt of
 
 -- | Allocate a slot holding `val` in O(1).
 -- Returns `gen-handle-null ()` when `slab` is full.
-slab-alloc: forall (r: Region) a. Slab r a -> a -> [Mut r] GenHandle
-slab-alloc s val = case s of
+alloc: forall (r: Region) a. Slab r a -> a -> [Mut r] GenHandle
+alloc s val = case s of
   MkSlab cap free-head live-var gens nexts vals -> do
-    head <- var-read free-head
+    head <- read free-head
     case ge-u32 head cap of
       True -> gen-handle-null ()
       False -> do
         let idx-u64 = u32-to-u64 head
-        cur-gen <- unwrap-u32-or 0 (mut-array-get gens idx-u64)
-        next <- unwrap-u32-or slab-none (mut-array-get nexts idx-u64)
-        _ <- mut-array-set nexts idx-u64 slab-live-tag
-        _ <- mut-array-set vals idx-u64 (Some val)
-        _ <- var-write free-head next
-        cur-live <- var-read live-var
-        _ <- var-write live-var (wrapping-add-u32 cur-live 1)
+        cur-gen <- unwrap-u32-or 0 (array/get gens idx-u64)
+        next <- unwrap-u32-or slab-none (array/get nexts idx-u64)
+        _ <- array/set nexts idx-u64 slab-live-tag
+        _ <- array/set vals idx-u64 (Some val)
+        _ <- write free-head next
+        cur-live <- read live-var
+        _ <- write live-var (wrapping-add-u32 cur-live 1)
         gen-handle-pack cur-gen head
 
 -- | Return `True` iff `h` references a live slot in `slab` with matching generation.
-slab-is-live: forall (r: Region) a. Slab r a -> GenHandle -> [Mut r] Bool
-slab-is-live s h = case s of
+is-live: forall (r: Region) a. Slab r a -> GenHandle -> [Mut r] Bool
+is-live s h = case s of
   MkSlab cap _ _ gens nexts _ ->
     if gen-handle-is-null h then False
     else
@@ -445,43 +447,43 @@ slab-is-live s h = case s of
       if ge-u32 idx cap || eq-u32 g 0 then False
       else do
         let idx-u64 = u32-to-u64 idx
-        tag <- unwrap-u32-or slab-none (mut-array-get nexts idx-u64)
-        cur-gen <- unwrap-u32-or 0 (mut-array-get gens idx-u64)
+        tag <- unwrap-u32-or slab-none (array/get nexts idx-u64)
+        cur-gen <- unwrap-u32-or 0 (array/get gens idx-u64)
         eq-u32 tag slab-live-tag && eq-u32 cur-gen g
 
 -- | Look up the value stored at live handle `h`, or `None` if stale/dead/null/oob.
-slab-get: forall (r: Region) a. Slab r a -> GenHandle -> [Mut r] Option a
-slab-get s h = case s of
+get: forall (r: Region) a. Slab r a -> GenHandle -> [Mut r] Option a
+get s h = case s of
   MkSlab _ _ _ _ _ vals ->
-    if slab-is-live s h then
-      unwrap-opt-opt (mut-array-get vals (u32-to-u64 (gen-handle-idx h)))
+    if is-live s h then
+      unwrap-opt-opt (array/get vals (u32-to-u64 (gen-handle-idx h)))
     else None
 
 -- | Replace the value stored at live handle `h`. Returns `False` if stale/dead/null/oob.
-slab-set: forall (r: Region) a. Slab r a -> GenHandle -> a -> [Mut r] Bool
-slab-set s h val = case s of
+set: forall (r: Region) a. Slab r a -> GenHandle -> a -> [Mut r] Bool
+set s h val = case s of
   MkSlab _ _ _ _ _ vals ->
-    if slab-is-live s h then
-      mut-array-set vals (u32-to-u64 (gen-handle-idx h)) (Some val)
+    if is-live s h then
+      array/set vals (u32-to-u64 (gen-handle-idx h)) (Some val)
     else False
 
 -- | Free the slot identified by `h`, releasing its stored value (`Some val`),
 -- advancing its generation (skipping `0`), and pushing the slot onto the freelist.
 -- Returns `None` on double-free, stale generation, null handle, or out-of-bounds index.
-slab-free: forall (r: Region) a. Slab r a -> GenHandle -> [Mut r] Option a
-slab-free s h = case s of
+free: forall (r: Region) a. Slab r a -> GenHandle -> [Mut r] Option a
+free s h = case s of
   MkSlab cap free-head live-var gens nexts vals ->
-    if not (slab-is-live s h) then None
+    if not (is-live s h) then None
     else do
       let idx = gen-handle-idx h
       let idx-u64 = u32-to-u64 idx
-      old-val <- unwrap-opt-opt (mut-array-get vals idx-u64)
-      cur-gen <- unwrap-u32-or 1 (mut-array-get gens idx-u64)
-      old-head <- var-read free-head
-      _ <- mut-array-set vals idx-u64 None
-      _ <- mut-array-set gens idx-u64 (slab-next-gen cur-gen)
-      _ <- mut-array-set nexts idx-u64 old-head
-      _ <- var-write free-head idx
-      cur-live <- var-read live-var
-      _ <- var-write live-var (wrapping-sub-u32 cur-live 1)
+      old-val <- unwrap-opt-opt (array/get vals idx-u64)
+      cur-gen <- unwrap-u32-or 1 (array/get gens idx-u64)
+      old-head <- read free-head
+      _ <- array/set vals idx-u64 None
+      _ <- array/set gens idx-u64 (next-gen cur-gen)
+      _ <- array/set nexts idx-u64 old-head
+      _ <- write free-head idx
+      cur-live <- read live-var
+      _ <- write live-var (wrapping-sub-u32 cur-live 1)
       old-val

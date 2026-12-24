@@ -50,10 +50,10 @@ fn hkdf_source() -> String {
     let parameters = "(out1 :: U16) -> (label1 :: Bytes) -> (context1 :: Bytes) -> (out2 :: U16) -> (label2 :: Bytes) -> (context2 :: Bytes) -> U32";
     for (name, conclusion) in [
         ("outInjective", "eq-u16 out1 out2"),
-        ("labelInjective", "bytes-compare label1 label2 == 0"),
-        ("contextInjective", "bytes-compare context1 context2 == 0"),
+        ("labelInjective", "bytes/compare label1 label2 == 0"),
+        ("contextInjective", "bytes/compare context1 context2 == 0"),
     ] {
-        source.push_str(&format!("  {name} :: {parameters}\n  {name} out1 label1 context1 out2 label2 context2 =\n    if bytes-len label1 <= 255 && bytes-len context1 <= 255 && bytes-len label2 <= 255 && bytes-len context2 <= 255 then\n      let left = tls-hkdf-label-encode out1 label1 context1 in\n      let right = tls-hkdf-label-encode out2 label2 context2 in\n      if bytes-compare left right == 0 then if {conclusion} then 1 else 0 else 1\n    else 1\n"));
+        source.push_str(&format!("  {name} :: {parameters}\n  {name} out1 label1 context1 out2 label2 context2 =\n    if bytes/len label1 <= 255 && bytes/len context1 <= 255 && bytes/len label2 <= 255 && bytes/len context2 <= 255 then\n      let left = tls-hkdf-label-encode out1 label1 context1 in\n      let right = tls-hkdf-label-encode out2 label2 context2 in\n      if bytes/compare left right == 0 then if {conclusion} then 1 else 0 else 1\n    else 1\n"));
     }
     source
 }
@@ -77,8 +77,8 @@ fn actual_hkdf_full_encoded_contents_are_injective() {
             verify(&checked, name, true);
         }
         let discarded = source.replacen(
-            "full-label, bytes-from-u8s [b3], context]",
-            "bytes-new (bytes-len full-label), bytes-from-u8s [b3], context]", 1);
+            "full-label, bytes/from-u8s [b3], context]",
+            "bytes/new (bytes/len full-label), bytes/from-u8s [b3], context]", 1);
         assert_ne!(source, discarded);
         let changed = check_hkdf(&discarded);
         verify(&changed, "Crypto.Tls.labelInjective", false);

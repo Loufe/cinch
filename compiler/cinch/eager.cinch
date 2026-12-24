@@ -1,20 +1,22 @@
 -- Strict top-level initializers cannot re-enter themselves through another
 -- definition. Function bodies, lambdas and delayed arguments suspend a
 -- reference, just as they do in the guarded-letrec check.
+import data/hash-map as hash-map
+import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/syntax (CLambda, CPolyIntro, CPrimitive, CQualIntro, CQualifiedUse, CUse, CoreTerm, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/type/syntax (Store, add-error)
 import cinch/export-type (diagnostic-member-name)
 import text/lex/token (Span)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (find, foldl, foldr)
 import data/option (is-some)
 import algebra/semigroup
 export check-eager-values
 
 #[diverges]
-references: Bool -> CoreTerm -> List String -> List String
+references: Bool -> CoreTerm -> list/List String -> list/List String
 references immediate term rest = case term of
   CUse sp ty (GlobalSymbol symbol) role actuals -> symbol : rest
   CQualifiedUse sp ty (GlobalSymbol symbol) role actuals evidence -> symbol : rest
@@ -24,7 +26,7 @@ references immediate term rest = case term of
   CPrimitive sp ty op args | immediate && op == "thunk-delay" -> rest
   other -> foldr (references immediate) rest (term-children term)
 
-clause-references: Bool -> List CoreClause -> List String
+clause-references: Bool -> list/List CoreClause -> list/List String
 clause-references immediate clauses = case clauses of
   [] -> []
   (CoreClause sp patterns body) : more ->
@@ -33,7 +35,7 @@ clause-references immediate clauses = case clauses of
       [] -> references immediate body rest
       other -> if immediate then rest else references False body rest
 
-initializers: List CoreDefinition -> List (Span, String, List String)
+initializers: list/List CoreDefinition -> list/List (Span, String, list/List String)
 initializers definitions = case definitions of
   [] -> []
   (CoreDefinition sp owner scheme bindings givens rigids clauses) : rest ->
@@ -44,33 +46,33 @@ initializers definitions = case definitions of
 
 -- Walk the reverse graph from each initializer. Most entry points have
 -- no callers, so this avoids walking the entire program reachable from main.
-callers: HashMap String (List String) -> String -> List String
-callers graph name = case hash-map-lookup name graph of None -> []; Some parents -> parents
-add-edges: String -> List String -> HashMap String (List String) -> HashMap String (List String)
-add-edges owner edges graph = foldl (\acc name -> hash-map-insert name (owner : callers acc name) acc) graph edges
-caller-graph: List CoreDefinition -> HashMap String (List String) -> HashMap String (List String)
+callers: HashMap String (list/List String) -> String -> list/List String
+callers graph name = case hash-map/lookup name graph of None -> []; Some parents -> parents
+add-edges: String -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String)
+add-edges owner edges graph = foldl (\acc name -> hash-map/insert name (owner : callers acc name) acc) graph edges
+caller-graph: list/List CoreDefinition -> HashMap String (list/List String) -> HashMap String (list/List String)
 caller-graph definitions graph = case definitions of
   [] -> graph
   (CoreDefinition sp owner scheme bindings givens rigids clauses) : rest ->
     caller-graph rest (add-edges owner (clause-references False clauses) graph)
 #[diverges]
-ancestors: HashMap String (List String) -> List String -> HashMap String Bool -> HashMap String Bool
+ancestors: HashMap String (list/List String) -> list/List String -> HashMap String Bool -> HashMap String Bool
 ancestors graph pending seen = case pending of
   [] -> seen
-  name : rest -> case hash-map-lookup name seen of
+  name : rest -> case hash-map/lookup name seen of
     Some found -> ancestors graph rest seen
-    None -> ancestors graph (callers graph name <> rest) (hash-map-insert name True seen)
-cyclic-edge: HashMap String Bool -> List String -> Option String
-cyclic-edge seen edges = find (\name -> is-some (hash-map-lookup name seen)) edges
-check-initializers: HashMap String (List String) -> List (Span, String, List String) -> Store -> Store
+    None -> ancestors graph (callers graph name <> rest) (hash-map/insert name True seen)
+cyclic-edge: HashMap String Bool -> list/List String -> Option String
+cyclic-edge seen edges = find (\name -> is-some (hash-map/lookup name seen)) edges
+check-initializers: HashMap String (list/List String) -> list/List (Span, String, list/List String) -> Store -> Store
 check-initializers graph pending st = case pending of
   [] -> st
   (sp, owner, edges) : rest -> case callers graph owner of
     [] -> check-initializers graph rest st
-    more -> case cyclic-edge (ancestors graph more hash-map-empty) edges of
+    more -> case cyclic-edge (ancestors graph more empty) edges of
       None -> check-initializers graph rest st
       Some name -> add-error sp ("top-level value " <> diagnostic-member-name name <> " is part of an eager reference cycle; wrap its reference in a lambda or use letrec") st
-check-eager-values: List CoreDefinition -> Store -> Store
+check-eager-values: list/List CoreDefinition -> Store -> Store
 check-eager-values definitions st = case initializers definitions of
   [] -> st
-  pending -> check-initializers (caller-graph definitions hash-map-empty) pending st
+  pending -> check-initializers (caller-graph definitions empty) pending st

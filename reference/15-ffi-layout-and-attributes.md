@@ -91,11 +91,11 @@ foreign import ccall "strlen" c-strlen: I64 -> [Foreign Lib] I64
 
 main: [Foreign Lib] Int
 main =
-  let raw = string-to-bytes "note.txt"
-      n = bytes-len raw
-      path = bytes-new (n + 1)
-      _ = bytes-copy-range path raw 0 0 n
-      _ = bytes-set path n 0
+  let raw = string/to-bytes "note.txt"
+      n = bytes/len raw
+      path = bytes/new (n + 1)
+      _ = bytes/copy-range path raw 0 0 n
+      _ = bytes/set path n 0
   in if eq-i64 (c-strlen (bytes-data path)) 8 then 0 else 1
 ```
 
@@ -109,42 +109,40 @@ On macOS (`darwin`), a create, write, seek, read, and unlink round trip uses `pr
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/bytes
-import data/nat
-import data/result
-import data/string
-import prim/sys/darwin
+import data/bytes as bytes
+import data/string as string
+import prim/sys/darwin as darwin
 
 main: [IO r] Int
-main = case sys-create "doc-fs-probe.txt" of
+main = case darwin/create "doc-fs-probe.txt" of
   Err _ -> 1
-  Ok fd -> case sys-write fd (string-to-bytes "hello") 0 5 of
+  Ok fd -> case darwin/write fd (string/to-bytes "hello") 0 5 of
     Err _ -> 2
     Ok n -> case n == 5 of
       False -> 3
-      True -> case sys-close fd of
+      True -> case darwin/close fd of
         Err _ -> 4
-        Ok _ -> case sys-open-read "doc-fs-probe.txt" of
+        Ok _ -> case darwin/open-read "doc-fs-probe.txt" of
           Err _ -> 5
-          Ok rd -> case sys-lseek rd 0 sys-seek-end of
+          Ok rd -> case darwin/lseek rd 0 darwin/seek-end of
             Err _ -> 6
             Ok size -> case size == 5 of
               False -> 7
-              True -> case sys-lseek rd 0 sys-seek-set of
+              True -> case darwin/lseek rd 0 darwin/seek-set of
                 Err _ -> 8
                 Ok _ ->
-                  let buf = bytes-new 5
-                  in case sys-read rd buf 0 5 of
+                  let buf = bytes/new 5
+                  in case darwin/read rd buf 0 5 of
                     Err _ -> 9
                     Ok got -> case got == 5 of
                       False -> 10
-                      True -> case sys-close rd of
+                      True -> case darwin/close rd of
                         Err _ -> 11
-                        Ok _ -> case string-from-bytes buf of
+                        Ok _ -> case string/from-bytes buf of
                           None -> 12
                           Some text -> case text == "hello" of
                             False -> 13
-                            True -> case sys-unlink "doc-fs-probe.txt" of
+                            True -> case darwin/unlink "doc-fs-probe.txt" of
                               Err _ -> 14
                               Ok _ -> 0
 ```

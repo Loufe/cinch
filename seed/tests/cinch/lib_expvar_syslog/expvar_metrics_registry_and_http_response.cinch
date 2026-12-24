@@ -1,17 +1,24 @@
 -- | Runtime tests for Effect.Expvar.
+import effect/expvar as expvar
+import text/json as text-json
 import data/bool
 import data/bytes
-import data/int
+import data/int hiding (sub)
 import data/json
 import data/list
 import data/machine
-import data/option
-import data/result
-import data/string
-import effect/expvar
-import text/http (resp-status, resp-header, resp-body, http-render-response, http-parse-response)
-import text/json (parse-json, json-eq)
-import text/parse (ParseOutcome, Parsed, Failed)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/expvar (
+  AlreadyPublished, error-message, new-int, int-value, int-add, int-set, float-value, float-add,
+  float-set, new-string, string-value, string-set, new-map, map-get, map-set, map-add, map-add-float,
+  map-delete, map-init, map-len, map-entries, VarInt, VarString, VarMap, var-string, registry-new,
+  publish, publish-int, publish-float, publish-string, publish-map, publish-func, snapshot-json,
+  snapshot-string, http-response, entries)
+import text/http (resp-status, resp-header, resp-body, render-response, parse-response)
+import text/json (parse-json)
+import text/parse (Outcome, Parsed, Failed)
 
 -- | Extract keys from a list of (String, a) pairs.
 pair-keys: forall a. List (String, a) -> List String
@@ -30,83 +37,83 @@ str-list-eq xs ys = case xs of
 -- | Run all Expvar assertions within one mutable region.
 run-expvar: forall (r: Region). [Mut r] Int
 run-expvar =
-  let reg = expvar-registry-new () in
-  let reg2 = expvar-registry-new () in
-  case expvar-publish-int reg "zeta" of
+  let reg = registry-new () in
+  let reg2 = registry-new () in
+  case publish-int reg "zeta" of
     Err _ -> 1
     Ok iv ->
-      let u1 = expvar-int-add iv 10 in
-      let u2 = expvar-int-add iv (wrapping-neg-i64 3) in
-      let ok-int = eq-i64 (expvar-int-value iv) 7 in
-      let u3 = expvar-int-set iv 42 in
-      let ok-int2 = eq-i64 (expvar-int-value iv) 42 in
-      let ok-dup = (case expvar-publish reg "zeta" (VarInt (expvar-new-int 99)) of
-        Err ExpvarAlreadyPublished -> not (expvar-error-message ExpvarAlreadyPublished == "")
+      let u1 = int-add iv 10 in
+      let u2 = int-add iv (wrapping-neg-i64 3) in
+      let ok-int = eq-i64 (int-value iv) 7 in
+      let u3 = int-set iv 42 in
+      let ok-int2 = eq-i64 (int-value iv) 42 in
+      let ok-dup = (case publish reg "zeta" (VarInt (new-int 99)) of
+        Err AlreadyPublished -> not (error-message AlreadyPublished == "")
         _ -> False) in
-      let ok-dup2 = (case expvar-publish-int reg "zeta" of
-        Err ExpvarAlreadyPublished -> True
+      let ok-dup2 = (case publish-int reg "zeta" of
+        Err AlreadyPublished -> True
         _ -> False) in
-      let ok-iso = (case expvar-get reg2 "zeta" of None -> True; Some _ -> False) in
-      case expvar-publish-float reg "alpha" of
+      let ok-iso = (case expvar/get reg2 "zeta" of None -> True; Some _ -> False) in
+      case publish-float reg "alpha" of
         Err _ -> 2
         Ok fv ->
-          let uf1 = expvar-float-set fv (div-f64 3 2) in
-          let uf2 = expvar-float-add fv (i64-to-f64 2) in
-          let ok-flt = feq-f64 (expvar-float-value fv) (div-f64 7 2) in
-          case expvar-publish-string reg "middle" of
+          let uf1 = float-set fv (div-f64 3 2) in
+          let uf2 = float-add fv (i64-to-f64 2) in
+          let ok-flt = feq-f64 (float-value fv) (div-f64 7 2) in
+          case publish-string reg "middle" of
             Err _ -> 3
             Ok sv ->
-              let us1 = expvar-string-set sv "hello \"world\"" in
-              let ok-str = expvar-string-value sv == "hello \"world\"" in
-              case expvar-publish-map reg "beta" of
+              let us1 = string-set sv "hello \"world\"" in
+              let ok-str = string-value sv == "hello \"world\"" in
+              case publish-map reg "beta" of
                 Err _ -> 4
                 Ok mv ->
-                  let um1 = expvar-map-add mv "hits" 5 in
-                  let um2 = expvar-map-add mv "hits" 7 in
-                  let um3 = expvar-map-add-float mv "avg" (div-f64 5 2) in
-                  let um4 = expvar-map-add-float mv "avg" (div-f64 3 2) in
-                  let um5 = expvar-map-set mv "mode" (VarString (expvar-new-string "prod")) in
-                  let um6 = expvar-map-add mv "mode" 99 in
-                  let um7 = expvar-map-add-float mv "hits" (i64-to-f64 1) in
-                  let sub = expvar-new-map () in
-                  let usub = expvar-map-add sub "k" 3 in
-                  let um8 = expvar-map-set mv "nested" (VarMap sub) in
-                  let um9 = expvar-map-set mv "temp" (VarInt (expvar-new-int 1)) in
-                  let um10 = expvar-map-delete mv "temp" in
-                  let ok-map-len = expvar-map-len mv == 4 in
-                  let ok-map-keys = str-list-eq (pair-keys (expvar-map-entries mv)) ["avg", "hits", "mode", "nested"] in
-                  let ok-map-get = (case expvar-map-get mv "hits" of
-                    Some (VarInt h) -> eq-i64 (expvar-int-value h) 12
+                  let um1 = map-add mv "hits" 5 in
+                  let um2 = map-add mv "hits" 7 in
+                  let um3 = map-add-float mv "avg" (div-f64 5 2) in
+                  let um4 = map-add-float mv "avg" (div-f64 3 2) in
+                  let um5 = map-set mv "mode" (VarString (new-string "prod")) in
+                  let um6 = map-add mv "mode" 99 in
+                  let um7 = map-add-float mv "hits" (i64-to-f64 1) in
+                  let sub = new-map () in
+                  let usub = map-add sub "k" 3 in
+                  let um8 = map-set mv "nested" (VarMap sub) in
+                  let um9 = map-set mv "temp" (VarInt (new-int 1)) in
+                  let um10 = map-delete mv "temp" in
+                  let ok-map-len = map-len mv == 4 in
+                  let ok-map-keys = str-list-eq (pair-keys (map-entries mv)) ["avg", "hits", "mode", "nested"] in
+                  let ok-map-get = (case map-get mv "hits" of
+                    Some (VarInt h) -> eq-i64 (int-value h) 12
                     _ -> False) in
-                  let tmp-map = expvar-new-map () in
-                  let utm = expvar-map-add tmp-map "x" 1 in
-                  let tmp-map2 = expvar-map-init tmp-map in
-                  let ok-init = expvar-map-len tmp-map2 == 0 in
-                  case expvar-publish-func reg "dynamic" (\_ -> JNum (int-from-i64 (wrapping-mul-i64 (expvar-int-value iv) 2))) of
+                  let tmp-map = new-map () in
+                  let utm = map-add tmp-map "x" 1 in
+                  let tmp-map2 = map-init tmp-map in
+                  let ok-init = map-len tmp-map2 == 0 in
+                  case publish-func reg "dynamic" (\_ -> JNum (from-i64 (wrapping-mul-i64 (int-value iv) 2))) of
                     Err _ -> 5
                     Ok _ ->
-                      let ok-entries = str-list-eq (pair-keys (expvar-entries reg)) ["alpha", "beta", "dynamic", "middle", "zeta"] in
-                      let snap1 = expvar-snapshot-string reg in
+                      let ok-entries = str-list-eq (pair-keys (entries reg)) ["alpha", "beta", "dynamic", "middle", "zeta"] in
+                      let snap1 = snapshot-string reg in
                       let want1 = "{\"alpha\":3.5e0,\"beta\":{\"avg\":4e0,\"hits\":12,\"mode\":\"prod\",\"nested\":{\"k\":3}},\"dynamic\":84,\"middle\":\"hello \\\"world\\\"\",\"zeta\":42}" in
                       let ok-snap1 = snap1 == want1 in
-                      let u4 = expvar-int-add iv 8 in
-                      let snap2 = expvar-snapshot-string reg in
+                      let u4 = int-add iv 8 in
+                      let snap2 = snapshot-string reg in
                       let want2 = "{\"alpha\":3.5e0,\"beta\":{\"avg\":4e0,\"hits\":12,\"mode\":\"prod\",\"nested\":{\"k\":3}},\"dynamic\":100,\"middle\":\"hello \\\"world\\\"\",\"zeta\":50}" in
                       let ok-dyn = snap2 == want2 in
-                      let resp = expvar-http-response reg in
+                      let resp = http-response reg in
                       let ok-http = (resp-status resp == 200
                         && (case resp-header resp "Content-Type" of Some ct -> ct == "application/json; charset=utf-8"; None -> False)
-                        && (case string-from-bytes (resp-body resp) of Some b -> b == snap2; None -> False)) in
-                      let wire = http-render-response resp in
-                      let ok-wire = (case http-parse-response wire of
+                        && (case from-bytes (resp-body resp) of Some b -> b == snap2; None -> False)) in
+                      let wire = render-response resp in
+                      let ok-wire = (case parse-response wire of
                         Ok (parsed-resp, _) ->
                           resp-status parsed-resp == 200
                           && (case parse-json "vars.json" (resp-body parsed-resp) of
-                            Parsed j _ -> json-eq j (expvar-snapshot-json reg)
+                            Parsed j _ -> text-json/eq j (snapshot-json reg)
                             Failed _ -> False)
                         Err _ -> False) in
-                      let ok-get-func = (case expvar-get reg "dynamic" of
-                        Some dv -> expvar-var-string dv == "100"
+                      let ok-get-func = (case expvar/get reg "dynamic" of
+                        Some dv -> var-string dv == "100"
                         None -> False) in
                       if not ok-int then 10
                       else if not ok-int2 then 11

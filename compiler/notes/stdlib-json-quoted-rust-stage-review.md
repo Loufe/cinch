@@ -2,7 +2,7 @@
 
 A nonaddressable method fallback with an incompatible quoted-field option now refuses before the callback runs. The partial output retains the member name while its semantic offset counts the upcoming delimiter. Records, sequences and maps carry owned written/logical context on failure; valid encoding retains its reversed-fragment traversal. Formatting the error prefix uses the existing lexer/formatter rather than accepting it as a complete document. No new production LLVM, runtime intrinsic or unchecked byte store was introduced.
 
-`JsonEncoded` and `json-marshal-attempt` expose partial output and the original diagnostic. Mutable exports are independent copies. Existing Result-returning complete/compact entry points unwrap internal transport and preserve directly inspectable error families; the normal successful marshal path adds no output copy.
+`codec/Encoded` and `codec/marshal-attempt` expose partial output and the original diagnostic. Mutable exports are independent copies. Existing Result-returning complete/compact entry points unwrap internal transport and preserve directly inspectable error families; the normal successful marshal path adds no output copy.
 
 `tooling/record_json_quoted_stage.py` verifies all1152 independent quoted rows, the exact original retained refusal and4 owner/error-family groups on frozen855/c4 only. Ten32M-normal/256M-poison processes use8M stacks, empty stdout and zero live/leaks. All source, fixture, seed/runtime, successful LLVM/ELF and recovery-member identities are checked. Canonical docs822: current Value345/Codec358, unchanged Dynamic73/Binary32 25/Legacy21; zero diagnostics/orphans/legacy docs/foreign-language doc references. Functional compile durations are not performance evidence.
 

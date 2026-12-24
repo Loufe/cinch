@@ -4,13 +4,15 @@
 --   - `nlinarith`: sound nonlinear consequence generation (products + squares)
 --   - `norm_num`: exact ground arithmetic & propositional constant evaluation
 
+import data/list as list
+import data/bool as bool
 import algebra/semigroup
 import cinch/index
 import cinch/type/syntax (KType, UCompare, UCon, UIndex, UIndexForget, UIndexMath, UIndexPromote, UPropAnd, UPropExists, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonZero, UPropNot, UPropOr, UType, type-text)
 import data/list (elem, lookup, map)
 import data/option (Option, Some, None, is-some)
 import data/ordering (Ordering, LT, EQ, GT)
-import data/string (string-compare)
+import data/string (compare)
 
 export ring-proves, ring-normalize-prop, positivity-proves, nlinarith-augment, norm-num-eval, FalsifyOutcome, FalsifyCounterexample, FalsifyNoCounterexample, FalsifyUnsupported, falsify-prop, falsify-diagnostic-suffix
 
@@ -18,8 +20,8 @@ export ring-proves, ring-normalize-prop, positivity-proves, nlinarith-augment, n
 -- A polynomial is a sorted list of `(monomial, coefficient)` pairs (`coeff /= 0`),
 -- paired with an association list mapping `atom-key -> UType`.
 data Poly = {
-  poly-terms: List (List (String, Nat), Int),
-  poly-atoms: List (String, UType),
+  poly-terms: list/List (list/List (String, Nat), Int),
+  poly-atoms: list/List (String, UType),
 
 }
 poly-zero: Poly
@@ -33,22 +35,22 @@ poly-atom t =
   let k = type-text t in
   Poly [([(k, 1)], 1)] [(k, t)]
 
-merge-atoms: List (String, UType) -> List (String, UType) -> List (String, UType)
+merge-atoms: list/List (String, UType) -> list/List (String, UType) -> list/List (String, UType)
 merge-atoms xs ys = case xs of
   [] -> ys
   (k, v) : rest ->
     if has-atom-key k ys then merge-atoms rest ys
     else (k, v) : merge-atoms rest ys
 
-has-atom-key: String -> List (String, UType) -> Bool
+has-atom-key: String -> list/List (String, UType) -> Bool
 has-atom-key k xs = is-some (lookup k xs)
 
 str-ord: String -> String -> Ordering
 str-ord a b =
-  let c = string-compare a b in
+  let c = compare a b in
   if c < 0 then LT else if c > 0 then GT else EQ
 
-cmp-mono: List (String, Nat) -> List (String, Nat) -> Ordering
+cmp-mono: list/List (String, Nat) -> list/List (String, Nat) -> Ordering
 cmp-mono a b = case (a, b) of
   ([], []) -> EQ
   ([], _ : _) -> LT
@@ -58,7 +60,7 @@ cmp-mono a b = case (a, b) of
       EQ -> if e1 < e2 then LT else if e1 > e2 then GT else cmp-mono r1 r2
       ord -> ord
 
-mul-mono: List (String, Nat) -> List (String, Nat) -> List (String, Nat)
+mul-mono: list/List (String, Nat) -> list/List (String, Nat) -> list/List (String, Nat)
 mul-mono a b = case (a, b) of
   ([], ys) -> ys
   (xs, []) -> xs
@@ -68,12 +70,12 @@ mul-mono a b = case (a, b) of
       LT -> (k1, e1) : mul-mono r1 b
       GT -> (k2, e2) : mul-mono a r2
 
-mono-degree: List (String, Nat) -> Nat
+mono-degree: list/List (String, Nat) -> Nat
 mono-degree m = case m of
   [] -> 0
   (_, e) : rest -> e + mono-degree rest
 
-insert-term: List (String, Nat) -> Int -> List (List (String, Nat), Int) -> List (List (String, Nat), Int)
+insert-term: list/List (String, Nat) -> Int -> list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int)
 insert-term m c ts =
   if c == 0 then ts
   else case ts of
@@ -84,12 +86,12 @@ insert-term m c ts =
         LT -> (m, c) : (m2, c2) : rest
         GT -> (m2, c2) : insert-term m c rest
 
-add-terms: List (List (String, Nat), Int) -> List (List (String, Nat), Int) -> List (List (String, Nat), Int)
+add-terms: list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int)
 add-terms xs ys = case xs of
   [] -> ys
   (m, c) : rest -> add-terms rest (insert-term m c ys)
 
-neg-terms: List (List (String, Nat), Int) -> List (List (String, Nat), Int)
+neg-terms: list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int)
 neg-terms xs = map (\(m, c) -> (m, 0 - c)) xs
 
 poly-add: Poly -> Poly -> Poly
@@ -98,7 +100,7 @@ poly-add a b = Poly (add-terms a.poly-terms b.poly-terms) (merge-atoms a.poly-at
 poly-sub: Poly -> Poly -> Poly
 poly-sub a b = Poly (add-terms a.poly-terms (neg-terms b.poly-terms)) (merge-atoms a.poly-atoms b.poly-atoms)
 
-mul-term-by-list: List (String, Nat) -> Int -> List (List (String, Nat), Int) -> List (List (String, Nat), Int) -> List (List (String, Nat), Int)
+mul-term-by-list: list/List (String, Nat) -> Int -> list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int)
 mul-term-by-list m1 c1 ys acc = case ys of
   [] -> acc
   (m2, c2) : rest ->
@@ -106,7 +108,7 @@ mul-term-by-list m1 c1 ys acc = case ys of
     if mono-degree m > 8 then mul-term-by-list m1 c1 rest acc
     else mul-term-by-list m1 c1 rest (insert-term m (c1 * c2) acc)
 
-mul-terms: List (List (String, Nat), Int) -> List (List (String, Nat), Int) -> List (List (String, Nat), Int) -> List (List (String, Nat), Int)
+mul-terms: list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int)
 mul-terms xs ys acc = case xs of
   [] -> acc
   (m1, c1) : rest -> mul-terms rest ys (mul-term-by-list m1 c1 ys acc)
@@ -145,14 +147,14 @@ repeat-mul atom e acc =
     let next = case acc of None -> Some atom; Some prev -> Some (UIndexMath "*" prev atom) in
     repeat-mul atom (e - 1) next
 
-mono-to-utype: List (String, Nat) -> List (String, UType) -> Option UType -> Option UType
+mono-to-utype: list/List (String, Nat) -> list/List (String, UType) -> Option UType -> Option UType
 mono-to-utype m atoms acc = case m of
   [] -> acc
   (k, e) : rest ->
     let atom = case lookup k atoms of Some v -> v; None -> UCon k KType in
     mono-to-utype rest atoms (repeat-mul atom e acc)
 
-term-to-utype: List (String, Nat) -> Int -> List (String, UType) -> UType
+term-to-utype: list/List (String, Nat) -> Int -> list/List (String, UType) -> UType
 term-to-utype m c atoms = case mono-to-utype m atoms None of
   None -> int-utype c
   Some mt ->
@@ -160,7 +162,7 @@ term-to-utype m c atoms = case mono-to-utype m atoms None of
     else if c == 0 - 1 then UIndexMath "-" (int-utype 0) mt
     else UIndexMath "*" (int-utype c) mt
 
-poly-terms-to-utype: List (List (String, Nat), Int) -> List (String, UType) -> Option UType -> UType
+poly-terms-to-utype: list/List (list/List (String, Nat), Int) -> list/List (String, UType) -> Option UType -> UType
 poly-terms-to-utype ts atoms acc = case ts of
   [] -> case acc of None -> int-utype 0; Some t -> t
   (m, c) : rest ->
@@ -210,12 +212,12 @@ ring-normalize-prop p = case p of
 is-even-nat: Nat -> Bool
 is-even-nat n = if n == 0 then True else if n == 1 then False else is-even-nat (n - 2)
 
-mono-nonneg: List (String, Nat) -> List String -> Bool
+mono-nonneg: list/List (String, Nat) -> list/List String -> Bool
 mono-nonneg m nat-keys = case m of
   [] -> True
   (k, e) : rest -> (is-even-nat e || elem k nat-keys) && mono-nonneg rest nat-keys
 
-terms-all-nonneg: List (List (String, Nat), Int) -> List String -> Bool -> Option Bool
+terms-all-nonneg: list/List (list/List (String, Nat), Int) -> list/List String -> Bool -> Option Bool
 terms-all-nonneg ts nat-keys has-pos = case ts of
   [] -> Some has-pos
   (m, c) : rest ->
@@ -226,23 +228,23 @@ terms-all-nonneg ts nat-keys has-pos = case ts of
         if mono-nonneg m nat-keys then terms-all-nonneg rest nat-keys has-pos
         else None
 
-lookup-mono-coeff: List (String, Nat) -> List (List (String, Nat), Int) -> Int
+lookup-mono-coeff: list/List (String, Nat) -> list/List (list/List (String, Nat), Int) -> Int
 lookup-mono-coeff m ts = case ts of
   [] -> 0
   (m2, c) : rest -> case cmp-mono m m2 of EQ -> c; _ -> lookup-mono-coeff m rest
 
-remove-mono: List (String, Nat) -> List (List (String, Nat), Int) -> List (List (String, Nat), Int)
+remove-mono: list/List (String, Nat) -> list/List (list/List (String, Nat), Int) -> list/List (list/List (String, Nat), Int)
 remove-mono m ts = case ts of
   [] -> []
   (m2, c) : rest -> case cmp-mono m m2 of EQ -> rest; _ -> (m2, c) : remove-mono m rest
 
-find-neg-cross: List (List (String, Nat), Int) -> Option (String, String, Int)
+find-neg-cross: list/List (list/List (String, Nat), Int) -> Option (String, String, Int)
 find-neg-cross ts = case ts of
   [] -> None
   ([(x, 1), (y, 1)], c) : rest | c < 0 -> Some (x, y, c)
   _ : rest -> find-neg-cross rest
 
-strip-squares: List (List (String, Nat), Int) -> Nat -> Option (List (List (String, Nat), Int))
+strip-squares: list/List (list/List (String, Nat), Int) -> Nat -> Option (list/List (list/List (String, Nat), Int))
 strip-squares ts fuel =
   if fuel == 0 then Some ts
   else case find-neg-cross ts of
@@ -257,7 +259,7 @@ strip-squares ts fuel =
         strip-squares ts1 (fuel - 1)
       else None
 
-poly-nonneg: Poly -> List String -> Option Bool
+poly-nonneg: Poly -> list/List String -> Option Bool
 poly-nonneg p nat-keys = case terms-all-nonneg p.poly-terms nat-keys False of
   Some strict -> Some strict
   None -> case strip-squares p.poly-terms 8 of
@@ -269,7 +271,7 @@ is-zero-utype t = case eval-const-utype t of
   Some 0 -> True
   other -> False
 
-hyp-sign-of: String -> List UType -> Option Bool
+hyp-sign-of: String -> list/List UType -> Option Bool
 hyp-sign-of needle hs = case hs of
   [] -> None
   h : rest -> case h of
@@ -279,11 +281,11 @@ hyp-sign-of needle hs = case hs of
     UCompare "<" a b | is-zero-utype a && type-text b == needle -> Some True
     other -> hyp-sign-of needle rest
 
-expr-sign: List UType -> UType -> List String -> Option Bool
+expr-sign: list/List UType -> UType -> list/List String -> Option Bool
 expr-sign hyps t nat-keys = expr-sign-b 4096 hyps t nat-keys
 
 #[decreases(fuel)]
-expr-sign-b: Nat -> List UType -> UType -> List String -> Option Bool
+expr-sign-b: Nat -> list/List UType -> UType -> list/List String -> Option Bool
 expr-sign-b fuel hyps t nat-keys =
   if fuel == 0 then None
   else case eval-const-utype t of
@@ -306,7 +308,7 @@ expr-sign-b fuel hyps t nat-keys =
         other ->
           if elem (type-text t) nat-keys then Some False else None
 
-positivity-proves: List UType -> UType -> List String -> Bool
+positivity-proves: list/List UType -> UType -> list/List String -> Bool
 positivity-proves hyps goal nat-keys = case goal of
   UPropAnd a b -> positivity-proves hyps a nat-keys && positivity-proves hyps b nat-keys
   UCompare op a b | op == ">=" || op == "<=" || op == ">" || op == "<" ->
@@ -314,11 +316,11 @@ positivity-proves hyps goal nat-keys = case goal of
     let structural-ok =
           if (op == "<=" || op == "<") && is-zero-utype a then
             case expr-sign hyps b nat-keys of
-              Some is-pos -> (not strict) || is-pos
+              Some is-pos -> (bool/not strict) || is-pos
               None -> False
           else if (op == ">=" || op == ">") && is-zero-utype b then
             case expr-sign hyps a nat-keys of
-              Some is-pos -> (not strict) || is-pos
+              Some is-pos -> (bool/not strict) || is-pos
               None -> False
           else False in
     if structural-ok then True
@@ -326,12 +328,12 @@ positivity-proves hyps goal nat-keys = case goal of
       let diff = if op == ">=" || op == ">" then poly-sub (poly-of-utype a) (poly-of-utype b)
                  else poly-sub (poly-of-utype b) (poly-of-utype a) in
       case poly-nonneg diff nat-keys of
-        Some is-pos -> (not strict) || is-pos
+        Some is-pos -> (bool/not strict) || is-pos
         None -> False
   other -> False
 
 -- Collect nonnegative polynomials from hypotheses for `nlinarith`.
-collect-nonneg-polys: List UType -> List Poly -> List Poly
+collect-nonneg-polys: list/List UType -> list/List Poly -> list/List Poly
 collect-nonneg-polys hyps acc = case hyps of
   [] -> acc
   h : rest ->
@@ -345,12 +347,12 @@ collect-nonneg-polys hyps acc = case hyps of
           other -> acc in
     collect-nonneg-polys rest next
 
-poly-pair-products: List Poly -> List Poly -> List UType -> List UType
+poly-pair-products: list/List Poly -> list/List Poly -> list/List UType -> list/List UType
 poly-pair-products xs ys acc = case xs of
   [] -> acc
   p : rest -> poly-pair-products rest ys (poly-one-products p ys acc)
 
-poly-one-products: Poly -> List Poly -> List UType -> List UType
+poly-one-products: Poly -> list/List Poly -> list/List UType -> list/List UType
 poly-one-products p ys acc = case ys of
   [] -> acc
   q : rest ->
@@ -358,7 +360,7 @@ poly-one-products p ys acc = case ys of
         next = if poly-is-zero prod then acc else (UCompare ">=" (poly-to-utype prod) (int-utype 0)) : acc
     in poly-one-products p rest next
 
-nlinarith-augment: List UType -> UType -> (List UType, UType)
+nlinarith-augment: list/List UType -> UType -> (list/List UType, UType)
 nlinarith-augment hyps goal =
   let norm-hyps = map-ring-norm hyps
       norm-goal = ring-normalize-prop goal
@@ -366,7 +368,7 @@ nlinarith-augment hyps goal =
       prods = poly-pair-products nonnegs nonnegs []
   in (prods <> norm-hyps, norm-goal)
 
-map-ring-norm: List UType -> List UType
+map-ring-norm: list/List UType -> list/List UType
 map-ring-norm xs = map ring-normalize-prop xs
 
 -- `norm_num`: exact ground arithmetic & propositional constant evaluation.
@@ -414,7 +416,7 @@ norm-num-eval p = case p of
       UPropLit holds
     _ -> p
   UPropNot q -> case norm-num-eval q of
-    UPropLit b -> UPropLit (not b)
+    UPropLit b -> UPropLit (bool/not b)
     other -> UPropNot other
   UPropAnd a b -> case (norm-num-eval a, norm-num-eval b) of
     (UPropLit False, _) -> UPropLit False
@@ -449,7 +451,7 @@ data FalsifyOutcome
   | FalsifyNoCounterexample: Nat -> FalsifyOutcome
   | FalsifyUnsupported: FalsifyOutcome
 
-add-unique-var: (String, Bool) -> List (String, Bool) -> List (String, Bool)
+add-unique-var: (String, Bool) -> list/List (String, Bool) -> list/List (String, Bool)
 add-unique-var item xs = case item of
   (name, is-nat) -> case xs of
     [] -> [item]
@@ -460,15 +462,15 @@ utype-is-nat-carrier ty = case ty of
   UCon name _ -> name == "Nat"
   _ -> False
 
-collect-eval-vars-index: UType -> IndexTerm -> List (String, Bool) -> Option (List (String, Bool))
+collect-eval-vars-index: UType -> IndexTerm -> list/List (String, Bool) -> Option (list/List (String, Bool))
 collect-eval-vars-index carrier t acc = case t of
   IInteger _ -> Some acc
   IRigid _ name _ ->
     let next = add-unique-var (name, utype-is-nat-carrier carrier) acc in
-    if list-length next <= 4 then Some next else None
+    if length-nat next <= 4 then Some next else None
   IBound _ name ->
     let next = add-unique-var (name, utype-is-nat-carrier carrier) acc in
-    if list-length next <= 4 then Some next else None
+    if length-nat next <= 4 then Some next else None
   IAdd a b -> case collect-eval-vars-index carrier a acc of
     Some a1 -> collect-eval-vars-index carrier b a1
     None -> None
@@ -480,7 +482,7 @@ collect-eval-vars-index carrier t acc = case t of
     None -> None
   other -> None
 
-collect-eval-vars-utype: UType -> List (String, Bool) -> Option (List (String, Bool))
+collect-eval-vars-utype: UType -> list/List (String, Bool) -> Option (list/List (String, Bool))
 collect-eval-vars-utype t acc = case t of
   UIndex carrier term -> collect-eval-vars-index carrier term acc
   UIndexPromote inner -> collect-eval-vars-utype inner acc
@@ -493,7 +495,7 @@ collect-eval-vars-utype t acc = case t of
     else None
   other -> None
 
-collect-eval-vars-prop: UType -> List (String, Bool) -> Option (List (String, Bool))
+collect-eval-vars-prop: UType -> list/List (String, Bool) -> Option (list/List (String, Bool))
 collect-eval-vars-prop p acc = case p of
   UPropLit _ -> Some acc
   UCompare op a b ->
@@ -518,7 +520,7 @@ collect-eval-vars-prop p acc = case p of
     None -> None
   other -> None
 
-eval-index-env: IndexTerm -> List (String, Int) -> Option Int
+eval-index-env: IndexTerm -> list/List (String, Int) -> Option Int
 eval-index-env t env = case t of
   IInteger n -> Some n
   IRigid _ name _ -> lookup name env
@@ -534,7 +536,7 @@ eval-index-env t env = case t of
     _ -> None
   other -> None
 
-eval-utype-env: UType -> List (String, Int) -> Option Int
+eval-utype-env: UType -> list/List (String, Int) -> Option Int
 eval-utype-env t env = case t of
   UIndex _ term -> eval-index-env term env
   UIndexPromote inner -> eval-utype-env inner env
@@ -548,7 +550,7 @@ eval-utype-env t env = case t of
     _ -> None
   other -> None
 
-eval-prop-env: UType -> List (String, Int) -> Option Bool
+eval-prop-env: UType -> list/List (String, Int) -> Option Bool
 eval-prop-env p env = case p of
   UPropLit b -> Some b
   UCompare op a b -> case (eval-utype-env a env, eval-utype-env b env) of
@@ -565,7 +567,7 @@ eval-prop-env p env = case p of
     Some x -> Some (x /= 0)
     None -> None
   UPropNot q -> case eval-prop-env q env of
-    Some b -> Some (not b)
+    Some b -> Some (bool/not b)
     None -> None
   UPropAnd a b -> case (eval-prop-env a env, eval-prop-env b env) of
     (Some x, Some y) -> Some (x && y)
@@ -574,34 +576,34 @@ eval-prop-env p env = case p of
     (Some x, Some y) -> Some (x || y)
     _ -> None
   UPropImplies a b -> case (eval-prop-env a env, eval-prop-env b env) of
-    (Some x, Some y) -> Some ((not x) || y)
+    (Some x, Some y) -> Some ((bool/not x) || y)
     _ -> None
   UPropIff a b -> case (eval-prop-env a env, eval-prop-env b env) of
     (Some x, Some y) -> Some (x == y)
     _ -> None
   other -> None
 
-hyps-hold-env: List UType -> List (String, Int) -> Bool
+hyps-hold-env: list/List UType -> list/List (String, Int) -> Bool
 hyps-hold-env hyps env = case hyps of
   [] -> True
   h : rest -> case eval-prop-env h env of
     Some True -> hyps-hold-env rest env
     _ -> False
 
-format-eval-env: List (String, Int) -> String
+format-eval-env: list/List (String, Int) -> String
 format-eval-env env = case env of
   [] -> "ground formula evaluates to false"
-  [(k, v)] -> string-concat-all [k, " = ", int-to-string v]
-  (k, v) : rest -> string-concat-all [k, " = ", int-to-string v, ", ", format-eval-env rest]
+  [(k, v)] -> concat-all [k, " = ", int-to-string v]
+  (k, v) : rest -> concat-all [k, " = ", int-to-string v, ", ", format-eval-env rest]
 
-filter-eval-hyps: List UType -> List (String, Bool) -> List UType -> (List (String, Bool), List UType)
+filter-eval-hyps: list/List UType -> list/List (String, Bool) -> list/List UType -> (list/List (String, Bool), list/List UType)
 filter-eval-hyps hyps vars kept = case hyps of
   [] -> (vars, kept)
   h : rest -> case collect-eval-vars-prop h vars of
     Some next-vars -> filter-eval-hyps rest next-vars (h : kept)
     None -> filter-eval-hyps rest vars kept
 
-falsify-search: List (String, Bool) -> Bool -> List (String, Int) -> List UType -> UType -> Nat -> (Option String, Nat)
+falsify-search: list/List (String, Bool) -> Bool -> list/List (String, Int) -> list/List UType -> UType -> Nat -> (Option String, Nat)
 falsify-search remaining wider env hyps goal samples = case remaining of
   [] ->
     if hyps-hold-env hyps env then
@@ -615,7 +617,7 @@ falsify-search remaining wider env hyps goal samples = case remaining of
               else (if wider then [0, 1, -1, 2, -2, 3, -3] else [0, 1, -1, 2, -2]) in
     falsify-try-domain name dom rest wider env hyps goal samples
 
-falsify-try-domain: String -> List Int -> List (String, Bool) -> Bool -> List (String, Int) -> List UType -> UType -> Nat -> (Option String, Nat)
+falsify-try-domain: String -> list/List Int -> list/List (String, Bool) -> Bool -> list/List (String, Int) -> list/List UType -> UType -> Nat -> (Option String, Nat)
 falsify-try-domain name dom rest wider env hyps goal samples = case dom of
   [] -> (None, samples)
   v : more ->
@@ -623,7 +625,7 @@ falsify-try-domain name dom rest wider env hyps goal samples = case dom of
       (Some cex, s1) -> (Some cex, s1)
       (None, s1) -> falsify-try-domain name more rest wider env hyps goal s1
 
-falsify-prop: List UType -> UType -> Bool -> FalsifyOutcome
+falsify-prop: list/List UType -> UType -> Bool -> FalsifyOutcome
 falsify-prop hyps goal wider =
   case collect-eval-vars-prop goal [] of
     None -> FalsifyUnsupported
@@ -633,9 +635,9 @@ falsify-prop hyps goal wider =
         (Some cex, _) -> FalsifyCounterexample cex
         (None, samples) -> if samples > 0 then FalsifyNoCounterexample samples else FalsifyUnsupported
 
-falsify-diagnostic-suffix: List UType -> UType -> String
+falsify-diagnostic-suffix: list/List UType -> UType -> String
 falsify-diagnostic-suffix hyps goal = case falsify-prop hyps goal False of
-  FalsifyCounterexample assign -> string-concat-all ["; counterexample: ", assign, " falsifies the goal"]
+  FalsifyCounterexample assign -> concat-all ["; counterexample: ", assign, " falsifies the goal"]
   FalsifyNoCounterexample samples ->
-    string-concat-all ["; no small counterexample found in ", int-to-string (nat-to-int samples), " samples (consider `by ring`, `by nlinarith`, `by positivity`, or `by simp`)"]
+    concat-all ["; no small counterexample found in ", int-to-string (to-int samples), " samples (consider `by ring`, `by nlinarith`, `by positivity`, or `by simp`)"]
   FalsifyUnsupported -> ""

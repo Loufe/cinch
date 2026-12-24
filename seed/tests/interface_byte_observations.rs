@@ -27,7 +27,7 @@ fn private_observations_close_over_the_kernel_and_actual_buffer_identity() {
     let measure=&ordinary.measures[0];
     assert_eq!(measure.identity,"A.bytes-len");
     assert_eq!(measure.resolved.scheme,"(Nat -> Nat)");
-    assert!(a.exports.values.iter().all(|v|v.name!="bytes-len"),"private measure body does not grant a source name");
+    assert!(a.exports.values.iter().all(|v|v.name!="len"),"private measure body does not grant a source name");
     assert_eq!(measure.total_body.get("A.bytes-len").unwrap().body,cinch::total::Expr::Local(0));
     let dir=common::project("observation_contract_consumer",&[
         ("cinch/check.cinch",include_str!("../../compiler/cinch/check.cinch")),

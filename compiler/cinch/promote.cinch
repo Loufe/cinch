@@ -2,10 +2,12 @@
 -- Runs directly in compiled machine code during type normalization without
 -- type-family defunctionalization overhead.
 
+import data/list as list
+import data/bool as bool
 import cinch/document
-import data/nat (nat-from-int, nat-to-int)
-import data/int (int-div, int-rem)
-import data/string (string-compare, string-byte-length, string-slice)
+import data/nat (from-int, to-int)
+import data/int (div, rem)
+import data/string (compare, byte-length, slice)
 import prim/machine (ge-i64, lt-i64)
 import algebra/semigroup
 import data/list (find, foldr)
@@ -26,14 +28,14 @@ promoted-fn-prefix: String
 promoted-fn-prefix = "fn:"
 
 is-promoted-fn-name: String -> Bool
-is-promoted-fn-name name = ge-i64 (string-compare name "fn:") 0 && lt-i64 (string-compare name "fn;") 0
+is-promoted-fn-name name = ge-i64 (compare name "fn:") 0 && lt-i64 (compare name "fn;") 0
 
 strip-promoted-fn-name: String -> String
 strip-promoted-fn-name name =
-  if is-promoted-fn-name name then string-slice name 3 (string-byte-length name) else name
+  if is-promoted-fn-name name then slice name 3 (byte-length name) else name
 
 int-to-nat-or-zero: Int -> Nat
-int-to-nat-or-zero n = if n >= 0 then nat-from-int n else 0
+int-to-nat-or-zero n = if n >= 0 then from-int n else 0
 
 data PBinOp
   | PBAdd: PBinOp
@@ -98,7 +100,7 @@ data PromotedFn = {
   fn-identity: String,
   fn-arity: Nat,
   fn-returns-idx: Bool,
-  fn-clauses: List PClause,
+  fn-clauses: list/List PClause,
 
 }
 data PVal a
@@ -122,12 +124,12 @@ data PEnv a
   | PEnvCons: String -> PVal a -> PEnv a -> PEnv a
   | PEnvEnd: PEnv a
 
-pval-list-from-list: forall a. List (PVal a) -> PValList a
+pval-list-from-list: forall a. list/List (PVal a) -> PValList a
 pval-list-from-list xs = case xs of
   [] -> PVEnd
   h : t -> PVArg h (pval-list-from-list t)
 
-pval-list-to-list: forall a. PValList a -> List (PVal a)
+pval-list-to-list: forall a. PValList a -> list/List (PVal a)
 pval-list-to-list xs = case xs of
   PVEnd -> []
   PVArg h t -> h : (pval-list-to-list t)
@@ -152,15 +154,15 @@ lookup-env name env = case env of
   PEnvEnd -> None
   PEnvCons k v rest -> if k == name then Some v else lookup-env name rest
 
-lookup-promoted-fn: String -> List PromotedFn -> Option PromotedFn
+lookup-promoted-fn: String -> list/List PromotedFn -> Option PromotedFn
 lookup-promoted-fn wanted fns = find (\f -> wanted == f.fn-identity) fns
 
 -- Built-in promoted prelude fast paths (keyed by canonical identity).
 promoted-builtin-arity: String -> Option Nat
 promoted-builtin-arity id =
   if id == "data/list.reverse" || id == "reverse" then Some 1
-  else if id == "data/list.length" || id == "length" then Some 1
-  else if id == "data/list.map" || id == "map" then Some 2
+  else if id == "data/list.length" || id == "category/foldable.Foldable.length" || id == "length" then Some 1
+  else if id == "data/list.map" || id == "category/functor.Functor.map" || id == "map" then Some 2
   else if id == "data/list.append" || id == "append" then Some 2
   else if id == "data/list.head" || id == "head" then Some 1
   else if id == "data/list.tail" || id == "tail" then Some 1
@@ -169,13 +171,13 @@ promoted-builtin-arity id =
   else if id == "data/list.foldr" || id == "foldr" then Some 3
   else if id == "data/list.take" || id == "take" then Some 2
   else if id == "data/list.drop" || id == "drop" then Some 2
-  else if id == "data/string.string-concat" || id == "string-concat" then Some 2
+  else if id == "data/string.concat" then Some 2
   else if id == "data/bool.not" || id == "data/bool.not" || id == "not" then Some 1
   else if id == "function/combinators.fst" || id == "function/combinators.fst" || id == "fst" then Some 1
   else if id == "function/combinators.snd" || id == "function/combinators.snd" || id == "snd" then Some 1
   else None
 
-fn-arity-in: List PromotedFn -> String -> Option Nat
+fn-arity-in: list/List PromotedFn -> String -> Option Nat
 fn-arity-in fns id = case lookup-promoted-fn id fns of
   Some f -> Some (f.fn-arity)
   None -> promoted-builtin-arity id
@@ -239,13 +241,13 @@ eval-binop op a b = case op of
   PBSub -> Some (sym-sub a b)
   PBMul -> Some (sym-mul a b)
   PBDiv -> case a of
-    PVNat x -> (case b of PVNat y | y /= 0 -> Some (PVNat (int-div x y)); other -> None)
+    PVNat x -> (case b of PVNat y | y /= 0 -> Some (PVNat (div x y)); other -> None)
     other -> None
   PBMod -> case a of
-    PVNat x -> (case b of PVNat y | y /= 0 -> Some (PVNat (int-rem x y)); other -> None)
+    PVNat x -> (case b of PVNat y | y /= 0 -> Some (PVNat (rem x y)); other -> None)
     other -> None
   PBEq -> pval-eq a b
-  PBNe -> case pval-eq a b of Some (PVBool eq) -> Some (PVBool (not eq)); other -> None
+  PBNe -> case pval-eq a b of Some (PVBool eq) -> Some (PVBool (bool/not eq)); other -> None
   PBLt -> case a of PVNat x -> (case b of PVNat y -> Some (PVBool (x < y)); other -> None); other -> None
   PBLe -> case a of PVNat x -> (case b of PVNat y -> Some (PVBool (x <= y)); other -> None); other -> None
   PBGt -> case a of PVNat x -> (case b of PVNat y -> Some (PVBool (x > y)); other -> None); other -> None
@@ -265,7 +267,7 @@ eval-binop op a b = case op of
 pval-eq: forall a. PVal a -> PVal a -> Option (PVal a)
 pval-eq a b = case a of
   PVNat x -> case b of PVNat y -> Some (PVBool (x == y)); other -> None
-  PVBool x -> case b of PVBool y -> Some (PVBool ((x && y) || (not x && not y))); other -> None
+  PVBool x -> case b of PVBool y -> Some (PVBool ((x && y) || (bool/not x && bool/not y))); other -> None
   PVStr x -> case b of PVStr y -> Some (PVBool (x == y)); other -> None
   PVCon c1 fs1 -> case b of
     PVCon c2 fs2 -> if c1 /= c2 then Some (PVBool False) else pval-list-eq fs1 fs2
@@ -298,7 +300,7 @@ match-pat pat val env = case pat of
     PVNat m -> if n == m then PMatch env else PMismatch
     other -> PStuck
   PPBool b -> case val of
-    PVBool v -> if (b && v) || (not b && not v) then PMatch env else PMismatch
+    PVBool v -> if (b && v) || (bool/not b && bool/not v) then PMatch env else PMismatch
     other -> PStuck
   PPStr s -> case val of
     PVStr v -> if s == v then PMatch env else PMismatch
@@ -307,7 +309,7 @@ match-pat pat val env = case pat of
     if cname == "ctor:True" || cname == "True" then
       (case val of PVBool v -> if v then PMatch env else PMismatch; other -> PStuck)
     else if cname == "ctor:False" || cname == "False" then
-      (case val of PVBool v -> if not v then PMatch env else PMismatch; other -> PStuck)
+      (case val of PVBool v -> if bool/not v then PMatch env else PMismatch; other -> PStuck)
     else case val of
       PVCon vname vfields ->
         if cname == vname || (is-nil-ctor cname && is-nil-ctor vname) || (is-cons-ctor cname && is-cons-ctor vname) then
@@ -329,17 +331,17 @@ match-pat-list pats vals env = case pats of
     other -> PMismatch
 
 -- Fuel + depth threaded evaluation state.
-eval-promoted-call: forall a. List PromotedFn -> String -> PValList a -> Option (PVal a)
+eval-promoted-call: forall a. list/List PromotedFn -> String -> PValList a -> Option (PVal a)
 eval-promoted-call fns fn-id args =
   case eval-call-fuel fns fn-id args 20000 256 of
     (res, _) -> res
 
-eval-promoted-apply: forall a. List PromotedFn -> PVal a -> PVal a -> Option (PVal a)
+eval-promoted-apply: forall a. list/List PromotedFn -> PVal a -> PVal a -> Option (PVal a)
 eval-promoted-apply fns fn arg =
   case apply-val fns fn arg 20000 256 of
     (res, _) -> res
 
-eval-call-fuel: forall a. List PromotedFn -> String -> PValList a -> Nat -> Nat -> (Option (PVal a), Nat)
+eval-call-fuel: forall a. list/List PromotedFn -> String -> PValList a -> Nat -> Nat -> (Option (PVal a), Nat)
 eval-call-fuel fns fn-id args fuel depth =
   if fuel == 0 || depth == 0 then (None, 0)
   else case lookup-promoted-fn fn-id fns of
@@ -364,7 +366,7 @@ split-pvals n xs =
     PVArg h t -> case split-pvals (n - 1) t of
       (front, back) -> (PVArg h front, back)
 
-eval-clauses: forall a. List PromotedFn -> List PClause -> PValList a -> Nat -> Nat -> (Option (PVal a), Nat)
+eval-clauses: forall a. list/List PromotedFn -> list/List PClause -> PValList a -> Nat -> Nat -> (Option (PVal a), Nat)
 eval-clauses fns clauses args fuel depth = case clauses of
   [] -> (None, fuel)
   (PClause pats body) : rest -> case match-pat-list pats args PEnvEnd of
@@ -372,7 +374,7 @@ eval-clauses fns clauses args fuel depth = case clauses of
     PMismatch -> eval-clauses fns rest args fuel depth
     PStuck -> (None, fuel)
 
-eval-expr: forall a. List PromotedFn -> PEnv a -> PExpr -> Nat -> Nat -> (Option (PVal a), Nat)
+eval-expr: forall a. list/List PromotedFn -> PEnv a -> PExpr -> Nat -> Nat -> (Option (PVal a), Nat)
 eval-expr fns env expr fuel depth =
   if fuel == 0 || depth == 0 then (None, 0)
   else let f0 = fuel - 1 in case expr of
@@ -405,7 +407,7 @@ eval-expr fns env expr fuel depth =
       (Some v, f1) -> eval-alts fns env v alts f1 depth
       (None, f1) -> (None, f1)
     PENot x -> case eval-expr fns env x f0 depth of
-      (Some (PVBool b), f1) -> (Some (PVBool (not b)), f1)
+      (Some (PVBool b), f1) -> (Some (PVBool (bool/not b)), f1)
       (_, f1) -> (None, f1)
     PENeg x -> case eval-expr fns env x f0 depth of
       (Some (PVNat n), f1) -> (Some (PVNat (0 - n)), f1)
@@ -431,7 +433,7 @@ eval-expr fns env expr fuel depth =
         (None, f2) -> (None, f2)
       (None, f1) -> (None, f1)
 
-eval-expr-list: forall a. List PromotedFn -> PEnv a -> PExprList -> Nat -> Nat -> (Option (PValList a), Nat)
+eval-expr-list: forall a. list/List PromotedFn -> PEnv a -> PExprList -> Nat -> Nat -> (Option (PValList a), Nat)
 eval-expr-list fns env exprs fuel depth = case exprs of
   PEEnd -> (Some PVEnd, fuel)
   PEArg first rest -> case eval-expr fns env first fuel depth of
@@ -440,7 +442,7 @@ eval-expr-list fns env exprs fuel depth = case exprs of
       (None, f2) -> (None, f2)
     (None, f1) -> (None, f1)
 
-eval-alts: forall a. List PromotedFn -> PEnv a -> PVal a -> PAltList -> Nat -> Nat -> (Option (PVal a), Nat)
+eval-alts: forall a. list/List PromotedFn -> PEnv a -> PVal a -> PAltList -> Nat -> Nat -> (Option (PVal a), Nat)
 eval-alts fns env val alts fuel depth = case alts of
   PAltEnd -> (None, fuel)
   PAltCons pat body rest -> case match-pat pat val env of
@@ -448,7 +450,7 @@ eval-alts fns env val alts fuel depth = case alts of
     PMismatch -> eval-alts fns env val rest fuel depth
     PStuck -> (None, fuel)
 
-apply-val: forall a. List PromotedFn -> PVal a -> PVal a -> Nat -> Nat -> (Option (PVal a), Nat)
+apply-val: forall a. list/List PromotedFn -> PVal a -> PVal a -> Nat -> Nat -> (Option (PVal a), Nat)
 apply-val fns fn arg fuel depth =
   if fuel == 0 || depth == 0 then (None, 0)
   else case fn of
@@ -460,7 +462,7 @@ apply-val fns fn arg fuel depth =
     PVCon cname fields -> (Some (PVCon cname (pval-list-snoc fields arg)), fuel - 1)
     other -> (None, fuel)
 
-apply-val-list: forall a. List PromotedFn -> PVal a -> PValList a -> Nat -> Nat -> (Option (PVal a), Nat)
+apply-val-list: forall a. list/List PromotedFn -> PVal a -> PValList a -> Nat -> Nat -> (Option (PVal a), Nat)
 apply-val-list fns fn args fuel depth = case args of
   PVEnd -> (Some fn, fuel)
   PVArg first rest -> case apply-val fns fn first fuel depth of
@@ -468,20 +470,20 @@ apply-val-list fns fn args fuel depth = case args of
     (None, f1) -> (None, f1)
 
 -- Native prelude fast paths.
-eval-builtin-call: forall a. List PromotedFn -> String -> PValList a -> Nat -> Nat -> (Option (PVal a), Nat)
+eval-builtin-call: forall a. list/List PromotedFn -> String -> PValList a -> Nat -> Nat -> (Option (PVal a), Nat)
 eval-builtin-call fns id args fuel depth =
   case promoted-builtin-arity id of
     None -> (None, fuel)
     Some arity ->
       let n = pval-list-len args in
       if n < arity then (Some (PVPartial id arity args), fuel)
-      else if id == "data/string.string-concat" || id == "string-concat" then
+      else if id == "data/string.concat" then
         case args of
           PVArg (PVStr a) (PVArg (PVStr b) PVEnd) -> (Some (PVStr (a <> b)), fuel)
           other -> (None, fuel)
       else if id == "data/bool.not" || id == "data/bool.not" || id == "not" then
         case args of
-          PVArg (PVBool b) PVEnd -> (Some (PVBool (not b)), fuel)
+          PVArg (PVBool b) PVEnd -> (Some (PVBool (bool/not b)), fuel)
           other -> (None, fuel)
       else if id == "function/combinators.fst" || id == "function/combinators.fst" || id == "fst" then
         case args of
@@ -495,7 +497,7 @@ eval-builtin-call fns id args fuel depth =
         case args of
           PVArg xs PVEnd -> (builtin-list-reverse xs (PVCon nil-ctor-name PVEnd), fuel)
           other -> (None, fuel)
-      else if id == "data/list.length" || id == "length" then
+      else if id == "data/list.length" || id == "category/foldable.Foldable.length" || id == "length" then
         case args of
           PVArg xs PVEnd -> (builtin-list-length xs 0, fuel)
           other -> (None, fuel)
@@ -513,7 +515,7 @@ eval-builtin-call fns id args fuel depth =
           PVArg (PVCon c (PVArg _ (PVArg t PVEnd))) PVEnd | is-cons-ctor c -> (Some t, fuel)
           PVArg (PVCon c PVEnd) PVEnd | is-nil-ctor c -> (Some (PVCon nil-ctor-name PVEnd), fuel)
           other -> (None, fuel)
-      else if id == "data/list.map" || id == "map" then
+      else if id == "data/list.map" || id == "category/functor.Functor.map" || id == "map" then
         case args of
           PVArg fn (PVArg xs PVEnd) -> builtin-list-map fns fn xs fuel depth
           other -> (None, fuel)
@@ -586,7 +588,7 @@ builtin-list-drop k xs =
     PVCon c (PVArg _ (PVArg t PVEnd)) | is-cons-ctor c -> builtin-list-drop (k - 1) t
     other -> None
 
-builtin-list-map: forall a. List PromotedFn -> PVal a -> PVal a -> Nat -> Nat -> (Option (PVal a), Nat)
+builtin-list-map: forall a. list/List PromotedFn -> PVal a -> PVal a -> Nat -> Nat -> (Option (PVal a), Nat)
 builtin-list-map fns fn xs fuel depth =
   if fuel == 0 || depth == 0 then (None, 0)
   else case xs of
@@ -599,7 +601,7 @@ builtin-list-map fns fn xs fuel depth =
         (None, f1) -> (None, f1)
     other -> (None, fuel)
 
-builtin-list-foldl: forall a. List PromotedFn -> PVal a -> PVal a -> PVal a -> Nat -> Nat -> (Option (PVal a), Nat)
+builtin-list-foldl: forall a. list/List PromotedFn -> PVal a -> PVal a -> PVal a -> Nat -> Nat -> (Option (PVal a), Nat)
 builtin-list-foldl fns fn acc xs fuel depth =
   if fuel == 0 || depth == 0 then (None, 0)
   else case xs of
@@ -612,7 +614,7 @@ builtin-list-foldl fns fn acc xs fuel depth =
         (None, f1) -> (None, f1)
     other -> (None, fuel)
 
-builtin-list-foldr: forall a. List PromotedFn -> PVal a -> PVal a -> PVal a -> Nat -> Nat -> (Option (PVal a), Nat)
+builtin-list-foldr: forall a. list/List PromotedFn -> PVal a -> PVal a -> PVal a -> Nat -> Nat -> (Option (PVal a), Nat)
 builtin-list-foldr fns fn acc xs fuel depth =
   if fuel == 0 || depth == 0 then (None, 0)
   else case xs of
@@ -710,7 +712,7 @@ palt-list-json alts = case alts of
   PAltEnd -> JArrEnd
   PAltCons p b rest -> JArr (JObj "p" (ppat-json p) (JObj "b" (pexpr-json b) JObjEnd)) (palt-list-json rest)
 
-pclauses-json: List PClause -> Json
+pclauses-json: list/List PClause -> Json
 pclauses-json cs = case cs of
   [] -> JArrEnd
   (PClause ps body) : rest ->
@@ -720,11 +722,11 @@ promoted-fn-json: PromotedFn -> Json
 promoted-fn-json f = case f of
   PromotedFn id arity ret-idx clauses ->
     JObj "identity" (JStr id)
-      (JObj "arity" (JNum (nat-to-int arity))
+      (JObj "arity" (JNum (to-int arity))
         (JObj "returns_idx" (JBool ret-idx)
           (JObj "clauses" (pclauses-json clauses) JObjEnd)))
 
-promoted-fns-json: List PromotedFn -> Json
+promoted-fns-json: list/List PromotedFn -> Json
 promoted-fns-json fns = foldr (\f acc -> JArr (promoted-fn-json f) acc) JArrEnd fns
 
 json-node-size: Json -> Nat
@@ -841,7 +843,7 @@ read-palt-list-json-f fuel doc =
 read-palt-list-json: Json -> Option PAltList
 read-palt-list-json doc = read-palt-list-json-f (json-node-size doc + 4) doc
 
-read-pclauses-json: Json -> Option (List PClause)
+read-pclauses-json: Json -> Option (list/List PClause)
 read-pclauses-json doc = case doc of
   JArrEnd -> Some []
   JArr row rest -> case (read-ppat-list-json (jfield "ps" row), read-pexpr-json (jfield "b" row), read-pclauses-json rest) of
@@ -854,7 +856,7 @@ read-promoted-fn-json doc = case (jfield "identity" doc, jfield "arity" doc, jfi
   (JStr id, JNum arity, JBool ret-idx, Some clauses) -> Some (PromotedFn id (int-to-nat-or-zero arity) ret-idx clauses)
   other -> None
 
-read-promoted-fns-json: Json -> List PromotedFn
+read-promoted-fns-json: Json -> list/List PromotedFn
 read-promoted-fns-json doc = case doc of
   JArr row rest -> case read-promoted-fn-json row of
     Some f -> f : (read-promoted-fns-json rest)

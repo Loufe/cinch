@@ -237,12 +237,12 @@ fn local_task_callbacks_retain_their_captures_through_aliases() {
     expect_err("aliased-bytes-capture", &aliased, "without shareable evidence");
 
     let nested = opaque.replace(
-        "let callback = \\() -> Ok (bytes-len bytes)",
-        "let get-length = \\() -> bytes-len bytes in let callback = \\() -> Ok (get-length ())",
+        "let callback = \\() -> Ok (bytes/len bytes)",
+        "let get-length = \\() -> bytes/len bytes in let callback = \\() -> Ok (get-length ())",
     );
     expect_err("transitive-bytes-capture", &nested, "without shareable evidence");
 
-    let safe = aliased.replace("Bytes ->", "Nat ->").replace("bytes-len bytes", "bytes");
+    let safe = aliased.replace("Bytes ->", "Nat ->").replace("bytes/len bytes", "bytes");
     check_sources(&safe, "safe-task-callback.cinch").expect("aliased callback captures a shareable Nat");
 }
 

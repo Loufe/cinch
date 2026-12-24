@@ -98,7 +98,7 @@ fn function_src_src() -> &'static str {
 #[test]
 fn a_generated_recursive_function_runs_and_checks_its_clauses() {
     assert_eq!(build_and_run("function", &[("Main.cinch", function_src_src())]), Ok(42));
-    refuses(&function_src_src().replace("total Nil = 0", "total Nil = True"), common::cinch_corpus::source("meta_quote_capabilities", "a_generated_recursive_function_runs_and_checks_its_clauses"));
+    refuses(&function_src_src().replace("total list/Nil = 0", "total list/Nil = True"), common::cinch_corpus::source("meta_quote_capabilities", "a_generated_recursive_function_runs_and_checks_its_clauses"));
 }
 
 fn tuple_src_src() -> &'static str {
@@ -195,7 +195,7 @@ fn a_quoted_instance_is_named_by_a_splice() {
         .replace(common::cinch_corpus::source("meta_quote_capabilities", "a_quoted_instance_is_named_by_a_splice"), common::cinch_corpus::source("meta_quote_capabilities", "a_quoted_instance_is_named_by_a_splice_2"))
         .replace(
             "    instance $(#constraints ctx) => Same $(ty.applied_type)",
-            "    instance $(intern (string-concat \"Same_\" ty.name)): $(#constraints ctx) => Same $(ty.applied_type)",
+            "    instance $(intern (string/concat \"Same_\" ty.name)): $(#constraints ctx) => Same $(ty.applied_type)",
         );
     let dir = scratch_dir("inst_name");
     std::fs::write(dir.join("Main.cinch"), src).unwrap();

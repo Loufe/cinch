@@ -16,7 +16,7 @@ fn bytes(hex: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("(bytes-from-u8s [{values}])")
+    format!("(bytes/from-u8s [{values}])")
 }
 
 /// Compile source-distributed modules and validate every consumer allocation and free.
@@ -97,12 +97,12 @@ fn hexadecimal_prefix_and_append_match_reference_progress() {
         let raw = row["hex"].as_str().unwrap();
         let encoded: String = raw.as_bytes().iter().map(|v| format!("{v:02x}")).collect();
         checks.push(format!(
-            "bytes-equal (hex-encode-bytes {}) {}",
+            "bytes-equal (hex/encode-bytes {}) {}",
             bytes(raw),
             bytes(&encoded)
         ));
         checks.push(format!(
-            "bytes-equal (hex-encode-append (bytes-from-u8s [17,34,51]) {}) {}",
+            "bytes-equal (hex/encode-append (bytes/from-u8s [17,34,51]) {}) {}",
             bytes(raw),
             bytes(&format!("112233{encoded}"))
         ));
@@ -156,11 +156,11 @@ fn hexadecimal_dumps_match_reference_columns_and_offset_wrap() {
             .collect();
         let input = bytes(row["hex"].as_str().unwrap());
         checks.push(format!(
-            "bytes-equal (hex-dump-bytes 0 {input}) {}",
+            "bytes-equal (hex/dump-bytes 0 {input}) {}",
             bytes(&expected)
         ));
         checks.push(format!(
-            "hex-dump {input} == {}",
+            "hex/dump {input} == {}",
             serde_json::to_string(dump).unwrap()
         ));
     }
@@ -181,7 +181,7 @@ fn hexadecimal_dumps_match_reference_columns_and_offset_wrap() {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     checks.push(format!(
-        "bytes-equal (hex-dump-bytes 4294967280 (bytes-new 32)) {}",
+        "bytes-equal (hex/dump-bytes 4294967280 (bytes/new 32)) {}",
         bytes(&expected)
     ));
     run(checks);
@@ -191,9 +191,9 @@ fn hexadecimal_dumps_match_reference_columns_and_offset_wrap() {
 #[test]
 fn hexadecimal_errors_render_actionable_diagnostics() {
     run(vec![
-        "hex-error-message OddHexLength == \"unpaired final hexadecimal digit\"".into(),
-        "hex-error-message (InvalidHexByte 17 255) == \"invalid hexadecimal byte 255 at byte 17\"".into(),
-        "hex-error-message (HexShortDestination 8 3) == \"hexadecimal output requires 8 bytes; available 3\"".into(),
+        "hex/error-message OddHexLength == \"unpaired final hexadecimal digit\"".into(),
+        "hex/error-message (InvalidHexByte 17 255) == \"invalid hexadecimal byte 255 at byte 17\"".into(),
+        "hex/error-message (hex/ShortDestination 8 3) == \"hexadecimal output requires 8 bytes; available 3\"".into(),
     ]);
 }
 

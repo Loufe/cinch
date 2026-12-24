@@ -1,32 +1,34 @@
 -- | TerminalUi.Event: unified keyboard, mouse, resize, paste, focus, and tick
 -- events with a complete ANSI/VT100/xterm/Kitty/SGR-1006/X10 byte-stream parser.
 
+import data/string as string
+import data/bytes as bytes
 import algebra/arithmetic
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (code)
 import data/list
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (Builder, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
-import text/builder
+import text/builder as builder
 import text/show
 
 export KeyCode, KeyChar, KeyEnter, KeyTab, KeyBackTab, KeyBackspace, KeyEsc, KeySpace
 export KeyUp, KeyDown, KeyLeft, KeyRight, KeyHome, KeyEnd, KeyPageUp, KeyPageDown
 export KeyInsert, KeyDelete, KeyF, KeyNull
 export KeyModifiers (..), mods-none, mods-shift, mods-alt, mods-ctrl, mods-super, mods-eq
-export KeyEventKind, KeyPress, KeyRepeat, KeyRelease, key-event-kind-eq
-export KeyEvent (..), key-event, key-event-with-kind, key-char, key-ctrl, key-alt
+export KeyEventKind, KeyPress, KeyRepeat, KeyRelease, key-kind-eq
+export KeyEvent (..), key, key-event-with-kind, key-char, key-ctrl, key-alt
 export key-is-press, key-is-repeat, key-is-release
-export key-code-eq, key-event-eq, key-event-to-string
+export key-code-eq, key-eq, key-event-to-string
 export MouseButton, MouseLeft, MouseMiddle, MouseRight, MouseNone, MouseWheelUp, MouseWheelDown, MouseWheelLeft, MouseWheelRight
 export MouseKind, MousePress, MouseRelease, MouseDrag, MouseMove, MouseScroll
-export MouseEvent (..), mouse-event
-export Event, EventKey, EventMouse, EventResize, EventPaste, EventFocus, EventTick
-export parse-events, parse-next-event
+export MouseEvent (..), mouse
+export Event, Key, Mouse, Resize, Paste, Focus, Tick
+export parse-events, parse-next
 export InputParser (..), input-parser-new, input-parser-has-pending, input-parser-feed, input-parser-flush-esc
 
 -- ------------------------------------------------------------------
@@ -55,84 +57,84 @@ data KeyCode
   | KeyNull: KeyCode
 
 data KeyModifiers = {
-  mod-shift: Bool,
-  mod-alt: Bool,
-  mod-ctrl: Bool,
-  mod-super: Bool,
+  shift: Bool,
+  alt: Bool,
+  ctrl: Bool,
+  super: Bool,
 
 }
 mods-none: KeyModifiers
-mods-none = KeyModifiers { mod-shift = False, mod-alt = False, mod-ctrl = False, mod-super = False }
+mods-none = KeyModifiers { shift = False, alt = False, ctrl = False, super = False }
 
 mods-shift: KeyModifiers
-mods-shift = KeyModifiers { mod-shift = True, mod-alt = False, mod-ctrl = False, mod-super = False }
+mods-shift = KeyModifiers { shift = True, alt = False, ctrl = False, super = False }
 
 mods-alt: KeyModifiers
-mods-alt = KeyModifiers { mod-shift = False, mod-alt = True, mod-ctrl = False, mod-super = False }
+mods-alt = KeyModifiers { shift = False, alt = True, ctrl = False, super = False }
 
 mods-ctrl: KeyModifiers
-mods-ctrl = KeyModifiers { mod-shift = False, mod-alt = False, mod-ctrl = True, mod-super = False }
+mods-ctrl = KeyModifiers { shift = False, alt = False, ctrl = True, super = False }
 
 mods-super: KeyModifiers
-mods-super = KeyModifiers { mod-shift = False, mod-alt = False, mod-ctrl = False, mod-super = True }
+mods-super = KeyModifiers { shift = False, alt = False, ctrl = False, super = True }
 
 mods-eq: KeyModifiers -> KeyModifiers -> Bool
 mods-eq a b =
-  a.mod-shift == b.mod-shift
-  && a.mod-alt == b.mod-alt
-  && a.mod-ctrl == b.mod-ctrl
-  && a.mod-super == b.mod-super
+  a.shift == b.shift
+  && a.alt == b.alt
+  && a.ctrl == b.ctrl
+  && a.super == b.super
 
 data KeyEventKind
   | KeyPress: KeyEventKind
   | KeyRepeat: KeyEventKind
   | KeyRelease: KeyEventKind
 
-key-event-kind-eq: KeyEventKind -> KeyEventKind -> Bool
-key-event-kind-eq a b = case a of
+key-kind-eq: KeyEventKind -> KeyEventKind -> Bool
+key-kind-eq a b = case a of
   KeyPress -> case b of KeyPress -> True; _ -> False
   KeyRepeat -> case b of KeyRepeat -> True; _ -> False
   KeyRelease -> case b of KeyRelease -> True; _ -> False
 
 instance Eq_KeyEventKind: Eq KeyEventKind
-  (==) a b = key-event-kind-eq a b
-  (/=) a b = not (key-event-kind-eq a b)
+  (==) a b = key-kind-eq a b
+  (/=) a b = not (key-kind-eq a b)
 
 data KeyEvent = {
-  ke-code: KeyCode,
-  ke-mods: KeyModifiers,
-  ke-kind: KeyEventKind,
+  code: KeyCode,
+  mods: KeyModifiers,
+  kind: KeyEventKind,
 
 }
 key-event-with-kind: KeyCode -> KeyModifiers -> KeyEventKind -> KeyEvent
-key-event-with-kind c m k = KeyEvent { ke-code = c, ke-mods = m, ke-kind = k }
+key-event-with-kind c m k = KeyEvent { code = c, mods = m, kind = k }
 
-key-event: KeyCode -> KeyModifiers -> KeyEvent
-key-event c m = KeyEvent { ke-code = c, ke-mods = m, ke-kind = KeyPress }
+key: KeyCode -> KeyModifiers -> KeyEvent
+key c m = KeyEvent { code = c, mods = m, kind = KeyPress }
 
 key-char: Char -> KeyEvent
 key-char c =
-  if eq-char c ' ' then KeyEvent { ke-code = KeySpace, ke-mods = mods-none, ke-kind = KeyPress }
-  else KeyEvent { ke-code = KeyChar c, ke-mods = mods-none, ke-kind = KeyPress }
+  if eq c ' ' then KeyEvent { code = KeySpace, mods = mods-none, kind = KeyPress }
+  else KeyEvent { code = KeyChar c, mods = mods-none, kind = KeyPress }
 
 key-ctrl: Char -> KeyEvent
-key-ctrl c = KeyEvent { ke-code = KeyChar (to-lower-ascii c), ke-mods = mods-ctrl, ke-kind = KeyPress }
+key-ctrl c = KeyEvent { code = KeyChar (to-lower-ascii c), mods = mods-ctrl, kind = KeyPress }
 
 key-alt: Char -> KeyEvent
-key-alt c = KeyEvent { ke-code = KeyChar c, ke-mods = mods-alt, ke-kind = KeyPress }
+key-alt c = KeyEvent { code = KeyChar c, mods = mods-alt, kind = KeyPress }
 
 key-is-press: KeyEvent -> Bool
-key-is-press ke = key-event-kind-eq ke.ke-kind KeyPress
+key-is-press ke = key-kind-eq ke.kind KeyPress
 
 key-is-repeat: KeyEvent -> Bool
-key-is-repeat ke = key-event-kind-eq ke.ke-kind KeyRepeat
+key-is-repeat ke = key-kind-eq ke.kind KeyRepeat
 
 key-is-release: KeyEvent -> Bool
-key-is-release ke = key-event-kind-eq ke.ke-kind KeyRelease
+key-is-release ke = key-kind-eq ke.kind KeyRelease
 
 key-code-eq: KeyCode -> KeyCode -> Bool
 key-code-eq a b = case a of
-  KeyChar x -> case b of KeyChar y -> eq-char x y; _ -> False
+  KeyChar x -> case b of KeyChar y -> eq x y; _ -> False
   KeyEnter -> case b of KeyEnter -> True; _ -> False
   KeyTab -> case b of KeyTab -> True; _ -> False
   KeyBackTab -> case b of KeyBackTab -> True; _ -> False
@@ -152,16 +154,16 @@ key-code-eq a b = case a of
   KeyF x -> case b of KeyF y -> x == y; _ -> False
   KeyNull -> case b of KeyNull -> True; _ -> False
 
-key-event-eq: KeyEvent -> KeyEvent -> Bool
-key-event-eq a b = key-code-eq a.ke-code b.ke-code && mods-eq a.ke-mods b.ke-mods && key-event-kind-eq a.ke-kind b.ke-kind
+key-eq: KeyEvent -> KeyEvent -> Bool
+key-eq a b = key-code-eq a.code b.code && mods-eq a.mods b.mods && key-kind-eq a.kind b.kind
 
 instance Eq_KeyCode: Eq KeyCode
   (==) a b = key-code-eq a b
   (/=) a b = not (key-code-eq a b)
 
 instance Eq_KeyEvent: Eq KeyEvent
-  (==) a b = key-event-eq a b
-  (/=) a b = not (key-event-eq a b)
+  (==) a b = key-eq a b
+  (/=) a b = not (key-eq a b)
 
 key-code-name: KeyCode -> String
 key-code-name c = case c of
@@ -182,20 +184,20 @@ key-code-name c = case c of
   KeyPageDown -> "pgdown"
   KeyInsert -> "insert"
   KeyDelete -> "delete"
-  KeyF n -> string-concat "f" (nat-to-string n)
+  KeyF n -> string/concat "f" (nat-to-string n)
   KeyNull -> "null"
 
 -- | Canonical Bubble Tea key string (e.g. `"ctrl+c"`, `"alt+enter"`, `"up"`, `"shift+tab"`, `"a"`).
 key-event-to-string: KeyEvent -> String
 key-event-to-string ke =
-  let m = ke.ke-mods in
-  let base = key-code-name ke.ke-code in
-  let is-backtab = case ke.ke-code of KeyBackTab -> True; _ -> False in
-  let p1 = if m.mod-ctrl then "ctrl+" else "" in
-  let p2 = if m.mod-alt then "alt+" else "" in
-  let p3 = if m.mod-super then "super+" else "" in
-  let p4 = if m.mod-shift && not is-backtab then "shift+" else "" in
-  string-concat-all [p1, p2, p3, p4, base]
+  let m = ke.mods in
+  let base = key-code-name ke.code in
+  let is-backtab = case ke.code of KeyBackTab -> True; _ -> False in
+  let p1 = if m.ctrl then "ctrl+" else "" in
+  let p2 = if m.alt then "alt+" else "" in
+  let p3 = if m.super then "super+" else "" in
+  let p4 = if m.shift && not is-backtab then "shift+" else "" in
+  concat-all [p1, p2, p3, p4, base]
 
 -- ------------------------------------------------------------------
 -- Mouse & terminal events
@@ -219,40 +221,40 @@ data MouseKind
   | MouseScroll: MouseKind
 
 data MouseEvent = {
-  me-x: Nat,
-  me-y: Nat,
-  me-button: MouseButton,
-  me-kind: MouseKind,
-  me-mods: KeyModifiers,
+  x: Nat,
+  y: Nat,
+  button: MouseButton,
+  kind: MouseKind,
+  mods: KeyModifiers,
 
 }
-mouse-event: Nat -> Nat -> MouseButton -> MouseKind -> KeyModifiers -> MouseEvent
-mouse-event mx my btn kind mods =
-  MouseEvent { me-x = mx, me-y = my, me-button = btn, me-kind = kind, me-mods = mods }
+mouse: Nat -> Nat -> MouseButton -> MouseKind -> KeyModifiers -> MouseEvent
+mouse mx my btn kind mods =
+  MouseEvent { x = mx, y = my, button = btn, kind = kind, mods = mods }
 
 data Event
-  | EventKey: KeyEvent -> Event
-  | EventMouse: MouseEvent -> Event
-  | EventResize: Nat -> Nat -> Event
-  | EventPaste: String -> Event
-  | EventFocus: Bool -> Event
-  | EventTick: Nat -> Event
+  | Key: KeyEvent -> Event
+  | Mouse: MouseEvent -> Event
+  | Resize: Nat -> Nat -> Event
+  | Paste: String -> Event
+  | Focus: Bool -> Event
+  | Tick: Nat -> Event
 
 -- ------------------------------------------------------------------
 -- Byte-stream input parser
 -- ------------------------------------------------------------------
 
 byte-at: Bytes -> Nat -> Nat
-byte-at b i = if i < bytes-len b then bytes-get b i else 0
+byte-at b i = if i < bytes/len b then get b i else 0
 
 mods-from-xterm: Nat -> KeyModifiers
 mods-from-xterm raw =
   let bits = if raw > 0 then raw - 1 else 0 in
   KeyModifiers
-    { mod-shift = (bits % 2) == 1
-    , mod-alt = ((bits / 2) % 2) == 1
-    , mod-ctrl = ((bits / 4) % 2) == 1
-    , mod-super = ((bits / 8) % 2) == 1
+    { shift = (bits % 2) == 1
+    , alt = ((bits / 2) % 2) == 1
+    , ctrl = ((bits / 4) % 2) == 1
+    , super = ((bits / 8) % 2) == 1
     }
 
 decode-csi-params: Bytes -> Nat -> Nat -> Nat -> Bool -> List Nat -> (List Nat, Nat, Nat)
@@ -284,10 +286,10 @@ parse-sgr-mouse b start len =
         let cx = saturating-sub (nth-or 1 1 params) 1 in
         let cy = saturating-sub (nth-or 2 1 params) 1 in
         let mods = KeyModifiers
-              { mod-shift = ((cb / 4) % 2) == 1
-              , mod-alt = ((cb / 8) % 2) == 1
-              , mod-ctrl = ((cb / 16) % 2) == 1
-              , mod-super = False
+              { shift = ((cb / 4) % 2) == 1
+              , alt = ((cb / 8) % 2) == 1
+              , ctrl = ((cb / 16) % 2) == 1
+              , super = False
               }
         in
         let is-motion = ((cb / 32) % 2) == 1 in
@@ -316,7 +318,7 @@ parse-sgr-mouse b start len =
                   _ -> MouseDrag
               else MousePress
         in
-        Some (EventMouse (mouse-event cx cy btn kind mods), next-i)
+        Some (Mouse (mouse cx cy btn kind mods), next-i)
       else None
 
 -- Decode legacy X10 mouse: `CSI M cb cx cy`
@@ -328,10 +330,10 @@ parse-x10-mouse b start len =
     let cx = saturating-sub (byte-at b (start + 1)) 33 in
     let cy = saturating-sub (byte-at b (start + 2)) 33 in
     let mods = KeyModifiers
-          { mod-shift = ((cb / 4) % 2) == 1
-          , mod-alt = ((cb / 8) % 2) == 1
-          , mod-ctrl = ((cb / 16) % 2) == 1
-          , mod-super = False
+          { shift = ((cb / 4) % 2) == 1
+          , alt = ((cb / 8) % 2) == 1
+          , ctrl = ((cb / 16) % 2) == 1
+          , super = False
           }
     in
     let is-wheel = ((cb / 64) % 2) == 1 in
@@ -350,7 +352,7 @@ parse-x10-mouse b start len =
           else if low2 == 3 then MouseRelease
           else MousePress
     in
-    Some (EventMouse (mouse-event cx cy btn kind mods), start + 3)
+    Some (Mouse (mouse cx cy btn kind mods), start + 3)
 
 -- Find end of bracketed paste (`ESC[201~`)
 #[decreases(len - i)]
@@ -367,13 +369,13 @@ find-paste-end b i len =
 
 bytes-slice-to-string: Bytes -> Nat -> Nat -> String
 bytes-slice-to-string b start end =
-  if end <= start || end > bytes-len b then ""
+  if end <= start || end > bytes/len b then ""
   else
     let n = end - start in
-    let out = bytes-new n in
-    if start + n <= bytes-len b then
-      let u = bytes-copy-range out b 0 start n in
-      case string-from-bytes out of
+    let out = new n in
+    if start + n <= bytes/len b then
+      let u = copy-range out b 0 start n in
+      case from-bytes out of
         Some s -> s
         None -> ""
     else ""
@@ -415,7 +417,7 @@ parse-kitty-u cp mods kind =
   else if cp == 27 then key-event-with-kind KeyEsc mods kind
   else if cp == 32 then key-event-with-kind KeySpace mods kind
   else if cp == 127 || cp == 8 then key-event-with-kind KeyBackspace mods kind
-  else case char-from-code cp of
+  else case from-code cp of
     Some c -> key-event-with-kind (KeyChar c) mods kind
     None -> key-event-with-kind KeyNull mods kind
 
@@ -450,7 +452,7 @@ group-sub-or g-idx s-idx def groups = case nth g-idx groups of
 
 parse-csi: Bytes -> Nat -> Nat -> Option (Event, Nat)
 parse-csi b start len =
-  if start >= len then Some (EventKey (key-event KeyEsc mods-none), start)
+  if start >= len then Some (Key (key KeyEsc mods-none), start)
   else
     let first = byte-at b start in
     if first == 60 then
@@ -467,38 +469,38 @@ parse-csi b start len =
           let ev-type = group-sub-or 1 1 1 groups in
           let mods = mods-from-xterm p1 in
           let kind = event-kind-from-kitty ev-type in
-          if final-ch == 73 then Some (EventFocus True, next-i)        -- I
-          else if final-ch == 79 then Some (EventFocus False, next-i)  -- O
-          else if final-ch == 65 then Some (EventKey (key-event-with-kind KeyUp mods kind), next-i)
-          else if final-ch == 66 then Some (EventKey (key-event-with-kind KeyDown mods kind), next-i)
-          else if final-ch == 67 then Some (EventKey (key-event-with-kind KeyRight mods kind), next-i)
-          else if final-ch == 68 then Some (EventKey (key-event-with-kind KeyLeft mods kind), next-i)
-          else if final-ch == 72 then Some (EventKey (key-event-with-kind KeyHome mods kind), next-i)
-          else if final-ch == 70 then Some (EventKey (key-event-with-kind KeyEnd mods kind), next-i)
-          else if final-ch == 90 then Some (EventKey (key-event-with-kind KeyBackTab mods-shift kind), next-i)
-          else if final-ch == 80 then Some (EventKey (key-event-with-kind (KeyF 1) mods kind), next-i)
-          else if final-ch == 81 then Some (EventKey (key-event-with-kind (KeyF 2) mods kind), next-i)
-          else if final-ch == 82 then Some (EventKey (key-event-with-kind (KeyF 3) mods kind), next-i)
-          else if final-ch == 83 then Some (EventKey (key-event-with-kind (KeyF 4) mods kind), next-i)
-          else if final-ch == 117 then Some (EventKey (parse-kitty-u p0 mods kind), next-i) -- Kitty CSI u
+          if final-ch == 73 then Some (Focus True, next-i)        -- I
+          else if final-ch == 79 then Some (Focus False, next-i)  -- O
+          else if final-ch == 65 then Some (Key (key-event-with-kind KeyUp mods kind), next-i)
+          else if final-ch == 66 then Some (Key (key-event-with-kind KeyDown mods kind), next-i)
+          else if final-ch == 67 then Some (Key (key-event-with-kind KeyRight mods kind), next-i)
+          else if final-ch == 68 then Some (Key (key-event-with-kind KeyLeft mods kind), next-i)
+          else if final-ch == 72 then Some (Key (key-event-with-kind KeyHome mods kind), next-i)
+          else if final-ch == 70 then Some (Key (key-event-with-kind KeyEnd mods kind), next-i)
+          else if final-ch == 90 then Some (Key (key-event-with-kind KeyBackTab mods-shift kind), next-i)
+          else if final-ch == 80 then Some (Key (key-event-with-kind (KeyF 1) mods kind), next-i)
+          else if final-ch == 81 then Some (Key (key-event-with-kind (KeyF 2) mods kind), next-i)
+          else if final-ch == 82 then Some (Key (key-event-with-kind (KeyF 3) mods kind), next-i)
+          else if final-ch == 83 then Some (Key (key-event-with-kind (KeyF 4) mods kind), next-i)
+          else if final-ch == 117 then Some (Key (parse-kitty-u p0 mods kind), next-i) -- Kitty CSI u
           else if final-ch == 126 then
             if p0 == 200 then
               -- Bracketed paste start!
               let paste-end = find-paste-end b next-i len in
               let pasted = bytes-slice-to-string b next-i paste-end in
               let after = if paste-end + 6 <= len then paste-end + 6 else len in
-              Some (EventPaste pasted, after)
-            else if p0 == 27 && list-length groups >= 3 then
+              Some (Paste pasted, after)
+            else if p0 == 27 && length-nat groups >= 3 then
               -- xterm modifyOtherKeys: `CSI 27 ; <mod> ; <codepoint> ~`
               let cp = group-sub-or 2 0 0 groups in
-              Some (EventKey (parse-kitty-u cp mods kind), next-i)
+              Some (Key (parse-kitty-u cp mods kind), next-i)
             else
-              Some (EventKey (parse-tilde-key p0 mods kind), next-i)
-          else Some (EventKey (key-event KeyNull mods-none), next-i)
+              Some (Key (parse-tilde-key p0 mods kind), next-i)
+          else Some (Key (key KeyNull mods-none), next-i)
 
 parse-ss3: Bytes -> Nat -> Nat -> Option (Event, Nat)
 parse-ss3 b start len =
-  if start >= len then Some (EventKey (key-event KeyEsc mods-none), start)
+  if start >= len then Some (Key (key KeyEsc mods-none), start)
   else
     let ch = byte-at b start in
     let next-i = start + 1 in
@@ -515,56 +517,56 @@ parse-ss3 b start len =
           else if ch == 70 then KeyEnd
           else KeyNull
     in
-    Some (EventKey (key-event code mods-none), next-i)
+    Some (Key (key code mods-none), next-i)
 
 parse-single-byte: Nat -> KeyModifiers -> KeyEvent
 parse-single-byte byte base-mods =
-  if byte == 0 then key-event KeyNull mods-ctrl
-  else if byte == 9 then key-event KeyTab base-mods
-  else if byte == 10 || byte == 13 then key-event KeyEnter base-mods
-  else if byte == 27 then key-event KeyEsc base-mods
-  else if byte == 32 then key-event KeySpace base-mods
-  else if byte == 127 || byte == 8 then key-event KeyBackspace base-mods
+  if byte == 0 then key KeyNull mods-ctrl
+  else if byte == 9 then key KeyTab base-mods
+  else if byte == 10 || byte == 13 then key KeyEnter base-mods
+  else if byte == 27 then key KeyEsc base-mods
+  else if byte == 32 then key KeySpace base-mods
+  else if byte == 127 || byte == 8 then key KeyBackspace base-mods
   else if byte >= 1 && byte <= 26 then
-    let c = case char-from-code (byte + 96) of Some ch -> ch; None -> 'a' in
-    key-event (KeyChar c) (KeyModifiers { mod-shift = base-mods.mod-shift, mod-alt = base-mods.mod-alt, mod-ctrl = True, mod-super = base-mods.mod-super })
+    let c = case from-code (byte + 96) of Some ch -> ch; None -> 'a' in
+    key (KeyChar c) (KeyModifiers { shift = base-mods.shift, alt = base-mods.alt, ctrl = True, super = base-mods.super })
   else
-    let c = case char-from-code byte of Some ch -> ch; None -> ' ' in
-    key-event (KeyChar c) base-mods
+    let c = case from-code byte of Some ch -> ch; None -> ' ' in
+    key (KeyChar c) base-mods
 
 -- | Parse one terminal `Event` starting at byte offset `i` in `b`, returning
 -- `(Event, next-byte-offset)`.
-parse-next-event: Bytes -> Nat -> Option (Event, Nat)
-parse-next-event b i =
-  let len = bytes-len b in
+parse-next: Bytes -> Nat -> Option (Event, Nat)
+parse-next b i =
+  let len = bytes/len b in
   if i >= len then None
   else
     let byte = byte-at b i in
     if byte == 27 then
-      if i + 1 >= len then Some (EventKey (key-event KeyEsc mods-none), i + 1)
+      if i + 1 >= len then Some (Key (key KeyEsc mods-none), i + 1)
       else
         let b1 = byte-at b (i + 1) in
         if b1 == 91 then parse-csi b (i + 2) len        -- ESC [
         else if b1 == 79 then parse-ss3 b (i + 2) len   -- ESC O
-        else if b1 == 27 then Some (EventKey (key-event KeyEsc mods-alt), i + 2)
+        else if b1 == 27 then Some (Key (key KeyEsc mods-alt), i + 2)
         else if b1 < 128 then
-          Some (EventKey (parse-single-byte b1 mods-alt), i + 2)
+          Some (Key (parse-single-byte b1 mods-alt), i + 2)
         else
           case utf8-at b (i + 1) of
-            Some (c, w) -> Some (EventKey (key-event (KeyChar c) mods-alt), i + 1 + w)
-            None -> Some (EventKey (key-event KeyEsc mods-none), i + 1)
+            Some (c, w) -> Some (Key (key (KeyChar c) mods-alt), i + 1 + w)
+            None -> Some (Key (key KeyEsc mods-none), i + 1)
     else if byte < 128 then
-      Some (EventKey (parse-single-byte byte mods-none), i + 1)
+      Some (Key (parse-single-byte byte mods-none), i + 1)
     else
       case utf8-at b i of
-        Some (c, w) -> Some (EventKey (key-event (KeyChar c) mods-none), i + w)
-        None -> Some (EventKey (key-event KeyNull mods-none), i + 1)
+        Some (c, w) -> Some (Key (key (KeyChar c) mods-none), i + w)
+        None -> Some (Key (key KeyNull mods-none), i + 1)
 
-#[decreases(bytes-len b - i)]
+#[decreases(bytes/len b - i)]
 parse-events-loop: Bytes -> Nat -> List Event -> List Event
 parse-events-loop b i acc =
-  if i >= bytes-len b then reverse acc
-  else case parse-next-event b i of
+  if i >= bytes/len b then reverse acc
+  else case parse-next b i of
     None -> reverse acc
     Some (ev, next-i) ->
       if next-i <= i then reverse (Cons ev acc)
@@ -580,45 +582,45 @@ parse-events b = parse-events-loop b 0 Nil
 -- ------------------------------------------------------------------
 
 data InputParser = {
-  ip-buf: Bytes,
-  ip-in-paste: Bool,
-  ip-paste-chunks: List String,
+  buf: Bytes,
+  in-paste: Bool,
+  paste-chunks: List String,
 
 }
 input-parser-new: InputParser
 input-parser-new = InputParser
-  { ip-buf = bytes-new 0
-  , ip-in-paste = False
-  , ip-paste-chunks = Nil
+  { buf = new 0
+  , in-paste = False
+  , paste-chunks = Nil
   }
 
 -- | True when trailing bytes (e.g. lone `ESC` or partial sequence) are held
 -- awaiting the next chunk or a short (~30 ms) ESC disambiguation timeout.
 input-parser-has-pending: InputParser -> Bool
-input-parser-has-pending p = not p.ip-in-paste && bytes-len p.ip-buf > 0
+input-parser-has-pending p = not p.in-paste && bytes/len p.buf > 0
 
 bytes-concat-two: Bytes -> Bytes -> Bytes
 bytes-concat-two a b =
-  let la = bytes-len a in
-  let lb = bytes-len b in
+  let la = bytes/len a in
+  let lb = bytes/len b in
   if la == 0 then b
   else if lb == 0 then a
   else
-    let out = bytes-new (la + lb) in
-    let _c1 = bytes-copy-range out a 0 0 la in
-    let _c2 = bytes-copy-range out b la 0 lb in
+    let out = new (la + lb) in
+    let _c1 = copy-range out a 0 0 la in
+    let _c2 = copy-range out b la 0 lb in
     out
 
 bytes-sub: Bytes -> Nat -> Nat -> Bytes
 bytes-sub bs start end =
-  if end <= start || end > bytes-len bs then bytes-new 0
+  if end <= start || end > bytes/len bs then new 0
   else
     let n = end - start in
-    let out = bytes-new n in
-    if start + n <= bytes-len bs then
-      let _c = bytes-copy-range out bs 0 start n in
+    let out = new n in
+    if start + n <= bytes/len bs then
+      let _c = copy-range out bs 0 start n in
       out
-    else bytes-new 0
+    else new 0
 
 utf8-expected-len: Nat -> Nat
 utf8-expected-len b =
@@ -676,8 +678,8 @@ stream-loop bs i len in-paste pchunks acc =
     case find-paste-end-opt bs i len of
       Some end-pos ->
         let piece = bytes-slice-to-string bs i end-pos in
-        let full = string-concat-all (reverse (Cons piece pchunks)) in
-        stream-loop bs (end-pos + 6) len False Nil (Cons (EventPaste full) acc)
+        let full = concat-all (reverse (Cons piece pchunks)) in
+        stream-loop bs (end-pos + 6) len False Nil (Cons (Paste full) acc)
       None ->
         -- Keep up to 5 trailing bytes in case `ESC[201~` spans the chunk boundary
         let avail = saturating-sub len i in
@@ -688,21 +690,21 @@ stream-loop bs i len in-paste pchunks acc =
               else pchunks
         in
         let tail = bytes-sub bs safe-end len in
-        (reverse acc, InputParser { ip-buf = tail, ip-in-paste = True, ip-paste-chunks = pchunks1 })
+        (reverse acc, InputParser { buf = tail, in-paste = True, paste-chunks = pchunks1 })
   else if i >= len then
-    (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+    (reverse acc, InputParser { buf = new 0, in-paste = False, paste-chunks = Nil })
   else
     let b0 = byte-at bs i in
     if b0 == 27 then
       if i + 1 >= len then
         -- Hold lone ESC for next chunk or 30ms disambiguation flush
-        (reverse acc, InputParser { ip-buf = bytes-sub bs i len, ip-in-paste = False, ip-paste-chunks = Nil })
+        (reverse acc, InputParser { buf = bytes-sub bs i len, in-paste = False, paste-chunks = Nil })
       else
         let b1 = byte-at bs (i + 1) in
         if b1 == 91 then
           -- CSI sequence
           if not (is-csi-complete bs (i + 2) len) then
-            (reverse acc, InputParser { ip-buf = bytes-sub bs i len, ip-in-paste = False, ip-paste-chunks = Nil })
+            (reverse acc, InputParser { buf = bytes-sub bs i len, in-paste = False, paste-chunks = Nil })
           else if is-paste-start-at bs i len then
             stream-loop bs (i + 6) len True Nil acc
           else case parse-csi bs (i + 2) len of
@@ -713,7 +715,7 @@ stream-loop bs i len in-paste pchunks acc =
         else if b1 == 79 then
           -- SS3 sequence (`ESC O <ch>`)
           if i + 2 >= len then
-            (reverse acc, InputParser { ip-buf = bytes-sub bs i len, ip-in-paste = False, ip-paste-chunks = Nil })
+            (reverse acc, InputParser { buf = bytes-sub bs i len, in-paste = False, paste-chunks = Nil })
           else case parse-ss3 bs (i + 2) len of
             None -> stream-loop bs (i + 2) len False Nil acc
             Some (ev, next-i) ->
@@ -722,28 +724,28 @@ stream-loop bs i len in-paste pchunks acc =
         else if b1 >= 128 then
           let need = utf8-expected-len b1 in
           if i + 1 + need > len then
-            (reverse acc, InputParser { ip-buf = bytes-sub bs i len, ip-in-paste = False, ip-paste-chunks = Nil })
-          else case parse-next-event bs i of
-            None -> (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+            (reverse acc, InputParser { buf = bytes-sub bs i len, in-paste = False, paste-chunks = Nil })
+          else case parse-next bs i of
+            None -> (reverse acc, InputParser { buf = new 0, in-paste = False, paste-chunks = Nil })
             Some (ev, next-i) ->
               let step = if next-i > i then next-i else i + 1 in
               stream-loop bs step len False Nil (Cons ev acc)
-        else case parse-next-event bs i of
-          None -> (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+        else case parse-next bs i of
+          None -> (reverse acc, InputParser { buf = new 0, in-paste = False, paste-chunks = Nil })
           Some (ev, next-i) ->
             let step = if next-i > i then next-i else i + 1 in
             stream-loop bs step len False Nil (Cons ev acc)
     else if b0 >= 128 then
       let need = utf8-expected-len b0 in
       if i + need > len then
-        (reverse acc, InputParser { ip-buf = bytes-sub bs i len, ip-in-paste = False, ip-paste-chunks = Nil })
-      else case parse-next-event bs i of
-        None -> (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+        (reverse acc, InputParser { buf = bytes-sub bs i len, in-paste = False, paste-chunks = Nil })
+      else case parse-next bs i of
+        None -> (reverse acc, InputParser { buf = new 0, in-paste = False, paste-chunks = Nil })
         Some (ev, next-i) ->
           let step = if next-i > i then next-i else i + 1 in
           stream-loop bs step len False Nil (Cons ev acc)
-    else case parse-next-event bs i of
-      None -> (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+    else case parse-next bs i of
+      None -> (reverse acc, InputParser { buf = new 0, in-paste = False, paste-chunks = Nil })
       Some (ev, next-i) ->
         let step = if next-i > i then next-i else i + 1 in
         stream-loop bs step len False Nil (Cons ev acc)
@@ -752,12 +754,12 @@ stream-loop bs i len in-paste pchunks acc =
 -- complete events parsed so far and the updated parser state.
 input-parser-feed: Bytes -> InputParser -> (List Event, InputParser)
 input-parser-feed chunk p =
-  let combined = bytes-concat-two p.ip-buf chunk in
-  stream-loop combined 0 (bytes-len combined) p.ip-in-paste p.ip-paste-chunks Nil
+  let combined = bytes-concat-two p.buf chunk in
+  stream-loop combined 0 (bytes/len combined) p.in-paste p.paste-chunks Nil
 
 -- | Flush any pending lone `ESC` (or truncated sequence) after the SSH
 -- disambiguation timeout expires with no additional bytes arriving.
 input-parser-flush-esc: InputParser -> (List Event, InputParser)
 input-parser-flush-esc p =
-  if p.ip-in-paste || bytes-len p.ip-buf == 0 then (Nil, p)
-  else (parse-events p.ip-buf, input-parser-new)
+  if p.in-paste || bytes/len p.buf == 0 then (Nil, p)
+  else (parse-events p.buf, input-parser-new)

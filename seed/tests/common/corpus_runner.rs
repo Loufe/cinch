@@ -370,10 +370,10 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 pub fn cinch_byte_literal(hex: &str) -> String {
     let data = hex_decode(hex);
     match std::str::from_utf8(&data) {
-        Ok(s) => format!("(string-to-bytes {})", cinch_literal(s)),
+        Ok(s) => format!("(string/to-bytes {})", cinch_literal(s)),
         Err(_) => {
             let items: Vec<String> = data.iter().map(|b| b.to_string()).collect();
-            format!("(bytes-from-list {})", list_of(&items))
+            format!("(bytes/from-list {})", list_of(&items))
         }
     }
 }

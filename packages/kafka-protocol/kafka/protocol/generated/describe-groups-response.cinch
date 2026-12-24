@@ -2,23 +2,25 @@
 -- API key: 15 | Valid versions: 0-6 | Flexible versions: 5+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (
+  KafkaString, mk-kafka-string, null-kafka-string, KafkaBytes, mk-kafka-bytes, KafkaArray,
+  empty-kafka-array)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-i16-be, put-i32-be, run-put-with, get-i16-be, get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export DescribedGroupMember (..), default-described-group-member, put-described-group-member, get-described-group-member, DescribeGroupsResponseDescribedGroup (..), default-describe-groups-response-described-group
-export put-describe-groups-response-described-group, get-describe-groups-response-described-group, DescribeGroupsResponse (..), default-describe-groups-response, put-describe-groups-response, get-describe-groups-response
-export encode-describe-groups-response, decode-describe-groups-response, describe-groups-response-meta, describe-groups-response-min-version, describe-groups-response-max-version
+export DescribedGroupMember (..), default-described-group-member, put-described-group-member, get-described-group-member, DescribeGroupsResponseDescribedGroup (..), default-described-group
+export put-described-group, get-described-group, DescribeGroupsResponse (..), default, put, get
+export encode, decode, describe-groups-response-meta, min-version, max-version
 
 data DescribedGroupMember = {
   member-id: KafkaString,
@@ -30,7 +32,7 @@ data DescribedGroupMember = {
 
 }
 default-described-group-member: DescribedGroupMember
-default-described-group-member = DescribedGroupMember { member-id = mk-kafka-string "", group-instance-id = null-kafka-string, client-id = mk-kafka-string "", client-host = mk-kafka-string "", member-metadata = mk-kafka-bytes (bytes-new 0), member-assignment = mk-kafka-bytes (bytes-new 0) }
+default-described-group-member = DescribedGroupMember { member-id = mk-kafka-string "", group-instance-id = null-kafka-string, client-id = mk-kafka-string "", client-host = mk-kafka-string "", member-metadata = mk-kafka-bytes (new 0), member-assignment = mk-kafka-bytes (new 0) }
 
 put-described-group-member: I16 -> BytesBuilder %1 -> DescribedGroupMember -> BytesBuilder
 put-described-group-member ver bb0 msg =
@@ -42,7 +44,7 @@ put-described-group-member ver bb0 msg =
   let bb6 = (put-versioned-bytes ver 5) bb5 msg.member-assignment in
   if ge-i16 ver 5 then put-empty-tagged-fields bb6 else bb6
 
-get-described-group-member: I16 -> Bytes -> I64 -> I64 -> Result WireError (DescribedGroupMember, I64)
+get-described-group-member: I16 -> Bytes -> I64 -> I64 -> Result Error (DescribedGroupMember, I64)
 get-described-group-member ver buf p0 end =
   case get-versioned-string ver 5 buf p0 end of
     Err e -> Err e
@@ -78,11 +80,11 @@ data DescribeGroupsResponseDescribedGroup = {
   authorized-operations: I32,
 
 }
-default-describe-groups-response-described-group: DescribeGroupsResponseDescribedGroup
-default-describe-groups-response-described-group = DescribeGroupsResponseDescribedGroup { error-code = 0, error-message = null-kafka-string, group-id = mk-kafka-string "", group-state = mk-kafka-string "", protocol-type = mk-kafka-string "", protocol-data = mk-kafka-string "", members = empty-kafka-array, authorized-operations = -2147483648 }
+default-described-group: DescribeGroupsResponseDescribedGroup
+default-described-group = DescribeGroupsResponseDescribedGroup { error-code = 0, error-message = null-kafka-string, group-id = mk-kafka-string "", group-state = mk-kafka-string "", protocol-type = mk-kafka-string "", protocol-data = mk-kafka-string "", members = empty-kafka-array, authorized-operations = -2147483648 }
 
-put-describe-groups-response-described-group: I16 -> BytesBuilder %1 -> DescribeGroupsResponseDescribedGroup -> BytesBuilder
-put-describe-groups-response-described-group ver bb0 msg =
+put-described-group: I16 -> BytesBuilder %1 -> DescribeGroupsResponseDescribedGroup -> BytesBuilder
+put-described-group ver bb0 msg =
   let bb1 = put-i16-be bb0 msg.error-code in
   let bb2 = if ge-i16 ver 6 then (put-versioned-string ver 5) bb1 msg.error-message else bb1 in
   let bb3 = (put-versioned-string ver 5) bb2 msg.group-id in
@@ -93,8 +95,8 @@ put-describe-groups-response-described-group ver bb0 msg =
   let bb8 = if ge-i16 ver 3 then put-i32-be bb7 msg.authorized-operations else bb7 in
   if ge-i16 ver 5 then put-empty-tagged-fields bb8 else bb8
 
-get-describe-groups-response-described-group: I16 -> Bytes -> I64 -> I64 -> Result WireError (DescribeGroupsResponseDescribedGroup, I64)
-get-describe-groups-response-described-group ver buf p0 end =
+get-described-group: I16 -> Bytes -> I64 -> I64 -> Result Error (DescribeGroupsResponseDescribedGroup, I64)
+get-described-group ver buf p0 end =
   case get-i16-be buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -129,21 +131,21 @@ data DescribeGroupsResponse = {
   groups: KafkaArray DescribeGroupsResponseDescribedGroup,
 
 }
-default-describe-groups-response: DescribeGroupsResponse
-default-describe-groups-response = DescribeGroupsResponse { throttle-time-ms = 0, groups = empty-kafka-array }
+default: DescribeGroupsResponse
+default = DescribeGroupsResponse { throttle-time-ms = 0, groups = empty-kafka-array }
 
-put-describe-groups-response: I16 -> BytesBuilder %1 -> DescribeGroupsResponse -> BytesBuilder
-put-describe-groups-response ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> DescribeGroupsResponse -> BytesBuilder
+put ver bb0 msg =
   let bb1 = if ge-i16 ver 1 then put-i32-be bb0 msg.throttle-time-ms else bb0 in
-  let bb2 = (put-versioned-array ver 5 (put-describe-groups-response-described-group ver)) bb1 msg.groups in
+  let bb2 = (put-versioned-array ver 5 (put-described-group ver)) bb1 msg.groups in
   if ge-i16 ver 5 then put-empty-tagged-fields bb2 else bb2
 
-get-describe-groups-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (DescribeGroupsResponse, I64)
-get-describe-groups-response ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (DescribeGroupsResponse, I64)
+get ver buf p0 end =
   case (if ge-i16 ver 1 then get-i32-be buf p0 end else Ok (0, p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
-      case get-versioned-array ver 5 (get-describe-groups-response-described-group ver) buf p1 end of
+      case get-versioned-array ver 5 (get-described-group ver) buf p1 end of
         Err e -> Err e
         Ok (v1, p2) ->
           case (if ge-i16 ver 5 then skip-tagged-fields buf p2 end else Ok p2) of
@@ -151,32 +153,32 @@ get-describe-groups-response ver buf p0 end =
             Ok p-tags ->
               Ok (DescribeGroupsResponse { throttle-time-ms = v0, groups = v1 }, p-tags)
 
-describe-groups-response-min-version: I16
-describe-groups-response-min-version = 0
+min-version: I16
+min-version = 0
 
-describe-groups-response-max-version: I16
-describe-groups-response-max-version = 6
+max-version: I16
+max-version = 6
 
-describe-groups-response-meta: MessageMeta
-describe-groups-response-meta = MessageMeta { api-key = 15, min-version = 0, max-version = 6, flexible-version = Some 5 }
+describe-groups-response-meta: Meta
+describe-groups-response-meta = Meta { api-key = 15, min-version = 0, max-version = 6, flexible-version = Some 5 }
 
-encode-describe-groups-response: I16 -> DescribeGroupsResponse -> Result WireError Bytes
-encode-describe-groups-response ver msg =
+encode: I16 -> DescribeGroupsResponse -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 0 && le-i16 ver 6 then
-    Ok (run-wire-put-with (put-describe-groups-response ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "DescribeGroupsResponse" ver)
+    Err (UnsupportedVersion "DescribeGroupsResponse" ver)
 
-decode-describe-groups-response: I16 -> Bytes -> Result WireError DescribeGroupsResponse
-decode-describe-groups-response ver buf =
+decode: I16 -> Bytes -> Result Error DescribeGroupsResponse
+decode ver buf =
   if ge-i16 ver 0 && le-i16 ver 6 then
-    run-wire-get (get-describe-groups-response ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "DescribeGroupsResponse" ver)
+    Err (UnsupportedVersion "DescribeGroupsResponse" ver)
 
-instance KafkaMessage_DescribeGroupsResponse: KafkaMessage DescribeGroupsResponse
+instance KafkaMessage_DescribeGroupsResponse: Message DescribeGroupsResponse
   message-meta _ = describe-groups-response-meta
 
 instance WireCodec_DescribeGroupsResponse: WireCodec DescribeGroupsResponse
-  wire-encode ver msg = encode-describe-groups-response ver msg
-  wire-decode ver buf = decode-describe-groups-response ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

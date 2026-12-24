@@ -18,22 +18,23 @@
 -- This module has no seed or replay state. Deterministic generators belong
 -- to separate APIs; draws use the operating-system provider.
 
-import data/bytes
+import data/bytes as bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export RandomError, EmptyBound, EmptyRange
-export random-bytes, random-u64, random-u64-below, random-u64-in-range
-export hex-of-bytes, random-hex
+export Error, EmptyBound, EmptyRange
+export bytes, u64, u64-below, u64-in-range
+export hex-of-bytes, hex
 
 
 -- | Invalid bounds and intervals for otherwise well-formed random draws.
-data RandomError
-  | EmptyBound: RandomError
-  | EmptyRange: RandomError
+data Error
+  | EmptyBound: Error
+  | EmptyRange: Error
 
 -- | Obtain an owned entropy buffer through the recognized runtime intrinsic.
 -- The checker pins this signature exactly (`Nat -> Bytes`), so the
@@ -44,38 +45,38 @@ foreign import ccall "cinch.runtime.randomBytes" raw-random-bytes: Nat -> Bytes
 -- | Exact private conversion from `U64` to `Nat` for Stage-0 `randomBytes`.
 u64-to-nat: U64 -> Nat
 u64-to-nat w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    add (mul hi 4294967296) lo
 
 -- | Request exactly `n` owned bytes from the operating-system entropy source.
 -- `n = 0` is the
 -- legal empty request. Every draw here names this call; nothing holds
 -- state between calls.
-random-bytes: U64 -> [IO] Bytes
-random-bytes n = raw-random-bytes (u64-to-nat n)
+bytes: U64 -> [IO] Bytes
+bytes n = raw-random-bytes (u64-to-nat n)
 
 -- | Draw one full machine word of entropy as a `U64`, uniform over
 -- `0 .. 2^64 - 1` (eight bytes, so no acceptance region is needed).
 -- The draw is bound before it is read (the `draw-below-u64` shape below):
 -- one binding keeps the value read identical to the value drawn, and
 -- it preserves the explicit lifetime of the buffer during decoding.
-random-u64: [IO] U64
-random-u64 = do
-  b <- random-bytes 8
-  if 8 <= bytes-len-i64 b then bytes-load-le64-at b 0 else 0
+u64: [IO] U64
+u64 = do
+  b <- bytes 8
+  if 8 <= len-i64 b then load-le64-at b 0 else 0
 
 -- | Draw a uniform value below `bound` by rejection sampling over
 -- `byte-width-u64 bound` bytes, accepting only a whole multiple of the bound.
 -- `bound = 0` is `Err EmptyBound`; bound one makes an empty provider
 -- request and returns zero.
-random-u64-below: U64 -> [IO] Result RandomError U64
-random-u64-below bound =
+u64-below: U64 -> [IO] Result Error U64
+u64-below bound =
   if eq-u64 bound 0 then Err EmptyBound
   else if eq-u64 bound 1 then do
-    _ <- random-bytes 0
+    _ <- bytes 0
     Ok 0
   else draw-below-u64 bound (byte-width-u64 bound)
 
@@ -83,10 +84,10 @@ random-u64-below bound =
 -- upper): the offset draw shifted by `lo`. An empty range (`hi <= lo`,
 -- which also covers an inverted one) is `Err EmptyRange`; `hi - lo` is
 -- only formed after that guard, so the subtraction cannot underflow.
-random-u64-in-range: U64 -> U64 -> [IO] Result RandomError U64
-random-u64-in-range lo hi =
+u64-in-range: U64 -> U64 -> [IO] Result Error U64
+u64-in-range lo hi =
   if le-u64 hi lo then Err EmptyRange
-  else case random-u64-below (wrapping-sub-u64 hi lo) of
+  else case u64-below (wrapping-sub-u64 hi lo) of
     Err e -> Err e
     Ok d -> Ok (wrapping-add-u64 lo d)
 
@@ -98,23 +99,23 @@ random-u64-in-range lo hi =
 -- it total, the `Data.Symbol`/`Data.Complex` convention).
 hex-of-bytes: Bytes -> String
 hex-of-bytes b =
-  let out = bytes-new (2 * bytes-len b) in
+  let out = new (2 * bytes/len b) in
   let u = hex-fill b 0 out 0 in
-  case string-from-bytes out of
+  case from-bytes out of
     Some s -> s
-    None -> empty-string
+    None -> empty
 
 -- | Request `n` entropy bytes and render them as `2 * n` lowercase hex characters.
-random-hex: U64 -> [IO] String
-random-hex n = hex-of-bytes (random-bytes n)
+hex: U64 -> [IO] String
+hex n = hex-of-bytes (bytes n)
 
 -- | Repeat draws until one lies below the largest whole multiple of `bound`.
 -- Each residue then has the same number of accepted inputs.
 #[diverges]
-draw-below-u64: U64 -> U64 -> [IO] Result RandomError U64
+draw-below-u64: U64 -> U64 -> [IO] Result Error U64
 draw-below-u64 bound w = do
-  buf <- random-bytes w
-  let v = bytes-to-u64 buf 0 (bytes-len-i64 buf) 0
+  buf <- bytes w
+  let v = bytes-to-u64 buf 0 (len-i64 buf) 0
   case lt-u64 w 8 of
     True ->
       let
@@ -150,8 +151,8 @@ draw-below-u64 bound w = do
 -- The first byte is the most significant, keeping a fresh draw uniform over `0 .. 256^n - 1`.
 bytes-to-u64: Bytes -> I64 -> I64 -> U64 -> U64
 bytes-to-u64 b i len acc =
-  if 0 <= i && i < len && i < bytes-len-i64 b then
-    let next = bit-or-u64 (wrapping-shl-u64 acc 8) (u8-to-u64 (bytes-get-u8-at b i)) in
+  if 0 <= i && i < len && i < len-i64 b then
+    let next = bit-or-u64 (wrapping-shl-u64 acc 8) (u8-to-u64 (get-u8-at b i)) in
     bytes-to-u64 b (wrapping-add-i64 i 1) len next
   else acc
 
@@ -167,12 +168,12 @@ byte-width-u64 bound =
 -- | Fill `out` with two lowercase hexadecimal bytes per input byte starting at `i` / `oi`.
 hex-fill: Bytes -> I64 -> Bytes -> I64 -> Unit
 hex-fill b i out oi =
-  if 0 <= i && i < bytes-len-i64 b && 0 <= oi && oi < bytes-len-i64 out then
+  if 0 <= i && i < len-i64 b && 0 <= oi && oi < len-i64 out then
     let oi1 = wrapping-add-i64 oi 1 in
-    if 0 <= oi1 && oi1 < bytes-len-i64 out then
-      let v = bytes-get-u8-at b i in
-      let hi = bytes-set-u8-at out oi (hex-digit-u8 (wrapping-shr-u8 v 4)) in
-      let lo = bytes-set-u8-at out oi1 (hex-digit-u8 (bit-and-u8 v 15)) in
+    if 0 <= oi1 && oi1 < len-i64 out then
+      let v = get-u8-at b i in
+      let hi = set-u8-at out oi (hex-digit-u8 (wrapping-shr-u8 v 4)) in
+      let lo = set-u8-at out oi1 (hex-digit-u8 (bit-and-u8 v 15)) in
       hex-fill b (wrapping-add-i64 i 1) out (wrapping-add-i64 oi 2)
     else ()
   else ()

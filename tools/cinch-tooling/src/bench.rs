@@ -2,7 +2,7 @@ use crate::*;
 use crate::profile;
 use cinch_bootstrap::sys;
 use std::{collections::BTreeMap,fs,path::{Path,PathBuf},time::Instant};
-const HELLO:&str="import data/path (path-from-string)\nimport effect/fs (fs-write)\nmain: [IO r] Int\nmain = case fs-write (path-from-string \"/dev/stdout\") (string-to-bytes \"Hello, world!\\n\") of\n  Ok _ -> 0\n  Err error -> 1\n";
+const HELLO:&str="import data/path (from-string)\nimport effect/fs (fs-write)\nimport data/string as string\nmain: [IO r] Int\nmain = case fs-write (from-string \"/dev/stdout\") (string/to-bytes \"Hello, world!\\n\") of\n  Ok _ -> 0\n  Err error -> 1\n";
 #[repr(C)]#[derive(Default)]struct Timeval{seconds:std::os::raw::c_long,micros:std::os::raw::c_long}
 #[repr(C)]#[derive(Default)]struct Usage{user:Timeval,system:Timeval,rest:[std::os::raw::c_long;14]}
 fn child_cpu()->Result<f64>{extern "C"{fn getrusage(who:i32,usage:*mut Usage)->i32;}let mut usage=Usage::default();if unsafe{getrusage(-1,&mut usage)}!=0{return Err(std::io::Error::last_os_error().to_string());}Ok((usage.user.seconds+usage.system.seconds)as f64+(usage.user.micros+usage.system.micros)as f64/1e6)}

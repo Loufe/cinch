@@ -1,0 +1,265 @@
+-- | cinch/library/workspace: deterministic workspace discovery.
+--
+-- Walks a project root, skips build output directories, reads every Cinch
+-- source as UTF-8, and derives a module name from package paths:
+-- `packages/<pkg>/src/<module>.cinch` -> `<module>`,
+-- `compiler/cinch/...` -> `cinch/...`, other files keep their relative stem.
+
+import data/path as path
+import cinch/library/syntax (parse-module, exported-symbols)
+import cinch/library/types
+import data/list (List, Nil, Cons, reverse, map, append, any, partition)
+import data/option (Option, None, Some)
+import data/path (Path, from-string, to-string, basename)
+import data/result (Result, Ok, Err)
+import data/string (from-bytes, to-bytes, char-at, length, slice, concat, empty)
+import effect/fs (Error, FileKind, IsDirectory, IsFile, file-meta-kind, list, metadata, read)
+import text/scan (string-ends-with, string-split-on, string-starts-with, string-drop)
+import cinch/soa/index (nat-to-u64-clamped)
+
+export load-workspace, workspace-module-for-name, workspace-module-for-path, workspace-prefix-files, matching-texts, glob-matches?
+
+skip-dir: String -> Bool
+skip-dir name =
+  name == ".git" || name == ".jj" || name == "build" || name == "target"
+    || name == "node_modules" || name == "dist" || name == "result"
+    || name == ".direnv" || name == ".devenv" || name == ".cache"
+
+join-rel: String -> String -> String
+join-rel base name = if base == "" then name else concat base (concat "/" name)
+
+entry-kind: Path -> [IO r] Result Error FileKind
+entry-kind p = case metadata p of
+  Err e -> Err e
+  Ok info -> Ok (file-meta-kind info)
+
+-- Returns (relative path, full path) for `.cinch` regular files. Ordering is
+-- the sorted directory order returned by fs-list, depth first.
+#[diverges]
+walk-files: Path -> String -> String -> List (String, String) -> [IO r] List (String, String)
+walk-files root rel-base full-base acc =
+  case list (if rel-base == "" then root else path/join root (from-string rel-base)) of
+    Err _ -> acc
+    Ok names -> walk-entries root rel-base full-base names acc
+
+#[diverges]
+walk-entries: Path -> String -> String -> List String -> List (String, String) -> [IO r] List (String, String)
+walk-entries root rel-base full-base names acc = case names of
+  [] -> acc
+  name : rest ->
+    let rel = join-rel rel-base name
+        full = join-rel full-base name
+        full-path = from-string full
+    in case entry-kind full-path of
+      Err _ -> walk-entries root rel-base full-base rest acc
+      Ok kind -> case kind of
+        IsDirectory ->
+          if skip-dir name then walk-entries root rel-base full-base rest acc
+          else walk-entries root rel-base full-base rest (walk-files root rel full acc)
+        IsFile ->
+          if string-ends-with ".cinch" name || name == "package.toml" then
+            walk-entries root rel-base full-base rest ((rel, full) : acc)
+          else walk-entries root rel-base full-base rest acc
+        other -> walk-entries root rel-base full-base rest acc
+
+tail-of: List (String, String) -> List (String, String)
+tail-of xs = reverse xs
+
+read-workspace-files: List (String, String) -> List WorkspaceModule -> [IO r] Result LibraryError (List WorkspaceModule)
+read-workspace-files files acc = case files of
+  [] -> Ok (reverse acc)
+  (rel, full) : rest -> case read (from-string full) of
+    Err _ -> Err (WorkspaceReadFailed full)
+    Ok bytes -> case from-bytes bytes of
+      None -> Err (WorkspaceInvalidUtf8 full)
+      Some text ->
+        let name = module-name-for-rel rel
+            base = WorkspaceModule full name text bytes []
+            exps = case parse-module base of
+              Ok parsed -> exported-symbols parsed
+              Err _ -> []
+            mod-rec = WorkspaceModule full name text bytes exps
+        in read-workspace-files rest (mod-rec : acc)
+
+filter-modules: List (String, String) -> List (String, String) -> List (String, String)
+filter-modules files acc = case files of
+  [] -> reverse acc
+  (rel, full) : rest ->
+    if string-ends-with ".cinch" rel then filter-modules rest ((rel, full) : acc)
+    else filter-modules rest acc
+
+filter-manifests: List (String, String) -> List (String, String) -> List (String, String)
+filter-manifests files acc = case files of
+  [] -> reverse acc
+  (rel, full) : rest ->
+    if string-ends-with "package.toml" rel then filter-manifests rest ((rel, full) : acc)
+    else filter-manifests rest acc
+
+read-manifest-texts: List (String, String) -> List (String, String) -> [IO r] Result LibraryError (List (String, String))
+read-manifest-texts manifests acc = case manifests of
+  [] -> Ok (reverse acc)
+  (rel, full) : rest -> case read (from-string full) of
+    Err _ -> Err (WorkspaceReadFailed full)
+    Ok bytes -> case from-bytes bytes of
+      None -> Err (WorkspaceInvalidUtf8 full)
+      Some text -> read-manifest-texts rest ((full, text) : acc)
+
+load-workspace: String -> [IO r] Result LibraryError Workspace
+load-workspace root-text = do
+  let root = from-string root-text
+  raw <- walk-files root "" root-text []
+  let files = tail-of raw
+  let modules = filter-modules files []
+  let manifests = filter-manifests files []
+  case read-workspace-files modules [] of
+    Err e -> Err e
+    Ok mods -> do
+      mres <- read-manifest-texts manifests []
+      case mres of
+        Err e -> Err e
+        Ok ms -> Ok (Workspace root-text mods ms)
+
+module-name-for-rel: String -> String
+module-name-for-rel rel =
+  if string-starts-with "packages/" rel then package-module-name rel
+  else if string-starts-with "compiler/cinch/" rel then compiler-module-name rel
+  else stem-of rel
+
+package-module-name: String -> String
+package-module-name rel =
+  case rest-after "packages/" rel of
+    Some rest -> case rest-after-first-slash rest of
+      Some inside ->
+        let stripped = if string-starts-with "src/" inside then string-drop 4 inside else inside
+        in strip-ext stripped
+      None -> strip-ext rest
+    None -> strip-ext rel
+
+compiler-module-name: String -> String
+compiler-module-name rel = strip-ext (string-drop 9 rel)
+
+stem-of: String -> String
+stem-of rel =
+  let base = basename (from-string rel)
+  in if string-ends-with ".cinch" base then
+    case decide ((6: Nat) <= length base) of
+      Yes w -> slice base 0 (length base - 6)
+      No w -> base
+  else base
+
+strip-ext: String -> String
+strip-ext s =
+  if string-ends-with ".cinch" s then
+    case decide ((6: Nat) <= length s) of
+      Yes w -> slice s 0 (length s - 6)
+      No w -> s
+  else s
+
+rest-after: String -> String -> Option String
+rest-after prefix s =
+  if string-starts-with prefix s then Some (string-drop (nat-to-u64-clamped (length prefix)) s) else None
+
+rest-after-first-slash: String -> Option String
+rest-after-first-slash s = rest-after-slash s 0
+rest-after-slash: String -> Nat -> Option String
+rest-after-slash s i =
+  if i >= length s then None
+  else case char-at s i of
+    Some c -> if c == '/' then Some (slice s (i + 1) (length s)) else rest-after-slash s (i + 1)
+    None -> None
+
+workspace-module-for-name: Workspace -> String -> Option WorkspaceModule
+workspace-module-for-name ws name = find-module ws.workspace-files name
+
+find-module: List WorkspaceModule -> String -> Option WorkspaceModule
+find-module mods name = case mods of
+  [] -> None
+  m : rest -> if m.workspace-module-name == name then Some m else find-module rest name
+
+workspace-module-for-path: Workspace -> String -> Option WorkspaceModule
+workspace-module-for-path ws path = find-module-path ws.workspace-files path
+
+find-module-path: List WorkspaceModule -> String -> Option WorkspaceModule
+find-module-path mods path = case mods of
+  [] -> None
+  m : rest -> if m.workspace-module-path == path then Some m else find-module-path rest path
+
+workspace-prefix-files: Workspace -> String -> List WorkspaceModule
+workspace-prefix-files ws prefix = filter-prefix ws.workspace-files prefix []
+
+filter-prefix: List WorkspaceModule -> String -> List WorkspaceModule -> List WorkspaceModule
+filter-prefix mods prefix acc = case mods of
+  [] -> reverse acc
+  m : rest ->
+    if string-starts-with prefix m.workspace-module-path then filter-prefix rest prefix (m : acc)
+    else filter-prefix rest prefix acc
+
+-- ---------------------------------------------------------------- text files
+
+-- `*` stands for any run of characters inside one path segment.
+segment-matches?: String -> String -> Bool
+segment-matches? pattern segment = case string-split-on "*" pattern of
+  [exact] -> exact == segment
+  first : rest -> case strip-text first segment of
+    Some remaining -> star-rest rest remaining
+    None -> False
+  [] -> False
+
+strip-text: String -> String -> Option String
+strip-text prefix s = if string-starts-with prefix s then Some (string-drop (nat-to-u64-clamped (length prefix)) s) else None
+
+#[diverges]
+star-rest: List String -> String -> Bool
+star-rest parts text = case parts of
+  [] -> text == ""
+  [final] -> string-ends-with final text
+  part : rest -> case strip-text part text of
+    Some remaining -> star-rest rest remaining || (text /= "" && star-rest parts (string-drop 1 text))
+    None -> text /= "" && star-rest parts (string-drop 1 text)
+
+#[diverges]
+segments-match?: List String -> List String -> Bool
+segments-match? pattern path = case (pattern, path) of
+  ([], []) -> True
+  ("**" : more, []) -> segments-match? more []
+  ("**" : more, _ : rest) -> segments-match? more path || segments-match? pattern rest
+  (p : more, s : rest) -> segment-matches? p s && segments-match? more rest
+  _ -> False
+
+-- Whether the globs select a path. A glob written `!pattern` excludes.
+glob-matches?: List String -> String -> Bool
+glob-matches? globs path =
+  let segments = string-split-on "/" path
+      hit = \g -> segments-match? (string-split-on "/" g) segments
+      (excluded, included) = partition (string-starts-with "!") globs
+  in any hit included && not (any (\g -> hit (string-drop 1 g)) excluded)
+
+#[diverges]
+walk-texts: List String -> String -> String -> List String -> List (String, String) -> [IO r] List (String, String)
+walk-texts globs rel-base full-base names acc = case names of
+  [] -> acc
+  name : rest ->
+    let rel = join-rel rel-base name
+        full = join-rel full-base name
+    in case entry-kind (from-string full) of
+      Ok IsDirectory ->
+        if skip-dir name then walk-texts globs rel-base full-base rest acc
+        else (case list (from-string full) of
+          Ok inner -> walk-texts globs rel-base full-base rest (walk-texts globs rel full inner acc)
+          Err _ -> walk-texts globs rel-base full-base rest acc)
+      Ok IsFile ->
+        if string-ends-with ".cinch" name || not (glob-matches? globs rel) then walk-texts globs rel-base full-base rest acc
+        else (case read (from-string full) of
+          Ok content -> (case from-bytes content of
+            Some text -> walk-texts globs rel-base full-base rest ((full, text) : acc)
+            None -> walk-texts globs rel-base full-base rest acc)
+          Err _ -> walk-texts globs rel-base full-base rest acc)
+      _ -> walk-texts globs rel-base full-base rest acc
+
+-- UTF-8 files other than Cinch sources whose workspace path matches.
+matching-texts: String -> List String -> [IO r] List (String, String)
+matching-texts root globs = case globs of
+  [] -> []
+  _ -> case list (from-string root) of
+    Ok names -> walk-texts globs "" root names []
+    Err _ -> []

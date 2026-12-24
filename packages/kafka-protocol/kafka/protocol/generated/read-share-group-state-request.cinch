@@ -2,40 +2,39 @@
 -- API key: 84 | Valid versions: 0 | Flexible versions: 0+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (KafkaString, mk-kafka-string, KafkaArray, empty-kafka-array, Uuid, null-uuid)
+import kafka/protocol/wire (Error, UnsupportedVersion, put-i32-be, run-put-with, get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export ReadShareGroupStateRequestPartitionData (..), default-read-share-group-state-request-partition-data, put-read-share-group-state-request-partition-data, get-read-share-group-state-request-partition-data, ReadStateData (..), default-read-state-data
-export put-read-state-data, get-read-state-data, ReadShareGroupStateRequest (..), default-read-share-group-state-request, put-read-share-group-state-request, get-read-share-group-state-request
-export encode-read-share-group-state-request, decode-read-share-group-state-request, read-share-group-state-request-meta, read-share-group-state-request-min-version, read-share-group-state-request-max-version
+export ReadShareGroupStateRequestPartitionData (..), default-partition-data, put-partition-data, get-partition-data, ReadStateData (..), default-read-state-data
+export put-read-state-data, get-read-state-data, ReadShareGroupStateRequest (..), default, put, get
+export encode, decode, read-share-group-state-request-meta, min-version, max-version
 
 data ReadShareGroupStateRequestPartitionData = {
   partition: I32,
   leader-epoch: I32,
 
 }
-default-read-share-group-state-request-partition-data: ReadShareGroupStateRequestPartitionData
-default-read-share-group-state-request-partition-data = ReadShareGroupStateRequestPartitionData { partition = 0, leader-epoch = 0 }
+default-partition-data: ReadShareGroupStateRequestPartitionData
+default-partition-data = ReadShareGroupStateRequestPartitionData { partition = 0, leader-epoch = 0 }
 
-put-read-share-group-state-request-partition-data: I16 -> BytesBuilder %1 -> ReadShareGroupStateRequestPartitionData -> BytesBuilder
-put-read-share-group-state-request-partition-data ver bb0 msg =
+put-partition-data: I16 -> BytesBuilder %1 -> ReadShareGroupStateRequestPartitionData -> BytesBuilder
+put-partition-data ver bb0 msg =
   let bb1 = put-i32-be bb0 msg.partition in
   let bb2 = put-i32-be bb1 msg.leader-epoch in
   if ge-i16 ver 0 then put-empty-tagged-fields bb2 else bb2
 
-get-read-share-group-state-request-partition-data: I16 -> Bytes -> I64 -> I64 -> Result WireError (ReadShareGroupStateRequestPartitionData, I64)
-get-read-share-group-state-request-partition-data ver buf p0 end =
+get-partition-data: I16 -> Bytes -> I64 -> I64 -> Result Error (ReadShareGroupStateRequestPartitionData, I64)
+get-partition-data ver buf p0 end =
   case get-i32-be buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -48,7 +47,7 @@ get-read-share-group-state-request-partition-data ver buf p0 end =
               Ok (ReadShareGroupStateRequestPartitionData { partition = v0, leader-epoch = v1 }, p-tags)
 
 data ReadStateData = {
-  topic-id: KafkaUuid,
+  topic-id: Uuid,
   partitions: KafkaArray ReadShareGroupStateRequestPartitionData,
 
 }
@@ -58,15 +57,15 @@ default-read-state-data = ReadStateData { topic-id = null-uuid, partitions = emp
 put-read-state-data: I16 -> BytesBuilder %1 -> ReadStateData -> BytesBuilder
 put-read-state-data ver bb0 msg =
   let bb1 = put-kafka-uuid bb0 msg.topic-id in
-  let bb2 = (put-versioned-array ver 0 (put-read-share-group-state-request-partition-data ver)) bb1 msg.partitions in
+  let bb2 = (put-versioned-array ver 0 (put-partition-data ver)) bb1 msg.partitions in
   if ge-i16 ver 0 then put-empty-tagged-fields bb2 else bb2
 
-get-read-state-data: I16 -> Bytes -> I64 -> I64 -> Result WireError (ReadStateData, I64)
+get-read-state-data: I16 -> Bytes -> I64 -> I64 -> Result Error (ReadStateData, I64)
 get-read-state-data ver buf p0 end =
   case get-kafka-uuid buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
-      case get-versioned-array ver 0 (get-read-share-group-state-request-partition-data ver) buf p1 end of
+      case get-versioned-array ver 0 (get-partition-data ver) buf p1 end of
         Err e -> Err e
         Ok (v1, p2) ->
           case (if ge-i16 ver 0 then skip-tagged-fields buf p2 end else Ok p2) of
@@ -79,17 +78,17 @@ data ReadShareGroupStateRequest = {
   topics: KafkaArray ReadStateData,
 
 }
-default-read-share-group-state-request: ReadShareGroupStateRequest
-default-read-share-group-state-request = ReadShareGroupStateRequest { group-id = mk-kafka-string "", topics = empty-kafka-array }
+default: ReadShareGroupStateRequest
+default = ReadShareGroupStateRequest { group-id = mk-kafka-string "", topics = empty-kafka-array }
 
-put-read-share-group-state-request: I16 -> BytesBuilder %1 -> ReadShareGroupStateRequest -> BytesBuilder
-put-read-share-group-state-request ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> ReadShareGroupStateRequest -> BytesBuilder
+put ver bb0 msg =
   let bb1 = (put-versioned-string ver 0) bb0 msg.group-id in
   let bb2 = (put-versioned-array ver 0 (put-read-state-data ver)) bb1 msg.topics in
   if ge-i16 ver 0 then put-empty-tagged-fields bb2 else bb2
 
-get-read-share-group-state-request: I16 -> Bytes -> I64 -> I64 -> Result WireError (ReadShareGroupStateRequest, I64)
-get-read-share-group-state-request ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (ReadShareGroupStateRequest, I64)
+get ver buf p0 end =
   case get-versioned-string ver 0 buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -101,32 +100,32 @@ get-read-share-group-state-request ver buf p0 end =
             Ok p-tags ->
               Ok (ReadShareGroupStateRequest { group-id = v0, topics = v1 }, p-tags)
 
-read-share-group-state-request-min-version: I16
-read-share-group-state-request-min-version = 0
+min-version: I16
+min-version = 0
 
-read-share-group-state-request-max-version: I16
-read-share-group-state-request-max-version = 0
+max-version: I16
+max-version = 0
 
-read-share-group-state-request-meta: MessageMeta
-read-share-group-state-request-meta = MessageMeta { api-key = 84, min-version = 0, max-version = 0, flexible-version = Some 0 }
+read-share-group-state-request-meta: Meta
+read-share-group-state-request-meta = Meta { api-key = 84, min-version = 0, max-version = 0, flexible-version = Some 0 }
 
-encode-read-share-group-state-request: I16 -> ReadShareGroupStateRequest -> Result WireError Bytes
-encode-read-share-group-state-request ver msg =
+encode: I16 -> ReadShareGroupStateRequest -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 0 && le-i16 ver 0 then
-    Ok (run-wire-put-with (put-read-share-group-state-request ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "ReadShareGroupStateRequest" ver)
+    Err (UnsupportedVersion "ReadShareGroupStateRequest" ver)
 
-decode-read-share-group-state-request: I16 -> Bytes -> Result WireError ReadShareGroupStateRequest
-decode-read-share-group-state-request ver buf =
+decode: I16 -> Bytes -> Result Error ReadShareGroupStateRequest
+decode ver buf =
   if ge-i16 ver 0 && le-i16 ver 0 then
-    run-wire-get (get-read-share-group-state-request ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "ReadShareGroupStateRequest" ver)
+    Err (UnsupportedVersion "ReadShareGroupStateRequest" ver)
 
-instance KafkaMessage_ReadShareGroupStateRequest: KafkaMessage ReadShareGroupStateRequest
+instance KafkaMessage_ReadShareGroupStateRequest: Message ReadShareGroupStateRequest
   message-meta _ = read-share-group-state-request-meta
 
 instance WireCodec_ReadShareGroupStateRequest: WireCodec ReadShareGroupStateRequest
-  wire-encode ver msg = encode-read-share-group-state-request ver msg
-  wire-decode ver buf = decode-read-share-group-state-request ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

@@ -125,7 +125,7 @@ fn rewrites_do_not_extend_conversion() {
 // ------------------------------------------------- fusion (modules section 6)
 
 /// The producer library's step form is in the prelude: `Step s a` with
-/// `Done`/`Skip`/`Yield`, `Producer s a`, `prod-map`, `prod-take` and
+/// `Done`/`Skip`/`Yield`, `Producer s a`, `prod-map`, `producer/prod` and
 /// `prod-fold`.
 fn producer_src() -> &'static str {
     common::cinch_corpus::source("optimizer", "producer")
@@ -165,7 +165,7 @@ fn map_headed_fusion_composes_every_stage() {
 
 #[test]
 fn fusion_preserves_the_pull_boundary() {
-    // A producer whose third step records that it ran: `prod-take 2`
+    // A producer whose third step records that it ran: `producer/prod 2`
     // means the fused pipeline must never pull it, so the log stays 0.
     let src = common::cinch_corpus::source("optimizer", "fusion_preserves_the_pull_boundary");
     let fused = run("pull-fused", src, &TargetProfile::native());

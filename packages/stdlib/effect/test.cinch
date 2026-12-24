@@ -70,19 +70,20 @@
 --     them; Minitest's `skip`/`flunk`, its name filter and its seed
 --     are not ported.
 
+import data/string as string
 import data/bool
 import data/list
 import data/machine (wrapping-add-u64)
-import data/option
-import data/string
+import data/option hiding (map)
+import data/string hiding (sb-is-empty, length, concat)
 import relation/eq
 import text/show
 
 export Check, Pass, Fail
 export assert, assert-eq, refute, refute-eq
-export TestCase (..), case-name, case-body
+export Case (..), case-name, case-body
 export CaseFailure (..), failure-case, failure-assertion, failure-message
-export CaseOutcome, CasePassed, CaseFailed, outcome-name, outcome-ok, outcome-assertions
+export CaseOutcome, Passed, Failed, outcome-name, outcome-ok, outcome-assertions
 export Report (..), report-outcomes, report-runs, report-assertions, report-failures, report-ok
 export run-suite, render-report
 
@@ -111,9 +112,9 @@ assert-eq label expected actual =
   if expected == actual then
     Pass label
   else
-    Fail label (string-concat "expected "
-      (string-concat (show expected)
-        (string-concat ", got " (show actual))))
+    Fail label (string/concat "expected "
+      (string/concat (show expected)
+        (string/concat ", got " (show actual))))
 
 -- The condition fails. `refute "not-two" (1 == 2)`.
 refute: String -> Bool -> Check
@@ -124,9 +125,9 @@ refute label ok = if ok then Fail label "expected false, got true" else Pass lab
 refute-eq: forall a. (ea: Eq a, sa: Show a) => String -> a -> a -> Check
 refute-eq label expected actual =
   if expected == actual then
-    Fail label (string-concat "expected different values, got "
-      (string-concat (show expected)
-        (string-concat " and " (show actual))))
+    Fail label (string/concat "expected different values, got "
+      (string/concat (show expected)
+        (string/concat " and " (show actual))))
   else
     Pass label
 
@@ -138,16 +139,16 @@ refute-eq label expected actual =
 -- suite re-evaluates it per run instead of sharing one evaluation
 -- between runs, and it is pure: the runner's only effect is the
 -- reporting (see the refusals).
-data TestCase
-  | TestCase: String -> (Unit -> List Check) -> TestCase
+data Case
+  | Case: String -> (Unit -> List Check) -> Case
 
-case-name: TestCase -> String
+case-name: Case -> String
 case-name c = case c of
-  TestCase name body -> name
+  Case name body -> name
 
-case-body: TestCase -> Unit -> List Check
+case-body: Case -> Unit -> List Check
 case-body c u = case c of
-  TestCase name body -> body u
+  Case name body -> body u
 
 -- A failing case's detail: the case's name, the failing assertion's
 -- label, and the assertion's rendered message. `render-report`
@@ -171,23 +172,23 @@ failure-message f = case f of
 -- One case's outcome: its name and the number of assertions
 -- observed (law 3), plus the failure detail when it failed.
 data CaseOutcome
-  | CasePassed: String -> U64 -> CaseOutcome
-  | CaseFailed: U64 -> CaseFailure -> CaseOutcome
+  | Passed: String -> U64 -> CaseOutcome
+  | Failed: U64 -> CaseFailure -> CaseOutcome
 
 outcome-name: CaseOutcome -> String
 outcome-name o = case o of
-  CasePassed name n -> name
-  CaseFailed n f -> failure-case f
+  Passed name n -> name
+  Failed n f -> failure-case f
 
 outcome-ok: CaseOutcome -> Bool
 outcome-ok o = case o of
-  CasePassed name n -> True
-  CaseFailed n f -> False
+  Passed name n -> True
+  Failed n f -> False
 
 outcome-assertions: CaseOutcome -> U64
 outcome-assertions o = case o of
-  CasePassed name n -> n
-  CaseFailed n f -> n
+  Passed name n -> n
+  Failed n f -> n
 
 -- A run of a suite: what Minitest's `Minitest::Result` list is, one
 -- outcome per case in run order.
@@ -229,25 +230,25 @@ report-ok r = all-ok (report-outcomes r)
 -- as it finishes (one line: `<name>` prefixed by its verdict), and
 -- return the report. The progress lines are what a caller watches
 -- while the suite runs; `render-report` is the summary after it.
-run-suite: List TestCase -> [IO] Report
+run-suite: List Case -> [IO] Report
 run-suite cases = Report (reverse (run-cases cases Nil))
 
-run-cases: List TestCase -> List CaseOutcome -> [IO] List CaseOutcome
+run-cases: List Case -> List CaseOutcome -> [IO] List CaseOutcome
 run-cases cases acc = case cases of
   Nil -> acc
   Cons c rest -> case run-case c of
-    outcome -> case ioWrite (string-to-bytes (progress-line outcome)) of
+    outcome -> case ioWrite (to-bytes (progress-line outcome)) of
       w -> run-cases rest (Cons outcome acc)
 
 -- One case, from its body's checks to its outcome. The scan stops
 -- at the first failure, so the count and the message are the first
 -- failing assertion's (law 3).
-run-case: TestCase -> CaseOutcome
+run-case: Case -> CaseOutcome
 run-case c = case c of
-  TestCase name body -> case scan-checks (body ()) 0 of
-    (n, None) -> CasePassed name n
+  Case name body -> case scan-checks (body ()) 0 of
+    (n, None) -> Passed name n
     (n, Some f) -> case f of
-      (label, msg) -> CaseFailed n (CaseFailure name label msg)
+      (label, msg) -> Failed n (CaseFailure name label msg)
 
 -- The assertion count (every check up to and including the first
 -- `Fail`) and, when the case failed, its failing assertion's label
@@ -263,8 +264,8 @@ scan-checks cs n = case cs of
 -- this runner one line per case.
 progress-line: CaseOutcome -> String
 progress-line o = case o of
-  CasePassed name n -> string-concat "ok " (string-concat name "\n")
-  CaseFailed n f -> string-concat "FAIL " (string-concat (failure-case f) "\n")
+  Passed name n -> string/concat "ok " (string/concat name "\n")
+  Failed n f -> string/concat "FAIL " (string/concat (failure-case f) "\n")
 
 -- ------------------------------------------------------------------
 -- Rendering the report.
@@ -279,12 +280,12 @@ progress-line o = case o of
 render-report: Report -> String
 render-report r = case report-failures r of
   Nil -> totals-line r
-  fs -> string-concat-all (failure-blocks fs 1 (Cons "\n" (Cons (totals-line r) Nil)))
+  fs -> concat-all (failure-blocks fs 1 (Cons "\n" (Cons (totals-line r) Nil)))
 
 failure-blocks: List CaseFailure -> U64 -> List String -> List String
 failure-blocks fs i after = case fs of
   Nil -> after
-  Cons f rest -> Cons (string-from-u64 i)
+  Cons f rest -> Cons (from-u64 i)
     (Cons ") "
       (Cons (failure-case f)
         (Cons ": "
@@ -296,11 +297,11 @@ failure-blocks fs i after = case fs of
 -- The counts line: Minitest's format, always plural (one shape for
 -- every report).
 totals-line: Report -> String
-totals-line r = string-concat (string-from-u64 (report-runs r))
-  (string-concat " cases, "
-    (string-concat (string-from-u64 (report-assertions r))
-      (string-concat " assertions, "
-        (string-concat (string-from-u64 (list-len-u64 (report-failures r)))
+totals-line r = string/concat (from-u64 (report-runs r))
+  (string/concat " cases, "
+    (string/concat (from-u64 (report-assertions r))
+      (string/concat " assertions, "
+        (string/concat (from-u64 (list-len-u64 (report-failures r)))
           " failures\n"))))
 
 -- ------------------------------------------------------------------
@@ -319,8 +320,8 @@ collect-failures: List CaseOutcome -> List CaseFailure
 collect-failures os = case os of
   Nil -> Nil
   Cons o rest -> case o of
-    CasePassed name n -> collect-failures rest
-    CaseFailed n f -> Cons f (collect-failures rest)
+    Passed name n -> collect-failures rest
+    Failed n f -> Cons f (collect-failures rest)
 
 all-ok: List CaseOutcome -> Bool
 all-ok os = case os of

@@ -49,17 +49,17 @@ fn byte_comparison_evidence_keeps_its_observation_world() {
     let cases = [
         ("current observation", common::cinch_corpus::source("bootstrap_source_proofs", "byte_comparison_evidence_keeps_its_observation_world_3"), true),
         ("current returned proof", common::cinch_corpus::source("bootstrap_source_proofs", "byte_comparison_evidence_keeps_its_observation_world_4"), true),
-        ("direct store", "bad: (0 < bytes-len a) => (a: Bytes) -> (b: Bytes) -> (h: Eq (bytes-compare a b) 0) -> Int\n\
-         \x20 bad a b h = let changed = bytes-set a 0 1 in keep a b h", false),
-        ("possible input alias", "bad: (0 < bytes-len c) => (a: Bytes) -> (b: Bytes) -> (c: Bytes) -> (h: Eq (bytes-compare a b) 0) -> Int\n\
-         \x20 bad a b c h = let changed = bytes-set c 0 1 in keep a b h", false),
-        ("local alias", "bad: (0 < bytes-len a) => (a: Bytes) -> (b: Bytes) -> (h: Eq (bytes-compare a b) 0) -> Int\n\
-         \x20 bad a b h = let alias = a in let changed = bytes-set alias 0 1 in keep a b h", false),
+        ("direct store", "bad: (0 < bytes/len a) => (a: Bytes) -> (b: Bytes) -> (h: Eq (bytes/compare a b) 0) -> Int\n\
+         bad a b h = let changed = bytes/set a 0 1 in keep a b h", false),
+        ("possible input alias", "bad: (0 < bytes/len c) => (a: Bytes) -> (b: Bytes) -> (c: Bytes) -> (h: Eq (bytes/compare a b) 0) -> Int\n\
+         bad a b c h = let changed = bytes/set c 0 1 in keep a b h", false),
+        ("local alias", "bad: (0 < bytes/len a) => (a: Bytes) -> (b: Bytes) -> (h: Eq (bytes/compare a b) 0) -> Int\n\
+         bad a b h = let alias = a in let changed = bytes/set alias 0 1 in keep a b h", false),
         ("unknown mutable callback", common::cinch_corpus::source("bootstrap_source_proofs", "byte_comparison_evidence_keeps_its_observation_world_5"), false),
-        ("proof returned through callee", "bad: (0 < bytes-len a) => (a: Bytes) -> (b: Bytes) -> (h: Eq (bytes-compare a b) 0) -> Int\n\
-         \x20 bad a b h = let changed = bytes-set a 0 1 in keep a b (relay h)", false),
-        ("proof let capture", "bad: (0 < bytes-len a) => (a: Bytes) -> (b: Bytes) -> (h: Eq (bytes-compare a b) 0) -> Int\n\
-         \x20 bad a b h = let prior = relay h in let changed = bytes-set a 0 1 in keep a b prior", false),
+        ("proof returned through callee", "bad: (0 < bytes/len a) => (a: Bytes) -> (b: Bytes) -> (h: Eq (bytes/compare a b) 0) -> Int\n\
+         bad a b h = let changed = bytes/set a 0 1 in keep a b (relay h)", false),
+        ("proof let capture", "bad: (0 < bytes/len a) => (a: Bytes) -> (b: Bytes) -> (h: Eq (bytes/compare a b) 0) -> Int\n\
+         bad a b h = let prior = relay h in let changed = bytes/set a 0 1 in keep a b prior", false),
     ];
     for (name, body, accepted) in cases {
         let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_source_proofs", "byte_comparison_evidence_keeps_its_observation_world_2"), &[("_n_prefix", &(prefix).to_string()), ("_n_body", &(body).to_string())]);

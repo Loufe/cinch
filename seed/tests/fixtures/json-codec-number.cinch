@@ -1,5 +1,13 @@
 -- | Independent JSON value and formatting consumer with runtime inputs and complete byte comparisons.
-import text/json/value
+import text/json/value as value
+import data/nat as nat
+import data/bytes as bytes
+import data/bool as bool
+import data/list as list
+import data/string as string
+import text/json/value (
+  Error, SyntaxError, number-text, number-int64, number-float64, document-value, document-input,
+  source, value-string, indent-bytes, compact, indent, quote-bytes)
 import data/machine
 -- | Keep input preparation live through front-end evaluation.
 prim runtime-size: U32 -> U32
@@ -16,58 +24,58 @@ prim float-bits: F64 -> U64
 -- | Snapshot fixture bytes through a runtime-sized destination.
 runtime-bytes: Bytes -> Bytes
 runtime-bytes input =
-  let size = u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat-to-i64 (bytes-len input)))) in
-  let out = bytes-new size in
-  if bytes-len input <= bytes-len out then let copied = bytes-copy-range out input 0 0 (bytes-len input) in out else bytes-new 0
+  let size = u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat/to-i64 (len input)))) in
+  let out = bytes/new size in
+  if len input <= len out then let copied = copy-range out input 0 0 (len input) in out else bytes/new 0
 -- | Compare complete bytes, including embedded NUL and malformed UTF-8.
 same-bytes: Bytes -> Bytes -> Bool
-same-bytes left right = eq-i64 (bytes-compare left right) 0
+same-bytes left right = eq-i64 (bytes/compare left right) 0
 -- | Compare syntax failures using original offsets and neutral JSON diagnostic text.
-syntax-error: JsonError -> Nat -> String -> Bool
-syntax-error actual offset message = case actual of JsonSyntaxError at text -> at == offset && text == message; other -> False
+syntax-error: Error -> Nat -> String -> Bool
+syntax-error actual offset message = case actual of SyntaxError at text -> at == offset && text == message; other -> False
 -- | Check validation and exact retained raw source for a complete valid document.
 valid-case: Bytes -> Bytes -> Bool
-valid-case input raw = json-valid input && (case json-document input of Err error -> False; Ok document -> same-bytes (json-value-source (json-document-value document)) raw && same-bytes (json-document-input document) input)
+valid-case input raw = value/valid input && (case value/document input of Err error -> False; Ok document -> same-bytes (source (document-value document)) raw && same-bytes (document-input document) input)
 -- | Check named syntax failure before a document or output can escape.
 invalid-case: Bytes -> Nat -> String -> Bool
-invalid-case input offset message = not (json-valid input) && (case json-document input of Err error -> syntax-error error offset message; Ok document -> False)
+invalid-case input offset message = bool/not (value/valid input) && (case value/document input of Err error -> syntax-error error offset message; Ok document -> False)
 -- | Compare the entire compact output or its exact original syntax refusal.
 compact-case: Bytes -> Bytes -> Bool -> Nat -> String -> Bool
-compact-case input expected valid offset message = case json-compact input of
+compact-case input expected valid offset message = case compact input of
   Ok out -> valid && same-bytes out expected
-  Err error -> not valid && syntax-error error offset message
+  Err error -> bool/not valid && syntax-error error offset message
 -- | Compare indentation, including arbitrary line prefixes and preserved trailing whitespace.
 indent-case: Bytes -> String -> String -> Bytes -> Bool -> Nat -> String -> Bool
-indent-case input prefix step expected valid offset message = case json-indent input prefix step of
+indent-case input prefix step expected valid offset message = case indent input prefix step of
   Ok out -> valid && same-bytes out expected
-  Err error -> not valid && syntax-error error offset message
+  Err error -> bool/not valid && syntax-error error offset message
 -- | Compare raw-byte indentation fragments independently of scalar text validity.
 indent-byte-case: Bytes -> Bytes -> Bytes -> Bytes -> Bool -> Nat -> String -> Bool
-indent-byte-case input prefix step expected valid offset message = case json-indent-bytes input prefix step of
+indent-byte-case input prefix step expected valid offset message = case indent-bytes input prefix step of
   Ok out -> valid && same-bytes out expected
-  Err error -> not valid && syntax-error error offset message
+  Err error -> bool/not valid && syntax-error error offset message
 -- | Compare quoted arbitrary bytes and their decoded replacement-scalar text.
 quote-case: Bytes -> Bool -> Bytes -> Bytes -> Bool
 quote-case input html expected decoded =
-  let out = json-quote-bytes input html in same-bytes out expected && (case json-document out of
+  let out = quote-bytes input html in same-bytes out expected && (case value/document out of
     Err error -> False
-    Ok document -> case json-value-string (json-document-value document) of None -> False; Some text -> same-bytes (string-to-bytes text) decoded)
+    Ok document -> case value-string (document-value document) of None -> False; Some text -> same-bytes (to-bytes text) decoded)
 -- | Compare valid number spellings and integer/float conversions without a rounding-based oracle.
 number-case: String -> Bool -> I64 -> Bool -> U64 -> Bool
-number-case text integer-ok integer float-ok bits = case json-number text of
+number-case text integer-ok integer float-ok bits = case value/number text of
   Err error -> False
-  Ok number -> json-number-text number == text
-    && (case json-number-int64 number of Ok actual -> integer-ok && eq-i64 actual integer; Err error -> not integer-ok)
-    && (case json-number-float64 number of Ok actual -> float-ok && eq-u64 (float-bits actual) bits; Err error -> not float-ok)
+  Ok number -> number-text number == text
+    && (case number-int64 number of Ok actual -> integer-ok && eq-i64 actual integer; Err error -> bool/not integer-ok)
+    && (case number-float64 number of Ok actual -> float-ok && eq-u64 (float-bits actual) bits; Err error -> bool/not float-ok)
 -- | Reject malformed number spellings at construction rather than admitting an invalid number value.
 number-invalid: String -> Bool
-number-invalid text = case json-number text of Err error -> True; Ok value -> False
+number-invalid text = case value/number text of Err error -> True; Ok value -> False
 -- | Preserve a failing fixture index within a bounded group.
-first-failure: List Bool -> Nat -> Nat
-first-failure checks index = case checks of Nil -> 0; Cons first rest -> if first then first-failure rest (index + 1) else index
+first-failure: list/List Bool -> Nat -> Nat
+first-failure checks index = case checks of list/Nil -> 0; list/Cons first rest -> if first then first-failure rest (index + 1) else index
 -- | Preserve the first failing group without constructing one enormous evaluation body.
-first-result: List Nat -> Nat
-first-result groups = case groups of Nil -> 0; Cons first rest -> if first > 0 then first else first-result rest
+first-result: list/List Nat -> Nat
+first-result groups = case groups of list/Nil -> 0; list/Cons first rest -> if first > 0 then first else first-result rest
 
 -- | Evaluate bounded independent number checks with global failure indexes.
 check-batch0: Unit -> Nat
@@ -118,5 +126,5 @@ check-batch4 unit = first-failure [
 main: [IO] Int
 main unit = with (io = newIO ()) in
   let failed = first-result [check-batch0 (),check-batch1 (),check-batch2 (),check-batch3 (),check-batch4 ()] in
-  let printed = ioWrite (string-to-bytes (string-concat (nat-to-string failed) "\n")) in
+  let printed = ioWrite (to-bytes (string/concat (nat-to-string failed) "\n")) in
   if failed == 0 then 0 else 1

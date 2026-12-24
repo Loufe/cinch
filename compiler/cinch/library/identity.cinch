@@ -1,0 +1,535 @@
+-- | cinch/library/identity: resolved symbol identities for every use site.
+--
+-- Tools that rewrite names must know what a spelling refers to, not what it
+-- looks like. This module runs the compiler's own module resolver over a
+-- workspace and records, per module, the scope layers a bare name is looked
+-- up in and the global symbol each written name resolved to. Locals are
+-- recorded with an empty symbol, so shadowing is the resolver's answer
+-- rather than a guess from token order.
+
+import data/hash-map as hash-map
+import algebra/semigroup ((<>))
+import cinch/ast
+import cinch/builtin (builtin-bindings, primitive-type-names)
+import cinch/library/types
+import cinch/library/syntax (parse-module)
+import cinch/report (Diagnostic)
+import cinch/nominal (interface-global)
+import cinch/resolve (build-scope)
+import cinch/resolve/scope (Binding, GlobalId, Scoped, View, binding-symbol, collect-implicit-ctors, global-name, import-views, module-order, own-bindings, reference-names)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import data/bool as bool
+import data/hash-map (HashMap, empty, to-list)
+import data/list as list
+import text/lex (span-start)
+import text/lex/token (Span)
+import text/scan (string-starts-with, string-contains, string-drop)
+import text/show (nat-to-string)
+
+export NamedSymbol (..), NameUse (..), MethodSite (..), ImportScope (..), ModuleIdentity (..), IdentityIndex (..)
+export index-identities, field-symbol, symbol-spellings, span-offset, offset-u64, diagnostic-text, module-symbol, is-global-symbol, module-identity, shared-module?
+
+-- A visible spelling and the global symbol it names.
+data NamedSymbol = {
+  ns-name: String,
+  ns-symbol: String,
+}
+
+-- A written name: byte offset, spelling, and resolved symbol. An empty
+-- symbol is a lexical binder or a reference to one.
+data NameUse = {
+  use-at: Nat,
+  use-name: String,
+  use-symbol: String,
+}
+
+-- A method equation inside an instance, naming a method of its class.
+data MethodSite = {
+  method-at: Nat,
+  method-label: String,
+  method-symbol: String,
+}
+
+data ImportScope = {
+  scope-path: String,
+  scope-qualifier: String,
+  scope-only: Bool,
+  scope-selected: list/List NamedSymbol,
+}
+
+data ModuleIdentity = {
+  mi-name: String,
+  mi-file: WorkspaceModule,
+  mi-parsed: ParseResult,
+  mi-declared: list/List NamedSymbol,
+  mi-imports: list/List ImportScope,
+  mi-implicit: list/List NamedSymbol,
+  mi-surface: list/List NamedSymbol,
+  mi-uses: list/List NameUse,
+  mi-methods: list/List MethodSite,
+  -- Constructor symbol and the type symbol that declares it.
+  mi-bundles: list/List (String, String),
+  mi-errors: list/List Diagnostic,
+  mi-shared: Bool,
+  -- Whether the prelude surface is implicitly in scope here.
+  mi-prelude: Bool,
+  -- Symbols a later platform module declares under a name an earlier one
+  -- already supplies. They never meet in one build.
+  mi-alternates: HashMap String Bool,
+  -- Modules imported only on some targets.
+  mi-platforms: list/List String,
+}
+
+data IdentityIndex = {
+  -- Shared library modules in dependency order, then standalone programs.
+  ii-modules: list/List ModuleIdentity,
+  ii-prelude: list/List NamedSymbol,
+  -- Kernel names every module sees beneath its imports.
+  ii-primitives: list/List NamedSymbol,
+  -- Global symbol to its defining module and member.
+  ii-owners: HashMap String (String, String),
+  ii-unparsed: list/List WorkspaceModule,
+}
+
+module-symbol: String -> String -> String
+module-symbol home name = global-name home name
+
+-- Every form in which text can spell one declaration, without the phase
+-- mark: `a/b.name`, `a/b/name`, and the two escaped symbol forms.
+symbol-spellings: String -> String -> list/List String
+symbol-spellings home name =
+  [ home <> "." <> name
+  , home <> "/" <> name
+  , string-drop 2 (global-name home name)
+  , string-drop 2 (interface-global (home <> "." <> name)) ]
+
+is-global-symbol: String -> Bool
+is-global-symbol symbol = string-contains "." symbol
+
+span-offset: Span -> Nat
+span-offset sp = u64-to-nat-clamped (span-start sp)
+
+offset-u64: Nat -> U64
+offset-u64 = nat-to-u64-clamped
+
+diagnostic-text: Diagnostic -> String
+diagnostic-text d = d.message
+
+named-of: Binding -> NamedSymbol
+named-of b = NamedSymbol b.name (binding-symbol b)
+
+-- Library modules are importable by path. Everything else is a program
+-- that is resolved alone against them.
+shared-module?: String -> String -> Bool
+shared-module? root path =
+  string-contains "/packages/" ("/" <> path) || string-contains "/compiler/cinch/" ("/" <> path)
+
+-- ---------------------------------------------------------------- uses
+
+-- The use a field name in type position reports, where `#` keeps it apart
+-- from every global symbol.
+field-symbol: String
+field-symbol = "#field"
+
+use: Span -> String -> list/List NameUse -> list/List NameUse
+use sp name acc = NameUse (span-offset sp) name (if is-global-symbol name || string-starts-with "#" name then name else "") : acc
+
+binder: Span -> String -> list/List NameUse -> list/List NameUse
+binder sp name acc = if name == "" then acc else NameUse (span-offset sp) name "" : acc
+
+#[diverges]
+type-uses: TypeExpr -> list/List NameUse -> list/List NameUse
+type-uses ty acc = case ty of
+  TName s n -> use s n acc
+  TIndex s n -> use s n acc
+  TNegate s x -> type-uses x acc
+  TIndexLambda s n x -> type-uses x (binder s n acc)
+  TProj s x n -> type-uses x acc
+  TInfix s op a b -> type-uses b (type-uses a acc)
+  TRefined s a b -> type-uses b (type-uses a acc)
+  -- `OffsetOf Record field` names a field, not a type.
+  TApp s (TName at name) (TArg first record (TArg second (TName field-at field) more)) | name == "OffsetOf" ->
+    NameUse (span-offset field-at) field field-symbol : type-uses record acc
+  TApp s a b -> type-uses b (type-uses a acc)
+  TFun s a b -> type-uses b (type-uses a acc)
+  TFunEff s a e b -> type-uses b (type-uses e (type-uses a acc))
+  TUsageArrow s u x -> type-uses x acc
+  TRow s x names -> type-uses x acc
+  TTuple s x -> type-uses x acc
+  TList s x -> type-uses x acc
+  TStrLit s t -> acc
+  TSigma s n a b -> type-uses b (type-uses a (binder s n acc))
+  TExists s n a b -> type-uses b (type-uses a (binder s n acc))
+  TForall s a b -> type-uses b (type-uses a acc)
+  TQuantifier s n implicit a b -> type-uses b (type-uses a (binder s n acc))
+  TQuantifiersEnd s -> acc
+  TNoKind s -> acc
+  TUsing s a b -> type-uses b (type-uses a acc)
+  TArg s a b -> type-uses b (type-uses a acc)
+  TArgsEnd s -> acc
+  TBound s n a b -> type-uses b (type-uses a acc)
+  TBoundsEnd s -> acc
+  TEvidenceField s n x -> type-uses x acc
+  TUnpackField s flag x -> type-uses x acc
+  TAttrField s n x -> type-uses x acc
+  TVia s x n -> type-uses x acc
+  TMultishotOp s x -> type-uses x acc
+  TNamed s n x tag -> type-uses x (binder s n acc)
+  TUnmodeled s n -> acc
+
+#[diverges]
+pat-uses: Pat -> list/List NameUse -> list/List NameUse
+pat-uses p acc = case p of
+  PVar s n -> binder s n acc
+  PCon s n args -> pat-uses args (use s n acc)
+  PFamilyCon s f c args -> pat-uses args (use s c acc)
+  PRecord s n fields -> pat-uses fields (use s n acc)
+  PRecordField s n v rest -> pat-uses rest (pat-uses v acc)
+  PTuple s x -> pat-uses x acc
+  PList s x -> pat-uses x acc
+  PCons s h t -> pat-uses t (pat-uses h acc)
+  PAs s n inner -> pat-uses inner (binder s n acc)
+  PAnn s inner t -> type-uses t (pat-uses inner acc)
+  PArg s x rest -> pat-uses rest (pat-uses x acc)
+  other -> acc
+
+pats-uses: list/List Pat -> list/List NameUse -> list/List NameUse
+pats-uses ps acc = list/foldl (\seen p -> pat-uses p seen) acc ps
+
+binders-at: Span -> list/List String -> list/List NameUse -> list/List NameUse
+binders-at sp names acc = list/foldl (\seen n -> binder sp n seen) acc names
+
+#[diverges]
+expr-uses: Expr -> list/List NameUse -> list/List NameUse
+expr-uses e acc = case e of
+  EVar s n -> use s n acc
+  ECon s n args -> expr-uses args (use s n acc)
+  EFamilyCon s f c args -> expr-uses args (use s c acc)
+  ERecord s n fields -> expr-uses fields (use s n acc)
+  ERecordField s n v rest -> expr-uses rest (expr-uses v acc)
+  ERecordInit s path value rest -> expr-uses rest (case value of Some v -> expr-uses v acc; None -> acc)
+  ERecordSpread s v rest -> expr-uses rest (expr-uses v acc)
+  EProject s v n -> expr-uses v acc
+  ETuple s xs -> expr-uses xs acc
+  EList s xs -> expr-uses xs acc
+  ERange s xs -> expr-uses xs acc
+  EMap s xs -> expr-uses xs acc
+  EApp s f a -> expr-uses a (expr-uses f acc)
+  EBin s op a b -> expr-uses b (expr-uses a acc)
+  ENeg s a -> expr-uses a acc
+  ELam s ps body -> expr-uses body (pats-uses ps acc)
+  ELet s a b -> expr-uses b (expr-uses a acc)
+  ELetScope s a -> expr-uses a acc
+  ELocalGroup s a b -> expr-uses b (expr-uses a acc)
+  ELetRec s a b -> expr-uses b (expr-uses a acc)
+  ELocalStrict s p v rest -> expr-uses rest (expr-uses v (pat-uses p acc))
+  ELocalSignature s n t rest -> expr-uses rest (type-uses t (binder s n acc))
+  ELocalMemo s n v rest -> expr-uses rest (expr-uses v (binder s n acc))
+  EIf s c t f -> expr-uses f (expr-uses t (expr-uses c acc))
+  ECase s scrut alts -> expr-uses alts (expr-uses scrut acc)
+  EGuarded s c body -> expr-uses body (expr-uses c acc)
+  EAnn s v t -> type-uses t (expr-uses v acc)
+  EForall s names body -> expr-uses body (binders-at s names acc)
+  EUsing s t body -> expr-uses body (type-uses t acc)
+  EBind s n v -> expr-uses v (binder s n acc)
+  EDoLet s strict body -> expr-uses body acc
+  EDo s stmt -> expr-uses stmt acc
+  EHandle s h body -> expr-uses body (expr-uses h acc)
+  EHandler s t body -> expr-uses body (type-uses t acc)
+  EHandlerClause s n ps continuation body rest ->
+    let named = case continuation of Some k -> binder s k acc; None -> acc
+    in expr-uses rest (expr-uses body (pats-uses ps named))
+  ESupplied s a b -> expr-uses b (expr-uses a acc)
+  EWith s a b -> expr-uses b (expr-uses a acc)
+  EWithRepr s t n body -> expr-uses body (type-uses t (binder s n acc))
+  ETypeApp s f t -> type-uses t (expr-uses f acc)
+  EOptic s seg rest -> expr-uses rest acc
+  EArg s x rest -> expr-uses rest (expr-uses x acc)
+  EBinding s n rhs rest -> expr-uses rest (expr-uses rhs (binder s n acc))
+  EAlt s p body rest -> expr-uses rest (expr-uses body (pat-uses p acc))
+  EQuote s body -> expr-uses body acc
+  ESplice s body -> expr-uses body acc
+  ETemplateScope s n body -> expr-uses body acc
+  ESyntaxCaptureUnder s n b body -> expr-uses body acc
+  EArgumentScope s body -> expr-uses body acc
+  EForget s t body -> expr-uses body (type-uses t acc)
+  other -> acc
+
+param-uses: list/List TypeParam -> list/List NameUse -> list/List NameUse
+param-uses params acc = list/foldl (\seen p ->
+  let named = binder (p: TypeParam).span p.name seen
+  in case p.kind of Some k -> type-uses k named; None -> named) acc params
+
+member-type-uses: list/List (String, TypeExpr) -> list/List NameUse -> list/List NameUse
+member-type-uses members acc = list/foldl (\seen (name, ty) -> type-uses ty seen) acc members
+
+clause-uses: list/List (list/List Pat, Expr) -> list/List NameUse -> list/List NameUse
+clause-uses clauses acc = list/foldl (\seen (ps, body) -> expr-uses body (pats-uses ps seen)) acc clauses
+
+#[diverges]
+decl-uses: list/List NameUse -> Decl -> list/List NameUse
+decl-uses acc d = case d of
+  DSig s n t -> type-uses t acc
+  DMethod s label symbol t -> type-uses t acc
+  DFun s n clauses -> clause-uses clauses acc
+  DData s n params ctors -> member-type-uses ctors (param-uses params acc)
+  DOpenData s n scope params ctors -> member-type-uses ctors (param-uses params acc)
+  DExtend s n ctors -> member-type-uses ctors acc
+  DDataInstance s n t ctors -> member-type-uses ctors (type-uses t acc)
+  DRecord s n params fields -> member-type-uses fields (param-uses params acc)
+  DCodata s n params fields -> member-type-uses fields (param-uses params acc)
+  DEffect s n params ops -> member-type-uses ops (param-uses params acc)
+  DOpaque s n params t -> type-uses t (param-uses params acc)
+  DRefine s n params subject t -> type-uses t (param-uses (params <> [subject]) acc)
+  DProp s n params t -> type-uses t (param-uses params acc)
+  DClass s n params members -> list/foldl decl-uses (param-uses params acc) (decls-of members)
+  DInstance s implicit n params t members -> list/foldl decl-uses (type-uses t (param-uses params acc)) (decls-of members)
+  DForeign s direction abi symbol n t -> type-uses t acc
+  DStatic s n t tls align -> type-uses t acc
+  DProof s inner -> decl-uses acc inner
+  DSpec s inner -> decl-uses acc inner
+  DCorec s inner -> decl-uses acc inner
+  DStage s inner -> decl-uses acc inner
+  DConditional s guards inner -> decl-uses acc inner
+  DDecl s first rest -> decl-uses (decl-uses acc first) rest
+  DGeneratedGroup s owner tag inner -> acc
+  other -> acc
+
+-- ---------------------------------------------------------------- methods
+
+#[diverges]
+type-head: TypeExpr -> String
+type-head ty = case ty of
+  TName s n -> n
+  TApp s f args -> type-head f
+  other -> ""
+
+-- The module that declares each class, or "" when several declare it.
+class-homes: list/List Module -> HashMap String String
+class-homes modules = list/foldl (\acc m -> list/foldl (\seen d -> case d of
+  DClass s name params members -> hash-map/insert name (case hash-map/lookup name seen of Some other -> ""; None -> (m: Module).name) seen
+  other -> seen) acc (module-decls m)) empty modules
+
+-- A base module may instantiate a class it does not import. The class keeps
+-- its written name, and its own module may not have been resolved yet.
+class-owner: HashMap String (String, String) -> HashMap String String -> String -> Option (String, String)
+class-owner owners classes head = case hash-map/lookup head owners of
+  Some pair -> Some pair
+  None -> case hash-map/lookup head classes of
+    Some "" -> None
+    Some home -> Some (home, head)
+    None -> None
+
+method-sites: HashMap String (String, String) -> HashMap String String -> Decl -> list/List MethodSite
+method-sites owners classes d = case d of
+  DInstance s implicit n params t members -> case class-owner owners classes (type-head t) of
+    None -> []
+    Some (home, class-name) -> list/filter-map (\m -> case m of
+      DFun ms label clauses -> Some (MethodSite (span-offset s) label (global-name home label))
+      other -> None) (decls-of members)
+  other -> []
+
+bundle-rows: String -> Decl -> list/List (String, String)
+bundle-rows home d =
+  let rows = \n ctors -> list/map (\(c, t) -> (global-name home c, global-name home n)) ctors
+  in case d of
+    DData s n params ctors -> rows n ctors
+    DOpenData s n scope params ctors -> rows n ctors
+    other -> []
+
+-- ---------------------------------------------------------------- resolution
+
+data Resolving = {
+  rs-done: HashMap String Scoped,
+  rs-owners: HashMap String (String, String),
+  rs-out: list/List ModuleIdentity,
+}
+
+import-row: View -> ImportScope
+import-row v = ImportScope v.path v.qualifier v.only (list/map named-of v.selected)
+
+own-owners: String -> list/List Binding -> HashMap String (String, String) -> HashMap String (String, String)
+own-owners home rows acc = list/foldl (\seen b -> hash-map/insert (binding-symbol b) (home, (b: Binding).name) seen) acc rows
+
+-- What a `#[when(...)]` declaration defines. A signature and its clauses
+-- are separate declarations of one name.
+conditional-key: Decl -> Option String
+conditional-key d = case d of
+  DConditional s guards (DImport at path mods alias members hidden args) -> None
+  DConditional s guards (DSig at name t) -> Some ("sig " <> name)
+  DConditional s guards inner -> decl-name inner
+  other -> None
+
+conditional-counts: list/List Decl -> HashMap String Nat
+conditional-counts decls = list/foldl (\acc d -> case conditional-key d of
+  None -> acc
+  Some key -> hash-map/insert key (case hash-map/lookup key acc of Some n -> n + 1; None -> 1) acc) empty decls
+
+-- The compiler keeps one platform's declarations before it resolves names.
+-- Variant `n` keeps the nth definition of every conditional name, or its
+-- last, so that the variants together resolve every body.
+platform-variant: Nat -> HashMap String Nat -> list/List Decl -> HashMap String Nat -> list/List Decl
+platform-variant n counts decls seen = case decls of
+  [] -> []
+  d : rest -> case (conditional-key d, d) of
+    (Some key, DConditional s guards inner) ->
+      let place = case hash-map/lookup key seen of Some at -> at; None -> 0
+          total = case hash-map/lookup key counts of Some count -> count; None -> 1
+          wanted = if n < total then n else saturating-sub total 1
+          more = platform-variant n counts rest (hash-map/insert key (place + 1) seen)
+      in if place == wanted then inner : more else more
+    (_, DConditional s guards (DImport at path mods alias members hidden args)) -> d : platform-variant n counts rest seen
+    (_, DConditional s guards inner) -> inner : platform-variant n counts rest seen
+    _ -> d : platform-variant n counts rest seen
+
+numbers-below: Nat -> list/List Nat -> list/List Nat
+numbers-below n acc = if n == 0 then acc else let last = saturating-sub n 1 in numbers-below last (last : acc)
+
+-- Uses found only in later variants, after those of the first.
+variant-uses: list/List NameUse -> list/List (list/List NameUse) -> list/List NameUse
+variant-uses first others = case others of
+  [] -> first
+  next : rest ->
+    let known = list/foldl (\acc use -> hash-map/insert (nat-to-string (use: NameUse).use-at) True acc) empty first
+    in variant-uses (first <> list/filter (\use -> bool/not (member? (nat-to-string (use: NameUse).use-at) known)) next) rest
+
+resolve-one: HashMap String Bool -> HashMap String String -> Bool -> Resolving -> (WorkspaceModule, ParseResult, Module) -> Resolving
+resolve-one sources classes shared st (file, parsed, written) =
+  let written-decls = module-decls written
+      counts = conditional-counts written-decls
+      variant = \n -> Module written.span written.name (decl-spine written.span (first-platforms st.rs-done (platform-variant n counts written-decls empty) empty))
+      variants = list/foldl (\most (key, count) -> if count > most then count else most) 1 (to-list counts)
+      later-uses = list/map (\n -> let (body-scope, _, _) = build-scope sources (variant (n + 1)) st.rs-done [] [] []
+        in list/reverse (list/foldl decl-uses [] body-scope.body)) (numbers-below (saturating-sub variants 1) [])
+      m = variant 0
+      home = m.name
+      decls = module-decls m
+      (scoped, homes, errors) = build-scope sources m st.rs-done [] [] []
+      declared = own-bindings home decls []
+      owners = own-owners home declared st.rs-owners
+      (views, view-errors) = import-views decls st.rs-done
+      row = ModuleIdentity home file parsed
+        (list/map named-of declared)
+        (list/map import-row views)
+        (list/map named-of (collect-implicit-ctors decls st.rs-done))
+        (list/map named-of scoped.surface)
+        (variant-uses (list/reverse (list/foldl decl-uses [] scoped.body)) later-uses)
+        (list/concat-map (method-sites owners classes) scoped.body)
+        (list/concat-map (bundle-rows home) decls)
+        errors
+        shared
+        (case hash-map/lookup "prelude" st.rs-done of Some _ -> True; None -> False)
+        (platform-alternates st.rs-done written-decls empty empty)
+        (list/filter-map (\d -> case d of
+          DConditional s guards (DImport at path mods alias members hidden args) -> Some path
+          other -> None) written-decls)
+  in Resolving (if shared then hash-map/insert home scoped st.rs-done else st.rs-done) owners (row : st.rs-out)
+
+data Parsed = {
+  pw-shared: list/List (WorkspaceModule, ParseResult, Module),
+  pw-alone: list/List (WorkspaceModule, ParseResult, Module),
+  pw-unparsed: list/List WorkspaceModule,
+  pw-names: HashMap String (WorkspaceModule, ParseResult, Module),
+}
+
+parse-one: String -> Parsed -> WorkspaceModule -> Parsed
+parse-one root acc file = case parse-module file of
+  Err e -> Parsed acc.pw-shared acc.pw-alone (file : acc.pw-unparsed) acc.pw-names
+  Ok parsed -> case (parsed.parse-result-program).modules of
+    [] -> acc
+    m : rest ->
+      let entry = (file, parsed, m)
+          importable = shared-module? root file.workspace-module-path && (case hash-map/lookup m.name acc.pw-names of None -> True; Some _ -> False)
+      in if importable then Parsed (entry : acc.pw-shared) acc.pw-alone acc.pw-unparsed (hash-map/insert m.name entry acc.pw-names)
+         else Parsed acc.pw-shared (entry : acc.pw-alone) acc.pw-unparsed acc.pw-names
+
+module-of: (WorkspaceModule, ParseResult, Module) -> Module
+module-of (file, parsed, m) = m
+
+-- `import X when <target>` names a module on some targets. A rename has to
+-- reach it on all of them.
+unconditional: Decl -> Decl
+unconditional d = case d of
+  DConditional s guards (DImport at path mods alias members hidden args) -> DImport at path mods alias members hidden args
+  other -> other
+
+surface-bindings: HashMap String Scoped -> String -> list/List Binding
+surface-bindings done path = case hash-map/lookup path done of Some source -> source.surface; None -> []
+
+add-names: list/List String -> HashMap String Bool -> HashMap String Bool
+add-names names set = list/foldl (\acc n -> hash-map/insert n True acc) set names
+
+platform-alternates: HashMap String Scoped -> list/List Decl -> HashMap String Bool -> HashMap String Bool -> HashMap String Bool
+platform-alternates done decls seen acc = case decls of
+  [] -> acc
+  DConditional s guards (DImport at path mods alias members hidden args) : rest ->
+    let bindings = surface-bindings done path
+        later = list/filter (\b -> member? (b: Binding).name seen) bindings
+    in platform-alternates done rest (add-names (list/map (\b -> (b: Binding).name) bindings) seen) (add-names (list/map binding-symbol later) acc)
+  other : rest -> platform-alternates done rest seen acc
+
+-- Platform modules declare the same names behind exclusive conditions. Read
+-- together those names would be ambiguous, so the first platform supplies
+-- each one and later platforms add only what is new.
+first-platforms: HashMap String Scoped -> list/List Decl -> HashMap String Bool -> list/List Decl
+first-platforms done decls seen = case decls of
+  [] -> []
+  d : rest -> case d of
+    DConditional s guards (DImport at path mods alias members hidden args) ->
+      let names = list/map (\b -> (b: Binding).name) (surface-bindings done path)
+          repeated = list/filter (\n -> member? n seen) names
+          now = add-names names seen
+          fresh = if list/is-empty members then DImport at path mods alias members (hidden <> repeated) args
+            else unconditional d
+      in fresh : first-platforms done rest now
+    other -> d : first-platforms done rest seen
+
+import-paths: Module -> list/List String
+import-paths m = list/filter-map (\d -> case unconditional d of
+  DImport s path mods alias members hidden args -> Some path
+  other -> None) (module-decls m)
+
+-- Paths no workspace file provides: generated or toolchain-supplied modules.
+absent-imports: HashMap String (WorkspaceModule, ParseResult, Module) -> list/List Module -> HashMap String Bool
+absent-imports names modules = list/foldl (\acc m -> list/foldl (\seen path -> case hash-map/lookup path names of
+  Some _ -> seen
+  None -> hash-map/insert path True seen) acc (import-paths m)) empty modules
+
+#[diverges]
+import-closure: HashMap String (WorkspaceModule, ParseResult, Module) -> list/List String -> HashMap String Bool -> HashMap String Bool
+import-closure names pending seen = case pending of
+  [] -> seen
+  path : rest -> case (hash-map/lookup path seen, hash-map/lookup path names) of
+    (None, Some entry) -> import-closure names (import-paths (module-of entry) <> rest) (hash-map/insert path True seen)
+    other -> import-closure names rest seen
+
+member?: String -> HashMap String Bool -> Bool
+member? name set = case hash-map/lookup name set of Some _ -> True; None -> False
+
+index-identities: Workspace -> IdentityIndex
+index-identities ws =
+  let parsed = list/foldl (parse-one ws.workspace-root) (Parsed [] [] [] empty) ws.workspace-files
+      names = parsed.pw-names
+      modules = list/reverse (list/map module-of parsed.pw-shared)
+      -- A conditional import orders its module like any other.
+      dependencies = list/map (\m -> Module (m: Module).span m.name (decl-spine m.span (list/map unconditional (module-decls m)))) modules
+      (ordered, stuck) = module-order dependencies (absent-imports names modules)
+      early = import-closure names ["prelude"] empty
+      sorted = list/filter (\m -> member? (m: Module).name early) ordered
+        <> list/filter (\m -> bool/not (member? (m: Module).name early)) ordered <> stuck
+      sources = reference-names modules
+      classes = class-homes modules
+      entries = list/filter-map (\m -> hash-map/lookup (m: Module).name names) sorted
+      shared = list/foldl (resolve-one sources classes True) (Resolving empty empty []) entries
+      finished = list/foldl (resolve-one sources classes False) shared (list/reverse parsed.pw-alone)
+      prelude-surface = case hash-map/lookup "prelude" shared.rs-done of
+        Some scoped -> list/map named-of (scoped: Scoped).surface
+        None -> []
+  in IdentityIndex (list/reverse finished.rs-out) prelude-surface primitive-names finished.rs-owners (list/reverse parsed.pw-unparsed)
+
+primitive-names: list/List NamedSymbol
+primitive-names = list/map (\(name, symbol) -> NamedSymbol name symbol) builtin-bindings
+  <> list/map (\name -> NamedSymbol name name) ("Array" : primitive-type-names)
+
+module-identity: IdentityIndex -> String -> Option ModuleIdentity
+module-identity index name = list/find (\m -> (m: ModuleIdentity).mi-shared && m.mi-name == name) index.ii-modules

@@ -8,14 +8,15 @@
 -- `Array (Array Coord2D)` buffers with derived structural `Eq` (`deriving (Eq)`)
 -- and `algebra/bits` (`&`, `|`, `<<`) EWKB XDR/NDR binary serialization.
 
+import data/array as array
 import algebra/bits ((&), (|), (<<))
 import category/functor ((<$>))
-import data/array
+import data/array (length)
 import data/bool
-import data/bytes-builder (BytesBuilder, bb-push-u8, bb-push-u32-be, bb-push-u64-be)
+import data/bytes-builder (BytesBuilder, push-u8, push-u32-be, push-u64-be)
 import data/list (List, Nil, (:), reverse)
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/option hiding (or-else)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (
@@ -24,14 +25,14 @@ import data/sql/dialect (
 )
 import effect/sql/backend (
   WireFormat, BinaryFormat, ByteView, byte-view-u8, WireCell,
-  DecodeError, MalformedPayload, SqlCodec
+  DecodeError, MalformedPayload, Codec
 )
 import postgres/types (Postgres)
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 
 export Coord2D (..), Coord3D (..), Geometry
-export GeomPoint2D, GeomPoint3D, GeomLineString, GeomPolygon
+export Point2D, Point3D, LineString, Polygon
 export point-srid, geom-srid, with-srid
 export st-makepoint, st-setsrid, st-transform
 export st-distance, st-dwithin, st-intersects, st-contains, st-within
@@ -63,34 +64,34 @@ instance Eq Coord3D
 -- | PostGIS `geometry` ADT backed by contiguous `Array` coordinate buffers and `deriving (Eq)`.
 data Geometry
   -- | EWKB `Point` (`type = 1`).
-  | GeomPoint2D (Option I32) Coord2D
+  | Point2D (Option I32) Coord2D
   -- | EWKB `PointZ` (`type = 1 | 0x80000000`).
-  | GeomPoint3D (Option I32) Coord3D
+  | Point3D (Option I32) Coord3D
   -- | EWKB 2D `LineString` (`type = 2`).
-  | GeomLineString (Option I32) (Array Coord2D)
+  | LineString (Option I32) (Array Coord2D)
   -- | EWKB 2D `Polygon` (`type = 3`, exterior + interior linear rings).
-  | GeomPolygon (Option I32) (Array (Array Coord2D))
+  | Polygon (Option I32) (Array (Array Coord2D))
   deriving (Eq)
 
 -- | Convenience constructor for an SRID-tagged 2D `Point` (e.g. `point-srid 4326 lon lat`).
 point-srid: I32 -> F64 -> F64 -> Geometry
-point-srid srid x y = GeomPoint2D (Some srid) (Coord2D { x = x, y = y })
+point-srid srid x y = Point2D (Some srid) (Coord2D { x = x, y = y })
 
 -- | Extract the optional SRID (`e.g. Some 4326`) of a `Geometry`.
 geom-srid: Geometry -> Option I32
 geom-srid g = case g of
-  GeomPoint2D s _ -> s
-  GeomPoint3D s _ -> s
-  GeomLineString s _ -> s
-  GeomPolygon s _ -> s
+  Point2D s _ -> s
+  Point3D s _ -> s
+  LineString s _ -> s
+  Polygon s _ -> s
 
 -- | Attach or replace the SRID on a `Geometry`.
 with-srid: I32 -> Geometry -> Geometry
 with-srid srid g = case g of
-  GeomPoint2D _ c -> GeomPoint2D (Some srid) c
-  GeomPoint3D _ c -> GeomPoint3D (Some srid) c
-  GeomLineString _ cs -> GeomLineString (Some srid) cs
-  GeomPolygon _ rs -> GeomPolygon (Some srid) rs
+  Point2D _ c -> Point2D (Some srid) c
+  Point3D _ c -> Point3D (Some srid) c
+  LineString _ cs -> LineString (Some srid) cs
+  Polygon _ rs -> Polygon (Some srid) rs
 
 -- | EWKB flag constants (`EWKB_SRID = 0x20000000`, `EWKB_Z = 0x80000000`).
 ewkb-srid-flag: U32
@@ -102,7 +103,7 @@ ewkb-z-flag = 0x80000000
 
 -- | O(1) `Array` element count as `U32`.
 array-len-u32: forall a. Array a -> U32
-array-len-u32 arr = wrapping-i64-to-u32 (case checked-nat-to-i64 (array-length arr) of { Some i -> i; None -> 0 })
+array-len-u32 arr = wrapping-i64-to-u32 (case checked-to-i64 (length arr) of { Some i -> i; None -> 0 })
 
 -- | Write EWKB big-endian (`0x00` XDR) header (`byte_order = 0`, `type_word`, optional `srid`).
 push-ewkb-header: BytesBuilder %1 -> U32 -> Option I32 -> Bool -> BytesBuilder
@@ -110,21 +111,21 @@ push-ewkb-header bb base-type srid-opt has-z =
   let
     w1 = if is-some srid-opt then base-type | ewkb-srid-flag else base-type
     w2 = if has-z then w1 | ewkb-z-flag else w1
-    bb1 = bb-push-u8 bb 0
-    bb2 = bb-push-u32-be bb1 w2
+    bb1 = push-u8 bb 0
+    bb2 = push-u32-be bb1 w2
   in case srid-opt of
     None -> bb2
-    Some srid -> bb-push-u32-be bb2 (wrapping-i32-to-u32 srid)
+    Some srid -> push-u32-be bb2 (wrapping-i32-to-u32 srid)
 
 -- | Write one 2D coordinate `(x, y)` in IEEE-754 big-endian.
 push-coord2d: BytesBuilder -> Coord2D -> BytesBuilder
 push-coord2d bb c =
-  bb-push-u64-be (bb-push-u64-be bb (f64-bits c.x)) (f64-bits c.y)
+  push-u64-be (push-u64-be bb (f64-bits c.x)) (f64-bits c.y)
 
 -- | Write a contiguous coordinate ring `(u32 count, Coord2D...)` via `array-foldl`.
 push-coord2d-ring: BytesBuilder -> Array Coord2D -> BytesBuilder
 push-coord2d-ring bb cs =
-  array-foldl push-coord2d (bb-push-u32-be bb (array-len-u32 cs)) cs
+  array/foldl push-coord2d (push-u32-be bb (array-len-u32 cs)) cs
 
 -- | Endian-aware `U32` reader from `ByteView` (`is-le == True` for NDR `0x01`, `False` for XDR `0x00`).
 ewkb-read-u32: ByteView -> Bool -> I64 -> Option U32
@@ -157,7 +158,7 @@ ewkb-read-f64 v is-le off =
 -- | Read `rem` `Coord2D` points starting at `off` into a contiguous `Array Coord2D`.
 read-coords2d: ByteView -> Bool -> I64 -> U32 -> U64 -> List Coord2D -> Result DecodeError (Array Coord2D, I64)
 read-coords2d v is-le off rem col rev-acc =
-  if rem == 0 then Ok (array-from-list (reverse rev-acc), off)
+  if rem == 0 then Ok (array/from-list (reverse rev-acc), off)
   else
     case (ewkb-read-f64 v is-le off, ewkb-read-f64 v is-le (wrapping-add-i64 off 8)) of
       (Some x, Some y) ->
@@ -167,7 +168,7 @@ read-coords2d v is-le off rem col rev-acc =
 -- | Read `rem` polygon rings starting at `off` into `Array (Array Coord2D)`.
 read-poly-rings: ByteView -> Bool -> I64 -> U32 -> U64 -> List (Array Coord2D) -> Result DecodeError (Array (Array Coord2D), I64)
 read-poly-rings v is-le off rem col rev-acc =
-  if rem == 0 then Ok (array-from-list (reverse rev-acc), off)
+  if rem == 0 then Ok (array/from-list (reverse rev-acc), off)
   else
     case ewkb-read-u32 v is-le off of
       None -> Err (MalformedPayload col "truncated EWKB polygon ring length")
@@ -178,22 +179,22 @@ read-poly-rings v is-le off rem col rev-acc =
             read-poly-rings v is-le next-off (wrapping-sub-u32 rem 1) col (ring : rev-acc)
 
 -- | Native EWKB binary `SqlCodec Postgres Geometry` (`ExtensionType "postgis" "geometry"`).
-instance SqlCodec Postgres Geometry
+instance Codec Postgres Geometry
   codec-type-ident _ _ = ExtensionType "postgis" "geometry"
   codec-wire-format _ _ = BinaryFormat
   codec-encode _ geom bb = case geom of
-    GeomPoint2D srid c ->
+    Point2D srid c ->
       push-coord2d (push-ewkb-header bb 1 srid False) c
-    GeomPoint3D srid c ->
+    Point3D srid c ->
       let
         bb1 = push-ewkb-header bb 1 srid True
-        bb2 = bb-push-u64-be bb1 (f64-bits c.x)
-        bb3 = bb-push-u64-be bb2 (f64-bits c.y)
-      in bb-push-u64-be bb3 (f64-bits c.z)
-    GeomLineString srid cs ->
+        bb2 = push-u64-be bb1 (f64-bits c.x)
+        bb3 = push-u64-be bb2 (f64-bits c.y)
+      in push-u64-be bb3 (f64-bits c.z)
+    LineString srid cs ->
       push-coord2d-ring (push-ewkb-header bb 2 srid False) cs
-    GeomPolygon srid rings ->
-      array-foldl push-coord2d-ring (bb-push-u32-be (push-ewkb-header bb 3 srid False) (array-len-u32 rings)) rings
+    Polygon srid rings ->
+      array/foldl push-coord2d-ring (push-u32-be (push-ewkb-header bb 3 srid False) (array-len-u32 rings)) rings
   codec-decode _ col cell =
     case byte-view-u8 cell.view 0 of
       None -> Err (MalformedPayload col "empty PostGIS EWKB payload")
@@ -220,7 +221,7 @@ instance SqlCodec Postgres Geometry
                 Ok (srid-opt, body-off) ->
                   if geom-code == 1 && not has-z then
                     case (ewkb-read-f64 cell.view is-le body-off, ewkb-read-f64 cell.view is-le (wrapping-add-i64 body-off 8)) of
-                      (Some x, Some y) -> Ok (GeomPoint2D srid-opt (Coord2D { x = x, y = y }))
+                      (Some x, Some y) -> Ok (Point2D srid-opt (Coord2D { x = x, y = y }))
                       _ -> Err (MalformedPayload col "truncated EWKB Point2D")
                   else if geom-code == 1 && has-z then
                     case (
@@ -228,19 +229,19 @@ instance SqlCodec Postgres Geometry
                       ewkb-read-f64 cell.view is-le (wrapping-add-i64 body-off 8),
                       ewkb-read-f64 cell.view is-le (wrapping-add-i64 body-off 16)
                     ) of
-                      (Some x, Some y, Some z) -> Ok (GeomPoint3D srid-opt (Coord3D { x = x, y = y, z = z }))
+                      (Some x, Some y, Some z) -> Ok (Point3D srid-opt (Coord3D { x = x, y = y, z = z }))
                       _ -> Err (MalformedPayload col "truncated EWKB Point3D")
                   else if geom-code == 2 && not has-z then
                     case ewkb-read-u32 cell.view is-le body-off of
                       None -> Err (MalformedPayload col "truncated EWKB LineString count")
                       Some npts ->
-                        (\(pts, _) -> GeomLineString srid-opt pts)
+                        (\(pts, _) -> LineString srid-opt pts)
                           <$> read-coords2d cell.view is-le (wrapping-add-i64 body-off 4) npts col Nil
                   else if geom-code == 3 && not has-z then
                     case ewkb-read-u32 cell.view is-le body-off of
                       None -> Err (MalformedPayload col "truncated EWKB Polygon ring count")
                       Some nrings ->
-                        (\(rs, _) -> GeomPolygon srid-opt rs)
+                        (\(rs, _) -> Polygon srid-opt rs)
                           <$> read-poly-rings cell.view is-le (wrapping-add-i64 body-off 4) nrings col Nil
                   else
                     Err (MalformedPayload col "unsupported EWKB geometry subtype")

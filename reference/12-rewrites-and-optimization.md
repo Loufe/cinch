@@ -80,7 +80,7 @@ Effectful patterns fail unless justified by an observational effect equivalence:
 ```cinch
 shout: Nat -> [IO r] Nat
 shout n = do
-  ioWrite (string-to-bytes (nat-to-string n))
+  ioWrite (string/to-bytes (nat-to-string n))
   n
 
 #[rewrite]
@@ -116,6 +116,8 @@ This `#[rewrite]` rule holds by `refl` and leaves `assumptions.declared` empty:
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 ident: Nat -> Nat
 ident n = n
 
@@ -124,7 +126,7 @@ proof ident-drop: (n: Nat) -> Eq (ident n) n
 ident-drop _ = refl
 
 main: Int
-main = if nat-to-int (ident 41) == 41 then 0 else 1
+main = if nat/to-int (ident 41) == 41 then 0 else 1
 ```
 
 Rewrite rules never extend the typechecker's definitional equality. Even with a `#[rewrite]` rule in scope, proving the same equation with `refl` fails:
@@ -173,15 +175,17 @@ The rule below equates `count-down` with `tick` via `Loop/same`, rewriting calls
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 count-down: Nat -> Nat
 count-down n = case n of
   0 -> 0
-  _ -> count-down (nat-sub n 1)
+  _ -> count-down (nat/sub n 1)
 
 tick: Nat -> Nat
 tick n = case n of
   0 -> 0
-  _ -> tick (nat-sub n 1)
+  _ -> tick (nat/sub n 1)
 
 signature Loop
   same: (n: Nat) -> Eq (count-down n) (tick n)
@@ -191,7 +195,7 @@ proof count-to-tick: Loop => (n: Nat) -> Eq (count-down n) (tick n)
 count-to-tick n = same n
 
 main: Int
-main = if nat-to-int (count-down 5) == 0 then 0 else 1
+main = if nat/to-int (count-down 5) == 0 then 0 else 1
 ```
 
 Inspecting the emitted LLVM IR confirms that `main/main` calls `main/tick` directly:
@@ -260,6 +264,9 @@ When a candidate rewrite or fusion step stops, the manifest records a non-null `
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+import data/bytes as bytes
+
 map-l: (a -> b) -> List a -> List b
 map-l f xs = case xs of
   Nil -> Nil
@@ -277,12 +284,12 @@ map-map f g xs = map-pair f g xs
 
 trace-run: Nat
 trace-run =
-  let log = bytes-new 1
-      bump m = bytes-set log 0 (nat-rem (nat-add (nat-mul (bytes-get log 0) 4) m) 256)
+  let log = bytes/new 1
+      bump m = bytes/set log 0 (nat/rem (nat/add (nat/mul (bytes/get log 0) 4) m) 256)
       g x = let _q = bump 1 in wrapping-add-u32 x 2
       f x = let _p = bump 2 in wrapping-add-u32 x 1
       _v = map-l f (map-l g (Cons 1 (Cons 2 Nil)))
-  in bytes-get log 0
+  in bytes/get log 0
 
 main: Int
 main = if trace-run == 90 then 0 else 1
@@ -292,6 +299,7 @@ main = if trace-run == 90 then 0 else 1
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/producer
 
 step3: Nat -> Step Nat Nat
@@ -301,12 +309,12 @@ step3 k = case k of
   _ -> Done
 
 mem: Nat -> Nat
-mem x = let ~y = nat-add x x in copyOut (demand y)
+mem x = let ~y = nat/add x x in copyOut (demand y)
 
 main: Int
 main =
   let s = Producer step3 0
-  in if prod-fold 0 nat-add (prod-map mem (prod-map mem s)) == 32 then 0 else 1
+  in if prod-fold 0 nat/add (prod-map mem (prod-map mem s)) == 32 then 0 else 1
 ```
 
 # Producer fusion, optimization hints, and CPR/CSR
@@ -315,6 +323,7 @@ Pipelines over `data/producer` (such as `prod-map` and `prod-fold`) fuse into a 
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/producer
 
 step3: Nat -> Step Nat Nat
@@ -327,14 +336,14 @@ src-p: Producer Nat Nat
 src-p = Producer step3 0
 
 double-n: Nat -> Nat
-double-n x = nat-add x x
+double-n x = nat/add x x
 
 triple-n: Nat -> Nat
-triple-n x = nat-add x (nat-add x x)
+triple-n x = nat/add x (nat/add x x)
 
 main: Int
 main =
-  let total = prod-fold 0 nat-add (prod-map double-n (prod-map triple-n src-p))
+  let total = prod-fold 0 nat/add (prod-map double-n (prod-map triple-n src-p))
   in if total == 48 then 0 else 1
 ```
 

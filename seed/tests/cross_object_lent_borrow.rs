@@ -75,12 +75,12 @@ fn stage3_emits_external_lent_tail_and_borrow_workers() {
     {
         // Stage 3 self-hosted compiler must call library `#tail` lent workers directly.
         assert!(
-            decoded.contains("Data.String.string-concat-all#tail"),
-            "Stage 3 IR missing Data.String.string-concat-all#tail call"
+            decoded.contains("data/string.concat-all#tail"),
+            "Stage 3 IR missing data/string.concat-all#tail call"
         );
         assert!(
-            decoded.contains("Data.List.list-length@O#tail"),
-            "Stage 3 IR missing Data.List.list-length@O#tail call"
+            decoded.contains("data/list.length-nat@O#tail"),
+            "Stage 3 IR missing data/list.length-nat@O#tail call"
         );
         assert!(
             decoded.contains("Data.HashMap.hash-map-lookup-str@O#tail"),

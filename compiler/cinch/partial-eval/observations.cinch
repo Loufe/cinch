@@ -1,6 +1,8 @@
 -- Scalar replacement for a recursive consumer of a closure record.
 -- The invariant for each virtual local m is m = factory(slots). Only
 -- constructor creation and partial applications may be discarded.
+import data/hash-map as hash-map
+import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (CoreTerm, CorePattern, CInt, CMethod, CEInstance, CEArgumentsEnd, CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CIf, CLambda, CLet, CLocal, CPConstructor, CPVar, CPWild, CPrimitive, CUnit, CUse, core-type)
@@ -11,8 +13,8 @@ import cinch/ownership (term-uses-id)
 import cinch/type (mono, scheme-body)
 import cinch/type/subst (same-shape)
 import cinch/type/syntax (UFun, UFunEff, UType)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (all, list-length)
+import data/hash-map (HashMap, empty)
+import data/list (all, length-nat)
 import text/lex/token (Span)
 import algebra/semigroup
 
@@ -22,22 +24,22 @@ export fuse-observations
 -- parameters. Even identical lifted functions can have different captures.
 data Field = {
   code: CoreDefinition,
-  captures: List CoreTerm,
+  captures: list/List CoreTerm,
 }
 
 data Recipe = {
   factory: String,
   tag: String,
-  fields: List Field,
-  params: List CorePattern,
+  fields: list/List Field,
+  params: list/List CorePattern,
 }
 
 scalar-parameter: CorePattern -> Bool
 scalar-parameter pat = case pat of
-  CPVar sp ty id label -> pe-discardable hash-map-empty (CLocal sp ty id label [])
+  CPVar sp ty id label -> pe-discardable empty (CLocal sp ty id label [])
   _ -> False
 
-parameter-use: List CorePattern -> CoreTerm -> Bool
+parameter-use: list/List CorePattern -> CoreTerm -> Bool
 parameter-use ps term = case term of
   CLocal _ _ id _ [] -> any (\pat -> case pat of CPVar _ _ key _ -> key == id; _ -> False) ps
   _ -> False
@@ -46,29 +48,29 @@ parameter-use ps term = case term of
 -- An effect or even a pure computation here would make removal unsound.
 -- A lifted function with no captures can occur directly in the
 -- constructor. Require a genuinely unsaturated reference in either form.
-field-of: HashMap String CoreDefinition -> List CorePattern -> HashMap Nat Field -> CoreTerm -> Option Field
+field-of: HashMap String CoreDefinition -> list/List CorePattern -> HashMap Nat Field -> CoreTerm -> Option Field
 field-of defs params known term = case term of
-  CLocal _ _ id _ [] -> hash-map-lookup id known
+  CLocal _ _ id _ [] -> hash-map/lookup id known
   _ -> case factory-call term [] of
     Some (name, captures) | all (parameter-use params) captures ->
-      (case hash-map-lookup name defs of
+      (case hash-map/lookup name defs of
         Some d -> case d.clauses of
-          [CoreClause _ ps _] | list-length captures < list-length ps -> Some (Field d captures)
+          [CoreClause _ ps _] | length-nat captures < length-nat ps -> Some (Field d captures)
           _ -> None
         None -> None)
     _ -> None
 
-fields-of: (CoreTerm -> Option Field) -> List CoreTerm -> Option (List Field)
+fields-of: (CoreTerm -> Option Field) -> list/List CoreTerm -> Option (list/List Field)
 fields-of resolve terms = case terms of
   [] -> Some []
   x : rest -> case (resolve x, fields-of resolve rest) of
     (Some d, Some ds) -> Some (d : ds)
     _ -> None
 
-recipe: HashMap String CoreDefinition -> String -> List CorePattern -> HashMap Nat Field -> CoreTerm -> Option Recipe
+recipe: HashMap String CoreDefinition -> String -> list/List CorePattern -> HashMap Nat Field -> CoreTerm -> Option Recipe
 recipe defs factory params known term = case term of
   CLet _ _ id _ _ init body -> (case field-of defs params known init of
-    Some field -> recipe defs factory params (hash-map-insert id field known) body
+    Some field -> recipe defs factory params (hash-map/insert id field known) body
     None -> None)
   _ -> case pe-spine term [] of
     (CUse _ _ (GlobalSymbol tag) "constructor" _, args) -> case fields-of (field-of defs params known) args of
@@ -77,7 +79,7 @@ recipe defs factory params known term = case term of
     _ -> None
 
 -- Projection must be a flat irrefutable match on this constructor.
-select-field: Nat -> List CorePattern -> List Field -> Option Field -> Option Field
+select-field: Nat -> list/List CorePattern -> list/List Field -> Option Field -> Option Field
 select-field wanted pats defs found = case (pats, defs) of
   ([], []) -> found
   (CPVar _ _ id _ : ps, d : ds) -> select-field wanted ps ds (if id == wanted then Some d else found)
@@ -101,7 +103,7 @@ project r term = case term of
 -- Unit argument). The inserted terms belong to the caller's scope.
 instantiate: HashMap Nat CoreTerm -> CoreTerm -> Option CoreTerm
 instantiate env term = case term of
-  CLocal _ _ id _ [] -> hash-map-lookup id env
+  CLocal _ _ id _ [] -> hash-map/lookup id env
   CApply sp t f x -> case (instantiate env f, instantiate env x) of
     (Some h, Some a) -> Some (CApply sp t h a)
     _ -> None
@@ -114,16 +116,16 @@ instantiate env term = case term of
   CUnit _ _ -> Some term
   _ -> None
 
-bind-inputs: List CorePattern -> List CoreTerm -> HashMap Nat CoreTerm -> Option (HashMap Nat CoreTerm)
+bind-inputs: list/List CorePattern -> list/List CoreTerm -> HashMap Nat CoreTerm -> Option (HashMap Nat CoreTerm)
 bind-inputs pats args env = case (pats, args) of
   ([], []) -> Some env
-  (CPVar _ _ id _ : ps, x : xs) -> bind-inputs ps xs (hash-map-insert id x env)
+  (CPVar _ _ id _ : ps, x : xs) -> bind-inputs ps xs (hash-map/insert id x env)
   (CPWild _ _ : ps, _ : xs) -> bind-inputs ps xs env
   _ -> None
 
 data Plan = {
   source: Recipe,
-  slots: List CoreTerm,
+  slots: list/List CoreTerm,
   key: Nat,
   driver: String,
   target: String,
@@ -132,7 +134,7 @@ data Plan = {
   arity: Nat,
 }
 
-substitute-all: HashMap Nat CoreTerm -> List CoreTerm -> Option (List CoreTerm)
+substitute-all: HashMap Nat CoreTerm -> list/List CoreTerm -> Option (list/List CoreTerm)
 substitute-all env terms = case terms of
   [] -> Some []
   x : xs -> case (instantiate env x, substitute-all env xs) of
@@ -144,9 +146,9 @@ substitute-all env terms = case terms of
 observe: Plan -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
 observe p term = case term of
   CCase _ _ (CLocal _ _ key _ []) _ | key == p.key -> case project p.source term of
-    Some (field, unit) -> case (field.code.clauses, bind-inputs p.source.params p.slots hash-map-empty) of
+    Some (field, unit) -> case (field.code.clauses, bind-inputs p.source.params p.slots empty) of
       ([CoreClause _ ps rhs], Some env) -> case substitute-all env field.captures of
-        Some refs -> case bind-inputs ps (refs <> [unit]) hash-map-empty of
+        Some refs -> case bind-inputs ps (refs <> [unit]) empty of
           Some inputs -> Some (inputs, rhs)
           None -> None
         None -> None
@@ -156,13 +158,13 @@ observe p term = case term of
 
 -- Only pure application spines may be taken apart. Keep argument
 -- computations in order, even when a slot is unused at the next step.
-factory-call: CoreTerm -> List CoreTerm -> Option (String, List CoreTerm)
+factory-call: CoreTerm -> list/List CoreTerm -> Option (String, list/List CoreTerm)
 factory-call term args = case term of
   CApply _ _ f x -> factory-call f (x : args)
   CUse _ _ (GlobalSymbol name) "value" [] -> Some (name, args)
   _ -> None
 
-fits: List CorePattern -> List CoreTerm -> Bool
+fits: list/List CorePattern -> list/List CoreTerm -> Bool
 fits ps args = case (ps, args) of
   ([], []) -> True
   (CPVar _ t _ _ : rest, x : xs) -> same-shape t (core-type x) && fits rest xs
@@ -170,7 +172,7 @@ fits ps args = case (ps, args) of
 
 -- Only a force directly in the recursive argument can advance the
 -- producer. Rebuild the arguments there, preserving their evaluation order.
-advance: Plan -> CoreTerm -> Option (List CoreTerm)
+advance: Plan -> CoreTerm -> Option (list/List CoreTerm)
 advance p term = case term of
   CPrimitive _ _ "thunk-force" (CArgument _ value (CArgumentsEnd _)) ->
     (case observe p value of
@@ -182,12 +184,12 @@ advance p term = case term of
       _ -> None)
   _ -> None
 
-replace-at: forall a. Nat -> List a -> List a -> List a
+replace-at: forall a. Nat -> list/List a -> list/List a -> list/List a
 replace-at n items xs = case xs of
   [] -> []
   y : ys -> if n == 0 then items <> ys else y : replace-at (n - 1) items ys
 
-fresh-slots: Span -> Nat -> List CoreTerm -> (List CorePattern, List CoreTerm)
+fresh-slots: Span -> Nat -> list/List CoreTerm -> (list/List CorePattern, list/List CoreTerm)
 fresh-slots sp nid values = case values of
   [] -> ([], [])
   x : xs -> case fresh-slots sp (nid + 1) xs of
@@ -219,7 +221,7 @@ lower p term =
       (Some a, Some b) -> Some (CAlternative sp pat a b)
       _ -> None
     _ -> case pe-spine term [] of
-      (CUse sp _ (GlobalSymbol name) "value" [], args) | name == p.driver && list-length args == p.arity ->
+      (CUse sp _ (GlobalSymbol name) "value" [], args) | name == p.driver && length-nat args == p.arity ->
         (case lower-args p 0 args of
           Some xs -> pe-rebuild-spine sp (CUse sp p.ty (GlobalSymbol p.target) "value" []) xs
           None -> None)
@@ -233,7 +235,7 @@ lower p term =
         _ -> None
 
 #[diverges]
-lower-args: Plan -> Nat -> List CoreTerm -> Option (List CoreTerm)
+lower-args: Plan -> Nat -> list/List CoreTerm -> Option (list/List CoreTerm)
 lower-args p n args = case args of
   [] -> Some []
   x : xs -> case lower-args p (n + 1) xs of
@@ -246,7 +248,7 @@ lower-args p n args = case args of
     None -> None
 
 -- Preserve the original effect row on the last replacement arrow.
-change-domain: Nat -> List CoreTerm -> UType -> Option UType
+change-domain: Nat -> list/List CoreTerm -> UType -> Option UType
 change-domain index values ty = if index == 0 then (case (values, ty) of
   ([x], UFun _ result) -> Some (UFun (core-type x) result)
   ([x], UFunEff _ row result) -> Some (UFunEff (core-type x) row result)
@@ -260,24 +262,24 @@ change-domain index values ty = if index == 0 then (case (values, ty) of
       None -> None
     _ -> None
 
-lookup-recipe: HashMap String CoreDefinition -> String -> List CoreTerm -> Option Recipe
+lookup-recipe: HashMap String CoreDefinition -> String -> list/List CoreTerm -> Option Recipe
 lookup-recipe defs name args =
-  if list-length args == 0 || list-length args > pe-max-shape-free then None else
-  case hash-map-lookup name defs of
+  if length-nat args == 0 || length-nat args > pe-max-shape-free then None else
+  case hash-map/lookup name defs of
     Some factory -> case factory.clauses of
       [CoreClause _ params body] | all scalar-parameter params && fits params args ->
-        recipe defs name params hash-map-empty body
+        recipe defs name params empty body
       _ -> None
     None -> None
 
-candidate: HashMap String CoreDefinition -> CoreTerm -> Option (Recipe, List CoreTerm)
+candidate: HashMap String CoreDefinition -> CoreTerm -> Option (Recipe, list/List CoreTerm)
 candidate defs arg = case factory-call arg [] of
   Some (name, initial) -> case lookup-recipe defs name initial of
     Some r -> Some (r, initial)
     None -> None
   _ -> None
 
-find-factory: HashMap String CoreDefinition -> List CorePattern -> List CoreTerm -> Nat -> Option (Nat, Nat, Recipe, List CoreTerm)
+find-factory: HashMap String CoreDefinition -> list/List CorePattern -> list/List CoreTerm -> Nat -> Option (Nat, Nat, Recipe, list/List CoreTerm)
 find-factory defs ps args index = case (ps, args) of
   (CPVar _ _ id _ : rest, x : xs) -> case candidate defs x of
     Some (r, initial) -> Some (index, id, r, initial)
@@ -285,15 +287,15 @@ find-factory defs ps args index = case (ps, args) of
   (_ : rest, _ : more) -> find-factory defs rest more (index + 1)
   _ -> None
 
-fuse-observations: HashMap String CoreDefinition -> CoreDefinition -> String -> List CoreTerm -> Option (CoreDefinition, List CoreTerm)
+fuse-observations: HashMap String CoreDefinition -> CoreDefinition -> String -> list/List CoreTerm -> Option (CoreDefinition, list/List CoreTerm)
 fuse-observations defs d target args = case d.clauses of
-  [CoreClause sp ps body] | list-length ps == list-length args ->
+  [CoreClause sp ps body] | length-nat ps == length-nat args ->
     (case find-factory defs ps args 0 of
       Some (index, id, layout, initial) | pe-mentions-global d.name body ->
         let nid = pe-max-nat (pe-pats-max-id ps) (pe-term-max-id body) + 1 in
         case (change-domain index initial (scheme-body d.scheme), fresh-slots sp nid initial) of
           (Some ty, (params, slots)) ->
-            let plan = Plan layout slots id d.name target ty index (list-length ps) in
+            let plan = Plan layout slots id d.name target ty index (length-nat ps) in
             case lower plan body of
               Some result | pe-term-nodes result <= pe-max-spec-nodes && not (pe-mentions-global d.name result) ->
                 let worker = CoreDefinition d.s target (mono ty) [] [] [] [CoreClause sp (replace-at index params ps) result]

@@ -6,82 +6,85 @@
 -- definition or mid-frame yields a truncation format error. Borrowed streams
 -- are never closed or flushed.
 
+import data/string as string
 import data/bool
 import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/stream
-import text/gob
+import text/gob (
+  GobType, Value, Error, Truncated, Overflow, MalformedWire, error-message, EncoderState, encoder-new,
+  encoder-encode, DecoderState, decoder-new, decoder-decode-message)
 import text/show (nat-to-string)
 
-export GobStreamError, GobStreamEndOfInput, GobStreamInputFailure, GobStreamOutputFailure, GobStreamFormatFailure
-export gob-stream-error-message
-export GobEncoder, gob-stream-encoder, gob-stream-encoder-sink, gob-stream-encoder-state
-export gob-stream-encode, gob-stream-encode-all
-export GobDecoder, gob-stream-decoder, gob-stream-decoder-source, gob-stream-decoder-state
-export gob-stream-decode, gob-stream-decode-all
+export StreamError, StreamEndOfInput, StreamInputFailure, StreamOutputFailure, StreamFormatFailure
+export stream-error-message
+export Encoder, stream-encoder, stream-encoder-sink, stream-encoder-state
+export stream-encode, stream-encode-all
+export Decoder, stream-decoder, stream-decoder-source, stream-decoder-state
+export stream-decode, stream-decode-all
 
 -- | Named errors produced by streaming gob encoders and decoders.
-data GobStreamError
+data StreamError
   -- | Clean end of input before starting the next gob value message.
-  | GobStreamEndOfInput: GobStreamError
+  | StreamEndOfInput: StreamError
   -- | Underlying byte reader failure with the count of bytes read in the current frame.
-  | GobStreamInputFailure: Nat -> StreamError -> GobStreamError
+  | StreamInputFailure: Nat -> stream/StreamError -> StreamError
   -- | Underlying byte writer failure with the count of bytes written in the current frame.
-  | GobStreamOutputFailure: Nat -> StreamError -> GobStreamError
+  | StreamOutputFailure: Nat -> stream/StreamError -> StreamError
   -- | Wire-format, truncation, overflow, depth or type-mismatch failure from Text.Gob.
-  | GobStreamFormatFailure: GobError -> GobStreamError
+  | StreamFormatFailure: Error -> StreamError
 
 -- | Render a human-readable diagnostic message for a GobStreamError.
-gob-stream-error-message: GobStreamError -> String
-gob-stream-error-message err = case err of
-  GobStreamEndOfInput -> "gob stream: end of input"
-  GobStreamInputFailure count _ ->
-    string-concat "gob stream: input failed after " (string-concat (nat-to-string count) " bytes")
-  GobStreamOutputFailure count _ ->
-    string-concat "gob stream: output failed after " (string-concat (nat-to-string count) " bytes")
-  GobStreamFormatFailure cause -> gob-error-message cause
+stream-error-message: StreamError -> String
+stream-error-message err = case err of
+  StreamEndOfInput -> "gob stream: end of input"
+  StreamInputFailure count _ ->
+    string/concat "gob stream: input failed after " (string/concat (nat-to-string count) " bytes")
+  StreamOutputFailure count _ ->
+    string/concat "gob stream: output failed after " (string/concat (nat-to-string count) " bytes")
+  StreamFormatFailure cause -> error-message cause
 
 -- | Immutable streaming gob encoder pairing a ByteWriter with persistent type-ID state.
-data GobEncoder
+data Encoder
   -- | Private representation storing the advanced writer and encoder type-ID table.
-  | GobEncoderHandle: ByteWriter -> GobEncoderState -> GobEncoder
+  | GobEncoderHandle: ByteWriter -> EncoderState -> Encoder
 
 -- | Immutable streaming gob decoder pairing a ByteReader with persistent wire-type state.
-data GobDecoder
+data Decoder
   -- | Private representation storing the advanced reader and received wire-type table.
-  | GobDecoderHandle: ByteReader -> GobDecoderState -> GobDecoder
+  | GobDecoderHandle: ByteReader -> DecoderState -> Decoder
 
 -- | Create a new streaming gob encoder over the given ByteWriter.
-gob-stream-encoder: ByteWriter -> GobEncoder
-gob-stream-encoder sink = GobEncoderHandle sink gob-encoder-new
+stream-encoder: ByteWriter -> Encoder
+stream-encoder sink = GobEncoderHandle sink encoder-new
 
 -- | Extract the underlying advanced ByteWriter from a streaming gob encoder.
-gob-stream-encoder-sink: GobEncoder -> ByteWriter
-gob-stream-encoder-sink enc = case enc of
+stream-encoder-sink: Encoder -> ByteWriter
+stream-encoder-sink enc = case enc of
   GobEncoderHandle sink _ -> sink
 
 -- | Extract the persistent GobEncoderState from a streaming gob encoder.
-gob-stream-encoder-state: GobEncoder -> GobEncoderState
-gob-stream-encoder-state enc = case enc of
+stream-encoder-state: Encoder -> EncoderState
+stream-encoder-state enc = case enc of
   GobEncoderHandle _ state -> state
 
 -- | Create a new streaming gob decoder over the given ByteReader.
-gob-stream-decoder: ByteReader -> GobDecoder
-gob-stream-decoder source = GobDecoderHandle source gob-decoder-new
+stream-decoder: ByteReader -> Decoder
+stream-decoder source = GobDecoderHandle source decoder-new
 
 -- | Extract the underlying advanced ByteReader from a streaming gob decoder.
-gob-stream-decoder-source: GobDecoder -> ByteReader
-gob-stream-decoder-source dec = case dec of
+stream-decoder-source: Decoder -> ByteReader
+stream-decoder-source dec = case dec of
   GobDecoderHandle source _ -> source
 
 -- | Extract the persistent GobDecoderState from a streaming gob decoder.
-gob-stream-decoder-state: GobDecoder -> GobDecoderState
-gob-stream-decoder-state dec = case dec of
+stream-decoder-state: Decoder -> DecoderState
+stream-decoder-state dec = case dec of
   GobDecoderHandle _ state -> state
 
 -- | Maximum single gob message payload size permitted on a stream (64 MiB).
@@ -91,163 +94,163 @@ stream-max-message-bytes = 67108864
 -- | Copy a checked subrange into a fresh private byte buffer for safe writer retries.
 slice-chunk: Bytes -> Nat -> Nat -> Bytes
 slice-chunk buf start count =
-  if start + count <= bytes-len buf then
-    let out = bytes-new count in
-    let copied = bytes-copy-range out buf 0 start count in
+  if start + count <= len buf then
+    let out = new count in
+    let copied = copy-range out buf 0 start count in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
 -- | Convert U64 to Nat exactly.
 u64-to-nat-exact: U64 -> Nat
 u64-to-nat-exact w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    add (mul hi 4294967296) lo
 
 -- | Write the entire byte buffer to sink, handling partial writes and preserving progress.
 #[diverges]
-write-all-bytes: ByteWriter -> Bytes -> Nat -> [IO] (Result GobStreamError Nat, ByteWriter)
+write-all-bytes: ByteWriter -> Bytes -> Nat -> [IO] (Result StreamError Nat, ByteWriter)
 write-all-bytes sink payload offset =
-  if offset >= bytes-len payload then (Ok offset, sink)
+  if offset >= len payload then (Ok offset, sink)
   else
-    let remaining = bytes-len payload - offset in
+    let remaining = len payload - offset in
     let chunk = slice-chunk payload offset remaining in
-    case stream-write sink chunk of
-      (Err se, advanced) -> (Err (GobStreamOutputFailure offset se), advanced)
+    case write sink chunk of
+      (Err se, advanced) -> (Err (StreamOutputFailure offset se), advanced)
       (Ok count-u64, advanced) ->
         let count = u64-to-nat-exact count-u64 in
         if count == 0 then
-          (Err (GobStreamOutputFailure offset (StreamShortWrite (nat-to-u64-clamped (bytes-len payload)) (nat-to-u64-clamped offset))), advanced)
+          (Err (StreamOutputFailure offset (ShortWrite (nat-to-u64-clamped (len payload)) (nat-to-u64-clamped offset))), advanced)
         else
           write-all-bytes advanced payload (offset + count)
 
 -- | Encode one typed value onto the stream, reusing previously transmitted type IDs.
 -- Type-mismatch errors fail before touching the sink or advancing encoder state.
-gob-stream-encode: GobEncoder -> GobType -> GobValue -> [IO] (Result GobStreamError Nat, GobEncoder)
-gob-stream-encode enc ty val = case enc of
-  GobEncoderHandle sink state -> case gob-encoder-encode state ty val of
-    Err ge -> (Err (GobStreamFormatFailure ge), enc)
+stream-encode: Encoder -> GobType -> Value -> [IO] (Result StreamError Nat, Encoder)
+stream-encode enc ty val = case enc of
+  GobEncoderHandle sink state -> case encoder-encode state ty val of
+    Err ge -> (Err (StreamFormatFailure ge), enc)
     Ok encoded -> case encoded of
       (wire, next-state) -> case write-all-bytes sink wire 0 of
         (Err err, advanced) -> (Err err, GobEncoderHandle advanced state)
         (Ok written, advanced) -> (Ok written, GobEncoderHandle advanced next-state)
 
 -- | Encode a list of (GobType, GobValue) pairs in order, accumulating total bytes written.
-encode-all-loop: GobEncoder -> List (GobType, GobValue) -> Nat -> [IO] (Result GobStreamError Nat, GobEncoder)
+encode-all-loop: Encoder -> List (GobType, Value) -> Nat -> [IO] (Result StreamError Nat, Encoder)
 encode-all-loop enc items total = case items of
   Nil -> (Ok total, enc)
   Cons pair rest -> case pair of
-    (ty, val) -> case gob-stream-encode enc ty val of
+    (ty, val) -> case stream-encode enc ty val of
       (Err err, next-enc) -> (Err err, next-enc)
       (Ok written, next-enc) -> encode-all-loop next-enc rest (total + written)
 
 -- | Encode every (GobType, GobValue) pair onto the stream, reusing transmitted type IDs.
-gob-stream-encode-all: GobEncoder -> List (GobType, GobValue) -> [IO] (Result GobStreamError Nat, GobEncoder)
-gob-stream-encode-all enc items = encode-all-loop enc items 0
+stream-encode-all: Encoder -> List (GobType, Value) -> [IO] (Result StreamError Nat, Encoder)
+stream-encode-all enc items = encode-all-loop enc items 0
 
 -- | Read exactly required bytes into frame starting at offset got.
 #[diverges]
-read-exact-frame: ByteReader -> Bytes -> Nat -> Nat -> [IO] (Result GobStreamError Bytes, ByteReader)
+read-exact-frame: ByteReader -> Bytes -> Nat -> Nat -> [IO] (Result StreamError Bytes, ByteReader)
 read-exact-frame source frame required got =
   if got >= required then (Ok frame, source)
   else
     let left = required - got in
-    case stream-read source (nat-to-u64-clamped left) of
-      (Err se, advanced) -> (Err (GobStreamInputFailure got se), advanced)
+    case read source (nat-to-u64-clamped left) of
+      (Err se, advanced) -> (Err (StreamInputFailure got se), advanced)
       (Ok chunk, advanced) ->
-        if bytes-len chunk == 0 then
-          (Err (GobStreamFormatFailure GobTruncated), advanced)
-        else if got + bytes-len chunk <= bytes-len frame then
-          let copied = bytes-copy-range frame chunk got 0 (bytes-len chunk) in
-          read-exact-frame advanced frame required (got + bytes-len chunk)
+        if len chunk == 0 then
+          (Err (StreamFormatFailure Truncated), advanced)
+        else if got + len chunk <= len frame then
+          let copied = copy-range frame chunk got 0 (len chunk) in
+          read-exact-frame advanced frame required (got + len chunk)
         else
-          (Err (GobStreamInputFailure got (StreamInvalidCount (nat-to-u64-clamped left) (nat-to-u64-clamped (bytes-len chunk)))), advanced)
+          (Err (StreamInputFailure got (InvalidCount (nat-to-u64-clamped left) (nat-to-u64-clamped (len chunk)))), advanced)
 
 -- | Assemble big-endian bytes of a gob unsigned length header into a U64 word.
 assemble-be-u64: Bytes -> Nat -> Nat -> U64 -> U64
 assemble-be-u64 buf idx count acc =
   if idx >= count then acc
-  else if idx < bytes-len buf then
-    let b = wrapping-i64-to-u64 (nat-to-i64 (bytes-get buf idx)) in
+  else if idx < len buf then
+    let b = wrapping-i64-to-u64 (to-i64 (get buf idx)) in
     assemble-be-u64 buf (idx + 1) count (bit-or-u64 (wrapping-shl-u64 acc 8) b)
   else acc
 
 -- | Read one gob unsigned message length prefix without overreading past the header.
-read-message-length: ByteReader -> Bool -> [IO] (Result GobStreamError Nat, ByteReader)
+read-message-length: ByteReader -> Bool -> [IO] (Result StreamError Nat, ByteReader)
 read-message-length source saw-type =
-  case stream-read source 1 of
-    (Err se, advanced) -> (Err (GobStreamInputFailure 0 se), advanced)
+  case read source 1 of
+    (Err se, advanced) -> (Err (StreamInputFailure 0 se), advanced)
     (Ok head, advanced) ->
-      if bytes-len head == 0 then
-        if saw-type then (Err (GobStreamFormatFailure GobTruncated), advanced)
-        else (Err GobStreamEndOfInput, advanced)
-      else if 0 < bytes-len head then
-        let first = bytes-get head 0 in
+      if len head == 0 then
+        if saw-type then (Err (StreamFormatFailure Truncated), advanced)
+        else (Err StreamEndOfInput, advanced)
+      else if 0 < len head then
+        let first = get head 0 in
         if first <= 127 then
           if first == 0 then
-            (Err (GobStreamFormatFailure (GobMalformedWire "empty gob message")), advanced)
+            (Err (StreamFormatFailure (MalformedWire "empty gob message")), advanced)
           else (Ok first, advanced)
         else if first < 248 then
-          (Err (GobStreamFormatFailure GobOverflow), advanced)
+          (Err (StreamFormatFailure Overflow), advanced)
         else
           let width = 256 - first in
-          case read-exact-frame advanced (bytes-new width) width 0 of
+          case read-exact-frame advanced (new width) width 0 of
             (Err err, advanced2) -> (Err err, advanced2)
             (Ok raw, advanced2) ->
               let word = assemble-be-u64 raw 0 width 0 in
-              case checked-nat-from-i64 (wrapping-u64-to-i64 word) of
-                None -> (Err (GobStreamFormatFailure GobOverflow), advanced2)
+              case checked-from-i64 (wrapping-u64-to-i64 word) of
+                None -> (Err (StreamFormatFailure Overflow), advanced2)
                 Some msg-len ->
                   if msg-len == 0 then
-                    (Err (GobStreamFormatFailure (GobMalformedWire "empty gob message")), advanced2)
+                    (Err (StreamFormatFailure (MalformedWire "empty gob message")), advanced2)
                   else if msg-len > stream-max-message-bytes then
-                    (Err (GobStreamFormatFailure GobOverflow), advanced2)
+                    (Err (StreamFormatFailure Overflow), advanced2)
                   else (Ok msg-len, advanced2)
-      else (Err GobStreamEndOfInput, advanced)
+      else (Err StreamEndOfInput, advanced)
 
 -- | Consume zero or more type-definition frames followed by one value frame from the stream.
 #[diverges]
-decode-next-value: ByteReader -> GobDecoderState -> Bool -> [IO] (Result GobStreamError (GobType, GobValue), GobDecoder)
+decode-next-value: ByteReader -> DecoderState -> Bool -> [IO] (Result StreamError (GobType, Value), Decoder)
 decode-next-value source state saw-type =
   case read-message-length source saw-type of
     (Err err, advanced) -> (Err err, GobDecoderHandle advanced state)
     (Ok msg-len, advanced) ->
-      case read-exact-frame advanced (bytes-new msg-len) msg-len 0 of
+      case read-exact-frame advanced (new msg-len) msg-len 0 of
         (Err err, advanced2) -> (Err err, GobDecoderHandle advanced2 state)
         (Ok payload, advanced2) ->
-          case gob-decoder-decode-message state payload of
-            Err ge -> (Err (GobStreamFormatFailure ge), GobDecoderHandle advanced2 state)
+          case decoder-decode-message state payload of
+            Err ge -> (Err (StreamFormatFailure ge), GobDecoderHandle advanced2 state)
             Ok decoded -> case decoded of
               (None, next-state) -> decode-next-value advanced2 next-state True
               (Some tv, next-state) -> (Ok tv, GobDecoderHandle advanced2 next-state)
 
 -- | Decode the next value from the gob stream, updating persistent wire-type state.
 -- Returns GobStreamEndOfInput at clean EOF before the next message.
-gob-stream-decode: GobDecoder -> [IO] (Result GobStreamError (GobType, GobValue), GobDecoder)
-gob-stream-decode dec = case dec of
+stream-decode: Decoder -> [IO] (Result StreamError (GobType, Value), Decoder)
+stream-decode dec = case dec of
   GobDecoderHandle source state -> decode-next-value source state False
 
 -- | Decode values repeatedly until GobStreamEndOfInput, collecting results in stream order.
 #[diverges]
-decode-all-loop: GobDecoder -> List (GobType, GobValue) -> [IO] (Result GobStreamError (List (GobType, GobValue)), GobDecoder)
-decode-all-loop dec acc = case gob-stream-decode dec of
+decode-all-loop: Decoder -> List (GobType, Value) -> [IO] (Result StreamError (List (GobType, Value)), Decoder)
+decode-all-loop dec acc = case stream-decode dec of
   (Err err, next-dec) -> case err of
-    GobStreamEndOfInput -> (Ok (reverse acc), next-dec)
+    StreamEndOfInput -> (Ok (reverse acc), next-dec)
     _ -> (Err err, next-dec)
   (Ok tv, next-dec) -> decode-all-loop next-dec (Cons tv acc)
 
 -- | Decode all remaining values from the gob stream until clean EOF.
-gob-stream-decode-all: GobDecoder -> [IO] (Result GobStreamError (List (GobType, GobValue)), GobDecoder)
-gob-stream-decode-all dec = decode-all-loop dec Nil
+stream-decode-all: Decoder -> [IO] (Result StreamError (List (GobType, Value)), Decoder)
+stream-decode-all dec = decode-all-loop dec Nil

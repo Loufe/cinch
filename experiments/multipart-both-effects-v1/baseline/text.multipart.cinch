@@ -1,17 +1,18 @@
 -- | Multipart wire primitives over arbitrary bytes, exact multi-value headers and
 -- explicit delimiter observations. Retained values and returned byte views are
 -- independently owned snapshots. Boundary scans never read outside a checked span.
+import data/string as string
 import data/bool
 import data/bytes
 import data/bytes/word
-import data/list
+import data/list hiding (concat)
 import data/machine
 import data/nat
-import data/option
+import data/option hiding (from-list, map)
 import data/ordering
-import data/result
-import data/string (String, string-to-bytes, string-concat)
-import text/mime (mime-quote-bytes)
+import data/result hiding (from, map)
+import data/string (String, to-bytes, concat)
+import text/mime (quote-bytes)
 
 export MultipartHeaders, multipart-headers, multipart-header-pairs
 export multipart-header-get, multipart-header-values, multipart-header-set, multipart-header-append, multipart-header-drop
@@ -61,13 +62,13 @@ multipart-syntax-message: MultipartSyntax -> String
 multipart-syntax-message error = case error of
   MultipartBoundaryLength -> "mime: invalid boundary length"
   MultipartBoundaryCharacter -> "mime: invalid boundary character"
-  MultipartHeaderInitial line -> string-concat "malformed MIME header initial line: " (mime-quote-bytes line)
-  MultipartHeaderMissingColon line -> string-concat "malformed MIME header: missing colon: " (mime-quote-bytes line)
-  MultipartHeaderMalformed line -> string-concat "malformed MIME header line: " (mime-quote-bytes line)
+  MultipartHeaderInitial line -> string/concat "malformed MIME header initial line: " (quote-bytes line)
+  MultipartHeaderMissingColon line -> string/concat "malformed MIME header: missing colon: " (quote-bytes line)
+  MultipartHeaderMalformed line -> string/concat "malformed MIME header line: " (quote-bytes line)
   MultipartMessageTooLarge -> "multipart: message too large"
   MultipartEmptyBoundary -> "multipart: boundary is empty"
-  MultipartUnexpectedLine line -> string-concat "multipart: unexpected line in Next(): " (mime-quote-bytes line)
-  MultipartExpectedPart line -> string-concat "multipart: expecting a new Part; got line " (mime-quote-bytes line)
+  MultipartUnexpectedLine line -> string/concat "multipart: unexpected line in Next(): " (quote-bytes line)
+  MultipartExpectedPart line -> string/concat "multipart: expecting a new Part; got line " (quote-bytes line)
   MultipartBufferFull -> "bufio: buffer full"
   MultipartUnexpectedEnd -> "unexpected EOF"
   MultipartInputEnd -> "EOF"
@@ -75,34 +76,34 @@ multipart-syntax-message error = case error of
 
 -- | Copy one explicit checked span into fresh mutable storage.
 part: Bytes -> Nat -> Nat -> Bytes
-part input at count = if at + count <= bytes-len input then
-  let out = bytes-new count in let copied = bytes-copy-range out input 0 at count in out
-  else bytes-new 0
+part input at count = if at + count <= len input then
+  let out = new count in let copied = copy-range out input 0 at count in out
+  else new 0
 
 -- | Copy every caller byte before retaining a buffer.
 copy-bytes: Bytes -> Bytes
-copy-bytes input = part input 0 (bytes-len input)
+copy-bytes input = part input 0 (len input)
 
 -- | Total independently retained pieces before one aggregate allocation.
 total: List Bytes -> Nat -> Nat
-total pieces size = case pieces of Nil -> size; Cons piece rest -> total rest (size + bytes-len piece)
+total pieces size = case pieces of Nil -> size; Cons piece rest -> total rest (size + len piece)
 
 -- | Fill a precisely sized output through checked bulk copies.
 fill: Bytes -> Nat -> List Bytes -> Unit
 fill out at pieces = case pieces of
   Nil -> ()
-  Cons piece rest -> if at + bytes-len piece <= bytes-len out then
-    let copied = bytes-copy-range out piece at 0 (bytes-len piece) in
-    fill out (at + bytes-len piece) rest
+  Cons piece rest -> if at + len piece <= len out then
+    let copied = copy-range out piece at 0 (len piece) in
+    fill out (at + len piece) rest
     else ()
 
 -- | Concatenate independently owned pieces with one allocation.
 join: List Bytes -> Bytes
-join pieces = let out = bytes-new (total pieces 0) in let copied = fill out 0 pieces in out
+join pieces = let out = new (total pieces 0) in let copied = fill out 0 pieces in out
 
 -- | Compare raw byte contents without imposing equality on mutable buffers.
 same: Bytes -> Bytes -> Bool
-same first second = eq-i64 (bytes-compare first second) 0
+same first second = eq-i64 (compare first second) 0
 
 -- | Snapshot a complete ordered multi-value list.
 copy-values: List Bytes -> List Bytes
@@ -149,7 +150,7 @@ multipart-headers entries = Headers (own-entries entries Nil)
 -- | Compare complete original keys in ascending wire order.
 compare-entry: (Bytes, List Bytes) -> (Bytes, List Bytes) -> Ordering
 compare-entry first second = case first of
-  (a, av) -> case second of (b, bv) -> let order = bytes-compare a b in if lt-i64 order 0 then LT else if gt-i64 order 0 then GT else EQ
+  (a, av) -> case second of (b, bv) -> let order = compare a b in if lt-i64 order 0 then LT else if gt-i64 order 0 then GT else EQ
 
 -- | Return fully independent key/value observations.
 copy-entries: List (Bytes, List Bytes) -> List (Bytes, List Bytes)
@@ -167,7 +168,7 @@ token-byte byte = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (b
 
 -- | Check whether a key can be canonicalized without altering invalid raw spelling.
 key-valid: Bytes -> Nat -> Bool
-key-valid key at = if at < bytes-len key then token-byte (bytes-get key at) && key-valid key (at + 1) else True
+key-valid key at = if at < len key then token-byte (get key at) && key-valid key (at + 1) else True
 
 -- | Canonicalize one proved byte while preserving the full byte bound.
 canonical-byte: Bool -> InRange 0 255 Nat -> InRange 0 255 Nat
@@ -176,16 +177,16 @@ canonical-byte upper byte = if upper && byte >= 97 && byte <= 122 then byte - 32
 
 -- | Canonicalize ASCII letters after proving each destination byte index.
 canonical-fill: Bytes -> Bytes -> Nat -> Bool -> Unit
-canonical-fill out input at upper = if at < bytes-len input && at < bytes-len out then
-  let byte = bytes-get input at in
-  let written = bytes-set out at (canonical-byte upper byte) in
+canonical-fill out input at upper = if at < len input && at < len out then
+  let byte = get input at in
+  let written = set out at (canonical-byte upper byte) in
   canonical-fill out input (at + 1) (byte == 45)
   else ()
 
 -- | Canonicalize token keys; invalid and space-containing raw keys stay exact.
 multipart-header-key: Bytes -> Bytes
 multipart-header-key key = if key-valid key 0 then
-  let out = bytes-new (bytes-len key) in let written = canonical-fill out key 0 True in out
+  let out = new (len key) in let written = canonical-fill out key 0 True in out
   else copy-bytes key
 
 -- | Read every value for a canonicalized lookup key into fresh snapshots.
@@ -194,7 +195,7 @@ multipart-header-values key headers = case headers of Headers entries -> copy-va
 
 -- | Read the first canonical-key value, using an empty buffer for absent/empty lists.
 multipart-header-get: Bytes -> MultipartHeaders -> Bytes
-multipart-header-get key headers = case multipart-header-values key headers of Nil -> bytes-new 0; Cons first rest -> first
+multipart-header-get key headers = case multipart-header-values key headers of Nil -> new 0; Cons first rest -> first
 
 -- | Replace an exact raw key with privately owned values.
 multipart-header-set-raw: Bytes -> List Bytes -> MultipartHeaders -> MultipartHeaders
@@ -222,11 +223,11 @@ multipart-header-drop key headers = multipart-header-drop-raw (multipart-header-
 
 -- | Sum value payload lengths without charging list representation details.
 value-size: List Bytes -> Nat -> Nat
-value-size values size = case values of Nil -> size; Cons value rest -> value-size rest (size + bytes-len value)
+value-size values size = case values of Nil -> size; Cons value rest -> value-size rest (size + len value)
 
 -- | Charge the fixed header metadata and each original key exactly once.
 entries-size: List (Bytes, List Bytes) -> Nat -> Nat
-entries-size entries size = case entries of Nil -> size; Cons entry rest -> case entry of (key, values) -> entries-size rest (value-size values (size + bytes-len key + 200))
+entries-size entries size = case entries of Nil -> size; Cons entry rest -> case entry of (key, values) -> entries-size rest (value-size values (size + len key + 200))
 
 -- | Exact form-budget charge: four hundred plus per-key and value overhead.
 multipart-header-size: MultipartHeaders -> Nat
@@ -234,12 +235,12 @@ multipart-header-size headers = case headers of Headers entries -> entries-size 
 
 -- | Serialize values without validation, preserving raw keys, bytes and list order.
 value-wire: Bytes -> List Bytes -> List Bytes
-value-wire key values = case values of Nil -> Nil; Cons value rest -> Cons key (Cons (string-to-bytes ": ") (Cons value (Cons (string-to-bytes "\r\n") (value-wire key rest))))
+value-wire key values = case values of Nil -> Nil; Cons value rest -> Cons key (Cons (to-bytes ": ") (Cons value (Cons (to-bytes "\r\n") (value-wire key rest))))
 
 -- | Serialize already sorted raw entries, including empty keys and omitted empty lists.
 entries-wire: List (Bytes, List Bytes) -> List Bytes
 entries-wire entries = case entries of
-  Nil -> Cons (string-to-bytes "\r\n") Nil
+  Nil -> Cons (to-bytes "\r\n") Nil
   Cons entry rest -> case entry of (key, values) -> append-pieces (value-wire key values) (entries-wire rest)
 
 -- | Join ordered piece spines without copying their retained byte payloads.
@@ -258,13 +259,13 @@ boundary-byte byte = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
 
 -- | Check every byte after length validation, retaining the trailing-space rule.
 boundary-valid: Bytes -> Nat -> Bool
-boundary-valid boundary at = if at < bytes-len boundary then
-  let byte = bytes-get boundary at in boundary-byte byte && (byte /= 32 || at + 1 < bytes-len boundary) && boundary-valid boundary (at + 1)
+boundary-valid boundary at = if at < len boundary then
+  let byte = get boundary at in boundary-byte byte && (byte /= 32 || at + 1 < len boundary) && boundary-valid boundary (at + 1)
   else True
 
 -- | Validate a writer boundary without imposing this restriction on readers.
 multipart-check-boundary: Bytes -> Result MultipartSyntax Unit
-multipart-check-boundary boundary = if bytes-len boundary == 0 || bytes-len boundary > 70 then Err MultipartBoundaryLength
+multipart-check-boundary boundary = if len boundary == 0 || len boundary > 70 then Err MultipartBoundaryLength
   else if boundary-valid boundary 0 then Ok () else Err MultipartBoundaryCharacter
 
 -- | Recognize a boundary byte that needs quoted media-parameter syntax.
@@ -274,34 +275,34 @@ special-byte byte = byte == 40 || byte == 41 || byte == 60 || byte == 62 || byte
 
 -- | Detect media-parameter quoting without altering any boundary byte.
 has-special: Bytes -> Nat -> Bool
-has-special input at = if at < bytes-len input then special-byte (bytes-get input at) || has-special input (at + 1) else False
+has-special input at = if at < len input then special-byte (get input at) || has-special input (at + 1) else False
 
 -- | Render a form content type with exactly the required boundary quoting.
 multipart-form-content-type: Bytes -> Bytes
-multipart-form-content-type boundary = join (Cons (string-to-bytes "multipart/form-data; boundary=")
-  (if has-special boundary 0 then Cons (string-to-bytes "\"") (Cons boundary (Cons (string-to-bytes "\"") Nil)) else Cons boundary Nil))
+multipart-form-content-type boundary = join (Cons (to-bytes "multipart/form-data; boundary=")
+  (if has-special boundary 0 then Cons (to-bytes "\"") (Cons boundary (Cons (to-bytes "\"") Nil)) else Cons boundary Nil))
 
 -- | Find the next escaping byte through complete SIMD windows and scalar fringes.
-escape-end: (at <= bytes-len input) => (input: Bytes) -> (at: Nat) -> { r: Nat | at <= r && r <= bytes-len input }
-escape-end input at = if at + 16 <= bytes-len input then
-  let low = bytes-read-le64 input at in
-  let high = bytes-read-le64 input (at + 8) in
+escape-end: (at <= len input) => (input: Bytes) -> (at: Nat) -> { r: Nat | at <= r && r <= len input }
+escape-end input at = if at + 16 <= len input then
+  let low = read-le64 input at in
+  let high = read-le64 input (at + 8) in
   let mask = bit-or-u32 (bit-or-u32 (equal-sixteen low high 13) (equal-sixteen low high 10)) (bit-or-u32 (equal-sixteen low high 34) (equal-sixteen low high 92)) in
   let count = if eq-u32 mask 0 then (16: Nat) else u32-to-nat (trailing-zeros-u32 mask) in
   if count < 16 then at + count else escape-end input (at + 16)
-  else if at < bytes-len input then
-    let byte = bytes-get input at in
+  else if at < len input then
+    let byte = get input at in
     if byte == 13 || byte == 10 || byte == 34 || byte == 92 then at else escape-end input (at + 1)
     else at
 
 -- | Copy ordinary disposition runs in bulk and escape only exceptional bytes.
 escaped-pieces: Bytes -> Nat -> List Bytes -> List Bytes
-escaped-pieces input at pieces = if at < bytes-len input then
+escaped-pieces input at pieces = if at < len input then
   let end = escape-end input at in
-  if end > at && end <= bytes-len input then escaped-pieces input end (Cons (part input at (end - at)) pieces)
+  if end > at && end <= len input then escaped-pieces input end (Cons (part input at (end - at)) pieces)
   else
-    let byte = bytes-get input at in
-    let piece = if byte == 13 then string-to-bytes "%0D" else if byte == 10 then string-to-bytes "%0A" else if byte == 34 then string-to-bytes "\\\"" else string-to-bytes "\\\\" in
+    let byte = get input at in
+    let piece = if byte == 13 then to-bytes "%0D" else if byte == 10 then to-bytes "%0A" else if byte == 34 then to-bytes "\\\"" else to-bytes "\\\\" in
     escaped-pieces input (at + 1) (Cons piece pieces)
   else pieces
 
@@ -311,11 +312,11 @@ escaped input = join (reverse (escaped-pieces input 0 Nil))
 
 -- | Render the exact disposition for a named value field.
 multipart-field-disposition: Bytes -> Bytes
-multipart-field-disposition name = join (Cons (string-to-bytes "form-data; name=\"") (Cons (escaped name) (Cons (string-to-bytes "\"") Nil)))
+multipart-field-disposition name = join (Cons (to-bytes "form-data; name=\"") (Cons (escaped name) (Cons (to-bytes "\"") Nil)))
 
 -- | Render the exact disposition for a named file field.
 multipart-file-disposition: Bytes -> Bytes -> Bytes
-multipart-file-disposition name filename = join (Cons (multipart-field-disposition name) (Cons (string-to-bytes "; filename=\"") (Cons (escaped filename) (Cons (string-to-bytes "\"") Nil))))
+multipart-file-disposition name filename = join (Cons (multipart-field-disposition name) (Cons (to-bytes "; filename=\"") (Cons (escaped filename) (Cons (to-bytes "\"") Nil))))
 
 -- | Find exact target-byte lanes; mask bit zero always denotes the first wire byte.
 prim equal-sixteen: U64 -> U64 -> U8 -> U32
@@ -346,26 +347,26 @@ prim equal-sixteen: U64 -> U64 -> U8 -> U32
   } when endian big
 
 -- | Scan complete proved windows and then the exact scalar fringe.
-find-byte: (at <= bytes-len input) => (input: Bytes) -> (at: Nat) -> U8 -> { r: Nat | at <= r && r <= bytes-len input }
-find-byte input at needle = if at + 16 <= bytes-len input then
-  let mask = equal-sixteen (bytes-read-le64 input at) (bytes-read-le64 input (at + 8)) needle in
+find-byte: (at <= len input) => (input: Bytes) -> (at: Nat) -> U8 -> { r: Nat | at <= r && r <= len input }
+find-byte input at needle = if at + 16 <= len input then
+  let mask = equal-sixteen (read-le64 input at) (read-le64 input (at + 8)) needle in
   let count = if eq-u32 mask 0 then (16: Nat) else u32-to-nat (trailing-zeros-u32 mask) in
   if count < 16 then at + count else find-byte input (at + 16) needle
-  else if at < bytes-len input then
-    if bytes-get input at == u8-to-nat needle then at else find-byte input (at + 1) needle
+  else if at < len input then
+    if get input at == u8-to-nat needle then at else find-byte input (at + 1) needle
     else at
 
 -- | Return the first target byte at or after start, or the input length.
 multipart-find-byte: Bytes -> Nat -> U8 -> Nat
-multipart-find-byte input start needle = if start <= bytes-len input then find-byte input start needle else bytes-len input
+multipart-find-byte input start needle = if start <= len input then find-byte input start needle else len input
 
 -- | Compare proved eight-byte words before the exact scalar prefix fringe.
 prefix-at: Bytes -> Nat -> Bytes -> Nat -> Bool
 prefix-at input at prefix index =
-  if at + index + 8 <= bytes-len input && index + 8 <= bytes-len prefix then
-    eq-u64 (bytes-read-le64 input (at + index)) (bytes-read-le64 prefix index) && prefix-at input at prefix (index + 8)
-  else if index < bytes-len prefix then
-    if at + index < bytes-len input then bytes-get input (at + index) == bytes-get prefix index && prefix-at input at prefix (index + 1) else False
+  if at + index + 8 <= len input && index + 8 <= len prefix then
+    eq-u64 (read-le64 input (at + index)) (read-le64 prefix index) && prefix-at input at prefix (index + 8)
+  else if index < len prefix then
+    if at + index < len input then get input (at + index) == get prefix index && prefix-at input at prefix (index + 1) else False
   else True
 
 -- | Test a complete raw prefix without exposing retained bytes.
@@ -383,125 +384,125 @@ data MultipartBodyScan
 
 -- | Classify a fully matched boundary's suffix as match, mismatch or incomplete.
 after-prefix: Bytes -> Nat -> Bool -> Int
-after-prefix input at ended = if at == bytes-len input then if ended then 1 else 0
-  else if at < bytes-len input then
-    let byte = bytes-get input at in
+after-prefix input at ended = if at == len input then if ended then 1 else 0
+  else if at < len input then
+    let byte = get input at in
     if byte == 32 || byte == 9 || byte == 13 || byte == 10 then 1
     else if byte == 45 then
-      if at + 1 < bytes-len input then if bytes-get input (at + 1) == 45 then 1 else -1
+      if at + 1 < len input then if get input (at + 1) == 45 then 1 else -1
       else if ended then -1 else 0
     else -1
   else -1
 
 -- | Compare an unfinished suffix without allocating a copy at each candidate.
 suffix-prefix: Bytes -> Nat -> Bytes -> Nat -> Bool
-suffix-prefix input at delimiter index = if at + index < bytes-len input then
-  if index < bytes-len delimiter then bytes-get input (at + index) == bytes-get delimiter index && suffix-prefix input at delimiter (index + 1) else False
+suffix-prefix input at delimiter index = if at + index < len input then
+  if index < len delimiter then get input (at + index) == get delimiter index && suffix-prefix input at delimiter (index + 1) else False
   else True
 
 -- | Find the first complete delimiter using SIMD candidates and checked word prefixes.
 complete-delimiter: Bytes -> Bytes -> Nat -> Nat
-complete-delimiter input delimiter at = if at < bytes-len input then
+complete-delimiter input delimiter at = if at < len input then
   if prefix-at input at delimiter 0 then at
   else
-    let next = multipart-find-byte input (at + 1) (if bytes-len delimiter > 0 then wrapping-i64-to-u8 (nat-to-i64 (bytes-get delimiter 0)) else 10) in
+    let next = multipart-find-byte input (at + 1) (if len delimiter > 0 then wrapping-i64-to-u8 (to-i64 (get delimiter 0)) else 10) in
     complete-delimiter input delimiter next
-  else bytes-len input
+  else len input
 
 -- | Remember the final candidate byte, preserving arbitrary reader-boundary semantics.
 last-candidate: Bytes -> U8 -> Nat -> Nat -> Nat
 last-candidate input needle at previous =
   let next = multipart-find-byte input at needle in
-  if next < bytes-len input then last-candidate input needle (next + 1) next else previous
+  if next < len input then last-candidate input needle (next + 1) next else previous
 
 -- | Inspect one complete match, then exactly the final pending delimiter candidate.
 scan-candidates: Bytes -> Bytes -> Bool -> MultipartBodyScan
 scan-candidates input delimiter ended =
   let found = complete-delimiter input delimiter 0 in
-  if found < bytes-len input then
-    let status = after-prefix input (found + bytes-len delimiter) ended in
+  if found < len input then
+    let status = after-prefix input (found + len delimiter) ended in
     if status == 1 then MultipartBodyEnd found
     else if status == 0 then if found == 0 then MultipartBodyNeedMore else MultipartBodyPrefix found
-    else MultipartBodyPrefix (found + bytes-len delimiter)
+    else MultipartBodyPrefix (found + len delimiter)
   else if multipart-prefix delimiter input then MultipartBodyNeedMore
   else
-    let last = last-candidate input (if bytes-len delimiter > 0 then wrapping-i64-to-u8 (nat-to-i64 (bytes-get delimiter 0)) else 10) 0 (bytes-len input) in
-    if last < bytes-len input && suffix-prefix input last delimiter 0 then
+    let last = last-candidate input (if len delimiter > 0 then wrapping-i64-to-u8 (to-i64 (get delimiter 0)) else 10) 0 (len input) in
+    if last < len input && suffix-prefix input last delimiter 0 then
       if last == 0 then MultipartBodyNeedMore else MultipartBodyPrefix last
-    else MultipartBodyPrefix (bytes-len input)
+    else MultipartBodyPrefix (len input)
 
 -- | Observe one bounded raw-body span; terminal status decides ambiguous suffixes.
-multipart-body-scan: (bytes-len input <= 4096) => (input: Bytes) -> Bytes -> Bool -> Bool -> Bool -> MultipartBodyScan
+multipart-body-scan: (len input <= 4096) => (input: Bytes) -> Bytes -> Bool -> Bool -> Bool -> MultipartBodyScan
 multipart-body-scan input boundary lf first ended =
-  let dash = join (Cons (string-to-bytes "--") (Cons boundary Nil)) in
-  let delimiter = join (Cons (string-to-bytes (if lf then "\n" else "\r\n")) (Cons dash Nil)) in
+  let dash = join (Cons (to-bytes "--") (Cons boundary Nil)) in
+  let delimiter = join (Cons (to-bytes (if lf then "\n" else "\r\n")) (Cons dash Nil)) in
   if first && multipart-prefix input dash then
-    let status = after-prefix input (bytes-len dash) ended in
-    if status == 1 then MultipartBodyEnd 0 else if status == 0 then MultipartBodyNeedMore else MultipartBodyPrefix (bytes-len dash)
+    let status = after-prefix input (len dash) ended in
+    if status == 1 then MultipartBodyEnd 0 else if status == 0 then MultipartBodyNeedMore else MultipartBodyPrefix (len dash)
   else if first && multipart-prefix dash input then MultipartBodyNeedMore
   else scan-candidates input delimiter ended
 
 -- | Find the first non-horizontal-space byte inside a proved interval.
 trim-start: Bytes -> Nat -> Nat
-trim-start input at = if at < bytes-len input then
-  let byte = bytes-get input at in if byte == 32 || byte == 9 then trim-start input (at + 1) else at
+trim-start input at = if at < len input then
+  let byte = get input at in if byte == 32 || byte == 9 then trim-start input (at + 1) else at
   else at
 
 -- | Find an exclusive content end without subtracting from an empty interval.
-trim-end: (limit <= bytes-len input) => (input: Bytes) -> (limit: Nat) -> { r: Nat | r <= limit }
+trim-end: (limit <= len input) => (input: Bytes) -> (limit: Nat) -> { r: Nat | r <= limit }
 trim-end input limit = if limit > 0 then
-  let byte = bytes-get input (limit - 1) in if byte == 32 || byte == 9 then trim-end input (limit - 1) else limit
+  let byte = get input (limit - 1) in if byte == 32 || byte == 9 then trim-end input (limit - 1) else limit
   else 0
 
 -- | Trim only header space and tab, never Unicode whitespace or body bytes.
 multipart-trim-header-line: Bytes -> Bytes
 multipart-trim-header-line input =
   let start = trim-start input 0 in
-  let end = trim-end input (bytes-len input) in
-  if start <= end then part input start (end - start) else bytes-new 0
+  let end = trim-end input (len input) in
+  if start <= end then part input start (end - start) else new 0
 
 -- | Accept token keys and space-containing raw keys while refusing every other byte.
 parse-key-valid: Bytes -> Nat -> Bool
-parse-key-valid key at = if at < bytes-len key then
-  let byte = bytes-get key at in (token-byte byte || byte == 32) && parse-key-valid key (at + 1)
-  else bytes-len key > 0
+parse-key-valid key at = if at < len key then
+  let byte = get key at in (token-byte byte || byte == 32) && parse-key-valid key (at + 1)
+  else len key > 0
 
 -- | Validate header values without rejecting arbitrary high bytes.
 parse-value-valid: Bytes -> Nat -> Bool
-parse-value-valid value at = if at < bytes-len value then
-  let byte = bytes-get value at in ((byte >= 32 && byte /= 127) || byte == 9) && parse-value-valid value (at + 1)
+parse-value-valid value at = if at < len value then
+  let byte = get value at in ((byte >= 32 && byte /= 127) || byte == 9) && parse-value-valid value (at + 1)
   else True
 
 -- | Parse one unfolded logical header line, preserving exact refused bytes.
 multipart-parse-header-line: Bytes -> Result MultipartSyntax (Bytes, Bytes)
 multipart-parse-header-line input =
   let colon = multipart-find-byte input 0 58 in
-  if colon < bytes-len input then
+  if colon < len input then
     let key = part input 0 colon in
-    let value = multipart-trim-header-line (part input (colon + 1) (bytes-len input - (colon + 1))) in
+    let value = multipart-trim-header-line (part input (colon + 1) (len input - (colon + 1))) in
     if parse-key-valid key 0 && parse-value-valid value 0 then Ok (multipart-header-key key, value)
     else Err (MultipartHeaderMalformed (copy-bytes input))
   else Err (MultipartHeaderMissingColon (copy-bytes input))
 
 -- | Drop trailing POSIX separators before choosing the final component.
 filename-end: Bytes -> Nat -> Nat
-filename-end input end = if end > 0 && end <= bytes-len input then
-  if bytes-get input (end - 1) == 47 then filename-end input (end - 1) else end
+filename-end input end = if end > 0 && end <= len input then
+  if get input (end - 1) == 47 then filename-end input (end - 1) else end
   else 0
 
 -- | Find the final component start without interpreting backslash as a separator.
 filename-start: Bytes -> Nat -> Nat
-filename-start input end = if end > 0 && end <= bytes-len input then
-  if bytes-get input (end - 1) == 47 then end else filename-start input (end - 1)
+filename-start input end = if end > 0 && end <= len input then
+  if get input (end - 1) == 47 then end else filename-start input (end - 1)
   else 0
 
 -- | Apply the POSIX basename byte policy, including empty and all-separator cases.
 multipart-posix-filename: Bytes -> Bytes
-multipart-posix-filename input = if bytes-len input == 0 then string-to-bytes "."
+multipart-posix-filename input = if len input == 0 then to-bytes "."
   else
-    let end = filename-end input (bytes-len input) in
-    if end == 0 then string-to-bytes "/"
-    else let start = filename-start input end in if start <= end then part input start (end - start) else bytes-new 0
+    let end = filename-end input (len input) in
+    if end == 0 then to-bytes "/"
+    else let start = filename-start input end in if start <= end then part input start (end - start) else new 0
 
 -- | Delimiter recognition retains the first ordinary line's newline policy.
 data MultipartDelimiter
@@ -514,22 +515,22 @@ data MultipartDelimiter
 
 -- | Check optional horizontal whitespace followed by exactly the selected newline.
 delimiter-ending: Bytes -> Nat -> Bool -> Bool -> Bool
-delimiter-ending input at lf final = if at < bytes-len input then
-  let byte = bytes-get input at in
+delimiter-ending input at lf final = if at < len input then
+  let byte = get input at in
   if byte == 32 || byte == 9 then delimiter-ending input (at + 1) lf final
-  else if lf then at + 1 == bytes-len input && byte == 10
-  else at + 2 == bytes-len input && byte == 13 && (if at + 1 < bytes-len input then bytes-get input (at + 1) == 10 else False)
-  else final && at == bytes-len input
+  else if lf then at + 1 == len input && byte == 10
+  else at + 2 == len input && byte == 13 && (if at + 1 < len input then get input (at + 1) == 10 else False)
+  else final && at == len input
 
 -- | Classify a complete line without validating a reader's arbitrary boundary.
 multipart-delimiter-line: Bytes -> Bytes -> Bool -> Bool -> MultipartDelimiter
 multipart-delimiter-line input boundary lf first =
-  let dash = join (Cons (string-to-bytes "--") (Cons boundary Nil)) in
+  let dash = join (Cons (to-bytes "--") (Cons boundary Nil)) in
   if multipart-prefix input dash then
-    let at = bytes-len dash in
+    let at = len dash in
     if delimiter-ending input at lf False then MultipartNextDelimiter lf
     else if first && not lf && delimiter-ending input at True False then MultipartNextDelimiter True
-    else if at + 2 <= bytes-len input then
-      if bytes-get input at == 45 && bytes-get input (at + 1) == 45 && delimiter-ending input (at + 2) lf True then MultipartFinalDelimiter else MultipartNoDelimiter
+    else if at + 2 <= len input then
+      if get input at == 45 && get input (at + 1) == 45 && delimiter-ending input (at + 2) lf True then MultipartFinalDelimiter else MultipartNoDelimiter
       else MultipartNoDelimiter
   else MultipartNoDelimiter

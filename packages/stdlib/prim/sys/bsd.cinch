@@ -18,29 +18,30 @@
 -- OpenBSD intentionally routes through `Prim.Sys.Posix` (just as Darwin routes
 -- through `Prim.Sys.Darwin` / `libSystem`).
 
+import data/bytes as bytes
 import algebra/arithmetic
-import data/bytes
+import data/bytes hiding (new)
 import data/machine
 import data/nat
 import data/result
-import data/string
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export SysError, SysNotFound, SysPermissionDenied, SysAlreadyExists
-export SysNotADirectory, SysIsADirectory, SysInvalidName, SysIoError
-export sys-error-of
-export sys-cpath, sys-open-read, sys-create, sys-read, sys-write
-export sys-close, sys-lseek, sys-seek-set, sys-seek-end, sys-o-rdonly
-export sys-rename, sys-mkdir, sys-unlink, sys-fsync, sys-fstat-into
-export sys-getpid
+export Error, NotFound, PermissionDenied, AlreadyExists
+export NotADirectory, IsADirectory, InvalidName, IoError
+export error-of
+export cpath, open-read, create, read, write
+export close, lseek, seek-set, seek-end, o-rdonly
+export rename, mkdir, unlink, fsync, fstat-into
+export getpid
 
-data SysError
-  | SysNotFound: SysError
-  | SysPermissionDenied: SysError
-  | SysAlreadyExists: SysError
-  | SysNotADirectory: SysError
-  | SysIsADirectory: SysError
-  | SysInvalidName: SysError
-  | SysIoError: SysError
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | AlreadyExists: Error
+  | NotADirectory: Error
+  | IsADirectory: Error
+  | InvalidName: Error
+  | IoError: Error
 
 -- Per-BSD syscall numbers (`<sys/syscall.h>`).
 -- Common across FreeBSD, NetBSD, DragonFlyBSD:
@@ -127,8 +128,8 @@ sys-at-fdcwd: I64
 #[when(!(target/os == Dragonfly))]
 sys-at-fdcwd = -100
 
-sys-o-rdonly: I64
-sys-o-rdonly = 0
+o-rdonly: I64
+o-rdonly = 0
 
 -- `O_WRONLY | O_CREAT | O_TRUNC` = 0x0001 | 0x0200 | 0x0400 = 1537 on all BSDs.
 sys-o-create: I64
@@ -137,11 +138,11 @@ sys-o-create = 1537
 sys-create-mode: I64
 sys-create-mode = 438
 
-sys-seek-set: I64
-sys-seek-set = 0
+seek-set: I64
+seek-set = 0
 
-sys-seek-end: I64
-sys-seek-end = 2
+seek-end: I64
+seek-end = 2
 
 -- ------------------------------------------------------------------
 -- Generic direct BSD syscall primitives (0..4 args)
@@ -352,32 +353,32 @@ prim bsd-syscall4: I64 -> I64 -> I64 -> I64 -> I64 -> I64
     ret i64 -78
   }
 
-sys-error-of: I64 -> SysError
-sys-error-of e = case e == 2 of
-  True -> SysNotFound
+error-of: I64 -> Error
+error-of e = case e == 2 of
+  True -> NotFound
   False -> case e == 13 of
-    True -> SysPermissionDenied
+    True -> PermissionDenied
     False -> case e == 17 of
-      True -> SysAlreadyExists
+      True -> AlreadyExists
       False -> case e == 20 of
-        True -> SysNotADirectory
+        True -> NotADirectory
         False -> case e == 21 of
-          True -> SysIsADirectory
+          True -> IsADirectory
           False -> case e == 22 of
-            True -> SysInvalidName
-            False -> SysIoError
+            True -> InvalidName
+            False -> IoError
 
-bsd-result: I64 -> Result SysError I64
+bsd-result: I64 -> Result Error I64
 bsd-result r = case lt-i64 r 0 of
-  True -> Err (sys-error-of (wrapping-neg-i64 r))
+  True -> Err (error-of (wrapping-neg-i64 r))
   False -> Ok r
 
-sys-cpath: String -> Bytes
-sys-cpath s =
-  let src = string-to-bytes s in
-  let out = bytes-new (bytes-len src + 1) in
-  let copied = bytes-copy-range out src 0 0 (bytes-len src) in
-  case bytes-set out (bytes-len src) 0 of
+cpath: String -> Bytes
+cpath s =
+  let src = to-bytes s in
+  let out = bytes/new (len src + 1) in
+  let copied = copy-range out src 0 0 (len src) in
+  case set out (len src) 0 of
     _ -> out
 
 foreign import ccall "cinch.runtime.keepAlive" sys-keep-alive: forall a. a -> Unit
@@ -386,69 +387,69 @@ sys-held: forall a. Bytes -> a -> a
 sys-held b x = case sys-keep-alive b of
   _ -> x
 
-sys-open-read: String -> [IO] Result SysError I64
-sys-open-read path =
-  let b = sys-cpath path in
-  bsd-result (sys-held b (bsd-syscall4 nr-openat sys-at-fdcwd (bytes-data b) sys-o-rdonly 0))
+open-read: String -> [IO] Result Error I64
+open-read path =
+  let b = cpath path in
+  bsd-result (sys-held b (bsd-syscall4 nr-openat sys-at-fdcwd (bytes-data b) o-rdonly 0))
 
-sys-create: String -> [IO] Result SysError I64
-sys-create path =
-  let b = sys-cpath path in
+create: String -> [IO] Result Error I64
+create path =
+  let b = cpath path in
   bsd-result (sys-held b (bsd-syscall4 nr-openat sys-at-fdcwd (bytes-data b) sys-o-create sys-create-mode))
 
-sys-read: I64 -> Bytes -> I64 -> I64 -> [IO] Result SysError I64
-sys-read fd buf at count =
+read: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+read fd buf at count =
   let addr = wrapping-add-i64 (bytes-data buf) at in
   bsd-result (sys-held buf (bsd-syscall3 nr-read fd addr count))
 
-sys-write: I64 -> Bytes -> I64 -> I64 -> [IO] Result SysError I64
-sys-write fd buf at count =
+write: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+write fd buf at count =
   let addr = wrapping-add-i64 (bytes-data buf) at in
   bsd-result (sys-held buf (bsd-syscall3 nr-write fd addr count))
 
-sys-close: I64 -> [IO] Result SysError Unit
-sys-close fd = case bsd-result (bsd-syscall1 nr-close fd) of
+close: I64 -> [IO] Result Error Unit
+close fd = case bsd-result (bsd-syscall1 nr-close fd) of
   Err e -> Err e
   Ok _ -> Ok ()
 
-sys-lseek: I64 -> I64 -> I64 -> [IO] Result SysError I64
-sys-lseek fd offset whence = bsd-result (bsd-syscall3 nr-lseek fd offset whence)
+lseek: I64 -> I64 -> I64 -> [IO] Result Error I64
+lseek fd offset whence = bsd-result (bsd-syscall3 nr-lseek fd offset whence)
 
-sys-rename: String -> String -> [IO] Result SysError Unit
-sys-rename old new =
-  let ob = sys-cpath old in
-  let nb = sys-cpath new in
+rename: String -> String -> [IO] Result Error Unit
+rename old new =
+  let ob = cpath old in
+  let nb = cpath new in
   let r = sys-held ob (sys-held nb (bsd-syscall2 nr-rename (bytes-data ob) (bytes-data nb))) in
   case bsd-result r of
     Err e -> Err e
     Ok _ -> Ok ()
 
-sys-mkdir: String -> I64 -> [IO] Result SysError Unit
-sys-mkdir path mode =
-  let b = sys-cpath path in
+mkdir: String -> I64 -> [IO] Result Error Unit
+mkdir path mode =
+  let b = cpath path in
   case bsd-result (sys-held b (bsd-syscall2 nr-mkdir (bytes-data b) mode)) of
     Err e -> Err e
     Ok _ -> Ok ()
 
-sys-unlink: String -> I64 -> [IO] Result SysError Unit
-sys-unlink path flags =
-  let b = sys-cpath path in
+unlink: String -> I64 -> [IO] Result Error Unit
+unlink path flags =
+  let b = cpath path in
   case bsd-result (sys-held b (bsd-syscall3 nr-unlinkat sys-at-fdcwd (bytes-data b) flags)) of
     Err e -> Err e
     Ok _ -> Ok ()
 
-sys-fsync: I64 -> [IO] Result SysError Unit
-sys-fsync fd = case bsd-result (bsd-syscall1 nr-fsync fd) of
+fsync: I64 -> [IO] Result Error Unit
+fsync fd = case bsd-result (bsd-syscall1 nr-fsync fd) of
   Err e -> Err e
   Ok _ -> Ok ()
 
-sys-fstat-into: String -> Bytes -> I64 -> [IO] Result SysError Unit
-sys-fstat-into path buf flags =
-  let b = sys-cpath path in
+fstat-into: String -> Bytes -> I64 -> [IO] Result Error Unit
+fstat-into path buf flags =
+  let b = cpath path in
   let r = sys-held b (sys-held buf (bsd-syscall4 nr-fstatat sys-at-fdcwd (bytes-data b) (bytes-data buf) flags)) in
   case bsd-result r of
     Err e -> Err e
     Ok _ -> Ok ()
 
-sys-getpid: [IO] I64
-sys-getpid = bsd-syscall0 nr-getpid
+getpid: [IO] I64
+getpid = bsd-syscall0 nr-getpid

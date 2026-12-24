@@ -9,127 +9,129 @@
 -- signatures whose S is not below L, and compares the encoding of
 -- [S]B - [k]A with R, the cofactorless check most implementations use.
 
+import data/bool as bool
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
 import crypto/field25519
-import text/sha512
-import data/bytes
-import data/bytes/build
+import text/sha512 as sha512
+import data/bytes hiding (set)
+import data/bytes/build as build
 import data/bytes/word
 import data/machine
 import data/wide
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (sub, add)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
 
-export Ed25519Error, InvalidEd25519SeedSize, Ed25519PrivateKey, ed25519-private-key, ed25519-seed, ed25519-public-key
+export Error, InvalidEd25519SeedSize, PrivateKey, private-key, seed, public-key
 export Curve25519Base, curve25519-base-table, curve25519-base-empty, curve25519-base-montgomery
-export ed25519-sign, ed25519-verify, ed25519-error-message, ed25519-seed-size, ed25519-public-key-size, ed25519-sig-size
+export sign, verify, error-message, seed-size, public-key-size, sig-size
 
 -- | Seed size in bytes, 32.
-ed25519-seed-size: Nat
-ed25519-seed-size = 32
+seed-size: Nat
+seed-size = 32
 
 -- | Public key size in bytes, 32.
-ed25519-public-key-size: Nat
-ed25519-public-key-size = 32
+public-key-size: Nat
+public-key-size = 32
 
 -- | Signature size in bytes, 64.
-ed25519-sig-size: Nat
-ed25519-sig-size = 64
+sig-size: Nat
+sig-size = 64
 
 -- | A rejected seed.
-data Ed25519Error
+data Error
   -- | A seed must be 32 bytes; the actual length follows.
-  | InvalidEd25519SeedSize: Nat -> Ed25519Error
+  | InvalidEd25519SeedSize: Nat -> Error
 
 -- | Render an Ed25519 error.
-ed25519-error-message: Ed25519Error -> String
-ed25519-error-message error = case error of
-  InvalidEd25519SeedSize n -> string-concat "Ed25519 seed must be 32 bytes; received " (nat-to-string n)
+error-message: Error -> String
+error-message error = case error of
+  InvalidEd25519SeedSize n -> concat "Ed25519 seed must be 32 bytes; received " (nat-to-string n)
 
 -- | An expanded private key: the seed, the clamped secret scalar bytes, the nonce prefix and the public key.
-data Ed25519PrivateKey
+data PrivateKey
   -- | Private fields in the order listed above.
-  | PrivateKey: Bytes -> Bytes -> Bytes -> Bytes -> Ed25519PrivateKey
+  | PrivateKey: Bytes -> Bytes -> Bytes -> Bytes -> PrivateKey
 
 -- | Expand a 32-byte seed into a private key and derive its public key.
-ed25519-private-key: Bytes -> Result Ed25519Error Ed25519PrivateKey
-ed25519-private-key seed =
-  if bytes-len seed == 32 then
+private-key: Bytes -> Result Error PrivateKey
+private-key seed =
+  if len seed == 32 then
     let
-      digest = sha512-sum seed
+      digest = sha512/sum seed
       secret = clamp (slice digest 0 32)
     in
     Ok (PrivateKey (slice seed 0 32) secret (slice digest 32 64) (encode (scalar-mult secret (base-point ()))))
-  else Err (InvalidEd25519SeedSize (bytes-len seed))
+  else Err (InvalidEd25519SeedSize (len seed))
 
 -- | The seed, in fresh storage.
-ed25519-seed: Ed25519PrivateKey -> Bytes
-ed25519-seed key = case key of PrivateKey seed secret prefix public -> slice seed 0 32
+seed: PrivateKey -> Bytes
+seed key = case key of PrivateKey seed secret prefix public -> slice seed 0 32
 
 -- | The 32-byte public key, in fresh storage.
-ed25519-public-key: Ed25519PrivateKey -> Bytes
-ed25519-public-key key = case key of PrivateKey seed secret prefix public -> slice public 0 32
+public-key: PrivateKey -> Bytes
+public-key key = case key of PrivateKey seed secret prefix public -> slice public 0 32
 
 -- | Sign a message: R = [r]B for r = SHA-512(prefix || message) mod L, and S = r + k s mod L
 -- for k = SHA-512(R || public key || message) mod L. Returns the 64-byte signature R || S.
-ed25519-sign: Ed25519PrivateKey -> Bytes -> Bytes
-ed25519-sign key message = case key of
+sign: PrivateKey -> Bytes -> Bytes
+sign key message = case key of
   PrivateKey seed secret prefix public ->
     let
-      r = reduce-wide (sha512-sum (bytes-concat [prefix, message]))
+      r = reduce-wide (sha512/sum (build/concat [prefix, message]))
       encoded-r = encode (scalar-mult (scalar-bytes r) (base-point ()))
-      k = reduce-wide (sha512-sum (bytes-concat [encoded-r, public, message]))
+      k = reduce-wide (sha512/sum (build/concat [encoded-r, public, message]))
       s = sc-add (sc-mul k (reduce-wide (widen secret))) r
     in
-    bytes-concat [encoded-r, scalar-bytes s]
+    build/concat [encoded-r, scalar-bytes s]
 
 -- | Verify a 64-byte signature of a message under a 32-byte public key.
-ed25519-verify: Bytes -> Bytes -> Bytes -> Bool
-ed25519-verify public message sig =
-  if bytes-len public /= 32 || bytes-len sig /= 64 then False
-  else if bytes-get sig 63 >= 32 then False
+verify: Bytes -> Bytes -> Bytes -> Bool
+verify public message sig =
+  if len public /= 32 || len sig /= 64 then False
+  else if get sig 63 >= 32 then False
   else case decode public of
     None -> False
     Some (x, y) ->
       let s-bytes = slice sig 32 64 in
-      if not (below-order s-bytes) then False
+      if bool/not (below-order s-bytes) then False
       else
         let
-          k = reduce-wide (sha512-sum (bytes-concat [slice sig 0 32, public, message]))
+          k = reduce-wide (sha512/sum (build/concat [slice sig 0 32, public, message]))
           point = Point x y (fe-one ()) (x * y)
           check = point-add (scalar-mult s-bytes (base-point ())) (scalar-mult (scalar-bytes k) (point-neg point))
         in
-        bytes-compare (encode check) (slice sig 0 32) == (0: I64)
+        compare (encode check) (slice sig 0 32) == (0: I64)
 
 -- | Copy an interval.
 slice: Bytes -> Nat -> Nat -> Bytes
 slice input start stop =
-  if start <= stop && stop <= bytes-len input then do
-    let out = bytes-new (stop - start)
-    bytes-copy-range out input 0 start (stop - start)
+  if start <= stop && stop <= len input then do
+    let out = new (stop - start)
+    copy-range out input 0 start (stop - start)
     out
-  else bytes-new 0
+  else new 0
 
 -- | Clear the low three bits and the top bit and set bit 254 of a 32-byte copy.
 clamp: Bytes -> Bytes
 clamp scalar = do
   let out = slice scalar 0 32
-  if 0 < bytes-len out then bytes-set out 0 (u8-to-nat (byte-at out 0 & 248))
+  if 0 < len out then bytes/set out 0 (u8-to-nat (byte-at out 0 & 248))
     else ()
-  if 31 < bytes-len out then bytes-set out 31 (u8-to-nat ((byte-at out 31 & 127) | 64))
+  if 31 < len out then bytes/set out 31 (u8-to-nat ((byte-at out 31 & 127) | 64))
     else ()
   out
 
 -- | A byte as a machine value, or zero past the end.
 byte-at: Bytes -> Nat -> U8
-byte-at input i = if i < bytes-len input then wrapping-i64-to-u8 (nat-to-i64 (bytes-get input i)) else 0
+byte-at input i = if i < len input then wrapping-i64-to-u8 (to-i64 (get input i)) else 0
 
 -- | Bit t of a little-endian byte string as 0 or 1.
 bit: Bytes -> Nat -> U64
-bit input t = (u8-to-u64 (byte-at input (nat-div t 8)) >> wrapping-i64-to-u32 (nat-to-i64 (nat-rem t 8))) & 1
+bit input t = (u8-to-u64 (byte-at input (div t 8)) >> wrapping-i64-to-u32 (to-i64 (rem t 8))) & 1
 
 -- | A point in extended coordinates (X : Y : Z : T) with x = X/Z, y = Y/Z and x y = T/Z.
 #[repr(C, value)]
@@ -233,13 +235,13 @@ data Curve25519Base
 -- of its affine coordinates.
 curve25519-base-table: Unit -> Curve25519Base
 curve25519-base-table _ = do
-  let table = bytes-new 79872
+  let table = new 79872
   fill-table table 0 (base-point ())
   BaseTable table
 
 -- | No table: multiplications fall back to double and add.
 curve25519-base-empty: Unit -> Curve25519Base
-curve25519-base-empty _ = BaseTable (bytes-new 0)
+curve25519-base-empty _ = BaseTable (new 0)
 
 -- | The Montgomery u-coordinate of [scalar]B for a 32-byte little-endian
 -- scalar, as 32 bytes: X25519's public key for a clamped scalar, by the map
@@ -249,8 +251,8 @@ curve25519-base-montgomery base scalar = case base of
   BaseTable table ->
     let
       product =
-        if 79872 <= bytes-len-i64 table && 32 <= bytes-len-i64 scalar then
-          base-product (bytes-load-u128-at scalar 0) (bytes-load-u128-at scalar 16) table
+        if 79872 <= len-i64 table && 32 <= len-i64 scalar then
+          base-product (load-u128-at scalar 0) (load-u128-at scalar 16) table
         else scalar-mult scalar (base-point ())
     in case product of
       Point _ y z _ -> fe-to-bytes ((z + y) * fe-invert (z - y))
@@ -289,13 +291,13 @@ store-entry table off ypx ymx t2d = do
 store-fe: Bytes -> Nat -> Fe -> Unit
 store-fe table off a = do
   let encoded = fe-to-bytes a
-  if off + 32 <= bytes-len table && 32 <= bytes-len encoded then bytes-copy-range table encoded off 0 32 else ()
+  if off + 32 <= len table && 32 <= len encoded then copy-range table encoded off 0 32 else ()
 
 -- | Add the group order if the scalar is even. For the resulting odd s,
 -- take the radix-32 digits of (s - 1) / 2. Turning d into 2d - 31 in
 -- each window but the last, and into 2d + 1 there, restores s because
 -- 32^51 - 31 * (1 + ... + 32^50) = 1. No digit needs the identity.
-base-product: (79872 <= bytes-len-i64 table) => U128 -> U128 -> (table: Bytes) -> Point
+base-product: (79872 <= len-i64 table) => U128 -> U128 -> (table: Bytes) -> Point
 base-product lo hi table = case order of
   Sc l0 l1 l2 l3 ->
     let
@@ -309,7 +311,7 @@ base-product lo hi table = case order of
     in base-windows bottom top table 0 (identity ())
 
 -- | Low five bits per window, with the last digit biased by 16.
-base-windows: (79872 <= bytes-len-i64 table) => U128 -> U128 -> (table: Bytes) -> I64 -> Point -> Point
+base-windows: (79872 <= len-i64 table) => U128 -> U128 -> (table: Bytes) -> I64 -> Point -> Point
 base-windows lo hi table w acc =
   if w >= 52 then acc
   else
@@ -331,9 +333,9 @@ base-windows lo hi table w acc =
 -- a window is a function of its own and not the body of the loop: inside the
 -- loop the index is an induction variable and the proof does not go through.
 #[inline(never)]
-add-window: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Point -> Point
+add-window: (79872 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> Point -> Point
 add-window table digit w acc =
-  if w < 0 || w >= 52 || bytes-len-i64 table < 79872 then acc
+  if w < 0 || w >= 52 || len-i64 table < 79872 then acc
   else case acc of
     Point x y z t ->
       let
@@ -359,12 +361,12 @@ add-window table digit w acc =
 -- that element in slot 0. Every slot is read and masked, so neither the
 -- branches taken nor the memory touched depend on the digit.
 #[inline(always)]
-scan-fe: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Fe
+scan-fe: (79872 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> Fe
 scan-fe table off digit = fe-from-halves (scan-word table off digit) (scan-word table (wrapping-add-i64 off 16) digit)
 
 -- | Sixteen bytes of slot `digit`: the same bytes of all sixteen slots, each masked.
 #[inline(always)]
-scan-word: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
+scan-word: (79872 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
 scan-word table off digit =
   simd-u16x8-add
     (simd-u16x8-add (scan-four table off digit 0) (scan-four table off digit 4))
@@ -372,7 +374,7 @@ scan-word table off digit =
 
 -- | Only one slot can contribute, so lane-wise sums equal bitwise OR.
 #[inline(always)]
-scan-four: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+scan-four: (79872 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
 scan-four table off digit i =
   simd-u16x8-add
     (simd-u16x8-add (pick table off digit i) (pick table off digit (wrapping-add-i64 i 1)))
@@ -380,14 +382,14 @@ scan-four table off digit i =
 
 -- | Sixteen bytes at an offset within slot i, or zero when i is not the digit.
 #[inline(always)]
-pick: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+pick: (79872 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
 pick table off digit i =
   simd-u16x8-mul (table-word table (wrapping-add-i64 off (wrapping-mul-i64 i 96))) (equal-lanes i digit)
 
 -- | Sixteen bytes of the table (zero outside it, which the scan never reaches).
 #[inline(always)]
-table-word: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> U128
-table-word table off = if 0 <= off && off <= 79856 then bytes-load-u128-at table off else 0
+table-word: (79872 <= len-i64 table) => (table: Bytes) -> I64 -> U128
+table-word table off = if 0 <= off && off <= 79856 then load-u128-at table off else 0
 
 -- | One in each 16-bit lane when the indices match, otherwise zero.
 #[inline(always)]
@@ -403,7 +405,7 @@ encode p = case p of
       inverse = fe-invert z
       out = fe-to-bytes (y * inverse)
       sign = fe-is-negative (x * inverse)
-    if 31 < bytes-len out then bytes-set out 31 (u8-to-nat (byte-at out 31 | wrapping-u64-to-u8 (sign << (7: U32))))
+    if 31 < len out then bytes/set out 31 (u8-to-nat (byte-at out 31 | wrapping-u64-to-u8 (sign << (7: U32))))
       else ()
     out
 
@@ -422,7 +424,7 @@ decode input =
     direct = fe-equal check u == (1: U64)
     twisted = fe-equal check (negate u) == (1: U64)
   in
-  if not (direct || twisted) then None
+  if bool/not (direct || twisted) then None
   else
     let
       found = if direct then x else x * sqrt-minus-one ()
@@ -478,7 +480,7 @@ reduce-once a =
           d2 = sub-borrow a2 l2 (high d1)
           d3 = sub-borrow a3 l3 (high d2)
           keep = (0: U64) - high d3
-          take = bit-not keep
+          take = not keep
         in
         Sc ((keep & a0) | (take & low d0)) ((keep & a1) | (take & low d1))
           ((keep & a2) | (take & low d2)) ((keep & a3) | (take & low d3))
@@ -530,7 +532,7 @@ sc-select choice a b =
 
 -- | Reduce a little-endian byte string (such as a 64-byte digest) modulo L, one bit at a time from the top.
 reduce-wide: Bytes -> Scalar
-reduce-wide input = if bytes-len input == 0 then Sc 0 0 0 0 else reduce-bits input (Sc 0 0 0 0) (top-bit (bytes-len input))
+reduce-wide input = if len input == 0 then Sc 0 0 0 0 else reduce-bits input (Sc 0 0 0 0) (top-bit (len input))
 
 -- | Index of the most significant bit of a byte string of the given positive length.
 top-bit: Nat -> Nat
@@ -544,30 +546,30 @@ reduce-bits input acc t =
 
 -- | A 32-byte value padded to 64 bytes, for reduction.
 widen: Bytes -> Bytes
-widen input = if bytes-len input <= 64 then bytes-concat [input, bytes-new (64 - bytes-len input)] else input
+widen input = if len input <= 64 then build/concat [input, new (64 - len input)] else input
 
 -- | Encode a scalar as 32 little-endian bytes.
 scalar-bytes: Scalar -> Bytes
 scalar-bytes a = case a of
   Sc a0 a1 a2 a3 -> do
-    let out = bytes-new 32
-    bytes-store-le64 out 0 a0
-    bytes-store-le64 out 8 a1
-    bytes-store-le64 out 16 a2
-    bytes-store-le64 out 24 a3
+    let out = new 32
+    store-le64 out 0 a0
+    store-le64 out 8 a1
+    store-le64 out 16 a2
+    store-le64 out 24 a3
     out
 
 -- | Whether 32 little-endian bytes encode an integer below L (the canonical-S check).
 below-order: Bytes -> Bool
 below-order input =
-  if bytes-len input == 32 then
+  if len input == 32 then
     case order of
       Sc l0 l1 l2 l3 ->
         let
-          d0 = sub-borrow (bytes-load-le64 input 0) l0 0
-          d1 = sub-borrow (bytes-load-le64 input 8) l1 (high d0)
-          d2 = sub-borrow (bytes-load-le64 input 16) l2 (high d1)
-          d3 = sub-borrow (bytes-load-le64 input 24) l3 (high d2)
+          d0 = sub-borrow (load-le64 input 0) l0 0
+          d1 = sub-borrow (load-le64 input 8) l1 (high d0)
+          d2 = sub-borrow (load-le64 input 16) l2 (high d1)
+          d3 = sub-borrow (load-le64 input 24) l3 (high d2)
         in
         high d3 == (1: U64)
   else False

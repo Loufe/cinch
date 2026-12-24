@@ -84,33 +84,33 @@ fn cinch_bool(b: bool) -> &'static str {
 
 fn sig_alg_ctor(name: &str) -> &'static str {
     match name {
-        "sha1_rsa" => "SigSha1WithRsa",
-        "sha256_rsa" => "SigSha256WithRsa",
-        "sha384_rsa" => "SigSha384WithRsa",
-        "sha512_rsa" => "SigSha512WithRsa",
-        "sha256_rsapss" => "SigSha256WithRsaPss",
-        "sha384_rsapss" => "SigSha384WithRsaPss",
-        "sha512_rsapss" => "SigSha512WithRsaPss",
-        "ecdsa_sha256" => "SigEcdsaWithSha256",
-        "ecdsa_sha384" => "SigEcdsaWithSha384",
-        "ecdsa_sha512" => "SigEcdsaWithSha512",
-        "ed25519" => "SigPureEd25519",
+        "sha1_rsa" => "Sha1WithRsa",
+        "sha256_rsa" => "Sha256WithRsa",
+        "sha384_rsa" => "Sha384WithRsa",
+        "sha512_rsa" => "Sha512WithRsa",
+        "sha256_rsapss" => "Sha256WithRsaPss",
+        "sha384_rsapss" => "Sha384WithRsaPss",
+        "sha512_rsapss" => "Sha512WithRsaPss",
+        "ecdsa_sha256" => "EcdsaWithSha256",
+        "ecdsa_sha384" => "EcdsaWithSha384",
+        "ecdsa_sha512" => "EcdsaWithSha512",
+        "ed25519" => "PureEd25519",
         other => panic!("unexpected sig_alg: {other}"),
     }
 }
 
 fn eku_ctor(name: &str) -> &'static str {
     match name {
-        "any" => "ExtKeyUsageAny",
-        "server_auth" => "ExtKeyUsageServerAuth",
-        "client_auth" => "ExtKeyUsageClientAuth",
-        "code_signing" => "ExtKeyUsageCodeSigning",
-        "email_protection" => "ExtKeyUsageEmailProtection",
-        "ipsec_end_system" => "ExtKeyUsageIpsecEndSystem",
-        "ipsec_tunnel" => "ExtKeyUsageIpsecTunnel",
-        "ipsec_user" => "ExtKeyUsageIpsecUser",
-        "time_stamping" => "ExtKeyUsageTimeStamping",
-        "ocsp_signing" => "ExtKeyUsageOcspSigning",
+        "any" => "Any",
+        "server_auth" => "ServerAuth",
+        "client_auth" => "ClientAuth",
+        "code_signing" => "CodeSigning",
+        "email_protection" => "EmailProtection",
+        "ipsec_end_system" => "IpsecEndSystem",
+        "ipsec_tunnel" => "IpsecTunnel",
+        "ipsec_user" => "IpsecUser",
+        "time_stamping" => "TimeStamping",
+        "ocsp_signing" => "OcspSigning",
         other => panic!("unexpected eku: {other}"),
     }
 }
@@ -255,7 +255,7 @@ fn x509_certificates_parsing_pem_and_signatures_match_go() {
         };
         let fn_name = format!("cert-row{idx}");
         defs.push_str(&format!(
-            "  -- | Verify parsed fields of cert vector {}.\n  {fn_name} :: Bool\n  {fn_name} =\n    check-cert-core {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n      && check-cert-ext {} {} {} {} {} {} {} {} {} {} {}\n\n",
+            "-- | Verify parsed fields of cert vector {}.\n{fn_name}: Bool\n{fn_name} =\n  check-cert-core {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n      && check-cert-ext {} {} {} {} {} {} {} {} {} {} {}\n\n",
             c["name"].as_str().unwrap(),
             s(c, "der"),
             c["version"].as_u64().unwrap(),

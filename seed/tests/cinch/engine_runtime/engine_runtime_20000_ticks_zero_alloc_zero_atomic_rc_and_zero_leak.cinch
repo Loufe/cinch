@@ -1,11 +1,15 @@
 
+import data/mutable/var as var
 import data/bool
 import data/machine
-import data/mutable/var
+import data/mutable/var (Var, read, write)
 import data/option
 import engine/mem/arena
-import engine/ring/spsc
-import engine/runtime
+import engine/ring/spsc (core-mesh-new, core-mesh-destroy, core-mesh-send, core-mesh-recv-unboxed)
+import engine/runtime (
+  WorkerConfig, WorkerState, worker-state-new, worker-state-destroy, worker-arena, worker-timers,
+  worker-mesh, worker-user-ctx, worker-arena-alloc, worker-enqueue-msg, TickHandler, RawTickHandler,
+  run-ops, run-raw)
 import engine/timer
 import engine/types
 import prim/atomic
@@ -25,10 +29,10 @@ data ZeroAllocOpsState (r: Region) = {
 #[inline(never)]
 za-take-pending: forall (r: Region). ZeroAllocOpsState r -> [Mut r] U32
 za-take-pending zs = do
-  p <- var-read zs.za-cqe-pending
+  p <- read zs.za-cqe-pending
   if eq-u32 p 0 then 0
     else do
-      _ <- var-write zs.za-cqe-pending (wrapping-sub-u32 p 1)
+      _ <- write zs.za-cqe-pending (wrapping-sub-u32 p 1)
       1
 
 -- Named helper for `reactor-pop-cqe` returning `Completion` (`{ i64, i64 }`).
@@ -41,21 +45,21 @@ za-pop-cqe-impl zs =
 make-zero-alloc-reactor-ops: forall (r: Region). ZeroAllocOpsState r -> ReactorOps r
 make-zero-alloc-reactor-ops zs = ReactorOps {
   reactor-submit = (\_ -> do
-    n <- var-read zs.za-sqe-pending
-    _ <- var-write zs.za-sqe-pending (wrapping-add-u32 n 1)
+    n <- read zs.za-sqe-pending
+    _ <- write zs.za-sqe-pending (wrapping-add-u32 n 1)
     IoOk),
   reactor-flush = (\_ -> do
-    n <- var-read zs.za-sqe-pending
-    _ <- var-write zs.za-sqe-pending 0
+    n <- read zs.za-sqe-pending
+    _ <- write zs.za-sqe-pending 0
     wrapping-u32-to-i32 n),
   reactor-wait = (\_ -> do
-    t <- var-read zs.za-mono
-    w <- var-read zs.za-wall
-    _ <- var-write zs.za-mono (wrapping-add-u64 t 1000000)
-    _ <- var-write zs.za-wall (wrapping-add-u64 w 1000000)
-    _ <- var-write zs.za-cqe-pending 1
+    t <- read zs.za-mono
+    w <- read zs.za-wall
+    _ <- write zs.za-mono (wrapping-add-u64 t 1000000)
+    _ <- write zs.za-wall (wrapping-add-u64 w 1000000)
+    _ <- write zs.za-cqe-pending 1
     1),
-  reactor-cqe-count = (\_ -> var-read zs.za-cqe-pending),
+  reactor-cqe-count = (\_ -> read zs.za-cqe-pending),
   reactor-pop-cqe = (\_ -> za-pop-cqe-impl zs),
   reactor-close = (\_ -> IoOk)
 }
@@ -63,8 +67,8 @@ make-zero-alloc-reactor-ops zs = ReactorOps {
 -- Build a 0-alloc `ClockOps r` over `ZeroAllocOpsState r`.
 make-zero-alloc-clock-ops: forall (r: Region). ZeroAllocOpsState r -> ClockOps r
 make-zero-alloc-clock-ops zs = ClockOps {
-  clock-mono-ns = (\_ -> time-ns-of (var-read zs.za-mono)),
-  clock-wall-ns = (\_ -> time-ns-of (var-read zs.za-wall))
+  clock-mono-ns = (\_ -> time-ns-of (read zs.za-mono)),
+  clock-wall-ns = (\_ -> time-ns-of (read zs.za-wall))
 }
 
 -- Top-level zero-alloc TickHandler callbacks (reading scratch ptr from `worker-user-ctx`).
@@ -82,7 +86,7 @@ hot-on-cqe ws _ = do
   c <- raw-load-u64 (wrapping-add-i64 st 32)
   _ <- raw-store-u64 (wrapping-add-i64 st 32) (wrapping-add-u64 c 1)
   -- Schedule a timer due on tick `c + 1` ms (fires in Phase 3 of this very tick!)
-  _ <- timer-wheel-schedule (worker-timers ws) (wrapping-add-u64 c 1) (io-token-pack 3 1 42)
+  _ <- wheel-schedule (worker-timers ws) (wrapping-add-u64 c 1) (io-token-pack 3 1 42)
   ()
 
 hot-on-timer: forall (r: Region). WorkerState -> IoToken -> [IO r, Mut r, MVar] Unit
@@ -120,7 +124,7 @@ raw-hot-poll ws _ = do
   _ <- raw-store-u64 st t2
   _ <- raw-store-u64 (wrapping-add-i64 st 8) (wrapping-add-u64 w 1000000)
   _ <- worker-arena-alloc ws 128 64
-  _ <- timer-wheel-schedule (worker-timers ws) (div-u64 t2 1000000) (io-token-pack 3 1 42)
+  _ <- wheel-schedule (worker-timers ws) (div-u64 t2 1000000) (io-token-pack 3 1 42)
   1
 
 raw-hot-timer: WorkerState -> IoToken -> [IO, MVar] Unit
@@ -165,10 +169,10 @@ test-ops-twentyk = do
               3
             Some ws -> do
               -- Construct ops & handler ONCE before resetting thread telemetry counters!
-              v-mono <- var-new (0: U64)
-              v-wall <- var-new (1795874400000000000: U64)
-              v-cqe <- var-new (0: U32)
-              v-sqe <- var-new (0: U32)
+              v-mono <- var/new (0: U64)
+              v-wall <- var/new (1795874400000000000: U64)
+              v-cqe <- var/new (0: U32)
+              v-sqe <- var/new (0: U32)
               let zs = ZeroAllocOpsState v-mono v-wall v-cqe v-sqe
               let rx = make-zero-alloc-reactor-ops zs
               let clk = make-zero-alloc-clock-ops zs
@@ -177,7 +181,7 @@ test-ops-twentyk = do
               _ <- core-mesh-send mesh (core-id 1) (core-id 0) (msg-envelope-make 6 (core-id 1) (core-id 0) 0 88 0 0 0 0 0)
               -- Reset per-thread allocation & atomic RC counters right before 20,000-tick hot loop!
               _ <- engine-thread-counters-reset ()
-              metrics <- runtime-run-ops rx clk ws hdl 20000
+              metrics <- run-ops rx clk ws hdl 20000
               allocs <- engine-thread-alloc-count ()
               atomic-rcs <- engine-thread-atomic-rc-count ()
               arena-used <- bump-arena-used (worker-arena ws)
@@ -187,14 +191,14 @@ test-ops-twentyk = do
               _ <- worker-state-destroy ws
               _ <- core-mesh-destroy mesh
               _ <- engine-dma-free st-u 4096
-              if ne-u64 metrics.metric-ticks 20000 then 10
-                else if ne-u64 metrics.metric-arena-resets 20000 || ne-u64 arena-used 0 then 11
-                else if ne-u64 metrics.metric-cqes-reaped 20000 || ne-u64 cqe-c 20000 then 12
-                else if ne-u64 metrics.metric-timers-fired 20000 || ne-u64 tmr-c 20000 then 13
-                else if ne-u64 metrics.metric-msgs-drained 20000 || ne-u64 msg-c 20000 then 14
-                else if ne-u64 metrics.metric-msgs-sent 20000 || ne-u64 metrics.metric-flushes 20000 then 15
+              if ne-u64 metrics.ticks 20000 then 10
+                else if ne-u64 metrics.arena-resets 20000 || ne-u64 arena-used 0 then 11
+                else if ne-u64 metrics.cqes-reaped 20000 || ne-u64 cqe-c 20000 then 12
+                else if ne-u64 metrics.timers-fired 20000 || ne-u64 tmr-c 20000 then 13
+                else if ne-u64 metrics.msgs-drained 20000 || ne-u64 msg-c 20000 then 14
+                else if ne-u64 metrics.msgs-sent 20000 || ne-u64 metrics.flushes 20000 then 15
                 -- 20,000 ticks * 1ms = 20 seconds -> 21 RFC 9110 Date refreshes (t=0s..20s)
-                else if lt-u64 metrics.metric-date-refreshes 20 then 16
+                else if lt-u64 metrics.date-refreshes 20 then 16
                 else if ne-u64 allocs 0 then 17
                 else if ne-u64 atomic-rcs 0 then 18
                 else 0
@@ -222,17 +226,17 @@ test-raw-twentyk = do
               let hdl = RawTickHandler (raw-hot-msg ws) (raw-hot-poll ws) (raw-hot-timer ws) (raw-hot-flush ws) (raw-hot-mono ws) (raw-hot-wall ws)
               _ <- core-mesh-send mesh (core-id 1) (core-id 0) (msg-envelope-make 6 (core-id 1) (core-id 0) 0 88 0 0 0 0 0)
               _ <- engine-thread-counters-reset ()
-              metrics <- runtime-run-raw ws hdl 20000
+              metrics <- run-raw ws hdl 20000
               allocs <- engine-thread-alloc-count ()
               atomic-rcs <- engine-thread-atomic-rc-count ()
               _ <- worker-state-destroy ws
               _ <- core-mesh-destroy mesh
               _ <- engine-dma-free st-u 4096
-              if ne-u64 metrics.metric-ticks 20000 then 30
-                else if ne-u64 metrics.metric-arena-resets 20000 then 31
-                else if ne-u64 metrics.metric-cqes-reaped 20000 then 32
-                else if ne-u64 metrics.metric-timers-fired 20000 then 33
-                else if ne-u64 metrics.metric-msgs-drained 20000 || ne-u64 metrics.metric-msgs-sent 20000 then 34
+              if ne-u64 metrics.ticks 20000 then 30
+                else if ne-u64 metrics.arena-resets 20000 then 31
+                else if ne-u64 metrics.cqes-reaped 20000 then 32
+                else if ne-u64 metrics.timers-fired 20000 then 33
+                else if ne-u64 metrics.msgs-drained 20000 || ne-u64 metrics.msgs-sent 20000 then 34
                 else if ne-u64 allocs 0 then 35
                 else if ne-u64 atomic-rcs 0 then 36
                 else 0

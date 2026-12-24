@@ -9,22 +9,26 @@
 --   * `TextInputModel` editor with live `repl-complete` Tab suggestions & history (`Up`/`Down`)
 --   * Session sidebar showing loaded file, bindings with types, loaded machines, and commands
 
+import terminal-ui/text-input as text-input
+import terminal-ui/viewport as viewport
+import terminal-ui/style as style
+import terminal-ui/app as app
 import algebra/semigroup ((<>))
 import cinch/repl/eval (ReplAction, ActDone, ActLoad, ActReload, ActRuntimeProbe, ReplOutcome, OutIncomplete, OutQuit, OutText, ReplState, ReplStatus, StatusError, StatusReady, init-repl-state, repl-apply-loaded-text, repl-bindings-list, repl-complete, repl-eval-pure, repl-has-pending, repl-loaded-file, repl-machines-list)
 import cinch/repl/session (ReplEntry, ReplEntryKind, EntryError, EntryInput, EntryOutput, EntryWelcome, repl-suggestions)
 import cinch/temporal-mc/types (McMachineReport)
-import data/list (List, append-list, list-length, map, reverse, take)
+import data/list (List, append, length-nat, map, reverse, take)
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
-import data/string (string-join)
-import terminal-ui/app (Cmd, View, app-new, cmd-none, cmd-quit, cmd-read-file, cmd-shell, config-bracketed-paste, config-fullscreen, run-program-with, view-text)
-import terminal-ui/border (border-rounded)
-import terminal-ui/color (Color, color-hex-or)
-import terminal-ui/event (Event, EventKey, EventResize, key-event-to-string)
+import data/string (join)
+import terminal-ui/app (Cmd, View, cmd-none, cmd-quit, cmd-read-file, cmd-shell, config-bracketed-paste, config-fullscreen, run-program-with, view-text)
+import terminal-ui/border (rounded)
+import terminal-ui/color (Color, hex-or)
+import terminal-ui/event (Event, Key, Resize, key-event-to-string)
 import terminal-ui/layout (align-left, align-top)
-import terminal-ui/style (join-horizontal, join-vertical, style-apply-inline, style-bg, style-bold, style-border, style-border-fg, style-border-title, style-faint, style-fg, style-height, style-new, style-padding-xy, style-render, style-width)
-import terminal-ui/text-input (TextInputModel, textinput-current-suggestion, textinput-focus, textinput-new, textinput-placeholder, textinput-prompt, textinput-set-value, textinput-suggestions, textinput-update, textinput-value, textinput-view, textinput-width)
-import terminal-ui/viewport (ViewportModel, viewport-goto-bottom, viewport-new, viewport-page-down, viewport-page-up, viewport-set-content, viewport-set-size, viewport-show-scrollbar, viewport-update, viewport-view)
+import terminal-ui/style (join-horizontal, join-vertical, apply-inline, bg, bold, border, border-fg, border-title, faint, fg, height, padding-xy, render, width)
+import terminal-ui/text-input (textinput-current-suggestion, textinput-focus, textinput-new, textinput-placeholder, textinput-prompt, textinput-set-value, textinput-suggestions, textinput-update, textinput-value, textinput-view, textinput-width)
+import terminal-ui/viewport (goto-bottom, page-down, page-up, set-content, set-size, show-scrollbar, update, view)
 import text/scan (string-lines, string-starts-with, string-strip)
 import text/show (nat-to-string)
 
@@ -32,25 +36,25 @@ export run-repl-tui
 
 -- Warm Cinch palette
 c-accent: Color
-c-accent = color-hex-or "#F0AC78"
+c-accent = hex-or "#F0AC78"
 
 c-green: Color
-c-green = color-hex-or "#CEDBA3"
+c-green = hex-or "#CEDBA3"
 
 c-muted: Color
-c-muted = color-hex-or "#A3AD92"
+c-muted = hex-or "#A3AD92"
 
 c-text: Color
-c-text = color-hex-or "#E6DEC8"
+c-text = hex-or "#E6DEC8"
 
 c-panel: Color
-c-panel = color-hex-or "#2C3125"
+c-panel = hex-or "#2C3125"
 
 c-bg: Color
-c-bg = color-hex-or "#1B2218"
+c-bg = hex-or "#1B2218"
 
 c-red: Color
-c-red = color-hex-or "#F0A080"
+c-red = hex-or "#F0A080"
 
 data TuiMsg
   | OnEvent: Event -> TuiMsg
@@ -63,8 +67,8 @@ data TuiModel = {
   tm-history: List String,
   tm-hist-idx: Option Nat,
   tm-draft: String,
-  tm-input: TextInputModel,
-  tm-transcript: ViewportModel,
+  tm-input: text-input/Model,
+  tm-transcript: viewport/Model,
   tm-width: Nat,
   tm-height: Nat,
 }
@@ -100,34 +104,34 @@ prompt-for st = if repl-has-pending st then "...> " else "cinch> "
 render-entry: ReplEntry -> String
 render-entry entry = case entry.re-kind of
   EntryWelcome ->
-    style-apply-inline (style-new |> style-fg c-accent |> style-bold True) entry.re-text
+    apply-inline (style/new |> fg c-accent |> bold True) entry.re-text
   EntryInput ->
-    let p = style-apply-inline (style-new |> style-fg c-accent |> style-bold True) entry.re-prompt
-        t = style-apply-inline (style-new |> style-fg c-text) entry.re-text
+    let p = apply-inline (style/new |> fg c-accent |> bold True) entry.re-prompt
+        t = apply-inline (style/new |> fg c-text) entry.re-text
     in p <> t
   EntryOutput ->
     let lines = string-lines entry.re-text
-        styled = map (\l -> style-apply-inline (style-new |> style-fg c-green) l) lines
-    in string-join styled "\n"
+        styled = map (\l -> apply-inline (style/new |> fg c-green) l) lines
+    in join styled "\n"
   EntryError ->
     let lines = string-lines entry.re-text
-        styled = map (\l -> style-apply-inline (style-new |> style-fg c-red) l) lines
-    in string-join styled "\n"
+        styled = map (\l -> apply-inline (style/new |> fg c-red) l) lines
+    in join styled "\n"
 
 render-transcript-text: List ReplEntry -> String
 render-transcript-text entries-rev =
-  string-join (map render-entry (reverse entries-rev)) "\n"
+  join (map render-entry (reverse entries-rev)) "\n"
 
-refresh-viewport: Nat -> Nat -> List ReplEntry -> ViewportModel -> ViewportModel
+refresh-viewport: Nat -> Nat -> List ReplEntry -> viewport/Model -> viewport/Model
 refresh-viewport w h entries vp =
   case transcript-dims w h of
     (tw, th) ->
       vp
-        |> viewport-set-size tw th
-        |> viewport-set-content (render-transcript-text entries)
-        |> viewport-goto-bottom
+        |> set-size tw th
+        |> set-content (render-transcript-text entries)
+        |> goto-bottom
 
-refresh-input: ReplState -> Nat -> TextInputModel -> TextInputModel
+refresh-input: ReplState -> Nat -> text-input/Model -> text-input/Model
 refresh-input st w ti =
   let val = textinput-value ti in
   ti
@@ -135,7 +139,7 @@ refresh-input st w ti =
     |> textinput-suggestions (repl-suggestions st val)
     |> textinput-width (input-inner-width w)
 
-make-input: ReplState -> Nat -> TextInputModel
+make-input: ReplState -> Nat -> text-input/Model
 make-input st w =
   textinput-new
     |> textinput-prompt (prompt-for st)
@@ -154,7 +158,7 @@ init-model st =
   let w = 100
       h = 30
       ti = make-input st w
-      vp = refresh-viewport w h initial-entries (viewport-new 66 20 |> viewport-show-scrollbar True)
+      vp = refresh-viewport w h initial-entries (viewport/new 66 20 |> show-scrollbar True)
   in TuiModel st initial-entries [] None "" ti vp w h
 
 push-history: String -> List String -> List String
@@ -208,7 +212,7 @@ handle-tab m =
 
 append-entries: ReplState -> List ReplEntry -> List String -> TuiModel -> TuiModel
 append-entries next-st new-entries next-hist m =
-  let entries = append-list new-entries m.tm-entries
+  let entries = append new-entries m.tm-entries
       ti = m.tm-input
         |> textinput-set-value ""
         |> refresh-input next-st m.tm-width
@@ -256,7 +260,7 @@ handle-file-loaded file res m = case res of
 handle-probe-done: String -> Option String -> Result String (Int, String) -> TuiModel -> (TuiModel, Cmd TuiMsg)
 handle-probe-done scheme eval-err res m = case res of
   Ok (0, out) ->
-    let text = string-join (string-lines out) "\n" <> ": " <> scheme in
+    let text = join (string-lines out) "\n" <> ": " <> scheme in
     (append-entries m.tm-state [ReplEntry EntryOutput "" text] m.tm-history m, cmd-none)
   _ ->
     let detail = case eval-err of Some e -> "\nerror: " <> e; None -> ""
@@ -268,11 +272,11 @@ update-model msg m = case msg of
   OnFileLoaded file res -> handle-file-loaded file res m
   OnProbeDone scheme eval-err res -> handle-probe-done scheme eval-err res m
   OnEvent ev -> case ev of
-    EventResize w h ->
+    Resize w h ->
       let ti = refresh-input m.tm-state w m.tm-input
           vp = refresh-viewport w h m.tm-entries m.tm-transcript
       in (TuiModel m.tm-state m.tm-entries m.tm-history m.tm-hist-idx m.tm-draft ti vp w h, cmd-none)
-    EventKey ke ->
+    Key ke ->
       let k = key-event-to-string ke in
       if k == "ctrl+c" || k == "ctrl+d" then (m, cmd-quit)
       else if k == "ctrl+l" then
@@ -283,33 +287,33 @@ update-model msg m = case msg of
       else if k == "up" then handle-history-up m
       else if k == "down" then handle-history-down m
       else if k == "pgup" then
-        let vp = viewport-page-up m.tm-transcript
+        let vp = page-up m.tm-transcript
         in (TuiModel m.tm-state m.tm-entries m.tm-history m.tm-hist-idx m.tm-draft m.tm-input vp m.tm-width m.tm-height, cmd-none)
       else if k == "pgdown" then
-        let vp = viewport-page-down m.tm-transcript
+        let vp = page-down m.tm-transcript
         in (TuiModel m.tm-state m.tm-entries m.tm-history m.tm-hist-idx m.tm-draft m.tm-input vp m.tm-width m.tm-height, cmd-none)
       else
         let ti1 = textinput-update ev m.tm-input
             ti2 = textinput-suggestions (repl-suggestions m.tm-state (textinput-value ti1)) ti1
         in (TuiModel m.tm-state m.tm-entries m.tm-history m.tm-hist-idx m.tm-draft ti2 m.tm-transcript m.tm-width m.tm-height, cmd-none)
     _ ->
-      let vp2 = viewport-update ev m.tm-transcript
+      let vp2 = update ev m.tm-transcript
       in (TuiModel m.tm-state m.tm-entries m.tm-history m.tm-hist-idx m.tm-draft m.tm-input vp2 m.tm-width m.tm-height, cmd-none)
 
 render-header: TuiModel -> String
 render-header m =
-  let title = style-apply-inline (style-new |> style-fg c-accent |> style-bold True) " Cinch REPL "
+  let title = apply-inline (style/new |> fg c-accent |> bold True) " Cinch REPL "
       file-label = case repl-loaded-file m.tm-state of
         None -> "no file loaded"
         Some f -> f
-      file-txt = style-apply-inline (style-new |> style-fg c-muted) ("  " <> file-label)
+      file-txt = apply-inline (style/new |> fg c-muted) ("  " <> file-label)
       badge = case m.tm-state.rs-status of
-        StatusReady -> style-apply-inline (style-new |> style-fg c-green |> style-bold True) "  [ready] "
-        StatusError -> style-apply-inline (style-new |> style-fg c-red |> style-bold True) "  [error] "
-      bar = style-new
-        |> style-bg c-panel
-        |> style-width m.tm-width
-  in style-render bar (title <> file-txt <> badge)
+        StatusReady -> apply-inline (style/new |> fg c-green |> bold True) "  [ready] "
+        StatusError -> apply-inline (style/new |> fg c-red |> bold True) "  [error] "
+      bar = style/new
+        |> bg c-panel
+        |> width m.tm-width
+  in render bar (title <> file-txt <> badge)
 
 render-sidebar: TuiModel -> Nat -> String
 render-sidebar m pane-h =
@@ -323,44 +327,44 @@ render-sidebar m pane-h =
         [] -> []
         ms ->
           [ ""
-          , style-apply-inline (style-new |> style-fg c-accent |> style-bold True) "Machines"
-          ] <> map (\r -> "  " <> r.rep-name <> " (" <> nat-to-string (list-length r.rep-states) <> "s)") (take 4 ms)
-      body = string-join (append-list
-        [ style-apply-inline (style-new |> style-fg c-accent |> style-bold True) "File"
+          , apply-inline (style/new |> fg c-accent |> bold True) "Machines"
+          ] <> map (\r -> "  " <> r.rep-name <> " (" <> nat-to-string (length-nat r.rep-states) <> "s)") (take 4 ms)
+      body = join (append
+        [ apply-inline (style/new |> fg c-accent |> bold True) "File"
         , "  " <> file-str
         , ""
-        , style-apply-inline (style-new |> style-fg c-accent |> style-bold True) "Bindings"
+        , apply-inline (style/new |> fg c-accent |> bold True) "Bindings"
         ]
-        (append-list bindings-list
-          (append-list machines-list
+        (append bindings-list
+          (append machines-list
             [ ""
-            , style-apply-inline (style-new |> style-fg c-accent |> style-bold True) "Commands"
+            , apply-inline (style/new |> fg c-accent |> bold True) "Commands"
             , "  :type / :kind / :browse"
             , "  :load / :reload"
             , "  :machines / :explore"
             , "  :trace / :dot / :quit"
             ]))) "\n"
-      panel = style-new
-        |> style-border border-rounded
-        |> style-border-fg c-muted
-        |> style-border-title " Session "
-        |> style-padding-xy 1 0
-        |> style-width (saturating-sub sidebar-width 2)
-        |> style-height pane-h
-  in style-render panel body
+      panel = style/new
+        |> border rounded
+        |> border-fg c-muted
+        |> border-title " Session "
+        |> padding-xy 1 0
+        |> width (saturating-sub sidebar-width 2)
+        |> height pane-h
+  in render panel body
 
 render-main: TuiModel -> String
 render-main m =
   case transcript-dims m.tm-width m.tm-height of
     (tw, th) ->
-      let tp = style-new
-            |> style-border border-rounded
-            |> style-border-fg c-muted
-            |> style-border-title " Transcript "
-            |> style-padding-xy 1 0
-            |> style-width (tw + 2)
-            |> style-height th
-          left = style-render tp (viewport-view m.tm-transcript)
+      let tp = style/new
+            |> border rounded
+            |> border-fg c-muted
+            |> border-title " Transcript "
+            |> padding-xy 1 0
+            |> width (tw + 2)
+            |> height th
+          left = render tp (view m.tm-transcript)
       in if has-sidebar m.tm-width
          then join-horizontal align-top [left, render-sidebar m th]
          else left
@@ -369,24 +373,24 @@ render-input-box: TuiModel -> String
 render-input-box m =
   let hint = case textinput-current-suggestion m.tm-input of
         None -> ""
-        Some s -> "  " <> style-apply-inline (style-new |> style-fg c-muted |> style-faint True) ("tab → " <> s)
+        Some s -> "  " <> apply-inline (style/new |> fg c-muted |> faint True) ("tab → " <> s)
       title = if repl-has-pending m.tm-state then " Input (continuing) " else " Input "
-      box = style-new
-        |> style-border border-rounded
-        |> style-border-fg c-accent
-        |> style-border-title title
-        |> style-padding-xy 1 0
-        |> style-width (saturating-sub m.tm-width 2)
-  in style-render box (textinput-view m.tm-input <> hint)
+      box = style/new
+        |> border rounded
+        |> border-fg c-accent
+        |> border-title title
+        |> padding-xy 1 0
+        |> width (saturating-sub m.tm-width 2)
+  in render box (textinput-view m.tm-input <> hint)
 
 render-footer: TuiModel -> String
 render-footer m =
   let txt = " Enter: eval  •  ↑/↓: history  •  PgUp/PgDn: scroll  •  Tab: complete  •  Ctrl+L: clear  •  Ctrl+C: quit "
-      bar = style-new
-        |> style-fg c-muted
-        |> style-bg c-bg
-        |> style-width m.tm-width
-  in style-render bar txt
+      bar = style/new
+        |> fg c-muted
+        |> bg c-bg
+        |> width m.tm-width
+  in render bar txt
 
 view-model: TuiModel -> View
 view-model m =
@@ -402,6 +406,6 @@ run-repl-tui: String -> String -> String -> [IO] Int
 run-repl-tui root compiler store = do
   st0 <- init-repl-state root compiler store
   let cfg = config-fullscreen |> config-bracketed-paste True
-      app = app-new (init-model st0, cmd-none) update-model (\ev -> Some (OnEvent ev)) view-model
+      app = app/new (init-model st0, cmd-none) update-model (\ev -> Some (OnEvent ev)) view-model
   _ <- run-program-with cfg app
   0

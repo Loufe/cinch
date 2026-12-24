@@ -32,24 +32,24 @@ import engine/types
 import prim/atomic
 
 -- BBRv2 mode enum & U8 constants
-export BbrMode, BbrStartup, BbrDrain, BbrProbeBwDown, BbrProbeBwCruise
-export BbrProbeBwRefill, BbrProbeBwUp, BbrProbeRtt
-export bbr-mode-startup, bbr-mode-drain, bbr-mode-probe-bw-down, bbr-mode-probe-bw-cruise
-export bbr-mode-probe-bw-refill, bbr-mode-probe-bw-up, bbr-mode-probe-rtt
-export bbr-mode-to-u8, bbr-mode-from-u8
+export Mode, Startup, Drain, ProbeBwDown, ProbeBwCruise
+export ProbeBwRefill, ProbeBwUp, ProbeRtt
+export mode-startup, mode-drain, mode-probe-bw-down, mode-probe-bw-cruise
+export mode-probe-bw-refill, mode-probe-bw-up, mode-probe-rtt
+export mode-to-u8, mode-from-u8
 
 -- BBRv2 fixed-point gain constants (scale 256)
-export bbr-gain-unit, bbr-startup-pacing-gain, bbr-startup-cwnd-gain
-export bbr-drain-pacing-gain, bbr-probe-up-gain, bbr-probe-down-gain
-export bbr-probe-rtt-duration-ns, bbr-min-rtt-filter-ns
+export gain-unit, startup-pacing-gain, startup-cwnd-gain
+export drain-pacing-gain, probe-up-gain, probe-down-gain
+export probe-rtt-duration-ns, min-rtt-filter-ns
 
 -- BBRv2 controller lifecycle & steady-state API
-export BbrState (..), bbr-new, bbr-init-at, bbr-destroy
-export bbr-on-ack, bbr-on-ack-raw, bbr-on-ecn, bbr-on-persistent-congestion, bbr-on-persistent-congestion-raw
-export bbr-mode-u8, bbr-mode, bbr-cwnd, bbr-cwnd-raw, bbr-pacing-rate, bbr-pacing-rate-raw
-export bbr-max-bw, bbr-min-rtt-ns, bbr-bdp
-export bbr-inflight-hi, bbr-inflight-lo, bbr-bw-hi, bbr-bw-lo
-export bbr-pacing-gain, bbr-cwnd-gain, bbr-round-count, bbr-filled-pipe
+export State (..), new, init-at, destroy
+export on-ack, on-ack-raw, on-ecn, on-persistent-congestion, on-persistent-congestion-raw
+export mode-u8, mode, cwnd, cwnd-raw, pacing-rate, pacing-rate-raw
+export max-bw, min-rtt-ns, bdp
+export inflight-hi, inflight-lo, bw-hi, bw-lo
+export pacing-gain, cwnd-gain, round-count, filled-pipe
 
 -- CUBIC (RFC 9438 + HyStart++) controller lifecycle & steady-state API
 export CubicState (..), cubic-new, cubic-init-at, cubic-destroy
@@ -121,82 +121,82 @@ mul-div-u64 a b denom =
 -- 1. BBRv2 Modes & Gain Constants (fixed-point scale = 256)
 -- =========================================================================
 
-data BbrMode
-  | BbrStartup: BbrMode
-  | BbrDrain: BbrMode
-  | BbrProbeBwDown: BbrMode
-  | BbrProbeBwCruise: BbrMode
-  | BbrProbeBwRefill: BbrMode
-  | BbrProbeBwUp: BbrMode
-  | BbrProbeRtt: BbrMode
+data Mode
+  | Startup: Mode
+  | Drain: Mode
+  | ProbeBwDown: Mode
+  | ProbeBwCruise: Mode
+  | ProbeBwRefill: Mode
+  | ProbeBwUp: Mode
+  | ProbeRtt: Mode
 
-#[inline(always)] #[no-alloc] bbr-mode-startup: U8
-bbr-mode-startup = 0
-#[inline(always)] #[no-alloc] bbr-mode-drain: U8
-bbr-mode-drain = 1
-#[inline(always)] #[no-alloc] bbr-mode-probe-bw-down: U8
-bbr-mode-probe-bw-down = 2
-#[inline(always)] #[no-alloc] bbr-mode-probe-bw-cruise: U8
-bbr-mode-probe-bw-cruise = 3
-#[inline(always)] #[no-alloc] bbr-mode-probe-bw-refill: U8
-bbr-mode-probe-bw-refill = 4
-#[inline(always)] #[no-alloc] bbr-mode-probe-bw-up: U8
-bbr-mode-probe-bw-up = 5
-#[inline(always)] #[no-alloc] bbr-mode-probe-rtt: U8
-bbr-mode-probe-rtt = 6
+#[inline(always)] #[no-alloc] mode-startup: U8
+mode-startup = 0
+#[inline(always)] #[no-alloc] mode-drain: U8
+mode-drain = 1
+#[inline(always)] #[no-alloc] mode-probe-bw-down: U8
+mode-probe-bw-down = 2
+#[inline(always)] #[no-alloc] mode-probe-bw-cruise: U8
+mode-probe-bw-cruise = 3
+#[inline(always)] #[no-alloc] mode-probe-bw-refill: U8
+mode-probe-bw-refill = 4
+#[inline(always)] #[no-alloc] mode-probe-bw-up: U8
+mode-probe-bw-up = 5
+#[inline(always)] #[no-alloc] mode-probe-rtt: U8
+mode-probe-rtt = 6
 
 #[no-alloc]
-bbr-mode-to-u8: BbrMode -> U8
-bbr-mode-to-u8 m = case m of
-  BbrStartup -> bbr-mode-startup
-  BbrDrain -> bbr-mode-drain
-  BbrProbeBwDown -> bbr-mode-probe-bw-down
-  BbrProbeBwCruise -> bbr-mode-probe-bw-cruise
-  BbrProbeBwRefill -> bbr-mode-probe-bw-refill
-  BbrProbeBwUp -> bbr-mode-probe-bw-up
-  BbrProbeRtt -> bbr-mode-probe-rtt
+mode-to-u8: Mode -> U8
+mode-to-u8 m = case m of
+  Startup -> mode-startup
+  Drain -> mode-drain
+  ProbeBwDown -> mode-probe-bw-down
+  ProbeBwCruise -> mode-probe-bw-cruise
+  ProbeBwRefill -> mode-probe-bw-refill
+  ProbeBwUp -> mode-probe-bw-up
+  ProbeRtt -> mode-probe-rtt
 
-bbr-mode-from-u8: U8 -> BbrMode
-bbr-mode-from-u8 code =
-  if eq-u8 code 0 then BbrStartup
-  else if eq-u8 code 1 then BbrDrain
-  else if eq-u8 code 2 then BbrProbeBwDown
-  else if eq-u8 code 3 then BbrProbeBwCruise
-  else if eq-u8 code 4 then BbrProbeBwRefill
-  else if eq-u8 code 5 then BbrProbeBwUp
-  else BbrProbeRtt
+mode-from-u8: U8 -> Mode
+mode-from-u8 code =
+  if eq-u8 code 0 then Startup
+  else if eq-u8 code 1 then Drain
+  else if eq-u8 code 2 then ProbeBwDown
+  else if eq-u8 code 3 then ProbeBwCruise
+  else if eq-u8 code 4 then ProbeBwRefill
+  else if eq-u8 code 5 then ProbeBwUp
+  else ProbeRtt
 
 -- Fixed-point gain scale: 256 = 1.0x.
-#[inline(always)] #[no-alloc] bbr-gain-unit: U64
-bbr-gain-unit = 256
+#[inline(always)] #[no-alloc] gain-unit: U64
+gain-unit = 256
 
 -- Startup pacing gain: 2.77x (709 / 256 ~= 2.7695x).
-#[inline(always)] #[no-alloc] bbr-startup-pacing-gain: U64
-bbr-startup-pacing-gain = 709
+#[inline(always)] #[no-alloc] startup-pacing-gain: U64
+startup-pacing-gain = 709
 
 -- Startup & ProbeBW cwnd gain: 2.0x (512 / 256).
-#[inline(always)] #[no-alloc] bbr-startup-cwnd-gain: U64
-bbr-startup-cwnd-gain = 512
+#[inline(always)] #[no-alloc] startup-cwnd-gain: U64
+startup-cwnd-gain = 512
 
 -- Drain pacing gain: 0.35x (90 / 256 ~= 0.3516x).
-#[inline(always)] #[no-alloc] bbr-drain-pacing-gain: U64
-bbr-drain-pacing-gain = 90
+#[inline(always)] #[no-alloc] drain-pacing-gain: U64
+drain-pacing-gain = 90
 
 -- ProbeBW_UP pacing gain: 1.25x (320 / 256).
-#[inline(always)] #[no-alloc] bbr-probe-up-gain: U64
-bbr-probe-up-gain = 320
+#[inline(always)] #[no-alloc] probe-up-gain: U64
+probe-up-gain = 320
 
 -- ProbeBW_DOWN pacing gain: 0.75x (192 / 256).
-#[inline(always)] #[no-alloc] bbr-probe-down-gain: U64
-bbr-probe-down-gain = 192
+#[inline(always)] #[no-alloc] probe-down-gain: U64
+probe-down-gain = 192
 
 -- ProbeRTT dwell duration: 200 ms.
-#[inline(always)] #[no-alloc] bbr-probe-rtt-duration-ns: U64
-bbr-probe-rtt-duration-ns = 200000000
+#[inline(always)] #[no-alloc] probe-rtt-duration-ns: U64
+probe-rtt-duration-ns = 200000000
 
 -- min_rtt filter expiry window: 10 seconds.
-#[inline(always)] #[no-alloc] bbr-min-rtt-filter-ns: U64
-bbr-min-rtt-filter-ns = 10000000000
+#[inline(always)] #[no-alloc] min-rtt-filter-ns: U64
+min-rtt-filter-ns = 10000000000
 
 -- ProbeBW cruise interval before refilling & probing up: 500 ms.
 #[inline(always)] #[no-alloc] bbr-cruise-wait-ns: U64
@@ -246,7 +246,7 @@ bbr-cruise-wait-ns = 500000000
 --   +256 bw-win-val[10]        :: [U64; 10] (256..335)
 --   +336 bw-win-round[10]      :: [U64; 10] (336..415)
 --   +416 bw-win-valid[10]      :: [U8; 10]  (416..425)
-data BbrState = {
+data State = {
   bbr-base: U64,
 
 }
@@ -338,12 +338,12 @@ clear-bw-window base i =
     _ <- raw-store-u8 (addr-at base (wrapping-add-u64 b-off-win-valid (u32-to-u64 i))) 0
     clear-bw-window base (wrapping-add-u32 i 1)
 
-bbr-init-slab: U64 -> U32 -> U64 -> U8 -> [MVar] BbrState
+bbr-init-slab: U64 -> U32 -> U64 -> U8 -> [MVar] State
 bbr-init-slab base mss now-ns owns = do
   let safe-mss = if lt-u32 mss 1200 then (1200: U32) else mss
   let init-cwnd = saturating-mul-u64 (u32-to-u64 safe-mss) 10
   -- Initial pacing rate before first sample: Startup gain * init_cwnd / 333ms
-  let init-rate = mul-div-u64 (mul-div-u64 init-cwnd bbr-startup-pacing-gain bbr-gain-unit) ns-per-sec-u64 333000000
+  let init-rate = mul-div-u64 (mul-div-u64 init-cwnd startup-pacing-gain gain-unit) ns-per-sec-u64 333000000
   _ <- raw-store-u64 (addr-at base b-off-cwnd) init-cwnd
   _ <- raw-store-u64 (addr-at base b-off-pacing) (max-u64 init-rate 120000)
   _ <- raw-store-u64 (addr-at base b-off-max-bw) 0
@@ -354,8 +354,8 @@ bbr-init-slab base mss now-ns owns = do
   _ <- raw-store-u64 (addr-at base b-off-bdp) init-cwnd
   _ <- raw-store-u64 (addr-at base b-off-inf-hi) u64-unset
   _ <- raw-store-u64 (addr-at base b-off-inf-lo) u64-unset
-  _ <- raw-store-u64 (addr-at base b-off-pgain) bbr-startup-pacing-gain
-  _ <- raw-store-u64 (addr-at base b-off-cgain) bbr-startup-cwnd-gain
+  _ <- raw-store-u64 (addr-at base b-off-pgain) startup-pacing-gain
+  _ <- raw-store-u64 (addr-at base b-off-cgain) startup-cwnd-gain
   _ <- raw-store-u64 (addr-at base b-off-round) 0
   _ <- raw-store-u64 (addr-at base b-off-next-round-deliv) 0
   _ <- raw-store-u64 (addr-at base b-off-full-bw) 0
@@ -371,7 +371,7 @@ bbr-init-slab base mss now-ns owns = do
   _ <- raw-store-u64 (addr-at base b-off-probe-up-acks) 0
   _ <- raw-store-u32 (addr-at base b-off-mss) safe-mss
   _ <- raw-store-u32 (addr-at base b-off-full-bw-cnt) 0
-  _ <- raw-store-u8 (addr-at base b-off-mode) bbr-mode-startup
+  _ <- raw-store-u8 (addr-at base b-off-mode) mode-startup
   _ <- raw-store-u8 (addr-at base b-off-filled) 0
   _ <- raw-store-u8 (addr-at base b-off-prtt-rdone) 0
   _ <- raw-store-u8 (addr-at base b-off-has-min-rtt) 0
@@ -380,23 +380,23 @@ bbr-init-slab base mss now-ns owns = do
   _ <- raw-store-u32 (addr-at base b-off-startup-loss-r) 0
   _ <- raw-store-u64 (addr-at base b-off-prior-cwnd) init-cwnd
   _ <- clear-bw-window base 0
-  BbrState base
+  State base
 
 -- | Initialize a `BbrState` in-place at caller-owned 512-byte DMA address `addr`.
-bbr-init-at: I64 -> U32 -> U64 -> [MVar] BbrState
-bbr-init-at addr mss now-ns = bbr-init-slab (wrapping-i64-to-u64 addr) mss now-ns 0
+init-at: I64 -> U32 -> U64 -> [MVar] State
+init-at addr mss now-ns = bbr-init-slab (wrapping-i64-to-u64 addr) mss now-ns 0
 
 -- | Allocate a new DMA-backed `BbrState` (`mss` in bytes, e.g. `1200`).
-bbr-new: U32 -> U64 -> [IO, MVar] Option BbrState
-bbr-new mss now-ns = do
+new: U32 -> U64 -> [IO, MVar] Option State
+new mss now-ns = do
   base <- engine-dma-alloc 4096 4096
   case eq-u64 base 0 of
     True -> None
     False -> Some (bbr-init-slab base mss now-ns 1)
 
 -- | Destroy a `BbrState` allocated by `bbr-new`.
-bbr-destroy: BbrState -> [IO, MVar] Unit
-bbr-destroy st =
+destroy: State -> [IO, MVar] Unit
+destroy st =
   if eq-u64 st.bbr-base 0 then ()
   else do
     owns <- raw-load-u8 (addr-at st.bbr-base b-off-owns-slab)
@@ -410,56 +410,56 @@ bbr-destroy st =
 -- 3. BBRv2 Accessors (#[no-alloc])
 -- =========================================================================
 
-#[inline(always)] #[no-alloc] bbr-mode-u8: BbrState -> [MVar] U8
-bbr-mode-u8 st = raw-load-u8 (addr-at st.bbr-base b-off-mode)
+#[inline(always)] #[no-alloc] mode-u8: State -> [MVar] U8
+mode-u8 st = raw-load-u8 (addr-at st.bbr-base b-off-mode)
 
-bbr-mode: BbrState -> [MVar] BbrMode
-bbr-mode st = bbr-mode-from-u8 (raw-load-u8 (addr-at st.bbr-base b-off-mode))
+mode: State -> [MVar] Mode
+mode st = mode-from-u8 (raw-load-u8 (addr-at st.bbr-base b-off-mode))
 
-#[inline(always)] #[no-alloc] bbr-cwnd-raw: U64 -> [MVar] U64
-bbr-cwnd-raw base = raw-load-u64 (addr-at base b-off-cwnd)
+#[inline(always)] #[no-alloc] cwnd-raw: U64 -> [MVar] U64
+cwnd-raw base = raw-load-u64 (addr-at base b-off-cwnd)
 
-#[inline(always)] #[no-alloc] bbr-cwnd: BbrState -> [MVar] U64
-bbr-cwnd st = raw-load-u64 (addr-at st.bbr-base b-off-cwnd)
+#[inline(always)] #[no-alloc] cwnd: State -> [MVar] U64
+cwnd st = raw-load-u64 (addr-at st.bbr-base b-off-cwnd)
 
-#[inline(always)] #[no-alloc] bbr-pacing-rate-raw: U64 -> [MVar] U64
-bbr-pacing-rate-raw base = raw-load-u64 (addr-at base b-off-pacing)
+#[inline(always)] #[no-alloc] pacing-rate-raw: U64 -> [MVar] U64
+pacing-rate-raw base = raw-load-u64 (addr-at base b-off-pacing)
 
-#[inline(always)] #[no-alloc] bbr-pacing-rate: BbrState -> [MVar] U64
-bbr-pacing-rate st = raw-load-u64 (addr-at st.bbr-base b-off-pacing)
+#[inline(always)] #[no-alloc] pacing-rate: State -> [MVar] U64
+pacing-rate st = raw-load-u64 (addr-at st.bbr-base b-off-pacing)
 
-#[inline(always)] #[no-alloc] bbr-max-bw: BbrState -> [MVar] U64
-bbr-max-bw st = raw-load-u64 (addr-at st.bbr-base b-off-max-bw)
+#[inline(always)] #[no-alloc] max-bw: State -> [MVar] U64
+max-bw st = raw-load-u64 (addr-at st.bbr-base b-off-max-bw)
 
-#[inline(always)] #[no-alloc] bbr-min-rtt-ns: BbrState -> [MVar] U64
-bbr-min-rtt-ns st = raw-load-u64 (addr-at st.bbr-base b-off-min-rtt)
+#[inline(always)] #[no-alloc] min-rtt-ns: State -> [MVar] U64
+min-rtt-ns st = raw-load-u64 (addr-at st.bbr-base b-off-min-rtt)
 
-#[inline(always)] #[no-alloc] bbr-bdp: BbrState -> [MVar] U64
-bbr-bdp st = raw-load-u64 (addr-at st.bbr-base b-off-bdp)
+#[inline(always)] #[no-alloc] bdp: State -> [MVar] U64
+bdp st = raw-load-u64 (addr-at st.bbr-base b-off-bdp)
 
-#[inline(always)] #[no-alloc] bbr-inflight-hi: BbrState -> [MVar] U64
-bbr-inflight-hi st = raw-load-u64 (addr-at st.bbr-base b-off-inf-hi)
+#[inline(always)] #[no-alloc] inflight-hi: State -> [MVar] U64
+inflight-hi st = raw-load-u64 (addr-at st.bbr-base b-off-inf-hi)
 
-#[inline(always)] #[no-alloc] bbr-inflight-lo: BbrState -> [MVar] U64
-bbr-inflight-lo st = raw-load-u64 (addr-at st.bbr-base b-off-inf-lo)
+#[inline(always)] #[no-alloc] inflight-lo: State -> [MVar] U64
+inflight-lo st = raw-load-u64 (addr-at st.bbr-base b-off-inf-lo)
 
-#[inline(always)] #[no-alloc] bbr-bw-hi: BbrState -> [MVar] U64
-bbr-bw-hi st = raw-load-u64 (addr-at st.bbr-base b-off-bw-hi)
+#[inline(always)] #[no-alloc] bw-hi: State -> [MVar] U64
+bw-hi st = raw-load-u64 (addr-at st.bbr-base b-off-bw-hi)
 
-#[inline(always)] #[no-alloc] bbr-bw-lo: BbrState -> [MVar] U64
-bbr-bw-lo st = raw-load-u64 (addr-at st.bbr-base b-off-bw-lo)
+#[inline(always)] #[no-alloc] bw-lo: State -> [MVar] U64
+bw-lo st = raw-load-u64 (addr-at st.bbr-base b-off-bw-lo)
 
-#[inline(always)] #[no-alloc] bbr-pacing-gain: BbrState -> [MVar] U64
-bbr-pacing-gain st = raw-load-u64 (addr-at st.bbr-base b-off-pgain)
+#[inline(always)] #[no-alloc] pacing-gain: State -> [MVar] U64
+pacing-gain st = raw-load-u64 (addr-at st.bbr-base b-off-pgain)
 
-#[inline(always)] #[no-alloc] bbr-cwnd-gain: BbrState -> [MVar] U64
-bbr-cwnd-gain st = raw-load-u64 (addr-at st.bbr-base b-off-cgain)
+#[inline(always)] #[no-alloc] cwnd-gain: State -> [MVar] U64
+cwnd-gain st = raw-load-u64 (addr-at st.bbr-base b-off-cgain)
 
-#[inline(always)] #[no-alloc] bbr-round-count: BbrState -> [MVar] U64
-bbr-round-count st = raw-load-u64 (addr-at st.bbr-base b-off-round)
+#[inline(always)] #[no-alloc] round-count: State -> [MVar] U64
+round-count st = raw-load-u64 (addr-at st.bbr-base b-off-round)
 
-#[inline(always)] #[no-alloc] bbr-filled-pipe: BbrState -> [MVar] Bool
-bbr-filled-pipe st = ne-u8 (raw-load-u8 (addr-at st.bbr-base b-off-filled)) 0
+#[inline(always)] #[no-alloc] filled-pipe: State -> [MVar] Bool
+filled-pipe st = ne-u8 (raw-load-u8 (addr-at st.bbr-base b-off-filled)) 0
 
 -- =========================================================================
 -- 4. BBRv2 10-Round Max-BW Filter & Model Update (#[no-alloc])
@@ -514,45 +514,45 @@ set-mode-gains base mode now-ns = do
   _ <- raw-store-u8 (addr-at base b-off-mode) mode
   _ <- raw-store-u64 (addr-at base b-off-cycle-stamp) now-ns
   _ <- raw-store-u64 (addr-at base b-off-cycle-round) (raw-load-u64 (addr-at base b-off-round))
-  case eq-u8 mode bbr-mode-startup of
+  case eq-u8 mode mode-startup of
     True -> do
-      _ <- raw-store-u64 (addr-at base b-off-pgain) bbr-startup-pacing-gain
-      _ <- raw-store-u64 (addr-at base b-off-cgain) bbr-startup-cwnd-gain
+      _ <- raw-store-u64 (addr-at base b-off-pgain) startup-pacing-gain
+      _ <- raw-store-u64 (addr-at base b-off-cgain) startup-cwnd-gain
       ()
     False ->
-      case eq-u8 mode bbr-mode-drain of
+      case eq-u8 mode mode-drain of
         True -> do
-          _ <- raw-store-u64 (addr-at base b-off-pgain) bbr-drain-pacing-gain
-          _ <- raw-store-u64 (addr-at base b-off-cgain) bbr-startup-cwnd-gain
+          _ <- raw-store-u64 (addr-at base b-off-pgain) drain-pacing-gain
+          _ <- raw-store-u64 (addr-at base b-off-cgain) startup-cwnd-gain
           ()
         False ->
-          case eq-u8 mode bbr-mode-probe-bw-down of
+          case eq-u8 mode mode-probe-bw-down of
             True -> do
-              _ <- raw-store-u64 (addr-at base b-off-pgain) bbr-probe-down-gain
-              _ <- raw-store-u64 (addr-at base b-off-cgain) bbr-startup-cwnd-gain
+              _ <- raw-store-u64 (addr-at base b-off-pgain) probe-down-gain
+              _ <- raw-store-u64 (addr-at base b-off-cgain) startup-cwnd-gain
               ()
             False ->
-              case eq-u8 mode bbr-mode-probe-bw-cruise of
+              case eq-u8 mode mode-probe-bw-cruise of
                 True -> do
-                  _ <- raw-store-u64 (addr-at base b-off-pgain) bbr-gain-unit
-                  _ <- raw-store-u64 (addr-at base b-off-cgain) bbr-startup-cwnd-gain
+                  _ <- raw-store-u64 (addr-at base b-off-pgain) gain-unit
+                  _ <- raw-store-u64 (addr-at base b-off-cgain) startup-cwnd-gain
                   ()
                 False ->
-                  case eq-u8 mode bbr-mode-probe-bw-refill of
+                  case eq-u8 mode mode-probe-bw-refill of
                     True -> do
                       -- Reset short-term lower bounds before refilling the pipe
                       _ <- raw-store-u64 (addr-at base b-off-bw-lo) u64-unset
                       _ <- raw-store-u64 (addr-at base b-off-inf-lo) u64-unset
                       _ <- raw-store-u64 (addr-at base b-off-probe-up-cnt) 1
                       _ <- raw-store-u64 (addr-at base b-off-probe-up-acks) 0
-                      _ <- raw-store-u64 (addr-at base b-off-pgain) bbr-gain-unit
-                      _ <- raw-store-u64 (addr-at base b-off-cgain) bbr-startup-cwnd-gain
+                      _ <- raw-store-u64 (addr-at base b-off-pgain) gain-unit
+                      _ <- raw-store-u64 (addr-at base b-off-cgain) startup-cwnd-gain
                       ()
                     False ->
-                      case eq-u8 mode bbr-mode-probe-bw-up of
+                      case eq-u8 mode mode-probe-bw-up of
                         True -> do
-                          _ <- raw-store-u64 (addr-at base b-off-pgain) bbr-probe-up-gain
-                          _ <- raw-store-u64 (addr-at base b-off-cgain) bbr-startup-cwnd-gain
+                          _ <- raw-store-u64 (addr-at base b-off-pgain) probe-up-gain
+                          _ <- raw-store-u64 (addr-at base b-off-cgain) startup-cwnd-gain
                           ()
                         False -> do
                           -- ProbeRTT: save prior_cwnd and cap cwnd to 4 * MSS while pacing at 1.0x
@@ -561,7 +561,7 @@ set-mode-gains base mode now-ns = do
                           _ <- raw-store-u64 (addr-at base b-off-prior-cwnd) (max-u64 cur-c old-p)
                           _ <- raw-store-u64 (addr-at base b-off-prtt-done) 0
                           _ <- raw-store-u8 (addr-at base b-off-prtt-rdone) 0
-                          _ <- raw-store-u64 (addr-at base b-off-pgain) bbr-gain-unit
+                          _ <- raw-store-u64 (addr-at base b-off-pgain) gain-unit
                           _ <- raw-store-u64 (addr-at base b-off-cgain) 128
                           ()
 
@@ -586,25 +586,25 @@ bbr-recompute-outputs base acked-bytes bytes-in-flight = do
   -- Update pacing rate: apply 1% pacing margin in CRUISE so queue stays near 0
   _ <- case gt-u64 bw 0 of
     True ->
-      let raw-rate = mul-div-u64 bw pgain bbr-gain-unit in
-      let adj-rate = if eq-u8 mode bbr-mode-probe-bw-cruise then mul-div-u64 raw-rate 99 100 else raw-rate in
+      let raw-rate = mul-div-u64 bw pgain gain-unit in
+      let adj-rate = if eq-u8 mode mode-probe-bw-cruise then mul-div-u64 raw-rate 99 100 else raw-rate in
       raw-store-u64 (addr-at base b-off-pacing) (max-u64 adj-rate (saturating-mul-u64 mss 10))
     False -> ()
   -- Update cwnd
   cur-cwnd <- raw-load-u64 (addr-at base b-off-cwnd)
-  new-cwnd <- case eq-u8 mode bbr-mode-probe-rtt of
+  new-cwnd <- case eq-u8 mode mode-probe-rtt of
     True -> min-cwnd
     False -> do
       -- Target cwnd = cgain * bdp / 256 + 3 * mss (GSO / ACK aggregation headroom)
       let quanta = saturating-mul-u64 mss 3
-      let target0 = saturating-add-u64 (mul-div-u64 bdp cgain bbr-gain-unit) quanta
+      let target0 = saturating-add-u64 (mul-div-u64 bdp cgain gain-unit) quanta
       -- Apply BBRv2 inflight_hi and inflight_lo upper bounds when active
       inf-hi <- raw-load-u64 (addr-at base b-off-inf-hi)
       inf-lo <- raw-load-u64 (addr-at base b-off-inf-lo)
       -- Leave 15% headroom below inflight_hi during CRUISE/DOWN (not during UP)
-      let eff-hi = if eq-u64 inf-hi u64-unset then u64-unset else if eq-u8 mode bbr-mode-probe-bw-up then inf-hi else max-u64 bdp (mul-div-u64 inf-hi 85 100)
+      let eff-hi = if eq-u64 inf-hi u64-unset then u64-unset else if eq-u8 mode mode-probe-bw-up then inf-hi else max-u64 bdp (mul-div-u64 inf-hi 85 100)
       let bounded = min-u64 target0 (min-u64 eff-hi inf-lo)
-      let c1 = if eq-u8 mode bbr-mode-startup then max-u64 (saturating-add-u64 cur-cwnd acked-bytes) bounded else if gt-u64 cur-cwnd bounded then max-u64 bounded (min-u64 cur-cwnd (saturating-add-u64 bytes-in-flight mss)) else min-u64 (saturating-add-u64 cur-cwnd acked-bytes) bounded
+      let c1 = if eq-u8 mode mode-startup then max-u64 (saturating-add-u64 cur-cwnd acked-bytes) bounded else if gt-u64 cur-cwnd bounded then max-u64 bounded (min-u64 cur-cwnd (saturating-add-u64 bytes-in-flight mss)) else min-u64 (saturating-add-u64 cur-cwnd acked-bytes) bounded
       max-u64 c1 min-cwnd
   _ <- raw-store-u64 (addr-at base b-off-cwnd) new-cwnd
   ()
@@ -631,17 +631,17 @@ bbr-apply-beta-backoff base bytes-in-flight now-ns = do
   let new-inf-lo = max-u64 min-cwnd (max-u64 inf-latest (mul-div-u64 base-inf 7 10))
   _ <- raw-store-u64 (addr-at base b-off-inf-lo) new-inf-lo
   mode <- raw-load-u8 (addr-at base b-off-mode)
-  case eq-u8 mode bbr-mode-probe-bw-up of
+  case eq-u8 mode mode-probe-bw-up of
     True -> do
       _ <- raw-store-u64 (addr-at base b-off-inf-hi) (max-u64 bdp (max-u64 bytes-in-flight min-cwnd))
-      set-mode-gains base bbr-mode-probe-bw-down now-ns
+      set-mode-gains base mode-probe-bw-down now-ns
     False -> ()
 
 -- | Handle ECN CE congestion signal (`ecn-ce-bytes` marked in flight) per
 -- BBRv2 beta = 0.7 backoff.
 #[no-alloc]
-bbr-on-ecn: BbrState -> U64 -> U64 -> U64 -> [MVar] Unit
-bbr-on-ecn st ecn-ce-bytes bytes-in-flight now-ns =
+on-ecn: State -> U64 -> U64 -> U64 -> [MVar] Unit
+on-ecn st ecn-ce-bytes bytes-in-flight now-ns =
   if eq-u64 ecn-ce-bytes 0 then ()
   else do
     let base = st.bbr-base
@@ -653,8 +653,8 @@ bbr-on-ecn st ecn-ce-bytes bytes-in-flight now-ns =
 -- | Handle RFC 9002 persistent congestion by collapsing cwnd to `4 * MSS`
 -- and restarting bandwidth discovery cleanly.
 #[no-alloc]
-bbr-on-persistent-congestion-raw: U64 -> U64 -> [MVar] Unit
-bbr-on-persistent-congestion-raw base now-ns = do
+on-persistent-congestion-raw: U64 -> U64 -> [MVar] Unit
+on-persistent-congestion-raw base now-ns = do
   mss-u32 <- raw-load-u32 (addr-at base b-off-mss)
   let mss = u32-to-u64 mss-u32
   let min-cwnd = saturating-mul-u64 mss 4
@@ -664,17 +664,17 @@ bbr-on-persistent-congestion-raw base now-ns = do
   _ <- raw-store-u8 (addr-at base b-off-filled) 0
   _ <- raw-store-u32 (addr-at base b-off-full-bw-cnt) 0
   _ <- raw-store-u64 (addr-at base b-off-full-bw) 0
-  set-mode-gains base bbr-mode-startup now-ns
+  set-mode-gains base mode-startup now-ns
 
 #[inline(always)]
 #[no-alloc]
-bbr-on-persistent-congestion: BbrState -> U64 -> [MVar] Unit
-bbr-on-persistent-congestion st now-ns = bbr-on-persistent-congestion-raw st.bbr-base now-ns
+on-persistent-congestion: State -> U64 -> [MVar] Unit
+on-persistent-congestion st now-ns = on-persistent-congestion-raw st.bbr-base now-ns
 
 -- | Main BBRv2 ACK + Loss feedback entry point (`#[no-alloc]`, raw DMA base).
 #[no-alloc]
-bbr-on-ack-raw: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U8 -> U64 -> [MVar] Unit
-bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes delivered-ns prior-delivered-bytes prior-delivered-ns latest-rtt-ns is-app-limited now-ns = do
+on-ack-raw: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U8 -> U64 -> [MVar] Unit
+on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes delivered-ns prior-delivered-bytes prior-delivered-ns latest-rtt-ns is-app-limited now-ns = do
   mss-u32 <- raw-load-u32 (addr-at base b-off-mss)
   let mss = u32-to-u64 mss-u32
   let min-cwnd = saturating-mul-u64 mss 4
@@ -703,7 +703,7 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
       -- During ProbeBW_CRUISE or ProbeRTT we intentionally pace below max_bw
       -- or cap cwnd to 4*MSS, so hold the windowed peak unless exceeded (the
       -- 10-round filter ages slots during Startup and ProbeBW_UP cycles).
-      let in-cruise-or-prtt = if eq-u8 mode0 bbr-mode-probe-bw-cruise then b-true else eq-u8 mode0 bbr-mode-probe-rtt
+      let in-cruise-or-prtt = if eq-u8 mode0 mode-probe-bw-cruise then b-true else eq-u8 mode0 mode-probe-rtt
       case in-cruise-or-prtt of
         True ->
           case gt-u64 bw-sample cur-max-bw of
@@ -726,7 +726,7 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
   prev-min-rtt <- raw-load-u64 (addr-at base b-off-min-rtt)
   prev-stamp <- raw-load-u64 (addr-at base b-off-min-rtt-stamp)
   has-min <- raw-load-u8 (addr-at base b-off-has-min-rtt)
-  let min-expired = both (ne-u8 has-min 0) (gt-u64 (saturating-sub-u64 now-ns prev-stamp) bbr-min-rtt-filter-ns)
+  let min-expired = both (ne-u8 has-min 0) (gt-u64 (saturating-sub-u64 now-ns prev-stamp) min-rtt-filter-ns)
   _ <- case gt-u64 latest-rtt-ns 0 of
     True ->
       let should-update = if eq-u8 has-min 0 then b-true else if le-u64 latest-rtt-ns prev-min-rtt then b-true else min-expired in
@@ -757,7 +757,7 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
   _ <- case loss-too-high of
     True -> do
       -- In Startup only react when >= 6 loss events occur (bbr_full_loss_cnt).
-      _ <- case eq-u8 mode0 bbr-mode-startup of
+      _ <- case eq-u8 mode0 mode-startup of
         True ->
           case startup-exit-loss of
             True -> bbr-apply-beta-backoff base bytes-in-flight now-ns
@@ -781,19 +781,19 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
   bdp <- case both (gt-u64 max-bw 0) (ne-u8 has-min2 0) of
     True -> max-u64 (mul-div-u64 (effective-bw base) (raw-load-u64 (addr-at base b-off-min-rtt)) ns-per-sec-u64) min-cwnd
     False -> bdp0
-  _ <- case both (ne-u8 mode bbr-mode-probe-rtt) min-expired of
+  _ <- case both (ne-u8 mode mode-probe-rtt) min-expired of
     True ->
       -- Trigger ProbeRTT if min_rtt has not been refreshed in > 10 seconds
-      set-mode-gains base bbr-mode-probe-rtt now-ns
+      set-mode-gains base mode-probe-rtt now-ns
     False ->
-      case eq-u8 mode bbr-mode-startup of
+      case eq-u8 mode mode-startup of
         True ->
           -- Check Startup full-bandwidth plateau (3 rounds without 25% growth)
           -- OR excessive loss (>2% with >= 6 loss events in round)
           case startup-exit-loss of
             True -> do
               _ <- raw-store-u8 (addr-at base b-off-filled) 1
-              set-mode-gains base bbr-mode-drain now-ns
+              set-mode-gains base mode-drain now-ns
             False ->
               case both round-start (eq-u8 is-app-limited 0) of
                 True -> do
@@ -810,40 +810,40 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
                       case ge-u32 cnt 3 of
                         True -> do
                           _ <- raw-store-u8 (addr-at base b-off-filled) 1
-                          set-mode-gains base bbr-mode-drain now-ns
+                          set-mode-gains base mode-drain now-ns
                         False -> ()
                 False -> ()
         False ->
-          case eq-u8 mode bbr-mode-drain of
+          case eq-u8 mode mode-drain of
             True ->
               case le-u64 bytes-in-flight bdp of
-                True -> set-mode-gains base bbr-mode-probe-bw-cruise now-ns
+                True -> set-mode-gains base mode-probe-bw-cruise now-ns
                 False -> ()
             False ->
-              case eq-u8 mode bbr-mode-probe-bw-down of
+              case eq-u8 mode mode-probe-bw-down of
                 True -> do
                   cyc-rnd <- raw-load-u64 (addr-at base b-off-cycle-round)
                   let rounds-in = saturating-sub-u64 cur-round cyc-rnd
                   let should-cruise = if le-u64 bytes-in-flight bdp then b-true else ge-u64 rounds-in 1
                   case should-cruise of
-                    True -> set-mode-gains base bbr-mode-probe-bw-cruise now-ns
+                    True -> set-mode-gains base mode-probe-bw-cruise now-ns
                     False -> ()
                 False ->
-                  case eq-u8 mode bbr-mode-probe-bw-cruise of
+                  case eq-u8 mode mode-probe-bw-cruise of
                     True -> do
                       cyc-stamp <- raw-load-u64 (addr-at base b-off-cycle-stamp)
                       case ge-u64 (saturating-sub-u64 now-ns cyc-stamp) bbr-cruise-wait-ns of
-                        True -> set-mode-gains base bbr-mode-probe-bw-refill now-ns
+                        True -> set-mode-gains base mode-probe-bw-refill now-ns
                         False -> ()
                     False ->
-                      case eq-u8 mode bbr-mode-probe-bw-refill of
+                      case eq-u8 mode mode-probe-bw-refill of
                         True -> do
                           cyc-rnd <- raw-load-u64 (addr-at base b-off-cycle-round)
                           case ge-u64 (saturating-sub-u64 cur-round cyc-rnd) 1 of
-                            True -> set-mode-gains base bbr-mode-probe-bw-up now-ns
+                            True -> set-mode-gains base mode-probe-bw-up now-ns
                             False -> ()
                         False ->
-                          case eq-u8 mode bbr-mode-probe-bw-up of
+                          case eq-u8 mode mode-probe-bw-up of
                             True -> do
                               -- Raise inflight_hi smoothly when probing up without excess loss
                               inf-hi <- raw-load-u64 (addr-at base b-off-inf-hi)
@@ -860,12 +860,12 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
                                 False -> ()
                               cyc-rnd <- raw-load-u64 (addr-at base b-off-cycle-round)
                               let rounds-in = saturating-sub-u64 cur-round cyc-rnd
-                              let target-up = mul-div-u64 bdp bbr-probe-up-gain bbr-gain-unit
+                              let target-up = mul-div-u64 bdp probe-up-gain gain-unit
                               case both (ge-u64 rounds-in 1) (ge-u64 bytes-in-flight target-up) of
-                                True -> set-mode-gains base bbr-mode-probe-bw-down now-ns
+                                True -> set-mode-gains base mode-probe-bw-down now-ns
                                 False ->
                                   case ge-u64 rounds-in 2 of
-                                    True -> set-mode-gains base bbr-mode-probe-bw-down now-ns
+                                    True -> set-mode-gains base mode-probe-bw-down now-ns
                                     False -> ()
                             False -> do
                               -- ProbeRTT: wait until bytes_in_flight <= 4 * MSS, then dwell >= 200ms and >= 1 round
@@ -874,7 +874,7 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
                                 True ->
                                   case le-u64 bytes-in-flight min-cwnd of
                                     True -> do
-                                      _ <- raw-store-u64 (addr-at base b-off-prtt-done) (saturating-add-u64 now-ns bbr-probe-rtt-duration-ns)
+                                      _ <- raw-store-u64 (addr-at base b-off-prtt-done) (saturating-add-u64 now-ns probe-rtt-duration-ns)
                                       raw-store-u8 (addr-at base b-off-prtt-rdone) 0
                                     False -> ()
                                 False -> do
@@ -895,8 +895,8 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
                                         False -> ()
                                       filled <- raw-load-u8 (addr-at base b-off-filled)
                                       case ne-u8 filled 0 of
-                                        True -> set-mode-gains base bbr-mode-probe-bw-cruise now-ns
-                                        False -> set-mode-gains base bbr-mode-startup now-ns
+                                        True -> set-mode-gains base mode-probe-bw-cruise now-ns
+                                        False -> set-mode-gains base mode-startup now-ns
                                     False -> ()
   -- 6. Recompute BDP, pacing rate, and cwnd
   bbr-recompute-outputs base acked-bytes bytes-in-flight
@@ -904,9 +904,9 @@ bbr-on-ack-raw base acked-bytes lost-bytes bytes-in-flight delivered-bytes deliv
 -- | Main BBRv2 ACK + Loss feedback entry point (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-bbr-on-ack: BbrState -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U8 -> U64 -> [MVar] Unit
-bbr-on-ack st acked-bytes lost-bytes bytes-in-flight delivered-bytes delivered-ns prior-delivered-bytes prior-delivered-ns latest-rtt-ns is-app-limited now-ns =
-  bbr-on-ack-raw st.bbr-base acked-bytes lost-bytes bytes-in-flight delivered-bytes delivered-ns prior-delivered-bytes prior-delivered-ns latest-rtt-ns is-app-limited now-ns
+on-ack: State -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U8 -> U64 -> [MVar] Unit
+on-ack st acked-bytes lost-bytes bytes-in-flight delivered-bytes delivered-ns prior-delivered-bytes prior-delivered-ns latest-rtt-ns is-app-limited now-ns =
+  on-ack-raw st.bbr-base acked-bytes lost-bytes bytes-in-flight delivered-bytes delivered-ns prior-delivered-bytes prior-delivered-ns latest-rtt-ns is-app-limited now-ns
 
 -- =========================================================================
 -- 5. CUBIC (RFC 9438 + RFC 9406 HyStart++) Congestion Controller (#[no-alloc])

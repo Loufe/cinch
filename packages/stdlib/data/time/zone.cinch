@@ -59,37 +59,40 @@
 --     different names are neither clearly equal nor clearly distinct;
 --     `Data.Time.Zoned` compares names and says so.
 
+import data/time/offset as offset
+import data/time/zone/posix as posix
+import data/bool as bool
 import algebra/arithmetic
 import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
-import data/time/timestamp
+import data/time/timestamp hiding (min, max, checked-sub, saturating-sub, cmp)
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
-import data/time/offset
+import data/time/offset hiding (utc, negate, min, max, cmp)
 import data/time/zone/types
-import data/time/zone/posix
+import data/time/zone/posix hiding (offset-at, info-at, to-ambiguous, next-transition, previous-transition, info-at-unix-seconds, next-transition-unix-seconds, previous-transition-unix-seconds)
 
 export module data/time/zone/types
-export TimeZone
-export zone-utc, zone-fixed, zone-fixed-named, zone-posix
-export ZoneTableError, ZoneNoTypes, ZoneLengthMismatch
-export ZoneUnsortedTransitions, ZoneTypeIndexOutOfRange
-export zone-from-table
-export zone-name, zone-fixed-offset, zone-transition-count
-export zone-offset-at, zone-info-at, zone-to-datetime
-export zone-to-ambiguous, zone-to-timestamp
-export zone-to-timestamp-compatible, zone-to-timestamp-earlier
-export zone-to-timestamp-later, zone-to-timestamp-reject
-export zone-next-transition, zone-previous-transition
-export zone-info-at-unix-seconds, zone-next-transition-unix-seconds
-export zone-previous-transition-unix-seconds
+export Zone
+export utc, fixed, fixed-named, posix
+export TableError, NoTypes, LengthMismatch
+export UnsortedTransitions, TypeIndexOutOfRange
+export from-table
+export name, fixed-offset, transition-count
+export offset-at, info-at, to-datetime
+export to-ambiguous, to-timestamp
+export to-timestamp-compatible, to-timestamp-earlier
+export to-timestamp-later, to-timestamp-reject
+export next-transition, previous-transition
+export info-at-unix-seconds, next-transition-unix-seconds
+export previous-transition-unix-seconds
 
 
 -- The array entry points, bound here (see REPRESENTATION): the
@@ -102,68 +105,68 @@ foreign import ccall "cinch.runtime.arrayGet" array-get: forall a. Array a -> Na
 
 -- A zone (header). The constructors are not exported: a table zone
 -- is only made by `zone-from-table`, which checks it.
-data TimeZone
+data Zone
   -- Name and the one `OffsetInfo`.
-  | ZoneFixed: String -> OffsetInfo -> TimeZone
+  | ZoneFixed: String -> OffsetInfo -> Zone
   -- Name, transition count, transition instants (Unix seconds,
   -- strictly ascending), each transition's type index, the local
   -- time types, type 0, and the rule after the last transition.
-  | ZoneTable: String -> I64 -> Array I64 -> Array U8 -> Array OffsetInfo -> OffsetInfo -> Option PosixRule -> TimeZone
+  | ZoneTable: String -> I64 -> Array I64 -> Array U8 -> Array OffsetInfo -> OffsetInfo -> Option PosixRule -> Zone
   -- Name and rule.
-  | ZoneRule: String -> PosixRule -> TimeZone
+  | ZoneRule: String -> PosixRule -> Zone
 
 -- Why `zone-from-table` refused a table.
-data ZoneTableError
+data TableError
   -- There is no local time type.
-  | ZoneNoTypes: ZoneTableError
+  | NoTypes: TableError
   -- The instants and the type indices differ in number.
-  | ZoneLengthMismatch: ZoneTableError
+  | LengthMismatch: TableError
   -- The instants are not strictly ascending.
-  | ZoneUnsortedTransitions: ZoneTableError
+  | UnsortedTransitions: TableError
   -- A type index is not below the number of types (or above 255).
-  | ZoneTypeIndexOutOfRange: ZoneTableError
+  | TypeIndexOutOfRange: TableError
 
 -- -----------------------------------------------------------------
 -- Construction.
 -- -----------------------------------------------------------------
 
 -- UTC: offset zero, named and abbreviated "UTC".
-zone-utc: TimeZone
-zone-utc = ZoneFixed "UTC" (offset-info offset-utc False "UTC")
+utc: Zone
+utc = ZoneFixed "UTC" (offset-info offset/utc False "UTC")
 
 -- A fixed offset. Its name and abbreviation are the offset as
 -- `+hh:mm` (`+hh:mm:ss` when the seconds are not zero); offset zero
 -- is `zone-utc`.
-zone-fixed: Offset -> TimeZone
-zone-fixed o =
-  if offset-is-utc o then zone-utc
+fixed: Offset -> Zone
+fixed o =
+  if is-utc o then utc
   else
     let name = offset-label o in
     ZoneFixed name (offset-info o False name)
 
 -- A fixed offset under a name of the caller's choosing (also its
 -- abbreviation).
-zone-fixed-named: String -> Offset -> TimeZone
-zone-fixed-named name o = ZoneFixed name (offset-info o False name)
+fixed-named: String -> Offset -> Zone
+fixed-named name o = ZoneFixed name (offset-info o False name)
 
 -- A zone that follows a POSIX rule for every instant.
-zone-posix: String -> PosixRule -> TimeZone
-zone-posix name r = ZoneRule name r
+posix: String -> PosixRule -> Zone
+posix name r = ZoneRule name r
 
 -- A table zone (the header's law). `instants` are Unix seconds and
 -- must be strictly ascending; `indices` gives each transition's
 -- local time type as an index into `types`, which must not be
 -- empty and whose first element is the type before the first
 -- transition; `tail` is the rule after the last transition.
-zone-from-table: String -> List I64 -> List I64 -> List OffsetInfo -> Option PosixRule -> Result ZoneTableError TimeZone
-zone-from-table name instants indices types tail = case types of
-  Nil -> Err ZoneNoTypes
+from-table: String -> List I64 -> List I64 -> List OffsetInfo -> Option PosixRule -> Result TableError Zone
+from-table name instants indices types tail = case types of
+  Nil -> Err NoTypes
   Cons first _ ->
     let type-count = count-items types 0 in
     let n = count-items instants 0 in
-    if ne-i64 n (count-items indices 0) then Err ZoneLengthMismatch
-    else if not (ascending instants) then Err ZoneUnsortedTransitions
-    else if not (indices-below type-count indices) then Err ZoneTypeIndexOutOfRange
+    if ne-i64 n (count-items indices 0) then Err LengthMismatch
+    else if bool/not (ascending instants) then Err UnsortedTransitions
+    else if bool/not (indices-below type-count indices) then Err TypeIndexOutOfRange
     else Ok (ZoneTable name n (array-from-i64s instants) (array-from-u8s (index-bytes indices)) (array-from-list types) first tail)
 
 -- A list's length as a machine word (a list cannot hold 2^63
@@ -202,22 +205,22 @@ index-bytes xs = case xs of
 
 -- The zone's name: the IANA name it was looked up under, "UTC", a
 -- fixed offset's label, or whatever its maker called it.
-zone-name: TimeZone -> String
-zone-name z = case z of
+name: Zone -> String
+name z = case z of
   ZoneFixed name _ -> name
   ZoneTable name _ _ _ _ _ _ -> name
   ZoneRule name _ -> name
 
 -- The offset of a fixed-offset zone.
-zone-fixed-offset: TimeZone -> Option Offset
-zone-fixed-offset z = case z of
+fixed-offset: Zone -> Option Offset
+fixed-offset z = case z of
   ZoneFixed _ i -> Some (offset-info-offset i)
   ZoneTable _ _ _ _ _ _ _ -> None
   ZoneRule _ _ -> None
 
 -- How many transitions a table zone lists (0 for the other kinds).
-zone-transition-count: TimeZone -> I64
-zone-transition-count z = case z of
+transition-count: Zone -> I64
+transition-count z = case z of
   ZoneFixed _ _ -> 0
   ZoneTable _ n _ _ _ _ _ -> n
   ZoneRule _ _ -> 0
@@ -231,7 +234,7 @@ zone-transition-count z = case z of
 -- maximum, which sorts after every instant.
 instant-at: Array I64 -> I64 -> I64
 instant-at ts i =
-  if i >= 0 then case array-get ts (nat-from-i64 i) of
+  if i >= 0 then case array-get ts (from-i64 i) of
     Some v -> v
     None -> max-bound-i64
   else max-bound-i64
@@ -253,9 +256,9 @@ count-at-or-before ts t lo hi =
 -- lengths and the indices) and reads as type 0.
 type-of-transition: Array U8 -> Array OffsetInfo -> OffsetInfo -> I64 -> OffsetInfo
 type-of-transition idx types first i =
-  if i >= 0 then case array-get idx (nat-from-i64 i) of
+  if i >= 0 then case array-get idx (from-i64 i) of
     None -> first
-    Some k -> case array-get types (nat-from-i64 (u8-to-i64 k)) of
+    Some k -> case array-get types (from-i64 (u8-to-i64 k)) of
       None -> first
       Some info -> info
   else first
@@ -265,37 +268,37 @@ type-of-transition idx types first i =
 -- -----------------------------------------------------------------
 
 -- What the zone says at Unix second `t` (the header's law).
-zone-info-at-unix-seconds: TimeZone -> I64 -> OffsetInfo
-zone-info-at-unix-seconds z t = case z of
+info-at-unix-seconds: Zone -> I64 -> OffsetInfo
+info-at-unix-seconds z t = case z of
   ZoneFixed _ i -> i
-  ZoneRule _ r -> posix-info-at-unix-seconds r t
+  ZoneRule _ r -> posix/info-at-unix-seconds r t
   ZoneTable _ n ts idx types first tail ->
     let i = count-at-or-before ts t 0 n in
     if eq-i64 i n then case tail of
-      Some r -> posix-info-at-unix-seconds r t
+      Some r -> posix/info-at-unix-seconds r t
       None -> if eq-i64 i 0 then first else type-of-transition idx types first (wrapping-sub-i64 i 1)
     else if eq-i64 i 0 then first
     else type-of-transition idx types first (wrapping-sub-i64 i 1)
 
 -- The first transition strictly after Unix second `t`.
-zone-next-transition-unix-seconds: TimeZone -> I64 -> Option I64
-zone-next-transition-unix-seconds z t = case z of
+next-transition-unix-seconds: Zone -> I64 -> Option I64
+next-transition-unix-seconds z t = case z of
   ZoneFixed _ _ -> None
-  ZoneRule _ r -> posix-next-transition-unix-seconds r t
+  ZoneRule _ r -> posix/next-transition-unix-seconds r t
   ZoneTable _ n ts _ _ _ tail ->
     let i = count-at-or-before ts t 0 n in
     if lt-i64 i n then Some (instant-at ts i)
     else case tail of
       None -> None
-      Some r -> posix-next-transition-unix-seconds r t
+      Some r -> posix/next-transition-unix-seconds r t
 
 -- The last transition strictly before Unix second `t`. Past the
 -- table's end it is the rule's, unless the table's last transition
 -- is later than that.
-zone-previous-transition-unix-seconds: TimeZone -> I64 -> Option I64
-zone-previous-transition-unix-seconds z t = case z of
+previous-transition-unix-seconds: Zone -> I64 -> Option I64
+previous-transition-unix-seconds z t = case z of
   ZoneFixed _ _ -> None
-  ZoneRule _ r -> posix-previous-transition-unix-seconds r t
+  ZoneRule _ r -> posix/previous-transition-unix-seconds r t
   ZoneTable _ n ts _ _ _ tail ->
     -- Instants strictly before `t` are those at or before `t - 1`
     -- (saturating: nothing is before `I64`'s minimum).
@@ -303,7 +306,7 @@ zone-previous-transition-unix-seconds z t = case z of
     if lt-i64 j n then (if eq-i64 j 0 then None else Some (instant-at ts (wrapping-sub-i64 j 1)))
     else case tail of
       None -> if eq-i64 j 0 then None else Some (instant-at ts (wrapping-sub-i64 j 1))
-      Some r -> case posix-previous-transition-unix-seconds r t of
+      Some r -> case posix/previous-transition-unix-seconds r t of
         None -> if eq-i64 j 0 then None else Some (instant-at ts (wrapping-sub-i64 j 1))
         Some p ->
           if eq-i64 j 0 then Some p
@@ -319,50 +322,50 @@ zero-i64 = 0
 -- -----------------------------------------------------------------
 
 -- Offset, daylight flag and abbreviation in force at an instant.
-zone-info-at: TimeZone -> Timestamp -> OffsetInfo
-zone-info-at z t = zone-info-at-unix-seconds z (timestamp-to-unix-seconds t)
+info-at: Zone -> Timestamp -> OffsetInfo
+info-at z t = info-at-unix-seconds z (to-unix-seconds t)
 
-zone-offset-at: TimeZone -> Timestamp -> Offset
-zone-offset-at z t = offset-info-offset (zone-info-at z t)
+offset-at: Zone -> Timestamp -> Offset
+offset-at z t = offset-info-offset (info-at z t)
 
 -- The civil reading of an instant in the zone.
-zone-to-datetime: TimeZone -> Timestamp -> DateTime
-zone-to-datetime z t = offset-timestamp-to-datetime (zone-offset-at z t) t
+to-datetime: Zone -> Timestamp -> DateTime
+to-datetime z t = timestamp-to-datetime (offset-at z t) t
 
 -- -----------------------------------------------------------------
 -- Civil to instant.
 -- -----------------------------------------------------------------
 
-offset-at-seconds: TimeZone -> I64 -> Offset
-offset-at-seconds z t = offset-info-offset (zone-info-at-unix-seconds z t)
+offset-at-seconds: Zone -> I64 -> Offset
+offset-at-seconds z t = offset-info-offset (info-at-unix-seconds z t)
 
 -- The offsets a civil reading can have in the zone (T4).
-zone-to-ambiguous: TimeZone -> DateTime -> Ambiguous
-zone-to-ambiguous z x = case z of
+to-ambiguous: Zone -> DateTime -> Ambiguous
+to-ambiguous z x = case z of
   ZoneFixed _ i -> Unambiguous (offset-info-offset i)
-  ZoneTable _ _ _ _ _ _ _ -> ambiguous-from-lookups (offset-at-seconds z) (zone-next-transition-unix-seconds z) x
-  ZoneRule _ _ -> ambiguous-from-lookups (offset-at-seconds z) (zone-next-transition-unix-seconds z) x
+  ZoneTable _ _ _ _ _ _ _ -> ambiguous-from-lookups (offset-at-seconds z) (next-transition-unix-seconds z) x
+  ZoneRule _ _ -> ambiguous-from-lookups (offset-at-seconds z) (next-transition-unix-seconds z) x
 
 -- The instant of a civil reading, by the given strategy
 -- (`Data.Time.Zone.Types`' table).
-zone-to-timestamp: Disambiguation -> TimeZone -> DateTime -> Result AmbiguityError Timestamp
-zone-to-timestamp s z x = ambiguous-resolve s x (zone-to-ambiguous z x)
+to-timestamp: Disambiguation -> Zone -> DateTime -> Result AmbiguityError Timestamp
+to-timestamp s z x = ambiguous-resolve s x (to-ambiguous z x)
 
 -- In a gap the later instant, in a fold the earlier one.
-zone-to-timestamp-compatible: TimeZone -> DateTime -> Result AmbiguityError Timestamp
-zone-to-timestamp-compatible z x = zone-to-timestamp Compatible z x
+to-timestamp-compatible: Zone -> DateTime -> Result AmbiguityError Timestamp
+to-timestamp-compatible z x = to-timestamp Compatible z x
 
 -- The earlier instant in a gap and in a fold.
-zone-to-timestamp-earlier: TimeZone -> DateTime -> Result AmbiguityError Timestamp
-zone-to-timestamp-earlier z x = zone-to-timestamp Earlier z x
+to-timestamp-earlier: Zone -> DateTime -> Result AmbiguityError Timestamp
+to-timestamp-earlier z x = to-timestamp Earlier z x
 
 -- The later instant in a gap and in a fold.
-zone-to-timestamp-later: TimeZone -> DateTime -> Result AmbiguityError Timestamp
-zone-to-timestamp-later z x = zone-to-timestamp Later z x
+to-timestamp-later: Zone -> DateTime -> Result AmbiguityError Timestamp
+to-timestamp-later z x = to-timestamp Later z x
 
 -- Refuses a gap and a fold.
-zone-to-timestamp-reject: TimeZone -> DateTime -> Result AmbiguityError Timestamp
-zone-to-timestamp-reject z x = zone-to-timestamp Reject z x
+to-timestamp-reject: Zone -> DateTime -> Result AmbiguityError Timestamp
+to-timestamp-reject z x = to-timestamp Reject z x
 
 -- -----------------------------------------------------------------
 -- Transitions.
@@ -371,22 +374,22 @@ zone-to-timestamp-reject z x = zone-to-timestamp Reject z x
 -- The first transition strictly after `t`; `None` when there is
 -- none (a fixed zone, a table without a rule past its end) or it is
 -- outside the timestamp range.
-zone-next-transition: TimeZone -> Timestamp -> Option Timestamp
-zone-next-transition z t = case zone-next-transition-unix-seconds z (timestamp-to-unix-seconds t) of
+next-transition: Zone -> Timestamp -> Option Timestamp
+next-transition z t = case next-transition-unix-seconds z (to-unix-seconds t) of
   None -> None
-  Some s -> timestamp-from-unix-seconds s
+  Some s -> from-unix-seconds s
 
 -- The last transition strictly before `t`. A transition at `t`'s
 -- own whole second is before `t` exactly when `t` has a fractional
 -- part. The seconds are within +-3.8e11, so the increment cannot
 -- wrap.
-zone-previous-transition: TimeZone -> Timestamp -> Option Timestamp
-zone-previous-transition z t =
-  let s = timestamp-to-unix-seconds t in
-  let bound = if gt-i64 (timestamp-subsec-nanos t) 0 then wrapping-add-i64 s 1 else s in
-  case zone-previous-transition-unix-seconds z bound of
+previous-transition: Zone -> Timestamp -> Option Timestamp
+previous-transition z t =
+  let s = to-unix-seconds t in
+  let bound = if gt-i64 (subsec-nanos t) 0 then wrapping-add-i64 s 1 else s in
+  case previous-transition-unix-seconds z bound of
     None -> None
-    Some p -> timestamp-from-unix-seconds p
+    Some p -> from-unix-seconds p
 
 -- -----------------------------------------------------------------
 -- Private plumbing.
@@ -403,7 +406,7 @@ half a = case checked-div-i64 a 2 of
 digit: I64 -> InRange 0 255 Nat
 digit v =
   let c = wrapping-add-i64 v 48 in
-  if c < 48 then 48 else if c > 57 then 57 else nat-from-i64 c
+  if c < 48 then 48 else if c > 57 then 57 else from-i64 c
 
 tens: I64 -> I64
 tens v = case checked-div-i64 v 10 of
@@ -419,38 +422,38 @@ ones v = case checked-rem-i64 v 10 of
 -- `string-from-bytes` is unreachable and reads as the empty name.
 offset-label: Offset -> String
 offset-label o =
-  let h = offset-hours o in
-  let m = offset-minutes o in
-  let s = offset-seconds o in
+  let h = hours o in
+  let m = minutes o in
+  let s = seconds o in
   let out = if eq-i64 s 0 then label-hm o h m else label-hms o h m s in
-  case string-from-bytes out of
+  case from-bytes out of
     Some str -> str
     None -> ""
 
 sign-byte: Offset -> InRange 0 255 Nat
-sign-byte o = if offset-is-negative o then 45 else 43
+sign-byte o = if is-negative o then 45 else 43
 
 label-hm: Offset -> I64 -> I64 -> Bytes
 label-hm o h m =
-  let out = bytes-new 6 in
-  let u0 = bytes-set out 0 (sign-byte o) in
-  let u1 = bytes-set out 1 (digit (tens h)) in
-  let u2 = bytes-set out 2 (digit (ones h)) in
-  let u3 = bytes-set out 3 58 in
-  let u4 = bytes-set out 4 (digit (tens m)) in
-  let u5 = bytes-set out 5 (digit (ones m)) in
+  let out = new 6 in
+  let u0 = set out 0 (sign-byte o) in
+  let u1 = set out 1 (digit (tens h)) in
+  let u2 = set out 2 (digit (ones h)) in
+  let u3 = set out 3 58 in
+  let u4 = set out 4 (digit (tens m)) in
+  let u5 = set out 5 (digit (ones m)) in
   out
 
 label-hms: Offset -> I64 -> I64 -> I64 -> Bytes
 label-hms o h m s =
-  let out = bytes-new 9 in
-  let u0 = bytes-set out 0 (sign-byte o) in
-  let u1 = bytes-set out 1 (digit (tens h)) in
-  let u2 = bytes-set out 2 (digit (ones h)) in
-  let u3 = bytes-set out 3 58 in
-  let u4 = bytes-set out 4 (digit (tens m)) in
-  let u5 = bytes-set out 5 (digit (ones m)) in
-  let u6 = bytes-set out 6 58 in
-  let u7 = bytes-set out 7 (digit (tens s)) in
-  let u8 = bytes-set out 8 (digit (ones s)) in
+  let out = new 9 in
+  let u0 = set out 0 (sign-byte o) in
+  let u1 = set out 1 (digit (tens h)) in
+  let u2 = set out 2 (digit (ones h)) in
+  let u3 = set out 3 58 in
+  let u4 = set out 4 (digit (tens m)) in
+  let u5 = set out 5 (digit (ones m)) in
+  let u6 = set out 6 58 in
+  let u7 = set out 7 (digit (tens s)) in
+  let u8 = set out 8 (digit (ones s)) in
   out

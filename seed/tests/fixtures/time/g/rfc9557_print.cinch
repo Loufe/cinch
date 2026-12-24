@@ -5,44 +5,51 @@
 -- fraction and the fixed precision; `zoned-to-rfc3339` (the same text
 -- without the annotation); both ends of the timestamp range; the
 -- zone-name grammar the printer consults.
+import data/time/offset as offset
+import data/time/zone as time-zone
+import data/time/timestamp as timestamp
+import text/time/scan as scan
+import data/bool as bool
 import data/machine
 import data/option
-import data/result
+import data/result hiding (from, map)
 import data/string
-import data/bytes
+import data/bytes hiding (from-list, compare, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, len, new)
 import relation/eq
 import relation/ord
-import data/time/timestamp
-import data/time/offset
-import data/time/zone
-import data/time/zoned
+import data/time/timestamp (Timestamp, epoch, from-unix-seconds, from-unix-seconds-and-nanos)
+import data/time/offset (Offset, from-seconds)
+import data/time/zone (Zone, fixed, fixed-named)
+import data/time/zoned (Zoned, from-timestamp)
 import effect/time/zone
-import text/time/scan
-import text/time/rfc9557
+import text/time/scan (string-of-bytes)
+import text/time/rfc9557 (
+  zoned-to-string, zoned-to-string-precision, zoned-to-rfc3339, zoned-to-rfc3339-precision,
+  rfc9557-zoned-bytes, valid-zone-name)
 
 db: TzDb
 db = tzdb-at "tests/fixtures/time/c/tzif"
 
 ts: I64 -> Timestamp
-ts s = case timestamp-from-unix-seconds s of
-  None -> timestamp-epoch
+ts s = case from-unix-seconds s of
+  None -> epoch
   Some t -> t
 
 tn: I64 -> I64 -> Timestamp
-tn s n = case timestamp-from-unix-seconds-and-nanos s n of
-  None -> timestamp-epoch
+tn s n = case from-unix-seconds-and-nanos s n of
+  None -> epoch
   Some t -> t
 
 off: I64 -> Offset
-off s = case offset-from-seconds s of
-  None -> offset-utc
+off s = case from-seconds s of
+  None -> offset/utc
   Some o -> o
 
-at: TimeZone -> I64 -> Zoned
-at z s = zoned-from-timestamp z (ts s)
+at: Zone -> I64 -> Zoned
+at z s = from-timestamp z (ts s)
 
 -- 1: zones with IANA names.
-check-named: TimeZone -> TimeZone -> TimeZone -> Int
+check-named: Zone -> Zone -> Zone -> Int
 check-named syd ny kol =
   if zoned-to-string (at syd 1793385000) == "2026-10-31T05:30:00+11:00[Australia/Sydney]"
      && zoned-to-string (at ny 1720897799) == "2024-07-13T15:09:59-04:00[America/New_York]"
@@ -57,28 +64,28 @@ check-named syd ny kol =
 
 -- 2: UTC and fixed offsets. A fixed zone prints its offset unless
 -- its name is a zone name of the grammar.
-check-fixed: TimeZone -> Int
+check-fixed: Zone -> Int
 check-fixed utc-file =
-  if zoned-to-string (at zone-utc 0) == "1970-01-01T00:00:00+00:00[UTC]"
+  if zoned-to-string (at time-zone/utc 0) == "1970-01-01T00:00:00+00:00[UTC]"
      && zoned-to-string (at utc-file 0) == "1970-01-01T00:00:00+00:00[UTC]"
-     && zoned-to-string (at (zone-fixed (off 19800)) 0) == "1970-01-01T05:30:00+05:30[+05:30]"
-     && zoned-to-string (at (zone-fixed (off (-12600))) 0) == "1969-12-31T20:30:00-03:30[-03:30]"
-     && zoned-to-string (at (zone-fixed (off 0)) 0) == "1970-01-01T00:00:00+00:00[UTC]"
-     && zoned-to-string (at (zone-fixed max-offset) 0) == "1970-01-02T01:59:59+25:59:59[+25:59:59]"
-     && zoned-to-string (at (zone-fixed min-offset) 0) == "1969-12-30T22:00:01-25:59:59[-25:59:59]"
-     && zoned-to-string (at (zone-fixed (off 19815)) 0) == "1970-01-01T05:30:15+05:30:15[+05:30:15]"
-     && zoned-to-string (at (zone-fixed-named "EST" (off (-18000))) 0) == "1969-12-31T19:00:00-05:00[EST]"
-     && zoned-to-string (at (zone-fixed-named "Etc/GMT+5" (off (-18000))) 0) == "1969-12-31T19:00:00-05:00[Etc/GMT+5]"
-     && zoned-to-string (at (zone-fixed-named "my zone" (off (-18000))) 0) == "1969-12-31T19:00:00-05:00[-05:00]"
-     && zoned-to-string (at (zone-fixed-named "" (off 3600)) 0) == "1970-01-01T01:00:00+01:00[+01:00]"
+     && zoned-to-string (at (fixed (off 19800)) 0) == "1970-01-01T05:30:00+05:30[+05:30]"
+     && zoned-to-string (at (fixed (off (-12600))) 0) == "1969-12-31T20:30:00-03:30[-03:30]"
+     && zoned-to-string (at (fixed (off 0)) 0) == "1970-01-01T00:00:00+00:00[UTC]"
+     && zoned-to-string (at (fixed offset/max) 0) == "1970-01-02T01:59:59+25:59:59[+25:59:59]"
+     && zoned-to-string (at (fixed offset/min) 0) == "1969-12-30T22:00:01-25:59:59[-25:59:59]"
+     && zoned-to-string (at (fixed (off 19815)) 0) == "1970-01-01T05:30:15+05:30:15[+05:30:15]"
+     && zoned-to-string (at (fixed-named "EST" (off (-18000))) 0) == "1969-12-31T19:00:00-05:00[EST]"
+     && zoned-to-string (at (fixed-named "Etc/GMT+5" (off (-18000))) 0) == "1969-12-31T19:00:00-05:00[Etc/GMT+5]"
+     && zoned-to-string (at (fixed-named "my zone" (off (-18000))) 0) == "1969-12-31T19:00:00-05:00[-05:00]"
+     && zoned-to-string (at (fixed-named "" (off 3600)) 0) == "1970-01-01T01:00:00+01:00[+01:00]"
     then 0 else 2
 
 -- 4: the fraction: shortest exact, and fixed precision (truncating).
-check-fraction: TimeZone -> Int
+check-fraction: Zone -> Int
 check-fraction syd =
-  let half = zoned-from-timestamp syd (tn 1793385000 500000000) in
-  let nine = zoned-from-timestamp syd (tn 1793385000 123456789) in
-  let micro = zoned-from-timestamp syd (tn 1793385000 1000) in
+  let half = from-timestamp syd (tn 1793385000 500000000) in
+  let nine = from-timestamp syd (tn 1793385000 123456789) in
+  let micro = from-timestamp syd (tn 1793385000 1000) in
   if zoned-to-string half == "2026-10-31T05:30:00.5+11:00[Australia/Sydney]"
      && zoned-to-string nine == "2026-10-31T05:30:00.123456789+11:00[Australia/Sydney]"
      && zoned-to-string micro == "2026-10-31T05:30:00.000001+11:00[Australia/Sydney]"
@@ -86,64 +93,64 @@ check-fraction syd =
      && zoned-to-string-precision 3 nine == "2026-10-31T05:30:00.123+11:00[Australia/Sydney]"
      && zoned-to-string-precision 9 half == "2026-10-31T05:30:00.500000000+11:00[Australia/Sydney]"
      && zoned-to-string-precision 6 (at syd 1793385000) == "2026-10-31T05:30:00.000000+11:00[Australia/Sydney]"
-     && zoned-to-string-precision 1 (zoned-from-timestamp syd (tn 1793385000 999999999)) == "2026-10-31T05:30:00.9+11:00[Australia/Sydney]"
+     && zoned-to-string-precision 1 (from-timestamp syd (tn 1793385000 999999999)) == "2026-10-31T05:30:00.9+11:00[Australia/Sydney]"
     then 0 else 4
 
 -- 8: RFC 3339, no annotation.
-check-rfc3339: TimeZone -> TimeZone -> TimeZone -> Int
+check-rfc3339: Zone -> Zone -> Zone -> Int
 check-rfc3339 syd ny ams =
   if zoned-to-rfc3339 (at syd 1793385000) == "2026-10-31T05:30:00+11:00"
      && zoned-to-rfc3339 (at ny 1720897799) == "2024-07-13T15:09:59-04:00"
-     && zoned-to-rfc3339 (at zone-utc 1720897799) == "2024-07-13T19:09:59+00:00"
-     && zoned-to-rfc3339 (zoned-from-timestamp ny (tn 1720897799 250000000)) == "2024-07-13T15:09:59.25-04:00"
+     && zoned-to-rfc3339 (at time-zone/utc 1720897799) == "2024-07-13T19:09:59+00:00"
+     && zoned-to-rfc3339 (from-timestamp ny (tn 1720897799 250000000)) == "2024-07-13T15:09:59.25-04:00"
      && zoned-to-rfc3339-precision 3 (at ny 1720897799) == "2024-07-13T15:09:59.000-04:00"
-     && zoned-to-rfc3339-precision 0 (zoned-from-timestamp ny (tn 1720897799 250000000)) == "2024-07-13T15:09:59-04:00"
-     && zoned-to-rfc3339 (at (zone-fixed (off 19800)) 0) == "1970-01-01T05:30:00+05:30"
+     && zoned-to-rfc3339-precision 0 (from-timestamp ny (tn 1720897799 250000000)) == "2024-07-13T15:09:59-04:00"
+     && zoned-to-rfc3339 (at (fixed (off 19800)) 0) == "1970-01-01T05:30:00+05:30"
      && zoned-to-rfc3339 (at ams (-2208945600)) == "1900-01-01T12:19:32+00:19:32"
      && zoned-to-string (at ams (-2208945600)) == "1900-01-01T12:19:32+00:19:32[Europe/Amsterdam]"
      && zoned-to-string (at ams 1782900000) == "2026-07-01T12:00:00+02:00[Europe/Amsterdam]"
     then 0 else 8
 
 -- 16: the ends of the timestamp range, and years outside 0..=9999.
-check-range: TimeZone -> Int
+check-range: Zone -> Int
 check-range ny =
-  if zoned-to-string (zoned-from-timestamp zone-utc min-timestamp) == "-009999-01-02T01:59:59+00:00[UTC]"
-     && zoned-to-string (zoned-from-timestamp zone-utc max-timestamp) == "9999-12-30T22:00:00.999999999+00:00[UTC]"
-     && zoned-to-string (zoned-from-timestamp (zone-fixed max-offset) max-timestamp) == "9999-12-31T23:59:59.999999999+25:59:59[+25:59:59]"
-     && zoned-to-string (zoned-from-timestamp (zone-fixed min-offset) min-timestamp) == "-009999-01-01T00:00:00-25:59:59[-25:59:59]"
-     && zoned-to-rfc3339 (at zone-utc (-62198755200)) == "-000001-01-01T00:00:00+00:00"
-     && zoned-to-rfc3339 (at zone-utc (-62167219200)) == "0000-01-01T00:00:00+00:00"
+  if zoned-to-string (from-timestamp time-zone/utc timestamp/min) == "-009999-01-02T01:59:59+00:00[UTC]"
+     && zoned-to-string (from-timestamp time-zone/utc timestamp/max) == "9999-12-30T22:00:00.999999999+00:00[UTC]"
+     && zoned-to-string (from-timestamp (fixed offset/max) timestamp/max) == "9999-12-31T23:59:59.999999999+25:59:59[+25:59:59]"
+     && zoned-to-string (from-timestamp (fixed offset/min) timestamp/min) == "-009999-01-01T00:00:00-25:59:59[-25:59:59]"
+     && zoned-to-rfc3339 (at time-zone/utc (-62198755200)) == "-000001-01-01T00:00:00+00:00"
+     && zoned-to-rfc3339 (at time-zone/utc (-62167219200)) == "0000-01-01T00:00:00+00:00"
     then 0 else 16
 
 -- 32: the buffer form, and the zone-name grammar.
-check-pieces: TimeZone -> Int
+check-pieces: Zone -> Int
 check-pieces syd =
-  if scan-length (rfc9557-zoned-bytes (at syd 1793385000)) == 43
-     && scan-string-of-bytes (rfc9557-zoned-bytes (at syd 1793385000)) == zoned-to-string (at syd 1793385000)
-     && rfc9557-valid-zone-name "America/New_York" && rfc9557-valid-zone-name "UTC"
-     && rfc9557-valid-zone-name "Etc/GMT+5" && rfc9557-valid-zone-name "Etc/GMT-14"
-     && rfc9557-valid-zone-name "America/Argentina/Buenos_Aires"
-     && rfc9557-valid-zone-name "America/Port-au-Prince"
-     && rfc9557-valid-zone-name "_x/.y" && rfc9557-valid-zone-name "..."
-     && rfc9557-valid-zone-name (string-repeat 255 "a")
-     && not (rfc9557-valid-zone-name "")
-     && not (rfc9557-valid-zone-name "+05:30")
-     && not (rfc9557-valid-zone-name "-05:00")
-     && not (rfc9557-valid-zone-name "America/")
-     && not (rfc9557-valid-zone-name "/America")
-     && not (rfc9557-valid-zone-name "America//New_York")
-     && not (rfc9557-valid-zone-name ".")
-     && not (rfc9557-valid-zone-name "..")
-     && not (rfc9557-valid-zone-name "America/..")
-     && not (rfc9557-valid-zone-name "America/./UTC")
-     && not (rfc9557-valid-zone-name "../UTC")
-     && not (rfc9557-valid-zone-name "1abc")
-     && not (rfc9557-valid-zone-name "America/9x")
-     && not (rfc9557-valid-zone-name "my zone")
-     && not (rfc9557-valid-zone-name "u-ca=gregory")
-     && not (rfc9557-valid-zone-name "a]b")
-     && not (rfc9557-valid-zone-name "Europe/Z\u{fc}rich")
-     && not (rfc9557-valid-zone-name (string-repeat 256 "a"))
+  if scan/length (rfc9557-zoned-bytes (at syd 1793385000)) == 43
+     && string-of-bytes (rfc9557-zoned-bytes (at syd 1793385000)) == zoned-to-string (at syd 1793385000)
+     && valid-zone-name "America/New_York" && valid-zone-name "UTC"
+     && valid-zone-name "Etc/GMT+5" && valid-zone-name "Etc/GMT-14"
+     && valid-zone-name "America/Argentina/Buenos_Aires"
+     && valid-zone-name "America/Port-au-Prince"
+     && valid-zone-name "_x/.y" && valid-zone-name "..."
+     && valid-zone-name (repeat 255 "a")
+     && bool/not (valid-zone-name "")
+     && bool/not (valid-zone-name "+05:30")
+     && bool/not (valid-zone-name "-05:00")
+     && bool/not (valid-zone-name "America/")
+     && bool/not (valid-zone-name "/America")
+     && bool/not (valid-zone-name "America//New_York")
+     && bool/not (valid-zone-name ".")
+     && bool/not (valid-zone-name "..")
+     && bool/not (valid-zone-name "America/..")
+     && bool/not (valid-zone-name "America/./UTC")
+     && bool/not (valid-zone-name "../UTC")
+     && bool/not (valid-zone-name "1abc")
+     && bool/not (valid-zone-name "America/9x")
+     && bool/not (valid-zone-name "my zone")
+     && bool/not (valid-zone-name "u-ca=gregory")
+     && bool/not (valid-zone-name "a]b")
+     && bool/not (valid-zone-name "Europe/Z\u{fc}rich")
+     && bool/not (valid-zone-name (repeat 256 "a"))
     then 0 else 32
 
 main: [IO] Int

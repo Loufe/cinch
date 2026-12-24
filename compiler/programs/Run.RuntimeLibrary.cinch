@@ -1,37 +1,39 @@
 -- Runtime-fed source and explicit representation roots become a library module.
 -- No source entry point or Native frontend participates in this compilation.
+import data/list as list
+import data/bytes as bytes
 import cinch/check (check-and-retain)
 import cinch/runtime-ir/post-pass (emit-runtime-library-with-object)
 import cinch/parse (parse-program)
 import cinch/resolve (resolve-program-with)
 import cinch/report (render-diagnostics)
-import text/parse (ParseOutcome, Parsed, Failed)
+import text/parse (Outcome, Parsed, Failed)
 import cinch/document
-import data/nat (nat-from-int)
+import data/nat (from-int)
 import text/show (nat-to-string, int-to-string)
 import algebra/semigroup
-import data/path (path-from-string)
-import effect/fs (fs-read, fs-write)
+import data/path (from-string)
+import effect/fs (read, write)
 
-classes: Json -> Option (List Nat)
+classes: Json -> Option (list/List Nat)
 classes doc = case doc of
-  JArrEnd -> Some Nil
+  JArrEnd -> Some list/Nil
   JArr (JNum code) rest -> if code < 0 then None else case classes rest of
-    Some more -> Some (Cons (nat-from-int code) more)
+    Some more -> Some (list/Cons (from-int code) more)
     None -> None
   other -> None
-roots: Json -> Option (List (String, List Nat))
+roots: Json -> Option (list/List (String, list/List Nat))
 roots doc = case doc of
-  JArrEnd -> Some Nil
+  JArrEnd -> Some list/Nil
   JArr (JArr (JStr name) (JArr codes JArrEnd)) rest -> case (classes codes, roots rest) of
-    (Some vector, Some more) -> Some (Cons (name, vector) more)
+    (Some vector, Some more) -> Some (list/Cons (name, vector) more)
     other -> None
   other -> None
-compile: Bytes -> List (String, List Nat) -> (Int, String, String)
+compile: Bytes -> list/List (String, list/List Nat) -> (Int, String, String)
 compile bytes selected = case parse-program "library.source" bytes of
   Failed errors -> (3, "", "parse failed")
-  Parsed program Nil -> case resolve-program-with program Nil of
-    (resolved, Nil) -> case check-and-retain resolved of
+  Parsed program list/Nil -> case resolve-program-with program list/Nil of
+    (resolved, list/Nil) -> case check-and-retain resolved of
       Err errors -> (4, "", render-diagnostics errors)
       Ok checked -> case emit-runtime-library-with-object checked None selected of
         Err errors -> (5, "", render-diagnostics errors)
@@ -40,28 +42,28 @@ compile bytes selected = case parse-program "library.source" bytes of
   Parsed program errors -> (3, "", "parse produced recovery errors")
 store: String -> (Int, String, String) -> [IO] Int
 store prefix result = case result of
-  (status, ir, diagnostics) -> case fs-write (path-from-string (prefix <> ".ll")) (string-to-bytes ir) of
+  (status, ir, diagnostics) -> case write (from-string (prefix <> ".ll")) (to-bytes ir) of
     Err error -> 6
-    Ok _ -> case fs-write (path-from-string (prefix <> ".diagnostics")) (string-to-bytes diagnostics) of
+    Ok _ -> case write (from-string (prefix <> ".diagnostics")) (to-bytes diagnostics) of
       Err error -> 6
-      Ok _ -> case fs-write (path-from-string (prefix <> ".status")) (string-to-bytes (int-to-string status)) of
+      Ok _ -> case write (from-string (prefix <> ".status")) (to-bytes (int-to-string status)) of
         Err error -> 6
         Ok _ -> 0
 batch: Nat -> [IO] Int
 batch count = if count == 0 then 0 else
   let suffix = nat-to-string (count - 1) in
-  case fs-read (path-from-string ("input-" <> suffix <> ".source")) of
+  case read (from-string ("input-" <> suffix <> ".source")) of
     Err error -> 2
-    Ok bytes -> case fs-read (path-from-string ("input-" <> suffix <> ".roots")) of
+    Ok bytes -> case read (from-string ("input-" <> suffix <> ".roots")) of
       Err error -> 2
       Ok selected -> case parse-json "roots" selected of
-        Parsed doc Nil -> case roots doc of
+        Parsed doc list/Nil -> case roots doc of
           None -> 2
           Some names -> case store ("output-" <> suffix) (compile bytes names) of
             0 -> batch (count - 1)
             code -> code
         other -> 2
 main: [IO, Diverge] Int
-main u = case fs-read (path-from-string "batch.count") of
+main u = case read (from-string "batch.count") of
   Err error -> 2
-  Ok count -> batch (bytes-len count)
+  Ok count -> batch (bytes/len count)

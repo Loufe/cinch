@@ -38,13 +38,14 @@ Instantiation occurs at the `import` site, passing arguments in parentheses befo
 
 <!-- cinch:project group=modules-params file=main.cinch exit=0 stdout="20" -->
 ```cinch
+import data/string as string
 import api
 import tally (step-up) as up
 import tally (step-down) as down
 
 main: [IO r] Int
 main = do
-  ioWrite (string-to-bytes (string-concat (int-to-string (up/bump 1)) (int-to-string (down/bump 1))))
+  ioWrite (string/to-bytes (string/concat (int-to-string (up/bump 1)) (int-to-string (down/bump 1))))
   0
 ```
 
@@ -90,20 +91,23 @@ Selective, qualified, and renaming imports:
 
 <!-- cinch:project group=modules-two file=main.cinch exit=0 stdout="hello, world" -->
 ```cinch
+import data/string as string
 import greeting (greet)
 
 main: [IO r] Int
 main = do
-  ioWrite (string-to-bytes (greet "world"))
+  ioWrite (string/to-bytes (greet "world"))
   0
 ```
 
 <!-- cinch:project group=modules-two file=greeting.cinch -->
 ```cinch
+import data/string as string
+
 export greet
 
 greet: String -> String
-greet name = string-concat "hello, " name
+greet name = string/concat "hello, " name
 ```
 
 <!-- cinch:project group=modules-qualified file=main.cinch exit=0 -->
@@ -116,10 +120,12 @@ main = if g/greet "x" == "hello, x" then 0 else 1
 
 <!-- cinch:project group=modules-qualified file=greeting.cinch -->
 ```cinch
+import data/string as string
+
 export greet
 
 greet: String -> String
-greet name = string-concat "hello, " name
+greet name = string/concat "hello, " name
 ```
 
 <!-- cinch:project group=modules-rename file=main.cinch exit=0 -->
@@ -132,10 +138,12 @@ main = if hail "x" == "hello, x" then 0 else 1
 
 <!-- cinch:project group=modules-rename file=greeting.cinch -->
 ```cinch
+import data/string as string
+
 export greet
 
 greet: String -> String
-greet name = string-concat "hello, " name
+greet name = string/concat "hello, " name
 ```
 
 ## Module resolution
@@ -325,7 +333,7 @@ module greeting
   export greet
 
   greet: String -> String
-  greet name = string-concat "hello, " name
+  greet name = string/concat "hello, " name
 
 import greeting (greet, farewell)
 
@@ -428,10 +436,11 @@ An equation immediately beneath a method's signature provides its default body. 
 import api (Label, label, level)
 import inst (Box)
 import data/nat
+import data/string as string
 
 main: [IO r] Int
 main = do
-  ioWrite (string-to-bytes (nat-to-string (level (Box 5))))
+  ioWrite (string/to-bytes (nat-to-string (level (Box 5))))
   0
 ```
 

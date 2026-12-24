@@ -4,7 +4,7 @@
 //! harness.
 //!
 //! The premise this test exists to check: the retired `Data.HashMap` was
-//! a fixed 8-bucket table (`hash-buckets = 8`, `nat-rem (hash k)
+//! a fixed 8-bucket table (`hash-buckets = 8`, `nat/rem (hash k)
 //! hash-buckets`, each bucket an association list, "no resizing"), so a
 //! symbol table's key count turned every operation into a scan of a
 //! bucket holding key_count/8 entries. The shipped map indexes by the

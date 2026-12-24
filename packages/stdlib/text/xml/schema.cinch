@@ -1,159 +1,161 @@
 -- | XML Schema declarations used by Wireform's schema-to-type generator.
 
+import text/xml/value as value
+import data/list as list
 import algebra/semigroup
 import data/bytes
 import data/char
 import data/nat
 import data/result
-import data/string
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import text/scan (string-split-on)
-import text/xml
-import text/xml/value
+import text/xml (error-message)
+import text/xml/value (ValueEnd, value-decode, value-root, value-children, value-local, value-attribute)
 
 export XmlSchema, XsdSchema, XmlSchemaType, XsdSimple, XsdComplex
-export XmlSchemaContent, XsdSequence, XsdChoice, XsdAll, XsdSimpleContent, XsdEmpty
-export XmlSchemaField, XsdField, XmlOccurrence, XsdOnce, XsdOptional, XsdUnbounded, XsdRange
-export xml-schema-read, xml-schema-types, xml-schema-local-type
+export Content, XsdSequence, XsdChoice, XsdAll, XsdSimpleContent, XsdEmpty
+export Field, XsdField, Occurrence, XsdOnce, XsdOptional, XsdUnbounded, XsdRange
+export read, types, local-type
 
 data XmlSchema
-  | XsdSchema: List XmlSchemaType -> XmlSchema
+  | XsdSchema: list/List XmlSchemaType -> XmlSchema
 
 data XmlSchemaType
-  | XsdSimple: String -> String -> List String -> XmlSchemaType
-  | XsdComplex: String -> XmlSchemaContent -> List XmlSchemaField -> XmlSchemaType
+  | XsdSimple: String -> String -> list/List String -> XmlSchemaType
+  | XsdComplex: String -> Content -> list/List Field -> XmlSchemaType
 
-data XmlSchemaContent
-  | XsdSequence: List XmlSchemaField -> XmlSchemaContent
-  | XsdChoice: List XmlSchemaField -> XmlSchemaContent
-  | XsdAll: List XmlSchemaField -> XmlSchemaContent
-  | XsdSimpleContent: String -> XmlSchemaContent
-  | XsdEmpty: XmlSchemaContent
+data Content
+  | XsdSequence: list/List Field -> Content
+  | XsdChoice: list/List Field -> Content
+  | XsdAll: list/List Field -> Content
+  | XsdSimpleContent: String -> Content
+  | XsdEmpty: Content
 
 -- | Name, declared type, nillability, occurrence interval, and attribute placement.
-data XmlSchemaField
-  | XsdField: String -> String -> Bool -> XmlOccurrence -> Bool -> XmlSchemaField
+data Field
+  | XsdField: String -> String -> Bool -> Occurrence -> Bool -> Field
 
-data XmlOccurrence
-  | XsdOnce: XmlOccurrence
-  | XsdOptional: XmlOccurrence
-  | XsdUnbounded: Nat -> XmlOccurrence
-  | XsdRange: Nat -> Nat -> XmlOccurrence
+data Occurrence
+  | XsdOnce: Occurrence
+  | XsdOptional: Occurrence
+  | XsdUnbounded: Nat -> Occurrence
+  | XsdRange: Nat -> Nat -> Occurrence
 
-xml-schema-types: XmlSchema -> List XmlSchemaType
-xml-schema-types schema = case schema of XsdSchema types -> types
+types: XmlSchema -> list/List XmlSchemaType
+types schema = case schema of XsdSchema types -> types
 
 -- | Local spelling of an XML Schema type reference.
-xml-schema-local-type: String -> String
-xml-schema-local-type name = final-component (string-split-on ":" name) name
+local-type: String -> String
+local-type name = final-component (string-split-on ":" name) name
 
-final-component: List String -> String -> String
+final-component: list/List String -> String -> String
 final-component parts fallback = case parts of
-  Nil -> fallback
-  Cons part rest -> final-component rest part
+  list/Nil -> fallback
+  list/Cons part rest -> final-component rest part
 
 -- | Read named types, top-level elements, element groups and attributes from XSD.
-xml-schema-read: Bytes -> Result String XmlSchema
-xml-schema-read source = case xml-value-decode source of
-  Err error -> Err (xml-error-message error)
+read: Bytes -> Result String XmlSchema
+read source = case value-decode source of
+  Err error -> Err (error-message error)
   Ok doc ->
-    let root = xml-value-root doc in
-    if xml-value-local root == "schema" then read-types (xml-value-children root) Nil
+    let root = value-root doc in
+    if value-local root == "schema" then read-types (value-children root) list/Nil
     else Err "expected an XML Schema root"
 
-read-types: List XmlValueNode -> List XmlSchemaType -> Result String XmlSchema
+read-types: list/List value/Node -> list/List XmlSchemaType -> Result String XmlSchema
 read-types nodes acc = case nodes of
-  Nil -> Ok (XsdSchema (reverse-types acc Nil))
-  Cons node rest ->
-    case xml-value-local node of
+  list/Nil -> Ok (XsdSchema (reverse-types acc list/Nil))
+  list/Cons node rest ->
+    case value-local node of
       "simpleType" -> read-type node rest acc
       "complexType" -> read-type node rest acc
       "element" -> read-type node rest acc
       _ -> read-types rest acc
 
-reverse-types: List XmlSchemaType -> List XmlSchemaType -> List XmlSchemaType
+reverse-types: list/List XmlSchemaType -> list/List XmlSchemaType -> list/List XmlSchemaType
 reverse-types types acc = case types of
-  Nil -> acc
-  Cons entry rest -> reverse-types rest (Cons entry acc)
+  list/Nil -> acc
+  list/Cons entry rest -> reverse-types rest (list/Cons entry acc)
 
-read-type: XmlValueNode -> List XmlValueNode -> List XmlSchemaType -> Result String XmlSchema
+read-type: value/Node -> list/List value/Node -> list/List XmlSchemaType -> Result String XmlSchema
 read-type node rest acc =
-  case xml-value-attribute "name" node of
+  case value-attribute "name" node of
     None -> Err "an XML Schema declaration is missing its name"
     Some name -> case schema-type node name of
       Err error -> Err error
-      Ok parsed -> read-types rest (Cons parsed acc)
+      Ok parsed -> read-types rest (list/Cons parsed acc)
 
-schema-type: XmlValueNode -> String -> Result String XmlSchemaType
+schema-type: value/Node -> String -> Result String XmlSchemaType
 schema-type node name =
-  let children = xml-value-children node in
-  if xml-value-local node == "simpleType" then
+  let children = value-children node in
+  if value-local node == "simpleType" then
     let restriction = first-named "restriction" children in
-    Ok (XsdSimple name (attribute-or restriction "base" "xs:string") (enumerations (xml-value-children restriction)))
+    Ok (XsdSimple name (attribute-or restriction "base" "xs:string") (enumerations (value-children restriction)))
   else
     case schema-content node children of
       Err error -> Err error
       Ok (content, attrs) -> Ok (XsdComplex name content attrs)
 
-schema-content: XmlValueNode -> List XmlValueNode -> Result String (XmlSchemaContent, List XmlSchemaField)
-schema-content node children = case xml-value-attribute "type" node of
-  Some base -> Ok (XsdSimpleContent base, Nil)
+schema-content: value/Node -> list/List value/Node -> Result String (Content, list/List Field)
+schema-content node children = case value-attribute "type" node of
+  Some base -> Ok (XsdSimpleContent base, list/Nil)
   None -> case first-named "complexType" children of
-    XmlValueEnd -> groups children
-    inline-type -> groups (xml-value-children inline-type)
+    ValueEnd -> groups children
+    inline-type -> groups (value-children inline-type)
 
-groups: List XmlValueNode -> Result String (XmlSchemaContent, List XmlSchemaField)
+groups: list/List value/Node -> Result String (Content, list/List Field)
 groups nodes =
   let simple = first-named "simpleContent" nodes in
-  let extension = first-named "extension" (xml-value-children simple) in
-  case fields (nodes <> xml-value-children extension) True of
+  let extension = first-named "extension" (value-children simple) in
+  case fields (nodes <> value-children extension) True of
     Err error -> Err error
     Ok attrs ->
       case first-group nodes of
-        XmlValueEnd ->
-          if xml-value-local simple == "" then Ok (XsdEmpty, attrs)
+        ValueEnd ->
+          if value-local simple == "" then Ok (XsdEmpty, attrs)
           else Ok (XsdSimpleContent (attribute-or extension "base" "xs:string"), attrs)
-        group -> case fields (xml-value-children group) False of
+        group -> case fields (value-children group) False of
           Err error -> Err error
-          Ok entries -> case xml-value-local group of
+          Ok entries -> case value-local group of
             "choice" -> Ok (XsdChoice entries, attrs)
             "all" -> Ok (XsdAll entries, attrs)
             _ -> Ok (XsdSequence entries, attrs)
 
-first-group: List XmlValueNode -> XmlValueNode
+first-group: list/List value/Node -> value/Node
 first-group children = case children of
-  Nil -> XmlValueEnd
-  Cons node rest -> case xml-value-local node of
+  list/Nil -> ValueEnd
+  list/Cons node rest -> case value-local node of
     "sequence" -> node
     "choice" -> node
     "all" -> node
     _ -> first-group rest
 
-first-named: String -> List XmlValueNode -> XmlValueNode
+first-named: String -> list/List value/Node -> value/Node
 first-named key nodes = case nodes of
-  Nil -> XmlValueEnd
-  Cons node rest -> if xml-value-local node == key then node else first-named key rest
+  list/Nil -> ValueEnd
+  list/Cons node rest -> if value-local node == key then node else first-named key rest
 
-enumerations: List XmlValueNode -> List String
+enumerations: list/List value/Node -> list/List String
 enumerations nodes = case nodes of
-  Nil -> Nil
-  Cons node rest ->
-    if xml-value-local node == "enumeration" then
-      Cons (attribute-or node "value" "") (enumerations rest)
+  list/Nil -> list/Nil
+  list/Cons node rest ->
+    if value-local node == "enumeration" then
+      list/Cons (attribute-or node "value" "") (enumerations rest)
     else enumerations rest
 
-fields: List XmlValueNode -> Bool -> Result String (List XmlSchemaField)
+fields: list/List value/Node -> Bool -> Result String (list/List Field)
 fields nodes attr = case nodes of
-  Nil -> Ok Nil
-  Cons node rest ->
-    if xml-value-local node == (if attr then "attribute" else "element") then
+  list/Nil -> Ok list/Nil
+  list/Cons node rest ->
+    if value-local node == (if attr then "attribute" else "element") then
       case read-field node attr of
         Err error -> Err error
         Ok field -> case fields rest attr of
           Err error -> Err error
-          Ok tail -> Ok (Cons field tail)
+          Ok tail -> Ok (list/Cons field tail)
     else fields rest attr
 
-read-field: XmlValueNode -> Bool -> Result String XmlSchemaField
+read-field: value/Node -> Bool -> Result String Field
 read-field node attr =
   let name = attribute-or node "name" (attribute-or node "ref" "") in
   let field-type = attribute-or node "type" "xs:string" in
@@ -167,7 +169,7 @@ read-field node attr =
       Err error -> Err error
       Ok interval -> Ok (XsdField name field-type (nillable == "true" || nillable == "1") interval False)
 
-occurrence: String -> String -> Result String XmlOccurrence
+occurrence: String -> String -> Result String Occurrence
 occurrence minimum maximum =
   case decimal minimum of
     None -> Err "invalid XSD minOccurs"
@@ -184,13 +186,13 @@ occurrence minimum maximum =
 decimal: String -> Option Nat
 decimal text = if text == "" then None else decimal-into (unpack text) 0
 
-decimal-into: List Char -> Nat -> Option Nat
+decimal-into: list/List Char -> Nat -> Option Nat
 decimal-into digits acc = case digits of
-  Nil -> Some acc
-  Cons c rest ->
-    let d = char-code c in
+  list/Nil -> Some acc
+  list/Cons c rest ->
+    let d = code c in
     if d >= 48 && d <= 57 then decimal-into rest (acc * 10 + (d - 48)) else None
 
-attribute-or: XmlValueNode -> String -> String -> String
+attribute-or: value/Node -> String -> String -> String
 attribute-or node key fallback =
-  case xml-value-attribute key node of Some value -> value; None -> fallback
+  case value-attribute key node of Some value -> value; None -> fallback

@@ -54,18 +54,20 @@
 --   no ordering guarantee: the answers are the resolver's own order,
 --     and nothing here sorts or deduplicates them.
 
+import effect/net as net
+import data/string as string
 import data/bool
 import data/bytes
 import data/ip-addr
 import data/list
 import data/machine
-import data/option
-import data/result
-import data/string
-import effect/net
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import effect/net (TimedOut, Cancelled, net-resolve)
 import text/scan (string-index-of, string-starts-with, string-split-on, string-lines, string-split-at, string-drop)
 
-export ResolvError, ResolvNotFound, ResolvPermissionDenied, ResolvInvalidArgument, ResolvIoError, ResolvMalformedAnswer
+export Error, NotFound, PermissionDenied, InvalidArgument, IoError, MalformedAnswer
 export resolve, resolve-addresses
 export answer-addresses, answer-family-count, answer-has-family
 
@@ -77,23 +79,23 @@ export answer-addresses, answer-family-count, answer-has-family
 -- boundary returned that is not a well-formed `<ip>:<port>`, which a
 -- well-behaved boundary never produces but which this parser refuses
 -- to turn into an invented address.
-data ResolvError
-  | ResolvNotFound: ResolvError
-  | ResolvPermissionDenied: ResolvError
-  | ResolvInvalidArgument: ResolvError
-  | ResolvIoError: ResolvError
-  | ResolvMalformedAnswer: ResolvError
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | InvalidArgument: Error
+  | IoError: Error
+  | MalformedAnswer: Error
 
 -- The boundary code as this home's vocabulary (one for one, the way
 -- `Effect.Net`'s own `net-error-code` maps the numeric words).
-resolv-error-of: NetError -> ResolvError
+resolv-error-of: net/Error -> Error
 resolv-error-of e = case e of
-  NetNotFound -> ResolvNotFound
-  NetPermissionDenied -> ResolvPermissionDenied
-  NetInvalidArgument -> ResolvInvalidArgument
-  NetIoError -> ResolvIoError
-  NetTimedOut -> ResolvIoError
-  NetCancelled -> ResolvIoError
+  net/NotFound -> NotFound
+  net/PermissionDenied -> PermissionDenied
+  net/InvalidArgument -> InvalidArgument
+  net/IoError -> IoError
+  TimedOut -> IoError
+  Cancelled -> IoError
 
 -- Resolve `host` (UTF-8 host text) at `port` (0..=65535) into the
 -- typed answer list, or the named error. Each `<ip>:<port>` line the
@@ -101,7 +103,7 @@ resolv-error-of e = case e of
 -- the parser cannot read is `ResolvMalformedAnswer` rather than a
 -- dropped answer, so the well-formedness of the result is a checked
 -- property and never a silent filter.
-resolve: String -> U64 -> [IO] Result ResolvError (List (IpAddr, U64))
+resolve: String -> U64 -> [IO] Result Error (List (IpAddr, U64))
 resolve host port = case net-resolve host port of
   Err e -> Err (resolv-error-of e)
   Ok b -> parse-answer b
@@ -111,7 +113,7 @@ resolve host port = case net-resolve host port of
 -- `Resolv.getaddresses`) reads no port it does not use. The port is
 -- 0 because resolution is port-independent (the port is only echoed
 -- onto each line); the addresses are the same for every port.
-resolve-addresses: String -> [IO] Result ResolvError (List IpAddr)
+resolve-addresses: String -> [IO] Result Error (List IpAddr)
 resolve-addresses host = case resolve host 0 of
   Err e -> Err e
   Ok answers -> Ok (answer-addresses answers)
@@ -150,18 +152,18 @@ answer-has-family fam answers = ne-u64 (answer-family-count fam answers) 0
 -- Read the resolver's text into the typed answer list. `string-lines`
 -- splits at LF and drops one trailing empty segment (the terminator
 -- after the last line), so the result's length is the line count.
-parse-answer: Bytes -> Result ResolvError (List (IpAddr, U64))
-parse-answer b = case string-from-bytes b of
-  None -> Err ResolvMalformedAnswer
+parse-answer: Bytes -> Result Error (List (IpAddr, U64))
+parse-answer b = case from-bytes b of
+  None -> Err MalformedAnswer
   Some text -> collect-lines (string-lines text) Nil
 
-collect-lines: List String -> List (IpAddr, U64) -> Result ResolvError (List (IpAddr, U64))
+collect-lines: List String -> List (IpAddr, U64) -> Result Error (List (IpAddr, U64))
 collect-lines lines acc = case lines of
   Nil -> Ok (reverse acc)
   Cons line rest ->
-    if eq-i64 (string-byte-length-i64 line) 0 then collect-lines rest acc
+    if eq-i64 (byte-length-i64 line) 0 then collect-lines rest acc
     else case parse-line line of
-      None -> Err ResolvMalformedAnswer
+      None -> Err MalformedAnswer
       Some entry -> collect-lines rest (Cons entry acc)
 
 -- One `<ip>:<port>` line. An IPv6 address is bracketed by the
@@ -205,7 +207,7 @@ pair-of addr-text port-text = case ip-parse addr-text of
 -- before the value can overflow.
 parse-port: String -> Option U64
 parse-port s =
-  let n = string-byte-length-i64 s in
+  let n = byte-length-i64 s in
   if eq-i64 n 0 || gt-i64 n 5 then None
   else case decimal-value s 0 n 0 of
     None -> None
@@ -216,7 +218,7 @@ decimal-value: String -> I64 -> I64 -> U64 -> Option U64
 decimal-value s i n acc =
   if ge-i64 i n then Some acc
   else
-    let b = string-get-u8-at s i in
+    let b = string/get-u8-at s i in
     if ge-u8 b 48 && le-u8 b 57 then
       let d = u8-to-u64 (wrapping-sub-u8 b 48) in
       decimal-value s (wrapping-add-i64 i 1) n (wrapping-add-u64 (wrapping-mul-u64 acc 10) d)

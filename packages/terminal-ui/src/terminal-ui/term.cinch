@@ -11,74 +11,79 @@
 -- (Kitty keyboard, DEC 2026 sync, OSC 52, OSC 8 hyperlinks, Sixel, Kitty
 -- graphics), instant `SIGWINCH` wakeup polling, and foreground TTY exec.
 
+import terminal-ui/border as border
+import data/bytes as bytes
+import data/string as string
 import algebra/arithmetic
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (code)
 import data/int
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
 import terminal-ui/ansi
-import terminal-ui/border
-import terminal-ui/color
+import terminal-ui/border (Style, ascii)
+import terminal-ui/color (
+  Profile, Ascii, Ansi, Ansi256, TrueColor, profile-eq, profile-from-env, Theme, theme-dark-bg,
+  theme-light-bg)
 import terminal-ui/event
 import terminal-ui/terminfo
 #[when(target/os == Linux)]
-import terminal-ui/term/linux (LinuxRawState as OsRawState, linux-isatty as os-isatty, linux-getenv as os-getenv, linux-winsize as os-winsize, linux-enter-raw as os-enter-raw, linux-exit-raw as os-exit-raw, linux-write-bytes as os-write-bytes, linux-read-stdin as os-read-stdin, linux-winch-open as os-winch-open, linux-winch-drain as os-winch-drain, linux-winch-close as os-winch-close, linux-poll-fds as os-poll-fds, linux-exec-foreground as os-exec-foreground, linux-suspend-self as os-suspend-self)
+import terminal-ui/term/linux (RawState as OsRawState, isatty as os-isatty, getenv as os-getenv, winsize as os-winsize, enter-raw as os-enter-raw, exit-raw as os-exit-raw, write-bytes as os-write-bytes, read-stdin as os-read-stdin, winch-open as os-winch-open, winch-drain as os-winch-drain, winch-close as os-winch-close, poll-fds as os-poll-fds, exec-foreground as os-exec-foreground, suspend-self as os-suspend-self)
 #[when(target/os == Darwin)]
-import terminal-ui/term/darwin (DarwinRawState as OsRawState, darwin-isatty as os-isatty, darwin-getenv as os-getenv, darwin-winsize as os-winsize, darwin-enter-raw as os-enter-raw, darwin-exit-raw as os-exit-raw, darwin-write-bytes as os-write-bytes, darwin-read-stdin as os-read-stdin, darwin-winch-open as os-winch-open, darwin-winch-drain as os-winch-drain, darwin-winch-close as os-winch-close, darwin-poll-fds as os-poll-fds, darwin-exec-foreground as os-exec-foreground, darwin-suspend-self as os-suspend-self)
+import terminal-ui/term/darwin (RawState as OsRawState, isatty as os-isatty, getenv as os-getenv, winsize as os-winsize, enter-raw as os-enter-raw, exit-raw as os-exit-raw, write-bytes as os-write-bytes, read-stdin as os-read-stdin, winch-open as os-winch-open, winch-drain as os-winch-drain, winch-close as os-winch-close, poll-fds as os-poll-fds, exec-foreground as os-exec-foreground, suspend-self as os-suspend-self)
 #[when(target/os == Windows)]
 import terminal-ui/term/windows (WinRawState as OsRawState, win-isatty as os-isatty, win-getenv as os-getenv, win-winsize as os-winsize, win-enter-raw as os-enter-raw, win-exit-raw as os-exit-raw, win-write-bytes as os-write-bytes, win-read-stdin as os-read-stdin, win-winch-open as os-winch-open, win-winch-drain as os-winch-drain, win-winch-close as os-winch-close, win-poll-fds as os-poll-fds, win-exec-foreground as os-exec-foreground, win-suspend-self as os-suspend-self)
 #[when(!(target/os == Linux) && !(target/os == Darwin) && !(target/os == Windows))]
-import terminal-ui/term/portable (PortableRawState as OsRawState, portable-isatty as os-isatty, portable-getenv as os-getenv, portable-winsize as os-winsize, portable-enter-raw as os-enter-raw, portable-exit-raw as os-exit-raw, portable-write-bytes as os-write-bytes, portable-read-stdin as os-read-stdin, portable-winch-open as os-winch-open, portable-winch-drain as os-winch-drain, portable-winch-close as os-winch-close, portable-poll-fds as os-poll-fds, portable-exec-foreground as os-exec-foreground, portable-suspend-self as os-suspend-self)
+import terminal-ui/term/portable (RawState as OsRawState, isatty as os-isatty, getenv as os-getenv, winsize as os-winsize, enter-raw as os-enter-raw, exit-raw as os-exit-raw, write-bytes as os-write-bytes, read-stdin as os-read-stdin, winch-open as os-winch-open, winch-drain as os-winch-drain, winch-close as os-winch-close, poll-fds as os-poll-fds, exec-foreground as os-exec-foreground, suspend-self as os-suspend-self)
 
-export TermSize (..), term-size-default
+export Size (..), size-default
 export RawState
 export PollResult, PollTimeout, PollStdin, PollWinch, PollBoth
-export TermSignal, SigNone, SigWinch, SigTerminate, SigSuspend, SigContinue
+export Signal, SigNone, SigWinch, SigTerminate, SigSuspend, SigContinue
 export WinchWatcher
-export TermCapabilities (..), capabilities-default, capabilities-from-env, merge-terminfo-capabilities
-export term-detect-capabilities, term-wrap-passthrough, border-for-capabilities
+export Capabilities (..), capabilities-default, capabilities-from-env, merge-terminfo-capabilities
+export detect-capabilities, wrap-passthrough, border-for-capabilities
 export parse-da1-has-sixel, parse-decrqm-supported, parse-kitty-kbd-reply, parse-kitty-gfx-reply
-export merge-probed-capabilities, term-probe-capabilities
-export is-dark-rgb, parse-osc11-rgb, theme-from-colorfgbg, term-query-bg, term-detect-theme
-export term-is-tty, term-stdin-is-tty, term-stdout-is-tty
-export term-env, term-detect-profile, term-size
-export term-enter-raw, term-exit-raw
-export term-watch-winch, term-unwatch-winch, term-poll-wait, term-suspend-self
-export term-write-str, term-write-bytes, term-poll-stdin, term-read-stdin, term-read-events, term-wait-events, term-wait-stream
-export term-exec-foreground
+export merge-probed-capabilities, probe-capabilities
+export is-dark-rgb, parse-osc11-rgb, theme-from-colorfgbg, query-bg, detect-theme
+export is-tty, stdin-is-tty, stdout-is-tty
+export env, detect-profile, size
+export enter-raw, exit-raw
+export watch-winch, unwatch-winch, poll-wait, suspend-self
+export write-str, write-bytes, poll-stdin, read-stdin, read-events, wait-events, wait-stream
+export exec-foreground
 
 -- ------------------------------------------------------------------
 -- Environment & TTY basics
 -- ------------------------------------------------------------------
 
-term-env: String -> [IO] Option String
-term-env name = os-getenv name
+env: String -> [IO] Option String
+env name = os-getenv name
 
-term-is-tty: I32 -> [IO] Bool
-term-is-tty fd = os-isatty fd
+is-tty: I32 -> [IO] Bool
+is-tty fd = os-isatty fd
 
-term-stdin-is-tty: [IO] Bool
-term-stdin-is-tty = os-isatty 0
+stdin-is-tty: [IO] Bool
+stdin-is-tty = os-isatty 0
 
-term-stdout-is-tty: [IO] Bool
-term-stdout-is-tty = os-isatty 1
+stdout-is-tty: [IO] Bool
+stdout-is-tty = os-isatty 1
 
 -- | Auto-detect the terminal's color capability from stdout TTY state and env vars.
-term-detect-profile: [IO] ColorProfile
-term-detect-profile = do
-  tty <- term-stdout-is-tty
-  nc <- term-env "NO_COLOR"
-  fc <- term-env "CLICOLOR_FORCE"
-  ct <- term-env "COLORTERM"
-  tm <- term-env "TERM"
-  wt <- term-env "WT_SESSION"
+detect-profile: [IO] Profile
+detect-profile = do
+  tty <- stdout-is-tty
+  nc <- env "NO_COLOR"
+  fc <- env "CLICOLOR_FORCE"
+  ct <- env "COLORTERM"
+  tm <- env "TERM"
+  wt <- env "WT_SESSION"
   let ct-eff = case ct of
         Some _ -> ct
         None -> case wt of Some _ -> Some "truecolor"; None -> None
@@ -88,45 +93,45 @@ term-detect-profile = do
 -- Terminal capability detection (Kitty, WezTerm, Ghostty, iTerm2, WT, tmux, etc.)
 -- ------------------------------------------------------------------
 
-data TermCapabilities = {
-  tc-profile: ColorProfile,
-  tc-theme: ColorTheme,
-  tc-unicode: Bool,
-  tc-alt-screen: Bool,
-  tc-kitty-keyboard: Bool,
-  tc-sync-output: Bool,
-  tc-osc52: Bool,
-  tc-hyperlinks: Bool,
-  tc-styled-underline: Bool,
-  tc-mouse: Bool,
-  tc-sixel: Bool,
-  tc-kitty-graphics: Bool,
-  tc-in-tmux: Bool,
-  tc-in-screen: Bool,
+data Capabilities = {
+  profile: Profile,
+  theme: Theme,
+  unicode: Bool,
+  alt-screen: Bool,
+  kitty-keyboard: Bool,
+  sync-output: Bool,
+  osc52: Bool,
+  hyperlinks: Bool,
+  styled-underline: Bool,
+  mouse: Bool,
+  sixel: Bool,
+  kitty-graphics: Bool,
+  in-tmux: Bool,
+  in-screen: Bool,
 
 }
-capabilities-default: TermCapabilities
-capabilities-default = TermCapabilities
-  { tc-profile = ProfileTrueColor
-  , tc-theme = theme-dark-bg
-  , tc-unicode = True
-  , tc-alt-screen = True
-  , tc-kitty-keyboard = False
-  , tc-sync-output = True
-  , tc-osc52 = True
-  , tc-hyperlinks = True
-  , tc-styled-underline = True
-  , tc-mouse = True
-  , tc-sixel = False
-  , tc-kitty-graphics = False
-  , tc-in-tmux = False
-  , tc-in-screen = False
+capabilities-default: Capabilities
+capabilities-default = Capabilities
+  { profile = TrueColor
+  , theme = theme-dark-bg
+  , unicode = True
+  , alt-screen = True
+  , kitty-keyboard = False
+  , sync-output = True
+  , osc52 = True
+  , hyperlinks = True
+  , styled-underline = True
+  , mouse = True
+  , sixel = False
+  , kitty-graphics = False
+  , in-tmux = False
+  , in-screen = False
   }
 
 opt-contains-ci: String -> Option String -> Bool
 opt-contains-ci needle opt = case opt of
   None -> False
-  Some hay -> bytes-contains-ci (string-to-bytes needle) (string-to-bytes hay)
+  Some hay -> bytes-contains-ci (to-bytes needle) (to-bytes hay)
 
 ascii-lower-byte: Nat -> Nat
 ascii-lower-byte b = if b >= 65 && b <= 90 then b + 32 else b
@@ -134,8 +139,8 @@ ascii-lower-byte b = if b >= 65 && b <= 90 then b + 32 else b
 bytes-match-ci: Bytes -> Bytes -> Nat -> Nat -> Nat -> Bool
 bytes-match-ci nb hb ni hi nlen =
   if ni >= nlen then True
-  else if ni < bytes-len nb && hi < bytes-len hb then
-    if ascii-lower-byte (bytes-get nb ni) == ascii-lower-byte (bytes-get hb hi) then
+  else if ni < bytes/len nb && hi < bytes/len hb then
+    if ascii-lower-byte (get nb ni) == ascii-lower-byte (get hb hi) then
       bytes-match-ci nb hb (ni + 1) (hi + 1) nlen
     else False
   else False
@@ -149,11 +154,11 @@ bytes-contains-ci-at nb hb i hlen nlen =
   else bytes-contains-ci-at nb hb (i + 1) hlen nlen
 
 bytes-contains-ci: Bytes -> Bytes -> Bool
-bytes-contains-ci nb hb = bytes-contains-ci-at nb hb 0 (bytes-len hb) (bytes-len nb)
+bytes-contains-ci nb hb = bytes-contains-ci-at nb hb 0 (bytes/len hb) (bytes/len nb)
 
 is-some-nonempty: Option String -> Bool
 is-some-nonempty o = case o of
-  Some s -> string-byte-length s > 0
+  Some s -> byte-length s > 0
   None -> False
 
 -- | Pure environment-based capability classifier (unit-testable without a TTY).
@@ -168,7 +173,7 @@ capabilities-from-env: Bool
   -> Option String -- WT_SESSION
   -> Option String -- LANG / LC_ALL
   -> Option String -- COLORFGBG
-  -> TermCapabilities
+  -> Capabilities
 capabilities-from-env tty no-color force-color colorterm term term-prog kitty-id wezterm wt-sess lang colorfgbg =
   let is-kitty = is-some-nonempty kitty-id || opt-contains-ci "kitty" term || opt-contains-ci "kitty" term-prog in
   let is-ghostty = opt-contains-ci "ghostty" term || opt-contains-ci "ghostty" term-prog in
@@ -197,127 +202,127 @@ capabilities-from-env tty no-color force-color colorterm term term-prog kitty-id
         None -> not is-dumb && not is-vt100
         Some _ -> opt-contains-ci "utf-8" lang || opt-contains-ci "utf8" lang
   in
-  TermCapabilities
-    { tc-profile = prof
-    , tc-theme = theme
-    , tc-unicode = utf8
-    , tc-alt-screen = not is-legacy
-    , tc-kitty-keyboard = is-kitty || is-ghostty || is-wez || is-foot
-    , tc-sync-output = not is-legacy
-    , tc-osc52 = is-modern
-    , tc-hyperlinks = not is-legacy
-    , tc-styled-underline = is-modern || is-tmux
-    , tc-mouse = not is-dumb && not is-vt100
-    , tc-sixel = is-foot || is-wez || is-iterm || is-wt || opt-contains-ci "mlterm" term
-    , tc-kitty-graphics = is-kitty || is-ghostty || is-wez
-    , tc-in-tmux = is-tmux
-    , tc-in-screen = is-screen
+  Capabilities
+    { profile = prof
+    , theme = theme
+    , unicode = utf8
+    , alt-screen = not is-legacy
+    , kitty-keyboard = is-kitty || is-ghostty || is-wez || is-foot
+    , sync-output = not is-legacy
+    , osc52 = is-modern
+    , hyperlinks = not is-legacy
+    , styled-underline = is-modern || is-tmux
+    , mouse = not is-dumb && not is-vt100
+    , sixel = is-foot || is-wez || is-iterm || is-wt || opt-contains-ci "mlterm" term
+    , kitty-graphics = is-kitty || is-ghostty || is-wez
+    , in-tmux = is-tmux
+    , in-screen = is-screen
     }
 
 -- | Refine environment-detected capabilities with compiled `terminfo` binary data
 -- (colors, truecolor `Tc`/`RGB`/`setrgbf`, `smcup`/`rmcup`, `kmous`, `Ms`, `Smulx`/`Su`, `Sync`).
-merge-terminfo-capabilities: TermCapabilities -> Terminfo -> TermCapabilities
+merge-terminfo-capabilities: Capabilities -> Terminfo -> Capabilities
 merge-terminfo-capabilities base ti =
   let prof =
-        if profile-eq base.tc-profile ProfileAscii then
+        if profile-eq base.profile Ascii then
           -- Respect NO_COLOR / non-TTY ASCII lock unless terminfo is upgrading an unknown TTY
-          base.tc-profile
+          base.profile
         else if ti.ti-has-truecolor then
-          ProfileTrueColor
+          TrueColor
         else case ti.ti-max-colors of
           Some n ->
-            if n >= 16777216 then ProfileTrueColor
+            if n >= 16777216 then TrueColor
             else if n >= 256 then
-              if profile-eq base.tc-profile ProfileTrueColor then ProfileTrueColor else ProfileAnsi256
+              if profile-eq base.profile TrueColor then TrueColor else Ansi256
             else if n >= 8 then
-              if profile-eq base.tc-profile ProfileTrueColor || profile-eq base.tc-profile ProfileAnsi256 then base.tc-profile
-              else ProfileAnsi
-            else ProfileAscii
+              if profile-eq base.profile TrueColor || profile-eq base.profile Ansi256 then base.profile
+              else Ansi
+            else Ascii
           None ->
             -- Legacy monochrome entries (e.g. vt100, dumb) without colors or truecolor
-            if profile-eq base.tc-profile ProfileTrueColor then base.tc-profile
-            else if not ti.ti-has-setaf then ProfileAscii
-            else base.tc-profile
+            if profile-eq base.profile TrueColor then base.profile
+            else if not ti.ti-has-setaf then Ascii
+            else base.profile
   in
   let alt-ok = ti.ti-has-alt-screen && ti.ti-has-cup in
-  let mouse-ok = ti.ti-has-mouse || base.tc-kitty-keyboard in
-  let sync-ok = if not ti.ti-has-cup then False else base.tc-sync-output || ti.ti-has-sync-output in
-  let links-ok = if not ti.ti-has-cup then False else base.tc-hyperlinks in
-  TermCapabilities
-    { tc-profile = prof
-    , tc-theme = base.tc-theme
-    , tc-unicode = base.tc-unicode
-    , tc-alt-screen = alt-ok
-    , tc-kitty-keyboard = base.tc-kitty-keyboard
-    , tc-sync-output = sync-ok
-    , tc-osc52 = base.tc-osc52 || ti.ti-has-osc52
-    , tc-hyperlinks = links-ok
-    , tc-styled-underline = base.tc-styled-underline || ti.ti-has-styled-underline
-    , tc-mouse = mouse-ok
-    , tc-sixel = base.tc-sixel
-    , tc-kitty-graphics = base.tc-kitty-graphics
-    , tc-in-tmux = base.tc-in-tmux
-    , tc-in-screen = base.tc-in-screen
+  let mouse-ok = ti.ti-has-mouse || base.kitty-keyboard in
+  let sync-ok = if not ti.ti-has-cup then False else base.sync-output || ti.ti-has-sync-output in
+  let links-ok = if not ti.ti-has-cup then False else base.hyperlinks in
+  Capabilities
+    { profile = prof
+    , theme = base.theme
+    , unicode = base.unicode
+    , alt-screen = alt-ok
+    , kitty-keyboard = base.kitty-keyboard
+    , sync-output = sync-ok
+    , osc52 = base.osc52 || ti.ti-has-osc52
+    , hyperlinks = links-ok
+    , styled-underline = base.styled-underline || ti.ti-has-styled-underline
+    , mouse = mouse-ok
+    , sixel = base.sixel
+    , kitty-graphics = base.kitty-graphics
+    , in-tmux = base.in-tmux
+    , in-screen = base.in-screen
     }
 
 -- | Detect full terminal capabilities from the live process environment AND
 -- compiled local `terminfo` binary database (`/usr/share/terminfo`, `$TERMINFO`, etc.).
-term-detect-capabilities: [IO] TermCapabilities
-term-detect-capabilities = do
-  tty <- term-stdout-is-tty
-  nc <- term-env "NO_COLOR"
-  fc <- term-env "CLICOLOR_FORCE"
-  ct <- term-env "COLORTERM"
-  tm <- term-env "TERM"
-  tp <- term-env "TERM_PROGRAM"
-  ki <- term-env "KITTY_WINDOW_ID"
-  wz <- term-env "WEZTERM_EXECUTABLE"
-  wt <- term-env "WT_SESSION"
-  lc-all <- term-env "LC_ALL"
-  lang <- term-env "LANG"
+detect-capabilities: [IO] Capabilities
+detect-capabilities = do
+  tty <- stdout-is-tty
+  nc <- env "NO_COLOR"
+  fc <- env "CLICOLOR_FORCE"
+  ct <- env "COLORTERM"
+  tm <- env "TERM"
+  tp <- env "TERM_PROGRAM"
+  ki <- env "KITTY_WINDOW_ID"
+  wz <- env "WEZTERM_EXECUTABLE"
+  wt <- env "WT_SESSION"
+  lc-all <- env "LC_ALL"
+  lang <- env "LANG"
   let lc = case lc-all of Some v -> Some v; None -> lang
-  fgbg <- term-env "COLORFGBG"
+  fgbg <- env "COLORFGBG"
   let base = capabilities-from-env tty nc fc ct tm tp ki wz wt lc fgbg
-  tmux-env <- term-env "TMUX"
-  sty-env <- term-env "STY"
-  let in-tmux = base.tc-in-tmux || is-some-nonempty tmux-env
-  let in-screen = (not in-tmux) && (base.tc-in-screen || is-some-nonempty sty-env)
-  let env-caps = TermCapabilities
-        { tc-profile = base.tc-profile
-        , tc-theme = base.tc-theme
-        , tc-unicode = base.tc-unicode
-        , tc-alt-screen = base.tc-alt-screen
-        , tc-kitty-keyboard = base.tc-kitty-keyboard
-        , tc-sync-output = base.tc-sync-output
-        , tc-osc52 = base.tc-osc52
-        , tc-hyperlinks = base.tc-hyperlinks
-        , tc-styled-underline = base.tc-styled-underline
-        , tc-mouse = base.tc-mouse
-        , tc-sixel = base.tc-sixel
-        , tc-kitty-graphics = base.tc-kitty-graphics
-        , tc-in-tmux = in-tmux
-        , tc-in-screen = in-screen
+  tmux-env <- env "TMUX"
+  sty-env <- env "STY"
+  let in-tmux = base.in-tmux || is-some-nonempty tmux-env
+  let in-screen = (not in-tmux) && (base.in-screen || is-some-nonempty sty-env)
+  let env-caps = Capabilities
+        { profile = base.profile
+        , theme = base.theme
+        , unicode = base.unicode
+        , alt-screen = base.alt-screen
+        , kitty-keyboard = base.kitty-keyboard
+        , sync-output = base.sync-output
+        , osc52 = base.osc52
+        , hyperlinks = base.hyperlinks
+        , styled-underline = base.styled-underline
+        , mouse = base.mouse
+        , sixel = base.sixel
+        , kitty-graphics = base.kitty-graphics
+        , in-tmux = in-tmux
+        , in-screen = in-screen
         }
   case tm of
     None -> env-caps
     Some term-name ->
-      case terminfo-load-term term-name (term-env "TERMINFO") (term-env "HOME") (term-env "TERMINFO_DIRS") of
+      case load-term term-name (env "TERMINFO") (env "HOME") (env "TERMINFO_DIRS") of
         Some ti -> merge-terminfo-capabilities env-caps ti
         None -> env-caps
 
 -- | Wrap an escape sequence (OSC 52, OSC 11, Kitty/Sixel graphics) in tmux or
 -- GNU screen DCS passthrough when running inside a multiplexer.
-term-wrap-passthrough: TermCapabilities -> String -> String
-term-wrap-passthrough caps seq =
-  if caps.tc-in-tmux then tmux-passthrough seq
-  else if caps.tc-in-screen then screen-passthrough seq
+wrap-passthrough: Capabilities -> String -> String
+wrap-passthrough caps seq =
+  if caps.in-tmux then tmux-passthrough seq
+  else if caps.in-screen then screen-passthrough seq
   else seq
 
 -- | Downgrade Unicode box-drawing borders to `border-ascii` automatically when
 -- the terminal does not support UTF-8 (`not caps.tc-unicode`).
-border-for-capabilities: TermCapabilities -> BorderStyle -> BorderStyle
+border-for-capabilities: Capabilities -> Style -> Style
 border-for-capabilities caps b =
-  if caps.tc-unicode || border-is-none b then b else border-ascii
+  if caps.unicode || border/is-none b then b else ascii
 
 -- ------------------------------------------------------------------
 -- Active Terminal Capability Probing (DA1 / DECRQM / Kitty / OSC 11)
@@ -325,7 +330,7 @@ border-for-capabilities caps b =
 -- ------------------------------------------------------------------
 
 probe-byte: Bytes -> Nat -> Nat
-probe-byte bs i = if i < bytes-len bs then bytes-get bs i else 0
+probe-byte bs i = if i < bytes/len bs then get bs i else 0
 
 -- Parse `;`-separated Nats starting after `ESC[?` up to a final byte in [64..126] (or `$y`).
 parse-da1-params: Bytes -> Nat -> Nat -> Nat -> Bool -> Bool -> Bool -> Bool
@@ -355,8 +360,8 @@ scan-da1-sixel bs i len =
 -- | Parse Primary Device Attributes (DA1, `CSI ? <class>;... c`) for Sixel support (feature `4`).
 parse-da1-has-sixel: String -> Bool
 parse-da1-has-sixel reply =
-  let bs = string-to-bytes reply in
-  scan-da1-sixel bs 0 (bytes-len bs)
+  let bs = to-bytes reply in
+  scan-da1-sixel bs 0 (bytes/len bs)
 
 #[decreases(len - i)]
 has-da1-reply-at: Bytes -> Nat -> Nat -> Bool
@@ -413,8 +418,8 @@ scan-decrqm bs i len want-mode =
 -- | Parse a DECRQM reply (`CSI ? <mode>;<pm>$y`) for `mode` (e.g. `2026` for sync output).
 parse-decrqm-supported: Nat -> String -> Option Bool
 parse-decrqm-supported mode reply =
-  let bs = string-to-bytes reply in
-  scan-decrqm bs 0 (bytes-len bs) mode
+  let bs = to-bytes reply in
+  scan-decrqm bs 0 (bytes/len bs) mode
 
 #[decreases(len - i)]
 scan-kitty-kbd: Bytes -> Nat -> Nat -> Bool
@@ -431,81 +436,81 @@ scan-kitty-kbd bs i len =
 -- | Check whether a terminal replied to the Kitty keyboard query (`CSI ? <flags> u`).
 parse-kitty-kbd-reply: String -> Bool
 parse-kitty-kbd-reply reply =
-  let bs = string-to-bytes reply in
-  scan-kitty-kbd bs 0 (bytes-len bs)
+  let bs = to-bytes reply in
+  scan-kitty-kbd bs 0 (bytes/len bs)
 
 -- | Check whether a terminal replied `OK` to the Kitty graphics query (`APC G ...;OK ST`).
 parse-kitty-gfx-reply: String -> Bool
 parse-kitty-gfx-reply reply =
-  let bs = string-to-bytes reply in
-  bytes-contains-ci (string-to-bytes "\u{1b}_G") bs && bytes-contains-ci (string-to-bytes ";OK") bs
+  let bs = to-bytes reply in
+  bytes-contains-ci (to-bytes "\u{1b}_G") bs && bytes-contains-ci (to-bytes ";OK") bs
 
 -- | Merge ground-truth replies from active terminal probes (DA1, DECRQM 2026,
 -- Kitty keyboard, Kitty graphics, OSC 11) into environment-detected capabilities.
-merge-probed-capabilities: TermCapabilities -> String -> TermCapabilities
+merge-probed-capabilities: Capabilities -> String -> Capabilities
 merge-probed-capabilities base reply =
   let sync-ok = case parse-decrqm-supported 2026 reply of
         Some v -> v
-        None -> base.tc-sync-output
+        None -> base.sync-output
   in
   let theme = case parse-osc11-rgb reply of
         Some (r, g, b) -> if is-dark-rgb r g b then theme-dark-bg else theme-light-bg
-        None -> base.tc-theme
+        None -> base.theme
   in
-  TermCapabilities
-    { tc-profile = base.tc-profile
-    , tc-theme = theme
-    , tc-unicode = base.tc-unicode
-    , tc-alt-screen = base.tc-alt-screen
-    , tc-kitty-keyboard = base.tc-kitty-keyboard || parse-kitty-kbd-reply reply
-    , tc-sync-output = sync-ok
-    , tc-osc52 = base.tc-osc52
-    , tc-hyperlinks = base.tc-hyperlinks
-    , tc-styled-underline = base.tc-styled-underline
-    , tc-mouse = base.tc-mouse
-    , tc-sixel = base.tc-sixel || parse-da1-has-sixel reply
-    , tc-kitty-graphics = base.tc-kitty-graphics || parse-kitty-gfx-reply reply
-    , tc-in-tmux = base.tc-in-tmux
-    , tc-in-screen = base.tc-in-screen
+  Capabilities
+    { profile = base.profile
+    , theme = theme
+    , unicode = base.unicode
+    , alt-screen = base.alt-screen
+    , kitty-keyboard = base.kitty-keyboard || parse-kitty-kbd-reply reply
+    , sync-output = sync-ok
+    , osc52 = base.osc52
+    , hyperlinks = base.hyperlinks
+    , styled-underline = base.styled-underline
+    , mouse = base.mouse
+    , sixel = base.sixel || parse-da1-has-sixel reply
+    , kitty-graphics = base.kitty-graphics || parse-kitty-gfx-reply reply
+    , in-tmux = base.in-tmux
+    , in-screen = base.in-screen
     }
 
 probe-read-loop: Nat -> String -> [IO] String
 probe-read-loop iters acc =
   if iters == 0 then acc
-  else if has-da1-reply-at (string-to-bytes acc) 0 (string-byte-length acc) then acc
+  else if has-da1-reply-at (to-bytes acc) 0 (byte-length acc) then acc
   else do
-    ready <- term-poll-stdin 20
+    ready <- poll-stdin 20
     case ready of
       False -> acc
       True -> do
-        bs <- term-read-stdin 512
-        case bytes-len bs == 0 of
+        bs <- read-stdin 512
+        case bytes/len bs == 0 of
           True -> acc
           False ->
-            let chunk = case string-from-bytes bs of Some s -> s; None -> "" in
-            probe-read-loop (iters - 1) (string-concat acc chunk)
+            let chunk = case from-bytes bs of Some s -> s; None -> "" in
+            probe-read-loop (iters - 1) (string/concat acc chunk)
 
 -- | Actively probe the live TTY for ground-truth capabilities (Kitty graphics,
 -- Kitty keyboard, DECRQM 2026 sync output, OSC 11 background theme, and DA1 Sixel).
 -- Uses DA1 as a sentinel so local terminals finish in <1ms; caps timeout at ~80ms.
 -- Safe on non-TTYs (returns `term-detect-capabilities` unchanged).
-term-probe-capabilities: [IO] TermCapabilities
-term-probe-capabilities = do
-  base <- term-detect-capabilities
-  in-tty <- term-stdin-is-tty
-  out-tty <- term-stdout-is-tty
+probe-capabilities: [IO] Capabilities
+probe-capabilities = do
+  base <- detect-capabilities
+  in-tty <- stdin-is-tty
+  out-tty <- stdout-is-tty
   case not in-tty || not out-tty of
     True -> base
     False -> do
-      let kitty-q = term-wrap-passthrough base "\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\"
+      let kitty-q = wrap-passthrough base "\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\"
       let kbd-q = "\u{1b}[?u"
       let sync-q = "\u{1b}[?2026$p"
-      let bg-q = term-wrap-passthrough base (string-concat-all [osc, "11;?", bel])
+      let bg-q = wrap-passthrough base (concat-all [osc, "11;?", bel])
       let da1-q = "\u{1b}[c"
-      raw <- term-enter-raw
-      _ <- term-write-str (string-concat-all [kitty-q, kbd-q, sync-q, bg-q, da1-q])
+      raw <- enter-raw
+      _ <- write-str (concat-all [kitty-q, kbd-q, sync-q, bg-q, da1-q])
       reply <- probe-read-loop 4 ""
-      _ <- term-exit-raw raw
+      _ <- exit-raw raw
       merge-probed-capabilities base reply
 
 -- ------------------------------------------------------------------
@@ -528,8 +533,8 @@ parse-osc-hex-comp: Bytes -> Nat -> Nat -> Nat -> Nat -> Option (Nat, Nat)
 parse-osc-hex-comp bs i len acc digits =
   if i >= len || digits >= 4 then
     normalize-hex-comp acc digits i
-  else if i < bytes-len bs then
-    case hex-byte-val (bytes-get bs i) of
+  else if i < bytes/len bs then
+    case hex-byte-val (get bs i) of
       Some d -> parse-osc-hex-comp bs (i + 1) len (acc * 16 + d) (digits + 1)
       None -> normalize-hex-comp acc digits i
   else normalize-hex-comp acc digits i
@@ -546,11 +551,11 @@ normalize-hex-comp acc digits next-i =
 find-rgb-prefix: Bytes -> Nat -> Nat -> Option Nat
 find-rgb-prefix bs i len =
   if i + 4 > len then None
-  else if i + 3 < bytes-len bs
-          && bytes-get bs i == 114      -- 'r'
-          && bytes-get bs (i + 1) == 103 -- 'g'
-          && bytes-get bs (i + 2) == 98  -- 'b'
-          && bytes-get bs (i + 3) == 58  -- ':'
+  else if i + 3 < bytes/len bs
+          && get bs i == 114      -- 'r'
+          && get bs (i + 1) == 103 -- 'g'
+          && get bs (i + 2) == 98  -- 'b'
+          && get bs (i + 3) == 58  -- ':'
   then Some (i + 4)
   else find-rgb-prefix bs (i + 1) len
 
@@ -558,19 +563,19 @@ find-rgb-prefix bs i len =
 -- `"rgb:ff/fa/f0"` into 8-bit `(r, g, b)`.
 parse-osc11-rgb: String -> Option (Nat, Nat, Nat)
 parse-osc11-rgb reply =
-  let bs = string-to-bytes reply in
-  let len = bytes-len bs in
+  let bs = to-bytes reply in
+  let len = bytes/len bs in
   case find-rgb-prefix bs 0 len of
     None -> None
     Some start ->
       case parse-osc-hex-comp bs start len 0 0 of
         None -> None
         Some (r, after-r) ->
-          if after-r < len && after-r < bytes-len bs && bytes-get bs after-r == 47 then
+          if after-r < len && after-r < bytes/len bs && get bs after-r == 47 then
             case parse-osc-hex-comp bs (after-r + 1) len 0 0 of
               None -> None
               Some (g, after-g) ->
-                if after-g < len && after-g < bytes-len bs && bytes-get bs after-g == 47 then
+                if after-g < len && after-g < bytes/len bs && get bs after-g == 47 then
                   case parse-osc-hex-comp bs (after-g + 1) len 0 0 of
                     None -> None
                     Some (b, _after-b) -> Some (r, g, b)
@@ -580,29 +585,29 @@ parse-osc11-rgb reply =
 -- Parse last integer after `;` in `COLORFGBG` (e.g. `"15;0"` -> dark, `"0;15"` -> light).
 find-last-semi: Bytes -> Nat -> Nat -> Option Nat
 find-last-semi bs i best =
-  if i >= bytes-len bs then
+  if i >= bytes/len bs then
     if best == 999999 then None else Some best
-  else if bytes-get bs i == 59 then find-last-semi bs (i + 1) i
+  else if get bs i == 59 then find-last-semi bs (i + 1) i
   else find-last-semi bs (i + 1) best
 
 parse-bytes-nat: Bytes -> Nat -> Nat -> Nat -> Bool -> Option Nat
 parse-bytes-nat bs i len acc seen =
   if i >= len then (if seen then Some acc else None)
-  else if i < bytes-len bs then
-    let b = bytes-get bs i in
+  else if i < bytes/len bs then
+    let b = get bs i in
     if b >= 48 && b <= 57 then parse-bytes-nat bs (i + 1) len (acc * 10 + (b - 48)) True
     else if seen then Some acc else None
   else if seen then Some acc else None
 
 -- | Classify dark/light theme from `COLORFGBG` (instant, zero terminal query).
-theme-from-colorfgbg: Option String -> Option ColorTheme
+theme-from-colorfgbg: Option String -> Option Theme
 theme-from-colorfgbg opt = case opt of
   None -> None
   Some s ->
-    let bs = string-to-bytes s in
+    let bs = to-bytes s in
     case find-last-semi bs 0 999999 of
       None -> None
-      Some pos -> case parse-bytes-nat bs (pos + 1) (bytes-len bs) 0 False of
+      Some pos -> case parse-bytes-nat bs (pos + 1) (bytes/len bs) 0 False of
         None -> None
         Some bg ->
           -- Standard convention: 0..6 and 8 are dark; 7 and 9..15 are light
@@ -612,40 +617,40 @@ theme-from-colorfgbg opt = case opt of
 -- | Query the live terminal's background RGB color via OSC 11 (`\x1b]11;?\x07`)
 -- with a short 60ms timeout. Automatically wraps in tmux/screen DCS passthrough
 -- when `$TMUX` or `$STY` is set. Safe on non-TTYs (returns `None`).
-term-query-bg: [IO] Option (Nat, Nat, Nat)
-term-query-bg = do
-  in-tty <- term-stdin-is-tty
-  out-tty <- term-stdout-is-tty
+query-bg: [IO] Option (Nat, Nat, Nat)
+query-bg = do
+  in-tty <- stdin-is-tty
+  out-tty <- stdout-is-tty
   case not in-tty || not out-tty of
     True -> None
     False -> do
-      let raw-q = string-concat-all [osc, "11;?", bel]
-      tmux-env <- term-env "TMUX"
-      sty-env <- term-env "STY"
+      let raw-q = concat-all [osc, "11;?", bel]
+      tmux-env <- env "TMUX"
+      sty-env <- env "STY"
       let q =
             if is-some-nonempty tmux-env then tmux-passthrough raw-q
             else if is-some-nonempty sty-env then screen-passthrough raw-q
             else raw-q
-      raw <- term-enter-raw
-      _ <- term-write-str q
-      ready <- term-poll-stdin 60
+      raw <- enter-raw
+      _ <- write-str q
+      ready <- poll-stdin 60
       res <- case ready of
         False -> None
         True -> do
-          bs <- term-read-stdin 128
-          case string-from-bytes bs of
+          bs <- read-stdin 128
+          case from-bytes bs of
             Some reply -> parse-osc11-rgb reply
             None -> None
-      _ <- term-exit-raw raw
+      _ <- exit-raw raw
       res
 
 -- | Auto-detect dark vs. light terminal background (`COLORFGBG` first, then
 -- OSC 11 probe when attached to a TTY, defaulting to `theme-dark-bg`).
-term-detect-theme: [IO] ColorTheme
-term-detect-theme =
-  case theme-from-colorfgbg (term-env "COLORFGBG") of
+detect-theme: [IO] Theme
+detect-theme =
+  case theme-from-colorfgbg (env "COLORFGBG") of
     Some th -> th
-    None -> case term-query-bg of
+    None -> case query-bg of
       Some (r, g, b) -> if is-dark-rgb r g b then theme-dark-bg else theme-light-bg
       None -> theme-dark-bg
 
@@ -653,37 +658,37 @@ term-detect-theme =
 -- Terminal size (OS ioctl / Win32 CSBI + COLUMNS/LINES fallback)
 -- ------------------------------------------------------------------
 
-data TermSize = {
-  ts-width: Nat,
-  ts-height: Nat,
+data Size = {
+  width: Nat,
+  height: Nat,
 
 }
-term-size-default: TermSize
-term-size-default = TermSize { ts-width = 80, ts-height = 24 }
+size-default: Size
+size-default = Size { width = 80, height = 24 }
 
 parse-nat-str: String -> Option Nat
 parse-nat-str s =
-  let bs = string-to-bytes s in
-  parse-bytes-nat bs 0 (bytes-len bs) 0 False
+  let bs = to-bytes s in
+  parse-bytes-nat bs 0 (bytes/len bs) 0 False
 
 -- | Query terminal `(width, height)` in columns and rows.
-term-size: [IO] TermSize
-term-size =
+size: [IO] Size
+size =
   case os-winsize of
-    Some (cols, rows) -> TermSize { ts-width = cols, ts-height = rows }
+    Some (cols, rows) -> Size { width = cols, height = rows }
     None -> term-size-from-env
 
-term-size-from-env: [IO] TermSize
+term-size-from-env: [IO] Size
 term-size-from-env = do
-  cols-env <- term-env "COLUMNS"
-  lines-env <- term-env "LINES"
+  cols-env <- env "COLUMNS"
+  lines-env <- env "LINES"
   let w = case cols-env of
         Some s -> case parse-nat-str s of Some n -> if n > 0 then n else 80; None -> 80
         None -> 80
   let h = case lines-env of
         Some s -> case parse-nat-str s of Some n -> if n > 0 then n else 24; None -> 24
         None -> 24
-  TermSize { ts-width = w, ts-height = h }
+  Size { width = w, height = h }
 
 -- ------------------------------------------------------------------
 -- Raw mode & OS signal watcher (SIGWINCH / SIGTERM / SIGINT / SIGTSTP / SIGCONT)
@@ -692,11 +697,11 @@ term-size-from-env = do
 data RawState
   | RawStateWrap: OsRawState -> RawState
 
-term-enter-raw: [IO] RawState
-term-enter-raw = RawStateWrap (os-enter-raw)
+enter-raw: [IO] RawState
+enter-raw = RawStateWrap (os-enter-raw)
 
-term-exit-raw: RawState -> [IO] Unit
-term-exit-raw st = case st of
+exit-raw: RawState -> [IO] Unit
+exit-raw st = case st of
   RawStateWrap inner -> os-exit-raw inner
 
 data WinchWatcher
@@ -710,14 +715,14 @@ data PollResult
 
 -- | OS terminal lifecycle signals delivered synchronously via `signalfd4`
 -- (Linux) or `kqueue` `EVFILT_SIGNAL` (macOS/Darwin).
-data TermSignal
-  | SigNone: TermSignal
-  | SigWinch: TermSignal
-  | SigTerminate: TermSignal
-  | SigSuspend: TermSignal
-  | SigContinue: TermSignal
+data Signal
+  | SigNone: Signal
+  | SigWinch: Signal
+  | SigTerminate: Signal
+  | SigSuspend: Signal
+  | SigContinue: Signal
 
-signal-from-code: Nat -> TermSignal
+signal-from-code: Nat -> Signal
 signal-from-code code =
   if code == 1 then SigWinch
   else if code == 2 then SigTerminate
@@ -728,22 +733,22 @@ signal-from-code code =
 -- | Start watching OS terminal signals (`SIGWINCH`, `SIGTERM`, `SIGINT`,
 -- `SIGTSTP`, `SIGCONT` via Linux `signalfd4` or Darwin `kqueue`). Safe no-op
 -- on targets without POSIX signals.
-term-watch-winch: [IO] WinchWatcher
-term-watch-winch = WinchFd (os-winch-open)
+watch-winch: [IO] WinchWatcher
+watch-winch = WinchFd (os-winch-open)
 
 -- | Stop watching OS terminal signals and restore default signal dispositions.
-term-unwatch-winch: WinchWatcher -> [IO] Unit
-term-unwatch-winch w = case w of
+unwatch-winch: WinchWatcher -> [IO] Unit
+unwatch-winch w = case w of
   WinchFd fd -> os-winch-close fd
 
 -- | Stop the current process (`raise(SIGSTOP)`) for job-control suspend (`Ctrl+Z`).
 -- Caller MUST restore terminal state before calling and re-enter raw mode after resume.
-term-suspend-self: [IO] Unit
-term-suspend-self = os-suspend-self
+suspend-self: [IO] Unit
+suspend-self = os-suspend-self
 
 -- | Wait up to `timeout-ms` for stdin bytes or an instant `SIGWINCH` resize.
-term-poll-wait: WinchWatcher -> Nat -> [IO] PollResult
-term-poll-wait w timeout-ms = case w of
+poll-wait: WinchWatcher -> Nat -> [IO] PollResult
+poll-wait w timeout-ms = case w of
   WinchFd fd -> do
     mask <- os-poll-fds fd timeout-ms
     case mask == 3 of
@@ -760,52 +765,52 @@ term-poll-wait w timeout-ms = case w of
 -- Output, stdin reads, streaming input, and foreground TTY exec
 -- ------------------------------------------------------------------
 
-term-write-bytes: Bytes -> [IO] Unit
-term-write-bytes b = os-write-bytes b
+write-bytes: Bytes -> [IO] Unit
+write-bytes b = os-write-bytes b
 
-term-write-str: String -> [IO] Unit
-term-write-str s = os-write-bytes (string-to-bytes s)
+write-str: String -> [IO] Unit
+write-str s = os-write-bytes (to-bytes s)
 
-term-poll-stdin: Nat -> [IO] Bool
-term-poll-stdin timeout-ms = do
+poll-stdin: Nat -> [IO] Bool
+poll-stdin timeout-ms = do
   mask <- os-poll-fds (wrapping-i64-to-i32 (-1)) timeout-ms
   mask == 1 || mask == 3
 
-term-read-stdin: Nat -> [IO] Bytes
-term-read-stdin max-bytes = os-read-stdin max-bytes
+read-stdin: Nat -> [IO] Bytes
+read-stdin max-bytes = os-read-stdin max-bytes
 
-term-read-events: Nat -> [IO] Option (List Event)
-term-read-events timeout-ms = do
-  ready <- term-poll-stdin timeout-ms
+read-events: Nat -> [IO] Option (List Event)
+read-events timeout-ms = do
+  ready <- poll-stdin timeout-ms
   case ready of
     True -> do
-      bs <- term-read-stdin 1024
-      if bytes-len bs == 0 then None else Some (parse-events bs)
+      bs <- read-stdin 1024
+      if bytes/len bs == 0 then None else Some (parse-events bs)
     False -> Some Nil
 
 -- | Wait up to `timeout-ms` for either stdin input or an instant `SIGWINCH`.
 -- Returns `(winch-fired, events-or-eof)` where `None` means EOF on stdin.
-term-wait-events: WinchWatcher -> Nat -> [IO] (Bool, Option (List Event))
-term-wait-events watcher timeout-ms =
-  case term-poll-wait watcher timeout-ms of
+wait-events: WinchWatcher -> Nat -> [IO] (Bool, Option (List Event))
+wait-events watcher timeout-ms =
+  case poll-wait watcher timeout-ms of
     PollTimeout -> (False, Some Nil)
     PollWinch -> (True, Some Nil)
     PollStdin -> do
-      bs <- term-read-stdin 1024
-      if bytes-len bs == 0 then (False, None) else (False, Some (parse-events bs))
+      bs <- read-stdin 1024
+      if bytes/len bs == 0 then (False, None) else (False, Some (parse-events bs))
     PollBoth -> do
-      bs <- term-read-stdin 1024
-      if bytes-len bs == 0 then (True, None) else (True, Some (parse-events bs))
+      bs <- read-stdin 1024
+      if bytes/len bs == 0 then (True, None) else (True, Some (parse-events bs))
 
 -- | Streaming wait for stdin bytes or OS signals (`SIGWINCH`/`SIGTERM`/`SIGTSTP`/`SIGCONT`),
 -- feeding raw stdin chunks through `InputParser` so cross-chunk UTF-8, CSI/mouse sequences,
 -- arbitrarily large bracketed pastes, and split SSH ESC sequences are never corrupted.
 -- Returns `(signal, events-or-eof, updated-parser)`.
-term-wait-stream: WinchWatcher
+wait-stream: WinchWatcher
   -> InputParser
   -> Nat
-  -> [IO] (TermSignal, Option (List Event), InputParser)
-term-wait-stream w parser timeout-ms = case w of
+  -> [IO] (Signal, Option (List Event), InputParser)
+wait-stream w parser timeout-ms = case w of
   WinchFd fd -> do
     mask <- os-poll-fds fd timeout-ms
     sig <- case mask == 2 || mask == 3 of
@@ -815,8 +820,8 @@ term-wait-stream w parser timeout-ms = case w of
       False -> SigNone
     case mask == 1 || mask == 3 of
       True -> do
-        bs <- term-read-stdin 4096
-        case bytes-len bs == 0 of
+        bs <- read-stdin 4096
+        case bytes/len bs == 0 of
           True ->
             case input-parser-flush-esc parser of
               (evs, p1) ->
@@ -829,5 +834,5 @@ term-wait-stream w parser timeout-ms = case w of
 
 -- | Execute `prog args` attached to the live foreground TTY (e.g. `$EDITOR`,
 -- `git`, `less`), returning the process exit code (or `-1` on spawn error).
-term-exec-foreground: String -> List String -> [IO] Int
-term-exec-foreground prog args = os-exec-foreground prog args
+exec-foreground: String -> List String -> [IO] Int
+exec-foreground prog args = os-exec-foreground prog args

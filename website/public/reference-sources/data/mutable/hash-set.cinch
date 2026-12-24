@@ -1,0 +1,79 @@
+-- Data.Mutable.HashSet: the mutable hash set (abseil `flat_hash_set`).
+--
+-- A `HashSet r a` is a `Data.Mutable.HashTable r a Unit`: the same
+-- chunked, tagged, tombstone-free table, with a `Unit` value per entry (a
+-- raw word nothing counts). Every cost and boundary is the table's; see
+-- that module's header.
+
+import data/mutable/hash-table as hash-table
+import data/list as list
+import data/option
+import data/hash
+import relation/eq
+import data/mutable/hash-table (HashTable, try-insert)
+
+export HashSet, new, with-capacity, size, is-empty
+export insert, member, delete, clear, reserve
+export from-list, to-list, fold, for-each
+
+data HashSet (r: Region) a
+  | MkHashSet: HashTable r a Unit -> HashSet r a
+
+table: forall r a. HashSet r a -> HashTable r a Unit
+table s = case s of
+  MkHashSet t -> t
+
+new: forall r a. [Mut r] HashSet r a
+new = MkHashSet (hash-table/new)
+
+with-capacity: forall r a. U64 -> [Mut r] HashSet r a
+with-capacity n = MkHashSet (hash-table/with-capacity n)
+
+size: forall r a. HashSet r a -> [Mut r] U64
+size s = hash-table/size (table s)
+
+is-empty: forall r a. HashSet r a -> [Mut r] Bool
+is-empty s = hash-table/is-empty (table s)
+
+-- Add `x`: `True` when it was not already a member.
+insert: forall r a. (h: Hash a, eq: Eq a) => HashSet r a -> a -> [Mut r] Bool
+insert s x = try-insert (table s) x ()
+
+member: forall r a. (h: Hash a, eq: Eq a) => HashSet r a -> a -> [Mut r] Bool
+member s x = hash-table/member (table s) x
+
+-- Remove `x`: `True` when it was a member.
+delete: forall r a. (h: Hash a, eq: Eq a) => HashSet r a -> a -> [Mut r] Bool
+delete s x = case hash-table/delete (table s) x of
+  None -> False
+  Some u -> True
+
+clear: forall r a. HashSet r a -> [Mut r] Unit
+clear s = hash-table/clear (table s)
+
+reserve: forall r a. (h: Hash a) => HashSet r a -> U64 -> [Mut r] Unit
+reserve s n = hash-table/reserve (table s) n
+
+from-list: forall r a. (h: Hash a, eq: Eq a) => list/List a -> [Mut r] HashSet r a
+from-list xs = do
+  s <- new
+  insert-all s xs
+  s
+
+insert-all: forall r a. (h: Hash a, eq: Eq a) => HashSet r a -> list/List a -> [Mut r] Unit
+insert-all s xs = case xs of
+  list/Nil -> ()
+  list/Cons x rest -> do
+    _ <- insert s x
+    insert-all s rest
+
+-- The members in the table's slot order (unstable; see the table).
+to-list: forall r a. HashSet r a -> [Mut r] list/List a
+to-list s = hash-table/keys (table s)
+
+fold: forall r a b. (b -> a -> b) -> b -> HashSet r a -> [Mut r] b
+fold f z s = hash-table/fold (\acc x u -> f acc x) z (table s)
+
+-- Run an action on every member present when it starts.
+for-each: forall r a. HashSet r a -> (a -> [Mut r] Unit) -> [Mut r] Unit
+for-each s act = hash-table/for-each (table s) (\x u -> act x)

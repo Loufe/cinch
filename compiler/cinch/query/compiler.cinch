@@ -20,6 +20,7 @@
 --         ZERO re-checks and ZERO re-emissions in downstream `B`).
 --       - `LoweringWhole`: also depends on `QSourceFile dep` (closed-world).
 
+import data/list as list
 import algebra/semigroup
 import cinch/ast (Program, Module)
 import cinch/interface (fnv-source-hash)
@@ -30,9 +31,9 @@ import cinch/query/item-tree (ModuleProjection, ItemTree, BodyMap, SourceMap, pr
 import cinch/query/types
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
-import data/string (string-to-bytes)
-import effect/concurrent/atomic (Atomic, Acquire, SeqCst, atomic-new, atomic-load, atomic-fetch-add)
-import text/parse (ParseOutcome, Parsed, Failed)
+import data/string (to-bytes)
+import effect/concurrent/atomic (Atomic, Acquire, SeqCst, new, load, fetch-add)
+import text/parse (Outcome, Parsed, Failed)
 
 export CompilerDb, CompilerDbStats (..), CompilerDbSnapshot (..)
 export compiler-db-new, compiler-db-revision, compiler-db-cancel, compiler-db-clear-cancel
@@ -66,9 +67,9 @@ compiler-db-new lru-cap =
     (query-db-new lru-cap)
     str-table-new
     str-table-new
-    (atomic-new (0: U64))
-    (atomic-new (0: U64))
-    (atomic-new (0: U64))
+    (new (0: U64))
+    (new (0: U64))
+    (new (0: U64))
 
 compiler-db-revision: CompilerDb -> [MVar] U64
 compiler-db-revision (MkCompilerDb qdb _ _ _ _ _) = query-db-revision qdb
@@ -86,7 +87,7 @@ compiler-db-clear-dirty: CompilerDb -> [MVar] Unit
 compiler-db-clear-dirty (MkCompilerDb qdb _ _ _ _ _) = query-db-clear-dirty qdb
 
 hash-str: String -> String
-hash-str s = fnv-source-hash (string-to-bytes s)
+hash-str s = fnv-source-hash (to-bytes s)
 
 -- | Update a file's source text at the given durability tier.
 -- Checks the content hash BEFORE signaling cancellation so no-op saves and
@@ -115,7 +116,7 @@ compiler-db-get-projection (MkCompilerDb _ _ projs _ _ _) file-id =
 
 parse-and-project-pure: String -> String -> Option ModuleProjection
 parse-and-project-pure file-id src =
-  case parse-program file-id (string-to-bytes src) of
+  case parse-program file-id (to-bytes src) of
     Parsed prog [] ->
       case prog.modules of
         m : _ -> Some (project-module m)
@@ -130,7 +131,7 @@ ensure-projection (MkCompilerDb _ files projs reparses _ _) file-id =
       case str-table-get files file-id of
         None -> None
         Some src -> do
-          _ <- atomic-fetch-add reparses (1: U64) SeqCst
+          _ <- fetch-add reparses (1: U64) SeqCst
           case parse-and-project-pure file-id src of
             Some proj -> do
               _ <- str-table-insert projs file-id proj
@@ -153,11 +154,11 @@ compiler-db-item-tree-hash (MkCompilerDb qdb files projs reparses _ _) file-id =
         let th = item-tree-hash (proj.proj-item-tree) in
         (th, th, deps, DurLow)
       None -> do
-        _ <- atomic-fetch-add reparses (1: U64) SeqCst
+        _ <- fetch-add reparses (1: U64) SeqCst
         case str-table-get files file-id of
           None -> ("<missing:" <> file-id <> ">", "<missing>", deps, DurLow)
           Some src ->
-            case parse-program file-id (string-to-bytes src) of
+            case parse-program file-id (to-bytes src) of
               Parsed prog [] ->
                 case prog.modules of
                   m : _ -> do
@@ -205,7 +206,7 @@ compiler-db-body-hash db file-id def-name =
 -- Collect stale dependency `(file-id, src)` pairs whose `QItemTree` is not
 -- yet fresh at the current revision so multi-dep batches can parse in
 -- parallel via pure `parMap` with zero `MVar` lock contention.
-collect-stale-deps: CompilerDb -> List String -> List (String, String) -> [MVar] List (String, String)
+collect-stale-deps: CompilerDb -> list/List String -> list/List (String, String) -> [MVar] list/List (String, String)
 collect-stale-deps db deps acc = case db of
   MkCompilerDb qdb files projs _ _ _ ->
     case deps of
@@ -220,11 +221,11 @@ collect-stale-deps db deps acc = case db of
               Some src -> collect-stale-deps db rest ((dep, src) : acc)
               None -> collect-stale-deps db rest acc
 
-store-parallel-projections: StrTable ModuleProjection -> Atomic U64 -> List (String, Option ModuleProjection) -> [MVar] Unit
+store-parallel-projections: StrTable ModuleProjection -> Atomic U64 -> list/List (String, Option ModuleProjection) -> [MVar] Unit
 store-parallel-projections projs reparses items = case items of
   [] -> ()
   (file-id, opt-proj) : rest -> do
-    _ <- atomic-fetch-add reparses (1: U64) SeqCst
+    _ <- fetch-add reparses (1: U64) SeqCst
     case opt-proj of
       Some proj -> do
         _ <- str-table-insert projs file-id proj
@@ -232,7 +233,7 @@ store-parallel-projections projs reparses items = case items of
       None -> ()
     store-parallel-projections projs reparses rest
 
-preparse-stale-deps-par: CompilerDb -> List String -> [MVar] Unit
+preparse-stale-deps-par: CompilerDb -> list/List String -> [MVar] Unit
 preparse-stale-deps-par db deps =
   case db of
     MkCompilerDb _ _ projs reparses _ _ ->
@@ -243,7 +244,7 @@ preparse-stale-deps-par db deps =
           let results = parMap (\(fid, src) -> (fid, parse-and-project-pure fid src)) stale in
           store-parallel-projections projs reparses results
 
-ensure-dep-item-trees-seq: forall r. CompilerDb -> List String -> List String -> [Cancel r, MVar] QueryOutcome (List String)
+ensure-dep-item-trees-seq: forall r. CompilerDb -> list/List String -> list/List String -> [Cancel r, MVar] QueryOutcome (list/List String)
 ensure-dep-item-trees-seq db deps acc = case deps of
   [] -> QueryHitFast acc
   dep : rest ->
@@ -252,7 +253,7 @@ ensure-dep-item-trees-seq db deps acc = case deps of
       QueryCycle c -> QueryCycle c
       _ -> ensure-dep-item-trees-seq db rest (query-key-id (QItemTree dep) : acc)
 
-ensure-dep-item-trees: forall r. CompilerDb -> List String -> List String -> [Cancel r, MVar] QueryOutcome (List String)
+ensure-dep-item-trees: forall r. CompilerDb -> list/List String -> list/List String -> [Cancel r, MVar] QueryOutcome (list/List String)
 ensure-dep-item-trees db deps acc = do
   preparse-stale-deps-par db deps
   ensure-dep-item-trees-seq db deps acc
@@ -264,7 +265,7 @@ ensure-dep-item-trees db deps acc = do
 --   * `QItemTree dep` for every imported dependency `dep` (so opaque body
 --     edits in `dep` cut off completely and NEVER trigger re-checking `file_id`,
 --     while signature or `VisTransparent` edits in `dep` DO re-check `file_id`!)
-compiler-db-check-module: forall r. CompilerDb -> String -> List String -> (String -> List String -> [Cancel r, MVar] Result String String) -> [Cancel r, MVar] QueryOutcome String
+compiler-db-check-module: forall r. CompilerDb -> String -> list/List String -> (String -> list/List String -> [Cancel r, MVar] Result String String) -> [Cancel r, MVar] QueryOutcome String
 compiler-db-check-module db file-id dep-files check-fn =
   case db of
     MkCompilerDb qdb files _ _ rechecks _ ->
@@ -282,7 +283,7 @@ compiler-db-check-module db file-id dep-files check-fn =
                 QueryHitFast dep-keys ->
                   let deps = query-key-id (QItemTree file-id) : (query-key-id (QItemBodyAst file-id "$all") : dep-keys) in
                   query-db-eval qdb [] (QItemBodyCore file-id "$module") (do
-                    _ <- atomic-fetch-add rechecks (1: U64) SeqCst
+                    _ <- fetch-add rechecks (1: U64) SeqCst
                     opt-src <- str-table-get files file-id
                     let src = case opt-src of Some s -> s; None -> ""
                     case check-fn src dep-files of
@@ -290,8 +291,8 @@ compiler-db-check-module db file-id dep-files check-fn =
                       Err err -> ("ERR:" <> err, hash-str ("err:" <> err), deps, DurLow))
                 _ -> QueryCanceled
 
-dep-file-keys: List String -> List String
-dep-file-keys deps = map (\d -> query-key-id (QSourceFile d)) deps
+dep-file-keys: list/List String -> list/List String
+dep-file-keys deps = list/map (\d -> query-key-id (QSourceFile d)) deps
 
 -- | Salsa query: `QItemLlvmIr (scope <> ":" <> file_id)`.
 -- Respects `LoweringScope`:
@@ -300,7 +301,7 @@ dep-file-keys deps = map (\d -> query-key-id (QSourceFile d)) deps
 --     cause ZERO re-emissions of `file_id`!
 --   * `LoweringWhole`: also depends on `QSourceFile dep` so closed-world
 --     cross-module inlining/specialization stays sound.
-compiler-db-emit-ir: forall r. CompilerDb -> String -> List String -> LoweringScope -> (LoweringScope -> String -> [Cancel r, MVar] Result String String) -> [Cancel r, MVar] QueryOutcome String
+compiler-db-emit-ir: forall r. CompilerDb -> String -> list/List String -> LoweringScope -> (LoweringScope -> String -> [Cancel r, MVar] Result String String) -> [Cancel r, MVar] QueryOutcome String
 compiler-db-emit-ir db file-id dep-files scope emit-fn =
   case db of
     MkCompilerDb qdb files _ _ _ reemits ->
@@ -312,7 +313,7 @@ compiler-db-emit-ir db file-id dep-files scope emit-fn =
               deps = if lowering-scope-allows-cross-module scope then base-deps <> dep-file-keys dep-files else base-deps
               ir-key = QItemLlvmIr (lowering-scope-name scope <> ":" <> file-id)
           in query-db-eval qdb [] ir-key (do
-            _ <- atomic-fetch-add reemits (1: U64) SeqCst
+            _ <- fetch-add reemits (1: U64) SeqCst
             opt-src <- str-table-get files file-id
             let src = case opt-src of Some s -> s; None -> ""
             case emit-fn scope src of
@@ -324,9 +325,9 @@ compiler-db-stats: CompilerDb -> [MVar] CompilerDbStats
 compiler-db-stats (MkCompilerDb qdb _ _ reparses rechecks reemits) =
   CompilerDbStats
     (query-db-revision qdb)
-    (atomic-load reparses Acquire)
-    (atomic-load rechecks Acquire)
-    (atomic-load reemits Acquire)
+    (load reparses Acquire)
+    (load rechecks Acquire)
+    (load reemits Acquire)
     (query-db-meta-count qdb)
     (query-db-payload-count qdb)
 
@@ -341,6 +342,6 @@ compiler-db-restore lru-cap snap = do
     qdb
     str-table-new
     str-table-new
-    (atomic-new (0: U64))
-    (atomic-new (0: U64))
-    (atomic-new (0: U64))
+    (new (0: U64))
+    (new (0: U64))
+    (new (0: U64))

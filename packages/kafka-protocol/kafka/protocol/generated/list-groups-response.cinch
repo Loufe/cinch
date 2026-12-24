@@ -2,23 +2,23 @@
 -- API key: 16 | Valid versions: 0-5 | Flexible versions: 3+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (KafkaString, mk-kafka-string, KafkaArray, empty-kafka-array)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-i16-be, put-i32-be, run-put-with, get-i16-be, get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export ListedGroup (..), default-listed-group, put-listed-group, get-listed-group, ListGroupsResponse (..), default-list-groups-response
-export put-list-groups-response, get-list-groups-response, encode-list-groups-response, decode-list-groups-response, list-groups-response-meta, list-groups-response-min-version
-export list-groups-response-max-version
+export ListedGroup (..), default-listed-group, put-listed-group, get-listed-group, ListGroupsResponse (..), default
+export put, get, encode, decode, list-groups-response-meta, min-version
+export max-version
 
 data ListedGroup = {
   group-id: KafkaString,
@@ -38,7 +38,7 @@ put-listed-group ver bb0 msg =
   let bb4 = if ge-i16 ver 5 then (put-versioned-string ver 3) bb3 msg.group-type else bb3 in
   if ge-i16 ver 3 then put-empty-tagged-fields bb4 else bb4
 
-get-listed-group: I16 -> Bytes -> I64 -> I64 -> Result WireError (ListedGroup, I64)
+get-listed-group: I16 -> Bytes -> I64 -> I64 -> Result Error (ListedGroup, I64)
 get-listed-group ver buf p0 end =
   case get-versioned-string ver 3 buf p0 end of
     Err e -> Err e
@@ -63,18 +63,18 @@ data ListGroupsResponse = {
   groups: KafkaArray ListedGroup,
 
 }
-default-list-groups-response: ListGroupsResponse
-default-list-groups-response = ListGroupsResponse { throttle-time-ms = 0, error-code = 0, groups = empty-kafka-array }
+default: ListGroupsResponse
+default = ListGroupsResponse { throttle-time-ms = 0, error-code = 0, groups = empty-kafka-array }
 
-put-list-groups-response: I16 -> BytesBuilder %1 -> ListGroupsResponse -> BytesBuilder
-put-list-groups-response ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> ListGroupsResponse -> BytesBuilder
+put ver bb0 msg =
   let bb1 = if ge-i16 ver 1 then put-i32-be bb0 msg.throttle-time-ms else bb0 in
   let bb2 = put-i16-be bb1 msg.error-code in
   let bb3 = (put-versioned-array ver 3 (put-listed-group ver)) bb2 msg.groups in
   if ge-i16 ver 3 then put-empty-tagged-fields bb3 else bb3
 
-get-list-groups-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (ListGroupsResponse, I64)
-get-list-groups-response ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (ListGroupsResponse, I64)
+get ver buf p0 end =
   case (if ge-i16 ver 1 then get-i32-be buf p0 end else Ok (0, p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -89,32 +89,32 @@ get-list-groups-response ver buf p0 end =
                 Ok p-tags ->
                   Ok (ListGroupsResponse { throttle-time-ms = v0, error-code = v1, groups = v2 }, p-tags)
 
-list-groups-response-min-version: I16
-list-groups-response-min-version = 0
+min-version: I16
+min-version = 0
 
-list-groups-response-max-version: I16
-list-groups-response-max-version = 5
+max-version: I16
+max-version = 5
 
-list-groups-response-meta: MessageMeta
-list-groups-response-meta = MessageMeta { api-key = 16, min-version = 0, max-version = 5, flexible-version = Some 3 }
+list-groups-response-meta: Meta
+list-groups-response-meta = Meta { api-key = 16, min-version = 0, max-version = 5, flexible-version = Some 3 }
 
-encode-list-groups-response: I16 -> ListGroupsResponse -> Result WireError Bytes
-encode-list-groups-response ver msg =
+encode: I16 -> ListGroupsResponse -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 0 && le-i16 ver 5 then
-    Ok (run-wire-put-with (put-list-groups-response ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "ListGroupsResponse" ver)
+    Err (UnsupportedVersion "ListGroupsResponse" ver)
 
-decode-list-groups-response: I16 -> Bytes -> Result WireError ListGroupsResponse
-decode-list-groups-response ver buf =
+decode: I16 -> Bytes -> Result Error ListGroupsResponse
+decode ver buf =
   if ge-i16 ver 0 && le-i16 ver 5 then
-    run-wire-get (get-list-groups-response ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "ListGroupsResponse" ver)
+    Err (UnsupportedVersion "ListGroupsResponse" ver)
 
-instance KafkaMessage_ListGroupsResponse: KafkaMessage ListGroupsResponse
+instance KafkaMessage_ListGroupsResponse: Message ListGroupsResponse
   message-meta _ = list-groups-response-meta
 
 instance WireCodec_ListGroupsResponse: WireCodec ListGroupsResponse
-  wire-encode ver msg = encode-list-groups-response ver msg
-  wire-decode ver buf = decode-list-groups-response ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

@@ -44,7 +44,7 @@ def consumer(expressions: list[str], width: int) -> str:
         dispatch = f'if index == "{number}" then group{number} () else {dispatch}'
     return source + ('\n  -- | Select one independently bounded endpoint and ownership group.\n'
                      '  main :: Unit ->{IO r} Int\n'
-                     '  main unit = with (io = newIO ()) in case process-args () of\n'
+                     '  main unit = with (io = newIO ()) in case process/args () of\n'
                      '    Ok (Cons index Nil) -> let accepted = '+dispatch+' in if accepted then 0 else 1\n    other -> 2\n')
 
 

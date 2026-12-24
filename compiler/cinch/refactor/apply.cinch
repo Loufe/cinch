@@ -1,0 +1,250 @@
+-- | cinch/refactor/apply: validate, plan, verify, and write codemod edits.
+--
+-- Rule operations run first over resolved identities. The edited sources
+-- are parsed and resolved again before anything reaches disk, and selected
+-- plugins then see that tree. Any error leaves every file untouched.
+
+import data/hash-map as hash-map
+import algebra/semigroup ((<>))
+import cinch/library
+import cinch/refactor/plan
+import cinch/refactor/scope
+import cinch/refactor/sites (name-table)
+import cinch/refactor/sweep
+import cinch/refactor/types
+import data/bool as bool
+import data/hash-map (HashMap, empty, to-list)
+import data/list as list
+import data/path (from-string)
+import data/string (from-bytes, to-bytes)
+import effect/fs (rename, write)
+import text/scan (join)
+import text/show (nat-to-string)
+
+export apply-rule-file, library-error-text
+
+-- A workspace with edits applied, and what changed to get there.
+data Edited = {
+  ed-files: list/List WorkspaceModule,
+  ed-changed: HashMap String Bytes,
+  ed-edits: Nat,
+  ed-errors: list/List String,
+}
+
+library-error-text: LibraryError -> String
+library-error-text e = render-library-error e
+
+renames-of: list/List CodemodOp -> list/List RenameOp
+renames-of ops = list/filter-map (\op -> case op of RenameOperation r -> Some r; QualifyOperation q -> None) ops
+
+field-op?: RenameOp -> Bool
+field-op? r = r.rename-kind == "field"
+
+first-error: list/List String -> Result String Unit
+first-error errors = case errors of
+  [] -> Ok ()
+  _ ->
+    let count = list/length-nat errors
+        shown = list/take 200 errors
+    in Err (join "\n  " shown <> (if count > 200 then "\n  and " <> nat-to-string (saturating-sub count 200) <> " more" else ""))
+
+-- ---------------------------------------------------------------- validation
+
+declared-in: ModuleIdentity -> HashMap String Bool
+declared-in m = list/foldl (\acc n -> hash-map/insert (n: NamedSymbol).ns-name True acc) empty m.mi-declared
+
+owner-matches?: RenameOp -> SymbolView -> Bool
+owner-matches? op s = s.symbol-view-kind == op.rename-kind && s.symbol-view-name == op.rename-from
+  && (op.rename-owner == "" || s.symbol-view-owner == op.rename-owner)
+
+op-key: String -> String -> String
+op-key home name = home <> ":" <> name
+
+data Census = {
+  ce-vacated: HashMap String Bool,
+  ce-claims: HashMap String Nat,
+  ce-modules: HashMap String (HashMap String Bool, list/List SymbolView),
+}
+
+census: IdentityIndex -> list/List RenameOp -> Census
+census index ops =
+  let wanted = list/foldl (\acc r -> hash-map/insert (r: RenameOp).rename-module True acc) empty ops
+      targets = list/foldl (\acc r -> if field-op? r then acc else hash-map/insert (op-key (r: RenameOp).rename-module r.rename-from) r.rename-to acc) empty ops
+      -- A constructor and the type that owns it may take one name together.
+      follows-owner? = \r -> (r: RenameOp).rename-kind == "constructor" && r.rename-owner /= ""
+        && hash-map/lookup (op-key r.rename-module r.rename-owner) targets == Some r.rename-to
+      claims = list/foldl (\acc r ->
+        if field-op? r || follows-owner? r then acc
+        else (let key = op-key (r: RenameOp).rename-module r.rename-to
+                  seen = case hash-map/lookup key acc of Some n -> n; None -> 0
+              in hash-map/insert key (seen + 1) acc)) empty ops
+      modules = list/foldl (\acc m ->
+        if (m: ModuleIdentity).mi-shared && in-set? m.mi-name wanted then hash-map/insert m.mi-name (declared-in m, module-symbols m.mi-parsed) acc else acc) empty index.ii-modules
+  in Census (list/foldl (\acc r -> hash-map/insert (op-key (r: RenameOp).rename-module r.rename-from) True acc) empty ops) claims modules
+
+check-op: Census -> RenameOp -> Option String
+check-op facts op = case hash-map/lookup op.rename-module facts.ce-modules of
+  None -> Some ("module not found: " <> op.rename-module)
+  Some (declared, symbols) ->
+    let known = if field-op? op then list/any (owner-matches? op) symbols
+                else in-set? op.rename-from declared
+        target = op-key op.rename-module op.rename-to
+        -- A type may take its own constructor's name: `data Key | Key: ...`.
+        own-constructor = list/any (\s -> (s: SymbolView).symbol-view-kind == "constructor" && s.symbol-view-name == op.rename-to
+          && (s.symbol-view-owner == op.rename-from)) symbols
+        taken = in-set? op.rename-to declared && bool/not (in-set? target facts.ce-vacated) && bool/not own-constructor
+        shared = case hash-map/lookup target facts.ce-claims of Some n -> n > 1; None -> False
+    in if op.rename-from == op.rename-to then Some ("rename source and destination are identical: " <> op.rename-from)
+       else if bool/not known then Some ("unknown " <> op.rename-kind <> " symbol `" <> op.rename-from <> "` in module `" <> op.rename-module <> "`")
+       else if bool/not (field-op? op) && (taken || shared) then Some ("destination collision: `" <> op.rename-from <> "` -> `" <> op.rename-to <> "` in module `" <> op.rename-module <> "`")
+       else None
+
+-- A field label is rewritten by spelling, so every type that declares the
+-- label has to agree on its new name.
+check-fields: IdentityIndex -> list/List RenameOp -> list/List String
+check-fields index ops = case list/filter field-op? ops of
+  [] -> []
+  fields ->
+    let covered = list/foldl (\acc r -> hash-map/insert (op-key (r: RenameOp).rename-module r.rename-from) r.rename-to acc) empty fields
+        targets = field-table fields
+    in list/concat-map (\m -> list/filter-map (\s ->
+         if (s: SymbolView).symbol-view-kind /= "field" then None
+         else case (hash-map/lookup s.symbol-view-name targets, hash-map/lookup (op-key (m: ModuleIdentity).mi-name s.symbol-view-name) covered) of
+           (Some wanted, Some given) | wanted == given -> None
+           (Some wanted, _) -> Some ("ambiguous field `" <> s.symbol-view-name <> "`: `" <> m.mi-name <> "." <> s.symbol-view-owner <> "` also declares it")
+           _ -> None) (module-symbols m.mi-parsed)) index.ii-modules
+
+field-table: list/List RenameOp -> HashMap String String
+field-table ops = list/foldl (\acc r -> if field-op? r then hash-map/insert (r: RenameOp).rename-from r.rename-to acc else acc) empty ops
+
+symbol-table: list/List RenameOp -> HashMap String String
+symbol-table ops = list/foldl (\acc r ->
+  if field-op? r then acc
+  else (let symbol = \name -> module-symbol (r: RenameOp).rename-module name
+        -- A foreign import also declares the entry its wrapper calls.
+        in hash-map/insert (symbol (r.rename-from <> "-foreign-entry")) (r.rename-to <> "-foreign-entry")
+             (hash-map/insert (symbol r.rename-from) r.rename-to acc))) empty ops
+
+-- ---------------------------------------------------------------- planning
+
+render-changes: WorkspaceModule -> ConcreteFile -> list/List ExactEdit -> Result String Bytes
+render-changes file concrete edits =
+  if bool/not (exactprint-roundtrip concrete) then Err ("exactprint roundtrip failed for `" <> file.workspace-module-path <> "`")
+  else case render-exact-edits concrete edits of
+    Ok bytes -> Ok bytes
+    Err e -> Err ("exactprint failed for `" <> file.workspace-module-path <> "`: " <> exact-error-text e)
+
+exact-error-text: ExactError -> String
+exact-error-text e = case e of
+  InvalidEditSpan sp -> "invalid edit span near byte " <> nat-to-string (span-offset sp)
+  OverlappingEdit a b -> "overlapping edits near bytes " <> nat-to-string (span-offset a) <> " and " <> nat-to-string (span-offset b)
+  NonUtf8Source p -> "non-UTF-8 source " <> p
+  FragmentRenderFailed m -> "fragment render failed: " <> m
+
+with-bytes: WorkspaceModule -> Bytes -> WorkspaceModule
+with-bytes file bytes =
+  let text = case from-bytes bytes of Some t -> t; None -> ""
+  in WorkspaceModule file.workspace-module-path file.workspace-module-name text bytes []
+
+record-change: Edited -> WorkspaceModule -> ConcreteFile -> list/List ExactEdit -> Edited
+record-change acc file concrete edits = case edits of
+  [] -> Edited (file : acc.ed-files) acc.ed-changed acc.ed-edits acc.ed-errors
+  _ -> case render-changes file concrete edits of
+    Err e -> Edited acc.ed-files acc.ed-changed acc.ed-edits (e : acc.ed-errors)
+    Ok bytes -> Edited (with-bytes file bytes : acc.ed-files) (hash-map/insert file.workspace-module-path bytes acc.ed-changed)
+      (acc.ed-edits + list/length-nat edits) acc.ed-errors
+
+rule-edits: PlanContext -> Edited -> ModuleIdentity -> Edited
+rule-edits ctx acc m = case plan-file ctx m of
+  Err errors -> Edited acc.ed-files acc.ed-changed acc.ed-edits (errors <> acc.ed-errors)
+  Ok edits -> record-change acc m.mi-file (m.mi-parsed).parse-result-concrete edits
+
+run-rules: Workspace -> list/List CodemodOp -> Result String (Workspace, Edited)
+run-rules ws operations =
+  let ops = renames-of operations
+      index = index-identities ws
+      facts = census index ops
+  in case first-error (list/filter-map (check-op facts) ops <> check-fields index ops) of
+    Err e -> Err e
+    Ok _ ->
+      let bundles = list/foldl (\acc m -> list/foldl (\seen (ctor, owner) -> hash-map/insert ctor owner seen) acc (m: ModuleIdentity).mi-bundles) empty index.ii-modules
+          renames = Renames (symbol-table ops) (field-table ops) index.ii-owners bundles (name-table index.ii-primitives)
+          ctx = PlanContext renames index (build-surfaces renames index) (name-table index.ii-prelude) (sweep-table True False ops)
+          planned = list/foldl (rule-edits ctx) (Edited [] empty 0 []) index.ii-modules
+      in case first-error (list/reverse planned.ed-errors) of
+        Err e -> Err e
+        Ok _ ->
+          let next = Workspace ws.workspace-root (list/map (apply-change planned.ed-changed) ws.workspace-files) ws.workspace-manifests
+          in case first-error (check-identities renames index (index-identities next)) of
+            Err e -> Err ("the edits would change what names refer to:\n  " <> e)
+            Ok _ -> Ok (next, planned)
+
+apply-change: HashMap String Bytes -> WorkspaceModule -> WorkspaceModule
+apply-change changed file = case hash-map/lookup file.workspace-module-path changed of
+  Some bytes -> with-bytes file bytes
+  None -> file
+
+plugin-edits: Workspace -> list/List SelectedPlugin -> Edited -> WorkspaceModule -> Edited
+plugin-edits ws plugins acc file = case parse-module file of
+  Err e -> Edited (file : acc.ed-files) acc.ed-changed acc.ed-edits acc.ed-errors
+  Ok parsed -> case run-plugins-module ws plugins file of
+    Err e -> Edited acc.ed-files acc.ed-changed acc.ed-edits (e : acc.ed-errors)
+    Ok edits ->
+      let next = record-change acc file parsed.parse-result-concrete edits
+      in case edits of
+        [] -> next
+        _ -> (case next.ed-files of
+          edited : _ -> (case parse-module edited of
+            Ok _ -> next
+            Err e -> Edited acc.ed-files acc.ed-changed acc.ed-edits ("edited module no longer parses: " <> library-error-text e : acc.ed-errors))
+          [] -> next)
+
+resolve-plugin-list: Workspace -> list/List SelectedPlugin -> list/List SelectedPlugin -> Result String (list/List SelectedPlugin)
+resolve-plugin-list ws plugins acc = case plugins of
+  [] -> Ok (list/reverse acc)
+  p : rest -> case resolve-selected-plugin ws p of
+    Err e -> Err e
+    Ok resolved -> resolve-plugin-list ws rest (resolved : acc)
+
+-- ---------------------------------------------------------------- writing
+
+write-changed: list/List (String, Bytes) -> Nat -> [IO r] Result String Nat
+write-changed files count = case files of
+  [] -> Ok count
+  (target, bytes) : rest ->
+    let path = from-string target
+        temp = from-string (target <> ".codemod.tmp")
+    in case write temp bytes of
+      Err _ -> Err ("cannot write temp for `" <> target <> "`")
+      Ok _ -> case rename temp path of
+        Err _ -> Err ("cannot rename temp for `" <> target <> "`")
+        Ok _ -> write-changed rest (count + 1)
+
+sweep-files: SweepTable -> list/List (String, String) -> list/List (String, String, Nat)
+sweep-files table texts = list/filter-map (\(path, text) -> case sweep-text table text of
+  Some (next, count) -> Some (path, next, count)
+  None -> None) texts
+
+apply-rule-file: Bool -> Workspace -> RuleFile -> [IO r] Result String CodemodSummary
+apply-rule-file should-write ws rules = case resolve-plugin-list ws rules.rule-plugins [] of
+  Err e -> Err e
+  Ok plugins ->
+    let ruled = case renames-of rules.rule-operations of
+          [] -> Ok (ws, Edited [] empty 0 [])
+          _ -> run-rules ws rules.rule-operations
+    in case ruled of
+      Err e -> Err e
+      Ok (next, planned) ->
+        let final = case plugins of
+              [] -> planned
+              _ -> list/foldl (plugin-edits next plugins) (Edited [] planned.ed-changed planned.ed-edits []) next.workspace-files
+        in case first-error (list/reverse final.ed-errors) of
+          Err e -> Err e
+          Ok _ -> do
+            texts <- matching-texts ws.workspace-root rules.rule-sweep-globs
+            let swept = sweep-files (sweep-table rules.rule-qualified-paths rules.rule-kebab-identifiers (renames-of rules.rule-operations)) texts
+            let changed = to-list final.ed-changed <> list/map (\(path, text, count) -> (path, to-bytes text)) swept
+            let edits = list/foldl (\total (path, text, count) -> total + count) final.ed-edits swept
+            let summary = \files -> CodemodSummary files edits (list/length-nat plugins)
+            if should-write then (case write-changed changed 0 of Err e -> Err e; Ok files -> Ok (summary files))
+               else Ok (summary (list/length-nat changed))

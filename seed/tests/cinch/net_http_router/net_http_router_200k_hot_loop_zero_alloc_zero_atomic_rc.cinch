@@ -1,22 +1,25 @@
 
+import net/http/router as router
 import data/bool
 import data/bytes
 import data/core
 import data/machine
 import data/result
-import data/string
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import engine/types
-import net/http/router
+import net/http/router (
+  route-method-get, route-method-post, route-method-delete, route-method-patch, Frozen, builder-new,
+  add, freeze, destroy, match-dma, param-get)
 import prim/atomic
 
-add-r: Result String RouterBuilder -> U8 -> String -> U32 -> Result String RouterBuilder
+add-r: Result String router/Builder -> U8 -> String -> U32 -> Result String router/Builder
 add-r res m pat hid = case res of
   Err e -> Err e
-  Ok b -> router-add b m pat hid
+  Ok b -> add b m pat hid
 
-build-bench-router: Unit -> Result String RouterBuilder
+build-bench-router: Unit -> Result String router/Builder
 build-bench-router _ =
-  let r0 = Ok (router-builder-new ()) in
+  let r0 = Ok (builder-new ()) in
   let r1 = add-r r0 route-method-get "/" 1 in
   let r2 = add-r r1 route-method-get "/healthz" 2 in
   let r3 = add-r r2 route-method-get "/metrics" 3 in
@@ -36,16 +39,16 @@ build-bench-router _ =
 
 copy-str-to-dma: U64 -> String -> [MVar] U32
 copy-str-to-dma dst s =
-  let b = string-to-bytes s in
-  let n = bytes-len-i64 b in
+  let b = to-bytes s in
+  let n = len-i64 b in
   let _ = copy-loop dst b 0 n in
   wrapping-i64-to-u32 n
 
 copy-loop: U64 -> Bytes -> I64 -> I64 -> [MVar] Unit
 copy-loop dst b i n =
   if ge-i64 i n then ()
-  else if 0 <= i && i < bytes-len-i64 b then
-    let _ = raw-store-u8 (wrapping-u64-to-i64 (wrapping-add-u64 dst (wrapping-i64-to-u64 i))) (bytes-get-u8-at b i) in
+  else if 0 <= i && i < len-i64 b then
+    let _ = raw-store-u8 (wrapping-u64-to-i64 (wrapping-add-u64 dst (wrapping-i64-to-u64 i))) (get-u8-at b i) in
     copy-loop dst b (wrapping-add-i64 i 1) n
   else ()
 
@@ -55,7 +58,7 @@ copy-loop dst b i n =
 --   3. Wildcard catch-all route with backtracking past static sibling
 --   4. 405 Method Not Allowed fallback with Allow bitmask check
 #[no-alloc]
-bench-loop: RouterFrozen
+bench-loop: Frozen
   -> I64
   -> I64 -> U32
   -> I64 -> U32
@@ -67,12 +70,12 @@ bench-loop: RouterFrozen
 bench-loop router scratch p0 l0 p1 l1 p2 l2 p3 l3 rem acc =
   if eq-u32 rem 0 then acc
   else
-    let m0 = router-match-dma router route-method-get p0 l0 scratch in
-    let sp0 = router-param-get scratch 2 in
-    let m1 = router-match-dma router route-method-get p1 l1 scratch in
-    let sp1 = router-param-get scratch 3 in
-    let m2 = router-match-dma router route-method-get p2 l2 scratch in
-    let m3 = router-match-dma router route-method-post p3 l3 scratch in
+    let m0 = match-dma router route-method-get p0 l0 scratch in
+    let sp0 = param-get scratch 2 in
+    let m1 = match-dma router route-method-get p1 l1 scratch in
+    let sp1 = param-get scratch 3 in
+    let m2 = match-dma router route-method-get p2 l2 scratch in
+    let m3 = match-dma router route-method-post p3 l3 scratch in
     let s0 = wrapping-add-u64 (u32-to-u64 m0.match-handler-id) (u32-to-u64 sp0.param-len) in
     let s1 = wrapping-add-u64 (u32-to-u64 m1.match-handler-id) (u32-to-u64 sp1.param-len) in
     let s2 = wrapping-add-u64 (u32-to-u64 m2.match-handler-id) (u16-to-u64 m3.match-allow-mask) in
@@ -84,12 +87,12 @@ main =
   case build-bench-router () of
     Err _ -> 1
     Ok builder ->
-      case router-freeze builder of
+      case freeze builder of
         Err _ -> 2
         Ok router ->
           let dma = engine-dma-alloc 4096 4096 in
           if eq-u64 dma 0 then
-            let _ = router-destroy router in
+            let _ = destroy router in
             3
           else
             -- Layout in DMA scratch page:
@@ -113,7 +116,7 @@ main =
             let allocs = engine-thread-alloc-count () in
             let atomic-rcs = engine-thread-atomic-rc-count () in
             let _ = engine-dma-free dma 4096 in
-            let _ = router-destroy router in
+            let _ = destroy router in
             -- Expected per-round step:
             --   m0.hid(10) + sp0.len(4: "4201") + m1.hid(13) + sp1.len(3: "app")
             --   + m2.hid(15) + m3.allow(GET|DELETE|PATCH = 1|16|32 = 49) = 94

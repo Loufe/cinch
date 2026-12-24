@@ -1,5 +1,8 @@
 -- Runtime checks of the type engine. The input determines rigid region
 -- identities after compilation, so the row solver runs in the executable.
+import data/list as list
+import data/string as string
+import data/bytes as bytes
 import cinch/nominal (GlobalSymbol)
 import cinch/type/syntax (KEffect, KFun, KRegion, KRow, KType, Quant, Store, UApp, UArg, UBound, UCon, UEnd, UFun, UFunEff, UMeta, URigid, URow, URowJoin, UTuple, UType)
 import cinch/type/pretty (arrow-constructor-kind, empty-store, enter-level, fresh-id)
@@ -8,19 +11,19 @@ import cinch/type (Requirement, generalize, instantiate, open-qualified, qualifi
 import cinch/core/syntax (CApplyEff, CEGiven, CENeeded, CLambda, CPWild, CQualifiedUse, CUnit, CUse, CWith, CoreGiven, core-effects)
 import cinch/dictionary (resolve-dictionary-term)
 import text/lex/token (Span)
-import data/path (path-from-string)
-import effect/fs (fs-read, fs-write)
+import data/path (from-string)
+import effect/fs (read, write)
 
 sp: Span
 sp = Span 0 0 1 1
 clean: Store -> Bool
-clean st = case store-errors st of Nil -> True; other -> False
+clean st = case store-errors st of list/Nil -> True; other -> False
 equal: UType -> UType -> Bool
 equal a b = clean (unify sp a b (empty-store "effect-types"))
-row: List UType -> UType
+row: list/List UType -> UType
 row labels = URow (spine labels)
-spine: List UType -> UType
-spine labels = case labels of Nil -> UEnd; Cons label rest -> UArg label (spine rest)
+spine: list/List UType -> UType
+spine labels = case labels of list/Nil -> UEnd; list/Cons label rest -> UArg label (spine rest)
 io: UType -> UType
 io r = UApp (UCon "kernel.IO" (KFun KRegion KEffect)) r
 async: UType -> UType
@@ -36,7 +39,7 @@ basic r s =
   equal (row [io r, divergence]) (row [divergence, io r])
     && equal (row [io r, io r]) (row [io r])
     && not (equal (row [io r]) (row [io s]))
-    && equal (UFun unit unit) (UFunEff unit (row Nil) unit)
+    && equal (UFun unit unit) (UFunEff unit (row list/Nil) unit)
     && not (equal (UFun unit unit) (UFunEff unit (row [io r]) unit))
     && not (equal (UFunEff unit (row [io r]) unit) (UFun unit unit))
     && not (equal (row [io unit]) (row [io unit]))
@@ -52,27 +55,27 @@ transactional r s = case fresh-meta KRegion (empty-store "effect-types") of
   (unknown, start) ->
     let rejected = unify sp (row [io unknown, async unknown]) (row [io r, async s]) start in
     not (clean rejected) && (case normalize rejected unknown of UMeta id KRegion -> True; other -> False)
-sparse-cells: Nat -> Store -> (List UType, Store)
-sparse-cells remaining st = if remaining == 0 then (Nil, st) else
+sparse-cells: Nat -> Store -> (list/List UType, Store)
+sparse-cells remaining st = if remaining == 0 then (list/Nil, st) else
   let (gap, skipped) = fresh-id st in
   let (metavar, next) = fresh-meta KType skipped in
   let (others, done) = sparse-cells (remaining - 1) next in
-  (Cons metavar others, done)
-solve-cells: UType -> List UType -> Store -> Store
+  (list/Cons metavar others, done)
+solve-cells: UType -> list/List UType -> Store -> Store
 solve-cells ty metas st = case metas of
-  Nil -> st
-  Cons metavar rest -> solve-cells ty rest (unify sp metavar ty st)
-cells-match: Store -> Store -> UType -> List UType -> Bool
+  list/Nil -> st
+  list/Cons metavar rest -> solve-cells ty rest (unify sp metavar ty st)
+cells-match: Store -> Store -> UType -> list/List UType -> Bool
 cells-match original solved ty metas = case metas of
-  Nil -> True
-  Cons metavar rest -> same-shape (normalize original metavar) metavar && same-shape (normalize solved metavar) ty
+  list/Nil -> True
+  list/Cons metavar rest -> same-shape (normalize original metavar) metavar && same-shape (normalize solved metavar) ty
     && cells-match original solved ty rest
 cell-snapshots: Nat -> Bool
 cell-snapshots n =
   let (oldest, first) = fresh-meta KType (empty-store "cell snapshots") in
   let (gap, skipped) = fresh-id first in
   let (more, original) = sparse-cells n skipped in
-  let metas = Cons oldest more in
+  let metas = list/Cons oldest more in
   let nat = UCon "Nat" KType in
   let int = UCon "Int" KType in
   let left = solve-cells nat metas original in
@@ -122,7 +125,7 @@ opening r =
   let scheme = qualified [Quant 0 "r" KRegion False, Quant 1 "e" KRow False]
         [Requirement "io" (capability region)] (UFunEff (UCon "Unit" KType) effects (capability region)) in
   case open-qualified False scheme (empty-store "effect-types") of
-    (UFunEff arg actual-row result, Cons requirement Nil, pairs, start) ->
+    (UFunEff arg actual-row result, list/Cons requirement list/Nil, pairs, start) ->
       let checked = unify sp result (capability r) (unify sp actual-row (row [io r]) start) in
       clean checked && equal (normalize checked (requirement.ty)) (capability r)
         && equal (normalize checked actual-row) (row [io r]) && scheme-arity scheme == 1
@@ -132,8 +135,8 @@ generalization = case fresh-meta KRegion (enter-level (empty-store "effect-types
   (region, first) -> case fresh-meta KRow first of
     (effects, start) ->
       let ty = UFunEff (UCon "Unit" KType) effects (capability region) in
-      let scheme = generalize 0 Nil ty start in
-      list-length (scheme-params scheme) == 2 && (case instantiate scheme start of
+      let scheme = generalize 0 list/Nil ty start in
+      length-nat (scheme-params scheme) == 2 && (case instantiate scheme start of
         (UFunEff arg actual-row result, done) -> clean done && kind-equal (type-kind actual-row) KRow
           && (case result of UApp head actual-region -> kind-equal (type-kind actual-region) KRegion; other -> False)
         other -> False)
@@ -144,19 +147,19 @@ core-check r =
   let given = CoreGiven sp "#runtime" (capability r) in
   let request = CQualifiedUse sp (UFunEff unit effects unit) (GlobalSymbol "b.operation") "builtin" [r] [CENeeded sp (capability r) [given]] in
   let call = CApplyEff sp unit effects request (CUnit sp unit) in
-  let supplied = CWith sp unit given (CUse sp (capability r) (GlobalSymbol "argument") "local" Nil) call in
+  let supplied = CWith sp unit given (CUse sp (capability r) (GlobalSymbol "argument") "local" list/Nil) call in
   let classes = [("b.Io", KFun KRegion KType)] in
-  let (resolved, checked) = resolve-dictionary-term classes Nil supplied (empty-store "effect-types") in
-  let (outside, refused) = resolve-dictionary-term classes Nil call (empty-store "effect-types") in
+  let (resolved, checked) = resolve-dictionary-term classes list/Nil supplied (empty-store "effect-types") in
+  let (outside, refused) = resolve-dictionary-term classes list/Nil call (empty-store "effect-types") in
   let (duplicate, duplicate-store) = resolve-dictionary-term classes [given] supplied (empty-store "effect-types") in
-  let forged = CWith sp (UCon "Bool" KType) given (CUse sp (capability r) (GlobalSymbol "argument") "local" Nil) call in
-  let (wrong-result, wrong-store) = resolve-dictionary-term classes Nil forged (empty-store "effect-types") in
+  let forged = CWith sp (UCon "Bool" KType) given (CUse sp (capability r) (GlobalSymbol "argument") "local" list/Nil) call in
+  let (wrong-result, wrong-store) = resolve-dictionary-term classes list/Nil forged (empty-store "effect-types") in
   let closure = CLambda sp (UFunEff unit effects unit) (CPWild sp unit) resolved in
   clean checked && not (clean refused) && not (clean duplicate-store) && not (clean wrong-store) && equal (core-effects resolved) effects
-    && equal (core-effects closure) (row Nil)
-    && not (clean (include-effects sp (core-effects resolved) (row Nil) (empty-store "effect-types")))
+    && equal (core-effects closure) (row list/Nil)
+    && not (clean (include-effects sp (core-effects resolved) (row list/Nil) (empty-store "effect-types")))
     && (case resolved of
-      CWith s ty scope value (CApplyEff a result actual-row (CQualifiedUse c function (GlobalSymbol name) role actuals (Cons (CEGiven e goal symbol) Nil)) argument) -> string-compare symbol (scope.symbol) == 0
+      CWith s ty scope value (CApplyEff a result actual-row (CQualifiedUse c function (GlobalSymbol name) role actuals (list/Cons (CEGiven e goal symbol) list/Nil)) argument) -> string/compare symbol (scope.symbol) == 0
       other -> False)
 joined-meta: UType -> Bool
 joined-meta r = case fresh-meta KRow (empty-store "effect-types") of
@@ -178,7 +181,7 @@ arrow-application reverse r = case fresh-meta (KFun KType KType) (empty-store "e
       let solved = if reverse then unify sp arrow application start else unify sp application arrow start in
       let refused = if reverse then unify sp effectful application start else unify sp application effectful start in
       let partial = UApp (UCon "(->)" arrow-constructor-kind) unit in
-      clean solved && equal (normalize solved former) partial && equal (normalize solved effects) (row Nil)
+      clean solved && equal (normalize solved former) partial && equal (normalize solved effects) (row list/Nil)
         && not (clean refused)
         && (case normalize refused former of UMeta id (KFun KType KType) -> True; other -> False)
 
@@ -212,9 +215,9 @@ tests id =
     && cell-snapshots (15 + id) && cell-snapshots (64 + id)
 
 main: [IO] Int
-main unit = case fs-read (path-from-string "case.txt") of
+main unit = case read (from-string "case.txt") of
   Err error -> 250
-  Ok bytes -> let ok = tests (bytes-len bytes) in
-    case fs-write (path-from-string "effect-report.txt") (string-to-bytes (if ok then "ok" else "failed")) of
+  Ok bytes -> let ok = tests (bytes/len bytes) in
+    case write (from-string "effect-report.txt") (to-bytes (if ok then "ok" else "failed")) of
       Err error -> 251
       Ok unit -> if ok then 0 else 1

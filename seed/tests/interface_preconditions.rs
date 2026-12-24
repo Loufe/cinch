@@ -38,7 +38,7 @@ fn numeric_conditions_keep_checked_argument_positions_and_reexports() {
     assert_eq!(measure.identity, "Untrusted.bytes-len");
     assert_eq!(measure.resolved.scheme, "(Nat -> Nat)");
     assert!(measure.resolved.nominals.is_empty() && measure.resolved.measures.is_empty());
-    assert_eq!(&measure.total_body, untrusted.exports.values.iter().find(|v| v.name == "bytes-len").unwrap().total_body.as_ref().unwrap());
+    assert_eq!(&measure.total_body, untrusted.exports.values.iter().find(|v| v.name == "len").unwrap().total_body.as_ref().unwrap());
     let actual = measure.total_body.get("Untrusted.bytes-len").unwrap();
     assert_eq!(actual.parameters, [cinch::total::Sort::Nat]);
     assert_eq!(actual.result, cinch::total::Sort::Nat);

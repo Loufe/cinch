@@ -253,7 +253,7 @@ def main():
         # The second refusal requires admitting the entire real interface
         # package, before attempting to open the object configuration.
         for package, config, expected in (
-            ("missing.cpk", stage / "base-objects.json", b"SysNotFound"),
+            ("missing.cpk", stage / "base-objects.json", b"NotFound"),
             (stage / "base.cpk", "missing.json", b"cannot read runtime object configuration"),
         ):
             normal, fast = (worker_refusal(work, exe, package, config, expected)

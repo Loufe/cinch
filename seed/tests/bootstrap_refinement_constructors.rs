@@ -35,7 +35,7 @@ fn compiled_cinch_checks_explicit_refinement_proofs_and_payload_identity() {
     let cases = vec![
         ("imported Int constructor", common::cinch_corpus::source("bootstrap_refinement_constructors", "compiled_cinch_checks_explicit_refinement_proofs_and_payload_identity_2").to_string(), true),
         ("imported Nat constructor", common::cinch_corpus::source("bootstrap_refinement_constructors", "compiled_cinch_checks_explicit_refinement_proofs_and_payload_identity_3").to_string(), true),
-        ("actual int-div caller", common::cinch_corpus::source("bootstrap_refinement_constructors", "compiled_cinch_checks_explicit_refinement_proofs_and_payload_identity_4").to_string(), true),
+        ("actual int/div caller", common::cinch_corpus::source("bootstrap_refinement_constructors", "compiled_cinch_checks_explicit_refinement_proofs_and_payload_identity_4").to_string(), true),
         ("dependent Nat remainder constructor", common::cinch_corpus::source("bootstrap_refinement_constructors", "compiled_cinch_checks_explicit_refinement_proofs_and_payload_identity_18").to_string(), true),
         ("dependent Nat remainder retained local", common::cinch_corpus::source("bootstrap_refinement_constructors", "compiled_cinch_checks_explicit_refinement_proofs_and_payload_identity_19").to_string(), true),
         ("dependent Nat remainder wrong proof", common::cinch_corpus::source("bootstrap_refinement_constructors", "compiled_cinch_checks_explicit_refinement_proofs_and_payload_identity_20").to_string(), false),

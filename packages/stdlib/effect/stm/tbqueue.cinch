@@ -20,13 +20,16 @@
 -- Module scheme (design/base-library.md): a concrete type over
 -- `Effect.Stm`, shipped beside it.
 
+import effect/stm as stm
 import data/list
 import data/machine (wrapping-add-u64, wrapping-sub-u64)
-import effect/stm
+import effect/stm (
+  STM, retry, check, stm-pure, stm-bind, stm-then, tvar-new, tvar-read, tvar-write, tvar-modify,
+  tvar-new-io)
 
-export TBQueue, tbqueue-new, tbqueue-new-io, tbqueue-capacity
-export tbqueue-write, tbqueue-read, tbqueue-try-write, tbqueue-try-read
-export tbqueue-length, tbqueue-is-empty, tbqueue-is-full
+export TBQueue, new, new-io, capacity
+export write, read, try-write, try-read
+export length, is-empty, is-full
 
 -- The capacity, the number of elements held, the front (next out
 -- first) and the back (last in first).
@@ -35,52 +38,52 @@ data TBQueue a
 
 -- A queue that holds at most `capacity` elements. A capacity of zero
 -- makes a queue no write can ever enter.
-tbqueue-new: forall a. U64 -> STM (TBQueue a)
-tbqueue-new capacity =
+new: forall a. U64 -> STM (TBQueue a)
+new capacity =
   stm-bind (tvar-new 0) (\count ->
     stm-bind (tvar-new Nil) (\front ->
-      stm-map (\back -> MkTBQueue capacity count front back) (tvar-new Nil)))
+      stm/map (\back -> MkTBQueue capacity count front back) (tvar-new Nil)))
 
-tbqueue-new-io: forall a. U64 -> [STM] TBQueue a
-tbqueue-new-io capacity = MkTBQueue capacity (tvar-new-io 0) (tvar-new-io Nil) (tvar-new-io Nil)
+new-io: forall a. U64 -> [STM] TBQueue a
+new-io capacity = MkTBQueue capacity (tvar-new-io 0) (tvar-new-io Nil) (tvar-new-io Nil)
 
-tbqueue-capacity: forall a. TBQueue a -> U64
-tbqueue-capacity (MkTBQueue capacity _ _ _) = capacity
+capacity: forall a. TBQueue a -> U64
+capacity (MkTBQueue capacity _ _ _) = capacity
 
 -- Append `x`, or answer False when the queue is full.
-tbqueue-try-write: forall a. TBQueue a -> a -> STM Bool
-tbqueue-try-write (MkTBQueue capacity count _ back) x = stm-bind (tvar-read count) (\n ->
+try-write: forall a. TBQueue a -> a -> STM Bool
+try-write (MkTBQueue capacity count _ back) x = stm-bind (tvar-read count) (\n ->
   if n < capacity then
-    stm-then (tvar-write count (wrapping-add-u64 n 1)) (stm-map (\_ -> True) (tvar-modify back (\xs -> Cons x xs)))
+    stm-then (tvar-write count (wrapping-add-u64 n 1)) (stm/map (\_ -> True) (tvar-modify back (\xs -> Cons x xs)))
   else stm-pure False)
 
 -- Append `x`. Waits while the queue is full.
-tbqueue-write: forall a. TBQueue a -> a -> STM Unit
-tbqueue-write q x = stm-bind (tbqueue-try-write q x) (\ok -> check ok)
+write: forall a. TBQueue a -> a -> STM Unit
+write q x = stm-bind (try-write q x) (\ok -> check ok)
 
 -- The oldest element, removed, or `None` when the queue is empty.
-tbqueue-try-read: forall a. TBQueue a -> STM (Option a)
-tbqueue-try-read (MkTBQueue _ count front back) = stm-bind (tvar-read count) (\n ->
+try-read: forall a. TBQueue a -> STM (Option a)
+try-read (MkTBQueue _ count front back) = stm-bind (tvar-read count) (\n ->
   if 0 < n then
     stm-then (tvar-write count (wrapping-sub-u64 n 1)) (stm-bind (tvar-read front) (\xs -> case xs of
-      Cons x rest -> stm-map (\_ -> Some x) (tvar-write front rest)
+      Cons x rest -> stm/map (\_ -> Some x) (tvar-write front rest)
       Nil -> stm-bind (tvar-read back) (\ys -> case reverse ys of
         -- The count says an element exists, so one of the lists has it.
         Nil -> stm-pure None
-        Cons y rest -> stm-then (tvar-write back Nil) (stm-map (\_ -> Some y) (tvar-write front rest)))))
+        Cons y rest -> stm-then (tvar-write back Nil) (stm/map (\_ -> Some y) (tvar-write front rest)))))
   else stm-pure None)
 
 -- The oldest element, removed. Waits while the queue is empty.
-tbqueue-read: forall a. TBQueue a -> STM a
-tbqueue-read q = stm-bind (tbqueue-try-read q) (\v -> case v of
+read: forall a. TBQueue a -> STM a
+read q = stm-bind (try-read q) (\v -> case v of
   None -> retry
   Some x -> stm-pure x)
 
-tbqueue-length: forall a. TBQueue a -> STM U64
-tbqueue-length (MkTBQueue _ count _ _) = tvar-read count
+length: forall a. TBQueue a -> STM U64
+length (MkTBQueue _ count _ _) = tvar-read count
 
-tbqueue-is-empty: forall a. TBQueue a -> STM Bool
-tbqueue-is-empty q = stm-map (\n -> n == 0) (tbqueue-length q)
+is-empty: forall a. TBQueue a -> STM Bool
+is-empty q = stm/map (\n -> n == 0) (length q)
 
-tbqueue-is-full: forall a. TBQueue a -> STM Bool
-tbqueue-is-full (MkTBQueue capacity count _ _) = stm-map (\n -> capacity <= n) (tvar-read count)
+is-full: forall a. TBQueue a -> STM Bool
+is-full (MkTBQueue capacity count _ _) = stm/map (\n -> capacity <= n) (tvar-read count)

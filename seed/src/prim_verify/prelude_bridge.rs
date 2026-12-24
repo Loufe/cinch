@@ -107,6 +107,11 @@ pub fn extract_source_obligations_for_word_bits(
     Ok(out)
 }
 
+/// `clmul-u64` as a specification spells it: `prim/wide.clmul-u64`, unqualified.
+fn is_clmul(op: &str) -> bool {
+    op == crate::known::split_identity("prim/wide.clmul-u64").1
+}
+
 #[crate::grows_stack]
 fn collect_equations(
     module: &str,
@@ -2373,7 +2378,7 @@ fn lower_spec_app_ctx(
                 let (nb, _) = b.as_scalar()?;
                 return Ok(SpecVal::scalar(g.or(na, nb), false));
             }
-            "clmul-u64" => {
+            _ if is_clmul(op) => {
                 let h64 = scalar_hint(SemTy::Bv(64), false);
                 let a = lower_spec_term_ctx(g, args[0], env, Some(&h64), ctx, fuel)?;
                 let b = lower_spec_term_ctx(g, args[1], env, Some(&h64), ctx, fuel)?;
@@ -2736,7 +2741,7 @@ fn eval_spec_op_vals(
                 let (nb, _) = vals[1].as_scalar()?;
                 return Ok(SpecVal::scalar(g.or(na, nb), false));
             }
-            "clmul-u64" => {
+            _ if is_clmul(op) => {
                 let (na, _) = vals[0].as_scalar()?;
                 let (nb, _) = vals[1].as_scalar()?;
                 return Ok(SpecVal::scalar(g.bv_clmul(na, nb), false));

@@ -7,28 +7,29 @@
 -- the encoded 128-bit message length is exact for every input shorter than 2^64
 -- bytes. Checkpoint input and returned buffers never alias the state.
 
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
-import data/machine
+import data/bytes hiding (set, len)
+import data/machine hiding (BigEndian, LittleEndian)
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide
 import prim/wide (cpu-has-sha512, sha512-h-u128, sha512-h2-u128, sha512-su0-u128, sha512-su1-u128)
 import text/binary
 
-export sha512-size, sha384-size, sha512t224-size, sha512t256-size, sha512-block-size
-export sha512-sum, sha384-sum, sha512t224-sum, sha512t256-sum
-export Sha512State, sha512-state, sha384-state, sha512t224-state, sha512t256-state
-export sha512-state-update, sha512-state-reset, sha512-state-size, sha512-state-block-size
-export sha512-state-sum, sha512-state-append, sha512-state-save, sha512-state-append-save, sha512-state-load
-export Sha512StateError, InvalidSha512StateIdentifier, InvalidSha512StateSize, sha512-state-error-message
+export size, sha384-size, sha512t224-size, sha512t256-size, block-size
+export sum, sha384-sum, sha512t224-sum, sha512t256-sum
+export State, state, sha384-state, sha512t224-state, sha512t256-state
+export state-update, state-reset, state-size, state-block-size
+export state-sum, state-append, state-save, state-append-save, state-load
+export StateError, InvalidSha512StateIdentifier, InvalidSha512StateSize, state-error-message
 
 -- | SHA-512 digest size in bytes, always 64.
-sha512-size: U64
-sha512-size = 64
+size: U64
+size = 64
 
 -- | SHA-384 digest size in bytes, always 48.
 sha384-size: U64
@@ -43,8 +44,8 @@ sha512t256-size: U64
 sha512t256-size = 32
 
 -- | Compression block size in bytes for every variant, always 128.
-sha512-block-size: U64
-sha512-block-size = 128
+block-size: U64
+block-size = 128
 
 -- | Private complete chaining value: eight unsigned 64-bit words a through h.
 data Sha512Words
@@ -52,34 +53,34 @@ data Sha512Words
   | Words512: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> Sha512Words
 
 -- | An immutable variant code, wrapping byte count, copied partial block and chaining value.
-data Sha512State
+data State
   -- | Variant codes 4 to 7 select SHA-384, SHA-512/224, SHA-512/256 and SHA-512.
   -- Private pending bytes have length count modulo 128, always below one full block.
-  | State512: U8 -> U64 -> Bytes -> Sha512Words -> Sha512State
+  | State512: U8 -> U64 -> Bytes -> Sha512Words -> State
 
 -- | Start a variant with its standard chaining value and no pending bytes.
-initial: U8 -> Sha512State
-initial variant = State512 variant 0 (bytes-new 0) (sha512-initial-words variant)
+initial: U8 -> State
+initial variant = State512 variant 0 (new 0) (sha512-initial-words variant)
 
 -- | Initial SHA-512 state.
-sha512-state: Sha512State
-sha512-state = initial 7
+state: State
+state = initial 7
 
 -- | Initial SHA-384 state, with its distinct chaining value.
-sha384-state: Sha512State
+sha384-state: State
 sha384-state = initial 4
 
 -- | Initial SHA-512/224 state, whose chaining value comes from the standard generation function.
-sha512t224-state: Sha512State
+sha512t224-state: State
 sha512t224-state = initial 5
 
 -- | Initial SHA-512/256 state, whose chaining value comes from the standard generation function.
-sha512t256-state: Sha512State
+sha512t256-state: State
 sha512t256-state = initial 6
 
 -- | Compute a fresh 64-byte network-order SHA-512 digest of a complete input.
-sha512-sum: Bytes -> Bytes
-sha512-sum input = one-shot 7 input
+sum: Bytes -> Bytes
+sum input = one-shot 7 input
 
 -- | Compute a fresh 48-byte network-order SHA-384 digest of a complete input.
 sha384-sum: Bytes -> Bytes
@@ -97,48 +98,48 @@ sha512t256-sum input = one-shot 6 input
 one-shot: U8 -> Bytes -> Bytes
 one-shot variant input =
   let
-    n = bytes-len input
-    count = wrapping-i64-to-u64 (nat-to-i64 n)
+    n = bytes/len input
+    count = wrapping-i64-to-u64 (to-i64 n)
     words = blocks-from (sha512-initial-words variant) input 0
-    tail = nat-rem n 128
+    tail = rem n 128
   in if tail <= n then render variant (finish-interval count input (n - tail) tail words)
   else render variant words
 
 -- | Consume a complete chunk without mutating any previous state or retaining the input buffer.
 -- Empty chunks preserve the supplied state. Counts use explicit unsigned 64-bit wrapping.
-sha512-state-update: Sha512State -> Bytes -> Sha512State
-sha512-state-update state input = if bytes-len input == 0 then state else case state of
+state-update: State -> Bytes -> State
+state-update state input = if bytes/len input == 0 then state else case state of
   State512 variant count pending words -> update-fields variant count pending words input
 
 -- | Complete a pending partial block first, then process the remaining whole blocks.
-update-fields: U8 -> U64 -> Bytes -> Sha512Words -> Bytes -> Sha512State
+update-fields: U8 -> U64 -> Bytes -> Sha512Words -> Bytes -> State
 update-fields variant count pending words input = with (add = WrappingAddU64) in
   let
-    total = count + wrapping-i64-to-u64 (nat-to-i64 (bytes-len input))
-    have = bytes-len pending
+    total = count + wrapping-i64-to-u64 (to-i64 (bytes/len input))
+    have = bytes/len pending
   in if have < 128 then
     if have == 0 then process-from variant total words input 0
     else
       let needed = 128 - have in
-      if bytes-len input < needed then State512 variant total (join pending input) words
+      if bytes/len input < needed then State512 variant total (join pending input) words
       else do
-        let block = bytes-new 128
-        bytes-copy-range block pending 0 0 have
-        bytes-copy-range block input have 0 needed
+        let block = new 128
+        copy-range block pending 0 0 have
+        copy-range block input have 0 needed
         process-from variant total (blocks-from words block 0) input needed
   else State512 variant count pending words
 
 -- | Process every complete suffix block and retain only a fresh final partial block.
-process-from: U8 -> U64 -> Sha512Words -> Bytes -> Nat -> Sha512State
+process-from: U8 -> U64 -> Sha512Words -> Bytes -> Nat -> State
 process-from variant total words input start =
-  if start <= bytes-len input then
+  if start <= bytes/len input then
     let
-      remaining = bytes-len input - start
-      next = blocks-from words input (nat-to-i64 start)
-      tail = nat-rem remaining 128
-    in if tail <= bytes-len input then State512 variant total (part input (bytes-len input - tail) tail) next
-    else State512 variant total (bytes-new 0) next
-  else State512 variant total (bytes-new 0) words
+      remaining = bytes/len input - start
+      next = blocks-from words input (to-i64 start)
+      tail = rem remaining 128
+    in if tail <= bytes/len input then State512 variant total (part input (bytes/len input - tail) tail) next
+    else State512 variant total (new 0) next
+  else State512 variant total (new 0) words
 
 -- | Reverse the bytes of a word so an explicit little-endian store writes network order.
 wire-word: U64 -> U64
@@ -147,35 +148,35 @@ wire-word word = swap-bytes-u64 word
 -- | Copy an exact interval into fresh storage without retaining a mutable source alias.
 part: Bytes -> Nat -> Nat -> Bytes
 part input start count =
-  if start + count <= bytes-len input then do
-    let out = bytes-new count
-    bytes-copy-range out input 0 start count
+  if start + count <= bytes/len input then do
+    let out = new count
+    copy-range out input 0 start count
     out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two intervals in fresh storage, preserving both inputs.
 join: Bytes -> Bytes -> Bytes
 join first last = do
   let
-    n1 = bytes-len-i64 first
-    n2 = bytes-len-i64 last
+    n1 = len-i64 first
+    n2 = len-i64 last
     total = case checked-add-i64 n1 n2 of
       Some t -> t
       None -> 9223372036854775807
-    out = if 0 <= total then bytes-new (nat-from-i64 total) else bytes-new 0
-    n = nat-from-i64 n1
-    m = nat-from-i64 n2
-  if n <= bytes-len out && n <= bytes-len first then bytes-copy-range out first 0 0 n else ()
-  if n + m <= bytes-len out && m <= bytes-len last then bytes-copy-range out last n 0 m else ()
+    out = if 0 <= total then new (from-i64 total) else new 0
+    n = from-i64 n1
+    m = from-i64 n2
+  if n <= bytes/len out && n <= bytes/len first then copy-range out first 0 0 n else ()
+  if n + m <= bytes/len out && m <= bytes/len last then copy-range out last n 0 m else ()
   out
 
 -- | Return the initial state for the same variant, preserving the supplied state.
-sha512-state-reset: Sha512State -> Sha512State
-sha512-state-reset state = case state of State512 variant count pending words -> initial variant
+state-reset: State -> State
+state-reset state = case state of State512 variant count pending words -> initial variant
 
 -- | Digest size in bytes for the state's variant: 48, 28, 32 or 64.
-sha512-state-size: Sha512State -> U64
-sha512-state-size state = case state of State512 variant count pending words -> digest-size-u64 variant
+state-size: State -> U64
+state-size state = case state of State512 variant count pending words -> digest-size-u64 variant
 
 -- | Map a variant code to its digest size in bytes as U64.
 digest-size-u64: U8 -> U64
@@ -188,8 +189,8 @@ digest-size variant =
   if eq-u8 variant 4 then 48 else if eq-u8 variant 5 then 28 else if eq-u8 variant 6 then 32 else 64
 
 -- | Compression block size in bytes, always 128 for every variant.
-sha512-state-block-size: Sha512State -> U64
-sha512-state-block-size state = sha512-block-size
+state-block-size: State -> U64
+state-block-size state = block-size
 
 -- | Choose one or two complete finalization blocks: the 0x80 mark and 16 length bytes must fit.
 padding-size: Nat -> InRange 128 256 Nat
@@ -199,24 +200,24 @@ padding-size pending = if pending < 112 then 128 else 256
 -- The high length word carries the three bits shifted out of the wrapping 64-bit byte count.
 finish-interval: U64 -> Bytes -> Nat -> Nat -> Sha512Words -> Sha512Words
 finish-interval count input start n words =
-  if n < 128 && start + n <= bytes-len input then do
+  if n < 128 && start + n <= bytes/len input then do
     let
       size = padding-size n
-      padding = bytes-new size
-    bytes-copy-range padding input 0 start n
-    bytes-set padding n 128
-    ignore (binary-put-u64 BigEndian padding (size - 16) (count >> 61))
-    ignore (binary-put-u64 BigEndian padding (size - 8) (count << 3))
+      padding = new size
+    copy-range padding input 0 start n
+    bytes/set padding n 128
+    ignore (put-u64 BigEndian padding (size - 16) (count >> 61))
+    ignore (put-u64 BigEndian padding (size - 8) (count << 3))
     blocks-from words padding 0
   else words
 
 -- | Store one network-order word only within a checked complete destination interval.
 put-word: Bytes -> Nat -> U64 -> Unit
-put-word out pos word = if pos + 8 <= bytes-len out then bytes-store-le64 out pos (wire-word word) else ()
+put-word out pos word = if pos + 8 <= bytes/len out then store-le64 out pos (wire-word word) else ()
 
 -- | Store the leading four network-order bytes of a word, used by the 28-byte truncated variant.
 put-half: Bytes -> Nat -> U64 -> Unit
-put-half out pos word = if pos + 4 <= bytes-len out then bytes-store-le32 out pos (wrapping-u64-to-u32 (wire-word word)) else ()
+put-half out pos word = if pos + 4 <= bytes/len out then store-le32 out pos (wrapping-u64-to-u32 (wire-word word)) else ()
 
 -- | Render all eight chaining words into an existing complete network-order interval.
 put-words: Bytes -> Nat -> Sha512Words -> Unit
@@ -237,7 +238,7 @@ render variant words = case words of
   Words512 a b c d e f g h -> do
     let
       size = digest-size variant
-      out = bytes-new size
+      out = new size
     put-word out 0 a
     put-word out 8 b
     put-word out 16 c
@@ -256,28 +257,28 @@ put-upper out size e f g h = do
     else ()
 
 -- | Return the selected network-order digest in fresh storage without changing the state.
-sha512-state-sum: Sha512State -> Bytes
-sha512-state-sum state = case state of
+state-sum: State -> Bytes
+state-sum state = case state of
   State512 variant count pending words ->
-    render variant (finish-interval count pending 0 (bytes-len pending) words)
+    render variant (finish-interval count pending 0 (bytes/len pending) words)
 
 -- | Append the selected digest to a copied prefix, preserving the state and caller buffer.
-sha512-state-append: Bytes -> Sha512State -> Bytes
-sha512-state-append prefix state = join prefix (sha512-state-sum state)
+state-append: Bytes -> State -> Bytes
+state-append prefix state = join prefix (state-sum state)
 
 -- | Return 204 checkpoint bytes: ASCII sha, the variant byte, chaining words, zero-padded tail and count.
 -- Variant bytes 4, 5, 6 and 7 are SHA-384, SHA-512/224, SHA-512/256 and SHA-512. Numbers use network order.
-sha512-state-save: Sha512State -> Bytes
-sha512-state-save state = case state of
+state-save: State -> Bytes
+state-save state = case state of
   State512 variant count pending words -> do
-    let out = bytes-new 204
-    bytes-set out 0 115
-    bytes-set out 1 104
-    bytes-set out 2 97
-    bytes-set-u8 out 3 (variant-byte variant)
+    let out = new 204
+    bytes/set out 0 115
+    bytes/set out 1 104
+    bytes/set out 2 97
+    set-u8 out 3 (variant-byte variant)
     put-words out 4 words
-    if bytes-len pending < 128 then bytes-copy-range out pending 68 0 (bytes-len pending) else ()
-    ignore (binary-put-u64 BigEndian out 196 count)
+    if bytes/len pending < 128 then copy-range out pending 68 0 (bytes/len pending) else ()
+    ignore (put-u64 BigEndian out 196 count)
     out
 
 -- | Normalize a variant code to its checkpoint identifier byte; unknown codes denote SHA-512.
@@ -285,37 +286,37 @@ variant-byte: U8 -> U8
 variant-byte variant = if eq-u8 variant 4 then 4 else if eq-u8 variant 5 then 5 else if eq-u8 variant 6 then 6 else 7
 
 -- | Append the complete checkpoint to a copied prefix without mutating either input.
-sha512-state-append-save: Bytes -> Sha512State -> Bytes
-sha512-state-append-save prefix state = join prefix (sha512-state-save state)
+state-append-save: Bytes -> State -> Bytes
+state-append-save prefix state = join prefix (state-save state)
 
 -- | A checkpoint's complete variant identifier or exact byte length is invalid.
-data Sha512StateError
+data StateError
   -- | The four-byte sha/variant identifier is absent or differs from the template's variant.
-  | InvalidSha512StateIdentifier: Sha512StateError
+  | InvalidSha512StateIdentifier: StateError
   -- | Expected complete checkpoint length and actual input length, in that order.
-  | InvalidSha512StateSize: U64 -> U64 -> Sha512StateError
+  | InvalidSha512StateSize: U64 -> U64 -> StateError
 
 -- | Render identifier errors or complete required and actual checkpoint byte lengths.
-sha512-state-error-message: Sha512StateError -> String
-sha512-state-error-message error = case error of
+state-error-message: StateError -> String
+state-error-message error = case error of
   InvalidSha512StateIdentifier -> "SHA-512 state identifier is invalid"
-  InvalidSha512StateSize expected actual -> string-concat "SHA-512 state requires " (string-concat (string-from-u64 expected) (string-concat " bytes; received " (string-from-u64 actual)))
+  InvalidSha512StateSize expected actual -> concat "SHA-512 state requires " (concat (from-u64 expected) (concat " bytes; received " (from-u64 actual)))
 
 -- | Read one network-order chaining word after checking its complete interval.
 read-word: Bytes -> Nat -> U64
-read-word input pos = if pos + 8 <= bytes-len input then wire-word (bytes-load-le64 input pos) else 0
+read-word input pos = if pos + 8 <= bytes/len input then wire-word (load-le64 input pos) else 0
 
 -- | Restore every chaining and count bit, copying only the live partial block into private storage.
 -- The template selects the variant. Identifier checks precede exact-size checks; unused
 -- checkpoint tail bytes are ignored and serialized as zeros on the next save.
-sha512-state-load: Sha512State -> Bytes -> Result Sha512StateError Sha512State
-sha512-state-load template input = case template of
+state-load: State -> Bytes -> Result StateError State
+state-load template input = case template of
   State512 variant old-count old-pending old-words ->
-    let len = bytes-len-i64 input in
+    let len = len-i64 input in
     if 4 <= len then
-      if eq-u8 (bytes-get-u8-at input 0) 115 && eq-u8 (bytes-get-u8-at input 1) 104 && eq-u8 (bytes-get-u8-at input 2) 97 && eq-u8 (bytes-get-u8-at input 3) variant then
+      if eq-u8 (get-u8-at input 0) 115 && eq-u8 (get-u8-at input 1) 104 && eq-u8 (get-u8-at input 2) 97 && eq-u8 (get-u8-at input 3) variant then
         let actual = wrapping-i64-to-u64 len in
-        if eq-i64 len 204 then case binary-read-u64 BigEndian input 196 of
+        if eq-i64 len 204 then case read-u64 BigEndian input 196 of
           Err error -> Err (InvalidSha512StateSize 204 actual)
           Ok count ->
             let
@@ -330,11 +331,11 @@ sha512-state-load template input = case template of
 -- | Load sixteen input bytes as two network-order U64 lanes packed into one U128.
 load-pair: Bytes -> I64 -> U128
 load-pair input offset =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 0 <= offset && 16 <= n then
-    if nat-from-i64 offset <= nat-from-i64 n - 16 then
+    if from-i64 offset <= from-i64 n - 16 then
       let
-        raw = bytes-load-u128-at input offset
+        raw = load-u128-at input offset
         w0 = swap-bytes-u64 (wrapping-u128-to-u64 raw)
         w1 = swap-bytes-u64 (wrapping-u128-to-u64 (raw >> 64))
       in simd-u64x2-pack w0 w1
@@ -356,7 +357,7 @@ sha512-t1: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
 sha512-t1 e f g h w k = with (add = WrappingAddU64) in
   let
     s1 = rotate-right e 14 ^ rotate-right e 18 ^ rotate-right e 41
-    ch = (e & f) ^ (bit-not e & g)
+    ch = (e & f) ^ (not e & g)
   in h + s1 + ch + k + w
 
 -- | Compute the majority and lower sigma contribution to one SHA-512 round.
@@ -479,7 +480,7 @@ swap64-pair a =
 blocks-from-arm: Sha512Words -> Bytes -> I64 -> Sha512Words
 blocks-from-arm words input offset = case words of
   Words512 h0 h1 h2 h3 h4 h5 h6 h7 ->
-    blocks-loop-arm input offset (bytes-len-i64 input)
+    blocks-loop-arm input offset (len-i64 input)
       (simd-u64x2-pack h0 h1)
       (simd-u64x2-pack h2 h3)
       (simd-u64x2-pack h4 h5)
@@ -540,7 +541,7 @@ sha512-rounds-arm input next-off len r hab hcd hef hgh ab cd ef gh g0 g1 g2 g3 g
 blocks-from-portable: Sha512Words -> Bytes -> I64 -> Sha512Words
 blocks-from-portable words input offset = case words of
   Words512 h0 h1 h2 h3 h4 h5 h6 h7 ->
-    blocks-loop input offset (bytes-len-i64 input) h0 h1 h2 h3 h4 h5 h6 h7
+    blocks-loop input offset (len-i64 input) h0 h1 h2 h3 h4 h5 h6 h7
 
 -- | Outer multi-block compression loop holding all eight chaining words unboxed in registers.
 blocks-loop: Bytes -> I64 -> I64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> Sha512Words

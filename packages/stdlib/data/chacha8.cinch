@@ -9,34 +9,35 @@
 -- state, so a retained state replays exactly. The encoding records the seed and the number of outputs used
 -- within the current reseed period, plus any bytes a partial read left unread.
 
+import data/bool as bool
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
-import data/bytes/build
+import data/bytes hiding (set)
+import data/bytes/build as build
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/result
-import data/string
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
 import data/wide
 
-export ChaCha8 (..), ChaCha8Error, ChaCha8SeedSize, ChaCha8BadEncoding, ChaCha8BadReadBuffer, chacha8-error-message
-export chacha8-new, chacha8-reseed, chacha8-uint64, chacha8-read, chacha8-marshal, chacha8-unmarshal
+export ChaCha8 (..), Cha8Error, Cha8SeedSize, Cha8BadEncoding, Cha8BadReadBuffer, error-message
+export new, reseed, uint64, read, marshal, unmarshal
 
 -- | Why a seed or an encoding was refused.
-data ChaCha8Error
+data Cha8Error
   -- | The seed is not 32 bytes (its length is given).
-  | ChaCha8SeedSize: U64 -> ChaCha8Error
+  | Cha8SeedSize: U64 -> Cha8Error
   -- | The state encoding is malformed.
-  | ChaCha8BadEncoding: ChaCha8Error
+  | Cha8BadEncoding: Cha8Error
   -- | The encoding's unread-byte section is malformed.
-  | ChaCha8BadReadBuffer: ChaCha8Error
+  | Cha8BadReadBuffer: Cha8Error
 
 -- | A readable description of an error.
-chacha8-error-message: ChaCha8Error -> String
-chacha8-error-message e = case e of
-  ChaCha8SeedSize n -> "chacha8: seed must be 32 bytes"
-  ChaCha8BadEncoding -> "invalid ChaCha8 encoding"
-  ChaCha8BadReadBuffer -> "invalid ChaCha8 Read buffer encoding"
+error-message: Cha8Error -> String
+error-message e = case e of
+  Cha8SeedSize n -> "chacha8: seed must be 32 bytes"
+  Cha8BadEncoding -> "invalid ChaCha8 encoding"
+  Cha8BadReadBuffer -> "invalid ChaCha8 Read buffer encoding"
 
 -- | A generator state: the current block's thirty-two outputs, the seed (as two U128 halves), the next output
 -- index, how many outputs the block offers (28 in the last block of a period), the block counter (0, 4, 8 or
@@ -47,11 +48,11 @@ data ChaCha8
 
 -- | Length of a Bytes buffer as U64.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Allocate Bytes from a signed length, returning empty on negative sizes.
 alloc-bytes-i64: I64 -> Bytes
-alloc-bytes-i64 n = if 0 <= n then bytes-new (nat-from-i64 n) else bytes-new 0
+alloc-bytes-i64 n = if 0 <= n then bytes/new (from-i64 n) else bytes/new 0
 
 -- | Allocate Bytes from an unsigned U64 length, clamping values >= 2^63 to i64::MAX so heap checks catch OOM instead of wrapping.
 alloc-bytes-u64: U64 -> Bytes
@@ -62,31 +63,31 @@ alloc-bytes-u64 n = case checked-u64-to-i64 n of
 -- | Convert a bounded U64 offset/length (< 2^63) to Nat for Stage 0 Bytes primitives.
 u64-to-nat: U64 -> Nat
 u64-to-nat n = case checked-u64-to-i64 n of
-  Some ni -> (case checked-nat-from-i64 ni of Some v -> v; None -> 0)
+  Some ni -> (case checked-from-i64 ni of Some v -> v; None -> 0)
   None -> 0
 
 -- | A 64-bit word from eight little-endian bytes at an offset (zero outside the buffer).
 get64: Bytes -> U64 -> U64
 get64 b o = case checked-u64-to-i64 o of
   Some oi ->
-    let n = bytes-len-i64 b in
-    if 8 <= n && 0 <= oi && nat-from-i64 oi <= nat-from-i64 n - 8 then bytes-load-le64-at b oi else 0
+    let n = len-i64 b in
+    if 8 <= n && 0 <= oi && from-i64 oi <= from-i64 n - 8 then load-le64-at b oi else 0
   None -> 0
 
 -- | A U128 from sixteen little-endian bytes at an offset (zero outside the buffer).
 get128: Bytes -> U64 -> U128
 get128 b o = case checked-u64-to-i64 o of
   Some oi ->
-    let n = bytes-len-i64 b in
-    if 16 <= n && 0 <= oi && nat-from-i64 oi <= nat-from-i64 n - 16 then bytes-load-u128-at b oi else (0: U128)
+    let n = len-i64 b in
+    if 16 <= n && 0 <= oi && from-i64 oi <= from-i64 n - 16 then load-u128-at b oi else (0: U128)
   None -> (0: U128)
 
 -- | Store a U128 as sixteen little-endian bytes when they fit.
 put128: Bytes -> U64 -> U128 -> Unit
 put128 b o v = case checked-u64-to-i64 o of
   Some oi ->
-    let n = bytes-len-i64 b in
-    if 16 <= n && 0 <= oi && nat-from-i64 oi <= nat-from-i64 n - 16 then bytes-store-u128-at b oi v else ()
+    let n = len-i64 b in
+    if 16 <= n && 0 <= oi && from-i64 oi <= from-i64 n - 16 then store-u128-at b oi v else ()
   None -> ()
 
 -- | Extract lane i (0..3) of a U128 and splat it across all four 32-bit SIMD lanes.
@@ -97,7 +98,7 @@ splat-lane v shift = simd-u32x4-splat (wrapping-u128-to-u32 (v >> shift))
 block: U128 -> U128 -> U64 -> Bytes
 block s01 s23 counter = do
   let
-    out = bytes-new 256
+    out = bytes/new 256
     c32 = wrapping-u64-to-u32 counter
     v0 = simd-u32x4-splat 1634760805
     v1 = simd-u32x4-splat 857760878
@@ -118,7 +119,7 @@ block s01 s23 counter = do
 
 -- | Run remaining ChaCha8 double-rounds across four interleaved blocks and store all sixteen output vectors.
 #[diverges]
-chacha8-rounds: (bytes-len out == 256) => I64 -> (out: Bytes) -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
+chacha8-rounds: (len out == 256) => I64 -> (out: Bytes) -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> Unit
 chacha8-rounds rem out s01 s23 x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 = with (sub = WrappingSubI64) in
   if rem == 0 then do
     let
@@ -130,22 +131,22 @@ chacha8-rounds rem out s01 s23 x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14
       f9 = simd-u32x4-add x9 (splat-lane s23 32)
       f10 = simd-u32x4-add x10 (splat-lane s23 64)
       f11 = simd-u32x4-add x11 (splat-lane s23 96)
-    bytes-store-u128-at out 0 x0
-    bytes-store-u128-at out 16 x1
-    bytes-store-u128-at out 32 x2
-    bytes-store-u128-at out 48 x3
-    bytes-store-u128-at out 64 f4
-    bytes-store-u128-at out 80 f5
-    bytes-store-u128-at out 96 f6
-    bytes-store-u128-at out 112 f7
-    bytes-store-u128-at out 128 f8
-    bytes-store-u128-at out 144 f9
-    bytes-store-u128-at out 160 f10
-    bytes-store-u128-at out 176 f11
-    bytes-store-u128-at out 192 x12
-    bytes-store-u128-at out 208 x13
-    bytes-store-u128-at out 224 x14
-    bytes-store-u128-at out 240 x15
+    store-u128-at out 0 x0
+    store-u128-at out 16 x1
+    store-u128-at out 32 x2
+    store-u128-at out 48 x3
+    store-u128-at out 64 f4
+    store-u128-at out 80 f5
+    store-u128-at out 96 f6
+    store-u128-at out 112 f7
+    store-u128-at out 128 f8
+    store-u128-at out 144 f9
+    store-u128-at out 160 f10
+    store-u128-at out 176 f11
+    store-u128-at out 192 x12
+    store-u128-at out 208 x13
+    store-u128-at out 224 x14
+    store-u128-at out 240 x15
   else
     let
       -- Column 0: (0, 4, 8, 12)
@@ -224,25 +225,25 @@ chacha8-rounds rem out s01 s23 x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14
 
 -- | The state at the start of a seed's first block.
 start: U128 -> U128 -> ChaCha8
-start s01 s23 = ChaCha8 (block s01 s23 0) s01 s23 0 32 0 (bytes-new 0)
+start s01 s23 = ChaCha8 (block s01 s23 0) s01 s23 0 32 0 (bytes/new 0)
 
 -- | A generator from a 32-byte seed (four little-endian 64-bit words).
-chacha8-new: Bytes -> Result ChaCha8Error ChaCha8
-chacha8-new seed =
+new: Bytes -> Result Cha8Error ChaCha8
+new seed =
   let sl = bytes-len-u64 seed in
-  if eq-u64 sl 32 then Ok (start (get128 seed 0) (get128 seed 16)) else Err (ChaCha8SeedSize sl)
+  if eq-u64 sl 32 then Ok (start (get128 seed 0) (get128 seed 16)) else Err (Cha8SeedSize sl)
 
 -- | Start over from a new 32-byte seed, dropping unread bytes.
-chacha8-reseed: ChaCha8 -> Bytes -> Result ChaCha8Error ChaCha8
-chacha8-reseed state seed = chacha8-new seed
+reseed: ChaCha8 -> Bytes -> Result Cha8Error ChaCha8
+reseed state seed = new seed
 
 -- | The next 64-bit value and the following state.
 #[diverges]
-chacha8-uint64: ChaCha8 -> (U64, ChaCha8)
-chacha8-uint64 state = case state of
+uint64: ChaCha8 -> (U64, ChaCha8)
+uint64 state = case state of
   ChaCha8 buf s01 s23 i n c pending ->
     if lt-u64 i n then (get64 buf (wrapping-mul-u64 8 i), ChaCha8 buf s01 s23 (wrapping-add-u64 i 1) n c pending)
-    else chacha8-uint64 (refill state)
+    else uint64 (refill state)
 
 -- | The next block: the counter advances by four, and after the fourth block the last four outputs become the
 -- new seed and the counter restarts.
@@ -258,15 +259,15 @@ refill state = case state of
 
 -- | Read n pseudorandom bytes: unread bytes first, then whole values little-endian; a final partial value keeps
 -- its remaining bytes for the next read.
-chacha8-read: ChaCha8 -> U64 -> (Bytes, ChaCha8)
-chacha8-read state n = case state of
+read: ChaCha8 -> U64 -> (Bytes, ChaCha8)
+read state n = case state of
   ChaCha8 buf s01 s23 i k c pending -> do
     let
       out = alloc-bytes-u64 n
       plen = bytes-len-u64 pending
       used = if lt-u64 plen n then plen else n
       un = u64-to-nat used
-    if un <= bytes-len pending && un <= bytes-len out then bytes-copy-range out pending 0 0 un else ()
+    if un <= len pending && un <= len out then copy-range out pending 0 0 un else ()
     let rest = slice pending used (minus plen used)
     fill out used (ChaCha8 buf s01 s23 i k c rest)
 
@@ -275,22 +276,22 @@ chacha8-read state n = case state of
 fill: Bytes -> U64 -> ChaCha8 -> (Bytes, ChaCha8)
 fill out o state =
   let out-len = bytes-len-u64 out in
-  let out-len-i = bytes-len-i64 out in
+  let out-len-i = len-i64 out in
   if ge-u64 o out-len then (out, state)
-  else case chacha8-uint64 state of
+  else case uint64 state of
     (v, next) ->
       let oi = wrapping-u64-to-i64 o in
-      if 8 <= out-len-i && 0 <= oi && nat-from-i64 oi <= nat-from-i64 out-len-i - 8 then do
-        bytes-store-le64-at out oi v
+      if 8 <= out-len-i && 0 <= oi && from-i64 oi <= from-i64 out-len-i - 8 then do
+        store-le64-at out oi v
         fill out (wrapping-add-u64 o 8) next
       else do
         let
-          word = bytes-new 8
+          word = bytes/new 8
           count = minus out-len o
           cn = u64-to-nat count
           on = u64-to-nat o
-        bytes-store-le64-at word 0 v
-        if cn <= bytes-len out && on <= bytes-len out - cn && cn <= bytes-len word then bytes-copy-range out word on 0 cn else ()
+        store-le64-at word 0 v
+        if cn <= len out && on <= len out - cn && cn <= len word then copy-range out word on 0 cn else ()
         (out, with-pending next (slice word count (minus 8 count)))
 
 -- | A state with other unread bytes.
@@ -305,7 +306,7 @@ slice b o n = do
     out = alloc-bytes-u64 n
     on = u64-to-nat o
     nn = u64-to-nat n
-  if nn <= bytes-len out && nn <= bytes-len b && on <= bytes-len b - nn then bytes-copy-range out b 0 on nn else ()
+  if nn <= len out && nn <= len b && on <= len b - nn then copy-range out b 0 on nn else ()
   out
 
 -- | Saturating subtraction.
@@ -314,11 +315,11 @@ minus a b = if le-u64 b a then wrapping-sub-u64 a b else 0
 
 -- | The state's encoding: "readbuf:", a length byte and the unread bytes when there are any, then "chacha8:",
 -- the outputs used in this reseed period (big-endian 64-bit) and the seed (four little-endian 64-bit words).
-chacha8-marshal: ChaCha8 -> Bytes
-chacha8-marshal state = case state of
+marshal: ChaCha8 -> Bytes
+marshal state = case state of
   ChaCha8 buf s01 s23 i n c pending -> do
     let
-      core = bytes-new 48
+      core = bytes/new 48
       used = wrapping-add-u64 (wrapping-mul-u64 32 (div-u64 c 4)) i
       plen = bytes-len-u64 pending
     copy-text core 0 "chacha8:"
@@ -326,24 +327,24 @@ chacha8-marshal state = case state of
     put128 core 16 s01
     put128 core 32 s23
     if eq-u64 plen 0 then core
-      else bytes-concat [string-to-bytes "readbuf:", one-byte plen, pending, core]
+      else build/concat [to-bytes "readbuf:", one-byte plen, pending, core]
 
 -- | A single byte.
 one-byte: U64 -> Bytes
 one-byte v = do
-  let out = bytes-new 1
-  if lt-u64 v 256 then bytes-set-u8-at out 0 (wrapping-u64-to-u8 v) else ()
+  let out = bytes/new 1
+  if lt-u64 v 256 then set-u8-at out 0 (wrapping-u64-to-u8 v) else ()
   out
 
 -- | Copy a string's bytes to an offset.
 copy-text: Bytes -> U64 -> String -> Unit
 copy-text out o s =
   let
-    b = string-to-bytes s
+    b = to-bytes s
     on = u64-to-nat o
-    bln = bytes-len b
+    bln = len b
   in
-  if bln <= bytes-len out && on <= bytes-len out - bln then bytes-copy-range out b on 0 bln else ()
+  if bln <= len out && on <= len out - bln then copy-range out b on 0 bln else ()
 
 -- | Store a value as eight big-endian bytes.
 be64: Bytes -> U64 -> U64 -> Unit
@@ -355,7 +356,7 @@ be-from out p v k = if eq-u64 k 0 then ()
   else
     let _ = (if lt-u64 p (bytes-len-u64 out) then
       (case checked-u64-to-i64 p of
-        Some pi -> if 0 <= pi && pi < bytes-len-i64 out then bytes-set-u8-at out pi (wrapping-u64-to-u8 (rem-u64 v 256)) else ()
+        Some pi -> if 0 <= pi && pi < len-i64 out then set-u8-at out pi (wrapping-u64-to-u8 (rem-u64 v 256)) else ()
         None -> ())
     else ()) in
     be-from out (minus p 1) (div-u64 v 256) (wrapping-sub-u64 k 1)
@@ -369,7 +370,7 @@ read-be-from: Bytes -> U64 -> U64 -> U64 -> U64
 read-be-from b o k acc = if eq-u64 k 0 then acc
   else
     let byte = case checked-u64-to-i64 o of
-          Some oi -> if 0 <= oi && oi < bytes-len-i64 b then u8-to-u64 (bytes-get-u8-at b oi) else 0
+          Some oi -> if 0 <= oi && oi < len-i64 b then u8-to-u64 (get-u8-at b oi) else 0
           None -> 0
     in read-be-from b (wrapping-add-u64 o 1) (wrapping-sub-u64 k 1) (wrapping-add-u64 (wrapping-mul-u64 256 acc) byte)
 
@@ -377,18 +378,18 @@ read-be-from b o k acc = if eq-u64 k 0 then acc
 starts: Bytes -> U64 -> String -> Bool
 starts b o s =
   let
-    t = string-to-bytes s
+    t = to-bytes s
     tl = bytes-len-u64 t
     bl = bytes-len-u64 b
-  in le-u64 tl bl && le-u64 o (wrapping-sub-u64 bl tl) && bytes-compare (slice b o tl) t == 0
+  in le-u64 tl bl && le-u64 o (wrapping-sub-u64 bl tl) && compare (slice b o tl) t == 0
 
 -- | Restore a state from its encoding.
-chacha8-unmarshal: Bytes -> Result ChaCha8Error ChaCha8
-chacha8-unmarshal encoded =
+unmarshal: Bytes -> Result Cha8Error ChaCha8
+unmarshal encoded =
   let el = bytes-len-u64 encoded in
   if starts encoded 0 "readbuf:" then
     let n = if gt-u64 el 8 then bytes-get-or encoded 8 else 0 in
-    if lt-u64 el 9 || lt-u64 el (wrapping-add-u64 9 n) || gt-u64 n 8 then Err ChaCha8BadReadBuffer
+    if lt-u64 el 9 || lt-u64 el (wrapping-add-u64 9 n) || gt-u64 n 8 then Err Cha8BadReadBuffer
     else case core (slice encoded (wrapping-add-u64 9 n) (minus el (wrapping-add-u64 9 n))) of
       Ok s -> Ok (with-pending s (slice encoded 9 n))
       Err e -> Err e
@@ -397,19 +398,19 @@ chacha8-unmarshal encoded =
 -- | The byte at an index, zero outside the buffer.
 bytes-get-or: Bytes -> U64 -> U64
 bytes-get-or b i = case checked-u64-to-i64 i of
-  Some idx -> if 0 <= idx && idx < bytes-len-i64 b then u8-to-u64 (bytes-get-u8-at b idx) else 0
+  Some idx -> if 0 <= idx && idx < len-i64 b then u8-to-u64 (get-u8-at b idx) else 0
   None -> 0
 
 -- | The 48-byte core encoding.
-core: Bytes -> Result ChaCha8Error ChaCha8
+core: Bytes -> Result Cha8Error ChaCha8
 core b =
-  if not (eq-u64 (bytes-len-u64 b) 48) || not (starts b 0 "chacha8:") then Err ChaCha8BadEncoding
+  if bool/not (eq-u64 (bytes-len-u64 b) 48) || bool/not (starts b 0 "chacha8:") then Err Cha8BadEncoding
   else
     let used = read-be64 b 8 in
-    if gt-u64 used 124 then Err ChaCha8BadEncoding
+    if gt-u64 used 124 then Err Cha8BadEncoding
     else
       let
         s01 = get128 b 16
         s23 = get128 b 32
         c = wrapping-mul-u64 4 (div-u64 used 32)
-      in Ok (ChaCha8 (block s01 s23 c) s01 s23 (rem-u64 used 32) (if eq-u64 c 12 then (28: U64) else (32: U64)) c (bytes-new 0))
+      in Ok (ChaCha8 (block s01 s23 c) s01 s23 (rem-u64 used 32) (if eq-u64 c 12 then (28: U64) else (32: U64)) c (bytes/new 0))

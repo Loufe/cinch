@@ -2107,7 +2107,7 @@ mod tests {
         let native = table("data/non-zero");
         let declarations = rows(&native, "declarations");
         let bindings = rows(&native, "bindings");
-        for expected in ["data/non-zero.non-zero", "data/non-zero.non-zero-nat"] {
+        for expected in ["data/non-zero.non-zero", "data/non-zero.nat"] {
             assert!(declarations.iter().any(|row| matches!(parts(row), Ok(("DFun", [J::Str(identity), _])) if raw(identity).as_deref() == Ok(expected))),
                 "missing actual checked decision body {expected}: {native:?}");
             assert!(bindings.iter().any(|row| matches!(row, J::Obj(fields) if fields.get("identity") == Some(&J::from(expected)))),
@@ -2150,7 +2150,7 @@ mod tests {
         for plugin in ["default-mutators", "swap-non-comm", "rebracket-non-assoc", "duplicate-non-idempotent", "flip-comparison", "flip-boolean-branch"] {
             assert!(bindings.iter().any(|b| matches!(b, J::Obj(fields) if fields["identity"] == J::from(format!("effect/test/mutate.{plugin}")) && fields["mutator"] == J::Bool(true))), "{plugin} must carry its actual checked body and scheme");
         }
-        assert!(bindings.iter().any(|b| matches!(b, J::Obj(fields) if fields["identity"] == J::from("effect/test/mutate.mutate-values"))));
+        assert!(bindings.iter().any(|b| matches!(b, J::Obj(fields) if fields["identity"] == J::from("effect/test/mutate.values"))));
         let local = iface("main");
         assert!(!local.exports.values.iter().any(|v| v.name == "helper"));
         assert!(!local.exports.types.iter().any(|t| t.name == "Hidden"));
@@ -2235,9 +2235,9 @@ mod tests {
             let value = iface(module).exports.values.iter().find(|v| v.name == name).unwrap();
             value.resolved.as_ref().unwrap_or_else(|| panic!("{module}.{name}: {}", value.scheme)).scheme.as_str()
         };
-        let rem = scheme("data/nat", "nat-rem");
+        let rem = scheme("data/nat", "rem");
         assert!(rem.contains("algebra/arithmetic.NonZero Nat") && rem.contains("cinch-result < d"), "{rem}");
-        let get = scheme("data/bytes", "bytes-get");
+        let get = scheme("data/bytes", "get");
         assert!(get.contains("b.bytesLen b") && get.contains("algebra/arithmetic.InRange 0) 255) Nat"), "{get}");
         for (name, carrier, limit) in [
             ("f32-to-i32", "F32", "2147483520"),
@@ -2333,7 +2333,7 @@ mod tests {
         let table = table("data/char");
         let declarations = rows(&table, "declarations");
         let unsupported = rows(&table, "unsupported");
-        for member in ["char-to-u32", "raw-u32-to-char"] {
+        for member in ["to-u32", "raw-u32-to-char"] {
             let identity = format!("data/char.{member}");
             assert!(!unsupported.contains(&J::from(&identity)), "actual primitive is transportable: {identity}");
             let declaration = declarations.iter().find(|row| matches!(parts(row),
@@ -2353,7 +2353,7 @@ mod tests {
             assert!(array(immarg).unwrap().is_empty());
             assert_eq!(proof, &node("RewriteTerm", [node("EVar", ["verify".into()])]));
             primitive_body(&bodies[0]).unwrap();
-            if member == "char-to-u32" {
+            if member == "to-u32" {
                 let ("TDepArrow" | "TArrow", [.., result]) = parts(annotation).unwrap() else { panic!("source arrow") };
                 let ("TRefine", [_, _, predicate]) = parts(result).unwrap() else { panic!("actual source refinement") };
                 #[crate::grows_stack]

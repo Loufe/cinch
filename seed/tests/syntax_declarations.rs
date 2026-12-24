@@ -163,7 +163,7 @@ fn native_record_fields_bind_the_record_itself() {
 fn native_record_fields_bind_only_preceding_telescope_values() {
     let source = common::cinch_corpus::source("syntax_declarations", "native_record_fields_bind_only_preceding_telescope_values");
     run(source);
-    refuses(&source.replace(common::cinch_corpus::source("syntax_declarations", "native_record_fields_bind_only_preceding_telescope_values_2"), "erased bound :: bytes-len bytes == 3; bytes :: Bytes"), &["unknown index bytes"]);
+    refuses(&source.replace(common::cinch_corpus::source("syntax_declarations", "native_record_fields_bind_only_preceding_telescope_values_2"), "erased bound :: bytes/len bytes == 3; bytes :: Bytes"), &["unknown index bytes"]);
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn declaration_quotation_index_helpers_keep_definition_site_authority() {
 fn declaration_quotation_field_telescopes_keep_local_binders() {
     let source = common::cinch_corpus::source("syntax_declarations", "declaration_quotation_field_telescopes_keep_local_binders");
     run(source);
-    refuses(&source.replace("bytes: Bytes\n        erased bound: bytes-len bytes == 3", "erased bound: bytes-len bytes == 3\n        bytes: Bytes"), &["bytes", "does not resolve where this template was defined"]);
+    refuses(&source.replace("bytes: Bytes,\n      erased bound: bytes2/len bytes == 3),", "erased bound: bytes2/len bytes == 3),\n      bytes: Bytes,"), &["bytes", "does not resolve where this template was defined"]);
 }
 
 #[test]

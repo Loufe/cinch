@@ -45,8 +45,8 @@ def call_path(ir: str, start: str, wanted: str) -> list[str] | None:
 def assert_actual_query(ir: str) -> None:
     """Require real adapter-to-block/tail and worker paths, allowing intermediary inlining."""
     for caller, callee in [
-        ('byte-view-index-byte', 'index-forward-blocks'),
-        ('byte-view-index-byte', 'index-forward-tail'),
+        ('index-byte', 'index-forward-blocks'),
+        ('index-byte', 'index-forward-tail'),
         ('index-forward-blocks', 'load-word.llvm'),
         ('index-forward-blocks', 'matching-lanes.llvm'),
         ('index-forward-tail', 'load-byte.llvm'),
@@ -112,7 +112,7 @@ def consumer(checks: list[str], width: int) -> str:
         text += f'\n  -- | Observe complete exact-byte group {number}.\n  group{number} :: Unit -> Bool\n  group{number} unit = all [\n'
         text += ',\n'.join(f'    ({value})' for value in checks[first:first+width]) + '\n    ]\n'
         dispatch = f'if index == "{number}" then group{number} () else ' + dispatch
-    return text + '\n  -- | Select one bounded independent byte-query group.\n  selected :: String -> Bool\n  selected index = ' + dispatch + '\n  -- | Observe complete fingerprints and retained-owner controls.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n'
+    return text + '\n  -- | Select one bounded independent byte-query group.\n  selected :: String -> Bool\n  selected index = ' + dispatch + '\n  -- | Observe complete fingerprints and retained-owner controls.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n'
 
 
 def prepare(text: str, work: Path, module: Path) -> tuple[Path, dict[str, Path]]:

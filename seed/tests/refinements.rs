@@ -278,7 +278,7 @@ fn erased_representation_is_the_container() {
 #[test]
 fn total_constructor_returns_option() {
     // The total API: `non-empty` discharges at runtime and returns
-    // `Option` (refinement types design: `from-list : List a -> Option
+    // `Option` (refinement types design: `from-list/list : List a -> Option
     // (NonEmpty a)`). The checks are top-level because a `case` in a
     // `let` binder's right-hand side must indent past the binder's
     // column under the layout rules.
@@ -561,7 +561,7 @@ fn inline_effectful_refined_arguments_keep_the_checked_value() {
     expect_checks("inline checked IO result", &source);
     expect_checks("explicit strict binding", &source.replace("accept-end b (provider b u)", "let value = provider b u in accept-end b value"));
     expect_err("IO cannot disappear", &source.replace("-> [IO r] Bytes", "-> Unit -> Bytes"), &[]);
-    expect_err("wrong buffer bound", &source.replace("p <= bytes-len source", "p <= bytes-len source + 1"), &[]);
+    expect_err("wrong buffer bound", &source.replace("p <= bytes/len source", "p <= bytes/len source + 1"), &[]);
 }
 
 #[test]

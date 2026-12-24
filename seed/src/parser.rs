@@ -1084,7 +1084,7 @@ impl<'a> Parser<'a> {
                 for (i, pat) in eq.pats.iter_mut().enumerate() {
                     let span = pat.span();
                     let value = if masked {
-                        Term::Con(Self::trace_path("TraceMask", span))
+                        Term::Con(Self::trace_path("effect/throw.Mask", span))
                     } else {
                         let name = match pat {
                             Pat::Var(name, _) | Pat::As(name, ..) => name.clone(),
@@ -1114,7 +1114,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn trace_path(member: &str, span: Span) -> ConPath {
+    /// An `effect/throw` name through the generated `$trace` import.
+    fn trace_path(identity: &str, span: Span) -> ConPath {
+        let (_, member) = crate::known::split_identity(identity);
         ConPath { segments: vec![Name::new("$trace", span), Name::new(member, span)] }
     }
 
@@ -1124,14 +1126,14 @@ impl<'a> Parser<'a> {
         let ty = data.params.iter().fold(head, |t, p| {
             Type::App(Box::new(t), Box::new(Type::Var(p.name.clone(), span)), span)
         });
-        let class = Type::Con(Self::trace_path("Throwable", span), span);
+        let class = Type::Con(Self::trace_path("effect/throw.Throwable", span), span);
         Decl::Instance(InstDecl {
             named: false, name: Some(Name::new(format!("Throwable_Redacted_{}", data.name.text), span)),
             params: Vec::new(), forall_binders: data.params.clone(), ctx: vec![],
             target: Type::App(Box::new(class), Box::new(ty), span),
             methods: vec![Equation {
-                name: Name::new("throwable-attachment", span), pats: vec![Pat::Wild(span)], guard: None,
-                body: Term::Con(Self::trace_path("RedactedAttachment", span)),
+                name: Name::new(crate::known::split_identity("effect/throw.throwable-attachment").1, span), pats: vec![Pat::Wild(span)], guard: None,
+                body: Term::Con(Self::trace_path("effect/throw.RedactedAttachment", span)),
                 locals: vec![], attrs: vec![], span,
             }],
             method_sigs: vec![], repr_builders: vec![], repr_justifies: vec![], repr_specializes: vec![],
@@ -8026,7 +8028,9 @@ impl<'a> Parser<'a> {
                 if self.at(&Tok::LParen) {
                     ty_arg = Some(self.parse_type_atom()?);
                 } else {
-                    while let Tok::VarId(s) = self.peek_tok().clone() {
+                    // `Throw fs/Error`: a qualifier is not a variable.
+                    while !self.starts_slash_con_path() {
+                        let Tok::VarId(s) = self.peek_tok().clone() else { break };
                         let span = self.peek().span;
                         self.bump();
                         args.push(Name::new(s, span));

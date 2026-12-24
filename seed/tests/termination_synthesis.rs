@@ -69,10 +69,11 @@ fn a_loop_in_a_do_block_is_total() {
     // The guard and the recursive call are the last statement of a `do` block.
     accepts(
         "do-loop",
-        "import effect/concurrent/atomic\n\
+        "import effect/concurrent/atomic as atomic
+import effect/concurrent/atomic\n\
          walk: Atomic U64 -> U32 -> U32 -> [MVar] U64\n\
          walk cell n i = do\n\
-         \x20 v <- atomic-load cell Acquire\n\
+         \x20 v <- atomic/load cell Acquire\n\
          \x20 if ge-u32 i n then v else walk cell n (wrapping-add-u32 i 1)\n\
          \n\
          main: Int\n\
@@ -85,10 +86,11 @@ fn a_stuck_loop_in_a_do_block_is_refused() {
     // A `do` loop whose counter stands still.
     rejects(
         "do-stuck",
-        "import effect/concurrent/atomic\n\
+        "import effect/concurrent/atomic as atomic
+import effect/concurrent/atomic\n\
          spin: Atomic U64 -> U32 -> U32 -> [MVar] U64\n\
          spin cell n i = do\n\
-         \x20 v <- atomic-load cell Acquire\n\
+         \x20 v <- atomic/load cell Acquire\n\
          \x20 if ge-u32 i n then v else spin cell n i\n\
          \n\
          main: Int\n\
@@ -102,8 +104,9 @@ fn a_block_step_guard_is_total() {
     // `i + 16 <= len` bounds an expression, not a bare variable: the measure is `len - i`.
     accepts(
         "block-guard",
-        "blocks: Bytes -> Nat -> Nat -> Nat\n\
-         blocks b i acc = if i + 16 <= bytes-len b then blocks b (i + 16) (acc + 1) else acc\n\
+        "import data/bytes as bytes\n\
+         blocks: Bytes -> Nat -> Nat -> Nat\n\
+         blocks b i acc = if i + 16 <= bytes/len b then blocks b (i + 16) (acc + 1) else acc\n\
          \n\
          main: Int\n\
          main = 0\n",
@@ -115,8 +118,9 @@ fn a_block_step_guard_with_a_stuck_cursor_is_refused() {
     // The compound guard alone proves nothing when the cursor does not advance.
     rejects(
         "block-stuck",
-        "blocks: Bytes -> Nat -> Nat -> Nat\n\
-         blocks b i acc = if i + 16 <= bytes-len b then blocks b i (acc + 1) else acc\n\
+        "import data/bytes as bytes\n\
+         blocks: Bytes -> Nat -> Nat -> Nat\n\
+         blocks b i acc = if i + 16 <= bytes/len b then blocks b i (acc + 1) else acc\n\
          \n\
          main: Int\n\
          main = 0\n",
@@ -144,11 +148,12 @@ fn a_mutual_cursor_pair_is_total() {
     // Two scanners hand an advancing cursor to each other; one shared measure `len - i` proves the cycle.
     accepts(
         "mutual-pair",
-        "skip-a: Bytes -> Nat -> Nat\n\
-         skip-a b i = if i >= bytes-len b then i else if bytes-get b i == 97 then skip-b b (i + 1) else i\n\
+        "import data/bytes as bytes\n\
+         skip-a: Bytes -> Nat -> Nat\n\
+         skip-a b i = if i >= bytes/len b then i else if bytes/get b i == 97 then skip-b b (i + 1) else i\n\
          \n\
          skip-b: Bytes -> Nat -> Nat\n\
-         skip-b b i = if i >= bytes-len b then i else if bytes-get b i == 98 then skip-a b (i + 1) else i\n\
+         skip-b b i = if i >= bytes/len b then i else if bytes/get b i == 98 then skip-a b (i + 1) else i\n\
          \n\
          main: Int\n\
          main = 0\n",
@@ -160,14 +165,15 @@ fn a_mutual_dispatcher_needs_a_ranking() {
     // `value` calls `items` at the same cursor and `items` calls back one further on: the cycle needs a lexicographic rank after the shared measure.
     accepts(
         "mutual-rank",
-        "at: Bytes -> Nat -> Nat\n\
-         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+        "import data/bytes as bytes\n\
+         at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes/len b then bytes/get b i else 0\n\
          \n\
          value: Bytes -> Nat -> Nat\n\
-         value b i = if i >= bytes-len b then i else if at b i == 91 then items b i else i + 1\n\
+         value b i = if i >= bytes/len b then i else if at b i == 91 then items b i else i + 1\n\
          \n\
          items: Bytes -> Nat -> Nat\n\
-         items b i = if i >= bytes-len b then i else if at b i == 93 then i + 1 else value b (i + 1)\n\
+         items b i = if i >= bytes/len b then i else if at b i == 93 then i + 1 else value b (i + 1)\n\
          \n\
          main: Int\n\
          main = 0\n",
@@ -179,17 +185,18 @@ fn a_three_way_cursor_cycle_is_total() {
     // A three-member cycle, each step advancing the cursor.
     accepts(
         "mutual-three",
-        "at: Bytes -> Nat -> Nat\n\
-         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+        "import data/bytes as bytes\n\
+         at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes/len b then bytes/get b i else 0\n\
          \n\
          sa: Bytes -> Nat -> Nat\n\
-         sa b i = if i >= bytes-len b then i else if at b i == 1 then sb b (i + 1) else i\n\
+         sa b i = if i >= bytes/len b then i else if at b i == 1 then sb b (i + 1) else i\n\
          \n\
          sb: Bytes -> Nat -> Nat\n\
-         sb b i = if i >= bytes-len b then i else if at b i == 2 then sc b (i + 1) else i\n\
+         sb b i = if i >= bytes/len b then i else if at b i == 2 then sc b (i + 1) else i\n\
          \n\
          sc: Bytes -> Nat -> Nat\n\
-         sc b i = if i >= bytes-len b then i else if at b i == 3 then sa b (i + 1) else i\n\
+         sc b i = if i >= bytes/len b then i else if at b i == 3 then sa b (i + 1) else i\n\
          \n\
          main: Int\n\
          main = 0\n",
@@ -201,14 +208,15 @@ fn a_mutual_pair_that_never_advances_is_refused() {
     // No measure exists: both calls keep the cursor.
     rejects(
         "mutual-stuck",
-        "at: Bytes -> Nat -> Nat\n\
-         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+        "import data/bytes as bytes\n\
+         at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes/len b then bytes/get b i else 0\n\
          \n\
          ping: Bytes -> Nat -> Nat\n\
-         ping b i = if i >= bytes-len b then i else if at b i == 97 then pong b i else i\n\
+         ping b i = if i >= bytes/len b then i else if at b i == 97 then pong b i else i\n\
          \n\
          pong: Bytes -> Nat -> Nat\n\
-         pong b i = if i >= bytes-len b then i else if at b i == 98 then ping b i else i\n\
+         pong b i = if i >= bytes/len b then i else if at b i == 98 then ping b i else i\n\
          \n\
          main: Int\n\
          main = 0\n",
@@ -221,14 +229,15 @@ fn a_mutual_pair_that_moves_both_ways_is_refused() {
     // One member advances and the other retreats.
     rejects(
         "mutual-seesaw",
-        "at: Bytes -> Nat -> Nat\n\
-         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+        "import data/bytes as bytes\n\
+         at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes/len b then bytes/get b i else 0\n\
          \n\
          fwd: Bytes -> Nat -> Nat\n\
-         fwd b i = if i >= bytes-len b then i else back b (i + 1)\n\
+         fwd b i = if i >= bytes/len b then i else back b (i + 1)\n\
          \n\
          back: Bytes -> Nat -> Nat\n\
-         back b i = if i >= bytes-len b then i else if i == 0 then i else fwd b (i - 1)\n\
+         back b i = if i >= bytes/len b then i else if i == 0 then i else fwd b (i - 1)\n\
          \n\
          main: Int\n\
          main = 0\n",
@@ -426,8 +435,9 @@ fn a_binary_search_halves_its_interval() {
     // The midpoint is a quotient inside a sum; both halves are smaller.
     accepts(
         "bsearch",
-        "at: Bytes -> Nat -> Nat\n\
-         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+        "import data/bytes as bytes\n\
+         at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes/len b then bytes/get b i else 0\n\
          \n\
          bsearch: Bytes -> Nat -> Nat -> Nat -> Nat\n\
          bsearch b key lo hi =\n\
@@ -448,8 +458,9 @@ fn a_binary_search_that_keeps_its_midpoint_is_refused() {
     // same call again.
     rejects(
         "bsearch-stuck",
-        "at: Bytes -> Nat -> Nat\n\
-         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+        "import data/bytes as bytes\n\
+         at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes/len b then bytes/get b i else 0\n\
          \n\
          bsearch: Bytes -> Nat -> Nat -> Nat -> Nat\n\
          bsearch b key lo hi =\n\
@@ -574,12 +585,13 @@ fn a_refined_width_inside_an_option_advances_the_cursor() {
     // says that is at least one.
     accepts(
         "refined-width",
-        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w })\n\
-         step b i = if i < bytes-len b then Some (bytes-get b i, 1) else None\n\
+        "import data/bytes as bytes\n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w })\n\
+         step b i = if i < bytes/len b then Some (bytes/get b i, 1) else None\n\
          \n\
          walk: Bytes -> Nat -> Nat -> Nat\n\
          walk b i acc =\n\
-         \x20 if i >= bytes-len b then acc\n\
+         \x20 if i >= bytes/len b then acc\n\
          \x20 else case step b i of\n\
          \x20   None -> acc\n\
          \x20   Some (c, width) -> walk b (i + width) (acc + c)\n\
@@ -593,12 +605,13 @@ fn a_refined_width_inside_an_option_advances_the_cursor() {
 fn a_width_that_may_be_zero_does_not_advance_the_cursor() {
     rejects(
         "refined-width-zero",
-        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 0 <= w })\n\
-         step b i = if i < bytes-len b then Some (bytes-get b i, 0) else None\n\
+        "import data/bytes as bytes\n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 0 <= w })\n\
+         step b i = if i < bytes/len b then Some (bytes/get b i, 0) else None\n\
          \n\
          walk: Bytes -> Nat -> Nat -> Nat\n\
          walk b i acc =\n\
-         \x20 if i >= bytes-len b then acc\n\
+         \x20 if i >= bytes/len b then acc\n\
          \x20 else case step b i of\n\
          \x20   None -> acc\n\
          \x20   Some (c, width) -> walk b (i + width) (acc + c)\n\
@@ -617,8 +630,9 @@ fn a_width_that_stays_inside_the_buffer_bounds_the_walk() {
     // not the callee's.
     accepts(
         "cursor-bounded",
-        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
-         step b i = if i < bytes-len b then Some (bytes-get b i, 1) else None\n\
+        "import data/bytes as bytes\n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes/len b })\n\
+         step b i = if i < bytes/len b then Some (bytes/get b i, 1) else None\n\
          \n\
          walk: Bytes -> Nat -> Nat -> Nat\n\
          walk buf pos acc = case step buf pos of\n\
@@ -635,8 +649,9 @@ fn a_width_bounded_by_another_buffer_does_not_bound_the_walk() {
     // The width fits `other`, and says nothing of where `pos` is in `buf`.
     rejects(
         "cursor-other-buffer",
-        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
-         step b i = if i < bytes-len b then Some (bytes-get b i, 1) else None\n\
+        "import data/bytes as bytes\n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes/len b })\n\
+         step b i = if i < bytes/len b then Some (bytes/get b i, 1) else None\n\
          \n\
          walk: Bytes -> Bytes -> Nat -> Nat -> Nat\n\
          walk buf other pos acc = case step other 0 of\n\
@@ -655,8 +670,9 @@ fn a_callee_s_promise_is_about_the_arguments_it_was_given() {
     // bound the caller's own `i`, which nothing bounds.
     rejects(
         "cursor-captured",
-        "step: (b: Bytes) -> (skip: Nat) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
-         step b skip i = if i < bytes-len b then Some (bytes-get b i + skip, 1) else None\n\
+        "import data/bytes as bytes\n\
+         step: (b: Bytes) -> (skip: Nat) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes/len b })\n\
+         step b skip i = if i < bytes/len b then Some (bytes/get b i + skip, 1) else None\n\
          \n\
          walk: Bytes -> Nat -> Nat -> Nat -> Nat\n\
          walk b i j acc = case step b i j of\n\
@@ -675,12 +691,13 @@ fn a_width_stated_in_the_wrong_branch_is_not_believed() {
     // buffer there is no room for a width of one.
     rejects(
         "cursor-wrong-branch",
-        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
-         step b i = if i < bytes-len b then None else Some (0, 1)\n\
+        "import data/bytes as bytes\n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes/len b })\n\
+         step b i = if i < bytes/len b then None else Some (0, 1)\n\
          \n\
          main: Int\n\
          main = 0\n",
-        "(i + 1) <= (data/bytes.bytes-len b)",
+        "(i + 1) <= (data/bytes.len b)",
     );
 }
 
@@ -690,17 +707,18 @@ fn a_computed_width_is_checked_where_the_pair_is_built() {
     // is checked against its refinement with the branch facts around it.
     accepts(
         "cursor-computed-width",
-        "wide: Nat -> Nat\n\
+        "import data/bytes as bytes\n\
+         wide: Nat -> Nat\n\
          wide x = if x < 128 then 1 else if x < 192 then 0 else 2\n\
          \n\
-         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes/len b })\n\
          step b i =\n\
-         \x20 if i >= bytes-len b then None\n\
+         \x20 if i >= bytes/len b then None\n\
          \x20 else\n\
-         \x20   let x = bytes-get b i in\n\
+         \x20   let x = bytes/get b i in\n\
          \x20   let w = wide x in\n\
          \x20   if w == 0 then None\n\
-         \x20   else if i + w > bytes-len b then None\n\
+         \x20   else if i + w > bytes/len b then None\n\
          \x20   else Some (x, w)\n\
          \n\
          walk: Bytes -> Nat -> Nat -> Nat\n\
@@ -717,14 +735,15 @@ fn a_computed_width_is_checked_where_the_pair_is_built() {
 fn a_computed_width_with_no_bound_check_is_not_believed() {
     rejects(
         "cursor-computed-unbounded",
-        "wide: Nat -> Nat\n\
+        "import data/bytes as bytes\n\
+         wide: Nat -> Nat\n\
          wide x = if x < 128 then 1 else if x < 192 then 0 else 2\n\
          \n\
-         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes/len b })\n\
          step b i =\n\
-         \x20 if i >= bytes-len b then None\n\
+         \x20 if i >= bytes/len b then None\n\
          \x20 else\n\
-         \x20   let x = bytes-get b i in\n\
+         \x20   let x = bytes/get b i in\n\
          \x20   let w = wide x in\n\
          \x20   if w == 0 then None\n\
          \x20   else Some (x, w)\n\
@@ -745,9 +764,10 @@ fn a_checked_step_climbs_to_the_top_of_its_carrier() {
     // `Some next` is the exact sum, and the sum stops at the top of `I64`.
     accepts(
         "checked-climb",
-        "climb: Int -> I64 -> I64\n\
+        "import data/int as int\n\
+         climb: Int -> I64 -> I64\n\
          climb c e =\n\
-         \x20 if eq-i64 (int-cmp c 0) 0 then\n\
+         \x20 if eq-i64 (int/cmp c 0) 0 then\n\
          \x20   case checked-add-i64 e 1 of\n\
          \x20     Some next -> climb c next\n\
          \x20     None -> e\n\
@@ -762,9 +782,10 @@ fn a_checked_step_climbs_to_the_top_of_its_carrier() {
 fn a_checked_step_of_nothing_does_not_climb() {
     rejects(
         "checked-still",
-        "climb: Int -> I64 -> I64\n\
+        "import data/int as int\n\
+         climb: Int -> I64 -> I64\n\
          climb c e =\n\
-         \x20 if eq-i64 (int-cmp c 0) 0 then\n\
+         \x20 if eq-i64 (int/cmp c 0) 0 then\n\
          \x20   case checked-add-i64 e 0 of\n\
          \x20     Some next -> climb c next\n\
          \x20     None -> e\n\

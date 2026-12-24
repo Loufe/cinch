@@ -1,5 +1,5 @@
 //! `Nat` subtraction is total by construction (design/no-faults.md
-//! section 7): `a - b` at `Nat` and `nat-sub a b` are the exact difference
+//! section 7): `a - b` at `Nat` and `nat/sub a b` are the exact difference
 //! and demand evidence that `b <= a`. Numerals decide it at compile time,
 //! a branch fact (`if`, a guard, a `case` row) or `Dec` evidence supplies
 //! it, and a definition's own `using (b <= a)` obligation holds in its
@@ -169,17 +169,17 @@ fn a_qualified_callee_carries_its_obligation() {
 #[test]
 fn an_obligation_bearing_function_passed_inside_a_callee_is_refused() {
     // Regression: a function passed as an argument within a callee
-    // expression (`(pick nat-sub) a b`) escaped the "applied directly"
+    // expression (`(pick nat/sub) a b`) escaped the "applied directly"
     // rule, so its obligation never discharged.
     expect_err(
         "passed-in-callee",
         common::cinch_corpus::source("safe_subtraction", "an_obligation_bearing_function_passed_inside_a_callee_is_refused"),
-        &["nat-sub must be applied directly"],
+        &["nat/sub must be applied directly"],
     );
     expect_err(
         "conditional-callee",
         common::cinch_corpus::source("safe_subtraction", "an_obligation_bearing_function_passed_inside_a_callee_is_refused_2"),
-        &["nat-sub must be applied directly"],
+        &["nat/sub must be applied directly"],
     );
 }
 

@@ -1,6 +1,8 @@
 -- Translation validation for a single recursive entry. This evaluator
 -- has no access to the optimizer's substitutions, decision stack or
 -- selected arms. Both executions start with arbitrary worker arguments.
+import data/hash-map as hash-map
+import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition, rewrite-term-equal)
 import cinch/core/syntax (CDischarge, CRequire, CForget, CRefine, CProved, CAlternative, CApply, CApplyEff, CCase, CChar, CIf, CInt, CLet, CLocal, CMethod, CPConstructor, CPVar, CPrimitive, CQualifiedUse, CString, CUnit, CUse, CorePattern, CoreTerm, core-type, contract-equal)
@@ -10,8 +12,8 @@ import cinch/partial-eval/online (pe-pat-fields-list, pe-static-view)
 import cinch/type (scheme-body)
 import cinch/type/subst (same-shape)
 import cinch/type/syntax (UFun, UFunEff, UType)
-import data/hash-map (HashMap, hash-map-lookup, hash-map-insert, hash-map-empty)
-import data/list (all, list-length, reverse)
+import data/hash-map (HashMap, empty)
+import data/list (all, length-nat, reverse)
 import text/lex/token (Span)
 import algebra/semigroup
 
@@ -22,11 +24,11 @@ export validate-worker
 data Observation
   | Unknown: Observation
   | Finish: CoreTerm -> Observation
-  | Again: List CoreTerm -> Observation
+  | Again: list/List CoreTerm -> Observation
   | Invoke: CoreTerm -> Observation -> Observation
   | Choice: CoreTerm -> Observation -> Observation -> Observation
 
-same-values: List CoreTerm -> List CoreTerm -> Bool
+same-values: list/List CoreTerm -> list/List CoreTerm -> Bool
 same-values xs ys = case (xs, ys) of
   ([], []) -> True
   (x : more, y : rest) -> rewrite-term-equal [] x y && same-values more rest
@@ -46,16 +48,16 @@ data Relation = {
   defs: HashMap String CoreDefinition,
   original: CoreDefinition,
   worker: CoreDefinition,
-  fixed: List CoreTerm,
+  fixed: list/List CoreTerm,
   tag: Option CoreTerm,
   span: Span,
 }
 
 -- Only actual definitions from the current lowering scope may unfold.
 definition: HashMap String CoreDefinition -> String -> Option CoreDefinition
-definition defs name = case hash-map-lookup name defs of
+definition defs name = case hash-map/lookup name defs of
   Some d -> Some d
-  None -> hash-map-lookup ("#adapter:" <> name) defs
+  None -> hash-map/lookup ("#adapter:" <> name) defs
 
 -- Flattening a curried call is safe only when every application
 -- before the final argument is pure. A fixed closure must be pure
@@ -71,14 +73,14 @@ closed-value: HashMap String CoreDefinition -> CoreTerm -> Bool
 closed-value defs x = case pe-spine x [] of
   (CUse _ _ (GlobalSymbol name) "value" _, args) -> case definition defs name of
     Some d -> case d.clauses of
-      [CoreClause _ ps _] -> pure-spine x && list-length args < list-length ps && all (closed-value defs) args
+      [CoreClause _ ps _] -> pure-spine x && length-nat args < length-nat ps && all (closed-value defs) args
       _ -> False
     None -> False
   _ -> False
 
 -- Reconstruct the source arguments from a worker call. The number of
 -- preserved arguments is determined by the source arity.
-pack: Span -> CoreTerm -> Nat -> List CoreTerm -> Option (List CoreTerm)
+pack: Span -> CoreTerm -> Nat -> list/List CoreTerm -> Option (list/List CoreTerm)
 pack sp tag count xs = if count == 0 then
     (case pe-rebuild-spine sp tag xs of Some state -> Some [state]; None -> None)
   else case xs of
@@ -87,12 +89,12 @@ pack sp tag count xs = if count == 0 then
       None -> None
     [] -> None
 
-decode: Relation -> List CoreTerm -> Option (List CoreTerm)
+decode: Relation -> list/List CoreTerm -> Option (list/List CoreTerm)
 decode rel xs = case (rel.tag, rel.original.clauses) of
   (None, _) -> Some (rel.fixed <> xs)
   (Some tag, [CoreClause _ ps _]) ->
-    let n = list-length rel.fixed + 1
-        arity = list-length ps in
+    let n = length-nat rel.fixed + 1
+        arity = length-nat ps in
     if n <= arity then
       (case pack rel.span tag (arity - n) xs of
         Some args -> Some (rel.fixed <> args)
@@ -110,18 +112,18 @@ matches-type t u = case (t, u) of
   (UFunEff a x r, UFunEff b y s) -> contract-equal x y && matches-type a b && matches-type r s
   _ -> same-shape t u
 
-bind: HashMap Nat CoreTerm -> List CorePattern -> List CoreTerm -> Option (HashMap Nat CoreTerm)
+bind: HashMap Nat CoreTerm -> list/List CorePattern -> list/List CoreTerm -> Option (HashMap Nat CoreTerm)
 bind env ps xs = case (ps, xs) of
   ([], []) -> Some env
   -- Erased wrappers do not change the stored field. The operation
   -- that produced it is still compared with its original contract.
   (CPVar _ t id _ : rest, x : more) | matches-type (pe-base t) (pe-base (core-type x)) ->
-    bind (hash-map-insert id x env) rest more
+    bind (hash-map/insert id x env) rest more
   _ -> None
 
 -- Use a lexical environment, never a syntactic substitution. In
 -- particular the consumer's case variables cannot capture producer ids.
-match-arm: HashMap Nat CoreTerm -> String -> List CoreTerm -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
+match-arm: HashMap Nat CoreTerm -> String -> list/List CoreTerm -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
 match-arm env name fields arms = case arms of
   CAlternative _ (CPConstructor _ _ ctor _ _ ps) body rest ->
     if ctor /= name then match-arm env name fields rest else
@@ -134,10 +136,10 @@ match-arm env name fields arms = case arms of
 
 -- pe-static-view supplies type instantiation and strict argument lets.
 -- The arguments already denote evaluated values in this interpreter.
-open-body: HashMap Nat CoreTerm -> List CoreTerm -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
+open-body: HashMap Nat CoreTerm -> list/List CoreTerm -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
 open-body env xs term = case (xs, term) of
   ([], _) -> Some (env, term)
-  (x : rest, CLet _ _ id _ _ _ body) -> open-body (hash-map-insert id x env) rest body
+  (x : rest, CLet _ _ id _ _ _ body) -> open-body (hash-map/insert id x env) rest body
   _ -> None
 
 data Budget = {
@@ -159,16 +161,16 @@ site term = case term of
   _ -> Span 0 0 1 1
 
 #[diverges]
-evaluate-list: Relation -> HashMap Nat CoreTerm -> Budget -> List CoreTerm -> (Budget -> List CoreTerm -> Observation) -> Observation
+evaluate-list: Relation -> HashMap Nat CoreTerm -> Budget -> list/List CoreTerm -> (Budget -> list/List CoreTerm -> Observation) -> Observation
 evaluate-list rel env b xs k = case xs of
   [] -> k b []
   x : rest -> evaluate rel False env b x (\next value ->
     evaluate-list rel env next rest (\last values -> k last (value : values)))
 
 #[diverges]
-execute: Relation -> Budget -> CoreDefinition -> List CoreTerm -> Observation
+execute: Relation -> Budget -> CoreDefinition -> list/List CoreTerm -> Observation
 execute rel b d args = case d.clauses of
-  [CoreClause _ ps body] -> case bind hash-map-empty ps args of
+  [CoreClause _ ps body] -> case bind empty ps args of
     Some env -> evaluate rel True env b body (\_ x -> Finish x)
     None -> Unknown
   _ -> Unknown
@@ -176,7 +178,7 @@ execute rel b d args = case d.clauses of
 -- A terminal constructor can account for one extra source iteration.
 -- No further recursion is permitted along that path.
 #[diverges]
-edge: Relation -> Budget -> String -> List CoreTerm -> Observation
+edge: Relation -> Budget -> String -> list/List CoreTerm -> Observation
 edge rel b name args =
   if b.terminal then Unknown else if name == rel.worker.name then
     (case decode rel args of Some frame -> Again frame; None -> Unknown)
@@ -186,7 +188,7 @@ edge rel b name args =
     _ -> Again args
 
 #[diverges]
-apply-values: Relation -> Bool -> Budget -> Span -> CoreTerm -> List CoreTerm -> (Budget -> CoreTerm -> Observation) -> Observation
+apply-values: Relation -> Bool -> Budget -> Span -> CoreTerm -> list/List CoreTerm -> (Budget -> CoreTerm -> Observation) -> Observation
 apply-values rel tailpos b sp h xs k = case pe-rebuild-spine sp h xs of
   None -> Unknown
   Some call -> case h of
@@ -196,13 +198,13 @@ apply-values rel tailpos b sp h xs k = case pe-rebuild-spine sp h xs of
         (if tailpos then edge rel b name xs else Unknown)
       else case definition rel.defs name of
         Some d -> case d.clauses of
-          [CoreClause _ ps body] | list-length ps > list-length xs -> k b call
+          [CoreClause _ ps body] | length-nat ps > length-nat xs -> k b call
           -- A nested recursive call is its own observation. Unfolding it
           -- on symbolic inputs cannot establish the surrounding step.
-          [CoreClause _ ps body] | list-length ps == list-length xs && pe-term-nodes body <= 96
+          [CoreClause _ ps body] | length-nat ps == length-nat xs && pe-term-nodes body <= 96
               && not (pe-mentions-global name body) ->
             (case pe-static-view sp 0 d ts [] xs of
-              Some view -> case open-body hash-map-empty xs view of
+              Some view -> case open-body empty xs view of
                 Some (local, rhs) -> evaluate rel False local b rhs k
                 None -> Unknown
               None -> observe b call k)
@@ -221,8 +223,8 @@ evaluate rel tailpos env b term k =
   let next = Budget (steps - 1) b.splits b.reply b.terminal
       go = evaluate rel False env next in
   case term of
-    CLocal _ _ id _ [] -> case hash-map-lookup id env of Some x -> k next x; None -> Unknown
-    CLet _ _ id _ _ rhs body -> go rhs (\after x -> evaluate rel tailpos (hash-map-insert id x env) after body k)
+    CLocal _ _ id _ [] -> case hash-map/lookup id env of Some x -> k next x; None -> Unknown
+    CLet _ _ id _ _ rhs body -> go rhs (\after x -> evaluate rel tailpos (hash-map/insert id x env) after body k)
     CIf _ _ test yes no -> go test (\after c ->
       let remaining = after.splits in
       if remaining == 0 then Unknown else
@@ -273,7 +275,7 @@ opaque-application rel env go term k = case term of
 
 -- Fresh symbols stand for arbitrary inputs, independent of the constants
 -- at this particular call site.
-symbols: Span -> Nat -> List CorePattern -> Option (List CoreTerm)
+symbols: Span -> Nat -> list/List CorePattern -> Option (list/List CoreTerm)
 symbols sp n ps = case ps of
   [] -> Some []
   CPVar _ t _ _ : rest -> case symbols sp (n + 1) rest of
@@ -284,7 +286,7 @@ symbols sp n ps = case ps of
 -- Check initialization separately from the induction step. A factory
 -- may insert constants but must forward every strict operand exactly once
 -- in its original order, even when two operands are identical.
-forwarded: List Nat -> List CoreTerm -> List CoreTerm -> List CoreTerm -> Bool
+forwarded: list/List Nat -> list/List CoreTerm -> list/List CoreTerm -> list/List CoreTerm -> Bool
 forwarded ids args template fields = case (template, fields) of
   ([], []) -> case (ids, args) of ([], []) -> True; _ -> False
   (x : xs, y : ys) -> case (x, ids, args) of
@@ -294,13 +296,13 @@ forwarded ids args template fields = case (template, fields) of
       && rewrite-term-equal [] x y && forwarded ids args xs ys
   _ -> False
 
-factory: List Nat -> List CoreTerm -> CoreTerm -> CoreTerm -> Bool
+factory: list/List Nat -> list/List CoreTerm -> CoreTerm -> CoreTerm -> Bool
 factory rev args body expected = case body of
-  CLet _ _ id _ _ _ rest | list-length rev < list-length args -> factory (id : rev) args rest expected
+  CLet _ _ id _ _ _ rest | length-nat rev < length-nat args -> factory (id : rev) args rest expected
   _ -> case (pe-spine body [], pe-spine expected []) of
     ((h, xs), (g, ys)) -> rewrite-term-equal [] h g && forwarded (reverse rev) args xs ys
 
-entry: Relation -> List CoreTerm -> List CoreTerm -> Bool
+entry: Relation -> list/List CoreTerm -> list/List CoreTerm -> Bool
 entry rel xs ys = case (xs, ys) of
   ([x], [y]) -> rewrite-term-equal [] x y || (case (pe-spine x [], pe-spine y []) of
     ((CUse sp _ (GlobalSymbol name) "value" ts, args), (CUse _ _ _ "constructor" _, _)) | pure-spine x ->
@@ -315,21 +317,21 @@ entry rel xs ys = case (xs, ys) of
 
 -- Only the last arrow may carry effects. Check both the arity and
 -- the result contract against the actual call, including its effect row.
-result-arrow: UType -> List CoreTerm -> Option UType
+result-arrow: UType -> list/List CoreTerm -> Option UType
 result-arrow ty args = case (ty, args) of
   (UFun a _, [x]) | matches-type a (core-type x) -> Some ty
   (UFunEff a _ _, [x]) | matches-type a (core-type x) -> Some ty
   (UFun a r, x : rest) | matches-type a (core-type x) -> result-arrow r rest
   _ -> None
 
-compatible: Relation -> List CoreTerm -> List CoreTerm -> Bool
+compatible: Relation -> list/List CoreTerm -> list/List CoreTerm -> Bool
 compatible rel args inputs =
   case (result-arrow (scheme-body rel.original.scheme) args, result-arrow (scheme-body rel.worker.scheme) inputs) of
     (Some (UFun _ r), Some (UFun _ s)) -> contract-equal r s
     (Some (UFunEff _ a r), Some (UFunEff _ b s)) -> contract-equal a b && contract-equal r s
     _ -> False
 
-validate-worker: HashMap String CoreDefinition -> CoreDefinition -> CoreDefinition -> List CoreTerm -> Option CoreTerm -> List CoreTerm -> List CoreTerm -> Bool
+validate-worker: HashMap String CoreDefinition -> CoreDefinition -> CoreDefinition -> list/List CoreTerm -> Option CoreTerm -> list/List CoreTerm -> list/List CoreTerm -> Bool
 validate-worker defs original worker fixed tag args inputs = case worker.clauses of
   [CoreClause sp ps _] ->
     let rel = Relation defs original worker fixed tag sp in
@@ -337,7 +339,7 @@ validate-worker defs original worker fixed tag args inputs = case worker.clauses
       (Some vars, Some initial) | entry rel args initial ->
         (case decode rel vars of
           Some frame ->
-            let start = Budget 768 9 (list-length vars) False in
+            let start = Budget 768 9 (length-nat vars) False in
             proves (execute rel start original frame) (execute rel start worker vars)
           None -> False)
       _ -> False)

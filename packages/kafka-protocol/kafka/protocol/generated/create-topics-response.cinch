@@ -2,23 +2,26 @@
 -- API key: 19 | Valid versions: 2-7 | Flexible versions: 5+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (
+  KafkaString, mk-kafka-string, null-kafka-string, KafkaArray, empty-kafka-array, null-kafka-array,
+  Uuid, null-uuid, empty-tagged-fields, lookup-tagged-field, insert-tagged-field)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-bool, put-i8, put-i16-be, put-i32-be, run-put-with, get-bool, get-i8,
+  get-i16-be, get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
 export CreatableTopicConfigs (..), default-creatable-topic-configs, put-creatable-topic-configs, get-creatable-topic-configs, CreatableTopicResult (..), default-creatable-topic-result
-export put-creatable-topic-result, get-creatable-topic-result, CreateTopicsResponse (..), default-create-topics-response, put-create-topics-response, get-create-topics-response
-export encode-create-topics-response, decode-create-topics-response, create-topics-response-meta, create-topics-response-min-version, create-topics-response-max-version
+export put-creatable-topic-result, get-creatable-topic-result, CreateTopicsResponse (..), default, put, get
+export encode, decode, create-topics-response-meta, min-version, max-version
 
 data CreatableTopicConfigs = {
   name: KafkaString,
@@ -40,7 +43,7 @@ put-creatable-topic-configs ver bb0 msg =
   let bb5 = if ge-i16 ver 5 then put-bool bb4 msg.is-sensitive else bb4 in
   if ge-i16 ver 5 then put-empty-tagged-fields bb5 else bb5
 
-get-creatable-topic-configs: I16 -> Bytes -> I64 -> I64 -> Result WireError (CreatableTopicConfigs, I64)
+get-creatable-topic-configs: I16 -> Bytes -> I64 -> I64 -> Result Error (CreatableTopicConfigs, I64)
 get-creatable-topic-configs ver buf p0 end =
   case (if ge-i16 ver 5 then get-versioned-string ver 5 buf p0 end else Ok (mk-kafka-string "", p0)) of
     Err e -> Err e
@@ -64,7 +67,7 @@ get-creatable-topic-configs ver buf p0 end =
 
 data CreatableTopicResult = {
   name: KafkaString,
-  topic-id: KafkaUuid,
+  topic-id: Uuid,
   error-code: I16,
   error-message: KafkaString,
   topic-config-error-code: I16,
@@ -87,11 +90,11 @@ put-creatable-topic-result ver bb0 msg =
   let bb7 = if ge-i16 ver 5 then (put-versioned-array ver 5 (put-creatable-topic-configs ver)) bb6 msg.configs else bb6 in
   if ge-i16 ver 5 then
     let tf0 = empty-tagged-fields in
-    let tf1 = if ge-i16 ver 5 then insert-tagged-field 0 (run-wire-put-with put-i16-be msg.topic-config-error-code) tf0 else tf0 in
+    let tf1 = if ge-i16 ver 5 then insert-tagged-field 0 (run-put-with put-i16-be msg.topic-config-error-code) tf0 else tf0 in
     put-tagged-fields bb7 tf1
   else bb7
 
-get-creatable-topic-result: I16 -> Bytes -> I64 -> I64 -> Result WireError (CreatableTopicResult, I64)
+get-creatable-topic-result: I16 -> Bytes -> I64 -> I64 -> Result Error (CreatableTopicResult, I64)
 get-creatable-topic-result ver buf p0 end =
   case get-versioned-string ver 5 buf p0 end of
     Err e -> Err e
@@ -117,7 +120,7 @@ get-creatable-topic-result ver buf p0 end =
                               case (if ge-i16 ver 5 then get-tagged-fields buf p7 end else Ok (empty-tagged-fields, p7)) of
                                 Err e -> Err e
                                 Ok (tmap, p-tags) ->
-                                  let tv0 = if ge-i16 ver 5 then (case lookup-tagged-field 0 tmap of None -> 0; Some tb -> case run-wire-get (\buf _p end -> get-i16-be buf 0 end) tb of Ok x -> x; Err _ -> 0) else 0 in
+                                  let tv0 = if ge-i16 ver 5 then (case lookup-tagged-field 0 tmap of None -> 0; Some tb -> case run-get (\buf _p end -> get-i16-be buf 0 end) tb of Ok x -> x; Err _ -> 0) else 0 in
                                   Ok (CreatableTopicResult { name = v0, topic-id = v1, error-code = v2, error-message = v3, topic-config-error-code = tv0, num-partitions = v4, replication-factor = v5, configs = v6 }, p-tags)
 
 data CreateTopicsResponse = {
@@ -125,17 +128,17 @@ data CreateTopicsResponse = {
   topics: KafkaArray CreatableTopicResult,
 
 }
-default-create-topics-response: CreateTopicsResponse
-default-create-topics-response = CreateTopicsResponse { throttle-time-ms = 0, topics = empty-kafka-array }
+default: CreateTopicsResponse
+default = CreateTopicsResponse { throttle-time-ms = 0, topics = empty-kafka-array }
 
-put-create-topics-response: I16 -> BytesBuilder %1 -> CreateTopicsResponse -> BytesBuilder
-put-create-topics-response ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> CreateTopicsResponse -> BytesBuilder
+put ver bb0 msg =
   let bb1 = if ge-i16 ver 2 then put-i32-be bb0 msg.throttle-time-ms else bb0 in
   let bb2 = (put-versioned-array ver 5 (put-creatable-topic-result ver)) bb1 msg.topics in
   if ge-i16 ver 5 then put-empty-tagged-fields bb2 else bb2
 
-get-create-topics-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (CreateTopicsResponse, I64)
-get-create-topics-response ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (CreateTopicsResponse, I64)
+get ver buf p0 end =
   case (if ge-i16 ver 2 then get-i32-be buf p0 end else Ok (0, p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -147,32 +150,32 @@ get-create-topics-response ver buf p0 end =
             Ok p-tags ->
               Ok (CreateTopicsResponse { throttle-time-ms = v0, topics = v1 }, p-tags)
 
-create-topics-response-min-version: I16
-create-topics-response-min-version = 2
+min-version: I16
+min-version = 2
 
-create-topics-response-max-version: I16
-create-topics-response-max-version = 7
+max-version: I16
+max-version = 7
 
-create-topics-response-meta: MessageMeta
-create-topics-response-meta = MessageMeta { api-key = 19, min-version = 2, max-version = 7, flexible-version = Some 5 }
+create-topics-response-meta: Meta
+create-topics-response-meta = Meta { api-key = 19, min-version = 2, max-version = 7, flexible-version = Some 5 }
 
-encode-create-topics-response: I16 -> CreateTopicsResponse -> Result WireError Bytes
-encode-create-topics-response ver msg =
+encode: I16 -> CreateTopicsResponse -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 2 && le-i16 ver 7 then
-    Ok (run-wire-put-with (put-create-topics-response ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "CreateTopicsResponse" ver)
+    Err (UnsupportedVersion "CreateTopicsResponse" ver)
 
-decode-create-topics-response: I16 -> Bytes -> Result WireError CreateTopicsResponse
-decode-create-topics-response ver buf =
+decode: I16 -> Bytes -> Result Error CreateTopicsResponse
+decode ver buf =
   if ge-i16 ver 2 && le-i16 ver 7 then
-    run-wire-get (get-create-topics-response ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "CreateTopicsResponse" ver)
+    Err (UnsupportedVersion "CreateTopicsResponse" ver)
 
-instance KafkaMessage_CreateTopicsResponse: KafkaMessage CreateTopicsResponse
+instance KafkaMessage_CreateTopicsResponse: Message CreateTopicsResponse
   message-meta _ = create-topics-response-meta
 
 instance WireCodec_CreateTopicsResponse: WireCodec CreateTopicsResponse
-  wire-encode ver msg = encode-create-topics-response ver msg
-  wire-decode ver buf = decode-create-topics-response ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

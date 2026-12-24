@@ -26,18 +26,18 @@ import data/bool
 import data/bytes
 import data/core
 import data/machine
-import data/option
-import data/string
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import engine/types
 import prim/atomic
 
 -- 4-level hierarchical hashed timer wheel
-export TimerWheel (..)
-export timer-wheel-new, timer-wheel-destroy
-export timer-wheel-schedule, timer-wheel-cancel, timer-wheel-reschedule
-export timer-wheel-next-deadline-ms, timer-wheel-next-deadline-raw
-export timer-wheel-advance, timer-wheel-active-count
-export timer-wheel-now-ms, timer-wheel-capacity
+export Wheel (..)
+export wheel-new, wheel-destroy
+export wheel-schedule, wheel-cancel, wheel-reschedule
+export wheel-next-deadline-ms, wheel-next-deadline-raw
+export wheel-advance, wheel-active-count
+export wheel-now-ms, wheel-capacity
 
 -- 1-second cached RFC 9110 IMF-fixdate formatter
 export CoarseClockCache (..)
@@ -52,13 +52,13 @@ export coarse-date-byte, coarse-date-last-sec, coarse-date-to-string
 -- | Handle to a DMA-backed 4-level hierarchical hashed timer wheel.
 -- Allocated once in `timer-wheel-new`; all steady-state operations mutate
 -- the backing DMA slab in place with zero heap allocations and zero atomic RC.
-data TimerWheel = {
-  tw-base: U64,
+data Wheel = {
+  base: U64,
 
 }
 -- | Handle to a DMA-backed 1-second RFC 9110 HTTP Date cache.
 data CoarseClockCache = {
-  ccc-base: U64,
+  base: U64,
 
 }
 -- Internal 16-byte POD result for O(1) bitmap scan (avoids tuple boxing).
@@ -371,8 +371,8 @@ init-nodes-loop base i cap =
 -- | Allocate and initialize a 4-level hierarchical timer wheel with capacity
 -- `cap` timers starting at `start-now-ms`. Returns `None` if `cap == 0`,
 -- `cap > 16777216`, or DMA allocation fails.
-timer-wheel-new: U32 -> U64 -> [IO, MVar] Option TimerWheel
-timer-wheel-new cap start-now-ms =
+wheel-new: U32 -> U64 -> [IO, MVar] Option Wheel
+wheel-new cap start-now-ms =
   if eq-u32 cap 0 then None
   else if gt-u32 cap max-wheel-cap then None
   else do
@@ -391,35 +391,35 @@ timer-wheel-new cap start-now-ms =
         _ <- raw-store-u64 (addr-at base off-slab-size) aligned
         _ <- init-buckets-loop base 0
         _ <- init-nodes-loop base 0 cap
-        Some (TimerWheel base)
+        Some (Wheel base)
 
 -- | Release the DMA slab owned by `tw`.
-timer-wheel-destroy: TimerWheel -> [IO, MVar] Unit
-timer-wheel-destroy tw =
-  case eq-u64 tw.tw-base 0 of
+wheel-destroy: Wheel -> [IO, MVar] Unit
+wheel-destroy tw =
+  case eq-u64 tw.base 0 of
     True -> ()
     False -> do
-      sz <- raw-load-u64 (addr-at tw.tw-base off-slab-size)
-      _ <- engine-dma-free tw.tw-base sz
+      sz <- raw-load-u64 (addr-at tw.base off-slab-size)
+      _ <- engine-dma-free tw.base sz
       ()
 
 -- | Return the wheel's current monotonic time in milliseconds.
-timer-wheel-now-ms: TimerWheel -> [MVar] U64
-timer-wheel-now-ms tw = raw-load-u64 (addr-at tw.tw-base off-now-ms)
+wheel-now-ms: Wheel -> [MVar] U64
+wheel-now-ms tw = raw-load-u64 (addr-at tw.base off-now-ms)
 
 -- | Return the wheel's fixed timer capacity.
-timer-wheel-capacity: TimerWheel -> [MVar] U32
-timer-wheel-capacity tw = raw-load-u32 (addr-at tw.tw-base off-capacity)
+wheel-capacity: Wheel -> [MVar] U32
+wheel-capacity tw = raw-load-u32 (addr-at tw.base off-capacity)
 
 -- | Return the number of currently active (scheduled, uncancelled, unfired) timers.
-timer-wheel-active-count: TimerWheel -> [MVar] U32
-timer-wheel-active-count tw = raw-load-u32 (addr-at tw.tw-base off-active-count)
+wheel-active-count: Wheel -> [MVar] U32
+wheel-active-count tw = raw-load-u32 (addr-at tw.base off-active-count)
 
 -- | O(1) schedule a timer to fire at `deadline-ms` with payload `tok`.
 -- Returns a stale-proof `GenHandle`, or `gen-handle-null ()` if the wheel is full.
-timer-wheel-schedule: TimerWheel -> U64 -> IoToken -> [MVar] GenHandle
-timer-wheel-schedule tw deadline-ms tok = do
-  let base = tw.tw-base
+wheel-schedule: Wheel -> U64 -> IoToken -> [MVar] GenHandle
+wheel-schedule tw deadline-ms tok = do
+  let base = tw.base
   idx <- raw-load-u32 (addr-at base off-free-head)
   case eq-u32 idx nil-idx of
     True -> gen-handle-null ()
@@ -438,12 +438,12 @@ timer-wheel-schedule tw deadline-ms tok = do
 
 -- | O(1) cancel an active timer handle, unlinking it and bumping its slot generation.
 -- Returns `False` for null, out-of-range, already-fired, or already-cancelled handles.
-timer-wheel-cancel: TimerWheel -> GenHandle -> [MVar] Bool
-timer-wheel-cancel tw h =
+wheel-cancel: Wheel -> GenHandle -> [MVar] Bool
+wheel-cancel tw h =
   case gen-handle-is-null h of
     True -> eq-u32 0 1
     False -> do
-      let base = tw.tw-base
+      let base = tw.base
       let idx = gen-handle-idx h
       cap <- raw-load-u32 (addr-at base off-capacity)
       case ge-u32 idx cap of
@@ -470,12 +470,12 @@ timer-wheel-cancel tw h =
 -- | O(1) reschedule an active timer in place (e.g. HTTP keep-alive refresh)
 -- without touching the freelist. Bumps slot generation so the old handle becomes
 -- stale and returns the refreshed `GenHandle` (or `gen-handle-null ()` if stale).
-timer-wheel-reschedule: TimerWheel -> GenHandle -> U64 -> [MVar] GenHandle
-timer-wheel-reschedule tw h new-deadline-ms =
+wheel-reschedule: Wheel -> GenHandle -> U64 -> [MVar] GenHandle
+wheel-reschedule tw h new-deadline-ms =
   case gen-handle-is-null h of
     True -> gen-handle-null ()
     False -> do
-      let base = tw.tw-base
+      let base = tw.base
       let idx = gen-handle-idx h
       cap <- raw-load-u32 (addr-at base off-capacity)
       case ge-u32 idx cap of
@@ -501,9 +501,9 @@ timer-wheel-reschedule tw h new-deadline-ms =
 
 -- | Zero-alloc O(1) bitmap scan returning the next wake deadline in ms,
 -- or `max-bound-u64` when the wheel is empty.
-timer-wheel-next-deadline-raw: TimerWheel -> [MVar] U64
-timer-wheel-next-deadline-raw tw = do
-  let base = tw.tw-base
+wheel-next-deadline-raw: Wheel -> [MVar] U64
+wheel-next-deadline-raw tw = do
+  let base = tw.base
   active <- raw-load-u32 (addr-at base off-active-count)
   case eq-u32 active 0 of
     True -> max-bound-u64
@@ -515,9 +515,9 @@ timer-wheel-next-deadline-raw tw = do
 -- | O(1) bitmap scan returning the next wake deadline for `io_uring` / `kqueue`
 -- reactor wait timeouts (`None` iff no active timers). Exact for L0 timers;
 -- conservative bucket start (`now < d <= min-deadline`) for higher levels.
-timer-wheel-next-deadline-ms: TimerWheel -> [MVar] Option U64
-timer-wheel-next-deadline-ms tw = do
-  let base = tw.tw-base
+wheel-next-deadline-ms: Wheel -> [MVar] Option U64
+wheel-next-deadline-ms tw = do
+  let base = tw.base
   active <- raw-load-u32 (addr-at base off-active-count)
   case eq-u32 active 0 of
     True -> None
@@ -607,9 +607,9 @@ advance-loop base target-ms cb fired = do
 -- and invoking `cb` for every expired timer in deadline + FIFO order.
 -- Returns the number of expired timers fired. If `target-now-ms < now-ms`,
 -- returns `0` without moving the wheel backward.
-timer-wheel-advance: TimerWheel -> U64 -> (IoToken -> [MVar] Unit) -> [MVar] U32
-timer-wheel-advance tw target-now-ms cb = do
-  let base = tw.tw-base
+wheel-advance: Wheel -> U64 -> (IoToken -> [MVar] Unit) -> [MVar] U32
+wheel-advance tw target-now-ms cb = do
+  let base = tw.base
   now <- raw-load-u64 (addr-at base off-now-ms)
   if lt-u64 target-now-ms now then 0 else advance-loop base target-now-ms cb 0
 
@@ -644,16 +644,16 @@ coarse-clock-new = do
 -- | Free the DMA slab owned by `cache`.
 coarse-clock-destroy: CoarseClockCache -> [IO, MVar] Unit
 coarse-clock-destroy cache =
-  case eq-u64 cache.ccc-base 0 of
+  case eq-u64 cache.base 0 of
     True -> ()
     False -> do
-      _ <- engine-dma-free cache.ccc-base 4096
+      _ <- engine-dma-free cache.base 4096
       ()
 
 -- | Raw address of the 29-byte RFC 9110 IMF-fixdate buffer in DMA memory.
 #[no-alloc]
 coarse-date-addr: CoarseClockCache -> U64
-coarse-date-addr cache = wrapping-add-u64 cache.ccc-base ccc-off-buf
+coarse-date-addr cache = wrapping-add-u64 cache.base ccc-off-buf
 
 -- | Fixed length (29 bytes) of an RFC 9110 IMF-fixdate header value.
 #[no-alloc]
@@ -662,13 +662,13 @@ coarse-date-len _ = 29
 
 -- | Return the cached Unix timestamp in seconds.
 coarse-date-last-sec: CoarseClockCache -> [MVar] U64
-coarse-date-last-sec cache = raw-load-u64 (addr-at cache.ccc-base ccc-off-last-sec)
+coarse-date-last-sec cache = raw-load-u64 (addr-at cache.base ccc-off-last-sec)
 
 -- | Read byte `idx` (`0..28`) from the cached 29-byte RFC 9110 date buffer.
 coarse-date-byte: CoarseClockCache -> U32 -> [MVar] U8
 coarse-date-byte cache idx =
   if ge-u32 idx 29 then 0
-  else raw-load-u8 (addr-at cache.ccc-base (wrapping-add-u64 ccc-off-buf (u32-to-u64 idx)))
+  else raw-load-u8 (addr-at cache.base (wrapping-add-u64 ccc-off-buf (u32-to-u64 idx)))
 
 #[inline(always)]
 store-ascii3: U64 -> U64 -> U8 -> U8 -> U8 -> [MVar] Unit
@@ -771,7 +771,7 @@ format-imf-fixdate buf unix-sec = do
 -- and `False` immediately in 1 compare on a same-second cache hit. Zero-alloc.
 coarse-date-refresh: CoarseClockCache -> U64 -> [MVar] Bool
 coarse-date-refresh cache unix-sec = do
-  let base = cache.ccc-base
+  let base = cache.base
   last <- raw-load-u64 (addr-at base ccc-off-last-sec)
   valid <- raw-load-u64 (addr-at base ccc-off-valid)
   case eq-u64 valid 1 of
@@ -791,9 +791,9 @@ coarse-date-refresh cache unix-sec = do
 copy-date-loop: CoarseClockCache -> Bytes -> I64 -> [MVar] Unit
 copy-date-loop cache dst i =
   if i >= 29 then ()
-  else if i >= 0 && i < bytes-len-i64 dst then do
+  else if i >= 0 && i < len-i64 dst then do
     b <- coarse-date-byte cache (wrapping-i64-to-u32 i)
-    let _ = bytes-set-u8-at dst i b
+    let _ = set-u8-at dst i b
     copy-date-loop cache dst (wrapping-add-i64 i 1)
   else ()
 
@@ -801,8 +801,8 @@ copy-date-loop cache dst i =
 -- diagnostics and tests; steady-state HTTP writers read `coarse-date-addr`).
 coarse-date-to-string: CoarseClockCache -> [MVar] String
 coarse-date-to-string cache = do
-  let buf = bytes-new 29
+  let buf = new 29
   _ <- copy-date-loop cache buf 0
-  case string-from-bytes buf of
+  case from-bytes buf of
     Some s -> s
     None -> ""

@@ -59,19 +59,24 @@
 -- carrying tokens, so a refusal means malformed input, not a form
 -- this module has not learned.
 
+import text/lex/token as token
+import data/nat as nat
+import data/bytes as bytes
+import data/string as string
 import text/lex/token (Span, span-start, span-end, span-line, span-col
   , Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TAttr, TInnerAttr
   , TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF
   , LToken, mk-ltoken, lt-span, lt-virtual, lt-token
-  , LexErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString, UnterminatedChar
+  , ErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString, UnterminatedChar
   , BadEscape, MalformedUnicodeEscape, NonScalarEscape, MalformedNumber, UnexpectedChar, MalformedTick
   , LayoutTooShallow, MismatchedDelimiter, UnclosedDelimiter, InWithoutLet, InCrossesDelimiter
   , RefusedAttr, RefusedPrim, RefusedTickName, HeaderWhere
-  , LexError, lex-error-span, lex-error-kind, lex-error-message
-  , Lexed, LexedTokens, LexedFail, eq-token, token-kind-name, token-spelling, render-token)
+  , Error, error-span, error-kind, error-message
+  , Lexed, Tokens, Fail, kind-name, spelling, render)
 import data/bool
-import data/bytes
-import data/char
+import data/bytes (new, len-i64, get-u8, load-le32, load-le64, copy-range)
+import data/char (
+  to-u32, from-u32, code, from-code, is-ascii-digit, digit-value, hex-digit-value, is-ascii-alpha)
 import data/list
 import data/machine (
   eq-u8, ne-u8, lt-u8, bit-or-u8, bit-and-u8, wrapping-sub-u8, u8-to-i64, u8-to-u32, u8-to-u64, u8-to-nat,
@@ -80,9 +85,11 @@ import data/machine (
   eq-i64, lt-i64, le-i64, gt-i64, ge-i64, wrapping-add-i64, wrapping-sub-i64, wrapping-i64-to-u8, wrapping-i64-to-u64, wrapping-u64-to-i64
 )
 import prim/machine (target-big-endian)
-import data/nat
-import data/option
-import data/string
+import data/nat (div, rem, to-i64, checked-to-i64)
+import data/option (Option, None, Some)
+import data/string (
+  String, copy-bytes-into, empty, pack, char-at, concat-all, from-bytes, from-bytes-range,
+  from-u64, slice, utf8-at, utf8-scalar-at, utf8-encode-into, utf8-encode-width)
 
 -- The vocabulary is re-exported so a caller imports one module for both
 -- the token kind and the scanner.
@@ -90,14 +97,14 @@ export Span, span-start, span-end, span-line, span-col
 export Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TAttr, TInnerAttr
 export TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF
 export LToken, mk-ltoken, lt-span, lt-virtual, lt-token
-export LexErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString,
+export ErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString,
   UnterminatedChar, BadEscape, MalformedUnicodeEscape, NonScalarEscape, MalformedNumber, UnexpectedChar, MalformedTick,
   LayoutTooShallow, MismatchedDelimiter, UnclosedDelimiter, InWithoutLet,
   InCrossesDelimiter, RefusedAttr, RefusedPrim, RefusedTickName, HeaderWhere
-export LexError, lex-error-span, lex-error-kind, lex-error-message
-export Lexed, LexedTokens, LexedFail
-export eq-token, token-kind-name, render-token, chars-bytes, bytes-slice
-export lex-source, lex-source-slice, lex-tokens, layout-tokens
+export Error, error-span, error-kind, error-message
+export Lexed, Tokens, Fail
+export token/eq, kind-name, render, chars-bytes, bytes-slice
+export source, source-slice, tokens
 
 
 -- ---------------------------------------------------------------------------
@@ -112,32 +119,32 @@ export lex-source, lex-source-slice, lex-tokens, layout-tokens
 bytes-slice: Bytes -> U64 -> U64 -> Bytes
 bytes-slice b i j =
   if le-u64 i j then
-    let len = bytes-len-i64 b in
+    let len = len-i64 b in
     case (checked-u64-to-i64 i, checked-u64-to-i64 j) of
       (Some si, Some sj) ->
         if 0 <= si && le-i64 si sj && sj <= len then
           let d = wrapping-sub-i64 sj si in
           if 0 <= d then
-            let ni = nat-from-i64 si in
-            let nd = nat-from-i64 d in
-            let out = bytes-new nd in
-            if 0 + nd <= bytes-len out && ni + nd <= bytes-len b then
+            let ni = nat/from-i64 si in
+            let nd = nat/from-i64 d in
+            let out = new nd in
+            if 0 + nd <= bytes/len out && ni + nd <= bytes/len b then
               let u = copy-bytes-into out b 0 ni nd in
               out
-            else bytes-new 0
-          else bytes-new 0
-        else bytes-new 0
-      _ -> bytes-new 0
-  else bytes-new 0
+            else new 0
+          else new 0
+        else new 0
+      _ -> new 0
+  else new 0
 
 -- UTF-8 encode the chars into a buffer whose first `pos` bytes are left
 -- for the caller. The buffer is made at the end of the list, so its
 -- size is exactly the encoded width and each encode lands inside it.
-chars-bytes-from: (pos: Nat) -> List Char -> { out: Bytes | pos <= bytes-len out }
+chars-bytes-from: (pos: Nat) -> List Char -> { out: Bytes | pos <= len out }
 chars-bytes-from pos cs = case cs of
-  Nil -> bytes-new pos
+  Nil -> new pos
   Cons c rest ->
-    let cp = char-code c in
+    let cp = code c in
     let out = chars-bytes-from (pos + utf8-encode-width cp) rest in
     let u = utf8-encode-into out pos cp in
     out
@@ -186,8 +193,8 @@ scan-span s = case s of
 
 char-code-i64: Char -> I64
 char-code-i64 ch =
-  let cp = char-code ch in
-  if cp <= 1114111 then nat-to-i64 cp else 65533
+  let cp = code ch in
+  if cp <= 1114111 then to-i64 cp else 65533
 
 -- Branchless 128-bit ASCII bitmask test over two U64 words (`0..63` and `64..127`).
 #[inline(always)]
@@ -236,23 +243,23 @@ is-ident-start-u8 b = is-alpha-u8 b || eq-u8 b 95
 peek-byte: Scan -> I64
 peek-byte s = case s of
   Scan b i l c ld p ->
-    if 0 <= i && i < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b i)
+    if 0 <= i && i < len-i64 b then u8-to-i64 (bytes/get-u8-at b i)
     else -1
 
 -- Read the byte at `i` (`-1` if out of bounds).
 #[inline(always)]
 byte-at-i64: Bytes -> I64 -> I64
 byte-at-i64 b i =
-  if 0 <= i && i < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b i)
+  if 0 <= i && i < len-i64 b then u8-to-i64 (bytes/get-u8-at b i)
   else -1
 
 -- Lookahead reads scalars without advancing scanner state; ASCII bytes resolve in one load.
 scalar-at-i64: Bytes -> I64 -> Option Char
 scalar-at-i64 b i =
-  if 0 <= i && i < bytes-len-i64 b then
-    let b0 = bytes-get-u8-at b i in
-    if lt-u8 b0 128 then char-from-code (u8-to-nat b0)
-    else utf8-scalar-at b (nat-from-i64 i)
+  if 0 <= i && i < len-i64 b then
+    let b0 = bytes/get-u8-at b i in
+    if lt-u8 b0 128 then from-code (u8-to-nat b0)
+    else utf8-scalar-at b (nat/from-i64 i)
   else None
 
 peek-char: Scan -> Option Char
@@ -261,17 +268,17 @@ peek-char s = case s of
 
 next-offset-i64: I64 -> Char -> I64
 next-offset-i64 i ch =
-  let w = utf8-encode-width (char-code ch) in
-  if w <= 4 then wrapping-add-i64 i (nat-to-i64 w) else wrapping-add-i64 i 1
+  let w = utf8-encode-width (code ch) in
+  if w <= 4 then wrapping-add-i64 i (to-i64 w) else wrapping-add-i64 i 1
 
 peek-ahead-i64: Bytes -> I64 -> U64 -> Option Char
 peek-ahead-i64 b i n =
-  if 0 <= i && i < bytes-len-i64 b then
-    let b0 = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let b0 = bytes/get-u8-at b i in
     if lt-u8 b0 128 then
-      if eq-u64 n 0 then char-from-code (u8-to-nat b0)
+      if eq-u64 n 0 then from-code (u8-to-nat b0)
       else peek-ahead-i64 b (wrapping-add-i64 i 1) (wrapping-sub-u64 n 1)
-    else case utf8-scalar-at b (nat-from-i64 i) of
+    else case utf8-scalar-at b (nat/from-i64 i) of
       None -> None
       Some ch ->
         if eq-u64 n 0 then Some ch
@@ -288,22 +295,22 @@ peek-at s n = case s of
 skip-char: Scan -> Scan
 skip-char s = case s of
   Scan b i l c ld p ->
-    let n = bytes-len-i64 b in
+    let n = len-i64 b in
     if 0 <= i && i < n then
-      let b0 = bytes-get-u8-at b i in
+      let b0 = bytes/get-u8-at b i in
       if lt-u8 b0 128 then
         let i2 = wrapping-add-i64 i 1 in
         let b0i = u8-to-i64 b0 in
         if eq-u8 b0 10 then Scan b i2 (wrapping-add-i64 l 1) 1 True 10
         else if eq-u8 b0 13 then
-          if 0 <= i2 && i2 < n && eq-u8 (bytes-get-u8-at b i2) 10 then Scan b i2 l c ld 13
+          if 0 <= i2 && i2 < n && eq-u8 (bytes/get-u8-at b i2) 10 then Scan b i2 l c ld 13
           else Scan b i2 (wrapping-add-i64 l 1) 1 True 13
         else Scan b i2 l (wrapping-add-i64 c 1) (ld && (eq-u8 b0 32 || eq-u8 b0 9)) b0i
-      else case utf8-at b (nat-from-i64 i) of
+      else case utf8-at b (nat/from-i64 i) of
         None -> s
         Some pr -> case pr of
           (ch, w) ->
-            let wi = if w <= 4 then nat-to-i64 w else 1 in
+            let wi = if w <= 4 then to-i64 w else 1 in
             let i2 = wrapping-add-i64 i wi in
             Scan b i2 l (wrapping-add-i64 c 1) False (char-code-i64 ch)
     else s
@@ -319,8 +326,8 @@ advance-ascii-run s end-i new-ld last-b = case s of
 #[inline(always)]
 is-macro-opener-at: Bytes -> I64 -> I64 -> Bool
 is-macro-opener-at b next _n =
-  if 0 <= next && next < bytes-len-i64 b then
-    let d = bytes-get-u8-at b next in
+  if 0 <= next && next < len-i64 b then
+    let d = bytes/get-u8-at b next in
     eq-u8 d 40 || eq-u8 d 91 || eq-u8 d 123
   else False
 
@@ -330,7 +337,7 @@ is-macro-opener-at b next _n =
 
 data ResultScan
   | SROk: Scan -> ResultScan
-  | SRErr: Span -> LexErrorKind -> ResultScan
+  | SRErr: Span -> ErrorKind -> ResultScan
 
 -- Pure 16-byte SIMD classification kernels returning the first stopping lane
 -- index in `0..15`, or `16` when all 16 lanes continue the run.
@@ -530,33 +537,33 @@ prim lex-byte-class: U8 -> { r: I64 | 0 <= r && r <= 28 }
   } justify verify
 
 #[diverges]
-skip-spaces-simd: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
+skip-spaces-simd: (lim + 16 <= len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
 skip-spaces-simd b lim limit i =
   if 0 <= i && i <= limit then
-    let step = simd-space-step (bytes-load-u128-at b i) in
+    let step = simd-space-step (bytes/load-u128-at b i) in
     if eq-i64 step 16 then skip-spaces-simd b lim limit (wrapping-add-i64 i 16)
     else wrapping-add-i64 i step
   else skip-spaces-tail b i
 
 skip-spaces-tail: Bytes -> I64 -> I64
 skip-spaces-tail b i =
-  if 0 <= i && i < bytes-len-i64 b && eq-u8 (bytes-get-u8-at b i) 32 then
+  if 0 <= i && i < len-i64 b && eq-u8 (bytes/get-u8-at b i) 32 then
     skip-spaces-tail b (wrapping-add-i64 i 1)
   else i
 
 #[diverges]
-skip-line-comment-simd: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
+skip-line-comment-simd: (lim + 16 <= len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
 skip-line-comment-simd b lim limit i =
   if 0 <= i && i <= limit then
-    let step = simd-line-comment-step (bytes-load-u128-at b i) in
+    let step = simd-line-comment-step (bytes/load-u128-at b i) in
     if eq-i64 step 16 then skip-line-comment-simd b lim limit (wrapping-add-i64 i 16)
     else wrapping-add-i64 i step
   else skip-line-comment-ascii-tail b i
 
 skip-line-comment-ascii-tail: Bytes -> I64 -> I64
 skip-line-comment-ascii-tail b i =
-  if 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let c = bytes/get-u8-at b i in
     if lt-u8 c 128 && ne-u8 c 10 && ne-u8 c 13 then
       skip-line-comment-ascii-tail b (wrapping-add-i64 i 1)
     else i
@@ -566,17 +573,17 @@ skip-line-comment-ascii-tail b i =
 skip-line-comment: Scan -> Scan
 skip-line-comment s = case s of
   Scan b i l c ld p ->
-    let n = bytes-len b in
+    let n = len b in
     let end-i =
           if 16 <= n && not (target-big-endian 0) then
             let lim = n - 16 in
-            if 0 <= i && i <= nat-to-i64 lim then skip-line-comment-simd b lim (nat-to-i64 lim) i
+            if 0 <= i && i <= to-i64 lim then skip-line-comment-simd b lim (to-i64 lim) i
             else skip-line-comment-ascii-tail b i
           else skip-line-comment-ascii-tail b i in
     let s1 =
           if gt-i64 end-i i then
             let last-idx = wrapping-sub-i64 end-i 1 in
-            let last-b = if 0 <= last-idx && last-idx < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b last-idx) else p in
+            let last-b = if 0 <= last-idx && last-idx < len-i64 b then u8-to-i64 (bytes/get-u8-at b last-idx) else p in
             advance-ascii-run s end-i False last-b
           else s in
     let stop-b = peek-byte s1 in
@@ -587,10 +594,10 @@ skip-line-comment s = case s of
       else skip-line-comment s2
 
 #[diverges]
-skip-block-comment-simd: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
+skip-block-comment-simd: (lim + 16 <= len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
 skip-block-comment-simd b lim limit i =
   if 0 <= i && i <= limit then
-    let step = simd-block-comment-step (bytes-load-u128-at b i) in
+    let step = simd-block-comment-step (bytes/load-u128-at b i) in
     if eq-i64 step 16 then skip-block-comment-simd b lim limit (wrapping-add-i64 i 16)
     else wrapping-add-i64 i step
   else i
@@ -601,17 +608,17 @@ skip-block-comment-simd b lim limit i =
 skip-block-comment: Scan -> U64 -> ResultScan
 skip-block-comment s depth = case s of
   Scan b i l c ld p ->
-    let n = bytes-len b in
+    let n = len b in
     let end-i =
           if 16 <= n && not (target-big-endian 0) then
             let lim = n - 16 in
-            if 0 <= i && i <= nat-to-i64 lim then skip-block-comment-simd b lim (nat-to-i64 lim) i
+            if 0 <= i && i <= to-i64 lim then skip-block-comment-simd b lim (to-i64 lim) i
             else i
           else i in
     let s1 =
           if gt-i64 end-i i then
             let last-idx = wrapping-sub-i64 end-i 1 in
-            let last-b = if 0 <= last-idx && last-idx < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b last-idx) else p in
+            let last-b = if 0 <= last-idx && last-idx < len-i64 b then u8-to-i64 (bytes/get-u8-at b last-idx) else p in
             advance-ascii-run s end-i False last-b
           else s in
     let cur = peek-byte s1 in
@@ -648,16 +655,16 @@ data RadixScan
 -- Result of rare multi-character slow sub-scanners (floats/radix, escaped/triple strings, ticks, attrs).
 data SubScan
   | SubOk: Scan -> Token -> SubScan
-  | SubErr: Span -> LexErrorKind -> SubScan
+  | SubErr: Span -> ErrorKind -> SubScan
 
 -- 2-nibble SIMD identifier-core scanner (`[a-zA-Z0-9_']`, stopping at `-`, `!`, `?`, `/`, etc.).
 -- Daniel Lemire, "Locating 'identifiers' quickly (ARM NEON edition)" (lemire.me)
 -- Wojciech Muła, "SIMDized check which bytes are in a set" (0x80.pl)
 #[diverges]
-scan-ident-simd: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
+scan-ident-simd: (lim + 16 <= len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
 scan-ident-simd b lim limit i =
   if 0 <= i && i <= limit then
-    let step = simd-ident-step (bytes-load-u128-at b i) in
+    let step = simd-ident-step (bytes/load-u128-at b i) in
     if eq-i64 step 16 then scan-ident-simd b lim limit (wrapping-add-i64 i 16)
     else wrapping-add-i64 i step
   else i
@@ -665,25 +672,25 @@ scan-ident-simd b lim limit i =
 #[diverges]
 scan-ident-loop: Bool -> Bytes -> I64 -> I64
 scan-ident-loop qualified b i =
-  let nb = bytes-len b in
+  let nb = len b in
   let j =
         if 16 <= nb && not (target-big-endian 0) then
           let lim = nb - 16 in
-          if 0 <= i && i <= nat-to-i64 lim then scan-ident-simd b lim (nat-to-i64 lim) i
+          if 0 <= i && i <= to-i64 lim then scan-ident-simd b lim (to-i64 lim) i
           else i
         else i in
-  if 0 <= j && j < bytes-len-i64 b then
-    let c = bytes-get-u8-at b j in
+  if 0 <= j && j < len-i64 b then
+    let c = bytes/get-u8-at b j in
     let next = wrapping-add-i64 j 1 in
     if eq-u8 c 33 then
       if is-macro-opener-at b next 0 then j
       else scan-ident-loop qualified b next
     else if eq-u8 c 45 then
-      if 0 <= next && next < bytes-len-i64 b && is-dash-glue-u8 (bytes-get-u8-at b next) then
+      if 0 <= next && next < len-i64 b && is-dash-glue-u8 (bytes/get-u8-at b next) then
         scan-ident-loop qualified b next
       else j
     else if qualified && eq-u8 c 47 then
-      if 0 <= next && next < bytes-len-i64 b && is-ident-start-u8 (bytes-get-u8-at b next) then
+      if 0 <= next && next < len-i64 b && is-ident-start-u8 (bytes/get-u8-at b next) then
         scan-ident-loop qualified b next
       else j
     else if is-ident-u8 c then
@@ -698,17 +705,17 @@ scan-ident qualified s = case s of
     let end-i = scan-ident-loop qualified b i in
     if gt-i64 end-i i then
       let last-idx = wrapping-sub-i64 end-i 1 in
-      let last-b = if 0 <= last-idx && last-idx < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b last-idx) else prev in
+      let last-b = if 0 <= last-idx && last-idx < len-i64 b then u8-to-i64 (bytes/get-u8-at b last-idx) else prev in
       Scan b end-i line (wrapping-add-i64 col (wrapping-sub-i64 end-i i)) False last-b
     else Scan b i line col False prev
 
 ident-spelling-at: Bytes -> I64 -> I64 -> String
 ident-spelling-at b i0 i1 =
-  if 0 <= i0 && i0 <= i1 && nat-from-i64 i1 <= bytes-len b then
-    case string-from-bytes-range b (nat-from-i64 i0) (nat-from-i64 i1) of
+  if 0 <= i0 && i0 <= i1 && nat/from-i64 i1 <= len b then
+    case from-bytes-range b (nat/from-i64 i0) (nat/from-i64 i1) of
       Some name -> name
-      None -> empty-string
-  else empty-string
+      None -> empty
+  else empty
 
 -- Pre-allocated static keyword tokens (zero heap String allocation on keyword hits).
 kw-as: Token
@@ -801,36 +808,36 @@ kw-component: Token
 kw-component = TWord "component"
 
 #[inline(always)]
-le-u16-at: (i + 2 <= bytes-len b) => (b: Bytes) -> (i: Nat) -> U32
+le-u16-at: (i + 2 <= len b) => (b: Bytes) -> (i: Nat) -> U32
 le-u16-at b i =
-  let b0 = u8-to-u32 (bytes-get-u8 b i) in
-  let b1 = u8-to-u32 (bytes-get-u8 b (i + 1)) in
+  let b0 = u8-to-u32 (get-u8 b i) in
+  let b1 = u8-to-u32 (get-u8 b (i + 1)) in
   bit-or-u32 b0 (wrapping-mul-u32 b1 256)
 
 #[inline(always)]
-le-u24-at: (i + 3 <= bytes-len b) => (b: Bytes) -> (i: Nat) -> U32
+le-u24-at: (i + 3 <= len b) => (b: Bytes) -> (i: Nat) -> U32
 le-u24-at b i =
-  let b0 = u8-to-u32 (bytes-get-u8 b i) in
-  let b1 = u8-to-u32 (bytes-get-u8 b (i + 1)) in
-  let b2 = u8-to-u32 (bytes-get-u8 b (i + 2)) in
+  let b0 = u8-to-u32 (get-u8 b i) in
+  let b1 = u8-to-u32 (get-u8 b (i + 1)) in
+  let b2 = u8-to-u32 (get-u8 b (i + 2)) in
   bit-or-u32 b0 (bit-or-u32 (wrapping-mul-u32 b1 256) (wrapping-mul-u32 b2 65536))
 
 -- Read 8 bytes at `i` when safe, or assemble `4 + tail` near EOF.
 #[inline(always)]
-le-word-tail64: (i + len <= bytes-len b, 5 <= len, len <= 7) => (b: Bytes) -> (i: Nat) -> (len: Nat) -> U64
+le-word-tail64: (i + len <= bytes/len b, 5 <= len, len <= 7) => (b: Bytes) -> (i: Nat) -> (len: Nat) -> U64
 le-word-tail64 b i len =
-  if i + 8 <= bytes-len b then
-    let mask = wrapping-sub-u64 (wrapping-shl-u64 1 (wrapping-mul-u32 (wrapping-i64-to-u32 (nat-to-i64 len)) 8)) 1 in
-    bit-and-u64 (bytes-load-le64 b i) mask
+  if i + 8 <= bytes/len b then
+    let mask = wrapping-sub-u64 (wrapping-shl-u64 1 (wrapping-mul-u32 (wrapping-i64-to-u32 (to-i64 len)) 8)) 1 in
+    bit-and-u64 (load-le64 b i) mask
   else
-    let lo = u32-to-u64 (bytes-load-le32 b i) in
-    let b4 = u8-to-u64 (bytes-get-u8 b (i + 4)) in
-    let b5 = if 6 <= len then u8-to-u64 (bytes-get-u8 b (i + 5)) else 0 in
-    let b6 = if 7 <= len then u8-to-u64 (bytes-get-u8 b (i + 6)) else 0 in
+    let lo = u32-to-u64 (load-le32 b i) in
+    let b4 = u8-to-u64 (get-u8 b (i + 4)) in
+    let b5 = if 6 <= len then u8-to-u64 (get-u8 b (i + 5)) else 0 in
+    let b6 = if 7 <= len then u8-to-u64 (get-u8 b (i + 6)) else 0 in
     bit-or-u64 lo (bit-or-u64 (wrapping-shl-u64 b4 32) (bit-or-u64 (wrapping-shl-u64 b5 40) (wrapping-shl-u64 b6 48)))
 
 -- Match reserved keywords directly on `b[i..i+len)` without allocating a String.
-keyword-token-at: (i + len <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (len: Nat) -> Option Token
+keyword-token-at: (i + len <= bytes/len b) => (b: Bytes) -> (i: Nat) -> (len: Nat) -> Option Token
 keyword-token-at b i len =
   if len == 2 then
     let w = le-u16-at b i in
@@ -848,7 +855,7 @@ keyword-token-at b i len =
     else if eq-u32 w 0x797274 then Some kw-try
     else None
   else if len == 4 then
-    let w = bytes-load-le32 b i in
+    let w = load-le32 b i in
     if eq-u32 w 0x61746164 then Some kw-data
     else if eq-u32 w 0x65707974 then Some kw-type
     else if eq-u32 w 0x6e656874 then Some kw-then
@@ -890,10 +897,10 @@ keyword-token-at b i len =
   else if len == 7 then
     if eq-u64 (le-word-tail64 b i 7) 0x6e676965726f66 then Some kw-foreign else None
   else if len == 8 then
-    if eq-u64 (bytes-load-le64 b i) 0x65636e6174736e69 then Some kw-instance else None
+    if eq-u64 (load-le64 b i) 0x65636e6174736e69 then Some kw-instance else None
   else if len == 9 then
-    let w = bytes-load-le64 b i in
-    let b8 = bytes-get-u8 b (i + 8) in
+    let w = load-le64 b i in
+    let b8 = get-u8 b (i + 8) in
     if eq-u64 w 0x727574616e676973 && eq-u8 b8 101 then Some kw-signature
     else if eq-u64 w 0x6e656e6f706d6f63 && eq-u8 b8 116 then Some kw-component
     else None
@@ -902,10 +909,10 @@ keyword-token-at b i len =
 -- Match the 5 target-IR family identifiers (`llvm`, `wasm`, `asm`, `clr`, `jvm`)
 -- directly on `b[i..i+len)` without allocating or comparing Strings.
 #[inline(always)]
-is-family-bytes-at: (i + len <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (len: Nat) -> Bool
+is-family-bytes-at: (i + len <= bytes/len b) => (b: Bytes) -> (i: Nat) -> (len: Nat) -> Bool
 is-family-bytes-at b i len =
   if len == 4 then
-    let w = bytes-load-le32 b i in
+    let w = load-le32 b i in
     eq-u32 w 0x6d766c6c || eq-u32 w 0x6d736177
   else if len == 3 then
     let w = le-u24-at b i in
@@ -1002,10 +1009,10 @@ op-lshift = TOp "<<"
 op-rshift: Token
 op-rshift = TOp ">>"
 
-symbol-token-at: (i + len <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (len: Nat) -> Token
+symbol-token-at: (i + len <= bytes/len b) => (b: Bytes) -> (i: Nat) -> (len: Nat) -> Token
 symbol-token-at b i len =
   if len == 1 then
-    let c = bytes-get-u8 b i in
+    let c = get-u8 b i in
     if eq-u8 c 33 then tok-bang
     else if eq-u8 c 64 then tok-at
     else if eq-u8 c 61 then tok-eq
@@ -1018,7 +1025,7 @@ symbol-token-at b i len =
     else if eq-u8 c 58 then op-colon
     else if eq-u8 c 60 then op-lt
     else if eq-u8 c 62 then op-gt
-    else TOp (case string-from-bytes-range b i (i + 1) of Some t -> t; None -> empty-string)
+    else TOp (case from-bytes-range b i (i + 1) of Some t -> t; None -> empty)
   else if len == 2 then
     let w = le-u16-at b i in
     if eq-u32 w 0x3e2d then tok-arrow
@@ -1035,17 +1042,17 @@ symbol-token-at b i len =
     else if eq-u32 w 0x3e7c then op-pipegt
     else if eq-u32 w 0x3c3c then op-lshift
     else if eq-u32 w 0x3e3e then op-rshift
-    else TOp (case string-from-bytes-range b i (i + 2) of Some t -> t; None -> empty-string)
+    else TOp (case from-bytes-range b i (i + 2) of Some t -> t; None -> empty)
   else if len == 3 && eq-u32 (le-u24-at b i) 0x3f2d3c then TLArrowOpt
-  else TOp (case string-from-bytes-range b i (i + len) of Some t -> t; None -> empty-string)
+  else TOp (case from-bytes-range b i (i + len) of Some t -> t; None -> empty)
 
 scan-symbol-end: Bytes -> I64 -> I64 -> I64 -> I64
 scan-symbol-end b start i prev-b =
-  if 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let c = bytes/get-u8-at b i in
     if eq-u8 c 45 then
       let next = wrapping-add-i64 i 1 in
-      let is-neg = 0 <= next && next < bytes-len-i64 b && is-digit-u8 (bytes-get-u8-at b next) &&
+      let is-neg = 0 <= next && next < len-i64 b && is-digit-u8 (bytes/get-u8-at b next) &&
             (if lt-i64 prev-b 0 then True
              else if prev-b < 128 then
                let pu = wrapping-i64-to-u8 prev-b in
@@ -1100,7 +1107,7 @@ small-u64-string v =
   else if eq-u64 v 7 then int-str7
   else if eq-u64 v 8 then int-str8
   else if eq-u64 v 9 then int-str9
-  else string-from-u64 v
+  else from-u64 v
 
 data DecFast
   | DecFastOk: I64 -> U64 -> Bool -> DecFast
@@ -1111,8 +1118,8 @@ data DecFast
 -- back to `DecFastSlow` only when >= 19 digits occur.
 scan-dec-fast: Bytes -> I64 -> U64 -> I64 -> Bool -> Bool -> Bool -> DecFast
 scan-dec-fast b i acc digits any prev-us has-us =
-  if 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let c = bytes/get-u8-at b i in
     let d = wrapping-sub-u8 c 48 in
     if lt-u8 d 10 then
       if lt-i64 digits 18 then
@@ -1144,7 +1151,7 @@ lex-number-slow-sub s =
           else case scan-float-frac sp0 s2 rev of
             FTNone -> SubOk s2 (TInt (decimal-token (reverse rev)))
             FTErr sp k -> SubErr sp k
-            FTOk s3 cs -> SubOk s3 (TFloat (case string-from-bytes (chars-bytes cs) of Some t -> t; None -> empty-string))
+            FTOk s3 cs -> SubOk s3 (TFloat (case from-bytes (chars-bytes cs) of Some t -> t; None -> empty))
 
 radix-prefix: Scan -> Option Nat
 radix-prefix s = case s of
@@ -1165,8 +1172,8 @@ digit-val-radix radix c =
       Some n | n < 8 -> Some n
       _ -> None
   else if radix == 2 then
-    if eq-char c '0' then Some 0
-    else if eq-char c '1' then Some 1
+    if eq c '0' then Some 0
+    else if eq c '1' then Some 1
     else None
   else digit-value c
 
@@ -1175,7 +1182,7 @@ digit-val-radix radix c =
 decimal-token: List Char -> String
 decimal-token digits = case digits of
   Nil -> "0"
-  Cons c rest -> if eq-char c '0' then decimal-token rest else pack digits
+  Cons c rest -> if eq c '0' then decimal-token rest else pack digits
 
 -- Base 10^9 leaves space for a radix-16 step and carry in one word.
 -- Keep the low limb unboxed for ordinary literals.
@@ -1184,14 +1191,14 @@ radix-carry radix carry limbs = case limbs of
   Nil -> if carry == 0 then Nil else Cons carry Nil
   Cons limb rest ->
     let n = limb * radix + carry in
-    Cons (nat-rem n 1000000000) (radix-carry radix (nat-div n 1000000000) rest)
+    Cons (rem n 1000000000) (radix-carry radix (div n 1000000000) rest)
 
 radix-text: Nat -> List Nat -> List String -> String
 radix-text low high acc = case high of
-  Nil -> string-concat-all (Cons (nat-to-string low) acc)
+  Nil -> concat-all (Cons (nat-to-string low) acc)
   Cons next rest ->
     let padded = nat-to-string (1000000000 + low) in
-    radix-text next rest (Cons (string-slice padded 1 10) acc)
+    radix-text next rest (Cons (slice padded 1 10) acc)
 
 #[diverges]
 scan-radix-digits: Scan -> Nat -> Nat -> List Nat -> Bool -> Bool -> RadixScan
@@ -1202,10 +1209,10 @@ scan-radix-digits s radix acc high any prev-us = case peek-char s of
       Some n ->
         let next = acc * radix + n in
         if next < 1000000000 && (case high of Nil -> True; Cons _ _ -> False) then scan-radix-digits (skip-char s) radix next high True False
-        else scan-radix-digits (skip-char s) radix (nat-rem next 1000000000)
-          (radix-carry radix (nat-div next 1000000000) high) True False
+        else scan-radix-digits (skip-char s) radix (rem next 1000000000)
+          (radix-carry radix (div next 1000000000) high) True False
       None ->
-        if eq-char c '_' then
+        if eq c '_' then
           if not any || prev-us then RadixErr
           else scan-radix-digits (skip-char s) radix acc high any True
         else if prev-us || not any || is-ascii-alpha c || is-ascii-digit c then RadixErr
@@ -1219,7 +1226,7 @@ scan-dec-part s rev any prev-us = case peek-char s of
     case digit-value c of
       Some n -> scan-dec-part (skip-char s) (Cons c rev) True False
       None ->
-        if eq-char c '_' then
+        if eq c '_' then
           if not any || prev-us then DecErr
           else scan-dec-part (skip-char s) rev any True
         else if prev-us then DecErr
@@ -1227,9 +1234,9 @@ scan-dec-part s rev any prev-us = case peek-char s of
 
 is-bad-dot-underscore: Scan -> Bool
 is-bad-dot-underscore s = case peek-char s of
-  Some c | eq-char c '.' ->
+  Some c | eq c '.' ->
     case peek-at s 1 of
-      Some d | eq-char d '_' ->
+      Some d | eq d '_' ->
         case peek-at s 2 of
           Some e | is-ascii-digit e -> True
           _ -> False
@@ -1238,15 +1245,15 @@ is-bad-dot-underscore s = case peek-char s of
 
 is-bad-exp-underscore: Scan -> Bool
 is-bad-exp-underscore s = case peek-char s of
-  Some e | eq-char e 'e' || eq-char e 'E' ->
+  Some e | eq e 'e' || eq e 'E' ->
     case peek-at s 1 of
-      Some u | eq-char u '_' ->
+      Some u | eq u '_' ->
         case peek-at s 2 of
           Some d | is-ascii-digit d -> True
           _ -> False
-      Some sg | eq-char sg '+' || eq-char sg '-' ->
+      Some sg | eq sg '+' || eq sg '-' ->
         case peek-at s 2 of
-          Some u | eq-char u '_' ->
+          Some u | eq u '_' ->
             case peek-at s 3 of
               Some d | is-ascii-digit d -> True
               _ -> False
@@ -1257,15 +1264,15 @@ is-bad-exp-underscore s = case peek-char s of
 data FloatTail
   | FTNone: FloatTail
   | FTOk: Scan -> List Char -> FloatTail
-  | FTErr: Span -> LexErrorKind -> FloatTail
+  | FTErr: Span -> ErrorKind -> FloatTail
 
 scan-float-exp: Span -> Scan -> List Char -> FloatTail
 scan-float-exp sp0 s rev =
   if is-bad-exp-underscore s then FTErr sp0 MalformedNumber
   else case peek-char s of
-    Some e | eq-char e 'e' || eq-char e 'E' ->
+    Some e | eq e 'e' || eq e 'E' ->
       case peek-at s 1 of
-        Some f | eq-char f '+' || eq-char f '-' ->
+        Some f | eq f '+' || eq f '-' ->
           case peek-at s 2 of
             Some d | is-ascii-digit d ->
               case scan-dec-part (skip-char (skip-char s)) (Cons f (Cons e rev)) False False of
@@ -1281,7 +1288,7 @@ scan-float-exp sp0 s rev =
 
 scan-float-frac: Span -> Scan -> List Char -> FloatTail
 scan-float-frac sp0 s rev = case peek-char s of
-  Some c | eq-char c '.' ->
+  Some c | eq c '.' ->
     case peek-at s 1 of
       Some d | is-ascii-digit d ->
         case scan-dec-part (skip-char s) (Cons '.' rev) False False of
@@ -1298,12 +1305,12 @@ scan-float-frac sp0 s rev = case peek-char s of
 -- `\r`, `\t`, `\u{HEX}` with a valid scalar.
 data ResultChar
   | CROk: Scan -> Char -> ResultChar
-  | CRErr: Span -> LexErrorKind -> ResultChar
+  | CRErr: Span -> ErrorKind -> ResultChar
 
 hex-digit-u32: Char -> Option U32
 hex-digit-u32 c = case hex-digit-value c of
   None -> None
-  Some n -> case checked-nat-to-i64 n of
+  Some n -> case checked-to-i64 n of
     Some i -> if 0 <= i && i < 16 then Some (wrapping-i64-to-u32 i) else None
     None -> None
 
@@ -1312,15 +1319,15 @@ lex-escape s = case peek-char s of
   None -> CRErr (scan-span s) BadEscape
   Some c ->
     let s2 = skip-char s in
-    if eq-char c '\\' then CROk s2 '\\'
-    else if eq-char c '"' then CROk s2 '"'
-    else if eq-char c '\'' then CROk s2 '\''
-    else if eq-char c 'n' then CROk s2 '\n'
-    else if eq-char c 'r' then CROk s2 '\r'
-    else if eq-char c 't' then CROk s2 '\t'
-    else if eq-char c 'u' then
+    if eq c '\\' then CROk s2 '\\'
+    else if eq c '"' then CROk s2 '"'
+    else if eq c '\'' then CROk s2 '\''
+    else if eq c 'n' then CROk s2 '\n'
+    else if eq c 'r' then CROk s2 '\r'
+    else if eq c 't' then CROk s2 '\t'
+    else if eq c 'u' then
       case peek-char s2 of
-        Some d | eq-char d '{' -> let digits = skip-char s2 in case peek-char digits of
+        Some d | eq d '{' -> let digits = skip-char s2 in case peek-char digits of
           Some first -> case hex-digit-u32 first of
             Some value -> lex-escape-hex (skip-char digits) value
             None -> CRErr (scan-span digits) MalformedUnicodeEscape
@@ -1333,8 +1340,8 @@ lex-escape-hex: Scan -> U32 -> ResultChar
 lex-escape-hex s acc = case peek-char s of
   None -> CRErr (scan-span s) MalformedUnicodeEscape
   Some c ->
-    if eq-char c '}' then
-      case u32-to-char acc of
+    if eq c '}' then
+      case from-u32 acc of
         None -> CRErr (scan-span s) NonScalarEscape
         Some ch -> CROk (skip-char s) ch
     else case hex-digit-u32 c of
@@ -1345,26 +1352,26 @@ lex-escape-hex s acc = case peek-char s of
 -- and Ruby squiggly heredocs `<<~DELIM` / `<<~'DELIM'`.
 data ResultStr
   | OkS: Scan -> List Char -> ResultStr
-  | ErrS: Span -> LexErrorKind -> ResultStr
+  | ErrS: Span -> ErrorKind -> ResultStr
 
 data ResultUnesc
   | UnescOk: List Char -> ResultUnesc
-  | UnescErr: Span -> LexErrorKind -> ResultUnesc
+  | UnescErr: Span -> ErrorKind -> ResultUnesc
 
 -- 16-byte SIMD string scanner stopping on `"`, `\`, `\n`, `\r`, or non-ASCII (> 127).
 #[diverges]
-scan-str-simd: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
+scan-str-simd: (lim + 16 <= len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
 scan-str-simd b lim limit i =
   if 0 <= i && i <= limit then
-    let step = simd-str-step (bytes-load-u128-at b i) in
+    let step = simd-str-step (bytes/load-u128-at b i) in
     if eq-i64 step 16 then scan-str-simd b lim limit (wrapping-add-i64 i 16)
     else wrapping-add-i64 i step
   else scan-str-tail b i
 
 scan-str-tail: Bytes -> I64 -> I64
 scan-str-tail b i =
-  if 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let c = bytes/get-u8-at b i in
     if lt-u8 c 128 && ne-u8 c 34 && ne-u8 c 92 && ne-u8 c 10 && ne-u8 c 13 then
       scan-str-tail b (wrapping-add-i64 i 1)
     else i
@@ -1372,8 +1379,8 @@ scan-str-tail b i =
 
 push-ascii-rev: Bytes -> I64 -> I64 -> List Char -> List Char
 push-ascii-rev b i end acc =
-  if 0 <= i && i < end && i < bytes-len-i64 b then
-    let ch = case char-from-code (u8-to-nat (bytes-get-u8-at b i)) of Some c -> c; None -> ' ' in
+  if 0 <= i && i < end && i < len-i64 b then
+    let ch = case from-code (u8-to-nat (bytes/get-u8-at b i)) of Some c -> c; None -> ' ' in
     push-ascii-rev b (wrapping-add-i64 i 1) end (Cons ch acc)
   else acc
 
@@ -1385,7 +1392,7 @@ lex-string-slow s at = case s of
       sp0 = scan-span s
       p0 = wrapping-add-i64 i 1
       col0 = wrapping-add-i64 col 1
-      n = bytes-len-i64 b
+      n = len-i64 b
     in if eq-i64 (byte-at-i64 b p0) 34 && eq-i64 (byte-at-i64 b (wrapping-add-i64 p0 1)) 34 then
       let s3 = Scan b (wrapping-add-i64 p0 2) line (wrapping-add-i64 col0 2) False 34 in
       lex-triple-string sp0 s3 Nil
@@ -1394,12 +1401,12 @@ lex-string-slow s at = case s of
       if ge-i64 at n then
         SubErr (Span (wrapping-i64-to-u64 at) (wrapping-i64-to-u64 at) (wrapping-i64-to-u64 line) (wrapping-i64-to-u64 col-at)) UnterminatedString
       else if 0 <= at && at < n then
-        let stop-b = bytes-get-u8-at b at in
+        let stop-b = bytes/get-u8-at b at in
         if eq-u8 stop-b 10 || eq-u8 stop-b 13 then
           SubErr (Span (wrapping-i64-to-u64 at) (wrapping-i64-to-u64 at) (wrapping-i64-to-u64 line) (wrapping-i64-to-u64 col-at)) UnterminatedString
         else
           let last-idx = wrapping-sub-i64 at 1 in
-          let last-b = if gt-i64 at p0 && 0 <= last-idx && last-idx < n then u8-to-i64 (bytes-get-u8-at b last-idx) else 34 in
+          let last-b = if gt-i64 at p0 && 0 <= last-idx && last-idx < n then u8-to-i64 (bytes/get-u8-at b last-idx) else 34 in
           let s-at = Scan b at line col-at False last-b in
           let prefix = push-ascii-rev b p0 at Nil in
           case lex-string-acc s-at prefix of
@@ -1409,7 +1416,7 @@ lex-string-slow s at = case s of
 
 eq-opt-char: Option Char -> Char -> Bool
 eq-opt-char opt target = case opt of
-  Some c -> eq-char c target
+  Some c -> eq c target
   None -> False
 
 dedent-triple-raw: List Char -> List Char
@@ -1427,24 +1434,24 @@ lex-triple-string: Span -> Scan -> List Char -> SubScan
 lex-triple-string sp0 s acc = case peek-char s of
   None -> SubErr sp0 UnterminatedString
   Some c ->
-    if eq-char c '"' && eq-opt-char (peek-at s 1) '"' && eq-opt-char (peek-at s 2) '"' then
+    if eq c '"' && eq-opt-char (peek-at s 1) '"' && eq-opt-char (peek-at s 2) '"' then
       let
         s-end = skip-char (skip-char (skip-char s))
         dedented = dedent-triple-raw (reverse acc)
       in case unescape-chars sp0 dedented Nil of
         UnescErr sp k -> SubErr sp k
         UnescOk cs -> SubOk s-end (TStr (chars-bytes cs))
-    else if eq-char c '\\' then
+    else if eq c '\\' then
       let s1 = skip-char s in
       case peek-char s1 of
         None -> lex-triple-string sp0 s1 (Cons '\\' acc)
         Some next ->
-          if eq-char next '\r' then
+          if eq next '\r' then
             let s2 = skip-char s1 in
             let s3 = if eq-opt-char (peek-char s2) '\n' then skip-char s2 else s2 in
             lex-triple-string sp0 s3 (Cons '\n' (Cons '\\' acc))
           else lex-triple-string sp0 (skip-char s1) (Cons next (Cons '\\' acc))
-    else if eq-char c '\r' then
+    else if eq c '\r' then
       let s1 = skip-char s in
       let s2 = if eq-opt-char (peek-char s1) '\n' then skip-char s1 else s1 in
       lex-triple-string sp0 s2 (Cons '\n' acc)
@@ -1453,17 +1460,17 @@ lex-triple-string sp0 s acc = case peek-char s of
 chars-contain-nl: List Char -> Bool
 chars-contain-nl cs = case cs of
   Nil -> False
-  Cons c rest -> if eq-char c '\n' then True else chars-contain-nl rest
+  Cons c rest -> if eq c '\n' then True else chars-contain-nl rest
 
 split-char-lines: List Char -> List Char -> List (List Char) -> List (List Char)
 split-char-lines cs cur acc = case cs of
   Nil -> reverse (Cons (reverse cur) acc)
   Cons c rest ->
-    if eq-char c '\n' then split-char-lines rest Nil (Cons (reverse cur) acc)
+    if eq c '\n' then split-char-lines rest Nil (Cons (reverse cur) acc)
     else split-char-lines rest (Cons c cur) acc
 
 is-horiz-ws: Char -> Bool
-is-horiz-ws c = eq-char c ' ' || eq-char c '\t'
+is-horiz-ws c = eq c ' ' || eq c '\t'
 
 is-blank-char-line: List Char -> Bool
 is-blank-char-line cs = case cs of
@@ -1530,19 +1537,19 @@ unescape-chars: Span -> List Char -> List Char -> ResultUnesc
 unescape-chars sp0 cs acc = case cs of
   Nil -> UnescOk (reverse acc)
   Cons c rest ->
-    if not (eq-char c '\\') then unescape-chars sp0 rest (Cons c acc)
+    if not (eq c '\\') then unescape-chars sp0 rest (Cons c acc)
     else case rest of
       Nil -> UnescErr sp0 BadEscape
       Cons esc tail ->
-        if eq-char esc '\\' then unescape-chars sp0 tail (Cons '\\' acc)
-        else if eq-char esc '"' then unescape-chars sp0 tail (Cons '"' acc)
-        else if eq-char esc '\'' then unescape-chars sp0 tail (Cons '\'' acc)
-        else if eq-char esc 'n' then unescape-chars sp0 tail (Cons '\n' acc)
-        else if eq-char esc 'r' then unescape-chars sp0 tail (Cons '\r' acc)
-        else if eq-char esc 't' then unescape-chars sp0 tail (Cons '\t' acc)
-        else if eq-char esc 'u' then
+        if eq esc '\\' then unescape-chars sp0 tail (Cons '\\' acc)
+        else if eq esc '"' then unescape-chars sp0 tail (Cons '"' acc)
+        else if eq esc '\'' then unescape-chars sp0 tail (Cons '\'' acc)
+        else if eq esc 'n' then unescape-chars sp0 tail (Cons '\n' acc)
+        else if eq esc 'r' then unescape-chars sp0 tail (Cons '\r' acc)
+        else if eq esc 't' then unescape-chars sp0 tail (Cons '\t' acc)
+        else if eq esc 'u' then
           case tail of
-            Cons brace tail2 | eq-char brace '{' ->
+            Cons brace tail2 | eq brace '{' ->
               case tail2 of
                 Cons first tail3 ->
                   case hex-digit-u32 first of
@@ -1556,8 +1563,8 @@ unescape-hex: Span -> List Char -> U32 -> List Char -> ResultUnesc
 unescape-hex sp0 cs acc-val out = case cs of
   Nil -> UnescErr sp0 MalformedUnicodeEscape
   Cons c rest ->
-    if eq-char c '}' then
-      case u32-to-char acc-val of
+    if eq c '}' then
+      case from-u32 acc-val of
         None -> UnescErr sp0 NonScalarEscape
         Some ch -> unescape-chars sp0 rest (Cons ch out)
     else case hex-digit-u32 c of
@@ -1568,10 +1575,10 @@ unescape-hex sp0 cs acc-val out = case cs of
       None -> UnescErr sp0 MalformedUnicodeEscape
 
 is-heredoc-delim-start: Char -> Bool
-is-heredoc-delim-start c = is-ascii-alpha c || eq-char c '_'
+is-heredoc-delim-start c = is-ascii-alpha c || eq c '_'
 
 is-heredoc-delim-char: Char -> Bool
-is-heredoc-delim-char c = is-ascii-alpha c || is-ascii-digit c || eq-char c '_'
+is-heredoc-delim-char c = is-ascii-alpha c || is-ascii-digit c || eq c '_'
 
 #[diverges]
 scan-heredoc-delim: Scan -> List Char -> PairScan
@@ -1586,8 +1593,8 @@ advance-past-eol: Scan -> Option Scan
 advance-past-eol s = case peek-char s of
   None -> None
   Some c ->
-    if eq-char c '\n' then Some (skip-char s)
-    else if eq-char c '\r' then
+    if eq c '\n' then Some (skip-char s)
+    else if eq c '\r' then
       let s1 = skip-char s in
       Some (if eq-opt-char (peek-char s1) '\n' then skip-char s1 else s1)
     else advance-past-eol (skip-char s)
@@ -1597,8 +1604,8 @@ scan-one-line: Scan -> List Char -> PairScan
 scan-one-line s acc = case peek-char s of
   None -> Pair s (reverse acc)
   Some c ->
-    if eq-char c '\n' then Pair (skip-char s) (reverse acc)
-    else if eq-char c '\r' then
+    if eq c '\n' then Pair (skip-char s) (reverse acc)
+    else if eq c '\r' then
       let s1 = skip-char s in
       let s2 = if eq-opt-char (peek-char s1) '\n' then skip-char s1 else s1 in
       Pair s2 (reverse acc)
@@ -1612,7 +1619,7 @@ drop-horiz-ws cs = case cs of
 eq-char-list: List Char -> List Char -> Bool
 eq-char-list a b = case (a, b) of
   (Nil, Nil) -> True
-  (Cons x xs, Cons y ys) -> if eq-char x y then eq-char-list xs ys else False
+  (Cons x xs, Cons y ys) -> if eq x y then eq-char-list xs ys else False
   _ -> False
 
 data HeredocScan
@@ -1632,7 +1639,7 @@ scan-heredoc-body s delim acc = case peek-char s of
 data HeredocDone
   | HDTok: Scan -> Token -> Scan -> HeredocDone
   | HDSym: HeredocDone
-  | HDFail: Span -> LexErrorKind -> HeredocDone
+  | HDFail: Span -> ErrorKind -> HeredocDone
 
 finish-heredoc: Span -> Option Scan -> Scan -> List Char -> Bool -> HeredocDone
 finish-heredoc sp0 hresume s-after delim raw =
@@ -1656,7 +1663,7 @@ try-lex-heredoc: Span -> Option Scan -> Scan -> HeredocDone
 try-lex-heredoc sp0 hresume s =
   let s3 = skip-char (skip-char (skip-char s)) in
   case peek-char s3 of
-    Some q | eq-char q '\'' ->
+    Some q | eq q '\'' ->
       let s4 = skip-char s3 in
       case peek-char s4 of
         Some c | is-heredoc-delim-start c ->
@@ -1676,9 +1683,9 @@ lex-string-acc: Scan -> List Char -> ResultStr
 lex-string-acc s acc = case peek-char s of
   None -> ErrS (scan-span s) UnterminatedString
   Some c ->
-    if eq-char c '"' then OkS (skip-char s) (reverse acc)
-    else if eq-char c '\n' || eq-char c '\r' then ErrS (scan-span s) UnterminatedString
-    else if eq-char c '\\' then
+    if eq c '"' then OkS (skip-char s) (reverse acc)
+    else if eq c '\n' || eq c '\r' then ErrS (scan-span s) UnterminatedString
+    else if eq c '\\' then
       case lex-escape (skip-char s) of
         CRErr sp k -> ErrS sp k
         CROk s2 ch -> lex-string-acc s2 (Cons ch acc)
@@ -1694,22 +1701,22 @@ lex-tick s =
   case peek-at s 1 of
     None -> SubErr (scan-span s) MalformedTick
     Some c ->
-      if eq-char c '\\' then
+      if eq c '\\' then
         case lex-escape (skip-char (skip-char s)) of
           CRErr sp k -> SubErr sp k
           CROk s2 ch ->
             case peek-char s2 of
-              Some d | eq-char d '\'' ->
-                SubOk (skip-char s2) (TChar (char-to-u32 ch))
+              Some d | eq d '\'' ->
+                SubOk (skip-char s2) (TChar (to-u32 ch))
               _ -> SubErr (scan-span s) UnterminatedChar
-      else if eq-char c '\n' || eq-char c '\r' then SubErr (scan-span s) MalformedTick
+      else if eq c '\n' || eq c '\r' then SubErr (scan-span s) MalformedTick
       else
         case peek-char (skip-char (skip-char s)) of
-          Some d | eq-char d '\'' ->
+          Some d | eq d '\'' ->
             SubOk (skip-char (skip-char (skip-char s)))
-              (TChar (char-to-u32 c))
+              (TChar (to-u32 c))
           _ ->
-            if eq-char c '\'' then
+            if eq c '\'' then
               case peek-char (skip-char (skip-char s)) of
                 Some d | is-ident-start-char d -> tick-name-step True (skip-char (skip-char s))
                 _ -> SubErr (scan-span s) RefusedTickName
@@ -1718,7 +1725,7 @@ lex-tick s =
             else SubErr (scan-span s) RefusedTickName
 
 is-ident-start-char: Char -> Bool
-is-ident-start-char c = is-ascii-alpha c || eq-char c '_'
+is-ident-start-char c = is-ascii-alpha c || eq c '_'
 
 -- The name after the tick(s): `'name` is a symbol, `''T` a type
 -- name (the caller has already checked the name's first character).
@@ -1734,8 +1741,8 @@ tick-name-step is-type s =
 
 is-attr-name-char: Char -> Bool
 is-attr-name-char c =
-  let cp = char-code c in
-  if cp < 128 then is-attr-name-u8 (wrapping-i64-to-u8 (nat-to-i64 cp)) else False
+  let cp = code c in
+  if cp < 128 then is-attr-name-u8 (wrapping-i64-to-u8 (to-i64 cp)) else False
 
 #[diverges]
 scan-attr-name: Scan -> Scan
@@ -1747,15 +1754,15 @@ scan-attr-name s = case peek-char s of
 -- `-` (the compiler's `lex_attr` name rule).
 attr-name-valid: String -> Bool
 attr-name-valid name =
-  let count = string-length name in
+  let count = string/length name in
   if count == 0 then False
-  else case string-char-at name 0 of
+  else case char-at name 0 of
     None -> False
-    Some first -> case string-char-at name (count - 1) of
+    Some first -> case char-at name (count - 1) of
       None -> False
       Some last ->
-        not (eq-char first '.') && not (eq-char first '-')
-          && not (eq-char last '.') && not (eq-char last '-')
+        not (eq first '.') && not (eq first '-')
+          && not (eq last '.') && not (eq last '-')
 
 -- The balanced `(...)` region of an attribute's arguments, string
 -- literals skipped so a `)` inside one does not close the group. At
@@ -1765,9 +1772,9 @@ scan-attr-parens: Scan -> U64 -> ResultScan
 scan-attr-parens s depth = case peek-char s of
   None -> SRErr (scan-span s) RefusedAttr
   Some c ->
-    if eq-char c '"' then scan-attr-parens (skip-attr-string (skip-char s)) depth
-    else if eq-char c '(' then scan-attr-parens (skip-char s) (wrapping-add-u64 depth 1)
-    else if eq-char c ')' then
+    if eq c '"' then scan-attr-parens (skip-attr-string (skip-char s)) depth
+    else if eq c '(' then scan-attr-parens (skip-char s) (wrapping-add-u64 depth 1)
+    else if eq c ')' then
       if le-u64 depth 1 then SROk (skip-char s)
       else scan-attr-parens (skip-char s) (wrapping-sub-u64 depth 1)
     else scan-attr-parens (skip-char s) depth
@@ -1779,14 +1786,14 @@ skip-attr-string: Scan -> Scan
 skip-attr-string s = case peek-char s of
   None -> s
   Some c ->
-    if eq-char c '\\' then skip-attr-string (skip-char (skip-char s))
-    else if eq-char c '"' then skip-char s
+    if eq c '\\' then skip-attr-string (skip-char (skip-char s))
+    else if eq c '"' then skip-char s
     else skip-attr-string (skip-char s)
 
 #[diverges]
 skip-attr-spaces: Scan -> Scan
 skip-attr-spaces s = case peek-char s of
-  Some c | eq-char c ' ' || eq-char c '\t' -> skip-attr-spaces (skip-char s)
+  Some c | eq c ' ' || eq c '\t' -> skip-attr-spaces (skip-char s)
   _ -> s
 
 -- The `= literal` tail ends only at an unquoted bracket. Keep quoted
@@ -1797,13 +1804,13 @@ scan-attr-to-bracket: Scan -> Scan
 scan-attr-to-bracket s = case peek-char s of
   None -> s
   Some c ->
-    if eq-char c ']' then s
-    else if eq-char c '"' then scan-attr-to-bracket (skip-attr-string (skip-char s))
+    if eq c ']' then s
+    else if eq c '"' then scan-attr-to-bracket (skip-attr-string (skip-char s))
     else scan-attr-to-bracket (skip-char s)
 
 is-close-bracket: Scan -> Bool
 is-close-bracket s = case peek-char s of
-  Some c | eq-char c ']' -> True
+  Some c | eq c ']' -> True
   _ -> False
 
 -- The byte range [i, j) decoded as a String (single-allocation slice).
@@ -1811,10 +1818,10 @@ bytes-to-string-at: Bytes -> U64 -> U64 -> Option String
 bytes-to-string-at b i j =
   case (checked-u64-to-i64 i, checked-u64-to-i64 j) of
     (Some si, Some sj) ->
-      if 0 <= si && 0 <= sj && si <= sj && nat-from-i64 sj <= bytes-len b then
-        case string-from-bytes-range b (nat-from-i64 si) (nat-from-i64 sj) of
+      if 0 <= si && 0 <= sj && si <= sj && nat/from-i64 sj <= len b then
+        case from-bytes-range b (nat/from-i64 si) (nat/from-i64 sj) of
           Some s -> Some s
-          None -> Some empty-string
+          None -> Some empty
       else None
     _ -> None
 
@@ -1827,9 +1834,9 @@ trim-attr-end b j =
   else case checked-u64-to-i64 j of
     None -> j
     Some sj ->
-      if 0 < sj && sj <= bytes-len-i64 b then
+      if 0 < sj && sj <= len-i64 b then
         let prev = wrapping-sub-i64 sj 1 in
-        if 0 <= prev && prev < bytes-len-i64 b && is-attr-space (bytes-get-u8-at b prev) then
+        if 0 <= prev && prev < len-i64 b && is-attr-space (bytes/get-u8-at b prev) then
           trim-attr-end b (wrapping-sub-u64 j 1)
         else j
       else j
@@ -1858,7 +1865,7 @@ lex-attr-tail is-inner s0 s1 start name =
   else case peek-char s1 of
     None -> SubErr (scan-span s0) RefusedAttr
     Some c ->
-      if eq-char c '(' then
+      if eq c '(' then
         case scan-attr-parens (skip-char s1) 1 of
           SRErr sp k -> SubErr sp k
           SROk s2 ->
@@ -1867,23 +1874,23 @@ lex-attr-tail is-inner s0 s1 start name =
               None -> SubErr (scan-span s0) RefusedAttr
               Some t -> SubOk (skip-char s2) (attr-token is-inner t)
             else SubErr (scan-span s0) RefusedAttr
-      else if eq-char c '=' then
+      else if eq c '=' then
         let s2 = scan-attr-to-bracket s1 in
         if is-close-bracket s2
         then
           let src = scan-src s2 in
           let off = scan-off s2 in
-          if le-u64 off (wrapping-i64-to-u64 (bytes-len-i64 src)) then
+          if le-u64 off (wrapping-i64-to-u64 (len-i64 src)) then
             let stop = trim-attr-end src off in
             case bytes-to-string-at src start stop of
               None -> SubErr (scan-span s0) RefusedAttr
               Some t -> SubOk (skip-char s2) (attr-token is-inner t)
           else SubErr (scan-span s0) RefusedAttr
         else SubErr (scan-span s0) RefusedAttr
-      else if eq-char c ' ' || eq-char c '\t' then
+      else if eq c ' ' || eq c '\t' then
         let s1b = skip-attr-spaces s1 in
         case peek-char s1b of
-          Some q | eq-char q '"' ->
+          Some q | eq q '"' ->
             let s2 = skip-attr-string (skip-char s1b) in
             if is-close-bracket s2
             then case bytes-to-string-at (scan-src s2) start (scan-off s2) of
@@ -1891,7 +1898,7 @@ lex-attr-tail is-inner s0 s1 start name =
               Some t -> SubOk (skip-char s2) (attr-token is-inner t)
             else SubErr (scan-span s0) RefusedAttr
           _ -> SubErr (scan-span s0) RefusedAttr
-      else if eq-char c ']' then SubOk (skip-char s1) (attr-token is-inner name)
+      else if eq c ']' then SubOk (skip-char s1) (attr-token is-inner name)
       else SubErr (scan-span s0) RefusedAttr
 
 -- An attribute token of the outer (`#[...]`) or inner (`#![...]`)
@@ -1901,7 +1908,7 @@ attr-token is-inner t = if is-inner then TInnerAttr t else TAttr t
 
 data FragmentResult
   | FragOk: String -> Span -> Scan -> FragmentResult
-  | FragErr: Span -> LexErrorKind -> FragmentResult
+  | FragErr: Span -> ErrorKind -> FragmentResult
 
 -- Capture a `prim` body's balanced `{ ... }` region verbatim, once a
 -- registered family name has opened it: nesting counted and string
@@ -1913,10 +1920,10 @@ lex-fragment s0 = fragment-loop (skip-char s0) (scan-off (skip-char s0)) 1 False
 
 -- 16-byte SIMD scanner inside `prim { ... }` fragments (outside string literals).
 #[diverges]
-scan-frag-simd: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
+scan-frag-simd: (lim + 16 <= len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> I64
 scan-frag-simd b lim limit i =
   if 0 <= i && i <= limit then
-    let step = simd-frag-step (bytes-load-u128-at b i) in
+    let step = simd-frag-step (bytes/load-u128-at b i) in
     if eq-i64 step 16 then scan-frag-simd b lim limit (wrapping-add-i64 i 16)
     else wrapping-add-i64 i step
   else i
@@ -1928,14 +1935,14 @@ fragment-loop s start depth in-str =
   let s1 =
         if not in-str then case s of
           Scan b i l c ld p ->
-            let nb = bytes-len b in
+            let nb = len b in
             if 16 <= nb && not (target-big-endian 0) then
               let lim = nb - 16 in
-              if 0 <= i && i <= nat-to-i64 lim then
-                let end-i = scan-frag-simd b lim (nat-to-i64 lim) i in
+              if 0 <= i && i <= to-i64 lim then
+                let end-i = scan-frag-simd b lim (to-i64 lim) i in
                 if gt-i64 end-i i then
                   let last-idx = wrapping-sub-i64 end-i 1 in
-                  let last-b = if 0 <= last-idx && last-idx < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b last-idx) else p in
+                  let last-b = if 0 <= last-idx && last-idx < len-i64 b then u8-to-i64 (bytes/get-u8-at b last-idx) else p in
                   advance-ascii-run s end-i False last-b
                 else s
               else s
@@ -2104,20 +2111,20 @@ mk-scan-from-st b i line col st = Scan b i line col (st-leading st) (st-prev st)
 #[inline(always)]
 skip-spaces-from: Bytes -> I64 -> I64
 skip-spaces-from b i =
-  let n = bytes-len b in
+  let n = len b in
   if 16 <= n && not (target-big-endian 0) then
     let lim = n - 16 in
-    if 0 <= i && i <= nat-to-i64 lim then skip-spaces-simd b lim (nat-to-i64 lim) i
+    if 0 <= i && i <= to-i64 lim then skip-spaces-simd b lim (to-i64 lim) i
     else skip-spaces-tail b i
   else skip-spaces-tail b i
 
 #[inline(always)]
 skip-line-comment-ascii-from: Bytes -> I64 -> I64
 skip-line-comment-ascii-from b i =
-  let n = bytes-len b in
+  let n = len b in
   if 16 <= n && not (target-big-endian 0) then
     let lim = n - 16 in
-    if 0 <= i && i <= nat-to-i64 lim then skip-line-comment-simd b lim (nat-to-i64 lim) i
+    if 0 <= i && i <= to-i64 lim then skip-line-comment-simd b lim (to-i64 lim) i
     else skip-line-comment-ascii-tail b i
   else skip-line-comment-ascii-tail b i
 
@@ -2159,8 +2166,8 @@ prev-allows-sign-i64 p =
 
 paren-op-loop: Bytes -> I64 -> I64 -> Bool
 paren-op-loop b i count =
-  if 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let c = bytes/get-u8-at b i in
     if eq-u8 c 41 then gt-i64 count 0
     else if is-symbol-u8 c || eq-u8 c 36 then paren-op-loop b (wrapping-add-i64 i 1) (wrapping-add-i64 count 1)
     else False
@@ -2178,14 +2185,14 @@ is-qual-slash-rhs-at b i =
 
 signed-token: Token -> Token
 signed-token t = case t of
-  TInt v -> TInt (string-concat ("-") v)
-  TFloat v -> TFloat (string-concat ("-") v)
+  TInt v -> TInt (string/concat ("-") v)
+  TFloat v -> TFloat (string/concat ("-") v)
   _ -> t
 
 -- Complete a rare slow-path `SubScan` result and jump directly back to `scan-loop`.
 finish-sub: Bytes -> I64 -> I64 -> I64 -> U64 -> U64 -> Option Scan -> List LToken -> SubScan -> Lexed
 finish-sub b i0 line col st pst hresume acc sub = case sub of
-  SubErr sp k -> LexedFail sp k
+  SubErr sp k -> Fail sp k
   SubOk s3 tok -> case s3 of
     Scan _ i3 l3 c3 ld3 p3 ->
       let
@@ -2209,16 +2216,16 @@ scan-symbol b i line col st pst hresume acc =
     end-i = scan-symbol-end b i i (st-prev st)
     len = wrapping-sub-i64 end-i i
     last-idx = wrapping-sub-i64 end-i 1
-  in if 0 <= i && i < end-i && 0 <= len && nat-from-i64 i + nat-from-i64 len <= bytes-len b && 0 <= last-idx && last-idx < bytes-len-i64 b then
+  in if 0 <= i && i < end-i && 0 <= len && nat/from-i64 i + nat/from-i64 len <= bytes/len b && 0 <= last-idx && last-idx < len-i64 b then
     let
-      ui = nat-from-i64 i
-      ulen = nat-from-i64 len
-      last-b = u8-to-i64 (bytes-get-u8-at b last-idx)
+      ui = nat/from-i64 i
+      ulen = nat/from-i64 len
+      last-b = u8-to-i64 (bytes/get-u8-at b last-idx)
       sp = mk-span-i64 i end-i line col
       tok = symbol-token-at b ui ulen
       pst2 = pst-advance pst (st-leading st) col 0 (st-unsafe-col st)
     in scan-loop b end-i line (wrapping-add-i64 col len) (pack-fast-state False False False last-b 0) pst2 hresume (Cons (mk-ltoken sp False tok) acc)
-  else LexedFail (mk-point-span i line col) UnexpectedChar
+  else Fail (mk-point-span i line col) UnexpectedChar
 
 #[inline(always)]
 scan-lower: Bytes -> I64 -> I64 -> I64 -> U64 -> U64 -> Option Scan -> List LToken -> Lexed
@@ -2227,20 +2234,20 @@ scan-lower b i line col st pst hresume acc =
     te = scan-ident-loop False b i
     len = wrapping-sub-i64 te i
     last-idx = wrapping-sub-i64 te 1
-    last-b = if 0 <= last-idx && last-idx < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b last-idx) else 95
+    last-b = if 0 <= last-idx && last-idx < len-i64 b then u8-to-i64 (bytes/get-u8-at b last-idx) else 95
     col2 = wrapping-add-i64 col len
     sp = mk-span-i64 i te line col
     ld = st-leading st
     uc0 = st-unsafe-col st
     followed-by-qual = eq-i64 (byte-at-i64 b te) 47 && is-qual-slash-rhs-at b te
     escaped = eq-i64 (st-prev st) 40 && eq-i64 (byte-at-i64 b te) 41
-  in if not (st-after-qual st) && not followed-by-qual && not escaped && 0 <= i && 2 <= len && len <= 9 && nat-from-i64 i + nat-from-i64 len <= bytes-len b then
+  in if not (st-after-qual st) && not followed-by-qual && not escaped && 0 <= i && 2 <= len && len <= 9 && nat/from-i64 i + nat/from-i64 len <= bytes/len b then
     let
-      ui0 = nat-from-i64 i
-      ulen = nat-from-i64 len
+      ui0 = nat/from-i64 i
+      ulen = nat/from-i64 len
     in case keyword-token-at b ui0 ulen of
       Some tok ->
-        if ulen == 4 && eq-u32 (bytes-load-le32 b ui0) 0x6d697270 then
+        if ulen == 4 && eq-u32 (load-le32 b ui0) 0x6d697270 then
           let pst2 = pst-advance pst ld col 1 uc0 in
           scan-loop b te line col2 (pack-fast-state False False False last-b 0) pst2 hresume (Cons (mk-ltoken sp False kw-prim) acc)
         else if ulen == 6 && eq-u64 (le-word-tail64 b ui0 6) 0x63657274656c then
@@ -2260,11 +2267,11 @@ scan-lower b i line col st pst hresume acc =
   else
     let
       ucol =
-        if eq-i64 len 6 && 0 <= i && nat-from-i64 i + 6 <= bytes-len b && eq-u64 (le-word-tail64 b (nat-from-i64 i) 6) 0x656661736e75 then
+        if eq-i64 len 6 && 0 <= i && nat/from-i64 i + 6 <= bytes/len b && eq-u64 (le-word-tail64 b (nat/from-i64 i) 6) 0x656661736e75 then
           wrapping-i64-to-u64 col
         else 0
       pk =
-        if ne-u64 pst 0 && 0 <= i && 3 <= len && len <= 4 && nat-from-i64 i + nat-from-i64 len <= bytes-len b && is-family-bytes-at b (nat-from-i64 i) (nat-from-i64 len) then 2
+        if ne-u64 pst 0 && 0 <= i && 3 <= len && len <= 4 && nat/from-i64 i + nat/from-i64 len <= bytes/len b && is-family-bytes-at b (nat/from-i64 i) (nat/from-i64 len) then 2
         else 0
       pst2 = pst-advance pst ld col pk uc0
       str = ident-spelling-at b i te
@@ -2277,13 +2284,13 @@ scan-upper b i line col st pst hresume acc =
     te = scan-ident-loop False b i
     len = wrapping-sub-i64 te i
     last-idx = wrapping-sub-i64 te 1
-    last-b = if 0 <= last-idx && last-idx < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b last-idx) else 65
+    last-b = if 0 <= last-idx && last-idx < len-i64 b then u8-to-i64 (bytes/get-u8-at b last-idx) else 65
     col2 = wrapping-add-i64 col len
     sp = mk-span-i64 i te line col
     pst2 = pst-advance pst (st-leading st) col 0 (st-unsafe-col st)
     followed-by-qual = eq-i64 (byte-at-i64 b te) 47 && is-qual-slash-rhs-at b te
     escaped = eq-i64 (st-prev st) 40 && eq-i64 (byte-at-i64 b te) 41
-  in if eq-i64 len 5 && not (st-after-qual st) && not followed-by-qual && not escaped && 0 <= i && nat-from-i64 i + 5 <= bytes-len b && eq-u64 (le-word-tail64 b (nat-from-i64 i) 5) 0x616d676953 then
+  in if eq-i64 len 5 && not (st-after-qual st) && not followed-by-qual && not escaped && 0 <= i && nat/from-i64 i + 5 <= bytes/len b && eq-u64 (le-word-tail64 b (nat/from-i64 i) 5) 0x616d676953 then
     scan-loop b te line col2 (pack-fast-state False False False last-b 0) pst2 hresume (Cons (mk-ltoken sp False kw-sigma) acc)
   else
     let str = ident-spelling-at b i te in
@@ -2295,14 +2302,14 @@ scan-number b i line col st pst hresume u0 acc =
   if eq-u8 u0 48 && is-radix-byte (byte-at-i64 b (wrapping-add-i64 i 1)) then
     finish-sub b i line col st pst hresume acc (lex-number-slow-sub (mk-scan-from-st b i line col st))
   else case scan-dec-fast b i 0 0 False False False of
-    DecFastErr -> LexedFail (mk-point-span i line col) MalformedNumber
+    DecFastErr -> Fail (mk-point-span i line col) MalformedNumber
     DecFastOk end-i val _ ->
       let next-b = byte-at-i64 b end-i in
       if ne-i64 next-b 46 && ne-i64 next-b 101 && ne-i64 next-b 69 then
         let
           len = wrapping-sub-i64 end-i i
           last-idx = wrapping-sub-i64 end-i 1
-          last-b = if 0 <= last-idx && last-idx < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b last-idx) else 48
+          last-b = if 0 <= last-idx && last-idx < len-i64 b then u8-to-i64 (bytes/get-u8-at b last-idx) else 48
           sp = mk-span-i64 i end-i line col
           pst2 = pst-advance pst (st-leading st) col 0 (st-unsafe-col st)
         in scan-loop b end-i line (wrapping-add-i64 col len) (pack-fast-state False False False last-b 0) pst2 hresume
@@ -2318,28 +2325,28 @@ scan-minus-number b i line col st pst hresume acc =
     b1 = byte-at-i64 b i1
   in if eq-i64 b1 48 && is-radix-byte (byte-at-i64 b (wrapping-add-i64 i 2)) then
     case lex-number-slow-sub (Scan b i1 line col1 False 45) of
-      SubErr sp k -> LexedFail sp k
+      SubErr sp k -> Fail sp k
       SubOk s2 t -> finish-sub b i line col st pst hresume acc (SubOk s2 (signed-token t))
   else case scan-dec-fast b i1 0 0 False False False of
-    DecFastErr -> LexedFail (mk-point-span i1 line col1) MalformedNumber
+    DecFastErr -> Fail (mk-point-span i1 line col1) MalformedNumber
     DecFastOk end-i val _ ->
       let next-b = byte-at-i64 b end-i in
       if ne-i64 next-b 46 && ne-i64 next-b 101 && ne-i64 next-b 69 then
         let
           len = wrapping-sub-i64 end-i i
           last-idx = wrapping-sub-i64 end-i 1
-          last-b = if 0 <= last-idx && last-idx < bytes-len-i64 b then u8-to-i64 (bytes-get-u8-at b last-idx) else 48
+          last-b = if 0 <= last-idx && last-idx < len-i64 b then u8-to-i64 (bytes/get-u8-at b last-idx) else 48
           sp = mk-span-i64 i end-i line col
           pst2 = pst-advance pst (st-leading st) col 0 (st-unsafe-col st)
-          tok = TInt (string-concat "-" (small-u64-string val))
+          tok = TInt (string/concat "-" (small-u64-string val))
         in scan-loop b end-i line (wrapping-add-i64 col len) (pack-fast-state False False False last-b 0) pst2 hresume
              (Cons (mk-ltoken sp False tok) acc)
       else case lex-number-slow-sub (Scan b i1 line col1 False 45) of
-        SubErr sp k -> LexedFail sp k
+        SubErr sp k -> Fail sp k
         SubOk s2 t -> finish-sub b i line col st pst hresume acc (SubOk s2 (signed-token t))
     DecFastSlow ->
       case lex-number-slow-sub (Scan b i1 line col1 False 45) of
-        SubErr sp k -> LexedFail sp k
+        SubErr sp k -> Fail sp k
         SubOk s2 t -> finish-sub b i line col st pst hresume acc (SubOk s2 (signed-token t))
 
 #[inline(always)]
@@ -2350,26 +2357,26 @@ scan-string b i line col st pst hresume acc =
     finish-sub b i line col st pst hresume acc (lex-string-slow (mk-scan-from-st b i line col st) p0)
   else
     let
-      nb = bytes-len b
+      nb = bytes/len b
       at =
         if 16 <= nb && not (target-big-endian 0) then
           let lim = nb - 16 in
-          if 0 <= p0 && p0 <= nat-to-i64 lim then scan-str-simd b lim (nat-to-i64 lim) p0
+          if 0 <= p0 && p0 <= to-i64 lim then scan-str-simd b lim (to-i64 lim) p0
           else scan-str-tail b p0
         else scan-str-tail b p0
-    in if 0 <= at && at < bytes-len-i64 b && eq-u8 (bytes-get-u8-at b at) 34 then
+    in if 0 <= at && at < len-i64 b && eq-u8 (bytes/get-u8-at b at) 34 then
       let
         len = wrapping-sub-i64 at p0
         out =
           if 0 < len && 0 <= p0 then
             let
-              nn = nat-from-i64 len
-              np0 = nat-from-i64 p0
-              dst = bytes-new nn
-            in if nn <= bytes-len dst && np0 + nn <= bytes-len b then
-              let _ = bytes-copy-range dst b 0 np0 nn in dst
+              nn = nat/from-i64 len
+              np0 = nat/from-i64 p0
+              dst = new nn
+            in if nn <= bytes/len dst && np0 + nn <= bytes/len b then
+              let _ = copy-range dst b 0 np0 nn in dst
             else dst
-          else bytes-new 0
+          else new 0
         end-i = wrapping-add-i64 at 1
         col2 = wrapping-add-i64 col (wrapping-sub-i64 end-i i)
         sp = mk-span-i64 i end-i line col
@@ -2380,13 +2387,13 @@ scan-string b i line col st pst hresume acc =
 #[diverges]
 scan-loop: Bytes -> I64 -> I64 -> I64 -> U64 -> U64 -> Option Scan -> List LToken -> Lexed
 scan-loop b i line col st pst hresume acc =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 0 <= i && i < n then
-    let u0 = bytes-get-u8-at b i in
+    let u0 = bytes/get-u8-at b i in
     case lex-byte-class u0 of
       0 ->
         let i1 = wrapping-add-i64 i 1 in
-        if 0 <= i1 && i1 < n && eq-u8 (bytes-get-u8-at b i1) 32 then
+        if 0 <= i1 && i1 < n && eq-u8 (bytes/get-u8-at b i1) 32 then
           let end-i = skip-spaces-from b i1 in
           scan-loop b end-i line (wrapping-add-i64 col (wrapping-sub-i64 end-i i)) (st-set-prev st 32) pst hresume acc
         else scan-loop b i1 line (wrapping-add-i64 col 1) (st-set-prev st 32) pst hresume acc
@@ -2402,12 +2409,12 @@ scan-loop b i line col st pst hresume acc =
             Scan _ ri rl rc rld rp -> scan-loop b ri rl rc (st-after-comment st rld rp) pst None acc
           None ->
             let i1 = wrapping-add-i64 i 1 in
-            if 0 <= i1 && i1 < n && eq-u8 (bytes-get-u8-at b i1) 10 then
+            if 0 <= i1 && i1 < n && eq-u8 (bytes/get-u8-at b i1) 10 then
               scan-loop b (wrapping-add-i64 i 2) (wrapping-add-i64 line 1) 1 (st-newline st 10) pst None acc
             else
               scan-loop b i1 (wrapping-add-i64 line 1) 1 (st-newline st 13) pst None acc
       3 ->
-        if st-leading st then LexedFail (mk-point-span i line col) TabInIndentation
+        if st-leading st then Fail (mk-point-span i line col) TabInIndentation
         else scan-loop b (wrapping-add-i64 i 1) line (wrapping-add-i64 col 1) (st-set-prev st 9) pst hresume acc
       4 -> scan-lower b i line col st pst hresume acc
       5 -> scan-upper b i line col st pst hresume acc
@@ -2419,13 +2426,13 @@ scan-loop b i line col st pst hresume acc =
         let i1 = wrapping-add-i64 i 1 in
         if eq-i64 (byte-at-i64 b i1) 45 then
           case skip-block-comment (Scan b (wrapping-add-i64 i 2) line (wrapping-add-i64 col 2) False 45) 1 of
-            SRErr sp k -> LexedFail sp k
+            SRErr sp k -> Fail sp k
             SROk s2 -> case s2 of
               Scan _ i2 l2 c2 ld2 p2 -> scan-loop b i2 l2 c2 (st-after-comment st ld2 p2) pst hresume acc
         else if at-prim-frag-pst pst then
           let sp0 = mk-point-span i line col in
           case lex-fragment (mk-scan-from-st b i line col st) of
-            FragErr sp k -> LexedFail sp k
+            FragErr sp k -> Fail sp k
             FragOk text close s3 -> case s3 of
               Scan _ i3 l3 c3 ld3 p3 ->
                 scan-loop b i3 l3 c3 (st-after-comment st ld3 p3) (pst-clear-family pst) hresume
@@ -2480,7 +2487,7 @@ scan-loop b i line col st pst hresume acc =
           in if lt-i64 stop-b 0 || eq-i64 stop-b 10 || eq-i64 stop-b 13 then
             let
               last-idx = wrapping-sub-i64 end-i 1
-              last-b = if gt-i64 end-i i2 && 0 <= last-idx && last-idx < n then u8-to-i64 (bytes-get-u8-at b last-idx) else 45
+              last-b = if gt-i64 end-i i2 && 0 <= last-idx && last-idx < n then u8-to-i64 (bytes/get-u8-at b last-idx) else 45
             in scan-loop b end-i line (wrapping-add-i64 col (wrapping-sub-i64 end-i i)) (st-after-comment st False last-b) pst hresume acc
           else
             case skip-line-comment (Scan b i2 line (wrapping-add-i64 col 2) False 45) of
@@ -2545,7 +2552,7 @@ scan-loop b i line col st pst hresume acc =
       24 ->
         if eq-i64 (byte-at-i64 b (wrapping-add-i64 i 1)) 60 && eq-i64 (byte-at-i64 b (wrapping-add-i64 i 2)) 126 then
           case try-lex-heredoc (mk-point-span i line col) hresume (mk-scan-from-st b i line col st) of
-            HDFail sp k -> LexedFail sp k
+            HDFail sp k -> Fail sp k
             HDSym -> scan-symbol b i line col st pst hresume acc
             HDTok s3 tok next-resume -> case s3 of
               Scan _ i3 l3 c3 ld3 p3 ->
@@ -2558,17 +2565,17 @@ scan-loop b i line col st pst hresume acc =
       25 -> scan-string b i line col st pst hresume acc
       26 -> finish-sub b i line col st pst hresume acc (lex-tick (mk-scan-from-st b i line col st))
       27 -> scan-symbol b i line col st pst hresume acc
-      _ -> LexedFail (mk-point-span i line col) UnexpectedChar
-  else LexedTokens (reverse (Cons (mk-ltoken (mk-point-span i line col) False TEOF) acc))
+      _ -> Fail (mk-point-span i line col) UnexpectedChar
+  else Tokens (reverse (Cons (mk-ltoken (mk-point-span i line col) False TEOF) acc))
 
-lex-tokens: Bytes -> Lexed
-lex-tokens b = scan-loop b 0 1 1 (pack-fast-state True False False -1 0) 0 None Nil
+tokens: Bytes -> Lexed
+tokens b = scan-loop b 0 1 1 (pack-fast-state True False False -1 0) 0 None Nil
 
 -- lex-tokens over a source `String`'s bytes.
-lex-source: Bytes -> Lexed
-lex-source b = case lex-tokens b of
-  LexedFail sp k -> LexedFail sp k
-  LexedTokens toks -> layout-tokens toks
+source: Bytes -> Lexed
+source b = case tokens b of
+  Fail sp k -> Fail sp k
+  Tokens toks -> layout/tokens toks
 
 shift-span: U64 -> U64 -> Span -> Span
 shift-span byte-off line-delta sp = case sp of
@@ -2579,17 +2586,17 @@ shift-ltokens byte-off line-delta toks acc = case toks of
   Nil -> reverse acc
   Cons tok rest -> shift-ltokens byte-off line-delta rest (Cons (mk-ltoken (shift-span byte-off line-delta (lt-span tok)) (lt-virtual tok) (lt-token tok)) acc)
 
-lex-source-slice: Bytes -> U64 -> U64 -> U64 -> Lexed
-lex-source-slice b start end start-line =
-  if le-u64 end (wrapping-i64-to-u64 (bytes-len-i64 b)) then
+source-slice: Bytes -> U64 -> U64 -> U64 -> Lexed
+source-slice b start end start-line =
+  if le-u64 end (wrapping-i64-to-u64 (len-i64 b)) then
     let line-delta = saturating-sub-u64 start-line 1 in
-    case lex-source (bytes-slice b start end) of
-      LexedFail sp k -> LexedFail (shift-span start line-delta sp) k
-      LexedTokens toks -> LexedTokens (shift-ltokens start line-delta toks Nil)
-  else LexedTokens Nil
+    case source (bytes-slice b start end) of
+      Fail sp k -> Fail (shift-span start line-delta sp) k
+      Tokens toks -> Tokens (shift-ltokens start line-delta toks Nil)
+  else Tokens Nil
 
 -- ---------------------------------------------------------------------------
 
 -- The layout pass lives in its own module (`text/lex/layout`); its entry
 -- point is re-exported here so a caller keeps importing one module.
-import text/lex/layout (layout-tokens)
+import text/lex/layout as layout

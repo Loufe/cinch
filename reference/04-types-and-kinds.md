@@ -171,12 +171,14 @@ Placing `forall` inside a parameter type, constructor field, or return type give
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/string as string
+
 both: (forall a. a -> a) -> (I64, String) -> (I64, String)
 both f p = case p of (n, s) -> (f n, f s)
 
 main: Int
 main = case both (\x -> x) (7, "seven") of
-  (n, s) -> if n == 7 && string-length s == 5 then 0 else 1
+  (n, s) -> if n == 7 && string/length s == 5 then 0 else 1
 ```
 
 | Form | Meaning |
@@ -200,6 +202,8 @@ Passing a monomorphic function where a polymorphic argument is expected is rejec
 
 <!-- cinch:reject contains="type mismatch: expected I64, got a" -->
 ```cinch
+import data/int as int
+
 run: (forall a. a -> a) -> I64
 run f = f 1
 
@@ -207,7 +211,7 @@ inc: I64 -> I64
 inc n = n
 
 main: Int
-main = int-from-i64 (run inc)
+main = int/from-i64 (run inc)
 ```
 
 At runtime, a first-class polymorphic value compiles to a pointer to closures specialized for each word representation its uses reach, so passing one costs one pointer and calling it costs one indirect call.

@@ -7,82 +7,85 @@
 -- overflow decoding, preset dictionaries, exact consumed-byte reporting, and
 -- optional output bounds.
 
+import data/string as string
+import data/bytes as bytes
+import data/nat as nat
 import algebra/arithmetic
-import algebra/bits
+import algebra/bits hiding (not, xor, or, and)
 import data/bool
-import data/bytes
+import data/bytes hiding (set, copy-range, len)
 import data/bytes/word
-import data/int
+import data/int hiding (rem, mul, sub, add)
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import text/show (nat-to-string)
 
-export FlateCompression, FlateNoCompression, FlateBestSpeed, FlateLevel
-export FlateDefaultCompression, FlateBestCompression, FlateHuffmanOnly
-export FlateError, FlateCorruptInput, FlateUnexpectedEof, FlateBadLevel
-export FlateOutputLimitExceeded, FlateUnsupportedBlock
-export flate-error-message, flate-level-from-int
-export flate-compress, flate-compress-dict
-export flate-decompress, flate-decompress-at, flate-decompress-limit
-export flate-decompress-dict, flate-decompress-dict-limit, flate-decompress-at-dict-limit
-export flate-compress-chunk, flate-sync-flush, flate-decompress-block
+export Compression, NoCompression, BestSpeed, Level
+export DefaultCompression, BestCompression, HuffmanOnly
+export Error, CorruptInput, UnexpectedEof, BadLevel
+export OutputLimitExceeded, UnsupportedBlock
+export error-message, level-from-int
+export compress, compress-dict
+export decompress, decompress-at, decompress-limit
+export decompress-dict, decompress-dict-limit, decompress-at-dict-limit
+export compress-chunk, sync-flush, decompress-block
 
 -- ---------------------------------------------------------------------
 -- Public types and error vocabulary.
 -- ---------------------------------------------------------------------
 
 -- | Compression level controlling LZ77 search depth and Huffman coding.
-data FlateCompression
+data Compression
   -- | Store input uncompressed in type-0 stored blocks (level 0).
-  | FlateNoCompression: FlateCompression
+  | NoCompression: Compression
   -- | Fastest LZ77 compression (level 1).
-  | FlateBestSpeed: FlateCompression
+  | BestSpeed: Compression
   -- | Explicit compression level between 1 and 9 inclusive.
-  | FlateLevel: Nat -> FlateCompression
+  | Level: Nat -> Compression
   -- | Balanced default compression (equivalent to level 6).
-  | FlateDefaultCompression: FlateCompression
+  | DefaultCompression: Compression
   -- | Maximum compression search effort (equivalent to level 9).
-  | FlateBestCompression: FlateCompression
+  | BestCompression: Compression
   -- | Skip LZ77 string matching and apply Huffman coding only (level -2).
-  | FlateHuffmanOnly: FlateCompression
+  | HuffmanOnly: Compression
 
 -- | Named failures for raw DEFLATE encoding and decoding.
-data FlateError
+data Error
   -- | Malformed DEFLATE bitstream encountered near this byte offset.
-  | FlateCorruptInput: Nat -> FlateError
+  | CorruptInput: Nat -> Error
   -- | Input ended before the final DEFLATE block completed.
-  | FlateUnexpectedEof: FlateError
+  | UnexpectedEof: Error
   -- | Requested compression level is outside the supported range.
-  | FlateBadLevel: FlateError
+  | BadLevel: Error
   -- | Decompressed output exceeded the caller's configured byte limit.
-  | FlateOutputLimitExceeded: FlateError
+  | OutputLimitExceeded: Error
   -- | Reserved block type 3 was encountered in the bitstream.
-  | FlateUnsupportedBlock: FlateError
+  | UnsupportedBlock: Error
 
 -- | Render a human-readable diagnostic for a raw DEFLATE failure.
-flate-error-message: FlateError -> String
-flate-error-message err = case err of
-  FlateCorruptInput offset -> string-concat "flate: corrupt input before offset " (nat-to-string offset)
-  FlateUnexpectedEof -> "flate: unexpected end of input"
-  FlateBadLevel -> "flate: invalid compression level"
-  FlateOutputLimitExceeded -> "flate: decompressed output exceeds limit"
-  FlateUnsupportedBlock -> "flate: unsupported reserved block type"
+error-message: Error -> String
+error-message err = case err of
+  CorruptInput offset -> string/concat "flate: corrupt input before offset " (nat-to-string offset)
+  UnexpectedEof -> "flate: unexpected end of input"
+  BadLevel -> "flate: invalid compression level"
+  OutputLimitExceeded -> "flate: decompressed output exceeds limit"
+  UnsupportedBlock -> "flate: unsupported reserved block type"
 
 -- | Convert an integer compression level (-2 for Huffman-only, -1 for default,
 -- 0 for no compression, 1..9 for explicit levels) into a FlateCompression value.
-flate-level-from-int: Int -> Result FlateError FlateCompression
-flate-level-from-int lv =
-  if lv == -2 then Ok FlateHuffmanOnly
-  else if lv == -1 then Ok FlateDefaultCompression
-  else if lv == 0 then Ok FlateNoCompression
-  else if lv == 1 then Ok FlateBestSpeed
-  else if lv == 9 then Ok FlateBestCompression
-  else if lv >= 2 && lv <= 8 then Ok (FlateLevel (nat-from-int lv))
-  else Err FlateBadLevel
+level-from-int: Int -> Result Error Compression
+level-from-int lv =
+  if lv == -2 then Ok HuffmanOnly
+  else if lv == -1 then Ok DefaultCompression
+  else if lv == 0 then Ok NoCompression
+  else if lv == 1 then Ok BestSpeed
+  else if lv == 9 then Ok BestCompression
+  else if lv >= 2 && lv <= 8 then Ok (Level (from-int lv))
+  else Err BadLevel
 
 -- ---------------------------------------------------------------------
 -- Checked scalar, byte, and 32-bit word table helpers.
@@ -90,11 +93,11 @@ flate-level-from-int lv =
 
 -- | Read one byte or return 0 when out of bounds.
 byte-at: Bytes -> Nat -> Nat
-byte-at b i = if i < bytes-len b then bytes-get b i else 0
+byte-at b i = if i < bytes/len b then get b i else 0
 
 -- | Store one byte when index and value are in range.
 byte-put: Bytes -> Nat -> Nat -> Unit
-byte-put b i v = if i < bytes-len b && v < 256 then bytes-set b i v else ()
+byte-put b i v = if i < bytes/len b && v < 256 then bytes/set b i v else ()
 
 -- | Saturating natural subtraction.
 sub-sat: Nat -> Nat -> Nat
@@ -110,7 +113,7 @@ max-nat a b = if a > b then a else b
 
 -- | Convert a natural number below 2^32 to U32.
 nat-u32: Nat -> U32
-nat-u32 n = if n < 4294967296 then wrapping-i64-to-u32 (nat-to-i64 n) else 0
+nat-u32 n = if n < 4294967296 then wrapping-i64-to-u32 (nat/to-i64 n) else 0
 
 -- | Convert a natural number below 2^32 to U64.
 nat-u64: Nat -> U64
@@ -124,13 +127,13 @@ pow2 n = u32-to-nat ((1: U32) << nat-u32 n)
 get-u32: Bytes -> Nat -> U32
 get-u32 buf idx =
   let off = idx * 4 in
-  if off + 4 <= bytes-len buf then bytes-read-le32 buf (nat-to-i64 off) else 0
+  if off + 4 <= bytes/len buf then read-le32 buf (nat/to-i64 off) else 0
 
 -- | Write a little-endian 32-bit word at slot index i (byte offset i * 4).
 set-u32: Bytes -> Nat -> U32 -> Unit
 set-u32 buf idx v =
   let off = idx * 4 in
-  if off + 4 <= bytes-len buf then bytes-write-le32 buf (nat-to-i64 off) v else ()
+  if off + 4 <= bytes/len buf then write-le32 buf (nat/to-i64 off) v else ()
 
 -- | Read a natural number stored in 32-bit slot index i.
 get-w: Bytes -> Nat -> Nat
@@ -149,13 +152,13 @@ inc-w buf idx =
 -- | Checked bulk range copy between byte buffers.
 copy-range: Bytes -> Bytes -> Nat -> Nat -> Nat -> Unit
 copy-range dst src di si n =
-  if di + n <= bytes-len dst && si + n <= bytes-len src then bytes-copy-range dst src di si n
+  if di + n <= bytes/len dst && si + n <= bytes/len src then bytes/copy-range dst src di si n
   else ()
 
 -- | Extract an owned slice [start .. start + len) from a buffer.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes src start len = do
-  let out = bytes-new len
+  let out = new len
   copy-range out src 0 start len
   out
 
@@ -250,7 +253,7 @@ dist-base-of k =
 
 -- | Extra bit count for distance symbol 0..29.
 dist-extra-of: Nat -> Nat
-dist-extra-of k = if k < 4 then 0 else nat-div (k - 2) 2
+dist-extra-of k = if k < 4 then 0 else nat/div (k - 2) 2
 
 -- | Code-length alphabet symbol transmitted at header position k (0..18).
 cl-order-of: Nat -> Nat
@@ -295,11 +298,11 @@ fixed-lit-len-of s =
 encode-len-sym: Nat -> Nat
 encode-len-sym mlen =
   if mlen < 11 then 254 + mlen
-  else if mlen < 19 then 265 + nat-div (mlen - 11) 2
-  else if mlen < 35 then 269 + nat-div (mlen - 19) 4
-  else if mlen < 67 then 273 + nat-div (mlen - 35) 8
-  else if mlen < 131 then 277 + nat-div (mlen - 67) 16
-  else if mlen < 258 then 281 + nat-div (mlen - 131) 32
+  else if mlen < 19 then 265 + nat/div (mlen - 11) 2
+  else if mlen < 35 then 269 + nat/div (mlen - 19) 4
+  else if mlen < 67 then 273 + nat/div (mlen - 35) 8
+  else if mlen < 131 then 277 + nat/div (mlen - 67) 16
+  else if mlen < 258 then 281 + nat/div (mlen - 131) 32
   else 285
 
 -- | Map a match distance (1..32768) to its RFC 1951 distance symbol (0..29).
@@ -335,19 +338,19 @@ br-at src pos = BitReader src pos 0 0
 br-at-bit: Bytes -> Nat -> BitReader
 br-at-bit src bitpos =
   let
-    byte-i = nat-div bitpos 8
-    skip = nat-rem bitpos 8
+    byte-i = nat/div bitpos 8
+    skip = nat/rem bitpos 8
   in
   if skip == 0 then BitReader src byte-i 0 0
-  else if byte-i < bytes-len src then
-    let b = nat-u64 (bytes-get src byte-i) in
+  else if byte-i < bytes/len src then
+    let b = nat-u64 (get src byte-i) in
     BitReader src (byte-i + 1) (b >> nat-u32 skip) (8 - skip)
-  else BitReader src (bytes-len src) 0 0
+  else BitReader src (bytes/len src) 0 0
 
 -- | Exact byte index of the next byte containing unread bits (aligned up).
 br-aligned-byte: BitReader -> Nat
 br-aligned-byte br = case br of
-  BitReader src pos buf nbits -> sub-sat pos (nat-div nbits 8)
+  BitReader src pos buf nbits -> sub-sat pos (nat/div nbits 8)
 
 -- | Exact current bit position in the input buffer.
 br-bitpos: BitReader -> Nat
@@ -358,7 +361,7 @@ br-bitpos br = case br of
 br-align: BitReader -> BitReader
 br-align br = case br of
   BitReader src pos buf nbits ->
-    let aligned = sub-sat pos (nat-div nbits 8) in
+    let aligned = sub-sat pos (nat/div nbits 8) in
     BitReader src aligned 0 0
 
 -- | Mask v to its low n bits (0..64), clearing any lookahead bits above bit n - 1.
@@ -457,10 +460,10 @@ get-u32-i64: Bytes -> I64 -> U32
 get-u32-i64 buf idx =
   let
     off = idx << (2: U32)
-    n = bytes-len buf
+    n = bytes/len buf
   in
   if 0 <= off && 4 <= n then
-    if nat-from-i64 off <= n - 4 then bytes-load-le32-at buf off else 0
+    if nat/from-i64 off <= n - 4 then load-le32-at buf off else 0
   else 0
 
 -- | Refill the bit accumulator using Fabian Giesen's branchless 64-bit Variant 4
@@ -472,11 +475,11 @@ br-refill br = case br of
     let n32 = nat-u32 nbits in
     if n32 >= (56: U32) then br
     else
-      let slen = bytes-len src in
+      let slen = bytes/len src in
       if 8 <= slen && pos <= slen - 8 then
         let
-          p = nat-to-i64 pos
-          word = bytes-load-le64-at src p
+          p = nat/to-i64 pos
+          word = load-le64-at src p
           buf1 = buf | (word << n32)
           adv = (with (sub = WrappingSubU32) in (63: U32) - n32) >> 3
           nbits1 = n32 | 56
@@ -487,8 +490,8 @@ br-refill br = case br of
 -- | Load remaining tail bytes one by one while nbits <= 55 (keeping nbits <= 63).
 br-refill-bytes: Bytes -> Nat -> U64 -> Nat -> BitReader
 br-refill-bytes src pos buf nbits =
-  if pos < bytes-len src && nbits <= 55 then
-    let b = nat-u64 (bytes-get src pos) in
+  if pos < bytes/len src && nbits <= 55 then
+    let b = nat-u64 (get src pos) in
     br-refill-bytes src (pos + 1) (buf | (b << nat-u32 nbits)) (nbits + 8)
   else BitReader src pos buf nbits
 
@@ -499,13 +502,13 @@ br-drop br k = case br of
     BitReader src pos (buf >> nat-u32 k) (sub-sat nbits k)
 
 -- | Read n (0..16) LSB-first bits as a natural number.
-br-read: BitReader -> Nat -> Result FlateError (BitReader, Nat)
+br-read: BitReader -> Nat -> Result Error (BitReader, Nat)
 br-read br n =
   if n == 0 then Ok (br, 0)
   else
     case br-refill br of
       BitReader src pos buf nbits ->
-        if nbits < n then Err FlateUnexpectedEof
+        if nbits < n then Err UnexpectedEof
         else
           let
             n32 = nat-u32 n
@@ -526,25 +529,25 @@ data HuffTable
 
 -- | Build a validated canonical Huffman table from symbol code lengths.
 -- Rejects oversubscribed trees and incomplete multi-symbol trees.
-build-huff-table: (seq: ResultSequencing FlateError) => Bytes -> Nat -> Nat -> Result FlateError HuffTable
+build-huff-table: (seq: ResultSequencing Error) => Bytes -> Nat -> Nat -> Result Error HuffTable
 build-huff-table lens count err-off = do
-  let counts = bytes-new 64
+  let counts = new 64
   res <- count-lengths lens count 0 counts 0 0 err-off
   case res of
     (max-len, num-syms) ->
       if num-syms == 0 then
-        Ok (HuffTable 0 (bytes-new 2048) counts (bytes-new 64) (bytes-new 64) (bytes-new 4))
+        Ok (HuffTable 0 (new 2048) counts (new 64) (new 64) (new 4))
       else if check-kraft counts 1 1 num-syms then
         let
-          first-code = bytes-new 64
-          first-off = bytes-new 64
-          next-code = bytes-new 64
-          next-off = bytes-new 64
-          syms = bytes-new (num-syms * 4)
-          fast = bytes-new 2048
+          first-code = new 64
+          first-off = new 64
+          next-code = new 64
+          next-off = new 64
+          syms = new (num-syms * 4)
+          fast = new 2048
         in
         Ok (build-huff-table-finish max-len lens count counts first-code first-off next-code next-off syms fast)
-      else Err (FlateCorruptInput err-off)
+      else Err (CorruptInput err-off)
 
 -- | Compute canonical start tables, populate the direct/overflow lookup arrays, and wrap the HuffTable.
 build-huff-table-finish: Nat -> Bytes -> Nat -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> HuffTable
@@ -559,12 +562,12 @@ data CanonTables
   | CanonTables: Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> CanonTables
 
 -- | Count code-length occurrences and verify all lengths are <= 15.
-count-lengths: Bytes -> Nat -> Nat -> Bytes -> Nat -> Nat -> Nat -> Result FlateError (Nat, Nat)
+count-lengths: Bytes -> Nat -> Nat -> Bytes -> Nat -> Nat -> Nat -> Result Error (Nat, Nat)
 count-lengths lens count i counts max-len num-syms err-off =
   if i >= count then Ok (max-len, num-syms)
   else
     let l = byte-at lens i in
-    if l > 15 then Err (FlateCorruptInput err-off)
+    if l > 15 then Err (CorruptInput err-off)
     else if l == 0 then count-lengths lens count (i + 1) counts max-len num-syms err-off
     else do
       inc-w counts l
@@ -632,30 +635,30 @@ fill-fast-slots fast idx step entry =
     fill-fast-slots fast (idx + step) step entry
 
 -- | Decode one canonical Huffman symbol from the bit reader.
-decode-huff: BitReader -> HuffTable -> Result FlateError (BitReader, Nat)
+decode-huff: BitReader -> HuffTable -> Result Error (BitReader, Nat)
 decode-huff br tab = case tab of
   HuffTable max-len fast counts first-code first-off syms ->
-    if max-len == 0 then Err (FlateCorruptInput (br-aligned-byte br))
+    if max-len == 0 then Err (CorruptInput (br-aligned-byte br))
     else
       let br1 = br-refill br in
       case br1 of
         BitReader src pos buf nbits ->
-          if nbits == 0 then Err FlateUnexpectedEof
+          if nbits == 0 then Err UnexpectedEof
           else
             let
               n32 = nat-u32 nbits
               off = mask-i64 (wrapping-u64-to-i64 buf << (2: U32)) 2044
-              entry = if 2048 <= bytes-len-i64 fast then bytes-load-le32-at fast off else 0
+              entry = if 2048 <= len-i64 fast then load-le32-at fast off else 0
               l = entry & 255
             in
             if l > (0: U32) then
               if l <= n32 then
                 Ok (BitReader src pos (buf >> l) (sub-sat nbits (u32-to-nat l)), u32-to-nat (entry >> (8: U32)))
-              else Err FlateUnexpectedEof
+              else Err UnexpectedEof
             else
               let slow = decode-huff-slow-raw buf n32 (nat-u32 max-len) counts first-code first-off syms 1 0 in
-              if slow == (0: U32) then Err FlateUnexpectedEof
-              else if slow == (4294967295: U32) then Err (FlateCorruptInput (br-aligned-byte br1))
+              if slow == (0: U32) then Err UnexpectedEof
+              else if slow == (4294967295: U32) then Err (CorruptInput (br-aligned-byte br1))
               else
                 let
                   sl = slow & 255
@@ -689,11 +692,11 @@ decode-huff-slow-raw buf nbits max-len counts first-code first-off syms l code =
 -- | Build the RFC 1951 fixed literal/length Huffman table.
 make-fixed-lit-table: Unit -> HuffTable
 make-fixed-lit-table u = do
-  let lens = bytes-new 288
+  let lens = new 288
   fill-fixed-lit-lens lens 0
   case build-huff-table lens 288 0 of
     Ok t -> t
-    Err e -> HuffTable 0 (bytes-new 2048) (bytes-new 64) (bytes-new 64) (bytes-new 64) (bytes-new 4)
+    Err e -> HuffTable 0 (new 2048) (new 64) (new 64) (new 64) (new 4)
 
 -- | Populate the 288 fixed literal/length code lengths.
 fill-fixed-lit-lens: Bytes -> Nat -> Unit
@@ -706,11 +709,11 @@ fill-fixed-lit-lens lens i =
 -- | Build the RFC 1951 fixed distance Huffman table (32 five-bit codes).
 make-fixed-dist-table: Unit -> HuffTable
 make-fixed-dist-table u = do
-  let lens = bytes-new 32
+  let lens = new 32
   fill-const-bytes lens 0 32 5
   case build-huff-table lens 32 0 of
     Ok t -> t
-    Err e -> HuffTable 0 (bytes-new 2048) (bytes-new 64) (bytes-new 64) (bytes-new 64) (bytes-new 4)
+    Err e -> HuffTable 0 (new 2048) (new 64) (new 64) (new 64) (new 4)
 
 -- | Fill count consecutive bytes with a constant value.
 fill-const-bytes: Bytes -> Nat -> Nat -> Nat -> Unit
@@ -734,33 +737,33 @@ data OutBuf
 out-init: Bytes -> Nat -> Nat -> OutBuf
 out-init dict initial-cap limit = do
   let
-    dlen = min-nat (bytes-len dict) window-size
-    dstart = sub-sat (bytes-len dict) dlen
+    dlen = min-nat (bytes/len dict) window-size
+    dstart = sub-sat (bytes/len dict) dlen
     cap = max-nat (dlen + initial-cap) (dlen + 256)
-    buf = bytes-new cap
+    buf = new cap
   copy-range buf dict 0 dstart dlen
   OutBuf buf dlen dlen limit
 
 -- | Ensure at least need additional bytes fit in the output buffer, enforcing limit.
-out-ensure: OutBuf -> Nat -> Result FlateError OutBuf
+out-ensure: OutBuf -> Nat -> Result Error OutBuf
 out-ensure ob need = case ob of
   OutBuf buf len dlen limit ->
     let produced = sub-sat len dlen in
-    if produced + need > limit then Err FlateOutputLimitExceeded
-    else if len + need <= bytes-len buf then Ok ob
+    if produced + need > limit then Err OutputLimitExceeded
+    else if len + need <= bytes/len buf then Ok ob
     else do
       let
-        cap2 = max-nat (bytes-len buf * 2) (len + need)
-        buf2 = bytes-new cap2
+        cap2 = max-nat (bytes/len buf * 2) (len + need)
+        buf2 = new cap2
       copy-range buf2 buf 0 0 len
       Ok (OutBuf buf2 len dlen limit)
 
 -- | Append one literal byte to the output buffer.
-out-push-byte: (seq: ResultSequencing FlateError) => OutBuf -> Nat -> Result FlateError OutBuf
+out-push-byte: (seq: ResultSequencing Error) => OutBuf -> Nat -> Result Error OutBuf
 out-push-byte ob v = case ob of
   OutBuf buf len dlen limit ->
-    if sub-sat len dlen >= limit then Err FlateOutputLimitExceeded
-    else if len < bytes-len buf then
+    if sub-sat len dlen >= limit then Err OutputLimitExceeded
+    else if len < bytes/len buf then
       Ok (out-write-byte buf len dlen limit v)
     else do
       ob2 <- out-ensure ob 1
@@ -776,10 +779,10 @@ out-write-byte buf len dlen limit v = do
 
 -- | Copy a back-reference of length mlen from distance dist behind the write head.
 -- Uses bulk copy when non-overlapping and doubling/byte copy when overlapping.
-out-copy-match: (seq: ResultSequencing FlateError) => OutBuf -> Nat -> Nat -> Nat -> Result FlateError OutBuf
+out-copy-match: (seq: ResultSequencing Error) => OutBuf -> Nat -> Nat -> Nat -> Result Error OutBuf
 out-copy-match ob mlen dist err-off = case ob of
   OutBuf buf len dlen limit ->
-    if dist == 0 || dist > len then Err (FlateCorruptInput err-off)
+    if dist == 0 || dist > len then Err (CorruptInput err-off)
     else do
       ob2 <- out-ensure ob mlen
       case ob2 of
@@ -815,48 +818,48 @@ out-extract ob = case ob of
 
 -- | Decompress a raw DEFLATE stream starting at offset 0.
 -- Returns the decompressed bytes and the exact count of input bytes consumed.
-flate-decompress: Bytes -> Result FlateError (Bytes, Nat)
-flate-decompress src = flate-decompress-at-dict-limit default-limit (bytes-new 0) src 0
+decompress: Bytes -> Result Error (Bytes, Nat)
+decompress src = decompress-at-dict-limit default-limit (new 0) src 0
 
 -- | Decompress a raw DEFLATE stream starting at byte offset start.
 -- Returns the decompressed bytes and the byte offset immediately after the stream.
-flate-decompress-at: Bytes -> Nat -> Result FlateError (Bytes, Nat)
-flate-decompress-at src start = flate-decompress-at-dict-limit default-limit (bytes-new 0) src start
+decompress-at: Bytes -> Nat -> Result Error (Bytes, Nat)
+decompress-at src start = decompress-at-dict-limit default-limit (new 0) src start
 
 -- | Decompress a raw DEFLATE stream with an explicit maximum output size in bytes.
-flate-decompress-limit: Nat -> Bytes -> Result FlateError (Bytes, Nat)
-flate-decompress-limit limit src = flate-decompress-at-dict-limit limit (bytes-new 0) src 0
+decompress-limit: Nat -> Bytes -> Result Error (Bytes, Nat)
+decompress-limit limit src = decompress-at-dict-limit limit (new 0) src 0
 
 -- | Decompress a raw DEFLATE stream using a preset dictionary (up to its last 32 KiB).
-flate-decompress-dict: Bytes -> Bytes -> Result FlateError (Bytes, Nat)
-flate-decompress-dict dict src = flate-decompress-at-dict-limit default-limit dict src 0
+decompress-dict: Bytes -> Bytes -> Result Error (Bytes, Nat)
+decompress-dict dict src = decompress-at-dict-limit default-limit dict src 0
 
 -- | Decompress a raw DEFLATE stream using a preset dictionary and explicit output limit.
-flate-decompress-dict-limit: Nat -> Bytes -> Bytes -> Result FlateError (Bytes, Nat)
-flate-decompress-dict-limit limit dict src = flate-decompress-at-dict-limit limit dict src 0
+decompress-dict-limit: Nat -> Bytes -> Bytes -> Result Error (Bytes, Nat)
+decompress-dict-limit limit dict src = decompress-at-dict-limit limit dict src 0
 
 -- | Decompress a raw DEFLATE stream at byte offset start with a preset dictionary
 -- and output byte limit. Returns decoded bytes and the next byte offset.
-flate-decompress-at-dict-limit: Nat -> Bytes -> Bytes -> Nat -> Result FlateError (Bytes, Nat)
-flate-decompress-at-dict-limit limit dict src start =
-  if start > bytes-len src then Err FlateUnexpectedEof
+decompress-at-dict-limit: Nat -> Bytes -> Bytes -> Nat -> Result Error (Bytes, Nat)
+decompress-at-dict-limit limit dict src start =
+  if start > bytes/len src then Err UnexpectedEof
   else
     let
-      est = min-nat (max-nat (bytes-len src * 3) 256) (max-nat limit 256)
+      est = min-nat (max-nat (bytes/len src * 3) 256) (max-nat limit 256)
       ob = out-init dict est limit
     in
     decode-blocks (br-at src start) ob None
 
 -- | Decode a single DEFLATE block starting at an absolute bit position with a
 -- sliding-window history buffer. Returns block output, next bit position, and BFINAL.
-flate-decompress-block: Nat -> Bytes -> Bytes -> Nat -> Result FlateError (Bytes, Nat, Bool)
-flate-decompress-block limit window src start-bit =
+decompress-block: Nat -> Bytes -> Bytes -> Nat -> Result Error (Bytes, Nat, Bool)
+decompress-block limit window src start-bit =
   flate-decompress-block-go limit window src start-bit
 
 -- | Sequenced implementation of flate-decompress-block.
-flate-decompress-block-go: (seq: ResultSequencing FlateError) => Nat -> Bytes -> Bytes -> Nat -> Result FlateError (Bytes, Nat, Bool)
+flate-decompress-block-go: (seq: ResultSequencing Error) => Nat -> Bytes -> Bytes -> Nat -> Result Error (Bytes, Nat, Bool)
 flate-decompress-block-go limit window src start-bit =
-  if nat-div start-bit 8 > bytes-len src then Err FlateUnexpectedEof
+  if nat/div start-bit 8 > bytes/len src then Err UnexpectedEof
   else do
     let ob = out-init window 1024 limit
     res <- decode-one-block (br-at-bit src start-bit) ob None
@@ -867,7 +870,7 @@ flate-decompress-block-go limit window src start-bit =
 
 -- | Decode blocks until a block with BFINAL=1 completes, building fixed Huffman tables lazily.
 #[diverges]
-decode-blocks: (seq: ResultSequencing FlateError) => BitReader -> OutBuf -> Option (HuffTable, HuffTable) -> Result FlateError (Bytes, Nat)
+decode-blocks: (seq: ResultSequencing Error) => BitReader -> OutBuf -> Option (HuffTable, HuffTable) -> Result Error (Bytes, Nat)
 decode-blocks br ob fixed-opt = do
   res <- decode-one-block br ob fixed-opt
   case res of
@@ -876,14 +879,14 @@ decode-blocks br ob fixed-opt = do
       else decode-blocks br2 ob2 next-fixed
 
 -- | Decode one RFC 1951 block (stored, fixed Huffman, or dynamic Huffman).
-decode-one-block: (seq: ResultSequencing FlateError) => BitReader -> OutBuf -> Option (HuffTable, HuffTable) -> Result FlateError (BitReader, OutBuf, Bool, Option (HuffTable, HuffTable))
+decode-one-block: (seq: ResultSequencing Error) => BitReader -> OutBuf -> Option (HuffTable, HuffTable) -> Result Error (BitReader, OutBuf, Bool, Option (HuffTable, HuffTable))
 decode-one-block br ob fixed-opt = do
   hdr-res <- br-read br 3
   case hdr-res of
     (br1, hdr) ->
       let
-        is-final = nat-rem hdr 2 == 1
-        btype = nat-div hdr 2
+        is-final = nat/rem hdr 2 == 1
+        btype = nat/div hdr 2
       in
       if btype == 0 then do
         blk <- decode-stored-block br1 ob is-final
@@ -900,21 +903,21 @@ decode-one-block br ob fixed-opt = do
         blk <- decode-dynamic-block br1 ob is-final
         case blk of
           (br2, ob2, fin) -> Ok (br2, ob2, fin, fixed-opt)
-      else Err FlateUnsupportedBlock
+      else Err UnsupportedBlock
 
 -- | Decode a type-0 stored block: align to byte boundary, verify LEN/NLEN, copy payload.
-decode-stored-block: (seq: ResultSequencing FlateError) => BitReader -> OutBuf -> Bool -> Result FlateError (BitReader, OutBuf, Bool)
+decode-stored-block: (seq: ResultSequencing Error) => BitReader -> OutBuf -> Bool -> Result Error (BitReader, OutBuf, Bool)
 decode-stored-block br ob is-final =
   case br-align br of
     BitReader src pos buf nbits ->
-      if pos + 4 > bytes-len src then Err FlateUnexpectedEof
+      if pos + 4 > bytes/len src then Err UnexpectedEof
       else
         let
           blen = le16-at src pos
           nlen = le16-at src (pos + 2)
         in
-        if blen + nlen /= 65535 then Err (FlateCorruptInput pos)
-        else if pos + 4 + blen > bytes-len src then Err FlateUnexpectedEof
+        if blen + nlen /= 65535 then Err (CorruptInput pos)
+        else if pos + 4 + blen > bytes/len src then Err UnexpectedEof
         else do
           ob2 <- out-ensure ob blen
           case ob2 of
@@ -928,34 +931,34 @@ copy-stored-payload src pos blen out-b out-len dlen limit is-final = do
   (BitReader src (pos + 4 + blen) 0 0, OutBuf out-b (out-len + blen) dlen limit, is-final)
 
 -- | Decode a type-2 dynamic Huffman block header and then its symbol stream.
-decode-dynamic-block: (seq: ResultSequencing FlateError) => BitReader -> OutBuf -> Bool -> Result FlateError (BitReader, OutBuf, Bool)
+decode-dynamic-block: (seq: ResultSequencing Error) => BitReader -> OutBuf -> Bool -> Result Error (BitReader, OutBuf, Bool)
 decode-dynamic-block br ob is-final = do
   let hdr-off = br-aligned-byte br
   r1 <- br-read br 5
   case r1 of
     (br1, hlit0) ->
       let hlit = hlit0 + 257 in
-      if hlit > 286 then Err (FlateCorruptInput hdr-off)
+      if hlit > 286 then Err (CorruptInput hdr-off)
       else do
         r2 <- br-read br1 5
         case r2 of
           (br2, hdist0) ->
             let hdist = hdist0 + 1 in
-            if hdist > 30 then Err (FlateCorruptInput hdr-off)
+            if hdist > 30 then Err (CorruptInput hdr-off)
             else do
               r3 <- br-read br2 4
               case r3 of
                 (br3, hclen0) -> do
                   let
                     hclen = hclen0 + 4
-                    cl-lens = bytes-new 19
+                    cl-lens = new 19
                   br4 <- read-cl-lens br3 cl-lens 0 hclen
                   cl-tab <- build-huff-table cl-lens 19 hdr-off
                   let
                     total = hlit + hdist
-                    all-lens = bytes-new total
+                    all-lens = new total
                   br5 <- read-dyn-lens br4 cl-tab all-lens 0 total hdr-off
-                  if byte-at all-lens 256 == 0 then Err (FlateCorruptInput hdr-off)
+                  if byte-at all-lens 256 == 0 then Err (CorruptInput hdr-off)
                     else do
                       let
                         lit-lens = slice-bytes all-lens 0 hlit
@@ -965,7 +968,7 @@ decode-dynamic-block br ob is-final = do
                       decode-huff-block br5 ob ltab dtab is-final
 
 -- | Read HCLEN 3-bit code-length alphabet lengths in RFC 1951 transmission order.
-read-cl-lens: (seq: ResultSequencing FlateError) => BitReader -> Bytes -> Nat -> Nat -> Result FlateError BitReader
+read-cl-lens: (seq: ResultSequencing Error) => BitReader -> Bytes -> Nat -> Nat -> Result Error BitReader
 read-cl-lens br cl-lens i hclen =
   if i >= hclen then Ok br
   else do
@@ -977,7 +980,7 @@ read-cl-lens br cl-lens i hclen =
 
 -- | Decode the HLIT + HDIST code lengths using the code-length Huffman table.
 #[diverges]
-read-dyn-lens: (seq: ResultSequencing FlateError) => BitReader -> HuffTable -> Bytes -> Nat -> Nat -> Nat -> Result FlateError BitReader
+read-dyn-lens: (seq: ResultSequencing Error) => BitReader -> HuffTable -> Bytes -> Nat -> Nat -> Nat -> Result Error BitReader
 read-dyn-lens br cl-tab all-lens i total err-off =
   if i >= total then Ok br
   else do
@@ -988,13 +991,13 @@ read-dyn-lens br cl-tab all-lens i total err-off =
           let _ = byte-put all-lens i sym in
           read-dyn-lens br1 cl-tab all-lens (i + 1) total err-off
         else if sym == 16 then
-          if i == 0 then Err (FlateCorruptInput err-off)
+          if i == 0 then Err (CorruptInput err-off)
           else do
             er <- br-read br1 2
             case er of
               (br2, extra) ->
                 let rep = 3 + extra in
-                if i + rep > total then Err (FlateCorruptInput err-off)
+                if i + rep > total then Err (CorruptInput err-off)
                 else
                   let
                     prev = byte-at all-lens (i - 1)
@@ -1006,16 +1009,16 @@ read-dyn-lens br cl-tab all-lens i total err-off =
           case er of
             (br2, extra) ->
               let rep = 3 + extra in
-              if i + rep > total then Err (FlateCorruptInput err-off)
+              if i + rep > total then Err (CorruptInput err-off)
               else read-dyn-lens br2 cl-tab all-lens (i + rep) total err-off
         else if sym == 18 then do
           er <- br-read br1 7
           case er of
             (br2, extra) ->
               let rep = 11 + extra in
-              if i + rep > total then Err (FlateCorruptInput err-off)
+              if i + rep > total then Err (CorruptInput err-off)
               else read-dyn-lens br2 cl-tab all-lens (i + rep) total err-off
-        else Err (FlateCorruptInput err-off)
+        else Err (CorruptInput err-off)
 
 -- | Block-invariant context for unboxed Huffman block decoding.
 data HuffCtx
@@ -1033,15 +1036,15 @@ aligned-byte-i64 pos nbits =
 
 -- | Convert an I64 cursor to Nat safely (clamping negatives to 0).
 i64-to-nat-sat: I64 -> Nat
-i64-to-nat-sat x = if 0 <= x then nat-from-i64 x else 0
+i64-to-nat-sat x = if 0 <= x then nat/from-i64 x else 0
 
 -- | Tail byte-by-byte refill on unboxed cursor state when fewer than 8 source bytes remain.
 #[diverges]
 refill-tail-i64: Bytes -> I64 -> U64 -> U32 -> (I64, U64, U32)
 refill-tail-i64 src pos buf nbits =
-  if 0 <= pos && pos < bytes-len-i64 src && nbits <= (55: U32) then
+  if 0 <= pos && pos < len-i64 src && nbits <= (55: U32) then
     let
-      b = u8-to-u64 (bytes-get-u8-at src pos)
+      b = u8-to-u64 (get-u8-at src pos)
       pos1 = with (add = WrappingAddI64) in pos + 1
       nbits1 = with (add = WrappingAddU32) in nbits + 8
     in
@@ -1054,8 +1057,8 @@ out-grow-i64 out out-len need = do
   let
     len-n = i64-to-nat-sat out-len
     need-n = i64-to-nat-sat need
-    cap2 = max-nat (bytes-len out * 2) (len-n + need-n)
-    buf2 = bytes-new cap2
+    cap2 = max-nat (bytes/len out * 2) (len-n + need-n)
+    buf2 = new cap2
   copy-range buf2 out 0 0 len-n
   buf2
 
@@ -1064,9 +1067,9 @@ copy-match-bytes-i64: Bytes -> I64 -> I64 -> I64 -> Unit
 copy-match-bytes-i64 buf dst src rem =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
   if rem <= (0: I64) then ()
-  else if 0 <= src && src < bytes-len-i64 buf && 0 <= dst && dst < bytes-len-i64 buf then do
-    let b = bytes-get-u8-at buf src
-    bytes-set-u8-at buf dst b
+  else if 0 <= src && src < len-i64 buf && 0 <= dst && dst < len-i64 buf then do
+    let b = get-u8-at buf src
+    set-u8-at buf dst b
     copy-match-bytes-i64 buf (dst + 1) (src + 1) (rem - 1)
   else ()
 
@@ -1075,28 +1078,28 @@ fill-match-byte-i64: Bytes -> I64 -> I64 -> U8 -> Unit
 fill-match-byte-i64 buf dst rem b =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
   if rem <= (0: I64) then ()
-  else if 0 <= dst && dst < bytes-len-i64 buf then do
-    bytes-set-u8-at buf dst b
+  else if 0 <= dst && dst < len-i64 buf then do
+    set-u8-at buf dst b
     fill-match-byte-i64 buf (dst + 1) (rem - 1) b
   else ()
 
 -- | Decode literals and LZ77 matches in a Huffman block until EOB (256) using unboxed scalar state.
-decode-huff-block: BitReader -> OutBuf -> HuffTable -> HuffTable -> Bool -> Result FlateError (BitReader, OutBuf, Bool)
+decode-huff-block: BitReader -> OutBuf -> HuffTable -> HuffTable -> Bool -> Result Error (BitReader, OutBuf, Bool)
 decode-huff-block br ob ltab dtab is-final = case ltab of
   HuffTable lmax lfast _ _ _ _ ->
-    if lmax == 0 then Err (FlateCorruptInput (br-aligned-byte br))
+    if lmax == 0 then Err (CorruptInput (br-aligned-byte br))
     else case dtab of
       HuffTable dmax dfast _ _ _ _ ->
         case br of
           BitReader src pos0 buf0 nbits0 ->
             case ob of
               OutBuf out0 len0 dlen limit ->
-                if bytes-len-i64 lfast == 2048 then
+                if len-i64 lfast == 2048 then
                   let
-                    slen = bytes-len src
-                    pos = (if pos0 <= 9223372036854775807 then (nat-to-i64 pos0: I64) else (bytes-len-i64 src: I64))
-                    out-len = (if len0 <= 9223372036854775807 then (nat-to-i64 len0: I64) else (bytes-len-i64 out0: I64))
-                    out-max = (if dlen + limit <= 9223372036854775807 then (nat-to-i64 (dlen + limit): I64) else (9223372036854775807: I64))
+                    slen = bytes/len src
+                    pos = (if pos0 <= 9223372036854775807 then (nat/to-i64 pos0: I64) else (len-i64 src: I64))
+                    out-len = (if len0 <= 9223372036854775807 then (nat/to-i64 len0: I64) else (len-i64 out0: I64))
+                    out-max = (if dlen + limit <= 9223372036854775807 then (nat/to-i64 (dlen + limit): I64) else (9223372036854775807: I64))
                     ctx = HuffCtx ltab dtab dfast (nat-u32 dmax) out-max dlen limit is-final
                   in
                   if 8 <= slen then
@@ -1104,22 +1107,22 @@ decode-huff-block br ob ltab dtab is-final = case ltab of
                     decode-huff-loop src lim8 lfast ctx pos buf0 (nat-u32 nbits0) out0 out-len
                   else
                     decode-huff-tail-only src lfast ctx pos buf0 (nat-u32 nbits0) out0 out-len
-                else Err (FlateCorruptInput (br-aligned-byte br))
+                else Err (CorruptInput (br-aligned-byte br))
 
 -- | Tail-only symbol loop for tiny inputs shorter than 8 bytes.
 #[diverges]
-decode-huff-tail-only: (bytes-len-i64 lfast == 2048) => Bytes -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> Result FlateError (BitReader, OutBuf, Bool)
+decode-huff-tail-only: (len-i64 lfast == 2048) => Bytes -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> Result Error (BitReader, OutBuf, Bool)
 decode-huff-tail-only src lfast ctx pos buf nbits out out-len =
   case refill-tail-i64 src pos (mask-low-u64 buf nbits) nbits of
     (pos1, buf1, nbits1) ->
       decode-huff-body-tail src lfast ctx pos1 buf1 nbits1 out out-len
 
 -- | Decode one symbol on inputs shorter than 8 bytes.
-decode-huff-body-tail: (bytes-len-i64 lfast == 2048) => Bytes -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> Result FlateError (BitReader, OutBuf, Bool)
+decode-huff-body-tail: (len-i64 lfast == 2048) => Bytes -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> Result Error (BitReader, OutBuf, Bool)
 decode-huff-body-tail src lfast ctx pos1 buf1 nbits1 out out-len =
   let
     off = mask-i64 (wrapping-u64-to-i64 buf1 << (2: U32)) 2044
-    entry0 = bytes-load-le32-at lfast off
+    entry0 = load-le32-at lfast off
     l0 = entry0 & 255
     entry = (if l0 > (0: U32) then
       if l0 <= nbits1 then entry0 else (0: U32)
@@ -1129,8 +1132,8 @@ decode-huff-body-tail src lfast ctx pos1 buf1 nbits1 out out-len =
           HuffTable lmax _ lcounts lfc lfo lsyms ->
             decode-huff-slow-raw buf1 nbits1 (nat-u32 lmax) lcounts lfc lfo lsyms 1 0)
   in
-  if entry == (0: U32) then Err FlateUnexpectedEof
-  else if entry == (4294967295: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos1 nbits1))
+  if entry == (0: U32) then Err UnexpectedEof
+  else if entry == (4294967295: U32) then Err (CorruptInput (aligned-byte-i64 pos1 nbits1))
   else
     let
       sl = entry & 255
@@ -1141,10 +1144,10 @@ decode-huff-body-tail src lfast ctx pos1 buf1 nbits1 out out-len =
     if sym < (256: U32) then
       case ctx of
         HuffCtx _ _ _ _ out-max _ _ _ ->
-          if out-len >= out-max then Err FlateOutputLimitExceeded
+          if out-len >= out-max then Err OutputLimitExceeded
           else do
-            let out2 = if 0 <= out-len && out-len < bytes-len-i64 out then out else out-grow-i64 out out-len 1
-            if 0 <= out-len && out-len < bytes-len-i64 out2 then bytes-set-u8-at out2 out-len (wrapping-u32-to-u8 sym)
+            let out2 = if 0 <= out-len && out-len < len-i64 out then out else out-grow-i64 out out-len 1
+            if 0 <= out-len && out-len < len-i64 out2 then set-u8-at out2 out-len (wrapping-u32-to-u8 sym)
               else ()
             let next-len = with (add = WrappingAddI64) in out-len + 1
             decode-huff-tail-only src lfast ctx pos1 buf2 nbits2 out2 next-len
@@ -1152,7 +1155,7 @@ decode-huff-body-tail src lfast ctx pos1 buf1 nbits1 out out-len =
       decode-huff-nonlit-tail src lfast ctx pos1 buf2 nbits2 out out-len sym
 
 -- | Handle EOB and matches for tiny inputs shorter than 8 bytes.
-decode-huff-nonlit-tail: (bytes-len-i64 lfast == 2048) => Bytes -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> U32 -> Result FlateError (BitReader, OutBuf, Bool)
+decode-huff-nonlit-tail: (len-i64 lfast == 2048) => Bytes -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> U32 -> Result Error (BitReader, OutBuf, Bool)
 decode-huff-nonlit-tail src lfast ctx pos buf nbits out out-len sym = case ctx of
   HuffCtx ltab dtab dfast dmax out-max dlen limit is-final ->
     if sym == (256: U32) then
@@ -1161,7 +1164,7 @@ decode-huff-nonlit-tail src lfast ctx pos buf nbits out out-len sym = case ctx o
         ob-out = OutBuf out (i64-to-nat-sat out-len) dlen limit
       in
       Ok (br-out, ob-out, is-final)
-    else if sym > (285: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos nbits))
+    else if sym > (285: U32) then Err (CorruptInput (aligned-byte-i64 pos nbits))
     else
       with (add = WrappingAddU32) in with (sub = WrappingSubU32) in
       let
@@ -1169,7 +1172,7 @@ decode-huff-nonlit-tail src lfast ctx pos buf nbits out out-len sym = case ctx o
         lbase = len-base-u32 lk
         lextra = len-extra-u32 lk
       in
-      if lextra > nbits then Err FlateUnexpectedEof
+      if lextra > nbits then Err UnexpectedEof
       else
         let
           lx = if lextra == (0: U32) then (0: U32) else wrapping-u64-to-u32 (mask-low-u64 buf lextra)
@@ -1177,11 +1180,11 @@ decode-huff-nonlit-tail src lfast ctx pos buf nbits out out-len sym = case ctx o
           buf2 = buf >> lextra
           nbits2 = nbits - lextra
         in
-        if dmax == (0: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos nbits2))
+        if dmax == (0: U32) then Err (CorruptInput (aligned-byte-i64 pos nbits2))
         else
           let
             doff = mask-i64 (wrapping-u64-to-i64 buf2 << (2: U32)) 2044
-            dentry0 = if 2048 <= bytes-len-i64 dfast then bytes-load-le32-at dfast doff else 0
+            dentry0 = if 2048 <= len-i64 dfast then load-le32-at dfast doff else 0
             dl0 = dentry0 & 255
             dentry = (if dl0 > (0: U32) then
               if dl0 <= nbits2 then dentry0 else (0: U32)
@@ -1189,8 +1192,8 @@ decode-huff-nonlit-tail src lfast ctx pos buf nbits out out-len sym = case ctx o
               HuffTable _ _ dcounts dfc dfo dsyms ->
                 decode-huff-slow-raw buf2 nbits2 dmax dcounts dfc dfo dsyms 1 0)
           in
-          if dentry == (0: U32) then Err FlateUnexpectedEof
-          else if dentry == (4294967295: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos nbits2))
+          if dentry == (0: U32) then Err UnexpectedEof
+          else if dentry == (4294967295: U32) then Err (CorruptInput (aligned-byte-i64 pos nbits2))
           else
             let
               dl = dentry & 255
@@ -1198,13 +1201,13 @@ decode-huff-nonlit-tail src lfast ctx pos buf nbits out out-len sym = case ctx o
               buf3 = buf2 >> dl
               nbits3 = nbits2 - dl
             in
-            if dsym > (29: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos nbits3))
+            if dsym > (29: U32) then Err (CorruptInput (aligned-byte-i64 pos nbits3))
             else
               let
                 dbase = dist-base-u32 dsym
                 dextra = dist-extra-u32 dsym
               in
-              if dextra > nbits3 then Err FlateUnexpectedEof
+              if dextra > nbits3 then Err UnexpectedEof
               else
                 let
                   dx = if dextra == (0: U32) then (0: U32) else wrapping-u64-to-u32 (mask-low-u64 buf3 dextra)
@@ -1213,22 +1216,22 @@ decode-huff-nonlit-tail src lfast ctx pos buf nbits out out-len sym = case ctx o
                   nbits4 = nbits3 - dextra
                 in
                 with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
-                if dist <= (0: I64) || dist > out-len then Err (FlateCorruptInput (aligned-byte-i64 pos nbits4))
-                else if out-len + mlen > out-max then Err FlateOutputLimitExceeded
+                if dist <= (0: I64) || dist > out-len then Err (CorruptInput (aligned-byte-i64 pos nbits4))
+                else if out-len + mlen > out-max then Err OutputLimitExceeded
                 else do
                   let
                     next-len = out-len + mlen
-                    out2 = if next-len <= bytes-len-i64 out then out else out-grow-i64 out out-len mlen
+                    out2 = if next-len <= len-i64 out then out else out-grow-i64 out out-len mlen
                     src-pos = out-len - dist
                   copy-match-bytes-i64 out2 out-len src-pos mlen
                   decode-huff-tail-only src lfast ctx pos buf4 nbits4 out2 next-len
 
 -- | Hot tail-recursive symbol loop: branchless 64-bit Variant 4 refill + unboxed 9-bit table lookup.
-decode-huff-loop: (lim8 + 8 <= bytes-len src, bytes-len-i64 lfast == 2048) => (src: Bytes) -> (lim8: Nat) -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> Result FlateError (BitReader, OutBuf, Bool)
+decode-huff-loop: (lim8 + 8 <= bytes/len src, len-i64 lfast == 2048) => (src: Bytes) -> (lim8: Nat) -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> Result Error (BitReader, OutBuf, Bool)
 decode-huff-loop src lim8 lfast ctx pos buf nbits out out-len =
-  if 0 <= pos && nat-from-i64 pos <= lim8 then
+  if 0 <= pos && nat/from-i64 pos <= lim8 then
     let
-      word = bytes-load-le64-at src pos
+      word = load-le64-at src pos
       buf1 = buf | (word << nbits)
       adv = (with (sub = WrappingSubU32) in (63: U32) - nbits) >> 3
       pos1 = with (add = WrappingAddI64) in pos + u32-to-i64 adv
@@ -1241,12 +1244,12 @@ decode-huff-loop src lim8 lfast ctx pos buf nbits out out-len =
         decode-huff-body src lim8 lfast ctx pos1 buf1 nbits1 out out-len
 
 -- | Decode one literal/length symbol from a refilled 64-bit bit buffer.
-decode-huff-body: (lim8 + 8 <= bytes-len src, bytes-len-i64 lfast == 2048) => (src: Bytes) -> (lim8: Nat) -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> Result FlateError (BitReader, OutBuf, Bool)
+decode-huff-body: (lim8 + 8 <= bytes/len src, len-i64 lfast == 2048) => (src: Bytes) -> (lim8: Nat) -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> Result Error (BitReader, OutBuf, Bool)
 decode-huff-body src lim8 lfast ctx pos1 buf1 nbits1 out out-len =
   with (sub = WrappingSubU32) in
   let
     off = mask-i64 (wrapping-u64-to-i64 buf1 << (2: U32)) 2044
-    entry0 = bytes-load-le32-at lfast off
+    entry0 = load-le32-at lfast off
     l0 = entry0 & 255
   in
   if l0 > (0: U32) then
@@ -1260,15 +1263,15 @@ decode-huff-body src lim8 lfast ctx pos1 buf1 nbits1 out out-len =
         decode-huff-lit src lim8 lfast ctx pos1 buf2 nbits2 out out-len sym
       else
         decode-huff-nonlit src lim8 lfast ctx pos1 buf2 nbits2 out out-len sym
-    else Err FlateUnexpectedEof
+    else Err UnexpectedEof
   else
     case ctx of
       HuffCtx ltab _ _ _ _ _ _ _ ->
         case ltab of
           HuffTable lmax _ lcounts lfc lfo lsyms ->
             let slow = decode-huff-slow-raw buf1 nbits1 (nat-u32 lmax) lcounts lfc lfo lsyms 1 0 in
-            if slow == (0: U32) then Err FlateUnexpectedEof
-            else if slow == (4294967295: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos1 nbits1))
+            if slow == (0: U32) then Err UnexpectedEof
+            else if slow == (4294967295: U32) then Err (CorruptInput (aligned-byte-i64 pos1 nbits1))
             else
               let
                 sl = slow & 255
@@ -1283,24 +1286,24 @@ decode-huff-body src lim8 lfast ctx pos1 buf1 nbits1 out out-len =
 
 -- | Emit one decoded literal byte and continue the unboxed symbol loop.
 #[diverges]
-decode-huff-lit: (lim8 + 8 <= bytes-len src, bytes-len-i64 lfast == 2048) => (src: Bytes) -> (lim8: Nat) -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> U32 -> Result FlateError (BitReader, OutBuf, Bool)
+decode-huff-lit: (lim8 + 8 <= bytes/len src, len-i64 lfast == 2048) => (src: Bytes) -> (lim8: Nat) -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> U32 -> Result Error (BitReader, OutBuf, Bool)
 decode-huff-lit src lim8 lfast ctx pos buf nbits out out-len sym =
   with (add = WrappingAddI64) in
   case ctx of
     HuffCtx _ _ _ _ out-max _ _ _ ->
-      if out-len >= out-max then Err FlateOutputLimitExceeded
-      else if 0 <= out-len && out-len < bytes-len-i64 out then do
-        bytes-set-u8-at out out-len (wrapping-u32-to-u8 sym)
+      if out-len >= out-max then Err OutputLimitExceeded
+      else if 0 <= out-len && out-len < len-i64 out then do
+        set-u8-at out out-len (wrapping-u32-to-u8 sym)
         decode-huff-loop src lim8 lfast ctx pos buf nbits out (out-len + 1)
       else do
         let out2 = out-grow-i64 out out-len 1
-        if 0 <= out-len && out-len < bytes-len-i64 out2 then bytes-set-u8-at out2 out-len (wrapping-u32-to-u8 sym)
+        if 0 <= out-len && out-len < len-i64 out2 then set-u8-at out2 out-len (wrapping-u32-to-u8 sym)
           else ()
         decode-huff-loop src lim8 lfast ctx pos buf nbits out2 (out-len + 1)
 
 -- | Handle EOB (256), corrupt symbols (> 285), and LZ77 length/distance matches (257..285).
 #[diverges]
-decode-huff-nonlit: (lim8 + 8 <= bytes-len src, bytes-len-i64 lfast == 2048) => (src: Bytes) -> (lim8: Nat) -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> U32 -> Result FlateError (BitReader, OutBuf, Bool)
+decode-huff-nonlit: (lim8 + 8 <= bytes/len src, len-i64 lfast == 2048) => (src: Bytes) -> (lim8: Nat) -> (lfast: Bytes) -> HuffCtx -> I64 -> U64 -> U32 -> Bytes -> I64 -> U32 -> Result Error (BitReader, OutBuf, Bool)
 decode-huff-nonlit src lim8 lfast ctx pos buf nbits out out-len sym = case ctx of
   HuffCtx ltab dtab dfast dmax out-max dlen limit is-final ->
     if sym == (256: U32) then
@@ -1309,7 +1312,7 @@ decode-huff-nonlit src lim8 lfast ctx pos buf nbits out out-len sym = case ctx o
         ob-out = OutBuf out (i64-to-nat-sat out-len) dlen limit
       in
       Ok (br-out, ob-out, is-final)
-    else if sym > (285: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos nbits))
+    else if sym > (285: U32) then Err (CorruptInput (aligned-byte-i64 pos nbits))
     else
       with (add = WrappingAddU32) in with (sub = WrappingSubU32) in
       let
@@ -1317,7 +1320,7 @@ decode-huff-nonlit src lim8 lfast ctx pos buf nbits out out-len sym = case ctx o
         lbase = len-base-u32 lk
         lextra = len-extra-u32 lk
       in
-      if lextra > nbits then Err FlateUnexpectedEof
+      if lextra > nbits then Err UnexpectedEof
       else
         let
           lx = if lextra == (0: U32) then (0: U32) else wrapping-u64-to-u32 (mask-low-u64 buf lextra)
@@ -1325,11 +1328,11 @@ decode-huff-nonlit src lim8 lfast ctx pos buf nbits out out-len sym = case ctx o
           buf2 = buf >> lextra
           nbits2 = nbits - lextra
         in
-        if dmax == (0: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos nbits2))
+        if dmax == (0: U32) then Err (CorruptInput (aligned-byte-i64 pos nbits2))
         else
           let
             doff = mask-i64 (wrapping-u64-to-i64 buf2 << (2: U32)) 2044
-            dentry0 = if 2048 <= bytes-len-i64 dfast then bytes-load-le32-at dfast doff else 0
+            dentry0 = if 2048 <= len-i64 dfast then load-le32-at dfast doff else 0
             dl0 = dentry0 & 255
             dentry = (if dl0 > (0: U32) then
               if dl0 <= nbits2 then dentry0 else (0: U32)
@@ -1337,8 +1340,8 @@ decode-huff-nonlit src lim8 lfast ctx pos buf nbits out out-len sym = case ctx o
               HuffTable _ _ dcounts dfc dfo dsyms ->
                 decode-huff-slow-raw buf2 nbits2 dmax dcounts dfc dfo dsyms 1 0)
           in
-          if dentry == (0: U32) then Err FlateUnexpectedEof
-          else if dentry == (4294967295: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos nbits2))
+          if dentry == (0: U32) then Err UnexpectedEof
+          else if dentry == (4294967295: U32) then Err (CorruptInput (aligned-byte-i64 pos nbits2))
           else
             let
               dl = dentry & 255
@@ -1346,13 +1349,13 @@ decode-huff-nonlit src lim8 lfast ctx pos buf nbits out out-len sym = case ctx o
               buf3 = buf2 >> dl
               nbits3 = nbits2 - dl
             in
-            if dsym > (29: U32) then Err (FlateCorruptInput (aligned-byte-i64 pos nbits3))
+            if dsym > (29: U32) then Err (CorruptInput (aligned-byte-i64 pos nbits3))
             else
               let
                 dbase = dist-base-u32 dsym
                 dextra = dist-extra-u32 dsym
               in
-              if dextra > nbits3 then Err FlateUnexpectedEof
+              if dextra > nbits3 then Err UnexpectedEof
               else
                 let
                   dx = if dextra == (0: U32) then (0: U32) else wrapping-u64-to-u32 (mask-low-u64 buf3 dextra)
@@ -1361,16 +1364,16 @@ decode-huff-nonlit src lim8 lfast ctx pos buf nbits out out-len sym = case ctx o
                   nbits4 = nbits3 - dextra
                 in
                 with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
-                if dist <= (0: I64) || dist > out-len then Err (FlateCorruptInput (aligned-byte-i64 pos nbits4))
-                else if out-len + mlen > out-max then Err FlateOutputLimitExceeded
+                if dist <= (0: I64) || dist > out-len then Err (CorruptInput (aligned-byte-i64 pos nbits4))
+                else if out-len + mlen > out-max then Err OutputLimitExceeded
                 else do
                   let
                     next-len = out-len + mlen
-                    out2 = if next-len <= bytes-len-i64 out then out else out-grow-i64 out out-len mlen
+                    out2 = if next-len <= len-i64 out then out else out-grow-i64 out out-len mlen
                     src-pos = out-len - dist
                   if dist == (1: I64) then
-                    if 0 <= src-pos && src-pos < bytes-len-i64 out2 then
-                      fill-match-byte-i64 out2 out-len mlen (bytes-get-u8-at out2 src-pos)
+                    if 0 <= src-pos && src-pos < len-i64 out2 then
+                      fill-match-byte-i64 out2 out-len mlen (get-u8-at out2 src-pos)
                       else ()
                     else if mlen <= (24: I64) then
                       copy-match-bytes-i64 out2 out-len src-pos mlen
@@ -1391,17 +1394,17 @@ data BitWriter
 
 -- | Initialize a bit writer with initial capacity and carried-over low bits (0..7).
 bw-init: Nat -> U64 -> Nat -> BitWriter
-bw-init cap bitbuf nbits = BitWriter (bytes-new (max-nat cap 64)) 0 bitbuf nbits
+bw-init cap bitbuf nbits = BitWriter (new (max-nat cap 64)) 0 bitbuf nbits
 
 -- | Ensure at least need additional bytes fit in the bit writer's output buffer.
 bw-ensure: BitWriter -> Nat -> BitWriter
 bw-ensure bw need = case bw of
   BitWriter buf len bits nbits ->
-    if len + need <= bytes-len buf then bw
+    if len + need <= bytes/len buf then bw
     else do
       let
-        cap2 = max-nat (bytes-len buf * 2) (len + need)
-        buf2 = bytes-new cap2
+        cap2 = max-nat (bytes/len buf * 2) (len + need)
+        buf2 = new cap2
       copy-range buf2 buf 0 0 len
       BitWriter buf2 len bits nbits
 
@@ -1418,7 +1421,7 @@ bw-put-bits bw val width =
       if nbits2 >= 32 then
         case bw-ensure (BitWriter buf len bits2 nbits2) 4 of
           BitWriter buf3 len3 bits3 nbits3 -> do
-            if len3 + 4 <= bytes-len buf3 then bytes-write-le32 buf3 (nat-to-i64 len3) (wrapping-u64-to-u32 bits3)
+            if len3 + 4 <= bytes/len buf3 then write-le32 buf3 (nat/to-i64 len3) (wrapping-u64-to-u32 bits3)
               else ()
             BitWriter buf3 (len3 + 4) (bits3 >> (32: U32)) (sub-sat nbits3 32)
       else BitWriter buf len bits2 nbits2
@@ -1481,9 +1484,9 @@ bw-extract-partial bw = case bw-flush-bytes bw of
 package-merge: Bytes -> Nat -> Nat -> Bytes
 package-merge freqs count max-bits =
   let
-    lens = bytes-new count
-    sym-arr = bytes-new (count * 4)
-    wt-arr = bytes-new (count * 4)
+    lens = new count
+    sym-arr = new (count * 4)
+    wt-arr = new (count * 4)
     m = collect-active-syms freqs count 0 sym-arr wt-arr 0
   in
   if m == 0 then lens
@@ -1499,13 +1502,13 @@ package-merge freqs count max-bits =
     let
       need = m * 2 - 2
       stride = need + 1
-      leaf-prefix = bytes-new (max-bits * stride * 4)
-      prev-w = bytes-new (need * 4)
-      cur-w = bytes-new (need * 4)
+      leaf-prefix = new (max-bits * stride * 4)
+      prev-w = new (need * 4)
+      cur-w = new (need * 4)
     init-pm-level0 wt-arr prev-w leaf-prefix 0 m
     let pm-ctx = PmCtx wt-arr m need stride max-bits leaf-prefix
     run-pm-levels pm-ctx 1 prev-w m cur-w
-    let depths = bytes-new m
+    let depths = new m
     backtrack-pm leaf-prefix stride depths (sub-sat max-bits 1) need
     assign-leaf-lens sym-arr depths lens 0 m
     lens
@@ -1579,7 +1582,7 @@ run-pm-levels ctx k prev-w prev-len cur-w = case ctx of
     if k >= max-bits then ()
     else do
       let
-        num-pkgs = nat-div prev-len 2
+        num-pkgs = nat/div prev-len 2
         base = k * stride
       set-w leaf-prefix base 0
       let
@@ -1639,9 +1642,9 @@ assign-leaf-lens sym-arr depths lens i m =
 build-enc-codes: Bytes -> Nat -> Bytes
 build-enc-codes lens count = do
   let
-    counts = bytes-new 64
-    next-code = bytes-new 64
-    codes = bytes-new (count * 4)
+    counts = new 64
+    next-code = new 64
+    codes = new (count * 4)
   count-enc-lens lens count 0 counts
   compute-enc-starts counts next-code 1 0
   assign-enc-codes lens count 0 next-code codes
@@ -1803,19 +1806,19 @@ emit-optimal-block bw win raw-start raw-len tokens tok-count lit-freq dist-freq 
   set-w lit-freq 256 1
   let
     extra = extra-bits-cost lit-freq dist-freq 0 0
-    pad-bits = nat-rem (8 - nat-rem (bw-bit-offset bw + 3) 8) 8
+    pad-bits = nat/rem (8 - nat/rem (bw-bit-offset bw + 3) 8) 8
     stored-bits = 3 + pad-bits + 32 + raw-len * 8
     fixed-bits = 3 + fixed-lit-cost lit-freq 0 0 + fixed-dist-cost dist-freq 0 0 + extra
     lit-lens = package-merge lit-freq 286 15
     dist-lens = package-merge dist-freq 30 15
     hlit = trim-lens-count lit-lens 286 257
     hdist = trim-lens-count dist-lens 30 1
-    all-lens = bytes-new (hlit + hdist)
+    all-lens = new (hlit + hdist)
   copy-range all-lens lit-lens 0 0 hlit
   copy-range all-lens dist-lens hlit 0 hdist
   let
-    rle-buf = bytes-new ((hlit + hdist) * 4)
-    cl-freq = bytes-new (19 * 4)
+    rle-buf = new ((hlit + hdist) * 4)
+    cl-freq = new (19 * 4)
     rle-len = encode-cl-rle all-lens (hlit + hdist) rle-buf cl-freq 0 0
     cl-lens = package-merge cl-freq 19 7
     hclen = trim-hclen cl-lens 19
@@ -1925,8 +1928,8 @@ emit-cl-rle-stream bw rle-buf i rle-len cl-codes cl-lens =
   else
     let
       entry = get-w rle-buf i
-      sym = nat-rem entry 256
-      extra-val = nat-div entry 256
+      sym = nat/rem entry 256
+      extra-val = nat/div entry 256
       bw1 = bw-put-bits bw (get-w cl-codes sym) (byte-at cl-lens sym)
       bw2 = bw-put-bits bw1 extra-val (cl-extra-of sym)
     in
@@ -1979,14 +1982,14 @@ data LevelConfig
   | LevelConfig: Nat -> Nat -> Nat -> Nat -> LevelConfig
 
 -- | Validate and resolve a FlateCompression value to tuning parameters.
-resolve-level: FlateCompression -> Result FlateError LevelConfig
+resolve-level: Compression -> Result Error LevelConfig
 resolve-level level = case level of
-  FlateNoCompression -> Ok (LevelConfig 0 0 0 0)
-  FlateHuffmanOnly -> Ok (LevelConfig 1 0 0 0)
-  FlateBestSpeed -> Ok (LevelConfig 2 4 0 8)
-  FlateDefaultCompression -> Ok (LevelConfig 2 64 32 128)
-  FlateBestCompression -> Ok (LevelConfig 2 512 258 258)
-  FlateLevel n ->
+  NoCompression -> Ok (LevelConfig 0 0 0 0)
+  HuffmanOnly -> Ok (LevelConfig 1 0 0 0)
+  BestSpeed -> Ok (LevelConfig 2 4 0 8)
+  DefaultCompression -> Ok (LevelConfig 2 64 32 128)
+  BestCompression -> Ok (LevelConfig 2 512 258 258)
+  Level n ->
     if n == 1 then Ok (LevelConfig 2 4 0 8)
     else if n == 2 then Ok (LevelConfig 2 8 0 16)
     else if n == 3 then Ok (LevelConfig 2 16 0 32)
@@ -1996,7 +1999,7 @@ resolve-level level = case level of
     else if n == 7 then Ok (LevelConfig 2 128 64 128)
     else if n == 8 then Ok (LevelConfig 2 256 128 258)
     else if n == 9 then Ok (LevelConfig 2 512 258 258)
-    else Err FlateBadLevel
+    else Err BadLevel
 
 -- | 15-bit multiplicative 3-byte hash at position pos in the sliding window.
 hash3: Bytes -> Nat -> Nat
@@ -2016,7 +2019,7 @@ insert-hash win head prev pos = do
   let
     h = hash3 win pos
     old = get-w head h
-  set-w prev (nat-rem pos 32768) old
+  set-w prev (nat/rem pos 32768) old
   set-w head h (pos + 1)
   old
 
@@ -2065,7 +2068,7 @@ find-match ctx pos cand1 best-len best-dist steps = case ctx of
         in
         if nl >= nice-len || nl >= max-len then (nl, nd)
         else
-          let next-cand1 = get-w prev (nat-rem cand 32768) in
+          let next-cand1 = get-w prev (nat/rem cand 32768) in
           find-match ctx pos next-cand1 nl nd (steps + 1)
 
 -- | Compare bytes at cand + k and pos + k up to max-len.
@@ -2108,35 +2111,35 @@ zero-words buf i count =
     zero-words buf (i + 1) count
 
 -- | Compress an input buffer at the given compression level (no preset dictionary).
-flate-compress: FlateCompression -> Bytes -> Result FlateError Bytes
-flate-compress level input = flate-compress-dict level (bytes-new 0) input
+compress: Compression -> Bytes -> Result Error Bytes
+compress level input = compress-dict level (new 0) input
 
 -- | Compress an input buffer at the given level using a preset dictionary (last 32 KiB).
-flate-compress-dict: FlateCompression -> Bytes -> Bytes -> Result FlateError Bytes
-flate-compress-dict level dict input = flate-compress-dict-go level dict input
+compress-dict: Compression -> Bytes -> Bytes -> Result Error Bytes
+compress-dict level dict input = flate-compress-dict-go level dict input
 
 -- | Sequenced implementation of flate-compress-dict.
-flate-compress-dict-go: (seq: ResultSequencing FlateError) => FlateCompression -> Bytes -> Bytes -> Result FlateError Bytes
+flate-compress-dict-go: (seq: ResultSequencing Error) => Compression -> Bytes -> Bytes -> Result Error Bytes
 flate-compress-dict-go level dict input = do
   cfg <- resolve-level level
   let
-    bw0 = bw-init (max-nat (bytes-len input) 64) 0 0
+    bw0 = bw-init (max-nat (bytes/len input) 64) 0 0
     bw1 = compress-into bw0 cfg dict input True
   Ok (bw-finish bw1)
 
 -- | Compress one streaming chunk using a prior sliding window and carried-over
 -- 0..7 bit accumulator. Returns whole emitted bytes, new leftover bits, bit count,
 -- and the updated 32 KiB sliding window.
-flate-compress-chunk: FlateCompression -> Bytes -> Bytes -> U64 -> Nat -> Bool -> Result FlateError (Bytes, U64, Nat, Bytes)
-flate-compress-chunk level window chunk bitbuf nbits is-final =
+compress-chunk: Compression -> Bytes -> Bytes -> U64 -> Nat -> Bool -> Result Error (Bytes, U64, Nat, Bytes)
+compress-chunk level window chunk bitbuf nbits is-final =
   flate-compress-chunk-go level window chunk bitbuf nbits is-final
 
 -- | Sequenced implementation of flate-compress-chunk.
-flate-compress-chunk-go: (seq: ResultSequencing FlateError) => FlateCompression -> Bytes -> Bytes -> U64 -> Nat -> Bool -> Result FlateError (Bytes, U64, Nat, Bytes)
+flate-compress-chunk-go: (seq: ResultSequencing Error) => Compression -> Bytes -> Bytes -> U64 -> Nat -> Bool -> Result Error (Bytes, U64, Nat, Bytes)
 flate-compress-chunk-go level window chunk bitbuf nbits is-final = do
   cfg <- resolve-level level
   let
-    bw0 = bw-init (max-nat (bytes-len chunk) 64) bitbuf nbits
+    bw0 = bw-init (max-nat (bytes/len chunk) 64) bitbuf nbits
     bw1 = compress-into bw0 cfg window chunk is-final
     next-win = append-window window chunk
   if is-final then Ok (bw-finish bw1, 0, 0, next-win)
@@ -2146,11 +2149,11 @@ flate-compress-chunk-go level window chunk bitbuf nbits is-final = do
 
 -- | Emit an RFC 1951 sync flush (non-final empty stored block) aligning the bitstream
 -- to a byte boundary so all prior compressed bytes are immediately decodable.
-flate-sync-flush: U64 -> Nat -> (Bytes, U64, Nat)
-flate-sync-flush bitbuf nbits =
+sync-flush: U64 -> Nat -> (Bytes, U64, Nat)
+sync-flush bitbuf nbits =
   let
     bw0 = bw-init 16 bitbuf nbits
-    bw1 = emit-stored-block bw0 (bytes-new 0) 0 0 False
+    bw1 = emit-stored-block bw0 (new 0) 0 0 False
   in
   (bw-finish bw1, 0, 0)
 
@@ -2158,14 +2161,14 @@ flate-sync-flush bitbuf nbits =
 append-window: Bytes -> Bytes -> Bytes
 append-window window chunk =
   let
-    wlen = bytes-len window
-    clen = bytes-len chunk
+    wlen = bytes/len window
+    clen = bytes/len chunk
   in
   if clen >= window-size then slice-bytes chunk (clen - window-size) window-size
   else do
     let
       keep-w = min-nat wlen (window-size - clen)
-      out = bytes-new (keep-w + clen)
+      out = new (keep-w + clen)
     copy-range out window 0 (sub-sat wlen keep-w) keep-w
     copy-range out chunk keep-w 0 clen
     out
@@ -2173,7 +2176,7 @@ append-window window chunk =
 -- | Core compression dispatch into a BitWriter for stored, Huffman-only, or LZ77 modes.
 compress-into: BitWriter -> LevelConfig -> Bytes -> Bytes -> Bool -> BitWriter
 compress-into bw cfg dict input is-final =
-  let in-len = bytes-len input in
+  let in-len = bytes/len input in
   case cfg of
     LevelConfig mode max-chain lazy-len nice-len ->
       if mode == 0 then compress-stored-loop bw input 0 in-len is-final
@@ -2182,29 +2185,29 @@ compress-into bw cfg dict input is-final =
         else bw
       else if mode == 1 then
         let
-          tokens = bytes-new (block-max-tokens * 4)
-          lit-freq = bytes-new (286 * 4)
-          dist-freq = bytes-new (30 * 4)
+          tokens = new (block-max-tokens * 4)
+          lit-freq = new (286 * 4)
+          dist-freq = new (30 * 4)
           hctx = HuffOnlyCtx input in-len tokens lit-freq dist-freq is-final
         in
         compress-huff-only-loop bw hctx 0
       else do
         let
-          dlen = min-nat (bytes-len dict) window-size
+          dlen = min-nat (bytes/len dict) window-size
           win = (if dlen == 0 then input
             else do
-              let w = bytes-new (dlen + in-len)
-              copy-range w dict 0 (sub-sat (bytes-len dict) dlen) dlen
+              let w = new (dlen + in-len)
+              copy-range w dict 0 (sub-sat (bytes/len dict) dlen) dlen
               copy-range w input dlen 0 in-len
               w)
           win-len = dlen + in-len
-          head = bytes-new (32768 * 4)
-          prev = bytes-new (32768 * 4)
+          head = new (32768 * 4)
+          prev = new (32768 * 4)
         seed-dict-hash win head prev 0 dlen
         let
-          tokens = bytes-new (block-max-tokens * 4)
-          lit-freq = bytes-new (286 * 4)
-          dist-freq = bytes-new (30 * 4)
+          tokens = new (block-max-tokens * 4)
+          lit-freq = new (286 * 4)
+          dist-freq = new (30 * 4)
           ctx = LzCtx win head prev max-chain lazy-len nice-len win-len tokens lit-freq dist-freq is-final
         compress-lz77-loop bw ctx dlen dlen 0
 

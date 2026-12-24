@@ -1,4 +1,8 @@
 
+import text/lex as lex
+import data/list as list
+import data/bool as bool
+import data/string as string
 import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/type/syntax (KFun, KProp, KRow, KType, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQual, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, add-error, cell, index-measure-name, index-of-type, integer-carrier, map-uquals, store-error-count, type-all-ids, type-free-bound, type-text, value-kind, wide-carrier)
@@ -11,11 +15,11 @@ import cinch/total
 import cinch/body-contract
 import cinch/guarded
 import cinch/proof (Proposition, disproved)
-import data/nat (nat-to-int)
+import data/nat (to-int)
 import text/show (int-to-string, nat-to-string)
-import text/scan (string-starts-with, string-join, string-drop)
-import data/bytes (bytes-len, bytes-get)
-import data/string (string-slice, string-from-u64)
+import text/scan (string-starts-with, join, string-drop)
+import data/bytes (len, get)
+import data/string (slice, from-u64)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CEArgument, CEArgumentsEnd, CEInstance, CENeeded, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-effects, core-type, recursive-functions)
 import cinch/core/ops (ProofScope, abstract-term, call-operand-writes, core-mutable-writes, map-term-types, memo-demand-type, normalize-pattern-types, normalize-term-types, normalized-fallthrough-writes, scope-region-closed, stable-index-source, term-aborts-uninhabited)
 import cinch/core/obligations (erasable-value-argument, volatile-borrow-index)
@@ -29,10 +33,10 @@ import cinch/typing/context (task-free, task-pattern-ids)
 import cinch/dictionary (defer-method-search, resolve-inventory-term)
 import cinch/nominal (global-data-core-cons, global-data-core-list, global-data-core-nil, global-data-core-result)
 import cinch/document
-import text/lex (span-line, span-col)
+import text/lex (span-col)
 import text/lex/token (Span)
 import algebra/semigroup
-import data/array
+import data/array as array
 import cinch/elaboration (CheckedBinding, ConstructorFamilies)
 import cinch/elaboration (MkBodyContext)
 import cinch/elaboration (MkErasedBinding)
@@ -69,7 +73,7 @@ codata-proj-field-name body = case body of
 -- Extended pure/codata reification used ONLY for Bisim proof arguments and
 -- Bisim-bearing dependent calls, never for ordinary `let` bindings or arithmetic Core.
 #[diverges]
-reify-bisim-argument: Span -> List CheckedBinding -> CoreTerm -> Store -> (UType, Store)
+reify-bisim-argument: Span -> list/List CheckedBinding -> CoreTerm -> Store -> (UType, Store)
 reify-bisim-argument sp env term st = case term of
   CPrimitive source ty op (CArgument a input (CArgumentsEnd end)) | op == "thunk-force" ->
     let it = normalize st (core-type input) in
@@ -108,7 +112,7 @@ reify-bisim-argument sp env term st = case term of
   other -> reify-argument sp env term st
 
 #[diverges]
-reify-pure-apply: Span -> List CheckedBinding -> UType -> CoreTerm -> CoreTerm -> Store -> (UType, Store)
+reify-pure-apply: Span -> list/List CheckedBinding -> UType -> CoreTerm -> CoreTerm -> Store -> (UType, Store)
 reify-pure-apply sp env res-ty fun arg st =
   if is-pure-core-app (normalize st (core-type fun)) then
     let before = store-error-count st in
@@ -144,12 +148,12 @@ utype-contains-bisim ty = case ty of
   other -> False
 
 check-discard: Span -> Bool -> UType -> Store -> Store
-check-discard sp discarded ty st = if not discarded then st else case normalize st ty of
+check-discard sp discarded ty st = if bool/not discarded then st else case normalize st ty of
   UApp (UApp (UCon name kind) error) value | (name == global-data-core-result) || name == "m.data$2fcore.Result" ->
     add-error sp "discarding a `Result`-typed expression without `ignore`: check the outcome or discard it on purpose (`ignore e`; the return-value discipline of JPL rule 7)" st
   other -> st
 
-let-binding: Span -> List CheckedBinding -> String -> Scheme -> Nat -> Nat -> CoreTerm -> Store -> (CheckedBinding, Store)
+let-binding: Span -> list/List CheckedBinding -> String -> Scheme -> Nat -> Nat -> CoreTerm -> Store -> (CheckedBinding, Store)
 let-binding sp env name sc id level value before =
   let is-subborrow = (case value of
     CPrimitive _ _ op _ | elem op ["val-place-subborrow", "val-fixed-ref", "val-fixed-mut"] -> True
@@ -160,10 +164,10 @@ let-binding sp env name sc id level value before =
   else index-let-binding sp env name sc id level value st
 -- Reopening an already checked let around a dependent application must
 -- preserve the same index definition that Core reconstructs from its RHS.
-index-let-binding: Span -> List CheckedBinding -> String -> Scheme -> Nat -> Nat -> CoreTerm -> Store -> (CheckedBinding, Store)
+index-let-binding: Span -> list/List CheckedBinding -> String -> Scheme -> Nat -> Nat -> CoreTerm -> Store -> (CheckedBinding, Store)
 index-let-binding sp env name sc id level value st =
   if (case refinement-view (normalize st (scheme-body sc)) of URefine binder display carrier predicate -> True; other -> False)
-    || not (stable-index-source value) then (MkLocalBinding name sc id level, st)
+    || bool/not (stable-index-source value) then (MkLocalBinding name sc id level, st)
   else (case scheme-params sc of
     [] -> (case scheme-requirements sc of
       [] -> (case value of
@@ -177,25 +181,25 @@ index-let-binding sp env name sc id level value st =
             -- result (for example a byte length). It is not a definition at the
             -- refined carrier. Keep the actual local and its checked RHS fact,
             -- just as Core's scope-definitions does for a mismatched index kind.
-            [] -> if not (volatile-borrow-index (normalize checked index)) && typed-index-admissible index && kind-equal (type-kind (normalize checked index)) (value-kind (normalize checked (scheme-body sc))) then
+            [] -> if bool/not (volatile-borrow-index (normalize checked index)) && typed-index-admissible index && kind-equal (type-kind (normalize checked index)) (value-kind (normalize checked (scheme-body sc))) then
               (MkValueBinding name sc id level index, checked)
               else (MkLocalBinding name sc id level, st)
             other -> (MkLocalBinding name sc id level, st))
       other -> (MkLocalBinding name sc id level, st))
     other -> (MkLocalBinding name sc id level, st))
 
-prepend-nats: List Nat -> List Nat -> List Nat
+prepend-nats: list/List Nat -> list/List Nat -> list/List Nat
 prepend-nats xs acc = case xs of
   [] -> acc
   x : rest -> prepend-nats rest (x : acc)
-env-metas: List CheckedBinding -> Store -> List Nat
+env-metas: list/List CheckedBinding -> Store -> list/List Nat
 env-metas env st = env-metas-acc env st []
-env-metas-acc: List CheckedBinding -> Store -> List Nat -> List Nat
+env-metas-acc: list/List CheckedBinding -> Store -> list/List Nat -> list/List Nat
 env-metas-acc env st acc = case env of
   [] -> acc
   (MkBodyContext _ _ _ _) : _ -> acc
   b : rest -> env-metas-acc rest st (prepend-nats (scheme-metas st (checked-scheme b)) acc)
-proof-env-after-writes: List CheckedBinding -> List (Span, Option UType) -> Store -> List CheckedBinding
+proof-env-after-writes: list/List CheckedBinding -> list/List (Span, Option UType) -> Store -> list/List CheckedBinding
 proof-env-after-writes env writes st = case writes of
   [] -> env
   other -> if proof-env-invalidatable env then invalidate-proof-bindings (proof-context env st) env writes st else env
@@ -203,7 +207,7 @@ is-ref-set-term: CoreTerm -> Bool
 is-ref-set-term term = case term of
   CPrimitive _ _ op _ -> op == "ref-set"
   other -> False
-proof-env-after-term: List CheckedBinding -> CoreTerm -> Store -> List CheckedBinding
+proof-env-after-term: list/List CheckedBinding -> CoreTerm -> Store -> list/List CheckedBinding
 proof-env-after-term env term st =
   if proof-env-invalidatable env || is-ref-set-term term then
     let normalized = normalize-term-types st term
@@ -212,22 +216,22 @@ proof-env-after-term env term st =
       Some post -> (MkProofBinding zero None post) : after
       None -> after)
   else env
-proof-abort-narrowing: Span -> List CoreEffect -> List CheckedBinding -> CoreTerm -> Store -> List CheckedBinding
+proof-abort-narrowing: Span -> list/List CoreEffect -> list/List CheckedBinding -> CoreTerm -> Store -> list/List CheckedBinding
 proof-abort-narrowing origin effects env value st = case value of
   CIf s ty cond yes no ->
     let y-ab = term-aborts-uninhabited effects yes
         n-ab = term-aborts-uninhabited effects no
     in if y-ab /= n-ab then proof-branch origin env cond n-ab st else env
   other -> env
-prepend-proof-facts: Span -> List Proposition -> List CheckedBinding -> List CheckedBinding
+prepend-proof-facts: Span -> list/List Proposition -> list/List CheckedBinding -> list/List CheckedBinding
 prepend-proof-facts origin facts env = case facts of
   [] -> env
   first : rest -> (MkProofBinding origin None first) : (prepend-proof-facts origin rest env)
-case-proof-value: Nat -> List (Nat, UType) -> Option UType
+case-proof-value: Nat -> list/List (Nat, UType) -> Option UType
 case-proof-value id values = case values of
   [] -> None
   (key, value) : rest -> if key == id then Some value else case-proof-value id rest
-proof-case-alias: List CheckedBinding -> CoreTerm -> CorePattern -> Store -> List CheckedBinding
+proof-case-alias: list/List CheckedBinding -> CoreTerm -> CorePattern -> Store -> list/List CheckedBinding
 proof-case-alias env term pattern st = case term of
   CLocal sp ty id display [] ->
     let scope = scope-case-pattern (proof-context env st) (proof-facts env) term pattern in
@@ -238,20 +242,20 @@ proof-case-alias env term pattern st = case term of
         (MkValueBinding name sc key level value) : env
       other -> env
   other -> env
-proof-case-env: Span -> List CheckedBinding -> CoreTerm -> CorePattern -> Bool -> Store -> List CheckedBinding
+proof-case-env: Span -> list/List CheckedBinding -> CoreTerm -> CorePattern -> Bool -> Store -> list/List CheckedBinding
 proof-case-env origin env value pattern positive st =
   let is-local = case value of CLocal _ _ _ _ [] -> True; other -> False in
-  if not (positive && is-local) && not (case-pattern-may-prove pattern positive) then
+  if bool/not (positive && is-local) && bool/not (case-pattern-may-prove pattern positive) then
     proof-env-after-term env value st
   else
     let term = normalize-term-types st value
         checked-pattern = normalize-pattern-types st pattern
         bound = if positive then proof-case-alias env term checked-pattern st else env
-    in if not (case-pattern-may-prove pattern positive) then proof-env-after-term bound value st
+    in if bool/not (case-pattern-may-prove pattern positive) then proof-env-after-term bound value st
     else let facts = scoped-core-case-facts (proof-context env st) (proof-facts env) term checked-pattern positive in
       let introduced = prepend-proof-facts origin facts bound in
       if proof-env-invalidatable introduced then live-proof-env-after-writes introduced (core-mutable-writes term) st else introduced
-proof-case-rest-env: Span -> List CheckedBinding -> CoreTerm -> CorePattern -> CoreTerm -> Store -> List CheckedBinding
+proof-case-rest-env: Span -> list/List CheckedBinding -> CoreTerm -> CorePattern -> CoreTerm -> Store -> list/List CheckedBinding
 proof-case-rest-env origin env value pattern body st =
   let candidate = (case body of CGuard sp ty guard rhs -> True; other -> case-pattern-may-prove pattern False) in
   let facts = (if candidate then
@@ -261,7 +265,7 @@ proof-case-rest-env origin env value pattern body st =
   let introduced = prepend-proof-facts origin facts env in
   if proof-env-invalidatable introduced then live-proof-env-after-writes introduced (normalized-fallthrough-writes (normalize st) body) st
   else introduced
-proof-let-env: List CheckedBinding -> CheckedBinding -> Nat -> Scheme -> CoreTerm -> Store -> List CheckedBinding
+proof-let-env: list/List CheckedBinding -> CheckedBinding -> Nat -> Scheme -> CoreTerm -> Store -> list/List CheckedBinding
 proof-let-env env binding id sc value st =
   let extended = binding : env in
   case scheme-params sc of
@@ -291,11 +295,11 @@ proof-let-env env binding id sc value st =
       other -> proof-env-after-term extended value st)
     other -> proof-env-after-term extended value st
 stale-evidence-message: Span -> Span -> String
-stale-evidence-message origin write = string-concat-all
+stale-evidence-message origin write = concat-all
   ["stale evidence: evidence derived at ", proof-position origin, " is invalidated by the write at ", proof-position write]
 proof-position: Span -> String
-proof-position sp = string-concat-all [string-from-u64 (span-line sp), ":", string-from-u64 (span-col sp)]
-stale-proof-notes: ProofScope -> List CheckedBinding -> Store -> List (Span, Span, Proposition)
+proof-position sp = concat-all [from-u64 (lex/span-line sp), ":", from-u64 (span-col sp)]
+stale-proof-notes: ProofScope -> list/List CheckedBinding -> Store -> list/List (Span, Span, Proposition)
 stale-proof-notes gamma env st = case env of
   (MkBodyContext context names index cache) : rest -> []
   [] -> []
@@ -305,7 +309,7 @@ stale-proof-notes gamma env st = case env of
       Some [claim] -> (origin, write, claim) : (stale-proof-notes gamma rest st)
       other -> stale-proof-notes gamma rest st)
   other : rest -> stale-proof-notes gamma rest st
-stale-proof-message: List CheckedBinding -> Store -> (List Proposition -> Bool) -> Option String
+stale-proof-message: list/List CheckedBinding -> Store -> (list/List Proposition -> Bool) -> Option String
 stale-proof-message env st proves =
   let gamma = proof-context env st
       live = proof-facts env
@@ -313,12 +317,12 @@ stale-proof-message env st proves =
   in case stale-proof-with live proves notes of
     Some msg -> Some msg
     None -> stale-proof-with (facts-after-writes gamma live [(zero, (None: Option UType))]) proves notes
-stale-proof-with: List Proposition -> (List Proposition -> Bool) -> List (Span, Span, Proposition) -> Option String
+stale-proof-with: list/List Proposition -> (list/List Proposition -> Bool) -> list/List (Span, Span, Proposition) -> Option String
 stale-proof-with live proves notes = case notes of
   [] -> None
   (origin, write, claim) : rest -> if proves (claim : live) then Some (stale-evidence-message origin write)
     else stale-proof-with (claim : live) proves rest
-decision-syntax-head: List CheckedBinding -> Expr -> Bool
+decision-syntax-head: list/List CheckedBinding -> Expr -> Bool
 decision-syntax-head env expression = case expression of
   -- A syntax binding is named by its own symbol, so only `b.decide` can
   -- find one; other heads skip the environment scan.
@@ -330,7 +334,7 @@ decision-syntax-head env expression = case expression of
 -- Leave already reifiable subjects alone so their witnesses retain the
 -- original index. No value moves ahead of a short-circuiting test.
 #[diverges]
-emit-sing-eq-bool: Span -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> UType -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+emit-sing-eq-bool: Span -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 emit-sing-eq-bool sp kinds families env raw-carrier x1 x2 st =
   let carrier = normalize st raw-carrier
       bool-ty = primitive-type "Bool"
@@ -349,7 +353,7 @@ emit-sing-eq-bool sp kinds families env raw-carrier x1 x2 st =
       None -> term-error sp ("sing-eq does not support carrier `" <> type-text carrier <> "`") st
 
 #[diverges]
-emit-sing-eq-tuple: Span -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> UType -> UType -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+emit-sing-eq-tuple: Span -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> UType -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 emit-sing-eq-tuple sp kinds families env carrier fields x1 x2 st =
   case fresh-tuple-pat-vars sp fields "a" st of
     (p1, vs1, s1) -> case fresh-tuple-pat-vars sp fields "b" s1 of
@@ -358,7 +362,7 @@ emit-sing-eq-tuple sp kinds families env carrier fields x1 x2 st =
           let inner-case = CCase sp (primitive-type "Bool") x2 (CAlternative sp (CPTuple sp carrier p2) eq-body (CAlternativesEnd sp)) in
           (CCase sp (primitive-type "Bool") x1 (CAlternative sp (CPTuple sp carrier p1) inner-case (CAlternativesEnd sp)), s3)
 
-fresh-tuple-pat-vars: Span -> UType -> String -> Store -> (CorePattern, List (Nat, String, UType), Store)
+fresh-tuple-pat-vars: Span -> UType -> String -> Store -> (CorePattern, list/List (Nat, String, UType), Store)
 fresh-tuple-pat-vars sp fields prefix st = case fields of
   UEnd -> (CPDone sp, [], st)
   UArg ty rest -> case fresh-id st of
@@ -369,7 +373,7 @@ fresh-tuple-pat-vars sp fields prefix st = case fields of
   other -> (CPDone sp, [], st)
 
 #[diverges]
-emit-sing-eq-pair-list: Span -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (Nat, String, UType) -> List (Nat, String, UType) -> Store -> (CoreTerm, Store)
+emit-sing-eq-pair-list: Span -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (Nat, String, UType) -> list/List (Nat, String, UType) -> Store -> (CoreTerm, Store)
 emit-sing-eq-pair-list sp kinds families env vs1 vs2 st =
   let bool-ty = primitive-type "Bool" in
   case (vs1, vs2) of
@@ -383,7 +387,7 @@ emit-sing-eq-pair-list sp kinds families env vs1 vs2 st =
     other -> (CUse sp bool-ty (GlobalSymbol "False") "constructor" [], st)
 
 #[diverges]
-emit-sing-eq-list: Span -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> UType -> UType -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+emit-sing-eq-list: Span -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> UType -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 emit-sing-eq-list sp kinds families env list-ty elem-ty x1 x2 st =
   let bool-ty = primitive-type "Bool" in
   let nil-sym = case lookup-binding global-data-core-nil env of Some _ -> global-data-core-nil; None -> "m.data/core.Nil" in
@@ -416,7 +420,7 @@ emit-sing-eq-list sp kinds families env list-ty elem-ty x1 x2 st =
                       in (CRecursiveFunctions sp bool-ty (CRecursiveBinding go-id "$sing_eq_list" go-lam CRecursiveBindingsEnd) call-top, s8)
 
 #[diverges]
-emit-sing-eq-adt: Span -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> UType -> List String -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+emit-sing-eq-adt: Span -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> list/List String -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 emit-sing-eq-adt sp kinds families env carrier ctors x1 x2 st =
   case fresh-id st of
     (y-id, s1) ->
@@ -427,7 +431,7 @@ emit-sing-eq-adt sp kinds families env carrier ctors x1 x2 st =
           (CLet sp (primitive-type "Bool") y-id "$sing_eq_y" (mono carrier) x2 body, s2)
 
 #[diverges]
-emit-sing-eq-adt-alts: Span -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> UType -> List String -> CoreTerm -> Store -> (CoreTerm, Store)
+emit-sing-eq-adt-alts: Span -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> list/List String -> CoreTerm -> Store -> (CoreTerm, Store)
 emit-sing-eq-adt-alts sp kinds families env carrier ctors y-ref st = case ctors of
   [] -> (CAlternativesEnd sp, st)
   cname : rest -> case lookup-binding cname env of
@@ -435,7 +439,7 @@ emit-sing-eq-adt-alts sp kinds families env carrier ctors y-ref st = case ctors 
     Some b -> case open-scheme False (checked-scheme b) st of
       (ctor-ty, pairs, s1) ->
         let s2 = unify sp (result-type ctor-ty) carrier s1
-            actuals = map (normalize s2) (pair-types pairs)
+            actuals = list/map (normalize s2) (pair-types pairs)
             norm-ctor = normalize s2 ctor-ty
             ftypes = domains norm-ctor
         in case fresh-ctor-pat-vars sp ftypes "a" s2 of
@@ -449,7 +453,7 @@ emit-sing-eq-adt-alts sp kinds families env carrier ctors y-ref st = case ctors 
                 in case emit-sing-eq-adt-alts sp kinds families env carrier rest y-ref s5 of
                   (more, s6) -> (CAlternative sp p1 inner more, s6)
 
-fresh-ctor-pat-vars: Span -> List UType -> String -> Store -> (CorePattern, List (Nat, String, UType), Store)
+fresh-ctor-pat-vars: Span -> list/List UType -> String -> Store -> (CorePattern, list/List (Nat, String, UType), Store)
 fresh-ctor-pat-vars sp tys prefix st = case tys of
   [] -> (CPDone sp, [], st)
   ty : rest -> case fresh-id st of
@@ -463,7 +467,7 @@ check-contextual-literal sp expected text st =
   let carrier = normalize st expected in
   if number-literal-carrier carrier || (case carrier of UMeta id KType -> True; other -> False) then
     checked-literal sp expected text st
-  else term-error sp (string-concat "type mismatch: integer literal cannot have type " (literal-carrier-name carrier)) st
+  else term-error sp (string/concat "type mismatch: integer literal cannot have type " (literal-carrier-name carrier)) st
 check-contextual-float-literal: Span -> UType -> String -> Store -> (CoreTerm, Store)
 check-contextual-float-literal sp expected raw st =
   let carrier = normalize st expected in
@@ -473,7 +477,7 @@ check-contextual-float-literal sp expected raw st =
 literal-carrier-name: UType -> String
 literal-carrier-name carrier = let rendered = law-domain-text carrier in case root-name carrier of
   Some symbol -> let name = diagnostic-member-name symbol in
-    if name == rendered then name else string-concat-all [name, " (", rendered, ")"]
+    if name == rendered then name else concat-all [name, " (", rendered, ")"]
   None -> rendered
 -- An expected tuple metavariable gets a structural skeleton before its
 -- fields are checked. Literal carriers remain open for the surrounding
@@ -485,13 +489,13 @@ fresh-tuple-elements sp fields st = case fields of
     (ty, opened) -> (case fresh-tuple-elements sp rest opened of
       (more, checked) -> (UArg ty more, checked)))
   other -> (UError, add-error sp "invalid tuple literal element spine" st)
-application-spine: Expr -> List Expr -> (Expr, List Expr)
+application-spine: Expr -> list/List Expr -> (Expr, list/List Expr)
 application-spine expr args = case expr of
   EApp sp function argument -> application-spine function (argument : args)
   other -> (expr, args)
-hint-application-result: Span -> UType -> List Expr -> UType -> Store -> Store
+hint-application-result: Span -> UType -> list/List Expr -> UType -> Store -> Store
 hint-application-result sp ty args expected st = hint-independent-result [] sp ty args expected st
-result-mentions-binder: List Nat -> UType -> Bool
+result-mentions-binder: list/List Nat -> UType -> Bool
 result-mentions-binder binders ty = case binders of [] -> False; id : rest -> contains-meta id (type-free-bound ty) || result-mentions-binder rest ty
 -- Argument types determine the region identities on a partially applied
 -- callback. Its open row can absorb other labels, so matching the labels
@@ -511,7 +515,7 @@ hint-floating-result expected actual =
     case actual of URequire predicates result -> hint-floating-result expected result; other -> actual
   else actual
 #[diverges]
-hint-independent-result: List Nat -> Span -> UType -> List Expr -> UType -> Store -> Store
+hint-independent-result: list/List Nat -> Span -> UType -> list/List Expr -> UType -> Store -> Store
 hint-independent-result binders sp ty args expected st = case args of
   [] -> let wanted = normalize st expected in
     let actual = hint-floating-result wanted (normalize st ty) in
@@ -537,10 +541,10 @@ hint-independent-result binders sp ty args expected st = case args of
 obligation-text: UType -> String
 obligation-text ty = case ty of
   UCompare relation left right -> if relation == "Eq" then
-    string-concat-all ["Eq ", obligation-text left, " ", obligation-text right]
-    else string-concat-all [obligation-text left, " ", relation, " ", obligation-text right]
-  UPropAnd left right -> string-concat-all ["(", obligation-text left, " && ", obligation-text right, ")"]
-  UPropOr left right -> string-concat-all ["(", obligation-text left, " || ", obligation-text right, ")"]
+    concat-all ["Eq ", obligation-text left, " ", obligation-text right]
+    else concat-all [obligation-text left, " ", relation, " ", obligation-text right]
+  UPropAnd left right -> concat-all ["(", obligation-text left, " && ", obligation-text right, ")"]
+  UPropOr left right -> concat-all ["(", obligation-text left, " || ", obligation-text right, ")"]
   UIndex carrier (IInteger value) -> int-to-string value
   UPropNonZero body -> "NonZero " <> obligation-text body
   UPropNonZeroPending body -> "NonZero " <> obligation-text body
@@ -553,16 +557,16 @@ obligation-text ty = case ty of
   UPropNonNegative body -> "NonNegative " <> obligation-text body
   UIndexForget value -> obligation-text value
   UIndexPromote value -> obligation-text value
-  UIndexStringLength value -> string-concat-all ["(data/string.string-length ", obligation-text value, ")"]
-  UIndexByteLength value -> string-concat-all ["(data/bytes.bytes-len ", obligation-text value, ")"]
-  UIndexMeasure measure value -> string-concat-all ["(", index-measure-name measure, " ", obligation-text value, ")"]
-  UIndexMath op left right -> string-concat-all ["(", obligation-text left, " ", op, " ", obligation-text right, ")"]
+  UIndexStringLength value -> concat-all ["(data/string.length ", obligation-text value, ")"]
+  UIndexByteLength value -> concat-all ["(data/bytes.len ", obligation-text value, ")"]
+  UIndexMeasure measure value -> concat-all ["(", index-measure-name measure, " ", obligation-text value, ")"]
+  UIndexMath op left right -> concat-all ["(", obligation-text left, " ", op, " ", obligation-text right, ")"]
   other -> display-type-text ty
 missing-obligation: String -> UType -> String
 missing-obligation message predicate = let shown = obligation-text predicate in
-  string-concat-all [message, " because the obligation `", shown, "` needs `Dec` evidence or a branch fact at this use (discharge it in the `Dec`/`decide` world: `case decide (", shown,
+  concat-all [message, " because the obligation `", shown, "` needs `Dec` evidence or a branch fact at this use (discharge it in the `Dec`/`decide` world: `case decide (", shown,
     ") of Yes w -> ...`, under a branch condition that implies it (`if ... then`, a guard, or the left operand of `&&`), or pass an argument whose refinement implies it): no evidence for `", shown, "` is in scope here"]
-wrong-named-evidence: List CheckedBinding -> List CheckedBinding -> UType -> Store -> Option String
+wrong-named-evidence: list/List CheckedBinding -> list/List CheckedBinding -> UType -> Store -> Option String
 wrong-named-evidence remaining env wanted st = case remaining of
   (MkBodyContext context names index cache) : rest -> None
   [] -> None
@@ -570,8 +574,8 @@ wrong-named-evidence remaining env wanted st = case remaining of
     (case lookup-binding name env of
       Some (MkErasedBinding visible actual owner origin None) ->
         let stated = normalize st actual in
-        if owner == id && not (same-type (without-index-levels stated) (without-index-levels wanted)) then
-          Some (string-concat-all ["`", visible, "` is evidence of `", obligation-text stated, "`, not of `", obligation-text wanted, "`"])
+        if owner == id && bool/not (same-type (without-index-levels stated) (without-index-levels wanted)) then
+          Some (concat-all ["`", visible, "` is evidence of `", obligation-text stated, "`, not of `", obligation-text wanted, "`"])
         else wrong-named-evidence rest env wanted st
       other -> wrong-named-evidence rest env wanted st)
   other : rest -> wrong-named-evidence rest env wanted st
@@ -633,7 +637,7 @@ relocate-local-index binding new-level ty = case ty of
   other -> ty
 let-result-escapes: CoreTerm -> Bool
 let-result-escapes term = let-chain-mentions (type-all-ids (core-type term)) term
-let-chain-mentions: List Nat -> CoreTerm -> Bool
+let-chain-mentions: list/List Nat -> CoreTerm -> Bool
 let-chain-mentions ids term = case term of
   CLet sp ty id name sc rhs body -> contains-meta id ids || let-chain-mentions ids body
   other -> False
@@ -671,11 +675,11 @@ evidence-has-needed ev = case ev of
   CEArgument _ first rest -> evidence-has-needed first || evidence-has-needed rest
   other -> False
 
-evidences-have-needed: List CoreEvidence -> Bool
+evidences-have-needed: list/List CoreEvidence -> Bool
 evidences-have-needed evs = any (\ev -> evidence-has-needed ev) evs
 
 #[diverges]
-terms-have-needed: List CoreTerm -> Bool
+terms-have-needed: list/List CoreTerm -> Bool
 terms-have-needed ts = case ts of
   [] -> False
   t : rest -> term-has-needed t || terms-have-needed rest
@@ -721,8 +725,8 @@ term-has-needed term = case term of
   other -> False
 
 -- | Generalize only a pure syntactic value, preserving all variables of a single evaluated mutable allocation.
-strict-value-scheme: Bool -> Nat -> List CheckedBinding -> CoreTerm -> Store -> (Scheme, List (Nat, UType))
-strict-value-scheme eligible level env value st = if (eligible || (case value of CQualIntro _ _ _ _ -> True; _ -> False)) && strict-value-pure value st && not (term-has-needed value) then
+strict-value-scheme: Bool -> Nat -> list/List CheckedBinding -> CoreTerm -> Store -> (Scheme, list/List (Nat, UType))
+strict-value-scheme eligible level env value st = if (eligible || (case value of CQualIntro _ _ _ _ -> True; _ -> False)) && strict-value-pure value st && bool/not (term-has-needed value) then
   generalize-with level (\u -> env-metas env st) (core-type value) st
   else (mono (normalize st (core-type value)), [])
 -- An evaluated RHS is monomorphic. Its unsolved dictionaries can depend
@@ -741,17 +745,17 @@ erased-argument-domain arrow = case arrow of
 -- function, argument, call; no computation becomes a type equation.
 applied-core: Span -> UType -> UType -> CoreTerm -> CoreTerm -> CoreTerm
 applied-core sp result row fun arg = case row of URow UEnd -> CApply sp result fun arg; other -> CApplyEff sp result row fun arg
-contains-meta: Nat -> List Nat -> Bool
+contains-meta: Nat -> list/List Nat -> Bool
 contains-meta id ids = elem id ids
 memo-demand-term: Span -> UType -> CoreTerm -> CoreTerm
 memo-demand-term sp cell value =
   CPrimitive sp (memo-demand-type cell) "memo-demand" (CArgument sp value (CArgumentsEnd sp))
 #[diverges]
-bind-group-values: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Pat -> Nat -> Bool -> CoreTerm -> Store -> (List CheckedBinding, List LocalStep, Store)
+bind-group-values: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Pat -> Nat -> Bool -> CoreTerm -> Store -> (list/List CheckedBinding, list/List LocalStep, Store)
 bind-group-values classes kinds families env locals sp pattern level eligible value st =
   if let-result-escapes value then (case value of
     CLet s ty id display sc rhs inner ->
-      let hidden = string-concat "#group-witness:" (int-to-string (nat-to-int id))
+      let hidden = string/concat "#group-witness:" (int-to-string (to-int id))
           binding = MkLocalBinding hidden sc id level
           bound = proof-let-env env binding id sc rhs st
           relocated = map-term-types (relocate-local-index id level) (normalize-term-types st inner)
@@ -773,14 +777,14 @@ tuple-value-patterns patterns fields = case (patterns, fields) of
     other -> False) && tuple-value-patterns rest more
   other -> False
 #[diverges]
-bind-tuple-values: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Nat -> Pat -> CoreTerm -> Store -> (List CheckedBinding, List LocalStep, Store)
+bind-tuple-values: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Nat -> Pat -> CoreTerm -> Store -> (list/List CheckedBinding, list/List LocalStep, Store)
 bind-tuple-values classes kinds families env locals level patterns fields st = case (patterns, fields) of
   (PArg sp p rest, CArgument site value more) -> case bind-group-values classes kinds families env locals sp p level True value st of
     (bound, steps, ready) -> case bind-tuple-values classes kinds families bound locals level rest more ready of
       (finished, others, done) -> (finished, steps <> others, done)
   other -> (env, [], st)
 -- | Apply the same value restriction to strict local groups and ordinary let syntax.
-bind-group-value: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Pat -> Nat -> Bool -> CoreTerm -> Store -> (List CheckedBinding, LocalStep, Store)
+bind-group-value: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Pat -> Nat -> Bool -> CoreTerm -> Store -> (list/List CheckedBinding, LocalStep, Store)
 bind-group-value classes kinds families env locals sp pattern level eligible value st = case pattern of
   PVar at name -> let (scheme, pairs) = strict-value-scheme eligible level env value st in
     (case fresh-id (restore-level level st) of
@@ -798,72 +802,72 @@ bind-local-term sp expected id name scheme value body =
     let row = core-effects body in
     CErasedApply sp expected row (CLambda sp (UProofFun ty row expected) (CPProof sp ty id name) body) value
   else CLet sp expected id name scheme value body
-local-step-terms: List LocalStep -> CoreTerm -> CoreTerm
+local-step-terms: list/List LocalStep -> CoreTerm -> CoreTerm
 local-step-terms steps result = case steps of
   [] -> result
   first : rest -> let inside = local-step-terms rest result in
     (case first of
       StrictValueStep sp id name scheme value -> bind-local-term sp (core-type inside) id name scheme value inside
       StrictPatternStep sp pattern value -> CCase sp (core-type inside) value (CAlternative sp pattern inside (CAlternativesEnd sp)))
-memo-allocation-terms: List MemoLocal -> CoreTerm -> CoreTerm
+memo-allocation-terms: list/List MemoLocal -> CoreTerm -> CoreTerm
 memo-allocation-terms cells result = case cells of
   [] -> result
   (MemoLocal sp name id region row carrier syntax) : rest ->
     let cell = lazy-type row region carrier
         inside = memo-allocation-terms rest result
     in CLet sp (core-type inside) id name (mono cell) (CPrimitive sp cell "memo-alloc" (CArgumentsEnd sp)) inside
-step-ids: LocalStep -> List Nat
+step-ids: LocalStep -> list/List Nat
 step-ids step = case step of StrictValueStep sp id name scheme value -> [id]; StrictPatternStep sp pattern value -> task-pattern-ids pattern
-strict-ids: List LocalStep -> List Nat
+strict-ids: list/List LocalStep -> list/List Nat
 strict-ids steps = concat-map step-ids steps
-captures-strict: List Nat -> List (Nat, UType) -> Bool
+captures-strict: list/List Nat -> list/List (Nat, UType) -> Bool
 captures-strict unbound free = case free of
   [] -> False
   (id, ty) : rest -> elem id unbound || captures-strict unbound rest
-ready-memos: List Nat -> List (Nat, LocalStep) -> (List LocalStep, List (Nat, LocalStep))
+ready-memos: list/List Nat -> list/List (Nat, LocalStep) -> (list/List LocalStep, list/List (Nat, LocalStep))
 ready-memos unbound pending = case pending of
   [] -> ([], [])
   (id, step) : rest -> case ready-memos unbound rest of
     (ready, waiting) -> if captures-strict unbound (task-free [] (step-value step)) then
       (ready, (id, step) : waiting) else (step : ready, waiting)
-memo-links: List (Nat, LocalStep) -> List (Nat, List Nat)
+memo-links: list/List (Nat, LocalStep) -> list/List (Nat, list/List Nat)
 memo-links pending = case pending of [] -> []; (id, step) : rest -> (id, [id]) : (memo-links rest)
-linked-memos: Nat -> List (Nat, List Nat) -> List Nat
+linked-memos: Nat -> list/List (Nat, list/List Nat) -> list/List Nat
 linked-memos id links = case links of [] -> []; (key, refs) : rest -> if id == key then refs else linked-memos id rest
-referenced-memos: List (Nat, UType) -> List (Nat, List Nat) -> List Nat
+referenced-memos: list/List (Nat, UType) -> list/List (Nat, list/List Nat) -> list/List Nat
 referenced-memos free links = case free of
   [] -> []
   (id, ty) : rest -> linked-memos id links <> referenced-memos rest links
-bind-memo-links: List Nat -> List Nat -> List (Nat, List Nat) -> List (Nat, List Nat)
+bind-memo-links: list/List Nat -> list/List Nat -> list/List (Nat, list/List Nat) -> list/List (Nat, list/List Nat)
 bind-memo-links ids refs links = case ids of [] -> links; id : rest -> (id, refs) : (bind-memo-links rest refs links)
-pending-memo-demand: List Nat -> List (Nat, LocalStep) -> Bool
+pending-memo-demand: list/List Nat -> list/List (Nat, LocalStep) -> Bool
 pending-memo-demand refs waiting = case waiting of
   [] -> False
   (id, step) : rest -> (case refs of [] -> True; other -> elem id refs) || pending-memo-demand refs rest
-schedule-memo-steps: UType -> List LocalStep -> List (Nat, LocalStep) -> List (Nat, List Nat) -> Store -> (List LocalStep, Store)
+schedule-memo-steps: UType -> list/List LocalStep -> list/List (Nat, LocalStep) -> list/List (Nat, list/List Nat) -> Store -> (list/List LocalStep, Store)
 schedule-memo-steps region strict pending links st = case ready-memos (strict-ids strict) pending of
   (ready, waiting) -> case strict of
     [] -> (ready, st)
     step : rest -> let value = normalize-term-types st (step-value step) in
       let refs = referenced-memos (task-free [] value) links in
-      let checked = (if not (scope-region-closed region (core-effects value)) && pending-memo-demand refs waiting then
+      let checked = (if bool/not (scope-region-closed region (core-effects value)) && pending-memo-demand refs waiting then
           add-error (step-span step) "a strict binding demands a memo before its captured locals are initialized" st
         else st) in
       (case schedule-memo-steps region rest waiting (bind-memo-links (step-ids step) refs links) checked of
         (more, done) -> (ready <> (step : more), done))
 par-method-last: String -> String
-par-method-last text = par-method-last-bytes text (string-to-bytes text) 0 0 0 False
+par-method-last text = par-method-last-bytes text (to-bytes text) 0 0 0 False
 -- The segment after the last dot, with the dot itself dropped: `b.both`
 -- gives `both`, not `.both`.
 #[diverges]
 par-method-last-bytes: String -> Bytes -> Nat -> Nat -> Nat -> Bool -> String
 par-method-last-bytes text bs idx char-idx after-dot found =
-  if idx < bytes-len bs then
-    let b = bytes-get bs idx
+  if idx < len bs then
+    let b = get bs idx
         next-char = if b < 128 || b >= 192 then char-idx + 1 else char-idx
     in if b == 46 then par-method-last-bytes text bs (idx + 1) next-char next-char True
     else par-method-last-bytes text bs (idx + 1) next-char after-dot found
-  else if found then string-slice text after-dot char-idx else text
+  else if found then slice text after-dot char-idx else text
 -- `name` is the resolved symbol (`b.both`), so the label is its last
 -- segment; comparing the symbol against `both` never matched and the
 -- rules silently did not run.
@@ -875,9 +879,9 @@ par-method-slot owner name slot =
   else if slot == 1 && label == "tabulate" then Some "parTabulate"
   else if slot == 2 && label == "mapArray" then Some "parMap"
   else None
-par-method-head?: List CheckedBinding -> Expr -> Bool
+par-method-head?: list/List CheckedBinding -> Expr -> Bool
 par-method-head? env expr = case par-method-head env expr of Some found -> True; None -> False
-par-method-head: List CheckedBinding -> Expr -> Option (String, String, Nat)
+par-method-head: list/List CheckedBinding -> Expr -> Option (String, String, Nat)
 par-method-head env expr = case application-spine expr [] of
   (EVar sp name, args) -> (case lookup-binding name env of
     Some (MkMethodBinding actual sc owner slot) -> if name == actual then (case par-method-slot owner name slot of
@@ -900,13 +904,13 @@ par-method-head env expr = case application-spine expr [] of
 -- the dictionary resolves the instance the way it resolves any other
 -- method and the caller's obligations do not depend on which instance
 -- answers.
-method-arrow-at: List Nat -> List UType -> List UType
+method-arrow-at: list/List Nat -> list/List UType -> list/List UType
 method-arrow-at positions arrows = filter-map (\index -> list-at index arrows) positions
-list-at: Nat -> List UType -> Option UType
+list-at: Nat -> list/List UType -> Option UType
 list-at index items = case items of
   [] -> None
   first : rest -> if index == 0 then Some first else list-at (index - 1) rest
-expr-at: Nat -> List Expr -> Option Expr
+expr-at: Nat -> list/List Expr -> Option Expr
 expr-at index items = case items of
   [] -> None
   first : rest -> if index == 0 then Some first else expr-at (index - 1) rest
@@ -914,7 +918,7 @@ expr-at index items = case items of
 -- arrow. Positions and arrows are already paired by `method-arrow-at`, so
 -- each step takes the argument at that position and the arrow beside it.
 #[diverges]
-has-kernel-evidence: List CoreGiven -> UType -> Store -> Bool
+has-kernel-evidence: list/List CoreGiven -> UType -> Store -> Bool
 has-kernel-evidence givens ty st = case givens of
   [] -> False
   given : rest -> (case normalize st (given.ty) of
@@ -950,10 +954,10 @@ parallel-callback-head core = case core of
   CApplyEff sp ty row f x -> parallel-callback-head f
   other -> False
 parallel-callback-refusal: String -> Expr -> String
-parallel-callback-refusal op arg = string-concat-all [
+parallel-callback-refusal op arg = concat-all [
   par-spelling-of op, " must be applied directly to a callback written at the call site (a lambda literal, a global function, or a partial application of one)",
   (case arg of
-    EVar sp name -> string-concat ": " (string-concat name " is a function-typed binding whose captures are unknown")
+    EVar sp name -> string/concat ": " (string/concat name " is a function-typed binding whose captures are unknown")
     other -> ""),
   " (design/parallel-evaluation.md section 2.3)"]
 par-spelling-of: String -> String
@@ -995,36 +999,36 @@ parallel-safe-label label = case label of
   UCon name kind -> name == "Diverge"
   other -> False
 parallel-row-refusal: Span -> String -> UType -> Store -> Store
-parallel-row-refusal sp op row st = add-error sp (string-concat-all [
+parallel-row-refusal sp op row st = add-error sp (concat-all [
   "a ", op, " callback may perform only the parallel-safe row ({} or {Diverge}), but it performs ", type-text row,
   ": order, foreign state and thread affinity are not promised across a parallel call (design/parallel-evaluation.md section 2.2)"]) st
 parallel-rigid-row-refusal: String -> UType -> String
-parallel-rigid-row-refusal op row = string-concat-all [
+parallel-rigid-row-refusal op row = concat-all [
   "a ", op, " callback's effects must be the empty row or {Diverge}, but its row is ", type-text row,
   ", whose tail is a rigid row variable: a row-polymorphic caller cannot supply a parallel callback in this slice (design/parallel-evaluation.md section 2.2)"]
 wildcard: Pat -> Bool
 wildcard p = case p of PWild s -> True; PVar s name -> True; PAs s name inner -> wildcard inner; PAnn s inner ty -> wildcard inner; other -> False
 strip-pattern: Pat -> Pat
 strip-pattern p = case p of PAs s name inner -> strip-pattern inner; PAnn s inner ty -> strip-pattern inner; other -> p
-defaults: List (List Pat) -> List (List Pat)
+defaults: list/List (list/List Pat) -> list/List (list/List Pat)
 defaults rows = case rows of
   [] -> []
   (p : tail) : rest -> if wildcard p then tail : (defaults rest) else defaults rest
   [] : rest -> defaults rest
-wilds: Nat -> List Pat
+wilds: Nat -> list/List Pat
 wilds n = if n == 0 then [] else (PWild zero) : (wilds (n - 1))
 constructor-pattern: String -> Pat -> Pat
 constructor-pattern name pattern = case strip-pattern pattern of
   PFamilyCon sp fallback candidate fields -> PCon sp (if name == candidate then candidate else fallback) fields
   other -> other
 
-specialize: String -> Nat -> List (List Pat) -> List (List Pat)
+specialize: String -> Nat -> list/List (list/List Pat) -> list/List (list/List Pat)
 specialize name count rows = case rows of
   [] -> []
   (p : tail) : rest -> if wildcard p then (wilds count <> tail) : (specialize name count rest)
     else case constructor-pattern name p of PCon s n args -> if name == n then (pats-of args <> tail) : (specialize name count rest) else specialize name count rest; other -> specialize name count rest
   [] : rest -> specialize name count rest
-tuple-rows: Nat -> List (List Pat) -> List (List Pat)
+tuple-rows: Nat -> list/List (list/List Pat) -> list/List (list/List Pat)
 tuple-rows count rows = case rows of
   [] -> []
   (p : tail) : rest -> if wildcard p then (wilds count <> tail) : (tuple-rows count rest)
@@ -1038,7 +1042,7 @@ coverage-family-shape ty st = case ty of
   UCon name kind -> (ty, st)
   other -> (UError, st)
 #[diverges]
-coverage-pattern-head: List CheckedBinding -> UType -> List (List Pat) -> Store -> (UType, Store)
+coverage-pattern-head: list/List CheckedBinding -> UType -> list/List (list/List Pat) -> Store -> (UType, Store)
 coverage-pattern-head env ty rows st = case rows of
   (pattern : tail) : rest -> (case constructor-pattern "" pattern of
     PCon sp name arguments -> (case lookup-binding name env of
@@ -1061,11 +1065,11 @@ data PatternCoverage
 coverage-result: Bool -> PatternCoverage
 coverage-result covered = if covered then MatrixComplete else MatrixIncomplete
 
-covers: ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> Store -> Bool
+covers: ConstructorFamilies -> list/List CheckedBinding -> list/List UType -> list/List (list/List Pat) -> Store -> Bool
 covers families env tys rows st = case matrix-coverage families env tys rows st of MatrixComplete -> True; other -> False
 
 #[diverges]
-matrix-coverage: ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> Store -> PatternCoverage
+matrix-coverage: ConstructorFamilies -> list/List CheckedBinding -> list/List UType -> list/List (list/List Pat) -> Store -> PatternCoverage
 matrix-coverage families env tys rows st = case tys of
   [] -> coverage-result (has-empty-row rows)
   ty : rest -> (case (case normalize st ty of
@@ -1073,11 +1077,11 @@ matrix-coverage families env tys rows st = case tys of
     actual -> (shared-pattern-carrier actual, st)) of
       (head, shaped) -> covers-head families env head rest rows shaped)
 #[diverges]
-covers-head: ConstructorFamilies -> List CheckedBinding -> UType -> List UType -> List (List Pat) -> Store -> PatternCoverage
+covers-head: ConstructorFamilies -> list/List CheckedBinding -> UType -> list/List UType -> list/List (list/List Pat) -> Store -> PatternCoverage
 covers-head families env ty rest rows st = if empty-family (normalize st ty) families then MatrixComplete else case rows of
     [] -> coverage-result (coverage-index-empty families env ty st)
     other -> if only-defaults rows then matrix-coverage families env rest (defaults rows) st else case normalize st ty of
-      UTuple fields -> matrix-coverage families env (spine-list fields <> rest) (tuple-rows (list-length (spine-list fields)) rows) st
+      UTuple fields -> matrix-coverage families env (spine-list fields <> rest) (tuple-rows (length-nat (spine-list fields)) rows) st
       USigma id name domain body -> matrix-coverage families env (domain : body : rest) (tuple-rows 2 rows) st
       other -> case root-name (normalize st ty) of
         Some name -> case family-ctors name families of
@@ -1086,16 +1090,16 @@ covers-head families env ty rest rows st = if empty-family (normalize st ty) fam
         None -> matrix-coverage families env rest (defaults rows) st
 empty-family: UType -> ConstructorFamilies -> Bool
 empty-family ty families = case root-name ty of Some name -> (case family-ctors name families of Some [] -> True; other -> False); None -> False
-only-defaults: List (List Pat) -> Bool
+only-defaults: list/List (list/List Pat) -> Bool
 only-defaults rows = case rows of [] -> True; (p : ps) : more -> wildcard p && only-defaults more; [] : more -> False
-has-empty-row: List (List Pat) -> Bool
+has-empty-row: list/List (list/List Pat) -> Bool
 has-empty-row rows = any (\row -> case row of [] -> True; other -> False) rows
 -- Unification failure alone is not an impossibility proof: an unknown
 -- symbolic index may still match. Only unequal checked closed integer
 -- indices of the same carrier justify omitting a constructor here.
 -- Every well-typed Nat index is nonnegative. Literal summands therefore
 -- give a lower bound even when a constructor's local index is unknown.
-coverage-no-index-constructor: List CheckedBinding -> UType -> List String -> Store -> Bool
+coverage-no-index-constructor: list/List CheckedBinding -> UType -> list/List String -> Store -> Bool
 coverage-no-index-constructor env ty constructors st = case constructors of
   [] -> True
   name : rest -> (case lookup-binding name env of
@@ -1103,7 +1107,7 @@ coverage-no-index-constructor env ty constructors st = case constructors of
     Some binding -> (case instantiate (checked-scheme binding) st of
       (constructor, opened) -> types-coverage-apart opened (normalize opened (result-type constructor)) (normalize opened ty)
         && coverage-no-index-constructor env ty rest st))
-coverage-index-empty: ConstructorFamilies -> List CheckedBinding -> UType -> Store -> Bool
+coverage-index-empty: ConstructorFamilies -> list/List CheckedBinding -> UType -> Store -> Bool
 coverage-index-empty families env ty st = case root-name (normalize st ty) of
   Some name -> (case family-ctors name families of Some constructors -> coverage-no-index-constructor env ty constructors st; None -> False)
   None -> False
@@ -1122,7 +1126,7 @@ field-variable ordinal fields = case fields of
   PArg sp first rest -> if ordinal == 0 then (case first of PVar site name -> Some (site, name); other -> None)
     else field-variable (ordinal - 1) rest
   other -> None
-column-field-variables: String -> Nat -> List (List Pat) -> Option String -> PatternCoverage
+column-field-variables: String -> Nat -> list/List (list/List Pat) -> Option String -> PatternCoverage
 column-field-variables ctor ordinal rows previous = case rows of
   [] -> MatrixComplete
   (p : tail) : rest -> (case constructor-pattern ctor p of
@@ -1134,7 +1138,7 @@ column-field-variables ctor ordinal rows previous = case rows of
     other -> column-field-variables ctor ordinal rest previous)
   [] : rest -> column-field-variables ctor ordinal rest previous
 #[diverges]
-constructor-field-names: String -> UType -> Nat -> List (List Pat) -> PatternCoverage
+constructor-field-names: String -> UType -> Nat -> list/List (list/List Pat) -> PatternCoverage
 constructor-field-names ctor ty ordinal rows = case arrow-shape ty of
   UPi id name field row rest -> (case (if later-field-mentions id rest then column-field-variables ctor ordinal rows None else MatrixComplete) of
     MatrixComplete -> constructor-field-names ctor rest (ordinal + 1) rows
@@ -1145,7 +1149,7 @@ constructor-field-names ctor ty ordinal rows = case arrow-shape ty of
   other -> MatrixComplete
 
 #[diverges]
-cover-constructors: ConstructorFamilies -> List CheckedBinding -> UType -> List UType -> List (List Pat) -> List String -> Store -> PatternCoverage
+cover-constructors: ConstructorFamilies -> list/List CheckedBinding -> UType -> list/List UType -> list/List (list/List Pat) -> list/List String -> Store -> PatternCoverage
 cover-constructors families env ty tail rows cs st = case cs of
   [] -> MatrixComplete
   name : rest -> case lookup-binding name env of
@@ -1161,7 +1165,7 @@ cover-constructors families env ty tail rows cs st = case cs of
 
 mixed-field-error: Span -> String -> Store -> Store
 mixed-field-error site ctor st = add-error site ("constructor " <> ctor <> " has dependent field types: every row must bind the same names") st
-ensure-coverage: Span -> ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> Store -> Store
+ensure-coverage: Span -> ConstructorFamilies -> list/List CheckedBinding -> list/List UType -> list/List (list/List Pat) -> Store -> Store
 ensure-coverage sp families env tys rows st = case matrix-coverage families env tys rows st of
   MatrixComplete -> st
   MixedFieldBinders site ctor -> mixed-field-error site ctor st
@@ -1169,14 +1173,14 @@ ensure-coverage sp families env tys rows st = case matrix-coverage families env 
 
 -- The unguarded matrix decides coverage. Use the original rows only to
 -- name a path through that failed matrix, including guarded literals.
-coverage-literals: List (List Pat) -> List String -> List String
+coverage-literals: list/List (list/List Pat) -> list/List String -> list/List String
 coverage-literals rows seen = case rows of
   [] -> reverse seen
   (p : tail) : rest -> let literal = (case strip-pattern p of
     PLitInt sp text -> Some text
-    PLitStr sp text -> Some (string-concat-all ["\"", text, "\""])
-    PLitChar sp text -> Some (string-concat-all ["'", text, "'"])
-    PLitSym sp text -> Some (string-concat-all ["'", text])
+    PLitStr sp text -> Some (concat-all ["\"", text, "\""])
+    PLitChar sp text -> Some (concat-all ["'", text, "'"])
+    PLitSym sp text -> Some (concat-all ["'", text])
     other -> None) in
     (case literal of
       Some text -> coverage-literals rest (if elem text seen then seen else text : seen)
@@ -1186,14 +1190,14 @@ coverage-literals rows seen = case rows of
 -- See Maranget's witness reconstruction:
 -- https://cambium.inria.fr/~maranget/papers/warn/warn007.html
 #[diverges]
-uncovered-coverage: ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> List (List Pat) -> List String -> Store -> List String
+uncovered-coverage: ConstructorFamilies -> list/List CheckedBinding -> list/List UType -> list/List (list/List Pat) -> list/List (list/List Pat) -> list/List String -> Store -> list/List String
 uncovered-coverage families env tys covered original decisions st = case tys of
   [] -> decisions
   ty : tail -> if only-defaults original then
     uncovered-coverage families env tail (defaults covered) (defaults original) decisions st
     else (case (case normalize st ty of UMeta id KType -> coverage-pattern-head env ty original st; actual -> (actual, st)) of
       (head, shaped) -> (case normalize shaped head of
-        UTuple fields -> let count = list-length (spine-list fields) in
+        UTuple fields -> let count = length-nat (spine-list fields) in
           uncovered-coverage families env (spine-list fields <> tail) (tuple-rows count covered) (tuple-rows count original) decisions shaped
         USigma id name domain body ->
           uncovered-coverage families env (domain : body : tail) (tuple-rows 2 covered) (tuple-rows 2 original) decisions shaped
@@ -1203,14 +1207,14 @@ uncovered-coverage families env tys covered original decisions st = case tys of
             None -> uncovered-default families env tail covered original decisions shaped)
           None -> uncovered-default families env tail covered original decisions shaped))
 #[diverges]
-uncovered-default: ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> List (List Pat) -> List String -> Store -> List String
+uncovered-default: ConstructorFamilies -> list/List CheckedBinding -> list/List UType -> list/List (list/List Pat) -> list/List (list/List Pat) -> list/List String -> Store -> list/List String
 uncovered-default families env tail covered original decisions st =
   let witness = (case coverage-literals original [] of
     [] -> decisions
-    literals -> (string-concat "a value other than " (string-join ", " literals)) : decisions) in
+    literals -> (string/concat "a value other than " (join ", " literals)) : decisions) in
   uncovered-coverage families env tail (defaults covered) (defaults original) witness st
 #[diverges]
-uncovered-constructor: ConstructorFamilies -> List CheckedBinding -> UType -> List UType -> List (List Pat) -> List (List Pat) -> List String -> List String -> Store -> List String
+uncovered-constructor: ConstructorFamilies -> list/List CheckedBinding -> UType -> list/List UType -> list/List (list/List Pat) -> list/List (list/List Pat) -> list/List String -> list/List String -> Store -> list/List String
 uncovered-constructor families env ty tail covered original decisions constructors st = case constructors of
   [] -> decisions
   name : rest -> case lookup-binding name env of
@@ -1224,31 +1228,31 @@ uncovered-constructor families env ty tail covered original decisions constructo
               types = domains ctor <> tail
           in if covers families env types rows ready then uncovered-constructor families env ty tail covered original decisions rest st
           else let display = diagnostic-member-name name in
-            let witness = if elem display ["True", "False"] && same-type (normalize ready ty) (primitive-type "Bool") then display else string-concat "constructor " display
+            let witness = if elem display ["True", "False"] && same-type (normalize ready ty) (primitive-type "Bool") then display else string/concat "constructor " display
                 path = witness : decisions
             in (case rows of [] -> path; other -> uncovered-coverage families env types rows (specialize name arity original) path ready)
-coverage-refusal: Span -> ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> List (List Pat) -> String -> Store -> Store
+coverage-refusal: Span -> ConstructorFamilies -> list/List CheckedBinding -> list/List UType -> list/List (list/List Pat) -> list/List (list/List Pat) -> String -> Store -> Store
 coverage-refusal sp families env tys covered original hint st =
   let witness = (case uncovered-coverage families env tys covered original [] st of
     [] -> hint
-    decisions -> string-join " -> " (reverse decisions)) in
-  add-error sp (string-concat-all ["non-exhaustive patterns: ", witness,
+    decisions -> join " -> " (reverse decisions)) in
+  add-error sp (concat-all ["non-exhaustive patterns: ", witness,
     " is not covered by an unguarded row; add an unguarded final row"]) st
 law-domain-text: UType -> String
 law-domain-text ty = case ty of
   UCon name kind -> case export-global name of Ok identity -> identity; Err error -> name
-  UApp function argument -> string-concat-all [law-domain-text function, " ",
-    (case argument of UApp inner value -> string-concat-all ["(", law-domain-text argument, ")"]; other -> law-domain-text argument)]
-  UFun domain result -> string-concat-all ["(", law-domain-text domain, " -> ", law-domain-text result, ")"]
-  UTuple fields -> string-concat-all ["(", law-domain-fields fields, ")"]
+  UApp function argument -> concat-all [law-domain-text function, " ",
+    (case argument of UApp inner value -> concat-all ["(", law-domain-text argument, ")"]; other -> law-domain-text argument)]
+  UFun domain result -> concat-all ["(", law-domain-text domain, " -> ", law-domain-text result, ")"]
+  UTuple fields -> concat-all ["(", law-domain-fields fields, ")"]
   other -> type-text ty
 law-domain-fields: UType -> String
 law-domain-fields fields = case fields of
   UArg first UEnd -> law-domain-text first
-  UArg first rest -> string-concat-all [law-domain-text first, ", ", law-domain-fields rest]
+  UArg first rest -> concat-all [law-domain-text first, ", ", law-domain-fields rest]
   other -> type-text fields
 
-discharge-call: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> Store -> (CoreTerm, Store)
+discharge-call: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> Store -> (CoreTerm, Store)
 discharge-call classes sp env input before =
   let inventory = env-inventory env
       scope = env-givens env
@@ -1279,7 +1283,7 @@ dictionary-free-call term = case term of
   CApply sp ty f x -> dictionary-free-operand f && dictionary-free-operand x
   CApplyEff sp ty row f x -> dictionary-free-operand f && dictionary-free-operand x
   other -> dictionary-free-operand term
-discharge-checked-call: Span -> List CheckedBinding -> CoreTerm -> Store -> (CoreTerm, Store)
+discharge-checked-call: Span -> list/List CheckedBinding -> CoreTerm -> Store -> (CoreTerm, Store)
 discharge-checked-call sp env term st = let ty = normalize st (core-type term) in
   case ty of
     URequire predicates result -> case store-error-count st of
@@ -1294,7 +1298,7 @@ discharge-checked-call sp env term st = let ty = normalize st (core-type term) i
                 (case first-unproved-predicate gamma (proof-facts evaluated) ty of
                   None -> term-error sp message st
                   Some predicate -> if disproved-predicate gamma predicate then
-                    term-error sp (string-concat-all [message, " because the obligation `", obligation-text predicate, "` of this call is false: its arguments are known here and do not satisfy it"]) st
+                    term-error sp (concat-all [message, " because the obligation `", obligation-text predicate, "` of this call is false: its arguments are known here and do not satisfy it"]) st
                     else let missing = missing-obligation message predicate in
                     (case wrong-named-evidence evaluated evaluated predicate st of
                       Some detail -> term-error sp (missing <> ". " <> detail) st
@@ -1303,13 +1307,13 @@ discharge-checked-call sp env term st = let ty = normalize st (core-type term) i
     other -> (term, st)
 -- The first stated predicate of a required spine, outermost first, that
 -- the facts in scope do not prove on its own.
-first-unproved-predicate: ProofScope -> List Proposition -> UType -> Option UType
+first-unproved-predicate: ProofScope -> list/List Proposition -> UType -> Option UType
 first-unproved-predicate gamma facts ty = case ty of
   URequire predicates body -> case unproved-in-spine gamma facts predicates of
     Some predicate -> Some predicate
     None -> first-unproved-predicate gamma facts body
   other -> None
-unproved-in-spine: ProofScope -> List Proposition -> UType -> Option UType
+unproved-in-spine: ProofScope -> list/List Proposition -> UType -> Option UType
 unproved-in-spine gamma facts predicates = case predicates of
   UArg predicate rest -> case scoped-prove-predicates gamma facts (URequire (UArg predicate UEnd) UEnd) of
     Some evidence -> unproved-in-spine gamma facts rest
@@ -1323,7 +1327,7 @@ disproved-predicate gamma predicate = case scoped-core-predicates gamma (UArg pr
 
 -- A strict argument has a fresh identity during proof checking. Recover
 -- its source spelling for diagnostics without adding it to the index language.
-diagnostic-intrinsic: String -> List CheckedBinding -> Option String
+diagnostic-intrinsic: String -> list/List CheckedBinding -> Option String
 diagnostic-intrinsic symbol env = case env of
   [] -> None
   (MkIntrinsicBinding name sc actual) : rest | (symbol == actual) ->
@@ -1331,7 +1335,7 @@ diagnostic-intrinsic symbol env = case env of
   other : rest -> diagnostic-intrinsic symbol rest
 
 #[diverges]
-diagnostic-argument: Nat -> List CheckedBinding -> CoreTerm -> Option String
+diagnostic-argument: Nat -> list/List CheckedBinding -> CoreTerm -> Option String
 diagnostic-argument depth env term = if depth == 0 then None else case term of
   CInt at ty text -> Some text
   CLocal at ty id name actuals -> Some name
@@ -1346,12 +1350,12 @@ diagnostic-argument depth env term = if depth == 0 then None else case term of
   CForget at ty x -> diagnostic-argument (depth - 1) env x
   other -> None
 
-materialize-dependent: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+materialize-dependent: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 materialize-dependent classes sp env fun value st = materialize-dependent-view classes sp env fun value None st
-materialized-argument-index: Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (UType, Store)
+materialized-argument-index: Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (UType, Store)
 materialized-argument-index sp env value actual st =
   let literal = case value of CInt at ty text -> True; CChar at ty text -> True; other -> False in
-  if not literal then reify-argument sp env actual st
+  if bool/not literal then reify-argument sp env actual st
   else case reify-argument sp env value st of
     (index, checked) ->
       if valid-type index && store-error-count checked == store-error-count st then (index, checked)
@@ -1367,7 +1371,7 @@ direct-dependent-callee term = case term of
   CUse _ _ _ role [] -> role == "external" || role == "value" || role == "intrinsic"
   CApply _ _ f x -> direct-dependent-callee f && pure-dependent-arg x
   other -> False
-materialize-dependent-view: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Option UType -> Store -> (CoreTerm, Store)
+materialize-dependent-view: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Option UType -> Store -> (CoreTerm, Store)
 materialize-dependent-view classes sp env fun value projection st =
   if direct-dependent-callee fun then
     case fresh-id st of
@@ -1405,15 +1409,15 @@ materialize-dependent-view classes sp env fun value projection st =
               (call, done) -> let result = core-type call in
                 (CLet sp result function-id function-name function-scheme fun (CLet sp result value-id value-name value-scheme value call), done)
 
-apply-checked-erased-value: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+apply-checked-erased-value: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 apply-checked-erased-value classes sp env fun value st =
   let witness = normalize-term-types st value
       function = normalize st (core-type fun)
-  in if not (erasable-value-argument witness) then term-error sp "multiplicity %0: an erased argument cannot perform effects or writes" st
+  in if bool/not (erasable-value-argument witness) then term-error sp "multiplicity %0: an erased argument cannot perform effects or writes" st
   else case arrow-shape function of
     UPi id name domain row result ->
       let matched = unify sp domain (core-type value) st in
-      if not (pi-dependent function) then discharge-call classes sp env (CErasedApply sp result row fun value) matched
+      if bool/not (pi-dependent function) then discharge-call classes sp env (CErasedApply sp result row fun value) matched
       else (case reify-argument sp env witness matched of
         (index, checked) -> case open-pi sp function index checked of
           (out, effects, done) -> discharge-call classes sp env (CErasedApply sp out effects fun value) done)

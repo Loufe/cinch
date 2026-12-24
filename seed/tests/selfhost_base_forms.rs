@@ -43,7 +43,7 @@ fn a_region_container_keeps_its_region_through_an_interface() {
         .unwrap_or_else(|error| panic!("the container's region parameter lost its kind: {error}"));
 }
 
-/// A step tests `nat-rem s.mask 2 == 1`: the checker divides, and reads
+/// A step tests `nat/rem s.mask 2 == 1`: the checker divides, and reads
 /// the class method `==` where the step names it. The mask alternates
 /// between 0 and 1, so the bound holds and the claim that it stays 0 is
 /// refused.

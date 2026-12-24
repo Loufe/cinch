@@ -163,33 +163,33 @@ fn consensus_vsr_manifest_abi_no_alloc_and_jpl_cleanliness() {
     let main_i = iface_of("Main");
 
     // Exact 64-byte VsrHeader ABI layout
-    assert_eq!(layout_of(proto, "VsrHeader").size, 64);
+    assert_eq!(layout_of(proto, "Header").size, 64);
 
     for f in [
-        "vsr-quorum-size",
-        "vsr-f-size",
-        "vsr-primary-for-view",
-        "vsr-popcount-u32",
-        "vsr-replica-bit",
-        "vsr-header-make",
-        "vsr-header-is-valid",
-        "vsr-compute-crc-raw",
-        "vsr-encode-msg-raw",
-        "vsr-validate-msg-raw",
-        "vsr-decode-msg-raw",
+        "quorum-size",
+        "f-size",
+        "primary-for-view",
+        "popcount-u32",
+        "replica-bit",
+        "header-make",
+        "header-is-valid",
+        "compute-crc-raw",
+        "encode-msg-raw",
+        "validate-msg-raw",
+        "decode-msg-raw",
     ] {
         assert_no_alloc(proto, f);
     }
 
     for f in [
-        "vsr-replica-reset",
-        "vsr-replica-on-client-op",
-        "vsr-replica-on-msg",
-        "vsr-replica-on-tick",
-        "vsr-replica-poll-outbox",
-        "vsr-replica-view",
-        "vsr-replica-commit-num",
-        "vsr-replica-op-num",
+        "reset",
+        "on-client-op",
+        "on-msg",
+        "on-tick",
+        "poll-outbox",
+        "view",
+        "commit-num",
+        "op-num",
     ] {
         assert_no_alloc(repl, f);
     }
@@ -290,7 +290,7 @@ fn vsr_machine_m12_formal_model_verifies_uncapped_with_zero_violations() {
     let spec_str = spec_path.to_string_lossy().to_string();
 
     let t0 = Instant::now();
-    let inspect_out = Command::new(bin)
+    let inspect_out = Command::new(&bin)
         .args([
             "model",
             "inspect",

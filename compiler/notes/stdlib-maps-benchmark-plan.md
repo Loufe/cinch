@@ -19,8 +19,8 @@ Three measured operations expose different costs:
   changing overwrite and point lookup. Preparation is outside the interval.
 
 The HashTable baseline obtains a public value snapshot with
-`hash-table-to-list` and honors the same stopping callback protocol while
-walking it. The façade uses `mutable-map-all`, which captures entry
+`hash-table/to-list` and honors the same stopping callback protocol while
+walking it. The façade uses `map/all`, which captures entry
 identities before invoking callbacks. Both setup costs remain inside the
 interval, including the immediate-stop workload. The underlying HashTable
 uses its existing SWAR control-byte matching; the façade adds a digest

@@ -1,5 +1,7 @@
 -- Eliminate a closed deep handler by interpreting its replies in
 -- a private copy of the recursive computation. Never change its public ABI.
+import data/hash-map as hash-map
+import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (CAlternativesEnd, CPConstructor, CPDone, CPField, CApply, CApplyEff, CArgument, CArgumentsEnd, CInt, CPrimitive, CHandlerEnd, CCase, CAlternative, CHandle, CHandler, CHandlerOperation, CIf, CLambda, CLet, CLocal, CPVar, CUse, CoreEffect, CorePattern, CoreTerm, core-type, handler-closure-classify, handler-strip-ops, term-children)
@@ -12,8 +14,8 @@ import cinch/type (mono, scheme-body, scheme-params, scheme-requirements)
 import cinch/type/subst (same-shape)
 import cinch/nominal (global-data-core-cons, global-data-core-nil)
 import cinch/type/syntax (core-list-type, KType, UCon, UArg, UEnd, UFun, UFunEff, URow, UType)
-import data/list (foldr, all, any, list-length, concat-map)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (foldr, all, any, length-nat, concat-map)
+import data/hash-map (HashMap)
 import cinch/runtime-ir/expr (checked-binary)
 import cinch/runtime-ir/plan (Writer, pattern-type)
 import text/lex/token (Span)
@@ -28,14 +30,14 @@ data Loop = {
   arity: Nat,
   label: UType,
   operations: CoreTerm,
-  effects: List CoreEffect,
+  effects: list/List CoreEffect,
   fresh: Nat,
 }
 
 -- Check every local occurrence, including implicit evidence. Unknown
 -- captures require a worker with more parameters, so decline them here.
 #[diverges]
-closed: List Nat -> CoreTerm -> Bool
+closed: list/List Nat -> CoreTerm -> Bool
 closed ids term = case term of
   CLocal _ _ id _ [] -> any (\key -> key == id) ids
   CLocal _ _ _ _ _ -> False
@@ -44,7 +46,7 @@ closed ids term = case term of
 
 -- Bind the entire payload strictly, even unused and repeated arguments.
 -- Freshen the clause before bringing it into the computation's scope.
-bind: List Nat -> CoreTerm -> List CoreTerm -> Option CoreTerm
+bind: list/List Nat -> CoreTerm -> list/List CoreTerm -> Option CoreTerm
 bind ids closure args = case (closure, args) of
   (CLambda sp _ (CPVar _ ty id name) body, arg : rest) ->
     if not (same-shape ty (core-type arg)) then None else
@@ -55,7 +57,7 @@ bind ids closure args = case (closure, args) of
     if plain reply && pe-lift-body-ok reply && closed ids reply then Some reply else None
   _ -> None
 
-reply-for: Nat -> Nat -> CoreTerm -> List CoreTerm -> Option CoreTerm
+reply-for: Nat -> Nat -> CoreTerm -> list/List CoreTerm -> Option CoreTerm
 reply-for fresh slot ops inputs = case ops of
   CHandlerOperation _ key [] _ f rest ->
     if key /= slot then reply-for fresh slot rest inputs
@@ -90,7 +92,7 @@ lower loop tail term = if plain term then Some term else case term of
             Some result | same-shape ty (core-type result) -> Some result
             _ -> None)
           None -> None)
-      (CUse _ _ (GlobalSymbol name) "value" [], args) | tail && name == loop.source && list-length args == loop.arity && all plain args ->
+      (CUse _ _ (GlobalSymbol name) "value" [], args) | tail && name == loop.source && length-nat args == loop.arity && all plain args ->
         pe-rebuild-spine sp (CUse sp loop.arrow (GlobalSymbol loop.target) "value" []) args
       _ -> None)
   _ -> None
@@ -130,7 +132,7 @@ counted-step loop slot reply count term = case term of
     | plain payload && same-shape label loop.label && same-shape next loop.label ->
     (case (ev-lookup-op-slot op loop.effects, pe-spine f [x], bind [] reply [payload]) of
       (Some key, (CUse _ _ (GlobalSymbol target) "value" [], args), Some result)
-        | key == slot && target == loop.source && all plain args && list-length args == loop.arity && same-shape rt (core-type result) ->
+        | key == slot && target == loop.source && all plain args && length-nat args == loop.arity && same-shape rt (core-type result) ->
         let push = counter loc "#nat-succ" (core-type count) count in
         (case pe-rebuild-spine loc (CUse loc loop.arrow (GlobalSymbol loop.target) "value" []) (push : args) of
           Some jump -> Some (CLet sp ty id name sc result jump)
@@ -138,7 +140,7 @@ counted-step loop slot reply count term = case term of
       _ -> None)
   _ -> None
 
-counted: (Unit -> Writer) -> Loop -> CoreDefinition -> CoreTerm -> List CoreTerm -> Option (CoreDefinition, CoreDefinition, CoreTerm)
+counted: (Unit -> Writer) -> Loop -> CoreDefinition -> CoreTerm -> list/List CoreTerm -> Option (CoreDefinition, CoreDefinition, CoreTerm)
 counted w loop d closure args = case (d.clauses, loop.operations, pe-freshen-term (loop.fresh + 2) [] closure) of
   ([CoreClause sp ps (CIf loc ty test exit step)], CHandlerOperation _ slot [] _ _ (CHandlerEnd _),
       (CLambda a ft p (CLambda b kt (CPVar at domain k name) expr), _))
@@ -174,7 +176,7 @@ counted w loop d closure args = case (d.clauses, loop.operations, pe-freshen-ter
 -- only builds a partial application. No user code runs before k.
 static-pair: HashMap String CoreDefinition -> CoreTerm -> Bool
 static-pair defs head = case head of
-  CUse _ _ (GlobalSymbol name) "value" [] -> (case hash-map-lookup name defs of
+  CUse _ _ (GlobalSymbol name) "value" [] -> (case hash-map/lookup name defs of
     Some d -> (case (d.clauses, d.givens, d.openings, d.private-types, scheme-params d.scheme, scheme-requirements d.scheme) of
       ([CoreClause _ [CPVar _ _ _ _, CPVar _ _ _ _] _], [], [], [], [], []) -> not (pe-has-usage-arrow (scheme-body d.scheme))
       _ -> False)
@@ -192,7 +194,7 @@ saved-context defs k value field body = case body of
 
 -- Use the very same typed stack a hand-written worker would use.
 -- The strict binding of the request scopes over both reply and push.
-saved: HashMap String CoreDefinition -> Loop -> CoreDefinition -> CoreTerm -> List CoreTerm -> Option (CoreDefinition, CoreDefinition, CoreTerm)
+saved: HashMap String CoreDefinition -> Loop -> CoreDefinition -> CoreTerm -> list/List CoreTerm -> Option (CoreDefinition, CoreDefinition, CoreTerm)
 saved defs loop d closure args = case (d.clauses, loop.operations, pe-freshen-term (loop.fresh + 3) [] closure) of
   ([CoreClause sp ps (CIf loc ty test exit (CLet pos t id name sc
     (CApplyEff _ rt (URow (UArg label UEnd)) (CUse _ _ (GlobalSymbol op) "operation" []) payload)
@@ -223,7 +225,7 @@ saved defs loop d closure args = case (d.clauses, loop.operations, pe-freshen-te
         entry = CUse sp worker-type (GlobalSymbol loop.target) "value" []
     in case (ev-lookup-op-slot op loop.effects, pe-spine f [x], saved-context defs k value field expr) of
       (Some key, (CUse _ _ (GlobalSymbol target) "value" [], inputs), Some (reply, suffix))
-        | key == slot && target == loop.source && all plain inputs && list-length inputs == loop.arity &&
+        | key == slot && target == loop.source && all plain inputs && length-nat inputs == loop.arity &&
           same-shape rt (core-type reply) && same-shape ty (core-type suffix) && closed [field] reply &&
           closed [field, value] suffix && pe-lift-body-ok reply && pe-lift-body-ok suffix ->
         (case (pe-rebuild-spine at entry (inputs <> [push]), pe-rebuild-spine sp entry (args <> [nil]),
@@ -238,21 +240,21 @@ saved defs loop d closure args = case (d.clauses, loop.operations, pe-freshen-te
       _ -> None
   _ -> None
 
-worker: HashMap String CoreDefinition -> (Unit -> Writer) -> List CoreEffect -> String -> CoreDefinition -> CoreTerm -> Option (List CoreDefinition, CoreTerm)
+worker: HashMap String CoreDefinition -> (Unit -> Writer) -> list/List CoreEffect -> String -> CoreDefinition -> CoreTerm -> Option (list/List CoreDefinition, CoreTerm)
 worker defs w effects target d term = case (term, d.clauses, d.givens, d.openings, d.private-types, scheme-params d.scheme, scheme-requirements d.scheme) of
   (CHandle sp ty label _ call (CHandler _ _ (CLambda _ _ (CPVar _ _ x _) (CLocal _ _ y _ [])) ops), [CoreClause loc ps rhs], [], [], [], [], [])
     | x == y && pe-term-nodes rhs <= 128 && not (plain rhs) && pe-mentions-global d.name rhs && not (pe-has-usage-arrow (scheme-body d.scheme)) ->
     (case (pure-arrow label (scheme-body d.scheme), pe-spine call []) of
-      (Some arrow, (_, args)) | list-length ps == list-length args && all plain args && same-shape ty (core-type call) ->
+      (Some arrow, (_, args)) | length-nat ps == length-nat args && all plain args && same-shape ty (core-type call) ->
         let fresh = 1 + pe-max-nat (pe-term-max-id ops) (pe-max-nat (pe-pats-max-id ps) (pe-term-max-id rhs))
-            loop = Loop d.name target arrow (list-length ps) label ops effects fresh
+            loop = Loop d.name target arrow (length-nat ps) label ops effects fresh
         in case (lower loop True rhs, pe-rebuild-spine sp (CUse sp arrow (GlobalSymbol target) "value" []) args) of
           (Some body, Some replacement) ->
             (case pe-freshen-term fresh [] body of
               (renamed, _) -> Some ([CoreDefinition d.s target (mono arrow) [] [] [] [CoreClause loc ps renamed]], replacement))
           _ -> (case ops of
             CHandlerOperation _ _ [] _ closure (CHandlerEnd _) ->
-              let plan = Loop d.name target (UFun (UCon "Nat" KType) arrow) (list-length ps) label ops effects fresh in
+              let plan = Loop d.name target (UFun (UCon "Nat" KType) arrow) (length-nat ps) label ops effects fresh in
               (case counted w plan d closure args of
                 Some (forward, backward, start) -> Some ([forward, backward], start)
                 None -> (case saved defs loop d closure args of
@@ -265,7 +267,7 @@ worker defs w effects target d term = case (term, d.clauses, d.givens, d.opening
 -- Follow a monomorphic higher-order wrapper to the call it handles.
 -- Only substitute values. In particular a partial application can run
 -- arbitrary code before the handler is installed and is never floated.
-actuals: Nat -> List CorePattern -> List CoreTerm -> HashMap Nat CoreTerm -> Option (HashMap Nat CoreTerm)
+actuals: Nat -> list/List CorePattern -> list/List CoreTerm -> HashMap Nat CoreTerm -> Option (HashMap Nat CoreTerm)
 actuals callback ps xs env = case (ps, xs) of
   ([], []) -> Some env
   (CPVar _ t key _ : pats, x : rest) | same-shape t (core-type x) ->
@@ -275,15 +277,15 @@ actuals callback ps xs env = case (ps, xs) of
           CUse _ (UFun _ _) _ "value" [] -> key == callback
           CUse _ (UFunEff _ _ _) _ "value" [] -> key == callback
           _ -> False
-    in if value then actuals callback pats rest (hash-map-insert key x env) else None
+    in if value then actuals callback pats rest (hash-map/insert key x env) else None
   _ -> None
 
-forward: HashMap Nat CoreTerm -> List CoreTerm -> Option (List CoreTerm)
+forward: HashMap Nat CoreTerm -> list/List CoreTerm -> Option (list/List CoreTerm)
 forward env args = case args of
   [] -> Some []
   first : rest ->
     let arg = case first of
-          CLocal _ _ key _ [] -> hash-map-lookup key env
+          CLocal _ _ key _ [] -> hash-map/lookup key env
           CInt _ _ _ -> Some first
           _ -> None
     in case (arg, forward env rest) of
@@ -292,14 +294,14 @@ forward env args = case args of
 
 expose: HashMap String CoreDefinition -> CoreTerm -> CoreTerm
 expose defs original = case pe-spine original [] of
-  (CUse _ _ (GlobalSymbol name) "value" [], inputs) -> (case hash-map-lookup name defs of
+  (CUse _ _ (GlobalSymbol name) "value" [], inputs) -> (case hash-map/lookup name defs of
     Some d -> (case (d.clauses, d.givens, d.openings, d.private-types, scheme-params d.scheme, scheme-requirements d.scheme) of
       ([CoreClause _ ps (CHandle sp ty label row call h)], [], [], [], [], [])
           | not (pe-has-usage-arrow (scheme-body d.scheme)) && same-shape ty (core-type original) ->
         (case pe-spine call [] of
-          (CLocal loc ft key _ [], args) -> (case actuals key ps inputs hash-map-empty of
+          (CLocal loc ft key _ [], args) -> (case actuals key ps inputs hash-map/empty of
             None -> original
-            Some env -> (case (hash-map-lookup key env, forward env args) of
+            Some env -> (case (hash-map/lookup key env, forward env args) of
             (Some f, Some values) -> (case pe-rebuild-spine loc f values of
               Some inner -> CHandle sp ty label row inner h
               None -> original)
@@ -309,11 +311,11 @@ expose defs original = case pe-spine original [] of
     None -> original)
   _ -> original
 
-specialize-call: (Unit -> Writer) -> List CoreEffect -> HashMap String CoreDefinition -> String -> CoreTerm -> Option (List CoreDefinition, CoreTerm)
+specialize-call: (Unit -> Writer) -> list/List CoreEffect -> HashMap String CoreDefinition -> String -> CoreTerm -> Option (list/List CoreDefinition, CoreTerm)
 specialize-call w effects defs target body =
   let candidate = expose defs body in case candidate of
     CHandle _ _ _ _ call h -> (case pe-spine call [] of
-      (CUse _ _ (GlobalSymbol name) "value" [], _) -> (case hash-map-lookup name defs of
+      (CUse _ _ (GlobalSymbol name) "value" [], _) -> (case hash-map/lookup name defs of
         Some source -> worker defs w effects target source candidate
         None -> None)
       _ -> None)
@@ -321,7 +323,7 @@ specialize-call w effects defs target body =
 
 -- Keep the selector at the entry. Each arm has independent evidence,
 -- payload layout and replay code. Bound cloning to a single split.
-specialize-choice: (Unit -> Writer) -> List CoreEffect -> HashMap String CoreDefinition -> String -> CoreTerm -> Option (List CoreDefinition, CoreTerm)
+specialize-choice: (Unit -> Writer) -> list/List CoreEffect -> HashMap String CoreDefinition -> String -> CoreTerm -> Option (list/List CoreDefinition, CoreTerm)
 specialize-choice w effects defs target body = case body of
   CIf sp ty test yes no | plain test ->
     (case (specialize-call w effects defs (target <> "$yes") yes, specialize-call w effects defs (target <> "$no") no) of
@@ -329,18 +331,18 @@ specialize-choice w effects defs target body = case body of
       _ -> None)
   _ -> specialize-call w effects defs target body
 
-rewrite-entry: (Unit -> Writer) -> List CoreEffect -> HashMap String CoreDefinition -> CoreDefinition -> List CoreDefinition
+rewrite-entry: (Unit -> Writer) -> list/List CoreEffect -> HashMap String CoreDefinition -> CoreDefinition -> list/List CoreDefinition
 rewrite-entry w effects defs d = case (d.clauses, d.givens, d.openings, d.private-types, scheme-params d.scheme, scheme-requirements d.scheme) of
   ([CoreClause sp ps body], [], [], [], [], []) -> (case specialize-choice w effects defs (d.name <> "$handled") body of
     Some (clones, result) -> (CoreDefinition d.s d.name d.scheme d.openings d.givens d.private-types [CoreClause sp ps result]) : clones
     None -> [d])
   _ -> [d]
 
-index: List CoreDefinition -> HashMap String CoreDefinition -> HashMap String CoreDefinition
+index: list/List CoreDefinition -> HashMap String CoreDefinition -> HashMap String CoreDefinition
 index ds acc = case ds of
   [] -> acc
-  d : rest -> index rest (hash-map-insert d.name d acc)
+  d : rest -> index rest (hash-map/insert d.name d acc)
 
-specialize-handlers: Bool -> (Unit -> Writer) -> List CoreEffect -> List CoreDefinition -> List CoreDefinition
+specialize-handlers: Bool -> (Unit -> Writer) -> list/List CoreEffect -> list/List CoreDefinition -> list/List CoreDefinition
 specialize-handlers enabled w effects ds =
-  if enabled then concat-map (rewrite-entry w effects (index ds hash-map-empty)) ds else ds
+  if enabled then concat-map (rewrite-entry w effects (index ds hash-map/empty)) ds else ds

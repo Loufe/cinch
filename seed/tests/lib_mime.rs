@@ -233,7 +233,7 @@ fn mime_generated_cases(repo: &std::path::Path) -> std::collections::BTreeMap<St
         };
         reg_source.push_str(&format!(
             "\n  -- | Validate independent explicit association step {i}.\n\
-             \x20 {name} :: MimeRegistry -> Bool\n"
+             \x20 {name} :: mime/Registry -> Bool\n"
         ));
         match row["operation"].as_str().unwrap() {
             "add" => reg_source.push_str(&format!(

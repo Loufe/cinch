@@ -1,19 +1,22 @@
 
+import text/lex as lex
+import cinch/ast as ast
+import data/string as string
 import cinch/soa/index (u64-to-nat-clamped)
 import cinch/ast
 import cinch/parse/witness (witness-path, witness-suffix, witness-list, witness-value, witness-throw)
 import cinch/report
-import text/lex (span-start, span-end, span-line, span-col, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPrimFrag, TPunct, TLArrowOpt, TOpticDot, TEOF, LToken, lt-virtual, lt-token)
+import text/lex (span-start, span-end, span-col, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPrimFrag, TPunct, TLArrowOpt, TOpticDot, TEOF, LToken, lt-virtual, lt-token)
 import text/lex/token (Span)
-import data/array
+import data/array as array
 import data/bool
 import data/bytes
 import data/char
 import data/list
 import data/machine (eq-u64, gt-u64)
-import data/nat
+import data/nat hiding (sub)
 import data/option (Option, None, Some)
-import data/string
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/show (nat-to-string, char-string)
 import algebra/semigroup
 import cinch/parse/type (token-budget, is-colon-t, is-proj-dot-t, is-qual-slash-t, PBad, POk, Ps, bytes-to-string, is-punct-t, op-name-of)
@@ -210,7 +213,7 @@ parse-prim-uses fuel toks src acc =
 prim-immediate-number: List Char -> Nat -> Option Nat
 prim-immediate-number chars value = case chars of
   [] -> Some value
-  digit : rest -> let code = char-code digit in
+  digit : rest -> let code = code digit in
     if 48 <= code && code <= 57 then prim-immediate-number rest (value * 10 + (code - 48))
     else None
 parse-prim-immediates: List LToken -> List Nat -> Ps (List Nat)
@@ -376,7 +379,7 @@ parse-by-step fuel toks src fix =
   else case toks of
     t : rest -> let sp = sp-of t in case lt-token t of
       TWord "rewrite" -> parse-by-rewrite-step (fuel - 1) "rewrite" sp rest src fix
-      TVar name -> case parse-tactic-arg-groups (u64-to-nat-clamped (span-line sp)) rest [] of
+      TVar name -> case parse-tactic-arg-groups (u64-to-nat-clamped (lex/span-line sp)) rest [] of
         POk groups after ->
           if name == "todo" || name == "fuzz" || name == "bounded" then
             let prefix = if name == "fuzz" then "__fuzz__:" else if name == "bounded" then "__bounded__:" else "" in
@@ -408,8 +411,8 @@ parse-by-step fuel toks src fix =
                     [] -> PBad)
                 else (case parse-tactic-lemma-list canonical group of
                   Some items ->
-                    let encoded = if is-simp-name && list-length items == 0 then "simp"
-                                  else string-concat-all [canonical, "[", join-strings-with "," items, "]"] in
+                    let encoded = if is-simp-name && length-nat items == 0 then "simp"
+                                  else concat-all [canonical, "[", join-strings-with "," items, "]"] in
                     POk (ByBuiltIn encoded sp False) after
                   None -> parse-by-rewrite-step (fuel - 1) mode sp rest src fix)
               [g1, g2] ->
@@ -417,13 +420,13 @@ parse-by-step fuel toks src fix =
                   let kw = case g1 of [tok] -> (case lt-token tok of TVar w -> w; other -> ""); other -> "" in
                   if kw == "only" then
                     (case parse-tactic-lemma-list "simp" g2 of
-                      Some items -> POk (ByBuiltIn (string-concat-all ["simp_only[", join-strings-with "," items, "]"]) sp False) after
+                      Some items -> POk (ByBuiltIn (concat-all ["simp_only[", join-strings-with "," items, "]"]) sp False) after
                       None -> PBad)
                   else if kw == "at" then
                     (case g2 of
                       [arg] -> (case lt-token arg of
                         TOp "*" -> POk (ByBuiltIn "simp_all" sp False) after
-                        TVar h -> POk (ByBuiltIn (string-concat-all ["simp_at(", h, ")"]) sp False) after
+                        TVar h -> POk (ByBuiltIn (concat-all ["simp_at(", h, ")"]) sp False) after
                         other -> PBad)
                       other -> PBad)
                   else PBad
@@ -432,15 +435,15 @@ parse-by-step fuel toks src fix =
           else if name == "split" then (case groups of
             [] -> POk (ByBuiltIn "split" sp False) after
             other -> PBad)
-          else if is-param-builtin-tactic-name name && list-length groups > 0 then
-            let encoded = string-concat-all [name, "(", tactic-groups-to-str groups, ")"] in
+          else if is-param-builtin-tactic-name name && length-nat groups > 0 then
+            let encoded = concat-all [name, "(", tactic-groups-to-str groups, ")"] in
             POk (ByBuiltIn encoded sp False) after
-          else if is-builtin-tactic-name name && list-length groups == 0 then
+          else if is-builtin-tactic-name name && length-nat groups == 0 then
             POk (ByBuiltIn name sp False) after
           else POk (ByMacro name groups sp) after
         PBad -> PBad
       TCon seg -> case parse-tactic-head-path [seg] rest of
-        POk path after-head -> case parse-tactic-arg-groups (u64-to-nat-clamped (span-line sp)) after-head [] of
+        POk path after-head -> case parse-tactic-arg-groups (u64-to-nat-clamped (lex/span-line sp)) after-head [] of
           POk groups after -> POk (ByMacro path groups sp) after
           PBad -> PBad
         PBad -> PBad
@@ -455,7 +458,7 @@ parse-by-steps fuel in-braces allow-alt layout-col toks src fix acc =
     t : rest | in-braces && is-punct-t (lt-token t) "}" && not (lt-virtual t) ->
       POk (reverse acc) rest
     other ->
-      let step-line = case toks of t : _ -> u64-to-nat-clamped (span-line (sp-of t)); [] -> 0 in
+      let step-line = case toks of t : _ -> u64-to-nat-clamped (lex/span-line (sp-of t)); [] -> 0 in
       case parse-by-step (fuel - 1) toks src fix of
         PBad -> PBad
         POk step after -> case after of
@@ -465,10 +468,10 @@ parse-by-steps fuel in-braces allow-alt layout-col toks src fix acc =
             let is-brace-close = in-braces && is-punct-t (lt-token sep) "}" && not (lt-virtual sep) in
             let is-brace-nl = in-braces && not is-alt && not is-semi && not is-brace-close
                   && not (case lt-token sep of TEOF -> True; _ -> False)
-                  && u64-to-nat-clamped (span-line (sp-of sep)) > step-line in
+                  && u64-to-nat-clamped (lex/span-line (sp-of sep)) > step-line in
             let is-layout-next = not in-braces && not is-alt && (case layout-col of
                   Some col -> starts-layout-tactic-tok sep
-                    && u64-to-nat-clamped (span-line (sp-of sep)) > step-line
+                    && u64-to-nat-clamped (lex/span-line (sp-of sep)) > step-line
                     && u64-to-nat-clamped (span-col (sp-of sep)) == col
                   None -> False) in
             if is-alt then parse-by-steps (fuel - 1) in-braces allow-alt layout-col more src fix ((mark-step-alt step) : acc)
@@ -488,7 +491,7 @@ parse-by-tactic-body fuel by-sp allow-alt toks src fix =
       let in-braces = is-punct-t (lt-token next) "{" && not (lt-virtual next) in
       let body-toks = if in-braces then rest else next : rest in
       let layout-col =
-            if not in-braces && not (lt-virtual next) && gt-u64 (span-line (sp-of next)) (span-line by-sp) then
+            if not in-braces && not (lt-virtual next) && gt-u64 (lex/span-line (sp-of next)) (lex/span-line by-sp) then
               Some (u64-to-nat-clamped (span-col (sp-of next)))
             else None in
       case parse-by-steps (fuel - 1) in-braces allow-alt layout-col body-toks src fix [] of
@@ -607,17 +610,17 @@ parse-calc fuel toks src fix =
         let sp = sp-of kw in
         let is-braced = is-punct-t (lt-token next) "{" && not (lt-virtual next) in
         let is-layout = not is-braced && not (lt-virtual next)
-              && gt-u64 (span-line (sp-of next)) (span-line sp)
+              && gt-u64 (lex/span-line (sp-of next)) (lex/span-line sp)
               && not (is-punct-t (lt-token next) "}" || (case lt-token next of TEOF -> True; _ -> False)) in
         if is-braced then
           case parse-calc-steps (fuel - 1) sp True None rest src fix None 0 [] of
-            POk bindings tail | list-length bindings > 0 ->
+            POk bindings tail | length-nat bindings > 0 ->
               let close = EApp sp (EVar sp "Proof.search") (ELitStr sp "omega linarith grind simp ring positivity") in
               POk (ELetScope sp (ELocalGroup sp (local-spine sp bindings) close)) tail
             other -> PBad
         else if is-layout then
           case parse-calc-steps (fuel - 1) sp False (Some (u64-to-nat-clamped (span-col (sp-of next)))) (next : rest) src fix None 0 [] of
-            POk bindings tail | list-length bindings > 0 ->
+            POk bindings tail | length-nat bindings > 0 ->
               let close = EApp sp (EVar sp "Proof.search") (ELitStr sp "omega linarith grind simp ring positivity") in
               POk (ELetScope sp (ELocalGroup sp (local-spine sp bindings) close)) tail
             other -> PBad
@@ -638,7 +641,7 @@ section raw = case raw of
 section-body: List Pat -> Expr -> (List Pat, Expr)
 section-body args e = case e of
   EVar sp "_" ->
-    let name = "section$" <> nat-to-string (list-length args)
+    let name = "section$" <> nat-to-string (length-nat args)
     in (PVar sp name : args, EVar sp name)
   EApp sp f x -> section-pair args (EApp sp) f x
   EBin sp op a b -> section-pair args (EBin sp op) a b
@@ -701,10 +704,10 @@ chain-loop fuel lhs toks src minp fix =
           if assoc == "undeclared" then
             (case parse-app (fuel - 1) rest src fix of
               POk rhs remaining -> chain-loop (fuel - 1)
-                (EUnmodeled (sp-of t) (string-concat-all ["undeclared operator `", op, "`"]))
+                (EUnmodeled (sp-of t) (concat-all ["undeclared operator `", op, "`"]))
                 remaining src minp fix
               PBad -> PBad)
-          else if lt-i64 (nat-cmp prec minp) 0 then POk lhs toks
+          else if lt-i64 (cmp prec minp) 0 then POk lhs toks
           else if assoc == "right" then chain-right (fuel - 1) lhs op rest src prec minp fix
           else chain-left (fuel - 1) lhs op rest src prec minp fix
       None -> POk lhs toks
@@ -789,7 +792,7 @@ record-init-step fuel sp build toks src fix acc =
               record-init-separator (fuel - 1) sp build remaining src fix ((ERecordInit (sp-of equals) path (Some value) (EArgsEnd (sp-of equals))) : acc)
             PBad -> PBad)
         other ->
-          if list-length path == 1 then
+          if length-nat path == 1 then
             let fsp = list-start-span other in
             record-init-separator (fuel - 1) sp build other src fix ((ERecordInit fsp path None (EArgsEnd fsp)) : acc)
           else PBad
@@ -944,9 +947,9 @@ parse-atom-base fuel toks src fix =
         let (full, sym-sp, tail) = parse-tick-symbol-tail (sp-of t) name rest in
         POk (ELitSym sym-sp full) tail
       TStr b -> POk (ELitStr (sp-of t) (bytes-to-string b)) rest
-      TChar n -> case u32-to-char n of
+      TChar n -> case from-u32 n of
         Some c -> POk (ELitChar (sp-of t) (char-string c)) rest
-        None -> POk (ELitChar (sp-of t) empty-string) rest
+        None -> POk (ELitChar (sp-of t) empty) rest
       TVar s ->
         if s == "handler" then parse-handler (fuel - 1) (sp-of t) rest src fix
         else if is-quote-block-name s then (case rest of
@@ -1161,12 +1164,12 @@ parse-do-statement-list-f fuel toks src fix =
                 POk value tail ->
                   let prefix = if is-opt-arrow then "#try:" else "" in
                   (case pattern of
-                    PVar sp name -> POk [EBind sp (string-concat prefix name) value] tail
-                    PWild sp -> POk [EBind sp (string-concat prefix "_") value] tail
+                    PVar sp name -> POk [EBind sp (string/concat prefix name) value] tail
+                    PWild sp -> POk [EBind sp (string/concat prefix "_") value] tail
                     other | is-irrefutable-do-tuple pattern ->
                       let psp = pat-span pattern in
                       let tmp = "#do-pat" in
-                      POk [EBind psp (string-concat prefix tmp) value, EDoLet psp True (local-spine psp [LocalStrict pattern (EVar psp tmp)])] tail
+                      POk [EBind psp (string/concat prefix tmp) value, EDoLet psp True (local-spine psp [LocalStrict pattern (EVar psp tmp)])] tail
                     other -> POk [EUnmodeled (pat-span pattern) "refutable do binding needs a typed provider failure operation"] tail)
                 PBad -> PBad)
             else case parse-expr-f (fuel - 1) toks src fix of
@@ -1207,8 +1210,8 @@ using-statement sp pattern value close = case pattern of
   other -> EUnmodeled (pat-span pattern) "a using binding pattern must be a variable or _"
 using-ebind: Span -> String -> Expr -> Option Expr -> Expr
 using-ebind sp binder value close = case close of
-  None -> EBind sp (string-concat "#using-default:" binder) value
-  Some c -> EBind sp (string-concat "#using:" binder) (ETuple sp (EArg sp value (EArg sp c (EArgsEnd sp))))
+  None -> EBind sp (string/concat "#using-default:" binder) value
+  Some c -> EBind sp (string/concat "#using:" binder) (ETuple sp (EArg sp value (EArg sp c (EArgsEnd sp))))
 
 #[decreases(fuel)]
 parse-do-statement-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Expr

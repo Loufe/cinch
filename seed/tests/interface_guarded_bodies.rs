@@ -16,7 +16,7 @@ fn guarded_bodies_retain_actual_code_and_formal_scope() {
     let body = method.checked.body.as_ref().expect("actual Nat subtraction body");
     assert_eq!(body.parameters, 2);
     assert_eq!(body.root, GuardedNatExpr::Subtract(Box::new(GuardedNatExpr::Argument(0)), Box::new(GuardedNatExpr::Argument(1))));
-    let original = provider("nat-sub x y");
+    let original = provider("nat/sub x y");
     let changed = provider("x");
     let contract = |iface: &Iface| iface.exports.instances.iter().find(|instance| instance.id == "A.Operation_Nat").unwrap().method_contracts[0].checked.clone();
     let first = contract(&original); let second = contract(&changed);

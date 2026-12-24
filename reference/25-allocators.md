@@ -121,10 +121,11 @@ The program below allocates a 1 MiB buffer per step and keeps every buffer in a 
 
 <!-- cinch:run exit=73 -->
 ```cinch
+import data/bytes as bytes
 import data/list
 
 grow: Int -> List Bytes -> Int
-grow n acc = grow (n + 1) (Cons (bytes-new 1048576) acc)
+grow n acc = grow (n + 1) (Cons (bytes/new 1048576) acc)
 
 main: Int
 main = grow 0 Nil
@@ -168,15 +169,16 @@ Because the 35-bit count can represent more references than the heap cap can hol
 Batch computations such as request parsers or AST passes often create many short-lived nodes that you want to reclaim all at once, or bound by a strict byte budget so an oversized input fails cleanly instead of terminating the process. The standard library module [`effect/arena`](../library/effect/arena.md) provides a region-delimited bump arena with `O(1)` prompt escape and an optional byte cap:
 
 ```cinch
-with-arena: (forall (r: Region). ArenaToken r e -> [] a) -> Result e a
-with-arena-budget: I64 -> (forall (r: Region). ArenaToken r BudgetError -> [] a) -> Result BudgetError a
-arena-abort: forall (r: Region) e a. ArenaToken r e -> e -> a
+with-arena: (forall (r: Region). arena/Token r e -> [] a) -> Result e a
+with-arena-budget: I64 -> (forall (r: Region). arena/Token r BudgetError -> [] a) -> Result BudgetError a
+arena-abort: forall (r: Region) e a. arena/Token r e -> e -> a
 ```
 
 Allocations inside the pure callback run in a dedicated bump arena scoped to the fresh region `r`. Calling `arena-abort tok err` or exceeding the byte budget in `with-arena-budget` jumps back to the prompt in `O(1)`, reclaiming every arena chunk and returning `Err err` or `Err Exhausted` instead of exiting the process with code `73`:
 
 <!-- cinch:run exit=42 -->
 ```cinch
+import effect/arena as arena
 import data/result
 import effect/arena
 
@@ -192,9 +194,9 @@ alloc-many n acc =
       Link h _ -> h
   else alloc-many (n - 1) (Link n acc)
 
-deep-abort: forall (r: Region). ArenaToken r Int -> Int -> Int
+deep-abort: forall (r: Region). arena/Token r Int -> Int -> Int
 deep-abort tok depth =
-  if depth <= 0 then arena-abort tok 40
+  if depth <= 0 then arena/abort tok 40
   else deep-abort tok (depth - 1) + 1
 
 main: Int
@@ -217,7 +219,7 @@ main =
 
 Four static checks keep `O(1)` escape sound without stack unwinding:
 
-1. **Rank-2 region isolation.** The region `r` on `ArenaToken r e` is universally quantified inside the callback argument, so the token can never escape its scope or be forged outside.
+1. **Rank-2 region isolation.** The region `r` on `arena/Token r e` is universally quantified inside the callback argument, so the token can never escape its scope or be forged outside.
 2. **Escape-safe return and error types.** Both the normal return type `a` and the abort error type `e` must be arena-escape-safe (scalars such as `Bool`, `Int`, `Nat`, `Unit`, or nullary enums) so no pointer into the reclaimed arena can outlive the scope:
 
 <!-- cinch:reject contains="cannot escape" -->
@@ -300,5 +302,5 @@ When you put an allocation budget on a hot path or a real-time loop, you need to
 | `#[no-alloc]` | **Implemented.** Rejects any allocation site inside the definition. |
 | `#[alloc("once")]` | **Implemented.** Bounds the definition to at most one allocation site per call. |
 | `#[alloc("bounded(n)")]` | **Implemented.** Verifies that every execution path performs at most `n` allocations. |
-| `#[alloc("in-place")]` | **Implemented.** Functional-in-place reuse check: requires every constructor allocation to match a destructured input cell of compatible size, and every consuming copy-on-write container update (such as `array-set` or `vector-set`) to receive a uniquely owned container, forbidding fresh allocations and unverified callees. |
+| `#[alloc("in-place")]` | **Implemented.** Functional-in-place reuse check: requires every constructor allocation to match a destructured input cell of compatible size, and every consuming copy-on-write container update (such as `array/set` or `vector/set`) to receive a uniquely owned container, forbidding fresh allocations and unverified callees. |
 | Proven-bound startup pool | **Implemented.** `#![global-allocator("pool")]` pre-claims a fixed-capacity pool sized from `main`'s verified allocation bound. |

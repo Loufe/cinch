@@ -114,7 +114,7 @@ fn refusal_bit_names_the_construction_failure() {
     // is unaffected (the sample denominators are non-zero), so the code
     // is exactly that bit.
     let mutated = RATIONAL.replace(
-        "if eq-i64 (int-cmp d 0) 0 then Err ZeroDenominator",
+        "if eq-i64 (int/cmp d 0) 0 then Err ZeroDenominator",
         "if False then Err ZeroDenominator",
     );
     assert_ne!(mutated, RATIONAL, "the mutation must apply to the module source");

@@ -6,17 +6,18 @@
 -- scanner owns lexical classes; this module owns only the indentation
 -- discipline, so a change to one never rewrites the other.
 
-import text/lex/token (Span, span-line, span-col, LToken, Token, mk-ltoken, lt-span, lt-token, eq-token
-  , TVar, TCon, TWord, TPunct, TAttr, TInnerAttr, TColon, TQualSlash, TProjDot, TOpticDot
-  , TEOF, Lexed, LexedTokens, LexedFail, LexErrorKind, LayoutTooShallow, MismatchedDelimiter
+import data/list as list
+import text/lex/token as token
+import text/lex/token (Span, span-col, LToken, Token, mk-ltoken, lt-span, lt-token, TVar, TCon, TWord, TPunct, TAttr, TInnerAttr, TColon, TQualSlash, TProjDot, TOpticDot
+  , TEOF, Lexed, Tokens, Fail, ErrorKind, LayoutTooShallow, MismatchedDelimiter
   , InWithoutLet, InCrossesDelimiter, HeaderWhere)
 import data/bool
 import data/machine (eq-u64, lt-u64, le-u64, ge-u64, wrapping-add-u64, wrapping-sub-u64)
 import data/nat
 import data/option (Option, None, Some)
-import data/string
+import data/string hiding (from-int, from-i64)
 
-export layout-tokens
+export tokens
 
 -- The layout pass (the compiler's `layout`).
 --
@@ -135,14 +136,14 @@ hp-module h = case h of HPend c d m -> m
 -- the root block is still to be established, and the last word's
 -- position (for `named instance`, `unsafe prim`).
 data Lay
-  | Lay: List LToken -> List Frame -> Option Span -> Option Token -> Option (Span, Bool)
-      -> Option HeaderPending -> Option (List LToken, Span) -> List (U64, U64) -> Bool -> Bool
-      -> Bool -> Option (String, Span) -> List (U64, U64) -> Lay
+  | Lay: list/List LToken -> list/List Frame -> Option Span -> Option Token -> Option (Span, Bool)
+      -> Option HeaderPending -> Option (list/List LToken, Span) -> list/List (U64, U64) -> Bool -> Bool
+      -> Bool -> Option (String, Span) -> list/List (U64, U64) -> Lay
 
-lay-out: Lay -> List LToken
+lay-out: Lay -> list/List LToken
 lay-out l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> o
 
-lay-stack: Lay -> List Frame
+lay-stack: Lay -> list/List Frame
 lay-stack l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> s
 
 lay-prev: Lay -> Option Span
@@ -157,10 +158,10 @@ lay-pend l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> ps
 lay-header: Lay -> Option HeaderPending
 lay-header l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> hp
 
-lay-do-end: Lay -> Option (List LToken, Span)
+lay-do-end: Lay -> Option (list/List LToken, Span)
 lay-do-end l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> dp
 
-lay-handles: Lay -> List (U64, U64)
+lay-handles: Lay -> list/List (U64, U64)
 lay-handles l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> hs
 
 lay-with: Lay -> Bool
@@ -175,29 +176,29 @@ lay-at-root l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> at
 lay-last-word: Lay -> Option (String, Span)
 lay-last-word l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> lw
 
-lay-tries: Lay -> List (U64, U64)
+lay-tries: Lay -> list/List (U64, U64)
 lay-tries l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> ts
 
 -- One field at a time: a record update would need every field spelled
 -- at every call site.
 push-tok: LToken -> Lay -> Lay
-push-tok t l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay (Cons t o) s p pk ps hp dp hs wp ei at lw ts
+push-tok t l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay (list/Cons t o) s p pk ps hp dp hs wp ei at lw ts
 
 push-frame: Lay -> Frame -> Lay
-push-frame l f = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o (Cons f s) p pk ps hp dp hs wp ei at lw ts
+push-frame l f = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o (list/Cons f s) p pk ps hp dp hs wp ei at lw ts
 
 pop-frame: Lay -> Lay
 pop-frame l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o (tail-frames s) p pk ps hp dp hs wp ei at lw ts
 
-tail-frames: List Frame -> List Frame
+tail-frames: list/List Frame -> list/List Frame
 tail-frames fs = case fs of
-  Cons f rest -> rest
-  Nil -> Nil
+  list/Cons f rest -> rest
+  list/Nil -> list/Nil
 
-top-frame: List Frame -> Option Frame
+top-frame: list/List Frame -> Option Frame
 top-frame fs = case fs of
-  Cons f rest -> Some f
-  Nil -> None
+  list/Cons f rest -> Some f
+  list/Nil -> None
 
 set-pend: Lay -> Span -> Bool -> Lay
 set-pend l sp pi = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o s p pk (Some (sp, pi)) hp dp hs wp ei at lw ts
@@ -208,10 +209,10 @@ clear-pend l = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o s p pk
 set-header: Lay -> Option HeaderPending -> Lay
 set-header l h = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o s p pk ps h dp hs wp ei at lw ts
 
-set-do-end: Lay -> Option (List LToken, Span) -> Lay
+set-do-end: Lay -> Option (list/List LToken, Span) -> Lay
 set-do-end l d = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o s p pk ps hp d hs wp ei at lw ts
 
-set-handles: Lay -> List (U64, U64) -> Lay
+set-handles: Lay -> list/List (U64, U64) -> Lay
 set-handles l h = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o s p pk ps hp dp h wp ei at lw ts
 
 set-with: Lay -> Bool -> Lay
@@ -223,7 +224,7 @@ set-explicit-in l b = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o
 set-at-root: Lay -> Bool -> Lay
 set-at-root l b = case l of Lay o s p pk ps hp dp hs wp ei at lw ts -> Lay o s p pk ps hp dp hs wp ei b lw ts
 
-set-tries: Lay -> List (U64, U64) -> Lay
+set-tries: Lay -> list/List (U64, U64) -> Lay
 set-tries l ts = case l of Lay o s p pk ps hp dp hs wp ei at lw old -> Lay o s p pk ps hp dp hs wp ei at lw ts
 
 -- Record the token just emitted and the last-word fact the header rules
@@ -240,26 +241,26 @@ last-word-of t sp = case t of
   _ -> None
 
 -- Frame-stack operations the line-start and `in` rules use.
-has-delim: List Frame -> Bool
+has-delim: list/List Frame -> Bool
 has-delim fs = case fs of
-  Nil -> False
-  Cons f rest -> if is-implicit f then has-delim rest else True
+  list/Nil -> False
+  list/Cons f rest -> if is-implicit f then has-delim rest else True
 
-find-let-frame: List Frame -> Option U64
+find-let-frame: list/List Frame -> Option U64
 find-let-frame fs = find-let-frame-at fs 0
 
-find-let-frame-at: List Frame -> U64 -> Option U64
+find-let-frame-at: list/List Frame -> U64 -> Option U64
 find-let-frame-at fs i = case fs of
-  Nil -> None
-  Cons f rest ->
+  list/Nil -> None
+  list/Cons f rest ->
     if is-implicit f then
       if frame-is-let f then Some i else find-let-frame-at rest (wrapping-add-u64 i 1)
     else None
 
-frame-count: List Frame -> U64
+frame-count: list/List Frame -> U64
 frame-count fs = case fs of
-  Nil -> 0
-  Cons y ys -> wrapping-add-u64 1 (frame-count ys)
+  list/Nil -> 0
+  list/Cons y ys -> wrapping-add-u64 1 (frame-count ys)
 
 pop-to-let: Lay -> U64 -> Span -> Lay
 pop-to-let l let-at sp =
@@ -277,47 +278,47 @@ pop-n-frames l n sp =
 #[diverges]
 close-all-implicit: Lay -> Span -> Lay
 close-all-implicit l sp = case lay-stack l of
-  Cons f fs ->
+  list/Cons f fs ->
     if is-implicit f then
       close-all-implicit (push-tok (virtual-tok sp (TPunct ("}"))) (pop-frame l)) sp
     else l
-  Nil -> l
+  list/Nil -> l
 
 #[diverges]
 close-outdented: Lay -> Span -> Lay
 close-outdented l sp = case lay-stack l of
-  Cons f fs ->
+  list/Cons f fs ->
     if is-implicit f && lt-u64 (span-col sp) (frame-col f) then
       close-outdented (push-tok (virtual-tok sp (TPunct ("}"))) (pop-frame l)) sp
     else l
-  Nil -> l
+  list/Nil -> l
 
 line-start: Lay -> Span -> Lay
 line-start l sp = case lay-prev l of
   None -> l
   Some p ->
-    if eq-u64 (span-line sp) (span-line p) then l
+    if eq-u64 (token/span-line sp) (token/span-line p) then l
     else
       let l1 = close-outdented l sp in
       case lay-stack l1 of
-        Cons f fs ->
+        list/Cons f fs ->
           if is-implicit f && eq-u64 (span-col sp) (frame-col f) then
             push-tok (virtual-tok sp (TPunct (";"))) l1
           else l1
-        Nil -> l1
+        list/Nil -> l1
 
 -- A capability supply `with (x = e)` binds names at the group's top
 -- level, which confirms the group as a supply.
 mark-supply-bind: Lay -> Lay
 mark-supply-bind l = case lay-stack l of
-  Cons f fs ->
+  list/Cons f fs ->
     if is-implicit f then l
     else if eq-u8 (frame-flag f) 1 then
       case l of
         Lay o s p pk ps hp dp hs wp ei at lw ts ->
-          Lay o (Cons (FDelim (frame-delim f) 2) fs) p pk ps hp dp hs wp ei at lw ts
+          Lay o (list/Cons (FDelim (frame-delim f) 2) fs) p pk ps hp dp hs wp ei at lw ts
     else l
-  Nil -> l
+  list/Nil -> l
 
 -- Token predicates.
 is-eof-tok: Token -> Bool
@@ -327,17 +328,17 @@ is-eof-tok k = case k of
 
 is-punct-sp: Token -> String -> Bool
 is-punct-sp k sp = case k of
-  TPunct s -> string-compare s sp == 0
+  TPunct s -> compare s sp == 0
   _ -> False
 
 is-var-sp: Token -> String -> Bool
 is-var-sp k sp = case k of
-  TVar s -> string-compare s sp == 0
+  TVar s -> compare s sp == 0
   _ -> False
 
 is-word-sp: Token -> String -> Bool
 is-word-sp k sp = case k of
-  TWord s -> string-compare s sp == 0
+  TWord s -> compare s sp == 0
   _ -> False
 
 is-open-delim-tok: Token -> Bool
@@ -398,12 +399,12 @@ is-con-kind k = case k of
   other -> False
 
 -- The token after the head of the remaining stream.
-second-kind: List LToken -> Option Token
+second-kind: list/List LToken -> Option Token
 second-kind toks = case toks of
-  Nil -> None
-  Cons t rest -> case rest of
-    Nil -> None
-    Cons t2 rest2 -> Some (lt-token t2)
+  list/Nil -> None
+  list/Cons t rest -> case rest of
+    list/Nil -> None
+    list/Cons t2 rest2 -> Some (lt-token t2)
 
 -- The token positions that read as a field of the preceding path or
 -- record (`x: T`, `f = e`, `..r`, `p.x`), not as a construct opener.
@@ -414,13 +415,13 @@ is-field-punct-next next = case next of
     || is-punct-sp t ("}") || is-proj-dot-tok t
 
 -- The index of the `)` matching the `(` at the head of `toks`.
-find-matching-rparen: List LToken -> Option U64
+find-matching-rparen: list/List LToken -> Option U64
 find-matching-rparen toks = rparen-loop toks 0 0
 
-rparen-loop: List LToken -> U64 -> U64 -> Option U64
+rparen-loop: list/List LToken -> U64 -> U64 -> Option U64
 rparen-loop toks idx depth = case toks of
-  Nil -> None
-  Cons t rest ->
+  list/Nil -> None
+  list/Cons t rest ->
     let k = lt-token t in
     if is-eof-tok k then None
     else if is-punct-sp k ("(") then rparen-loop rest (wrapping-add-u64 idx 1) (wrapping-add-u64 depth 1)
@@ -431,13 +432,13 @@ rparen-loop toks idx depth = case toks of
     else rparen-loop rest (wrapping-add-u64 idx 1) depth
 
 -- The index of the `}` matching the `{` at the head of `toks`.
-find-matching-rbrace: List LToken -> Option U64
+find-matching-rbrace: list/List LToken -> Option U64
 find-matching-rbrace toks = rbrace-loop toks 0 0
 
-rbrace-loop: List LToken -> U64 -> U64 -> Option U64
+rbrace-loop: list/List LToken -> U64 -> U64 -> Option U64
 rbrace-loop toks idx depth = case toks of
-  Nil -> None
-  Cons t rest ->
+  list/Nil -> None
+  list/Cons t rest ->
     let k = lt-token t in
     if is-eof-tok k then None
     else if is-punct-sp k ("{") then rbrace-loop rest (wrapping-add-u64 idx 1) (wrapping-add-u64 depth 1)
@@ -448,24 +449,24 @@ rbrace-loop toks idx depth = case toks of
     else rbrace-loop rest (wrapping-add-u64 idx 1) depth
 
 -- The token at offset `n` of a stream.
-tok-at: List LToken -> U64 -> Option LToken
+tok-at: list/List LToken -> U64 -> Option LToken
 tok-at toks n = case toks of
-  Nil -> None
-  Cons t rest -> if eq-u64 n 0 then Some t else tok-at rest (wrapping-sub-u64 n 1)
+  list/Nil -> None
+  list/Cons t rest -> if eq-u64 n 0 then Some t else tok-at rest (wrapping-sub-u64 n 1)
 
 -- Is the `{` at the head of `toks` a header's implicit type binder
 -- (`{a}`, `{r: Region}`, `{f: Type -> Type}`) rather than an explicit
 -- `{ item ; ... }` body block? A binder holds no `;` or `=` at its top
 -- level, and the token after it continues the header on the same line or
 -- on a deeper one.
-is-implicit-binder-brace: List LToken -> U64 -> Bool
+is-implicit-binder-brace: list/List LToken -> U64 -> Bool
 is-implicit-binder-brace toks header-col =
   case find-matching-rbrace toks of
     None -> False
     Some close ->
       if has-stmt-punct toks close then False
       else
-        let close-line = case tok-at toks close of None -> 0; Some t -> span-line (lt-span t) in
+        let close-line = case tok-at toks close of None -> 0; Some t -> token/span-line (lt-span t) in
         let after = tok-at toks (wrapping-add-u64 close 1) in
         case after of
           None -> False
@@ -474,19 +475,19 @@ is-implicit-binder-brace toks header-col =
             let sp = lt-span t in
             if is-eof-tok k || is-punct-sp k (";") || is-punct-sp k ("}") || is-punct-sp k (")")
                 || is-punct-sp k ("]") || is-word-sp k "where" then False
-            else if eq-u64 (span-line sp) close-line then True
+            else if eq-u64 (token/span-line sp) close-line then True
             else lt-u64 header-col (span-col sp)
 
 -- Does the region up to `close` hold a `;` or `=` at depth 1?
-has-stmt-punct: List LToken -> U64 -> Bool
+has-stmt-punct: list/List LToken -> U64 -> Bool
 has-stmt-punct toks close = stmt-punct-loop toks 0 0 close
 
-stmt-punct-loop: List LToken -> U64 -> U64 -> U64 -> Bool
+stmt-punct-loop: list/List LToken -> U64 -> U64 -> U64 -> Bool
 stmt-punct-loop toks idx depth close =
   if le-u64 close idx then False
   else case toks of
-    Nil -> False
-    Cons t rest ->
+    list/Nil -> False
+    list/Cons t rest ->
       let k = lt-token t in
       if is-punct-sp k ("{") then stmt-punct-loop rest (wrapping-add-u64 idx 1) (wrapping-add-u64 depth 1) close
       else if is-punct-sp k ("}") then stmt-punct-loop rest (wrapping-add-u64 idx 1) (wrapping-sub-u64 depth 1) close
@@ -496,7 +497,7 @@ stmt-punct-loop toks idx depth close =
 -- Is the paren at the head of `toks` a header parameter or constraint
 -- group (`(b: a)`, `(Eq a) =>`) rather than a body item starting with an
 -- operator (`(+) : ...`)?
-is-header-param-paren: List LToken -> Bool
+is-header-param-paren: list/List LToken -> Bool
 is-header-param-paren toks =
   case find-matching-rparen toks of
     None -> False
@@ -513,15 +514,15 @@ is-symbol-op k = case k of
   TOp s -> True
   _ -> False
 
-paren-has-colon: List LToken -> U64 -> Bool
+paren-has-colon: list/List LToken -> U64 -> Bool
 paren-has-colon toks close = colon-loop toks 0 0 close
 
-colon-loop: List LToken -> U64 -> U64 -> U64 -> Bool
+colon-loop: list/List LToken -> U64 -> U64 -> U64 -> Bool
 colon-loop toks idx depth close =
   if le-u64 close idx then False
   else case toks of
-    Nil -> False
-    Cons t rest ->
+    list/Nil -> False
+    list/Cons t rest ->
       let k = lt-token t in
       if is-punct-sp k ("(") || is-punct-sp k ("[") || is-punct-sp k ("{") then
         colon-loop rest (wrapping-add-u64 idx 1) (wrapping-add-u64 depth 1) close
@@ -532,46 +533,46 @@ colon-loop toks idx depth close =
 
 -- Is the effect path at the head of `toks` one or more `var/` segments
 -- then a constructor (`IO`, `cinch/type/IO`)?
-is-effect-path-at: List LToken -> Bool
+is-effect-path-at: list/List LToken -> Bool
 is-effect-path-at toks = effect-path-loop toks
 
 #[diverges]
-effect-path-loop: List LToken -> Bool
+effect-path-loop: list/List LToken -> Bool
 effect-path-loop toks =
   if is-var-kind (head-kind toks) && is-qual-at toks 1 then
     effect-path-loop (drop-n toks 2)
   else is-con-kind (head-kind toks)
 
-head-kind: List LToken -> Option Token
+head-kind: list/List LToken -> Option Token
 head-kind toks = case toks of
-  Nil -> None
-  Cons t rest -> Some (lt-token t)
+  list/Nil -> None
+  list/Cons t rest -> Some (lt-token t)
 
-is-qual-at: List LToken -> U64 -> Bool
+is-qual-at: list/List LToken -> U64 -> Bool
 is-qual-at toks n = case tok-at toks n of
   Some t -> (case lt-token t of TQualSlash -> True; other -> False)
   None -> False
 
-drop-n: List LToken -> U64 -> List LToken
+drop-n: list/List LToken -> U64 -> list/List LToken
 drop-n toks n = case toks of
-  Nil -> Nil
-  Cons t rest -> if eq-u64 n 0 then toks else drop-n rest (wrapping-sub-u64 n 1)
+  list/Nil -> list/Nil
+  list/Cons t rest -> if eq-u64 n 0 then toks else drop-n rest (wrapping-sub-u64 n 1)
 
 -- Is the `with` at the head of `withs` the inline-handler form
 -- `handle e with Eff`? The effect path must be followed by an explicit
 -- handler block (`{` holding `->` clauses and no `;`/`=`) or by an
 -- indented clause line deeper than the enclosing block, starting with
 -- `return` or a `pat ->`.
-is-inline-handle-with: List LToken -> U64 -> U64 -> Bool
+is-inline-handle-with: list/List LToken -> U64 -> U64 -> Bool
 is-inline-handle-with withs with-line handle-col =
   let after-path = skip-effect-path withs in
   let after-arg = skip-effect-argument after-path with-line in
   case head-kind after-arg of
     None -> False
     Some next ->
-      let sp = case after-arg of Cons t rest -> lt-span t; Nil -> Span 0 0 0 0 in
+      let sp = case after-arg of list/Cons t rest -> lt-span t; list/Nil -> Span 0 0 0 0 in
       if is-punct-sp next ("{") then explicit-handler-block after-arg
-      else if lt-u64 with-line (span-line sp) && lt-u64 handle-col (span-col sp) then
+      else if lt-u64 with-line (token/span-line sp) && lt-u64 handle-col (span-col sp) then
         if is-word-sp next "return" then True
         else if is-var-kind (Some next) || is-punct-sp next ("(") then clause-line-follows after-arg
         else False
@@ -579,7 +580,7 @@ is-inline-handle-with withs with-line handle-col =
 
 -- Advance past the effect path's segments.
 #[diverges]
-skip-effect-path: List LToken -> List LToken
+skip-effect-path: list/List LToken -> list/List LToken
 skip-effect-path toks =
   if is-var-kind (head-kind toks) && is-qual-at toks 1 then
     skip-effect-path (drop-n toks 2)
@@ -588,47 +589,47 @@ skip-effect-path toks =
 
 -- Skip an optional single same-line argument (a region or type atom)
 -- after the effect name.
-skip-effect-argument: List LToken -> U64 -> List LToken
+skip-effect-argument: list/List LToken -> U64 -> list/List LToken
 skip-effect-argument toks with-line = case toks of
-  Nil -> toks
-  Cons t rest ->
-    if not (eq-u64 (span-line (lt-span t)) with-line) then toks
+  list/Nil -> toks
+  list/Cons t rest ->
+    if not (eq-u64 (token/span-line (lt-span t)) with-line) then toks
     else
       let k = lt-token t in
-      if is-var-kind (Some k) || is-con-kind (Some k) then skip-qual-segments (Cons t rest) 1
+      if is-var-kind (Some k) || is-con-kind (Some k) then skip-qual-segments (list/Cons t rest) 1
       else if is-punct-sp k ("(") then
-        (case find-matching-rparen (Cons t rest) of
-          Some close -> drop-n (Cons t rest) (wrapping-add-u64 close 1)
+        (case find-matching-rparen (list/Cons t rest) of
+          Some close -> drop-n (list/Cons t rest) (wrapping-add-u64 close 1)
           None -> toks)
       else toks
 
 #[diverges]
-skip-qual-segments: List LToken -> U64 -> List LToken
+skip-qual-segments: list/List LToken -> U64 -> list/List LToken
 skip-qual-segments toks n =
   if is-qual-at toks n && (is-var-kind (kind-at toks (wrapping-add-u64 n 1))
       || is-con-kind (kind-at toks (wrapping-add-u64 n 1))) then
     skip-qual-segments toks (wrapping-add-u64 n 2)
   else drop-n toks n
 
-kind-at: List LToken -> U64 -> Option Token
+kind-at: list/List LToken -> U64 -> Option Token
 kind-at toks n = case tok-at toks n of
   None -> None
   Some t -> Some (lt-token t)
 
 -- An explicit handler block: `{` whose top level holds a `->` clause and
 -- no `;` or `=`.
-explicit-handler-block: List LToken -> Bool
+explicit-handler-block: list/List LToken -> Bool
 explicit-handler-block toks =
   case find-matching-rbrace toks of
     None -> False
     Some close -> handler-block-loop toks 0 0 close
 
-handler-block-loop: List LToken -> U64 -> U64 -> U64 -> Bool
+handler-block-loop: list/List LToken -> U64 -> U64 -> U64 -> Bool
 handler-block-loop toks idx depth close =
   if le-u64 close idx then False
   else case toks of
-    Nil -> False
-    Cons t rest ->
+    list/Nil -> False
+    list/Cons t rest ->
       let k = lt-token t in
       if is-punct-sp k ("{") then handler-block-loop rest (wrapping-add-u64 idx 1) (wrapping-add-u64 depth 1) close
       else if is-punct-sp k ("}") then handler-block-loop rest (wrapping-add-u64 idx 1) (wrapping-sub-u64 depth 1) close
@@ -638,16 +639,16 @@ handler-block-loop toks idx depth close =
 
 -- Does the clause line at the head of `toks` reach a `->` before a `=`,
 -- `;`, `}` or `in`?
-clause-line-follows: List LToken -> Bool
+clause-line-follows: list/List LToken -> Bool
 clause-line-follows toks =
-  let line = case toks of Cons t rest -> span-line (lt-span t); Nil -> 0 in
+  let line = case toks of list/Cons t rest -> token/span-line (lt-span t); list/Nil -> 0 in
   clause-line-loop toks line
 
-clause-line-loop: List LToken -> U64 -> Bool
+clause-line-loop: list/List LToken -> U64 -> Bool
 clause-line-loop toks line = case toks of
-  Nil -> False
-  Cons t rest ->
-    if not (eq-u64 (span-line (lt-span t)) line) then False
+  list/Nil -> False
+  list/Cons t rest ->
+    if not (eq-u64 (token/span-line (lt-span t)) line) then False
     else
       let k = lt-token t in
       if is-punct-sp k ("->") then True
@@ -666,11 +667,11 @@ entry-col p = case p of (a, b) -> b
 pop-handles-for: Lay -> U64 -> Lay
 pop-handles-for l depth = set-handles l (filter-handles (lay-handles l) depth)
 
-filter-handles: List (U64, U64) -> U64 -> List (U64, U64)
+filter-handles: list/List (U64, U64) -> U64 -> list/List (U64, U64)
 filter-handles hs depth = case hs of
-  Nil -> Nil
-  Cons e rest -> if lt-u64 depth (entry-depth e) then filter-handles rest depth
-    else Cons e (filter-handles rest depth)
+  list/Nil -> list/Nil
+  list/Cons e rest -> if lt-u64 depth (entry-depth e) then filter-handles rest depth
+    else list/Cons e (filter-handles rest depth)
 
 pop-tries-for: Lay -> U64 -> Lay
 pop-tries-for l depth = set-tries l (filter-handles (lay-tries l) depth)
@@ -689,7 +690,7 @@ close-try-frames l depth sp =
 
 close-try: Lay -> Span -> Lay
 close-try l sp = case lay-tries l of
-  Nil -> l
+  list/Nil -> l
   e : rest ->
     let depth = entry-depth e
         closed = close-try-frames l depth sp
@@ -699,19 +700,19 @@ close-try l sp = case lay-tries l of
 enclosing-col: Lay -> U64
 enclosing-col l = enclosing-col-in (lay-stack l)
 
-enclosing-col-in: List Frame -> U64
+enclosing-col-in: list/List Frame -> U64
 enclosing-col-in fs = case fs of
-  Nil -> 0
-  Cons f rest -> if is-implicit f then frame-col f else enclosing-col-in rest
+  list/Nil -> 0
+  list/Cons f rest -> if is-implicit f then frame-col f else enclosing-col-in rest
 
 -- `quote-decls`, `quote-type`, `quote-instance` and `quote-value` open a
 -- layout block.
 is-quote-block: Token -> Bool -> Bool
 is-quote-block kind field-keyword = case kind of
-  TVar s -> not field-keyword && (string-compare s "quote-decls" == 0
-    || string-compare s "quote-type" == 0
-    || string-compare s "quote-instance" == 0
-    || string-compare s "quote-value" == 0)
+  TVar s -> not field-keyword && (compare s "quote-decls" == 0
+    || compare s "quote-type" == 0
+    || compare s "quote-instance" == 0
+    || compare s "quote-value" == 0)
   other -> False
 
 is-opener: Token -> Bool
@@ -722,17 +723,17 @@ virtual-tok sp t = mk-ltoken sp True t
 
 -- The pass entry: the stream, and a state at the root with nothing
 -- pending.
-layout-tokens: List LToken -> Lexed
-layout-tokens toks = layout-run toks (Lay Nil Nil None None None None None Nil False False True None Nil)
+tokens: list/List LToken -> Lexed
+tokens toks = layout-run toks (Lay list/Nil list/Nil None None None None None list/Nil False False True None list/Nil)
 
-layout-run: List LToken -> Lay -> Lexed
+layout-run: list/List LToken -> Lay -> Lexed
 layout-run toks l = case toks of
-  Nil -> LexedTokens (reverse (lay-out l))
-  Cons tok rest -> layout-step toks rest tok l
+  list/Nil -> Tokens (reverse (lay-out l))
+  list/Cons tok rest -> layout-step toks rest tok l
 
 -- The per-token step. `toks` begins at this token (every lookahead walks
 -- it); `rest` is the tail after this token.
-layout-step: List LToken -> List LToken -> LToken -> Lay -> Lexed
+layout-step: list/List LToken -> list/List LToken -> LToken -> Lay -> Lexed
 layout-step toks rest tok l =
   let sp = lt-span tok in
   let kind = lt-token tok in
@@ -745,7 +746,7 @@ layout-step toks rest tok l =
       Some hp -> header-step toks rest tok l hp
       None -> after-header-step toks rest tok l
 
-after-header-step: List LToken -> List LToken -> LToken -> Lay -> Lexed
+after-header-step: list/List LToken -> list/List LToken -> LToken -> Lay -> Lexed
 after-header-step toks rest tok l =
   let kind = lt-token tok in
   let with-group-open = lay-with l && is-punct-sp kind ("(") in
@@ -757,14 +758,14 @@ after-header-step toks rest tok l =
 
 -- The root: an explicit `{` is the file's `{ ; }` block; anything else
 -- opens an implicit block at its column; end of input is an empty file.
-root-start: List LToken -> List LToken -> LToken -> Lay -> Lexed
+root-start: list/List LToken -> list/List LToken -> LToken -> Lay -> Lexed
 root-start toks rest tok l =
   let sp = lt-span tok in
   let kind = lt-token tok in
   if is-eof-tok kind then
     let opened = push-tok (virtual-tok sp (TPunct ("{"))) l in
     let closed = push-tok (virtual-tok sp (TPunct ("}"))) opened in
-    LexedTokens (reverse (lay-out (push-tok tok closed)))
+    Tokens (reverse (lay-out (push-tok tok closed)))
   else if is-punct-sp kind ("{") then
     layout-run rest (note-tok (push-frame (push-tok tok l) (FDelim DBrace 0)) tok)
   else
@@ -780,7 +781,7 @@ set-prev-tok l tok = case l of
 -- A pending block opener: an explicit `{` is the block; otherwise an
 -- implicit one opens at this token's column, which must indent farther
 -- than the enclosing implicit block.
-pending-step: List LToken -> List LToken -> LToken -> Lay -> Span -> Bool -> Bool -> Bool -> Lexed
+pending-step: list/List LToken -> list/List LToken -> LToken -> Lay -> Span -> Bool -> Bool -> Bool -> Lexed
 pending-step toks rest tok l kw-span is-let with-group-open explicit-in =
   let sp = lt-span tok in
   let kind = lt-token tok in
@@ -791,16 +792,16 @@ pending-step toks rest tok l kw-span is-let with-group-open explicit-in =
   else if is-punct-sp kind ("{") then
     layout-run rest
       (note-tok (push-frame (push-tok tok (clear-pend l)) (FDelim DBrace (if is-let then 3 else 0))) tok)
-  else if not (eq-u64 (span-line sp) (span-line kw-span)) || lt-u64 (span-col sp) (span-col kw-span) then
+  else if not (eq-u64 (token/span-line sp) (token/span-line kw-span)) || lt-u64 (span-col sp) (span-col kw-span) then
     case lay-stack l of
-      Cons f fs ->
+      list/Cons f fs ->
         if is-implicit f && le-u64 (span-col sp) (frame-col f) then
-          LexedFail sp (LayoutTooShallow (frame-col f))
+          Fail sp (LayoutTooShallow (frame-col f))
         else implicit-block with-group-open explicit-in toks rest tok l is-let
-      Nil -> implicit-block with-group-open explicit-in toks rest tok l is-let
+      list/Nil -> implicit-block with-group-open explicit-in toks rest tok l is-let
   else implicit-block with-group-open explicit-in toks rest tok l is-let
 
-implicit-block: Bool -> Bool -> List LToken -> List LToken -> LToken -> Lay -> Bool -> Lexed
+implicit-block: Bool -> Bool -> list/List LToken -> list/List LToken -> LToken -> Lay -> Bool -> Lexed
 implicit-block with-group-open explicit-in toks rest tok l is-let =
   let sp = lt-span tok in
   let opened = push-tok (virtual-tok sp (TPunct ("{")))
@@ -809,14 +810,14 @@ implicit-block with-group-open explicit-in toks rest tok l is-let =
 
 -- A header-triggered block: the body opens at this token if it indents
 -- past the header; otherwise the header's block is empty.
-header-step: List LToken -> List LToken -> LToken -> Lay -> HeaderPending -> Lexed
+header-step: list/List LToken -> list/List LToken -> LToken -> Lay -> HeaderPending -> Lexed
 header-step toks rest tok l hp =
   let sp = lt-span tok in
   let kind = lt-token tok in
   if not (eq-u64 (frame-count (lay-stack l)) (hp-depth hp)) then
     after-header-step toks rest tok (set-header l (Some hp))
   else if is-word-sp kind "where" then
-    LexedFail sp (HeaderWhere (hp-col hp))
+    Fail sp (HeaderWhere (hp-col hp))
   else if is-punct-sp kind ("{") then
     if hp-module hp || not (is-implicit-binder-brace toks (hp-col hp)) then
       layout-run rest (note-tok (push-frame (push-tok tok (set-header l None)) (FDelim DBrace 0)) tok)
@@ -828,12 +829,12 @@ header-step toks rest tok l hp =
     let closed = push-tok (virtual-tok sp (TPunct ("}"))) opened in
     after-header-step toks rest tok closed
   else
-    let prev-line = case lay-prev l of None -> 0; Some p -> span-line p in
+    let prev-line = case lay-prev l of None -> 0; Some p -> token/span-line p in
     let after-continuation = case lay-prev-kind l of
           None -> False
           Some pk -> is-colon-tok pk || is-punct-sp pk ("=>") || is-punct-sp pk ("->")
             || is-punct-sp pk (",") in
-    if not (eq-u64 (span-line sp) prev-line) && not after-continuation then
+    if not (eq-u64 (token/span-line sp) prev-line) && not after-continuation then
       if lt-u64 (hp-col hp) (span-col sp) then
         if is-punct-sp kind ("(") && is-header-param-paren toks then
           after-header-step toks rest tok (set-header l (Some hp))
@@ -845,17 +846,17 @@ header-step toks rest tok l hp =
     else
       after-header-step toks rest tok (set-header l (Some hp))
 
-header-body: List LToken -> List LToken -> LToken -> Lay -> Lexed
+header-body: list/List LToken -> list/List LToken -> LToken -> Lay -> Lexed
 header-body toks rest tok l =
   let sp = lt-span tok in
   case lay-stack l of
-    Cons f fs ->
+    list/Cons f fs ->
       if is-implicit f && le-u64 (span-col sp) (frame-col f) then
-        LexedFail sp (LayoutTooShallow (frame-col f))
+        Fail sp (LayoutTooShallow (frame-col f))
       else header-implicit toks rest tok l
-    Nil -> header-implicit toks rest tok l
+    list/Nil -> header-implicit toks rest tok l
 
-header-implicit: List LToken -> List LToken -> LToken -> Lay -> Lexed
+header-implicit: list/List LToken -> list/List LToken -> LToken -> Lay -> Lexed
 header-implicit toks rest tok l =
   let sp = lt-span tok in
   let opened = push-tok (virtual-tok sp (TPunct ("{")))
@@ -868,21 +869,21 @@ header-implicit toks rest tok l =
 
 -- The ordinary token: EOF, closers, `in`, `handle`/`with`, supply marks,
 -- the line-start logic, and the opener bookkeeping.
-normal-step: Bool -> Bool -> Bool -> List LToken -> List LToken -> LToken -> Lay -> Lexed
+normal-step: Bool -> Bool -> Bool -> list/List LToken -> list/List LToken -> LToken -> Lay -> Lexed
 normal-step check with-group-open explicit-in toks rest tok l =
   let sp = lt-span tok in
   let kind = lt-token tok in
   let next-kind = second-kind toks in
   let field-keyword = is-qual-or-dot (lay-prev-kind l) || is-field-punct-next next-kind in
   if is-eof-tok kind then
-    LexedTokens (reverse (lay-out (push-tok tok (close-all-implicit l sp))))
+    Tokens (reverse (lay-out (push-tok tok (close-all-implicit l sp))))
   else case closer-of kind of
     Some want ->
       let closed = close-all-implicit l sp in
       case top-frame (lay-stack closed) of
         Some f ->
-          if is-implicit f then LexedFail sp MismatchedDelimiter
-          else if not (eq-delim (frame-delim f) want) then LexedFail sp MismatchedDelimiter
+          if is-implicit f then Fail sp MismatchedDelimiter
+          else if not (eq-delim (frame-delim f) want) then Fail sp MismatchedDelimiter
           else
             let popped = pop-frame closed in
             let after = if eq-u8 (frame-flag f) 2 || eq-u8 (frame-flag f) 3
@@ -894,14 +895,14 @@ normal-step check with-group-open explicit-in toks rest tok l =
                     else handled
                   None -> handled) in
             layout-run rest (note-tok (push-tok tok with-do) tok)
-        None -> LexedFail sp MismatchedDelimiter
+        None -> Fail sp MismatchedDelimiter
     None ->
       if is-word-sp kind "in" && not field-keyword then
         if explicit-in then
           layout-run rest (note-tok (push-tok tok l) tok)
         else
           (case find-let-frame (lay-stack l) of
-            None -> LexedFail sp (if has-delim (lay-stack l) then InCrossesDelimiter else InWithoutLet)
+            None -> Fail sp (if has-delim (lay-stack l) then InCrossesDelimiter else InWithoutLet)
             Some let-at ->
               layout-run rest (note-tok (push-tok tok (pop-to-let l let-at sp)) tok))
       else
@@ -915,7 +916,7 @@ normal-step check with-group-open explicit-in toks rest tok l =
         else
           let lined = if check then line-start marked sp else marked in
           let is-try = is-word-sp kind "try" && not field-keyword && not (is-qual-or-dot (lay-prev-kind lined)) in
-          let recorded = if is-try then set-tries lined (Cons (frame-count (lay-stack lined), span-col sp) (lay-tries lined)) else lined in
+          let recorded = if is-try then set-tries lined (list/Cons (frame-count (lay-stack lined), span-col sp) (lay-tries lined)) else lined in
           let is-do = is-word-sp kind "do" && not (is-qual-or-dot (lay-prev-kind recorded)) in
           let opens-layout = (is-opener kind && not field-keyword) || is-quote-block kind field-keyword in
           let header-opt = if not opens-layout && not is-do then header-open-info toks recorded kind sp field-keyword else None in
@@ -935,15 +936,15 @@ normal-step check with-group-open explicit-in toks rest tok l =
 
 -- Is the stream `at` the same position as `rest`? The `do`-provider rule
 -- remembers the token stream at the provider's closing `)`.
-rest-is: List LToken -> List LToken -> Bool
+rest-is: list/List LToken -> list/List LToken -> Bool
 rest-is at rest = same-head at rest
 
-same-head: List LToken -> List LToken -> Bool
+same-head: list/List LToken -> list/List LToken -> Bool
 same-head a b = case a of
-  Nil -> (case b of Nil -> True; Cons y ys -> False)
-  Cons x xs -> case b of
-    Nil -> False
-    Cons y ys -> eq-span (lt-span x) (lt-span y) && eq-token (lt-token x) (lt-token y)
+  list/Nil -> (case b of list/Nil -> True; list/Cons y ys -> False)
+  list/Cons x xs -> case b of
+    list/Nil -> False
+    list/Cons y ys -> eq-span (lt-span x) (lt-span y) && token/eq (lt-token x) (lt-token y)
 
 eq-span: Span -> Span -> Bool
 eq-span a b = case a of
@@ -952,11 +953,11 @@ eq-span a b = case a of
 
 -- `do` opens a block at the next token, unless a same-line `(Provider)`
 -- names its provider first: then the block opens after that `)`.
-do-open: List LToken -> List LToken -> Lay -> Span -> Lexed
+do-open: list/List LToken -> list/List LToken -> Lay -> Span -> Lexed
 do-open toks rest l sp =
   let same-line-provider = case tok-at toks 1 of
         None -> False
-        Some t -> is-punct-sp (lt-token t) ("(") && eq-u64 (span-line (lt-span t)) (span-line sp) in
+        Some t -> is-punct-sp (lt-token t) ("(") && eq-u64 (token/span-line (lt-span t)) (token/span-line sp) in
   if same-line-provider then
     case find-matching-rparen toks of
       Some close -> layout-run rest (set-do-end l (Some (drop-n toks (wrapping-add-u64 close 1), sp)))
@@ -972,79 +973,79 @@ mark-supply-tok l kind field-keyword =
 
 is-via-tok: Token -> Bool
 is-via-tok k = case k of
-  TVar s -> string-compare s "via" == 0
+  TVar s -> compare s "via" == 0
   _ -> False
 
 -- `handle` records the frame depth a following `with` closes, and the
 -- enclosing block's column the inline-handler test needs; a `with` at
 -- that depth either opens an inline handler's block or arms a supply
 -- group.
-handle-tokens: Bool -> List LToken -> Lay -> Token -> Span -> Bool -> Lay
+handle-tokens: Bool -> list/List LToken -> Lay -> Token -> Span -> Bool -> Lay
 handle-tokens check toks l kind sp field-keyword =
   if is-word-sp kind "handle" && not field-keyword then
-    let lined = if not check || eq-u64 (span-line sp) (prev-line-of l) then l
+    let lined = if not check || eq-u64 (token/span-line sp) (prev-line-of l) then l
           else close-outdented l sp in
-    set-handles lined (Cons (frame-count (lay-stack lined), enclosing-col lined) (lay-handles lined))
+    set-handles lined (list/Cons (frame-count (lay-stack lined), enclosing-col lined) (lay-handles lined))
   else if is-word-sp kind "with" && not field-keyword then
-    let lined = if not check || eq-u64 (span-line sp) (prev-line-of l) then l
+    let lined = if not check || eq-u64 (token/span-line sp) (prev-line-of l) then l
           else close-outdented l sp in
     case lay-handles lined of
-      Cons entry rest ->
+      list/Cons entry rest ->
         if eq-u64 (entry-depth entry) (frame-count (lay-stack lined)) then
           let closed-handle = set-handles lined rest in
-          if is-inline-handle-with (drop-n toks 1) (span-line sp) (entry-col entry) then
+          if is-inline-handle-with (drop-n toks 1) (token/span-line sp) (entry-col entry) then
             set-header closed-handle
               (Some (HPend (entry-col entry) (frame-count (lay-stack closed-handle)) False))
           else closed-handle
         else set-with lined True
-      Nil -> set-with lined True
+      list/Nil -> set-with lined True
   else l
 
-head-span: List LToken -> Span
+head-span: list/List LToken -> Span
 head-span toks = case toks of
-  Nil -> Span 0 0 0 0
-  Cons t rest -> lt-span t
+  list/Nil -> Span 0 0 0 0
+  list/Cons t rest -> lt-span t
 
 prev-line-of: Lay -> U64
 prev-line-of l = case lay-prev l of
   None -> 0
-  Some p -> span-line p
+  Some p -> token/span-line p
 
-line-first-token: List LToken -> U64 -> Option LToken
+line-first-token: list/List LToken -> U64 -> Option LToken
 line-first-token toks line = case toks of
-  Nil -> None
-  Cons t rest ->
+  list/Nil -> None
+  list/Cons t rest ->
     let sp = lt-span t in
-    if eq-u64 (span-line sp) line then
+    if eq-u64 (token/span-line sp) line then
       case line-first-token rest line of
         Some earlier -> Some earlier
         None -> Some t
     else None
 
 line-header-col: Lay -> Span -> U64
-line-header-col l sp = case line-first-token (lay-out l) (span-line sp) of
+line-header-col l sp = case line-first-token (lay-out l) (token/span-line sp) of
   Some first -> span-col (lt-span first)
   None -> span-col sp
 
 line-starts-pipe: Lay -> Span -> Bool
-line-starts-pipe l sp = case line-first-token (lay-out l) (span-line sp) of
+line-starts-pipe l sp = case line-first-token (lay-out l) (token/span-line sp) of
   Some first -> is-punct-sp (lt-token first) ("|")
   None -> False
 
-next-token-line-differs: List LToken -> Span -> Bool
+next-token-line-differs: list/List LToken -> Span -> Bool
 next-token-line-differs toks sp = case toks of
-  first : second : rest -> not (eq-u64 (span-line (lt-span second)) (span-line sp))
+  first : second : rest -> not (eq-u64 (token/span-line (lt-span second)) (token/span-line sp))
   other -> False
 
 -- The header-triggered constructs: `module`, `signature`, `instance`,
 -- `effect`, `prim`, `machine`, `handler`.
-header-open-info: List LToken -> Lay -> Token -> Span -> Bool -> Option HeaderPending
+header-open-info: list/List LToken -> Lay -> Token -> Span -> Bool -> Option HeaderPending
 header-open-info toks l kind sp field-keyword =
   let prev-kind = lay-prev-kind l in
   let at-boundary = (case lay-out l of
-        Cons last rest -> is-punct-sp (lt-token last) ("{") || is-punct-sp (lt-token last) (";")
+        list/Cons last rest -> is-punct-sp (lt-token last) ("{") || is-punct-sp (lt-token last) (";")
           || is-attr-tok (lt-token last)
-        Nil -> True) in
+        list/Nil -> True) in
   let next = second-kind toks in
   let after-export = (case prev-kind of Some pk -> is-word-sp pk "export"; None -> False) in
   if is-word-sp kind "module" && at-boundary && not after-export
@@ -1080,13 +1081,13 @@ prev-is-type prev = case prev of
 -- `named instance` takes the `named` word's column.
 named-column: Lay -> Span -> U64
 named-column l sp = case lay-last-word l of
-  Some (w, w-span) -> if string-compare w "named" == 0 && eq-u64 (span-line w-span) (span-line sp)
+  Some (w, w-span) -> if compare w "named" == 0 && eq-u64 (token/span-line w-span) (token/span-line sp)
     then span-col w-span else span-col sp
   None -> span-col sp
 
 -- `unsafe prim` takes the `unsafe` word's column.
 unsafe-column: Lay -> Span -> U64
 unsafe-column l sp = case lay-last-word l of
-  Some (w, w-span) -> if string-compare w "unsafe" == 0 && eq-u64 (span-line w-span) (span-line sp)
+  Some (w, w-span) -> if compare w "unsafe" == 0 && eq-u64 (token/span-line w-span) (token/span-line sp)
     then span-col w-span else span-col sp
   None -> span-col sp

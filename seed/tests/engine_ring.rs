@@ -266,9 +266,9 @@ fn spsc_ring_header_passes_cache_line_isolation_audit() {
     let hdr = spsc
         .layouts
         .iter()
-        .find(|l| l.name == "SpscRingHeader")
+        .find(|l| l.name == "RingHeader")
         .expect("SpscRingHeader layout present");
-    assert_eq!(hdr.size, 384, "SpscRingHeader size must be 384 (3 x 128B)");
+    assert_eq!(hdr.size, 384, "spsc/RingHeader size must be 384 (3 x 128B)");
     assert_eq!(hdr.align, 128, "SpscRingHeader align must be 128");
     let head_f = hdr.fields.iter().find(|f| f.name == "head").expect("head field");
     let tail_f = hdr.fields.iter().find(|f| f.name == "tail").expect("tail field");
@@ -340,10 +340,10 @@ fn disruptor_linear_claim_token_forbids_drop_and_double_publish() {
         "expected %1 linearity diagnostic, got:\n{msg_drop}"
     );
 
-    // Case B: Dropping a `%1` ClaimToken inside `disruptor-with-claim` callback MUST fail to compile.
+    // Case B: Dropping a `%1` ClaimToken inside `disruptor/with-claim` callback MUST fail to compile.
     let drop_callback = common::cinch_corpus::source("engine_ring", "disruptor_linear_claim_token_forbids_drop_and_double_publish_2");
     let msg_cb = check_project_src("linear-drop-callback", drop_callback)
-        .expect_err("dropping ClaimToken %1 inside disruptor-with-claim MUST be rejected");
+        .expect_err("dropping ClaimToken %1 inside disruptor/with-claim MUST be rejected");
     assert!(
         msg_cb.contains("multiplicity %1") || msg_cb.contains("unused"),
         "expected %1 linearity diagnostic in callback, got:\n{msg_cb}"
@@ -380,7 +380,7 @@ fn spsc_batch_core_mesh_and_disruptor_unit_suite_leak_free() {
 //    - 2 pinned OS workers exchanging 1,000,000 MsgEnvelopes over SpscRing
 //      (both single-item AND batched push/pop!)
 //    - 2 pinned Multi-Producer Disruptor workers -> 1 pinned Consumer
-//      using atomic-fetch-add-acqrel-i64 + SequenceBarrier + WaitAdaptivePark
+//      using atomic/fetch-add-acqrel-i64 + SequenceBarrier + WaitAdaptivePark
 //    - Verifying exact FIFO/sequence integrity, 0 heap allocs, 0 atomic RC ops,
 //      and CINCH_RC_DEBUG=1 CINCH_LEAK_CHECK=1 (leaked=0)!
 // =========================================================================

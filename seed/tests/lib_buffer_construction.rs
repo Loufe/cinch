@@ -232,10 +232,10 @@ fn rust_typed_constructor_changed_declarations_have_canonical_documentation() {
             vec!["pack", "pack-size", "pack-copy"]
         } else {
             vec![
-                "bytes-from-list",
+                "from-list",
                 "byte-list-size-i64",
                 "bytes-fill-lin",
-                "bytes-from-u8s",
+                "from-u8s",
                 "u8s-fill-lin",
             ]
         };

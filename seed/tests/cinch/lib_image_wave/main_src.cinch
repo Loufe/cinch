@@ -1,27 +1,34 @@
 -- | End-to-end checks for Image.Geometry, Image.Decode, PNG metadata/compression, and GIF quantization.
+import image/raster as raster
+import image/png as png
+import image/gif as gif
+import image/decode as decode
 import data/bool
 import data/bytes
 import data/int
 import data/list
-import data/nat
-import data/option
-import data/result
-import data/string
-import image/decode
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import image/decode (config-format, UnknownFormat, default-image-registry, register-image-format, sniff-with)
 import image/geometry
-import image/gif
-import image/jpeg
-import image/png
-import image/raster
+import image/gif (encode-raster, gif-decode)
+import image/jpeg as jpeg
+import image/png (
+  phys, phys-x, phys-y, phys-unit, meta-empty, meta-gamma, meta-phys, meta-texts, meta-with-gamma,
+  meta-with-phys, meta-with-text, NoCompression, BestCompression, encode-options-with-meta,
+  decode-with-meta, encode-with-options)
+import image/raster (Gray8, Rgba8, Raster, raster, pixels, pixel)
 
 -- | Build a tiny 4x4 RGBA8 gradient raster.
 sample-rgba: Raster
 sample-rgba =
-  let px = bytes-new 64 in
+  let px = new 64 in
   let done = fill-rgba px 0 0 in
-  case raster Rgba8 4 4 px (bytes-new 0) of
+  case raster Rgba8 4 4 px (new 0) of
     Some r -> r
-    None -> raster-new Rgba8 4 4
+    None -> raster/new Rgba8 4 4
 
 -- | Fill 4x4 RGBA8 pixels with distinct colors and varying alpha.
 fill-rgba: Bytes -> Nat -> Nat -> Unit
@@ -30,11 +37,11 @@ fill-rgba b x y =
   else if x >= 4 then fill-rgba b 0 (y + 1)
   else
     let o = (y * 4 + x) * 4 in
-    if o + 3 < bytes-len b then
-      let w0 = bytes-set b o (x * 70) in
-      let w1 = bytes-set b (o + 1) (y * 70) in
-      let w2 = bytes-set b (o + 2) ((x + y) * 35) in
-      let w3 = bytes-set b (o + 3) (if x == 3 && y == 3 then 128 else 255) in
+    if o + 3 < len b then
+      let w0 = set b o (x * 70) in
+      let w1 = set b (o + 1) (y * 70) in
+      let w2 = set b (o + 2) ((x + y) * 35) in
+      let w3 = set b (o + 3) (if x == 3 && y == 3 then 128 else 255) in
       fill-rgba b (x + 1) y
     else ()
 
@@ -72,36 +79,36 @@ check-subraster =
   let img = sample-rgba in
   let sr = sub-raster img (rect 1 1 5 3) in
   let mat = sub-raster-to-raster sr in
-  let a8 = alpha8-from-raster img in
-  let a16 = alpha16-from-raster img in
+  let a8 = to-alpha8 img in
+  let a16 = to-alpha16 img in
   sub-raster-bounds sr == rect 1 1 4 3
-    && raster-width mat == 3 && raster-height mat == 2
-    && (case (sub-raster-pixel sr 2 1, raster-pixel mat 1 0) of
+    && raster/width mat == 3 && raster/height mat == 2
+    && (case (sub-raster-pixel sr 2 1, pixel mat 1 0) of
       (Some (r1, g1, b1, a1), Some (r2, g2, b2, a2)) -> r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2
       other -> False)
     && (case sub-raster-pixel sr 0 0 of None -> True; Some _ -> False)
-    && raster-width a8 == 4 && raster-height a8 == 4
-    && raster-width a16 == 4 && raster-height a16 == 4
+    && raster/width a8 == 4 && raster/height a8 == 4
+    && raster/width a16 == 4 && raster/height a16 == 4
     && raster-alpha-at img 3 3 == 128 * 257
-    && 15 < bytes-len (raster-pixels a8) && bytes-get (raster-pixels a8) 15 == 128
+    && 15 < len (pixels a8) && get (pixels a8) 15 == 128
 
 -- | Check PNG ancillary metadata (gAMA, pHYs, tEXt) and compression levels.
 check-png-meta: Bool
 check-png-meta =
   let img = sample-rgba in
-  let meta0 = png-meta-with-gamma png-meta-empty 45455 in
-  let meta1 = png-meta-with-phys meta0 (png-phys 2835 2835 1) in
-  let meta2 = png-meta-with-text (png-meta-with-text meta1 "Author" "Cinch") "Title" "Wave" in
-  let opts = png-encode-options-with-meta (png-encode-options PngNoCompression) meta2 in
-  let encoded = png-encode-with-options opts img in
-  let encoded-best = png-encode-with-options (png-encode-options PngBestCompression) img in
-  case (png-decode-with-meta encoded, png-decode encoded-best) of
+  let meta0 = meta-with-gamma meta-empty 45455 in
+  let meta1 = meta-with-phys meta0 (phys 2835 2835 1) in
+  let meta2 = meta-with-text (meta-with-text meta1 "Author" "Cinch") "Title" "Wave" in
+  let opts = encode-options-with-meta (png/encode-options NoCompression) meta2 in
+  let encoded = encode-with-options opts img in
+  let encoded-best = encode-with-options (png/encode-options BestCompression) img in
+  case (decode-with-meta encoded, png/decode encoded-best) of
     (Ok (dec, m), Ok dec2) ->
-      raster-width dec == 4 && raster-height dec == 4
-        && raster-width dec2 == 4 && raster-height dec2 == 4
-        && (case png-meta-gamma m of Some g -> g == 45455; None -> False)
-        && (case png-meta-phys m of Some p -> png-phys-x p == 2835 && png-phys-y p == 2835 && png-phys-unit p == 1; None -> False)
-        && (case png-meta-texts m of
+      raster/width dec == 4 && raster/height dec == 4
+        && raster/width dec2 == 4 && raster/height dec2 == 4
+        && (case meta-gamma m of Some g -> g == 45455; None -> False)
+        && (case meta-phys m of Some p -> phys-x p == 2835 && phys-y p == 2835 && phys-unit p == 1; None -> False)
+        && (case meta-texts m of
           Cons (k1, v1) (Cons (k2, v2) Nil) -> k1 == "Author" && v1 == "Cinch" && k2 == "Title" && v2 == "Wave"
           other -> False)
     other -> False
@@ -110,10 +117,10 @@ check-png-meta =
 check-gif-quantize: Bool
 check-gif-quantize =
   let img = sample-rgba in
-  case (gif-encode-raster (gif-encode-options 64 True) img, gif-encode-raster (gif-encode-options 216 False) img) of
+  case (encode-raster (gif/encode-options 64 True) img, encode-raster (gif/encode-options 216 False) img) of
     (Ok g1, Ok g2) ->
       case (gif-decode g1, gif-decode g2) of
-        (Ok r1, Ok r2) -> raster-width r1 == 4 && raster-height r1 == 4 && raster-width r2 == 4 && raster-height r2 == 4
+        (Ok r1, Ok r2) -> raster/width r1 == 4 && raster/height r1 == 4 && raster/width r2 == 4 && raster/height r2 == 4
         other -> False
     other -> False
 
@@ -121,15 +128,15 @@ check-gif-quantize =
 check-image-decode: Bool
 check-image-decode =
   let img = sample-rgba in
-  let png-bytes = png-encode img in
-  let jpeg-bytes = case jpeg-encode 85 img of Ok b -> b; Err _ -> bytes-new 0 in
-  let gif-bytes = case gif-encode-raster (gif-encode-options 216 False) img of Ok b -> b; Err _ -> bytes-new 0 in
-  let png-ok = (case (image-decode png-bytes, image-decode-config png-bytes) of (Ok (r, fmt), Ok cfg) -> fmt == "png" && raster-width r == 4 && image-config-format cfg == "png" && image-config-width cfg == 4; other -> False) in
-  let jpeg-ok = (case (image-decode jpeg-bytes, image-decode-config jpeg-bytes) of (Ok (r, fmt), Ok cfg) -> fmt == "jpeg" && raster-width r == 4 && image-config-format cfg == "jpeg" && image-config-height cfg == 4; other -> False) in
-  let gif-ok = (case (image-decode gif-bytes, image-decode-config gif-bytes) of (Ok (r, fmt), Ok cfg) -> fmt == "gif" && raster-width r == 4 && image-config-format cfg == "gif"; other -> False) in
-  let unknown-ok = (case image-decode (string-to-bytes "not an image") of Err ImageUnknownFormat -> True; other -> False) in
-  let custom-reg = register-image-format default-image-registry "raw1" (string-to-bytes "R?W1") (\b -> Ok (raster-new Gray8 1 1)) (\b -> Ok (image-config 1 1 Gray8 "raw1")) in
-  let custom-ok = (case image-sniff-with custom-reg (string-to-bytes "RXW1data") of Some name -> name == "raw1"; None -> False) in
+  let png-bytes = png/encode img in
+  let jpeg-bytes = case jpeg/encode 85 img of Ok b -> b; Err _ -> new 0 in
+  let gif-bytes = case encode-raster (gif/encode-options 216 False) img of Ok b -> b; Err _ -> new 0 in
+  let png-ok = (case (decode/decode png-bytes, decode/decode-config png-bytes) of (Ok (r, fmt), Ok cfg) -> fmt == "png" && raster/width r == 4 && config-format cfg == "png" && decode/config-width cfg == 4; other -> False) in
+  let jpeg-ok = (case (decode/decode jpeg-bytes, decode/decode-config jpeg-bytes) of (Ok (r, fmt), Ok cfg) -> fmt == "jpeg" && raster/width r == 4 && config-format cfg == "jpeg" && decode/config-height cfg == 4; other -> False) in
+  let gif-ok = (case (decode/decode gif-bytes, decode/decode-config gif-bytes) of (Ok (r, fmt), Ok cfg) -> fmt == "gif" && raster/width r == 4 && config-format cfg == "gif"; other -> False) in
+  let unknown-ok = (case decode/decode (to-bytes "not an image") of Err UnknownFormat -> True; other -> False) in
+  let custom-reg = register-image-format default-image-registry "raw1" (to-bytes "R?W1") (\b -> Ok (raster/new Gray8 1 1)) (\b -> Ok (decode/config 1 1 Gray8 "raw1")) in
+  let custom-ok = (case sniff-with custom-reg (to-bytes "RXW1data") of Some name -> name == "raw1"; None -> False) in
   png-ok && jpeg-ok && gif-ok && unknown-ok && custom-ok
 
 -- | Run all checks; return 200 on success or 1-based index of first failing check.

@@ -12,55 +12,55 @@
 --     is swept out.
 
 import data/bool
-import data/concurrent/hash-map (ConcurrentHashMap, cmap-new, cmap-get, cmap-insert, cmap-remove, cmap-to-list, cmap-clear)
+import data/concurrent/hash-map (HashMap, cmap-new, cmap-get, cmap-insert, cmap-remove, cmap-to-list, cmap-clear)
 import data/hash (Hash)
 import data/list (List, Nil, Cons)
 import data/machine (wrapping-add-u64)
-import data/nat (checked-nat-from-i64, checked-nat-to-i64)
+import data/nat (checked-from-i64, checked-to-i64)
 import data/option (Option, Some, None)
-import effect/concurrent/atomic (AtomicI64, AtomicU64, MemoryOrder, Relaxed, atomic-i64-new, atomic-i64-load, atomic-i64-store, atomic-i64-fetch-add, atomic-i64-fetch-sub, atomic-u64-new, atomic-u64-load, atomic-u64-store, atomic-u64-fetch-add)
+import effect/concurrent/atomic (AtomicI64, AtomicU64, MemoryOrder, Relaxed, i64-new, i64-load, i64-store, i64-fetch-add, i64-fetch-sub, u64-new, u64-load, u64-store, u64-fetch-add)
 import relation/eq (Eq)
 
-export ConcurrentLru
-export lru-new, lru-get, lru-insert, lru-remove, lru-size, lru-capacity, lru-clear
+export Lru
+export new, get, insert, remove, size, capacity, clear
 
 data LruEntry v
   | MkLruEntry: AtomicU64 -> v -> LruEntry v
 
 -- | A bounded concurrent LRU cache. Constructors are private.
-data ConcurrentLru k v
-  | MkConcurrentLru: Nat -> I64 -> AtomicU64 -> AtomicI64 -> ConcurrentHashMap k (LruEntry v) -> ConcurrentLru k v
+data Lru k v
+  | MkConcurrentLru: Nat -> I64 -> AtomicU64 -> AtomicI64 -> HashMap k (LruEntry v) -> Lru k v
 
 -- | Create an empty `ConcurrentLru` with the given maximum entry `capacity`.
-lru-new: forall k v. Nat -> [MVar] ConcurrentLru k v
-lru-new cap = do
-  let cap-i64 = case checked-nat-to-i64 cap of Some n -> n; None -> 9223372036854775807
-  clk <- atomic-u64-new (1: U64)
-  cnt <- atomic-i64-new (0: I64)
+new: forall k v. Nat -> [MVar] Lru k v
+new cap = do
+  let cap-i64 = case checked-to-i64 cap of Some n -> n; None -> 9223372036854775807
+  clk <- u64-new (1: U64)
+  cnt <- i64-new (0: I64)
   tbl <- cmap-new
   MkConcurrentLru cap cap-i64 clk cnt tbl
 
 -- | Return the configured maximum entry capacity.
-lru-capacity: forall k v. ConcurrentLru k v -> Nat
-lru-capacity (MkConcurrentLru cap _ _ _ _) = cap
+capacity: forall k v. Lru k v -> Nat
+capacity (MkConcurrentLru cap _ _ _ _) = cap
 
 -- | Return the current number of cached entries in O(1).
-lru-size: forall k v. ConcurrentLru k v -> [MVar] Nat
-lru-size (MkConcurrentLru _ _ _ cnt _) =
-  case checked-nat-from-i64 (atomic-i64-load cnt Relaxed) of
+size: forall k v. Lru k v -> [MVar] Nat
+size (MkConcurrentLru _ _ _ cnt _) =
+  case checked-from-i64 (i64-load cnt Relaxed) of
     Some n -> n
     None -> 0
 
 -- | Look up `key`, refreshing its access timestamp on a hit without taking
 -- a global write lock or performing an atomic RMW on the shared clock.
-lru-get: forall k v. (h: Hash k, eq: Eq k) => ConcurrentLru k v -> k -> [MVar] Option v
-lru-get (MkConcurrentLru _ _ clk _ tbl) key =
+get: forall k v. (h: Hash k, eq: Eq k) => Lru k v -> k -> [MVar] Option v
+get (MkConcurrentLru _ _ clk _ tbl) key =
   case cmap-get tbl key of
     None -> None
     Some (MkLruEntry stamp val) -> do
-      cur <- atomic-u64-load clk Relaxed
-      if atomic-u64-load stamp Relaxed < cur then
-        case atomic-u64-store stamp cur Relaxed of
+      cur <- u64-load clk Relaxed
+      if u64-load stamp Relaxed < cur then
+        case u64-store stamp cur Relaxed of
           _ -> Some val
         else Some val
 
@@ -70,7 +70,7 @@ find-oldest entries best = case entries of
     None -> None
     Some (k, _) -> Some k
   Cons (k, MkLruEntry stamp _) rest -> do
-    t <- atomic-u64-load stamp Relaxed
+    t <- u64-load stamp Relaxed
     case best of
       None -> find-oldest rest (Some (k, t))
       Some (bk, bt) ->
@@ -78,15 +78,15 @@ find-oldest entries best = case entries of
         else find-oldest rest best
 
 #[diverges]
-evict-to-capacity: forall k v. (h: Hash k, eq: Eq k) => I64 -> AtomicI64 -> ConcurrentHashMap k (LruEntry v) -> [MVar] Unit
+evict-to-capacity: forall k v. (h: Hash k, eq: Eq k) => I64 -> AtomicI64 -> HashMap k (LruEntry v) -> [MVar] Unit
 evict-to-capacity cap-i64 cnt tbl =
-  if atomic-i64-load cnt Relaxed <= cap-i64 then ()
+  if i64-load cnt Relaxed <= cap-i64 then ()
   else case find-oldest (cmap-to-list tbl) None of
     None -> ()
     Some victim ->
       case cmap-remove tbl victim of
         Some _ -> do
-          _ <- atomic-i64-fetch-sub cnt (1: I64) Relaxed
+          _ <- i64-fetch-sub cnt (1: I64) Relaxed
           evict-to-capacity cap-i64 cnt tbl
         None ->
           evict-to-capacity cap-i64 cnt tbl
@@ -94,31 +94,31 @@ evict-to-capacity cap-i64 cnt tbl =
 -- | Insert `key -> val`, evicting least-recently-used entries if `capacity`
 -- is exceeded. If `capacity == 0`, the insertion is a no-op.
 #[diverges]
-lru-insert: forall k v. (h: Hash k, eq: Eq k) => ConcurrentLru k v -> k -> v -> [MVar] Unit
-lru-insert (MkConcurrentLru cap cap-i64 clk cnt tbl) key val =
+insert: forall k v. (h: Hash k, eq: Eq k) => Lru k v -> k -> v -> [MVar] Unit
+insert (MkConcurrentLru cap cap-i64 clk cnt tbl) key val =
   if cap == 0 then ()
   else do
-    tick <- atomic-u64-fetch-add clk (2: U64) Relaxed
-    entry-stamp <- atomic-u64-new (wrapping-add-u64 tick (1: U64))
+    tick <- u64-fetch-add clk (2: U64) Relaxed
+    entry-stamp <- u64-new (wrapping-add-u64 tick (1: U64))
     let entry = MkLruEntry entry-stamp val
     case cmap-insert tbl key entry of
       Some _ -> ()
       None -> do
-        prev <- atomic-i64-fetch-add cnt (1: I64) Relaxed
+        prev <- i64-fetch-add cnt (1: I64) Relaxed
         if prev >= cap-i64 then evict-to-capacity cap-i64 cnt tbl
           else ()
 
 -- | Remove `key`, returning its previous cached value if present.
-lru-remove: forall k v. (h: Hash k, eq: Eq k) => ConcurrentLru k v -> k -> [MVar] Option v
-lru-remove (MkConcurrentLru _ _ _ cnt tbl) key =
+remove: forall k v. (h: Hash k, eq: Eq k) => Lru k v -> k -> [MVar] Option v
+remove (MkConcurrentLru _ _ _ cnt tbl) key =
   case cmap-remove tbl key of
     None -> None
     Some (MkLruEntry _ val) -> do
-      _ <- atomic-i64-fetch-sub cnt (1: I64) Relaxed
+      _ <- i64-fetch-sub cnt (1: I64) Relaxed
       Some val
 
 -- | Remove all entries from the cache.
-lru-clear: forall k v. ConcurrentLru k v -> [MVar] Unit
-lru-clear (MkConcurrentLru _ _ _ cnt tbl) =
+clear: forall k v. Lru k v -> [MVar] Unit
+clear (MkConcurrentLru _ _ _ cnt tbl) =
   case cmap-clear tbl of
-    _ -> atomic-i64-store cnt (0: I64) Relaxed
+    _ -> i64-store cnt (0: I64) Relaxed

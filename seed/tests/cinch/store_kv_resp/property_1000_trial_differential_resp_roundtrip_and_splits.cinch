@@ -1,16 +1,24 @@
 
+import store/kv/resp as resp
 import data/bool
 import data/bytes
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/test/property
 import engine/types
 import prim/atomic
-import store/kv/resp
+import store/kv/resp (
+  need-more, status-to-u8, status-from-u8, kind-simple-string, kind-simple-error, kind-integer,
+  kind-bulk-string, kind-null-bulk, kind-null-array, kind-null, kind-bool, kind-bulk-error,
+  kind-verbatim, kind-map, kind-set, kind-push, val-kind-to-u8, val-kind-from-u8, cmd-unknown,
+  cmd-kind-to-u8, cmd-kind-from-u8, load-arg, parse-command, extract-pipeline-batch, parse-value,
+  write-ok, write-pong, write-null-v2, write-null-v3, write-null-array, write-simple-str, write-error,
+  write-int, write-bool, write-bulk-raw, write-bulk-error, write-verbatim, write-array-header,
+  write-map-header, write-set-header, write-push-header)
 
 -- Structured generated command case for Property differential fuzzing
 data GenCmdCase = {
@@ -83,7 +91,7 @@ cmd-name-for idx =
   else "XCUSTOM"
 
 nat-to-i64-safe: Nat -> I64
-nat-to-i64-safe n = if n <= 9223372036854775807 then nat-to-i64 n else 0
+nat-to-i64-safe n = if n <= 9223372036854775807 then to-i64 n else 0
 
 nat-to-u32-safe: Nat -> U32
 nat-to-u32-safe n = wrapping-i64-to-u32 (nat-to-i64-safe n)
@@ -100,8 +108,8 @@ expected-cmd-code idx =
 write-cased-name: Bytes -> Nat -> Nat -> I64 -> Nat -> [MVar] Unit
 write-cased-name b i n dst mask =
   if i >= n then ()
-  else if i < bytes-len b then do
-    let ch = bytes-get-u8 b i
+  else if i < len b then do
+    let ch = get-u8 b i
     let bit = bit-and-u32 (wrapping-shr-u32 (nat-to-u32-safe mask) (nat-to-u32-safe i)) 1
     let out-ch = if eq-u32 bit 1 then bit-or-u8 ch 32 else ch
     _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64-safe i)) out-ch
@@ -154,14 +162,14 @@ encode-extra-args buf pos scratch xss = case xss of
   Nil -> pos
   Cons xs rest -> do
     len <- write-nat-list-to-dma xs scratch 0
-    p1 <- resp-write-bulk-raw buf pos 4096 scratch len
+    p1 <- write-bulk-raw buf pos 4096 scratch len
     encode-extra-args buf p1 scratch rest
 
 verify-extra-args: I64 -> I64 -> U32 -> List (List Nat) -> [MVar] Bool
 verify-extra-args buf args idx xss = case xss of
   Nil -> True
   Cons xs rest -> do
-    sp <- resp-load-arg args idx
+    sp <- load-arg args idx
     let exp-len = list-length xs
     if ne-u32 sp.span-len exp-len then False
       else if not (eq-dma-nat-list buf sp.span-off xs) then False
@@ -171,24 +179,24 @@ verify-extra-args buf args idx xss = case xss of
 check-one-cmd: I64 -> I64 -> I64 -> I64 -> GenCmdCase -> [MVar] Bool
 check-one-cmd buf cmds args scratch gc = do
   let argc = wrapping-add-u32 1 (list-length gc.gc-args)
-  p0 <- resp-write-array-header buf 0 4096 argc
-  let name-b = string-to-bytes (cmd-name-for gc.gc-cmd-idx)
-  let name-n = bytes-len name-b
+  p0 <- write-array-header buf 0 4096 argc
+  let name-b = to-bytes (cmd-name-for gc.gc-cmd-idx)
+  let name-n = len name-b
   _wn <- write-cased-name name-b 0 name-n scratch gc.gc-case-mask
-  p1 <- resp-write-bulk-raw buf p0 4096 scratch (nat-to-u32-safe name-n)
+  p1 <- write-bulk-raw buf p0 4096 scratch (nat-to-u32-safe name-n)
   total <- encode-extra-args buf p1 scratch gc.gc-args
   if gt-u32 total 4096 then False
     else do
       -- Arbitrary split boundary must yield RespNeedMore
       let split-raw = div-u32 (wrapping-mul-u32 total (nat-to-u32-safe gc.gc-split-pct)) 100
       let split = if eq-u32 split-raw 0 then 1 else if ge-u32 split-raw total then wrapping-sub-u32 total 1 else split-raw
-      cv-part <- resp-parse-command buf 0 split 4 args 0 16
-      if ne-u8 cv-part.rc-status resp-need-more then False
+      cv-part <- parse-command buf 0 split 4 args 0 16
+      if ne-u8 cv-part.rc-status need-more then False
         else do
           -- Full command must decode identically
-          cv <- resp-parse-command buf 0 total 4 args 0 16
+          cv <- parse-command buf 0 total 4 args 0 16
           ok-single <- (
-            eq-u8 cv.rc-status resp-ok
+            eq-u8 cv.rc-status resp/ok
               && eq-u8 cv.rc-cmd (expected-cmd-code gc.gc-cmd-idx)
               && eq-u32 cv.rc-argc argc
               && eq-u32 cv.rc-consumed total
@@ -198,12 +206,12 @@ check-one-cmd buf cmds args scratch gc = do
               -- Duplicate command back-to-back into a 2-command pipeline + split second command
               _dup <- copy-dma-range (wrapping-add-i64 buf (u32-to-i64 total)) buf total
               let split2 = wrapping-add-u32 total split
-              br-part <- resp-extract-pipeline-batch buf 0 split2 4 cmds 8 args 64 16
-              br-full <- resp-extract-pipeline-batch buf 0 (wrapping-add-u32 total total) 4 cmds 8 args 64 16
-              eq-u8 br-part.rb-status resp-need-more
+              br-part <- extract-pipeline-batch buf 0 split2 4 cmds 8 args 64 16
+              br-full <- extract-pipeline-batch buf 0 (wrapping-add-u32 total total) 4 cmds 8 args 64 16
+              eq-u8 br-part.rb-status need-more
                 && eq-u32 br-part.rb-parsed-count 1
                 && eq-u32 br-part.rb-bytes-consumed total
-                && eq-u8 br-full.rb-status resp-ok
+                && eq-u8 br-full.rb-status resp/ok
                 && eq-u32 br-full.rb-parsed-count 2
                 && eq-u32 br-full.rb-bytes-consumed (wrapping-add-u32 total total)
 
@@ -221,71 +229,71 @@ check-one-val buf scratch gv = do
   let k = gv.gv-kind-sel
   enc-len <- if k == 0 then do
       n <- write-simple-list-to-dma gv.gv-payload scratch 0
-      resp-write-simple-str buf 0 4096 scratch n
+      write-simple-str buf 0 4096 scratch n
     else if k == 1 then do
       n <- write-simple-list-to-dma gv.gv-payload scratch 0
-      resp-write-error buf 0 4096 scratch n
+      write-error buf 0 4096 scratch n
     else if k == 2 then do
       let iv = if gv.gv-int-sign then wrapping-neg-i64 (nat-to-i64-safe gv.gv-int-mag) else nat-to-i64-safe gv.gv-int-mag
-      resp-write-int buf 0 4096 iv
+      write-int buf 0 4096 iv
     else if k == 3 then do
       n <- write-nat-list-to-dma gv.gv-payload scratch 0
-      resp-write-bulk-raw buf 0 4096 scratch n
-    else if k == 4 then resp-write-null-v2 buf 0 4096
-    else if k == 5 then resp-write-null-array buf 0 4096
-    else if k == 6 then resp-write-null-v3 buf 0 4096
-    else if k == 7 then resp-write-bool buf 0 4096 gv.gv-bool
+      write-bulk-raw buf 0 4096 scratch n
+    else if k == 4 then write-null-v2 buf 0 4096
+    else if k == 5 then write-null-array buf 0 4096
+    else if k == 6 then write-null-v3 buf 0 4096
+    else if k == 7 then write-bool buf 0 4096 gv.gv-bool
     else if k == 8 then do
       n <- write-nat-list-to-dma gv.gv-payload scratch 0
-      resp-write-bulk-error buf 0 4096 scratch n
+      write-bulk-error buf 0 4096 scratch n
     else if k == 9 then do
       _e0 <- raw-store-u8 scratch 116
       _e1 <- raw-store-u8 (wrapping-add-i64 scratch 1) 120
       _e2 <- raw-store-u8 (wrapping-add-i64 scratch 2) 116
       let pay-addr = wrapping-add-i64 scratch 16
       n <- write-nat-list-to-dma gv.gv-payload pay-addr 0
-      resp-write-verbatim buf 0 4096 scratch pay-addr n
+      write-verbatim buf 0 4096 scratch pay-addr n
     else if k == 10 then do
       -- Map with 1 pair: +k -> bulk(payload)
-      p0 <- resp-write-map-header buf 0 4096 1
-      p1 <- resp-write-ok buf p0 4096
+      p0 <- write-map-header buf 0 4096 1
+      p1 <- write-ok buf p0 4096
       n <- write-nat-list-to-dma gv.gv-payload scratch 0
-      resp-write-bulk-raw buf p1 4096 scratch n
+      write-bulk-raw buf p1 4096 scratch n
     else if k == 11 then do
       -- Set with 2 elements: #t, :mag
-      p0 <- resp-write-set-header buf 0 4096 2
-      p1 <- resp-write-bool buf p0 4096 gv.gv-bool
-      resp-write-int buf p1 4096 (nat-to-i64-safe gv.gv-int-mag)
+      p0 <- write-set-header buf 0 4096 2
+      p1 <- write-bool buf p0 4096 gv.gv-bool
+      write-int buf p1 4096 (nat-to-i64-safe gv.gv-int-mag)
     else do
       -- Push with 2 elements: +pubsub, bulk(payload)
-      p0 <- resp-write-push-header buf 0 4096 2
-      p1 <- resp-write-pong buf p0 4096
+      p0 <- write-push-header buf 0 4096 2
+      p1 <- write-pong buf p0 4096
       n <- write-nat-list-to-dma gv.gv-payload scratch 0
-      resp-write-bulk-raw buf p1 4096 scratch n
+      write-bulk-raw buf p1 4096 scratch n
   if gt-u32 enc-len 4096 || eq-u32 enc-len 0 then False
     else do
       let split-raw = div-u32 (wrapping-mul-u32 enc-len (nat-to-u32-safe gv.gv-split-pct)) 100
       let split = if eq-u32 split-raw 0 then 1 else if ge-u32 split-raw enc-len then wrapping-sub-u32 enc-len 1 else split-raw
-      rv-part <- resp-parse-value buf 0 split 6
-      if ne-u8 rv-part.rv-status resp-need-more then False
+      rv-part <- parse-value buf 0 split 6
+      if ne-u8 rv-part.status need-more then False
         else do
-          rv <- resp-parse-value buf 0 enc-len 6
-          if ne-u8 rv.rv-status resp-ok || ne-u32 rv.rv-consumed enc-len then False
-            else if k == 0 then eq-u8 rv.rv-kind resp-kind-simple-string && eq-dma-simple-list buf rv.rv-data-off gv.gv-payload
-            else if k == 1 then eq-u8 rv.rv-kind resp-kind-simple-error && eq-dma-simple-list buf rv.rv-data-off gv.gv-payload
+          rv <- parse-value buf 0 enc-len 6
+          if ne-u8 rv.status resp/ok || ne-u32 rv.consumed enc-len then False
+            else if k == 0 then eq-u8 rv.kind kind-simple-string && eq-dma-simple-list buf rv.data-off gv.gv-payload
+            else if k == 1 then eq-u8 rv.kind kind-simple-error && eq-dma-simple-list buf rv.data-off gv.gv-payload
             else if k == 2 then
               let iv = if gv.gv-int-sign then wrapping-neg-i64 (nat-to-i64-safe gv.gv-int-mag) else nat-to-i64-safe gv.gv-int-mag in
-              eq-u8 rv.rv-kind resp-kind-integer && eq-i64 rv.rv-int iv
-            else if k == 3 then eq-u8 rv.rv-kind resp-kind-bulk-string && eq-u32 rv.rv-data-len (list-length gv.gv-payload) && eq-dma-nat-list buf rv.rv-data-off gv.gv-payload
-            else if k == 4 then eq-u8 rv.rv-kind resp-kind-null-bulk && eq-i64 rv.rv-int (-1)
-            else if k == 5 then eq-u8 rv.rv-kind resp-kind-null-array && eq-i64 rv.rv-int (-1)
-            else if k == 6 then eq-u8 rv.rv-kind resp-kind-null
-            else if k == 7 then eq-u8 rv.rv-kind resp-kind-bool && eq-u8 rv.rv-bool (if gv.gv-bool then 1 else 0)
-            else if k == 8 then eq-u8 rv.rv-kind resp-kind-bulk-error && eq-dma-nat-list buf rv.rv-data-off gv.gv-payload
-            else if k == 9 then eq-u8 rv.rv-kind resp-kind-verbatim && eq-u32 rv.rv-data-len (list-length gv.gv-payload) && eq-dma-nat-list buf rv.rv-data-off gv.gv-payload
-            else if k == 10 then eq-u8 rv.rv-kind resp-kind-map && eq-i64 rv.rv-int 1 && eq-u32 rv.rv-aux-off 2
-            else if k == 11 then eq-u8 rv.rv-kind resp-kind-set && eq-i64 rv.rv-int 2
-            else eq-u8 rv.rv-kind resp-kind-push && eq-i64 rv.rv-int 2
+              eq-u8 rv.kind kind-integer && eq-i64 rv.int iv
+            else if k == 3 then eq-u8 rv.kind kind-bulk-string && eq-u32 rv.data-len (list-length gv.gv-payload) && eq-dma-nat-list buf rv.data-off gv.gv-payload
+            else if k == 4 then eq-u8 rv.kind kind-null-bulk && eq-i64 rv.int (-1)
+            else if k == 5 then eq-u8 rv.kind kind-null-array && eq-i64 rv.int (-1)
+            else if k == 6 then eq-u8 rv.kind kind-null
+            else if k == 7 then eq-u8 rv.kind kind-bool && eq-u8 rv.bool (if gv.gv-bool then 1 else 0)
+            else if k == 8 then eq-u8 rv.kind kind-bulk-error && eq-dma-nat-list buf rv.data-off gv.gv-payload
+            else if k == 9 then eq-u8 rv.kind kind-verbatim && eq-u32 rv.data-len (list-length gv.gv-payload) && eq-dma-nat-list buf rv.data-off gv.gv-payload
+            else if k == 10 then eq-u8 rv.kind kind-map && eq-i64 rv.int 1 && eq-u32 rv.aux-off 2
+            else if k == 11 then eq-u8 rv.kind kind-set && eq-i64 rv.int 2
+            else eq-u8 rv.kind kind-push && eq-i64 rv.int 2
 
 -- Drive 1,000 live Property choice-stream trials for both commands and values!
 run-prop-dma-trials: I64 -> I64 -> I64 -> I64 -> PropSeed -> U32 -> U32 -> [MVar] Bool
@@ -311,9 +319,9 @@ main =
     (s, k) ->
       let s8 = nat-to-u8-safe s in
       let k8 = nat-to-u8-safe k in
-      eq-u8 (resp-status-to-u8 (resp-status-from-u8 s8)) s8
-        && eq-u8 (resp-val-kind-to-u8 (resp-val-kind-from-u8 k8)) k8
-        && eq-u8 (resp-cmd-kind-to-u8 (resp-cmd-kind-from-u8 k8)) k8) in
+      eq-u8 (status-to-u8 (status-from-u8 s8)) s8
+        && eq-u8 (val-kind-to-u8 (val-kind-from-u8 k8)) k8
+        && eq-u8 (cmd-kind-to-u8 (cmd-kind-from-u8 k8)) k8) in
   case prop-check-with cfg (gen-pair (gen-range 0 17) (gen-range 0 15)) prop-codes of
     Err _ -> 1
     Ok _ -> do

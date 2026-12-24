@@ -11,18 +11,20 @@ import category/applicative (Applicative, pure, (<*>))
 import category/functor (Functor, (<$>))
 import category/monad (Monad, (>>=))
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (len)
+import data/bytes-builder (BytesBuilder, format-u64-dec-bytes)
 import data/list hiding (foldl)
 import data/machine
-import data/nat
-import data/option hiding (or-else)
+import data/nat hiding (rem)
+import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err, is-ok)
-import data/sql
-import data/sql/dialect
+import data/sql as sql
+import data/sql/dialect (TypeIdent)
 import data/sql/kernel as kernel
-import data/string
-import effect/stm
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, join)
+import effect/stm (
+  STM, atomically, retry, stm-pure, stm-bind, stm-then, tvar-read, tvar-write, tvar-modify,
+  tvar-new-io, tvar-read-io)
 import function/combinators (($), (|>))
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
@@ -34,11 +36,11 @@ export WireCell (..), null-cell, data-cell
 export WireRow (..), row-cell
 export ParamCell, ParamNull, ParamBytes
 export DecodeError (..)
-export SqlCodec, codec-type-ident, codec-wire-format, codec-encode, codec-decode
+export Codec, codec-type-ident, codec-wire-format, codec-encode, codec-decode
 export RowDecoder (..), run-decoder, decode-col, decode-nullable-col, decode-col-with
 export CacheEntry (..), StmtCache (..), new-cache, lookup-stmt, insert-stmt, drain-cache
-export BackendError (..)
-export BackendOps (..)
+export Error (..)
+export Ops (..)
 export PooledSlot (..), PoolStats (..), Pool (..)
 export open-pool, pool-stats, bump-schema-epoch, set-max-open, set-max-idle, close-pool
 export with-conn, with-tx
@@ -74,13 +76,13 @@ data ByteView = {
 
 -- | Borrow an entire `Bytes` buffer as a zero-copy `ByteView`.
 bytes-view: Bytes -> ByteView
-bytes-view b = ByteView { buf = b, offset = 0, len = bytes-len-i64 b }
+bytes-view b = ByteView { buf = b, offset = 0, len = len-i64 b }
 
 -- | Borrow `[off .. off + n)` inside `b` as a zero-copy `ByteView` clamped to bounds.
 byte-view-slice: Bytes -> I64 -> I64 -> ByteView
 byte-view-slice b off n =
   let
-    total = bytes-len-i64 b
+    total = len-i64 b
     start = if off < 0 then 0 else if off > total then total else off
     avail = wrapping-sub-i64 total start
     clamped = if n < 0 then 0 else if n > avail then avail else n
@@ -94,7 +96,7 @@ byte-view-u8 v idx =
     let
       b = v.buf
       pos = wrapping-add-i64 v.offset idx
-    in if 0 <= pos && pos < bytes-len-i64 b then Some (bytes-get-u8-at b pos)
+    in if 0 <= pos && pos < len-i64 b then Some (get-u8-at b pos)
     else None
 
 -- | Copy `rem` bytes from `v` into `dst` starting at `idx`.
@@ -105,8 +107,8 @@ copy-view-loop v dst idx rem =
     case byte-view-u8 v idx of
       None -> ()
       Some b ->
-        if 0 <= idx && idx < bytes-len-i64 dst then
-          let _ = bytes-set-u8-at dst idx b in
+        if 0 <= idx && idx < len-i64 dst then
+          let _ = set-u8-at dst idx b in
           copy-view-loop v dst (wrapping-add-i64 idx 1) (rem - 1)
         else ()
 
@@ -115,8 +117,8 @@ byte-view-to-bytes: ByteView -> Bytes
 byte-view-to-bytes v =
   let
     len = v.len
-    n = if 0 <= len then nat-from-i64 len else 0
-    dst = bytes-new n
+    n = if 0 <= len then from-i64 len else 0
+    dst = new n
     _ = copy-view-loop v dst 0 n
   in dst
 
@@ -133,7 +135,7 @@ data WireCell = {
 null-cell: U32 -> I32 -> WireFormat -> WireCell
 null-cell code tm fmt = WireCell {
   is-null = True,
-  view = bytes-view (bytes-new 0),
+  view = bytes-view (new 0),
   type-code = code,
   typmod = tm,
   format = fmt,
@@ -192,7 +194,7 @@ instance Eq DecodeError
   (/=) a b = not (a == b)
 -- | Render an unsigned 64-bit integer as a decimal `String`.
 fmt-u64: U64 -> String
-fmt-u64 n = case string-from-bytes (format-u64-dec-bytes n) of
+fmt-u64 n = case from-bytes (format-u64-dec-bytes n) of
   Some s -> s
   None -> "0"
 
@@ -211,7 +213,7 @@ instance Show DecodeError
       "sql decode: domain refinement failed at column " <> fmt-u64 col <> ": " <> msg
 
 -- | Extensible binary/text codec for host type `a` on SQL dialect `d`.
-signature SqlCodec d a
+signature Codec d a
   -- | Static or dynamic extension/domain type identifier.
   codec-type-ident: d -> a -> TypeIdent
   -- | Preferred wire format (`BinaryFormat` for all native PG and MySQL binary types).
@@ -281,11 +283,11 @@ decode-col-with idx cell-fn = RowDecoder {
 }
 
 -- | Decode required non-null column `idx` via `SqlCodec d a`.
-decode-col: forall a d. SqlCodec d a => U64 -> RowDecoder d a
+decode-col: forall a d. Codec d a => U64 -> RowDecoder d a
 decode-col idx = decode-col-with idx codec-decode
 
 -- | Decode nullable column `idx` as `Option a` via `SqlCodec d a` (`NULL` -> `Ok None`).
-decode-nullable-col: forall a d. SqlCodec d a => U64 -> RowDecoder d (Option a)
+decode-nullable-col: forall a d. Codec d a => U64 -> RowDecoder d (Option a)
 decode-nullable-col idx = RowDecoder {
   decode = \d row ->
     case row-cell row idx of
@@ -377,7 +379,7 @@ drain-cache new-epoch cache =
 
 -- | Typed error parameterized by the dialect's rich server error payload `srv_err`
 -- (e.g. `PgServerError` carrying 5-char SQLSTATE + constraint + detail + hint, or `MySqlServerError`).
-data BackendError srv_err
+data Error srv_err
   -- | Expected at least one row, got 0 rows.
   | NoRows
   -- | Attempted statement in an aborted `'E'` transaction block without `ROLLBACK TO SAVEPOINT`.
@@ -398,7 +400,7 @@ data BackendError srv_err
   | ServerError srv_err
 
 -- | Structural equality for `BackendError`.
-instance Eq srv_err => Eq (BackendError srv_err)
+instance Eq srv_err => Eq (Error srv_err)
   (==) a b = case (a, b) of
     (NoRows, NoRows) -> True
     (TxAborted, TxAborted) -> True
@@ -412,7 +414,7 @@ instance Eq srv_err => Eq (BackendError srv_err)
     _ -> False
   (/=) a b = not (a == b)
 -- | Explicit capability record implementing a database engine backend (`Postgres`, `MySql`, `SqlMemory`).
-data BackendOps @{
+data Ops @{
   dialect: Type,
   region: Region,
   conn: Type,
@@ -425,18 +427,18 @@ data BackendOps @{
   cancel-token: Type = Unit,
 } = {
   dialect: dialect,
-  connect: cfg -> [IO, STM] Result (BackendError server-error) (conn, cancel-token),
-  ping: conn -> [IO, STM] Result (BackendError server-error) Unit,
-  close-conn: conn -> [IO, STM] Result (BackendError server-error) Unit,
-  close-prepared: conn -> prepared -> [IO, STM] Result (BackendError server-error) Unit,
-  begin-tx: conn -> tx-opts -> [IO, STM] Result (BackendError server-error) Unit,
-  commit-tx: conn -> [IO, STM] Result (BackendError server-error) Unit,
-  rollback-tx: conn -> [IO, STM] Result (BackendError server-error) Unit,
-  savepoint: conn -> String -> [IO, STM] Result (BackendError server-error) Unit,
-  rollback-to: conn -> String -> [IO, STM] Result (BackendError server-error) Unit,
-  release-savepoint: conn -> String -> [IO, STM] Result (BackendError server-error) Unit,
-  reset-session: conn -> [IO, STM] Result (BackendError server-error) Unit,
-  cancel-query: cancel-token -> [IO, STM] Result (BackendError server-error) Unit,
+  connect: cfg -> [IO, STM] Result (Error server-error) (conn, cancel-token),
+  ping: conn -> [IO, STM] Result (Error server-error) Unit,
+  close-conn: conn -> [IO, STM] Result (Error server-error) Unit,
+  close-prepared: conn -> prepared -> [IO, STM] Result (Error server-error) Unit,
+  begin-tx: conn -> tx-opts -> [IO, STM] Result (Error server-error) Unit,
+  commit-tx: conn -> [IO, STM] Result (Error server-error) Unit,
+  rollback-tx: conn -> [IO, STM] Result (Error server-error) Unit,
+  savepoint: conn -> String -> [IO, STM] Result (Error server-error) Unit,
+  rollback-to: conn -> String -> [IO, STM] Result (Error server-error) Unit,
+  release-savepoint: conn -> String -> [IO, STM] Result (Error server-error) Unit,
+  reset-session: conn -> [IO, STM] Result (Error server-error) Unit,
+  cancel-query: cancel-token -> [IO, STM] Result (Error server-error) Unit,
   conn-is-broken: conn -> [IO, STM] Bool,
   conn-tx-phase: conn -> [IO, STM] kernel/TxPhase,
   conn-session-dirty: conn -> [IO, STM] Bool,
@@ -487,7 +489,7 @@ data Pool @{
   tx-opts: Type = Unit,
   cancel-token: Type = Unit,
 } = {
-  ops: BackendOps {
+  ops: Ops {
     dialect, region, conn, cfg, stmt-key, prepared,
     exec-meta, server-error, tx-opts, cancel-token,
   },
@@ -504,7 +506,7 @@ u64-to-i64-sat w = case checked-u64-to-i64 w of
 
 -- | Open a verified STM connection pool with `(max-open, max-idle, stmt-cache-cap)`.
 open-pool:
-  BackendOps { cfg, ..db } ->
+  Ops { cfg, ..db } ->
   cfg -> U64 -> U64 -> U64 ->
   [STM] Pool { cfg, ..db }
 open-pool ops cfg max-open max-idle stmt-cap =
@@ -567,7 +569,7 @@ bump-schema-epoch pool =
 
 -- | Close a list of evicted prepared statements on `conn`, ignoring transport errors during teardown.
 close-prepared-list:
-  BackendOps { conn, prepared, .. } ->
+  Ops { conn, prepared, .. } ->
   conn -> List prepared -> [IO, STM] Unit
 close-prepared-list ops conn ps = case ps of
   Nil -> ()
@@ -579,7 +581,7 @@ close-prepared-list ops conn ps = case ps of
 -- | Close a physical pooled slot and all its cached prepared statements.
 #[diverges]
 destroy-slot:
-  BackendOps { conn, stmt-key, prepared, cancel-token, .. } ->
+  Ops { conn, stmt-key, prepared, cancel-token, .. } ->
   PooledSlot { conn, stmt-key, prepared, cancel-token } ->
   [IO, STM] Unit
 destroy-slot ops slot = do
@@ -595,7 +597,7 @@ destroy-slot ops slot = do
 -- | Close a list of pooled slots sequentially.
 #[diverges]
 destroy-slots:
-  BackendOps { conn, stmt-key, prepared, cancel-token, .. } ->
+  Ops { conn, stmt-key, prepared, cancel-token, .. } ->
   List (PooledSlot { conn, stmt-key, prepared, cancel-token }) ->
   [IO, STM] Unit
 destroy-slots ops slots = case slots of
@@ -727,7 +729,7 @@ stm-acquire-step pvar ivar blocking =
 #[diverges]
 acquire-slot:
   Pool { conn, stmt-key, prepared, cancel-token, server-error, .. } ->
-  [IO, STM] Result (BackendError server-error) (PooledSlot { conn, stmt-key, prepared, cancel-token })
+  [IO, STM] Result (Error server-error) (PooledSlot { conn, stmt-key, prepared, cancel-token })
 acquire-slot pool = do
   first <- atomically (stm-acquire-step pool.state pool.idle-slots False)
   outcome <- case first of
@@ -829,8 +831,8 @@ with-conn:
   forall a conn stmt-key prepared cancel-token server-error.
   Pool { conn, stmt-key, prepared, cancel-token, server-error, .. } ->
   (PooledSlot { conn, stmt-key, prepared, cancel-token } ->
-    [IO, STM] Result (BackendError server-error) a) ->
-  [IO, STM] Result (BackendError server-error) a
+    [IO, STM] Result (Error server-error) a) ->
+  [IO, STM] Result (Error server-error) a
 with-conn pool body = do
   slot <-? acquire-slot pool
   (do
@@ -858,7 +860,7 @@ data TxHandle @{
   tx-opts: Type = Unit,
   cancel-token: Type = Unit,
 } = {
-  ops: BackendOps {
+  ops: Ops {
     dialect, region, conn, cfg, stmt-key, prepared,
     exec-meta, server-error, tx-opts, cancel-token,
   },
@@ -878,8 +880,8 @@ with-tx:
   Pool { tx-opts, server-error, ..db } ->
   tx-opts -> Bool ->
   (TxHandle { tx-opts, server-error, ..db } ->
-    [IO, STM] Result (BackendError server-error) a) ->
-  [IO, STM] Result (BackendError server-error) a
+    [IO, STM] Result (Error server-error) a) ->
+  [IO, STM] Result (Error server-error) a
 with-tx pool opts is-read-only body =
   with-conn pool (\slot ->
     let begin-evt = if is-read-only then kernel/BeginRo else kernel/BeginRw in
@@ -922,8 +924,8 @@ with-savepoint:
   forall a server-error.
   TxHandle { server-error, ..db } ->
   (TxHandle { server-error, ..db } ->
-    [IO, STM] Result (BackendError server-error) a) ->
-  [IO, STM] Result (BackendError server-error) a
+    [IO, STM] Result (Error server-error) a) ->
+  [IO, STM] Result (Error server-error) a
 with-savepoint txh body = do
   k0 <- tvar-read-io txh.tx-state
   case kernel/step-tx k0 kernel/Savepoint of
@@ -984,30 +986,30 @@ with-savepoint txh body = do
 -- | Streaming cursor over multi-resultset responses (MySQL `CALL` stored procedures
 -- with `SERVER_MORE_RESULTS_EXISTS` and PostgreSQL multi-statement batches).
 data MultiResultCursor (r: Region) exec_meta srv_err = {
-  pull-row: [IO, STM] Result (BackendError srv_err) (Option WireRow),
-  pull-set: [IO, STM] Result (BackendError srv_err) (Option exec_meta),
-  close: [IO, STM] Result (BackendError srv_err) Unit,
+  pull-row: [IO, STM] Result (Error srv_err) (Option WireRow),
+  pull-set: [IO, STM] Result (Error srv_err) (Option exec_meta),
+  close: [IO, STM] Result (Error srv_err) Unit,
 }
 
 -- | Advance to the next zero-copy `WireRow` within the active result set (`Ok None` at end of current set).
 next-row:
   forall r exec_meta srv_err.
   MultiResultCursor r exec_meta srv_err ->
-  [IO, STM] Result (BackendError srv_err) (Option WireRow)
+  [IO, STM] Result (Error srv_err) (Option WireRow)
 next-row cur = cur.pull-row
 
 -- | Advance to the next result set in a multi-result response (`Ok None` when no further sets remain).
 next-result-set:
   forall r exec_meta srv_err.
   MultiResultCursor r exec_meta srv_err ->
-  [IO, STM] Result (BackendError srv_err) (Option exec_meta)
+  [IO, STM] Result (Error srv_err) (Option exec_meta)
 next-result-set cur = cur.pull-set
 
 -- | Close a multi-resultset cursor and drain/release its underlying stream.
 close-cursor:
   forall r exec_meta srv_err.
   MultiResultCursor r exec_meta srv_err ->
-  [IO, STM] Result (BackendError srv_err) Unit
+  [IO, STM] Result (Error srv_err) Unit
 close-cursor cur = cur.close
 
 -- | Causal replication position token (PostgreSQL 64-bit WAL LSN or MySQL GTID set string)

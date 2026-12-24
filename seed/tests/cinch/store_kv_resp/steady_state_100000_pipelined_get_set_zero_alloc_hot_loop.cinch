@@ -3,23 +3,23 @@ import data/bool
 import data/bytes
 import data/machine
 import data/nat
-import data/string
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
 import prim/atomic
 import store/kv/resp
 
 copy-str-to-dma: String -> I64 -> [MVar] U32
 copy-str-to-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = len b
   _ <- copy-bytes-to-dma b 0 dst n
-  wrapping-i64-to-u32 (nat-to-i64 n)
+  wrapping-i64-to-u32 (to-i64 n)
 
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma b i dst n =
   if i >= n then ()
-  else if i < bytes-len b then do
-    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i)
+  else if i < len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i)
     copy-bytes-to-dma b (i + 1) dst n
   else ()
 
@@ -37,10 +37,10 @@ encode-batch-responses: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> I64 -> U32 -> 
 encode-batch-responses cmds i n tx tx-pos tx-cap val-addr val-len =
   if ge-u32 i n then tx-pos
   else do
-    cv <- resp-load-cmd cmds i
-    next-pos <- if eq-u8 cv.rc-cmd cmd-set then resp-write-ok tx tx-pos tx-cap
-      else if eq-u8 cv.rc-cmd cmd-get then resp-write-bulk-raw tx tx-pos tx-cap val-addr val-len
-      else resp-write-null-v2 tx tx-pos tx-cap
+    cv <- load-cmd cmds i
+    next-pos <- if eq-u8 cv.rc-cmd cmd-set then write-ok tx tx-pos tx-cap
+      else if eq-u8 cv.rc-cmd cmd-get then write-bulk-raw tx tx-pos tx-cap val-addr val-len
+      else write-null-v2 tx tx-pos tx-cap
     encode-batch-responses cmds (wrapping-add-u32 i 1) n tx next-pos tx-cap val-addr val-len
 
 -- 6,250 batches x 16 pipelined GET/SET commands = 100,000 parsed & encoded ops.
@@ -50,8 +50,8 @@ hot-loop100000: I64 -> U32 -> I64 -> I64 -> I64 -> I64 -> U32 -> U32 -> U32 -> U
 hot-loop100000 rx rx-len cmds args tx val-addr val-len batch limit acc-cmds =
   if ge-u32 batch limit then acc-cmds
   else do
-    br <- resp-extract-pipeline-batch rx 0 rx-len 0 cmds 16 args 64 16
-    if ne-u8 br.rb-status resp-ok then 0
+    br <- extract-pipeline-batch rx 0 rx-len 0 cmds 16 args 64 16
+    if ne-u8 br.rb-status ok then 0
       else if ne-u32 br.rb-parsed-count 16 then 0
       else if ne-u32 br.rb-bytes-consumed rx-len then 0
       else do

@@ -1,9 +1,11 @@
 -- The solver graph and its persistent maps depend only on arithmetic
 -- evidence. Keep Core terms and the evaluator in cinch/core/obligations.
+import data/list as list
+import data/bool as bool
 import cinch/proof
-import data/bytes (bytes-len, bytes-get)
-import data/int (int-rem, int-to-i64)
-import data/string (string-compare, string-to-bytes)
+import data/bytes (len, get)
+import data/int (rem, to-i64)
+import data/string (compare, to-bytes)
 import prim/machine (ge-i64, lt-i64, wrapping-i64-to-u64, wrapping-add-u32, bit-and-u64, wrapping-shr-u64, eq-u64, ne-u64)
 import algebra/semigroup
 
@@ -11,32 +13,32 @@ export GBitSet (..), GJAxiom, GJCongr, GJEval, GJHyp, GJInj, GJLinear, GMap, GNA
 
 grind-rfind-byte-at: Bytes -> Nat -> Nat -> Option Nat
 grind-rfind-byte-at bs needle idx =
-  if idx < bytes-len bs then
-    if bytes-get bs idx == needle then Some idx
+  if idx < len bs then
+    if get bs idx == needle then Some idx
     else if idx == 0 then None
     else grind-rfind-byte-at bs needle (idx - 1)
   else None
 
 grind-rfind-byte: String -> Nat -> Option Nat
 grind-rfind-byte s needle =
-  let bs = string-to-bytes s
-      n = bytes-len bs
+  let bs = to-bytes s
+      n = len bs
   in if n == 0 then None else grind-rfind-byte-at bs needle (n - 1)
 
 data GrindNode
   | GNConst: Int -> GrindNode
-  | GNCtor: String -> String -> List Int -> GrindNode
+  | GNCtor: String -> String -> list/List Int -> GrindNode
   | GNAtom: String -> GrindNode
   | GNBin: String -> Int -> Int -> GrindNode
-  | GNApp: String -> List Int -> GrindNode
+  | GNApp: String -> list/List Int -> GrindNode
 
 data GrindJust
   | GJAxiom: GrindJust
   | GJHyp: Int -> GrindJust
-  | GJLinear: List Int -> GrindJust
+  | GJLinear: list/List Int -> GrindJust
   | GJCongr: Int -> Int -> GrindJust
   | GJInj: Int -> Int -> GrindJust
-  | GJEval: List (Int, Int) -> GrindJust
+  | GJEval: list/List (Int, Int) -> GrindJust
 
 data GBitSet = {
   gbs-w0: U64,
@@ -55,10 +57,10 @@ data GMap a
 
 gm-u64-of-int: Int -> U64
 gm-u64-of-int x =
-  if -9223372036854775808 <= x && x <= 9223372036854775807 then wrapping-i64-to-u64 (int-to-i64 x)
+  if -9223372036854775808 <= x && x <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 x)
   else
-    let r = int-rem x 9223372036854775807 in
-    if -9223372036854775808 <= r && r <= 9223372036854775807 then wrapping-i64-to-u64 (int-to-i64 r)
+    let r = rem x 9223372036854775807 in
+    if -9223372036854775808 <= r && r <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 r)
     else 0
 
 gm-empty: forall a. GMap a
@@ -161,14 +163,14 @@ gm-del key m = gm-del-u64-at 32 0 (gm-u64-of-int key) m
 
 data GrindGraph = {
   gg-count: Int,
-  gg-nodes: List (Int, GrindNode),
+  gg-nodes: list/List (Int, GrindNode),
   gg-node-map: GMap GrindNode,
   gg-terms: GMap Arithmetic,
   gg-uf: GMap Int,
   gg-proof: GMap (Int, GrindJust),
-  gg-intern: GMap (List (Int, GrindNode)),
-  gg-consts: List Int,
-  gg-ctors: List (Int, String, String),
+  gg-intern: GMap (list/List (Int, GrindNode)),
+  gg-consts: list/List Int,
+  gg-ctors: list/List (Int, String, String),
   gg-has-bin: Bool,
   gg-unfolded: GBitSet,
 
@@ -181,7 +183,7 @@ data GrindFact = {
 grind-empty-graph: GrindGraph
 grind-empty-graph = GrindGraph 0 [] gm-empty gm-empty gm-empty gm-empty gm-empty [] [] False gbs-empty
 
-grind-int-list-eq: List Int -> List Int -> Bool
+grind-int-list-eq: list/List Int -> list/List Int -> Bool
 grind-int-list-eq xs ys = xs == ys
 
 grind-node-eq: GrindNode -> GrindNode -> Bool
@@ -201,9 +203,9 @@ grind-node-rank node = case node of
   GNBin _ _ _ -> 4
 
 grind-is-ctor-name: String -> Bool
-grind-is-ctor-name s = ge-i64 (string-compare s "#ctor:") 0 && lt-i64 (string-compare s "#ctor;") 0
+grind-is-ctor-name s = ge-i64 (compare s "#ctor:") 0 && lt-i64 (compare s "#ctor;") 0
 
-grind-find-node-id: GrindNode -> List (Int, GrindNode) -> Option Int
+grind-find-node-id: GrindNode -> list/List (Int, GrindNode) -> Option Int
 grind-find-node-id wanted nodes = case nodes of
   [] -> None
   (id, node) : rest -> if grind-node-eq wanted node then Some id else grind-find-node-id wanted rest
@@ -224,12 +226,12 @@ grind-rank-of gg id = case grind-node-of gg id of
   Some node -> grind-node-rank node
   None -> 5
 
-grind-reroot-walk: Int -> Int -> GMap (Int, GrindJust) -> List (Int, Int, GrindJust)
+grind-reroot-walk: Int -> Int -> GMap (Int, GrindJust) -> list/List (Int, Int, GrindJust)
 grind-reroot-walk fuel cur edges = if fuel <= 0 then [] else case gm-lookup cur edges of
   None -> []
   Some (parent, just) -> (cur, parent, just) : (grind-reroot-walk (fuel - 1) parent edges)
 
-grind-reroot-apply: List (Int, Int, GrindJust) -> GMap (Int, GrindJust) -> GMap (Int, GrindJust)
+grind-reroot-apply: list/List (Int, Int, GrindJust) -> GMap (Int, GrindJust) -> GMap (Int, GrindJust)
 grind-reroot-apply chain edges = case chain of
   [] -> edges
   (child, parent, just) : rest -> grind-reroot-apply rest (gm-set parent (child, just) edges)
@@ -277,7 +279,7 @@ grind-norm-prop p = case p of
   other -> p
 
 #[diverges]
-grind-flatten-fact: Int -> Proposition -> List GrindFact -> List GrindFact
+grind-flatten-fact: Int -> Proposition -> list/List GrindFact -> list/List GrindFact
 grind-flatten-fact hyp prop acc =
   let norm = grind-norm-prop prop in
   case norm of
@@ -291,22 +293,22 @@ grind-is-ctor-arith a = case a of
   ACall s _ -> grind-is-ctor-name s
   other -> False
 
-grind-pick-or: List GrindFact -> List GrindFact -> Option (Int, Proposition, Proposition, List GrindFact)
+grind-pick-or: list/List GrindFact -> list/List GrindFact -> Option (Int, Proposition, Proposition, list/List GrindFact)
 grind-pick-or facts prefix = case facts of
   [] -> None
   (GrindFact hyp (PEither a b)) : rest -> Some (hyp, a, b, reverse prefix <> rest)
   f : rest -> grind-pick-or rest (f : prefix)
 
-grind-pick-ne: List GrindFact -> List GrindFact -> Option (Int, Proposition, Proposition, List GrindFact)
+grind-pick-ne: list/List GrindFact -> list/List GrindFact -> Option (Int, Proposition, Proposition, list/List GrindFact)
 grind-pick-ne facts prefix = case facts of
   [] -> None
   (GrindFact hyp (PCompare Unequal a b)) : rest ->
-    if not (grind-is-ctor-arith a || grind-is-ctor-arith b) then
+    if bool/not (grind-is-ctor-arith a || grind-is-ctor-arith b) then
       Some (hyp, PCompare Less a b, PCompare Less b a, reverse prefix <> rest)
     else grind-pick-ne rest ((GrindFact hyp (PCompare Unequal a b)) : prefix)
   f : rest -> grind-pick-ne rest (f : prefix)
 
-grind-pick-split: List GrindFact -> Option (Int, Proposition, Proposition, List GrindFact)
+grind-pick-split: list/List GrindFact -> Option (Int, Proposition, Proposition, list/List GrindFact)
 grind-pick-split facts = case grind-pick-or facts [] of
   Some found -> Some found
   None -> grind-pick-ne facts []

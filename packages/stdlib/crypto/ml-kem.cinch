@@ -13,24 +13,28 @@
 -- SIMD SHAKE128/SHAKE256 matrix and noise expansion.
 -- Effect.Crypto draws seeds and randomness from the operating system.
 
+import crypto/constant-time as constant-time
+import data/bool as bool
+import data/nat as nat
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import crypto/constant-time
-import data/bytes
-import data/bytes/build
+import crypto/constant-time (bytes-equal)
+import data/bytes hiding (set)
+import data/bytes/build as build
 import data/wide
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/result
-import data/string
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
 import prim/wide (Avx2, Avx512Bw, ArmSme2, ArmSmeFa64)
 import text/sha3
 import text/show (nat-to-string)
 
-export MlKemParameters, MlKem768, MlKem1024, mlkem-shared-key-size, mlkem-seed-size, mlkem-encapsulation-key-size, mlkem-ciphertext-size
-export MlKemError, MlKemInvalidSeedSize, MlKemInvalidEncapsulationKey, MlKemInvalidCiphertextSize, MlKemInvalidRandomnessSize, mlkem-error-message
-export MlKemDecapsulationKey (..), mlkem-decapsulation-key, mlkem-decapsulation-key-bytes, mlkem-decapsulation-key-parameters, mlkem-encapsulation-key-of
-export MlKemEncapsulationKey (..), mlkem-encapsulation-key, mlkem-encapsulation-key-bytes, mlkem-encapsulation-key-parameters
+export Parameters, MlKem768, MlKem1024, mlkem-shared-key-size, mlkem-seed-size, mlkem-encapsulation-key-size, mlkem-ciphertext-size
+export Error, InvalidSeedSize, InvalidEncapsulationKey, InvalidCiphertextSize, InvalidRandomnessSize, mlkem-error-message
+export DecapsulationKey (..), mlkem-decapsulation-key, mlkem-decapsulation-key-bytes, mlkem-decapsulation-key-parameters, mlkem-encapsulation-key-of
+export EncapsulationKey (..), mlkem-encapsulation-key, mlkem-encapsulation-key-bytes, mlkem-encapsulation-key-parameters
 export mlkem-encapsulate-with, mlkem-decapsulate
 
 -- ---------------------------------------------------------------------
@@ -38,22 +42,22 @@ export mlkem-encapsulate-with, mlkem-decapsulate
 -- ---------------------------------------------------------------------
 
 -- | An ML-KEM parameter set.
-data MlKemParameters
+data Parameters
   -- | k = 3, du = 10, dv = 4 (security category 3).
-  | MlKem768: MlKemParameters
+  | MlKem768: Parameters
   -- | k = 4, du = 11, dv = 5 (security category 5).
-  | MlKem1024: MlKemParameters
+  | MlKem1024: Parameters
 
 -- | The module rank k.
-rank: MlKemParameters -> Nat
+rank: Parameters -> Nat
 rank p = case p of MlKem768 -> 3; MlKem1024 -> 4
 
 -- | Bits per compressed coefficient of u.
-du: MlKemParameters -> Nat
+du: Parameters -> Nat
 du p = case p of MlKem768 -> 10; MlKem1024 -> 11
 
 -- | Bits per compressed coefficient of v.
-dv: MlKemParameters -> Nat
+dv: Parameters -> Nat
 dv p = case p of MlKem768 -> 4; MlKem1024 -> 5
 
 -- | Shared keys are 32 bytes.
@@ -65,86 +69,86 @@ mlkem-seed-size: Nat
 mlkem-seed-size = 64
 
 -- | Encapsulation-key bytes: 1184 for ML-KEM-768 and 1568 for ML-KEM-1024.
-mlkem-encapsulation-key-size: MlKemParameters -> Nat
+mlkem-encapsulation-key-size: Parameters -> Nat
 mlkem-encapsulation-key-size p = 384 * rank p + 32
 
 -- | Ciphertext bytes: 1088 for ML-KEM-768 and 1568 for ML-KEM-1024.
-mlkem-ciphertext-size: MlKemParameters -> Nat
+mlkem-ciphertext-size: Parameters -> Nat
 mlkem-ciphertext-size p = 32 * (du p * rank p + dv p)
 
 -- | A rejected input.
-data MlKemError
+data Error
   -- | Seeds are 64 bytes; the length given.
-  | MlKemInvalidSeedSize: Nat -> MlKemError
+  | InvalidSeedSize: Nat -> Error
   -- | An encapsulation key of the wrong length or with a coefficient of at least q.
-  | MlKemInvalidEncapsulationKey: MlKemError
+  | InvalidEncapsulationKey: Error
   -- | A ciphertext of the wrong length; the length given.
-  | MlKemInvalidCiphertextSize: Nat -> MlKemError
+  | InvalidCiphertextSize: Nat -> Error
   -- | Encapsulation randomness is 32 bytes; the length given.
-  | MlKemInvalidRandomnessSize: Nat -> MlKemError
+  | InvalidRandomnessSize: Nat -> Error
 
 -- | Render an error.
-mlkem-error-message: MlKemError -> String
+mlkem-error-message: Error -> String
 mlkem-error-message error = case error of
-  MlKemInvalidSeedSize n -> string-concat "mlkem: invalid seed length " (nat-to-string n)
-  MlKemInvalidEncapsulationKey -> "mlkem: invalid encapsulation key"
-  MlKemInvalidCiphertextSize n -> string-concat "mlkem: invalid ciphertext length " (nat-to-string n)
-  MlKemInvalidRandomnessSize n -> string-concat "mlkem: invalid randomness length " (nat-to-string n)
+  InvalidSeedSize n -> concat "mlkem: invalid seed length " (nat-to-string n)
+  InvalidEncapsulationKey -> "mlkem: invalid encapsulation key"
+  InvalidCiphertextSize n -> concat "mlkem: invalid ciphertext length " (nat-to-string n)
+  InvalidRandomnessSize n -> concat "mlkem: invalid randomness length " (nat-to-string n)
 
 -- ---------------------------------------------------------------------
 -- Keys (flat contiguous Bytes for t-hat [k*512], s-hat [k*512], A-hat [k*k*512]).
 -- ---------------------------------------------------------------------
 
 -- | An encapsulation key: parameters, its bytes, contiguous t-hat (k * 512 B), contiguous A-hat (k * k * 512 B), and H of the bytes.
-data MlKemEncapsulationKey
+data EncapsulationKey
   -- | Fields in the order listed above.
-  | MlKemEncapsulationKey: MlKemParameters -> Bytes -> Bytes -> Bytes -> Bytes -> MlKemEncapsulationKey
+  | EncapsulationKey: Parameters -> Bytes -> Bytes -> Bytes -> Bytes -> EncapsulationKey
 
 -- | A decapsulation key: its seed, contiguous s-hat (k * 512 B), its encapsulation key, and the rejection secret z.
-data MlKemDecapsulationKey
+data DecapsulationKey
   -- | Fields in the order listed above.
-  | MlKemDecapsulationKey: Bytes -> Bytes -> MlKemEncapsulationKey -> Bytes -> MlKemDecapsulationKey
+  | DecapsulationKey: Bytes -> Bytes -> EncapsulationKey -> Bytes -> DecapsulationKey
 
 -- | The encapsulation key's parameter set.
-mlkem-encapsulation-key-parameters: MlKemEncapsulationKey -> MlKemParameters
-mlkem-encapsulation-key-parameters ek = case ek of MlKemEncapsulationKey p b t a h -> p
+mlkem-encapsulation-key-parameters: EncapsulationKey -> Parameters
+mlkem-encapsulation-key-parameters ek = case ek of EncapsulationKey p b t a h -> p
 
 -- | The encapsulation key's bytes.
-mlkem-encapsulation-key-bytes: MlKemEncapsulationKey -> Bytes
-mlkem-encapsulation-key-bytes ek = case ek of MlKemEncapsulationKey p b t a h -> copy b
+mlkem-encapsulation-key-bytes: EncapsulationKey -> Bytes
+mlkem-encapsulation-key-bytes ek = case ek of EncapsulationKey p b t a h -> copy b
 
 -- | The decapsulation key's 64-byte seed, from which it can be rebuilt.
-mlkem-decapsulation-key-bytes: MlKemDecapsulationKey -> Bytes
-mlkem-decapsulation-key-bytes dk = case dk of MlKemDecapsulationKey seed s ek z -> copy seed
+mlkem-decapsulation-key-bytes: DecapsulationKey -> Bytes
+mlkem-decapsulation-key-bytes dk = case dk of DecapsulationKey seed s ek z -> copy seed
 
 -- | The decapsulation key's parameter set.
-mlkem-decapsulation-key-parameters: MlKemDecapsulationKey -> MlKemParameters
-mlkem-decapsulation-key-parameters dk = case dk of MlKemDecapsulationKey seed s ek z -> mlkem-encapsulation-key-parameters ek
+mlkem-decapsulation-key-parameters: DecapsulationKey -> Parameters
+mlkem-decapsulation-key-parameters dk = case dk of DecapsulationKey seed s ek z -> mlkem-encapsulation-key-parameters ek
 
 -- | The public encapsulation key of a decapsulation key.
-mlkem-encapsulation-key-of: MlKemDecapsulationKey -> MlKemEncapsulationKey
-mlkem-encapsulation-key-of dk = case dk of MlKemDecapsulationKey seed s ek z -> ek
+mlkem-encapsulation-key-of: DecapsulationKey -> EncapsulationKey
+mlkem-encapsulation-key-of dk = case dk of DecapsulationKey seed s ek z -> ek
 
 -- | Derive a decapsulation key from a 64-byte seed d || z (FIPS 203 Algorithms 13 and 16).
-mlkem-decapsulation-key: MlKemParameters -> Bytes -> Result MlKemError MlKemDecapsulationKey
+mlkem-decapsulation-key: Parameters -> Bytes -> Result Error DecapsulationKey
 mlkem-decapsulation-key p seed =
-  if not (bytes-len seed == 64) then Err (MlKemInvalidSeedSize (bytes-len seed))
+  if bool/not (len seed == 64) then Err (InvalidSeedSize (len seed))
   else
     let
       k = rank p
-      g-in = bytes-new 33
-      _ = bytes-copy-range g-in seed 0 0 32
+      g-in = new 33
+      _ = copy-range g-in seed 0 0 32
       _ = put g-in 32 k
-      expanded = sha3-sum512 g-in
+      expanded = sum512 g-in
       rho = slice expanded 0 32
       sigma = slice expanded 32 64
       a = matrix rho k
       se = noise-batch sigma 0 (2 * k) True
       s = slice se 0 (512 * k)
-      t = bytes-new (512 * k)
+      t = new (512 * k)
       _ = keygen-t-rows a se t k 0
       ek-bytes = encode-ek t rho k
-    in Ok (MlKemDecapsulationKey (copy seed) s (MlKemEncapsulationKey p ek-bytes t a (sha3-sum256 ek-bytes)) (slice seed 32 64))
+    in Ok (DecapsulationKey (copy seed) s (EncapsulationKey p ek-bytes t a (sum256 ek-bytes)) (slice seed 32 64))
 
 -- | Compute every row `t[row] = A[row, :] * s + e[row]` in contiguous buffers (`se` holds `s` at `0..k-1` and `e` at `k..2k-1`).
 keygen-t-rows: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Unit
@@ -159,25 +163,25 @@ keygen-t-rows a se t k row =
     in keygen-t-rows a se t k (row + 1)
 
 -- | Parse and check an encapsulation key: the right length, and every coefficient below q (FIPS 203 section 7.2).
-mlkem-encapsulation-key: MlKemParameters -> Bytes -> Result MlKemError MlKemEncapsulationKey
+mlkem-encapsulation-key: Parameters -> Bytes -> Result Error EncapsulationKey
 mlkem-encapsulation-key p b =
-  if not (bytes-len b == mlkem-encapsulation-key-size p) then Err MlKemInvalidEncapsulationKey
+  if bool/not (len b == mlkem-encapsulation-key-size p) then Err InvalidEncapsulationKey
   else
     let
       k = rank p
-      t = bytes-new (512 * k)
+      t = new (512 * k)
     in if decode12-vec-into b t 0 k then
-      let rho = slice b (384 * k) (bytes-len b) in
-      Ok (MlKemEncapsulationKey p (copy b) t (matrix rho k) (sha3-sum256 b))
-    else Err MlKemInvalidEncapsulationKey
+      let rho = slice b (384 * k) (len b) in
+      Ok (EncapsulationKey p (copy b) t (matrix rho k) (sum256 b))
+    else Err InvalidEncapsulationKey
 
 -- | Encode contiguous `t` (k * 512 bytes) followed by 32-byte `rho` into one encapsulation-key buffer.
 encode-ek: Bytes -> Bytes -> Nat -> Bytes
 encode-ek t rho k =
   let
-    out = bytes-new (384 * k + 32)
+    out = new (384 * k + 32)
     _ = encode12-vec-into t out 0 k
-    _ = if 384 * k + 32 <= bytes-len out && 32 <= bytes-len rho then bytes-copy-range out rho (384 * k) 0 32 else ()
+    _ = if 384 * k + 32 <= len out && 32 <= len rho then copy-range out rho (384 * k) 0 32 else ()
   in out
 
 -- | Encode `k` contiguous polynomials from `t` into `out` (384 bytes each).
@@ -199,8 +203,8 @@ decode12-vec-into b t i k =
 matrix-seed: Bytes -> Nat -> Nat -> Bytes
 matrix-seed rho col row =
   let
-    s = bytes-new 34
-    _ = if 32 <= bytes-len rho then bytes-copy-range s rho 0 0 32 else ()
+    s = new 34
+    _ = if 32 <= len rho then copy-range s rho 0 0 32 else ()
     _ = put s 32 col
     _ = put s 33 row
   in s
@@ -210,7 +214,7 @@ put-matrix-seed: Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
 put-matrix-seed dst slot rho col row =
   let
     off = slot * 34
-    _ = if off + 34 <= bytes-len dst && 32 <= bytes-len rho then bytes-copy-range dst rho off 0 32 else ()
+    _ = if off + 34 <= len dst && 32 <= len rho then copy-range dst rho off 0 32 else ()
     _ = put dst (off + 32) col
   in put dst (off + 33) row
 
@@ -220,20 +224,20 @@ sample-ntt-into mat dst-slot streams stream-slot rho col row = with (add = Wrapp
   let
     soff-n = stream-slot * 504
     doff-n = dst-slot * 512
-    n = if soff-n <= 9223372036854775807 && soff-n + 504 <= bytes-len streams && doff-n <= 9223372036854775807 && doff-n + 512 <= bytes-len mat then mlkem-rej-sample-hw (bytes-data streams + nat-to-i64 soff-n) 504 (bytes-data mat + nat-to-i64 doff-n) else -1
-  in if n >= 256 && bytes-len-i64 streams >= 0 && bytes-len-i64 mat >= 0 then ()
+    n = if soff-n <= 9223372036854775807 && soff-n + 504 <= len streams && doff-n <= 9223372036854775807 && doff-n + 512 <= len mat then mlkem-rej-sample-hw (bytes-data streams + to-i64 soff-n) 504 (bytes-data mat + to-i64 doff-n) else -1
+  in if n >= 256 && len-i64 streams >= 0 && len-i64 mat >= 0 then ()
   else
     let
       poly = if n < 0 then finish-sample-ntt (matrix-seed rho col row) (slice streams soff-n (soff-n + 504)) else sample-ntt (matrix-seed rho col row)
-    in if doff-n + 512 <= bytes-len mat && 512 <= bytes-len poly then bytes-copy-range mat poly doff-n 0 512 else ()
+    in if doff-n + 512 <= len mat && 512 <= len poly then copy-range mat poly doff-n 0 512 else ()
 
 -- | Fill the contiguous `k * k * 512`-byte matrix A-hat from `rho` using 8-way SIMD SHAKE128 batches.
 matrix: Bytes -> Nat -> Bytes
 matrix rho k =
   if k == 3 then
     let
-      mat = bytes-new 4608
-      seeds = bytes-new 272
+      mat = new 4608
+      seeds = new 272
       _ = put-matrix-seed seeds 0 rho 0 0
       _ = put-matrix-seed seeds 1 rho 1 0
       _ = put-matrix-seed seeds 2 rho 2 0
@@ -256,8 +260,8 @@ matrix rho k =
     in mat
   else
     let
-      mat = bytes-new 8192
-      seeds0 = bytes-new 272
+      mat = new 8192
+      seeds0 = new 272
       _ = put-matrix-seed seeds0 0 rho 0 0
       _ = put-matrix-seed seeds0 1 rho 1 0
       _ = put-matrix-seed seeds0 2 rho 2 0
@@ -267,7 +271,7 @@ matrix rho k =
       _ = put-matrix-seed seeds0 6 rho 2 1
       _ = put-matrix-seed seeds0 7 rho 3 1
       st0 = shake128-x8-batch seeds0 34 504
-      seeds1 = bytes-new 272
+      seeds1 = new 272
       _ = put-matrix-seed seeds1 0 rho 0 2
       _ = put-matrix-seed seeds1 1 rho 1 2
       _ = put-matrix-seed seeds1 2 rho 2 2
@@ -299,8 +303,8 @@ matrix rho k =
 prf-seed: Bytes -> Nat -> Bytes
 prf-seed seed n =
   let
-    s = bytes-new 33
-    _ = if 32 <= bytes-len seed then bytes-copy-range s seed 0 0 32 else ()
+    s = new 33
+    _ = if 32 <= len seed then copy-range s seed 0 0 32 else ()
     _ = put s 32 n
   in s
 
@@ -309,7 +313,7 @@ put-prf-seed: Bytes -> Nat -> Bytes -> Nat -> Unit
 put-prf-seed dst slot seed nonce =
   let
     off = slot * 33
-    _ = if off + 33 <= bytes-len dst && 32 <= bytes-len seed then bytes-copy-range dst seed off 0 32 else ()
+    _ = if off + 33 <= len dst && 32 <= len seed then copy-range dst seed off 0 32 else ()
   in put dst (off + 32) nonce
 
 -- | Fill `rem` packed 33-byte PRF seeds starting at `start` into `dst`.
@@ -338,21 +342,21 @@ noise-batch-into out dst-slot seed start rem do-ntt =
   if rem == 0 then ()
   else if rem >= 8 then
     let
-      seeds = bytes-new 264
+      seeds = new 264
       _ = fill-prf-seeds seeds 0 seed start 8
       streams = shake256-x8-batch seeds 33 128
       _ = cbd-batch-into out dst-slot streams 0 8 do-ntt
     in noise-batch-into out (dst-slot + 8) seed (start + 8) (rem - 8) do-ntt
   else if rem >= 4 then
     let
-      seeds = bytes-new 132
+      seeds = new 132
       _ = fill-prf-seeds seeds 0 seed start 4
       streams = shake256-x4-batch seeds 33 128
       _ = cbd-batch-into out dst-slot streams 0 4 do-ntt
     in noise-batch-into out (dst-slot + 4) seed (start + 4) (rem - 4) do-ntt
   else if rem == 3 then
     let
-      seeds = bytes-new 132
+      seeds = new 132
       _ = fill-prf-seeds seeds 0 seed start 3
       _ = put-prf-seed seeds 3 seed start
       streams = shake256-x4-batch seeds 33 128
@@ -371,7 +375,7 @@ noise-batch-into out dst-slot seed start rem do-ntt =
 noise-batch: Bytes -> Nat -> Nat -> Bool -> Bytes
 noise-batch seed start count do-ntt =
   let
-    out = bytes-new (512 * count)
+    out = new (512 * count)
     _ = noise-batch-into out 0 seed start count do-ntt
   in out
 
@@ -390,8 +394,8 @@ cbd-fill-at stream sbase out out-base v = with (add = WrappingAddI64) in
   if v < 32 then
     let
       so = sbase + (v << 2)
-      n = bytes-len-i64 stream
-      w = if 0 <= so && 4 <= n then (if nat-from-i64 so <= nat-from-i64 n - 4 then u32-to-i64 (bytes-load-le32-at stream so) else 0) else 0
+      n = len-i64 stream
+      w = if 0 <= so && 4 <= n then (if from-i64 so <= from-i64 n - 4 then u32-to-i64 (load-le32-at stream so) else 0) else 0
       _ = store-lane-at out (out-base + (v << 4)) (cbd2 w)
     in cbd-fill-at stream sbase out out-base (v + 1)
   else ()
@@ -402,32 +406,32 @@ cbd-fill-at stream sbase out out-base v = with (add = WrappingAddI64) in
 
 -- | Encapsulate with explicit 32-byte randomness m (FIPS 203 Algorithm 17): the shared key and the ciphertext.
 -- The randomness must be fresh and secret for each call; Effect.Crypto supplies it from the operating system.
-mlkem-encapsulate-with: MlKemEncapsulationKey -> Bytes -> Result MlKemError (Bytes, Bytes)
+mlkem-encapsulate-with: EncapsulationKey -> Bytes -> Result Error (Bytes, Bytes)
 mlkem-encapsulate-with ek m =
-  if not (bytes-len m == 32) then Err (MlKemInvalidRandomnessSize (bytes-len m))
+  if bool/not (len m == 32) then Err (InvalidRandomnessSize (len m))
   else case ek of
-    MlKemEncapsulationKey p b t a h ->
+    EncapsulationKey p b t a h ->
       let
-        g-in = bytes-new 64
-        _ = bytes-copy-range g-in m 0 0 32
-        _ = if 32 <= bytes-len h then bytes-copy-range g-in h 32 0 32 else ()
-        g = sha3-sum512 g-in
+        g-in = new 64
+        _ = copy-range g-in m 0 0 32
+        _ = if 32 <= len h then copy-range g-in h 32 0 32 else ()
+        g = sum512 g-in
       in Ok (slice g 0 32, encrypt ek m (slice g 32 64))
 
 -- | K-PKE encryption (FIPS 203 Algorithm 14), using one contiguous noise buffer for y, e1, and e2.
-encrypt: MlKemEncapsulationKey -> Bytes -> Bytes -> Bytes
+encrypt: EncapsulationKey -> Bytes -> Bytes -> Bytes
 encrypt ek m r = case ek of
-  MlKemEncapsulationKey p b t a h ->
+  EncapsulationKey p b t a h ->
     let
       k = rank p
       du-bits = du p
       dv-bits = dv p
       all-noise = noise-batch r 0 (2 * k + 1) False
       _ = ntt-vec-range all-noise 0 k
-      ct = bytes-new (mlkem-ciphertext-size p)
-      tmp = bytes-new 512
+      ct = new (mlkem-ciphertext-size p)
+      tmp = new 512
       _ = encrypt-u-into a all-noise tmp ct k du-bits 0
-      v = bytes-new 512
+      v = new 512
       _ = dot-vec-into v 0 t 0 all-noise 0 k 0
       _ = poly-inv-ntt-at v 0 3634431393
       _ = poly-add-at v 0 all-noise (nat-to-i64-safe (512 * (2 * k))) 0
@@ -459,35 +463,35 @@ zero-poly buf off = with (add = WrappingAddI64) in
 
 -- | Decapsulate (FIPS 203 Algorithm 18): the shared key, or the rejection key J(z || c) when the ciphertext
 -- does not re-encrypt to itself. The choice is made in constant time.
-mlkem-decapsulate: MlKemDecapsulationKey -> Bytes -> Result MlKemError Bytes
+mlkem-decapsulate: DecapsulationKey -> Bytes -> Result Error Bytes
 mlkem-decapsulate dk c = case dk of
-  MlKemDecapsulationKey seed s ek z -> case ek of
-    MlKemEncapsulationKey p b t a h ->
-      if not (bytes-len c == mlkem-ciphertext-size p) then Err (MlKemInvalidCiphertextSize (bytes-len c))
+  DecapsulationKey seed s ek z -> case ek of
+    EncapsulationKey p b t a h ->
+      if bool/not (len c == mlkem-ciphertext-size p) then Err (InvalidCiphertextSize (len c))
       else
         let
           k = rank p
-          u-hat = bytes-new (512 * k)
+          u-hat = new (512 * k)
           _ = decompress-ntt-vec-into c (du p) u-hat 0 k
           v = decompress-poly (dv p) c (32 * du p * k)
-          su = bytes-new 512
+          su = new 512
           _ = dot-vec-into su 0 s 0 u-hat 0 k 0
           _ = poly-inv-ntt-at su 0 3634431393
           _ = poly-sub-at v 0 su 0 0
-          m = bytes-new 32
+          m = new 32
           _ = compress-poly-into 1 v m 0
-          g-in = bytes-new 64
-          _ = bytes-copy-range g-in m 0 0 32
-          _ = if 32 <= bytes-len h then bytes-copy-range g-in h 32 0 32 else ()
-          g = sha3-sum512 g-in
+          g-in = new 64
+          _ = copy-range g-in m 0 0 32
+          _ = if 32 <= len h then copy-range g-in h 32 0 32 else ()
+          g = sum512 g-in
           key = slice g 0 32
-          rej-in = bytes-new (32 + bytes-len c)
-          _ = if 32 <= bytes-len z then bytes-copy-range rej-in z 0 0 32 else ()
-          _ = bytes-copy-range rej-in c 32 0 (bytes-len c)
+          rej-in = new (32 + len c)
+          _ = if 32 <= len z then copy-range rej-in z 0 0 32 else ()
+          _ = copy-range rej-in c 32 0 (len c)
           rejected = shake256-sum rej-in 32
-          same = constant-bytes-equal (encrypt ek m (slice g 32 64)) c
+          same = bytes-equal (encrypt ek m (slice g 32 64)) c
           chosen = copy rejected
-        in case constant-copy same chosen key of Ok done -> Ok chosen; Err e -> Ok chosen
+        in case constant-time/copy same chosen key of Ok done -> Ok chosen; Err e -> Ok chosen
 
 -- | Decompress the k polynomials of u directly into contiguous `u-hat` (`k * 512` bytes) and NTT each in place.
 #[diverges]
@@ -508,9 +512,9 @@ decompress-ntt-vec-into c d u-hat i k =
 finish-sample-ntt: Bytes -> Bytes -> Bytes
 finish-sample-ntt seed stream =
   let
-    out = bytes-new 512
-    n0 = if bytes-len-i64 stream >= 504 then mlkem-rej-sample-hw (bytes-data stream) (bytes-len-i64 stream) (bytes-data out) else -1
-    n = if n0 >= 0 && bytes-len-i64 stream >= 0 then n0 else rej-sample-fast stream (bytes-len-i64 stream) out 0 0
+    out = new 512
+    n0 = if len-i64 stream >= 504 then mlkem-rej-sample-hw (bytes-data stream) (len-i64 stream) (bytes-data out) else -1
+    n = if n0 >= 0 && len-i64 stream >= 0 then n0 else rej-sample-fast stream (len-i64 stream) out 0 0
   in if n >= 256 then out else sample-ntt seed
 
 -- | Store a 16-bit little-endian coefficient at machine `I64` coefficient index `idx` in `out`.
@@ -519,9 +523,9 @@ put16-at out idx val = with (add = WrappingAddI64) in
   let
     b = idx << 1
     b1 = b + 1
-  in if 0 <= b && b <= 510 && 0 <= b1 && b1 <= 511 && 512 <= bytes-len-i64 out then
-    let _ = bytes-set-u8-at out b (wrapping-i64-to-u8 val) in
-    bytes-set-u8-at out b1 (wrapping-i64-to-u8 (val >> 8))
+  in if 0 <= b && b <= 510 && 0 <= b1 && b1 <= 511 && 512 <= len-i64 out then
+    let _ = set-u8-at out b (wrapping-i64-to-u8 val) in
+    set-u8-at out b1 (wrapping-i64-to-u8 (val >> 8))
   else ()
 
 -- | Fast pure-I64 rejection sampling loop directly into a 512-byte coefficient buffer from a 504-byte stream.
@@ -532,11 +536,11 @@ rej-sample-fast stream slen out i count = with (add = WrappingAddI64) in
     let
       i1 = i + 1
       i2 = i + 2
-    in if 0 <= i && i <= 501 && 0 <= i1 && i1 <= 502 && 0 <= i2 && i2 <= 503 && 504 <= bytes-len-i64 stream then
+    in if 0 <= i && i <= 501 && 0 <= i1 && i1 <= 502 && 0 <= i2 && i2 <= 503 && 504 <= len-i64 stream then
       let
-        b0 = u8-to-i64 (bytes-get-u8-at stream i)
-        b1 = u8-to-i64 (bytes-get-u8-at stream i1)
-        b2 = u8-to-i64 (bytes-get-u8-at stream i2)
+        b0 = u8-to-i64 (get-u8-at stream i)
+        b1 = u8-to-i64 (get-u8-at stream i1)
+        b2 = u8-to-i64 (get-u8-at stream i2)
         d1 = b0 | ((b1 & 15) << 8)
         d2 = (b1 >> 4) | (b2 << 4)
         kept = if d1 < 3329 then let _ = put16-at out count d1 in count + 1 else count
@@ -549,13 +553,13 @@ sample-ntt: Bytes -> Bytes
 sample-ntt seed =
   let
     stream = shake128-sum seed 504
-    out = bytes-new 512
-    n = rej-sample-fast stream (bytes-len-i64 stream) out 0 0
+    out = new 512
+    n = rej-sample-fast stream (len-i64 stream) out 0 0
   in if n >= 256 then out
-  else case shake-read (sha3-state-update shake128-state seed) 840 of
+  else case shake-read (state-update shake128-state seed) 840 of
     (st, reader) ->
       let
-        out2 = bytes-new 512
+        out2 = new 512
         _ = sample-from st reader out2 0 0
       in out2
 
@@ -564,15 +568,15 @@ sample-ntt seed =
 sample-from: Bytes -> ShakeReader -> Bytes -> Nat -> Nat -> Unit
 sample-from stream reader out i count =
   if count >= 256 then ()
-  else if i + 3 > bytes-len stream then
-    (case shake-reader-read reader 168 of (more, next) -> sample-from (bytes-concat [slice stream i (bytes-len stream), more]) next out 0 count)
+  else if i + 3 > len stream then
+    (case shake-reader-read reader 168 of (more, next) -> sample-from (build/concat [slice stream i (len stream), more]) next out 0 count)
   else
     let
-      b0 = u8-to-nat (bytes-get-u8 stream i)
-      b1 = u8-to-nat (bytes-get-u8 stream (i + 1))
-      b2 = u8-to-nat (bytes-get-u8 stream (i + 2))
-      d1 = b0 + 256 * nat-rem b1 16
-      d2 = nat-div b1 16 + 16 * b2
+      b0 = u8-to-nat (get-u8 stream i)
+      b1 = u8-to-nat (get-u8 stream (i + 1))
+      b2 = u8-to-nat (get-u8 stream (i + 2))
+      d1 = b0 + 256 * nat/rem b1 16
+      d2 = div b1 16 + 16 * b2
       kept = if d1 < 3329 then let _ = put16 out count d1 in count + 1 else count
       both = if d2 < 3329 && kept < 256 then let _ = put16 out kept d2 in kept + 1 else kept
     in sample-from stream reader out (i + 3) both
@@ -581,21 +585,21 @@ sample-from stream reader out i count =
 put16: Bytes -> Nat -> Nat -> Unit
 put16 out i v =
   let idx = 2 * i in
-  if idx + 1 < bytes-len out && v < 65536 then
+  if idx + 1 < len out && v < 65536 then
     let
-      vi = nat-to-i64 v
-      _ = bytes-set-u8 out idx (wrapping-i64-to-u8 vi)
-    in bytes-set-u8 out (idx + 1) (wrapping-i64-to-u8 (vi >> 8))
+      vi = to-i64 v
+      _ = set-u8 out idx (wrapping-i64-to-u8 vi)
+    in set-u8 out (idx + 1) (wrapping-i64-to-u8 (vi >> 8))
   else ()
 
 -- | Encode 32 lanes (12 bytes each) of polynomial `p[p-off..p-off+512)` into `out[out-off..out-off+384)`.
 encode12-loop: Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
 encode12-loop p p-off out out-off v =
-  if v < 32 && p-off + 16 * v + 16 <= bytes-len p then
+  if v < 32 && p-off + 16 * v + 16 <= len p then
     let
-      packed = pack12 (bytes-load-u128 p (p-off + 16 * v))
+      packed = pack12 (load-u128 p (p-off + 16 * v))
       dst = out-off + 12 * v
-      _ = (if dst + 12 <= bytes-len out then let _ = bytes-store-le64 out dst (low64 packed) in bytes-store-le32 out (dst + 8) (wrapping-u64-to-u32 (high64 packed)) else ())
+      _ = (if dst + 12 <= len out then let _ = store-le64 out dst (low64 packed) in store-le32 out (dst + 8) (wrapping-u64-to-u32 (high64 packed)) else ())
     in encode12-loop p p-off out out-off (v + 1)
   else ()
 
@@ -605,13 +609,13 @@ decode12-loop b b-off out out-off v =
   if v >= 32 then True
   else
     let src = b-off + 12 * v in
-    if src + 12 <= bytes-len b && out-off + 16 * v + 16 <= bytes-len out then
+    if src + 12 <= len b && out-off + 16 * v + 16 <= len out then
       let
-        lo = bytes-load-le64 b src
-        hi = u32-to-u64 (bytes-load-le32 b (src + 8))
+        lo = load-le64 b src
+        hi = u32-to-u64 (load-le32 b (src + 8))
         u = unpack12 (join64 lo hi)
       in if below-q u == 1 then
-        let _ = bytes-store-u128 out (out-off + 16 * v) u in
+        let _ = store-u128 out (out-off + 16 * v) u in
         decode12-loop b b-off out out-off (v + 1)
       else False
     else False
@@ -623,9 +627,9 @@ compress-poly-into d p out off = compress-loop d p out off 0
 -- | Compress 32 lanes (d bytes each) directly into `out`.
 compress-loop: Nat -> Bytes -> Bytes -> Nat -> Nat -> Unit
 compress-loop d p out off v =
-  if v < 32 && 16 * v + 16 <= bytes-len p then
+  if v < 32 && 16 * v + 16 <= len p then
     let
-      packed = compress-lane d (bytes-load-u128 p (16 * v))
+      packed = compress-lane d (load-u128 p (16 * v))
       dst = off + d * v
       _ = write-field-bytes out dst d packed
     in compress-loop d p out off (v + 1)
@@ -635,52 +639,52 @@ compress-loop d p out off v =
 write-field-bytes: Bytes -> Nat -> Nat -> U128 -> Unit
 write-field-bytes out dst d packed =
   let lo = low64 packed in
-  if d == 1 && dst < bytes-len out then
-    bytes-set-u8 out dst (wrapping-u64-to-u8 lo)
-  else if d == 4 && dst + 4 <= bytes-len out then
-    bytes-store-le32 out dst (wrapping-u64-to-u32 lo)
-  else if d == 5 && dst + 5 <= bytes-len out then
-    let _ = bytes-store-le32 out dst (wrapping-u64-to-u32 lo) in
-    bytes-set-u8 out (dst + 4) (wrapping-u64-to-u8 (lo >> 32))
-  else if d == 10 && dst + 10 <= bytes-len out then
+  if d == 1 && dst < len out then
+    set-u8 out dst (wrapping-u64-to-u8 lo)
+  else if d == 4 && dst + 4 <= len out then
+    store-le32 out dst (wrapping-u64-to-u32 lo)
+  else if d == 5 && dst + 5 <= len out then
+    let _ = store-le32 out dst (wrapping-u64-to-u32 lo) in
+    set-u8 out (dst + 4) (wrapping-u64-to-u8 (lo >> 32))
+  else if d == 10 && dst + 10 <= len out then
     let
       hi = high64 packed
-      _ = bytes-store-le64 out dst lo
-      _ = bytes-set-u8 out (dst + 8) (wrapping-u64-to-u8 hi)
-    in bytes-set-u8 out (dst + 9) (wrapping-u64-to-u8 (hi >> 8))
-  else if d == 11 && dst + 11 <= bytes-len out then
+      _ = store-le64 out dst lo
+      _ = set-u8 out (dst + 8) (wrapping-u64-to-u8 hi)
+    in set-u8 out (dst + 9) (wrapping-u64-to-u8 (hi >> 8))
+  else if d == 11 && dst + 11 <= len out then
     let
       hi = high64 packed
-      _ = bytes-store-le64 out dst lo
-      _ = bytes-set-u8 out (dst + 8) (wrapping-u64-to-u8 hi)
-      _ = bytes-set-u8 out (dst + 9) (wrapping-u64-to-u8 (hi >> 8))
-    in bytes-set-u8 out (dst + 10) (wrapping-u64-to-u8 (hi >> 16))
+      _ = store-le64 out dst lo
+      _ = set-u8 out (dst + 8) (wrapping-u64-to-u8 hi)
+      _ = set-u8 out (dst + 9) (wrapping-u64-to-u8 (hi >> 8))
+    in set-u8 out (dst + 10) (wrapping-u64-to-u8 (hi >> 16))
   else ()
 
 -- | Read `d` bytes (`d` in {1, 4, 5, 10, 11}) from `b[src..]` into a U128.
 read-field-bytes: Bytes -> Nat -> Nat -> U128
 read-field-bytes b src d =
-  if d == 1 && src < bytes-len b then
-    u64-to-u128 (u8-to-u64 (bytes-get-u8 b src))
-  else if d == 4 && src + 4 <= bytes-len b then
-    u64-to-u128 (u32-to-u64 (bytes-load-le32 b src))
-  else if d == 5 && src + 5 <= bytes-len b then
+  if d == 1 && src < len b then
+    u64-to-u128 (u8-to-u64 (get-u8 b src))
+  else if d == 4 && src + 4 <= len b then
+    u64-to-u128 (u32-to-u64 (load-le32 b src))
+  else if d == 5 && src + 5 <= len b then
     let
-      lo32 = u32-to-u64 (bytes-load-le32 b src)
-      b4 = u8-to-u64 (bytes-get-u8 b (src + 4))
+      lo32 = u32-to-u64 (load-le32 b src)
+      b4 = u8-to-u64 (get-u8 b (src + 4))
     in u64-to-u128 (lo32 | (b4 << 32))
-  else if d == 10 && src + 10 <= bytes-len b then
+  else if d == 10 && src + 10 <= len b then
     let
-      lo = bytes-load-le64 b src
-      b8 = u8-to-u64 (bytes-get-u8 b (src + 8))
-      b9 = u8-to-u64 (bytes-get-u8 b (src + 9))
+      lo = load-le64 b src
+      b8 = u8-to-u64 (get-u8 b (src + 8))
+      b9 = u8-to-u64 (get-u8 b (src + 9))
     in join64 lo (b8 | (b9 << 8))
-  else if d == 11 && src + 11 <= bytes-len b then
+  else if d == 11 && src + 11 <= len b then
     let
-      lo = bytes-load-le64 b src
-      b8 = u8-to-u64 (bytes-get-u8 b (src + 8))
-      b9 = u8-to-u64 (bytes-get-u8 b (src + 9))
-      b10 = u8-to-u64 (bytes-get-u8 b (src + 10))
+      lo = load-le64 b src
+      b8 = u8-to-u64 (get-u8 b (src + 8))
+      b9 = u8-to-u64 (get-u8 b (src + 9))
+      b10 = u8-to-u64 (get-u8 b (src + 10))
     in join64 lo (b8 | (b9 << 8) | (b10 << 16))
   else 0
 
@@ -692,17 +696,17 @@ compress-lane d x = if d == 1 then compress-d 1 1 x else if d == 4 then compress
 decompress-poly: Nat -> Bytes -> Nat -> Bytes
 decompress-poly d b off =
   let
-    out = bytes-new 512
+    out = new 512
     _ = decompress-loop d b off out 0 0
   in out
 
 -- | Decompress 32 lanes directly into `out[out-off..out-off+512)`.
 decompress-loop: Nat -> Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
 decompress-loop d b off out out-off v =
-  if v < 32 && out-off + 16 * v + 16 <= bytes-len out then
+  if v < 32 && out-off + 16 * v + 16 <= len out then
     let
       raw = read-field-bytes b (off + d * v) d
-      _ = bytes-store-u128 out (out-off + 16 * v) (decompress-lane d raw)
+      _ = store-u128 out (out-off + 16 * v) (decompress-lane d raw)
     in decompress-loop d b off out out-off (v + 1)
   else ()
 
@@ -716,35 +720,35 @@ decompress-lane d x = if d == 1 then decompress-d 1 1 x else if d == 4 then deco
 
 -- | Convert a bounded Nat offset safely into I64.
 nat-to-i64-safe: Nat -> I64
-nat-to-i64-safe n = if n <= 9223372036854775807 then nat-to-i64 n else 0
+nat-to-i64-safe n = if n <= 9223372036854775807 then to-i64 n else 0
 
 -- | Store a byte when it fits.
 put: Bytes -> Nat -> Nat -> Unit
-put b i v = if i < bytes-len b && v < 256 then bytes-set b i v else ()
+put b i v = if i < len b && v < 256 then bytes/set b i v else ()
 
 -- | A copy of b[x, y).
 slice: Bytes -> Nat -> Nat -> Bytes
 slice b x y =
   let
     n = if x <= y then y - x else 0
-    out = bytes-new n
-  in if x + n <= bytes-len b then let _ = bytes-copy-range out b 0 x n in out else out
+    out = new n
+  in if x + n <= len b then let _ = copy-range out b 0 x n in out else out
 
 -- | A fresh copy.
 copy: Bytes -> Bytes
-copy b = slice b 0 (bytes-len b)
+copy b = slice b 0 (len b)
 
 -- | Load a 16-byte lane at any valid `I64` byte offset in a contiguous polynomial buffer.
 load-lane-at: Bytes -> I64 -> U128
 load-lane-at buf off =
-  let n = bytes-len-i64 buf in
-  if 0 <= off && 16 <= n then (if nat-from-i64 off <= nat-from-i64 n - 16 then bytes-load-u128-at buf off else 0) else 0
+  let n = len-i64 buf in
+  if 0 <= off && 16 <= n then (if from-i64 off <= from-i64 n - 16 then load-u128-at buf off else 0) else 0
 
 -- | Store a 16-byte lane at any valid `I64` byte offset in a contiguous polynomial buffer.
 store-lane-at: Bytes -> I64 -> U128 -> Unit
 store-lane-at buf off v =
-  let n = bytes-len-i64 buf in
-  if 0 <= off && 16 <= n then (if nat-from-i64 off <= nat-from-i64 n - 16 then bytes-store-u128-at buf off v else ()) else ()
+  let n = len-i64 buf in
+  if 0 <= off && 16 <= n then (if from-i64 off <= from-i64 n - 16 then store-u128-at buf off v else ()) else ()
 
 -- ---------------------------------------------------------------------
 -- Multi-versioned 16-bit signed Montgomery SIMD kernels (<8 x i16>).
@@ -1113,11 +1117,11 @@ zeta-mont m = case m of
 
 -- | Checked `U128` load at machine `I64` byte offset from a 512-byte polynomial buffer.
 load-lane: Bytes -> I64 -> U128
-load-lane buf off = if 0 <= off && off <= 496 && 512 <= bytes-len-i64 buf then bytes-load-u128-at buf off else 0
+load-lane buf off = if 0 <= off && off <= 496 && 512 <= len-i64 buf then load-u128-at buf off else 0
 
 -- | Checked `U128` store at machine `I64` byte offset into a 512-byte polynomial buffer.
 store-lane: Bytes -> I64 -> U128 -> Unit
-store-lane buf off v = if 0 <= off && off <= 496 && 512 <= bytes-len-i64 buf then bytes-store-u128-at buf off v else ()
+store-lane buf off v = if 0 <= off && off <= 496 && 512 <= len-i64 buf then store-u128-at buf off v else ()
 
 
 -- | Hardware in-place 256-point ML-KEM forward NTT + Barrett + caddq (`buf-ptr`).
@@ -1218,9 +1222,9 @@ prim mlkem-rej-sample-hw: I64 -> I64 -> I64 -> I64
 #[multiversion]
 poly-ntt-at: Bytes -> I64 -> Unit
 poly-ntt-at buf base = with (add = WrappingAddI64) in
-  if base >= 0 && base + 512 <= bytes-len-i64 buf then
+  if base >= 0 && base + 512 <= len-i64 buf then
     let ok = mlkem-ntt-hw (bytes-data buf + base) in
-    if eq-u32 ok 1 && bytes-len-i64 buf >= 0 then ()
+    if eq-u32 ok 1 && len-i64 buf >= 0 then ()
     else
       let
         _ = ntt-outer-blocks buf base 256 1 0 0
@@ -1278,9 +1282,9 @@ ntt-inner-fused buf base v = with (add = WrappingAddI64) in
 #[multiversion]
 poly-inv-ntt-at: Bytes -> I64 -> U32 -> Unit
 poly-inv-ntt-at buf base scale-pack = with (add = WrappingAddI64) in
-  if base >= 0 && base + 512 <= bytes-len-i64 buf then
+  if base >= 0 && base + 512 <= len-i64 buf then
     let ok = mlkem-inv-ntt-hw (bytes-data buf + base) (u32-to-i64 scale-pack) in
-    if eq-u32 ok 1 && bytes-len-i64 buf >= 0 then ()
+    if eq-u32 ok 1 && len-i64 buf >= 0 then ()
     else
       let
         _ = inv-inner-fused buf base 0
@@ -1357,8 +1361,8 @@ inv-final-layer buf base scale-pack o0 = with (add = WrappingAddI64) in
 poly-basemul-acc-at: Bytes -> I64 -> Bytes -> I64 -> Bytes -> I64 -> Unit
 poly-basemul-acc-at acc acc-off a a-off b b-off = with (add = WrappingAddI64) in
   let
-    ok = if acc-off >= 0 && a-off >= 0 && b-off >= 0 && acc-off + 512 <= bytes-len-i64 acc && a-off + 512 <= bytes-len-i64 a && b-off + 512 <= bytes-len-i64 b then mlkem-basemul-acc-hw (bytes-data acc + acc-off) (bytes-data a + a-off) (bytes-data b + b-off) else 0
-  in if eq-u32 ok 1 && bytes-len-i64 acc >= 0 && bytes-len-i64 a >= 0 && bytes-len-i64 b >= 0 then ()
+    ok = if acc-off >= 0 && a-off >= 0 && b-off >= 0 && acc-off + 512 <= len-i64 acc && a-off + 512 <= len-i64 a && b-off + 512 <= len-i64 b then mlkem-basemul-acc-hw (bytes-data acc + acc-off) (bytes-data a + a-off) (bytes-data b + b-off) else 0
+  in if eq-u32 ok 1 && len-i64 acc >= 0 && len-i64 a >= 0 && len-i64 b >= 0 then ()
   else poly-basemul-acc-loop acc acc-off a a-off b b-off 0
 
 -- | Portable 128-bit SIMD basemul-accumulate across 32 lanes at offsets inside contiguous buffers.
@@ -1442,7 +1446,7 @@ poly-add-message-inplace poly m v = with (add = WrappingAddI64) in
   if v < 32 then
     let
       off = v << 4
-      mb = if 0 <= v && v < bytes-len-i64 m then u8-to-i64 (bytes-get-u8-at m v) else 0
+      mb = if 0 <= v && v < len-i64 m then u8-to-i64 (get-u8-at m v) else 0
       mu = message-lane mb
       _ = store-lane-at poly off (ib-sum (load-lane-at poly off) mu)
     in poly-add-message-inplace poly m (v + 1)
@@ -1481,7 +1485,7 @@ divq-u32x4 r =
     q0 = simd-u32x4-shr (simd-u32x4-mul (simd-u32x4-shr r 8) barrett-m32) 19
     rem = simd-u32x4-sub r (simd-u32x4-mul q0 q32-vec)
     lt = simd-u32x4-cmplt rem q32-vec
-  in simd-u32x4-add q0 (simd-u32x4-shr (bit-not lt) 31)
+  in simd-u32x4-add q0 (simd-u32x4-shr (not lt) 31)
 
 -- | Lane-wise a + b modulo q.
 ib-sum: U128 -> U128 -> U128

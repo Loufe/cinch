@@ -6,49 +6,53 @@
 -- P-256 signatures through the signed-digit base-point table against plain
 -- double-and-add.
 -- Server-side curve work of one TLS 1.3 handshake, timed per operation.
-import crypto/ecdsa
-import crypto/ed25519
-import crypto/p256
-import crypto/x25519
+import crypto/x25519 as x25519
+import crypto/p256 as p256
+import crypto/ecdsa as ecdsa
+import crypto/ed25519 as ed25519
+import crypto/ecdsa (sign-hedged)
+import crypto/ed25519 (Curve25519Base, curve25519-base-table, curve25519-base-empty)
+import crypto/p256 (p256-public-key-of, private-key-precompute, public-key-bytes, public-key-compressed, ecdh)
+import crypto/x25519 (x25519-private-key-with, x25519)
 import data/bool
 import data/bytes
 import data/machine
 import data/nat
 import data/result
-import data/string
-import text/hex
-import text/sha256
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import text/hex (encode, decode)
+import text/sha256 as sha256
 
 say: String -> [IO] Unit
-say s = ioWrite (string-to-bytes (string-concat-all [s, "\n"]))
+say s = ioWrite (to-bytes (concat-all [s, "\n"]))
 
 seed-bytes: U64 -> Bytes
-seed-bytes k = sha256-sum (string-to-bytes (string-concat-all ["seed-", string-from-u64 k]))
+seed-bytes k = sha256/sum (to-bytes (concat-all ["seed-", from-u64 k]))
 
 -- How many of the seeds n .. 1 give a different public key through the table than through the ladder.
 table-mismatches: Curve25519Base -> U64 -> U64 -> U64
 table-mismatches base n acc =
   if eq-u64 n 0 then acc
-  else case x25519-base (seed-bytes n) of
+  else case x25519/base (seed-bytes n) of
     Err _ -> 999999
     Ok want -> case x25519-private-key-with base (seed-bytes n) of
       Err _ -> 999999
-      Ok key -> table-mismatches base (wrapping-sub-u64 n 1) (if hex-encode (x25519-public-key key) == hex-encode want then acc else wrapping-add-u64 acc 1)
+      Ok key -> table-mismatches base (wrapping-sub-u64 n 1) (if encode (x25519/public-key key) == encode want then acc else wrapping-add-u64 acc 1)
 
 -- How many of the digests n .. 1 get a different signature from a key with a
 -- base-point table than from the same key without one. Each signature takes a
 -- fresh nonce through every window of the table, carries included.
-sign-mismatches: P256PrivateKey -> P256PrivateKey -> U64 -> U64 -> U64
+sign-mismatches: p256/PrivateKey -> p256/PrivateKey -> U64 -> U64 -> U64
 sign-mismatches plain prepared n acc =
   if eq-u64 n 0 then acc
-  else case (ecdsa-sign plain (seed-bytes n), ecdsa-sign prepared (seed-bytes n)) of
-    (Ok a, Ok b) -> sign-mismatches plain prepared (wrapping-sub-u64 n 1) (if hex-encode a == hex-encode b then acc else wrapping-add-u64 acc 1)
+  else case (ecdsa/sign plain (seed-bytes n), ecdsa/sign prepared (seed-bytes n)) of
+    (Ok a, Ok b) -> sign-mismatches plain prepared (wrapping-sub-u64 n 1) (if encode a == encode b then acc else wrapping-add-u64 acc 1)
     _ -> 999999
 
 unhex: String -> Bytes
-unhex s = case hex-decode s of
+unhex s = case decode s of
   Ok b -> b
-  Err _ -> bytes-new 0
+  Err _ -> new 0
 
 -- Known answers: RFC 7748 section 5.2 (X25519), RFC 6979 A.2.5 (P-256, SHA-256, "sample"),
 -- the P-256 public key of that private key, and a sign-then-verify round trip.
@@ -56,57 +60,57 @@ kat: [IO] Bool
 kat = do
   let
     xs = case x25519 (unhex "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4") (unhex "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c") of
-      Ok out -> hex-encode out
+      Ok out -> encode out
       Err _ -> "error"
     x-ok = xs == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
-  say (string-concat-all ["kat x25519 ", if x-ok then "ok" else xs])
+  say (concat-all ["kat x25519 ", if x-ok then "ok" else xs])
   -- RFC 8032 section 7.1, test 2 (one-byte message 0x72).
-  ed-ok <- case ed25519-private-key (unhex "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb") of
+  ed-ok <- case ed25519/private-key (unhex "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb") of
     Err _ -> False
     Ok ek -> do
       let
-        epub = ed25519-public-key ek
-        esig = ed25519-sign ek (unhex "72")
-      hex-encode epub == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
-        && hex-encode esig == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
-        && ed25519-verify epub (unhex "72") esig && not (ed25519-verify epub (unhex "73") esig)
-  say (string-concat-all ["kat ed25519 ", if ed-ok then "ok" else "FAILED"])
-  case p256-private-key (unhex "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721") of
+        epub = ed25519/public-key ek
+        esig = ed25519/sign ek (unhex "72")
+      encode epub == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        && encode esig == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        && ed25519/verify epub (unhex "72") esig && not (ed25519/verify epub (unhex "73") esig)
+  say (concat-all ["kat ed25519 ", if ed-ok then "ok" else "FAILED"])
+  case p256/private-key (unhex "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721") of
     Err _ -> False
     Ok plain-key -> do
       let
-        key = p256-private-key-precompute plain-key
-        plain-sig = case ecdsa-sign plain-key (sha256-sum (string-to-bytes "sample")) of
-          Ok s -> hex-encode s
+        key = private-key-precompute plain-key
+        plain-sig = case ecdsa/sign plain-key (sha256/sum (to-bytes "sample")) of
+          Ok s -> encode s
           Err _ -> "error"
-        digest = sha256-sum (string-to-bytes "sample")
-        sig = case ecdsa-sign key digest of
+        digest = sha256/sum (to-bytes "sample")
+        sig = case ecdsa/sign key digest of
           Ok s -> s
-          Err _ -> bytes-new 0
-        sig-hex = hex-encode sig
+          Err _ -> new 0
+        sig-hex = encode sig
         s-ok = sig-hex == "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
         pub = p256-public-key-of key
-        pub-hex = hex-encode (p256-public-key-bytes pub)
+        pub-hex = encode (public-key-bytes pub)
         p-ok = pub-hex == "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
-        v-ok = ecdsa-verify pub digest sig
-        hedged = case ecdsa-sign-hedged key digest (seed-bytes 5) of
+        v-ok = ecdsa/verify pub digest sig
+        hedged = case sign-hedged key digest (seed-bytes 5) of
           Ok s -> s
-          Err _ -> bytes-new 0
-        h-ok = ecdsa-verify pub digest hedged && not (ecdsa-verify pub (seed-bytes 6) hedged)
-      say (string-concat-all ["kat p256-sign ", if s-ok then "ok" else sig-hex])
-      say (string-concat-all ["kat p256-pub ", if p-ok then "ok" else pub-hex])
-      say (string-concat-all ["kat p256-verify ", if v-ok && h-ok then "ok" else "FAILED"])
-      say (string-concat-all ["kat p256-sign-plain ", if plain-sig == sig-hex then "ok" else plain-sig])
+          Err _ -> new 0
+        h-ok = ecdsa/verify pub digest hedged && not (ecdsa/verify pub (seed-bytes 6) hedged)
+      say (concat-all ["kat p256-sign ", if s-ok then "ok" else sig-hex])
+      say (concat-all ["kat p256-pub ", if p-ok then "ok" else pub-hex])
+      say (concat-all ["kat p256-verify ", if v-ok && h-ok then "ok" else "FAILED"])
+      say (concat-all ["kat p256-sign-plain ", if plain-sig == sig-hex then "ok" else plain-sig])
       -- Parse the public key back from both encodings, and agree on a secret from both sides.
-      parse-ok <- case (p256-public-key (p256-public-key-bytes pub), p256-public-key (p256-public-key-compressed pub), p256-public-key (unhex "04ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001")) of
-        (Ok full, Ok packed, Err _) -> hex-encode (p256-public-key-bytes full) == pub-hex && hex-encode (p256-public-key-bytes packed) == pub-hex
+      parse-ok <- case (p256/public-key (public-key-bytes pub), p256/public-key (public-key-compressed pub), p256/public-key (unhex "04ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001")) of
+        (Ok full, Ok packed, Err _) -> encode (public-key-bytes full) == pub-hex && encode (public-key-bytes packed) == pub-hex
         _ -> False
-      ecdh-ok <- case p256-private-key (seed-bytes 77) of
+      ecdh-ok <- case p256/private-key (seed-bytes 77) of
         Err _ -> False
-        Ok other -> case (p256-ecdh key (p256-public-key-of other), p256-ecdh other pub) of
-          (Ok s1, Ok s2) -> hex-encode s1 == hex-encode s2 && bytes-len s1 == 32
+        Ok other -> case (ecdh key (p256-public-key-of other), ecdh other pub) of
+          (Ok s1, Ok s2) -> encode s1 == encode s2 && len s1 == 32
           _ -> False
-      say (string-concat-all ["kat p256-parse ", if parse-ok then "ok" else "FAILED", " ecdh ", if ecdh-ok then "ok" else "FAILED"])
+      say (concat-all ["kat p256-parse ", if parse-ok then "ok" else "FAILED", " ecdh ", if ecdh-ok then "ok" else "FAILED"])
       x-ok && ed-ok && s-ok && p-ok && v-ok && h-ok && plain-sig == sig-hex && parse-ok && ecdh-ok
 
 main: [IO] Int
@@ -115,15 +119,15 @@ main = do
   base <- curve25519-base-table ()
   -- RFC 7748 section 6.1: Alice's public key, through the base-point table.
   alice <- case x25519-private-key-with base (unhex "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a") of
-    Ok key -> hex-encode (x25519-public-key key)
+    Ok key -> encode (x25519/public-key key)
     Err _ -> "error"
   let
     table-ok = alice == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
     with-table = table-mismatches base 200 0
     without-table = table-mismatches (curve25519-base-empty ()) 10 0
-  say (string-concat-all ["kat x25519-table ", if table-ok then "ok" else alice, " mismatches ", string-from-u64 with-table, " ", string-from-u64 without-table])
-  signed <- case p256-private-key (seed-bytes 4242) of
+  say (concat-all ["kat x25519-table ", if table-ok then "ok" else alice, " mismatches ", from-u64 with-table, " ", from-u64 without-table])
+  signed <- case p256/private-key (seed-bytes 4242) of
     Err _ -> 999999
-    Ok plain -> sign-mismatches plain (p256-private-key-precompute plain) 200 0
-  say (string-concat-all ["p256 table vs double-and-add signatures differing over 200 digests: ", string-from-u64 signed])
+    Ok plain -> sign-mismatches plain (private-key-precompute plain) 200 0
+  say (concat-all ["p256 table vs double-and-add signatures differing over 200 digests: ", from-u64 signed])
   if good && table-ok && eq-u64 with-table 0 && eq-u64 without-table 0 && eq-u64 signed 0 then 0 else 1

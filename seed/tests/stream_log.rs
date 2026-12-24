@@ -196,53 +196,53 @@ fn stream_log_manifest_abi_layout_docs_and_no_alloc() {
 
     // Exact POD ABI sizes:
     assert_eq!(layout_of(part_i, "SparseIndexEntry").size, 16);
-    assert_eq!(layout_of(part_i, "LogRecordHeader").size, 24);
-    assert_eq!(layout_of(part_i, "LogRecordView").size, 48);
+    assert_eq!(layout_of(part_i, "RecordHeader").size, 24);
+    assert_eq!(layout_of(part_i, "RecordView").size, 48);
     assert_eq!(layout_of(part_i, "SparseLookupResult").size, 24);
-    assert_eq!(layout_of(part_i, "PartitionFetchResult").size, 32);
+    assert_eq!(layout_of(part_i, "FetchResult").size, 32);
     assert_eq!(layout_of(part_i, "SendfileFetchResult").size, 40);
     assert_eq!(layout_of(part_i, "SpliceFetchPlan").size, 40);
 
-    assert_eq!(layout_of(broker_i, "BrokerWireHeader").size, 24);
-    assert_eq!(layout_of(broker_i, "BrokerProduceReq").size, 48);
-    assert_eq!(layout_of(broker_i, "BrokerFetchReq").size, 32);
-    assert_eq!(layout_of(broker_i, "BrokerCommitReq").size, 24);
-    assert_eq!(layout_of(broker_i, "BrokerOffsetResult").size, 16);
-    assert_eq!(layout_of(broker_i, "BrokerOpResult").size, 32);
+    assert_eq!(layout_of(broker_i, "WireHeader").size, 24);
+    assert_eq!(layout_of(broker_i, "ProduceReq").size, 48);
+    assert_eq!(layout_of(broker_i, "FetchReq").size, 32);
+    assert_eq!(layout_of(broker_i, "CommitReq").size, 24);
+    assert_eq!(layout_of(broker_i, "OffsetResult").size, 16);
+    assert_eq!(layout_of(broker_i, "OpResult").size, 32);
 
     for f in [
         "sparse-index-lookup",
         "sparse-index-append",
         "sparse-index-maybe-append",
         "sparse-index-reset",
-        "log-record-write-dma",
-        "log-record-decode-dma",
-        "partition-produce-stage",
-        "partition-stage-reset",
-        "partition-fetch-splice-plan",
-        "partition-splice-sqe-file-to-pipe",
-        "partition-splice-sqe-pipe-to-sock",
+        "record-write-dma",
+        "record-decode-dma",
+        "produce-stage",
+        "stage-reset",
+        "fetch-splice-plan",
+        "splice-sqe-file-to-pipe",
+        "splice-sqe-pipe-to-sock",
     ] {
         assert_no_alloc(part_i, f);
     }
 
     for f in [
-        "broker-wyhash-dma",
-        "broker-partition-for-key",
-        "broker-owner-core",
-        "broker-partition-round-robin",
-        "broker-route-partition",
-        "broker-commit-offset",
-        "broker-consumer-offset",
-        "broker-wire-frame-crc",
-        "broker-wire-validate-frame",
-        "broker-wire-encode-produce",
-        "broker-wire-decode-produce",
-        "broker-wire-encode-fetch",
-        "broker-wire-decode-fetch",
-        "broker-wire-encode-commit",
-        "broker-wire-decode-commit",
-        "broker-wire-encode-metadata-reply",
+        "wyhash-dma",
+        "partition-for-key",
+        "owner-core",
+        "partition-round-robin",
+        "route-partition",
+        "commit-offset",
+        "consumer-offset",
+        "wire-frame-crc",
+        "wire-validate-frame",
+        "wire-encode-produce",
+        "wire-decode-produce",
+        "wire-encode-fetch",
+        "wire-decode-fetch",
+        "wire-encode-commit",
+        "wire-decode-commit",
+        "wire-encode-metadata-reply",
     ] {
         assert_no_alloc(broker_i, f);
     }

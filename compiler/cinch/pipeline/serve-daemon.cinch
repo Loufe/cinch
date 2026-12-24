@@ -4,19 +4,20 @@
 -- Keeps the compiler process warm across repeated `cinch check` invocations,
 -- caching check outcomes in RAM keyed by path+content FNV-1a digest.
 
+import data/hash-map as hash-map
+import data/nat as nat
+import data/list as list
 import algebra/semigroup ((<>))
 import cinch/soa/index (nat-to-u64-clamped)
 import data/bool (not)
-import data/bytes (bytes-get-u8-at, bytes-len-i64, bytes-load-le32-at, bytes-new)
-import data/bytes-builder (bb-finish, bb-push-bytes, bb-push-u32-le, bb-push-u8, bb-with-capacity)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/int (int-from-i64)
+import data/bytes (get-u8-at, len-i64, load-le32-at, new)
+import data/bytes-builder (finish, push-bytes, push-u32-le, push-u8, with-capacity)
+import data/hash-map (HashMap, empty)
 import data/machine (bit-xor-u64, eq-u8, wrapping-u32-to-u64, wrapping-u64-to-i64, wrapping-u64-to-u32)
-import data/nat (nat-from-i64)
 import data/option (Option, None, Some)
-import data/path (path-from-string)
-import data/string (string-from-bytes, string-from-u64, string-length, string-to-bytes)
-import effect/fs (fs-read)
+import data/path (from-string)
+import data/string (from-bytes, from-u64, length, to-bytes)
+import effect/fs (read)
 import text/fnv (fnv64a)
 import text/scan (string-drop, string-starts-with, string-strip)
 import text/show (int-to-string, nat-to-string)
@@ -51,17 +52,17 @@ default-socket-path: String
 default-socket-path = "/tmp/cinch-serve.sock"
 
 write-str: String -> [IO] Unit
-write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+write-str s = case ioWrite (to-bytes s) of _ -> ()
 
 encode-frame: U8 -> Bytes -> Bytes
 encode-frame tag payload =
-  let plen = bytes-len-i64 payload
-      u-len = wrapping-u64-to-u32 (nat-to-u64-clamped (if 0 <= plen then nat-from-i64 plen else 0))
-      b0 = bb-with-capacity 64
-      b1 = bb-push-u8 b0 tag
-      b2 = bb-push-u32-le b1 u-len
-      b3 = bb-push-bytes b2 payload
-  in bb-finish b3
+  let plen = len-i64 payload
+      u-len = wrapping-u64-to-u32 (nat-to-u64-clamped (if 0 <= plen then nat/from-i64 plen else 0))
+      b0 = with-capacity 64
+      b1 = push-u8 b0 tag
+      b2 = push-u32-le b1 u-len
+      b3 = push-bytes b2 payload
+  in finish b3
 
 send-frame: I64 -> U8 -> Bytes -> Result String Unit
 send-frame fd tag payload =
@@ -73,10 +74,10 @@ recv-frame: I64 -> Result String (U8, Bytes)
 recv-frame fd = case raw-net-read fd 5 of
   Err _ -> Err "socket read header failed"
   Ok hdr ->
-    if 5 <= bytes-len-i64 hdr then
-      let tag = bytes-get-u8-at hdr 0
-          plen = u32-to-nat-local (bytes-load-le32-at hdr 1)
-      in if plen == 0 then Ok (tag, bytes-new 0)
+    if 5 <= len-i64 hdr then
+      let tag = get-u8-at hdr 0
+          plen = u32-to-nat-local (load-le32-at hdr 1)
+      in if plen == 0 then Ok (tag, new 0)
       else case raw-net-read fd plen of
         Err _ -> Err "socket read payload failed"
         Ok payload -> Ok (tag, payload)
@@ -85,7 +86,7 @@ recv-frame fd = case raw-net-read fd 5 of
 u32-to-nat-local: U32 -> Nat
 u32-to-nat-local u =
   let i64v = wrapping-u64-to-i64 (wrapping-u32-to-u64 u)
-  in if 0 <= i64v then nat-from-i64 i64v else 0
+  in if 0 <= i64v then nat/from-i64 i64v else 0
 
 ignore-res: forall e a. Result e a -> Unit
 ignore-res r = case r of
@@ -94,7 +95,7 @@ ignore-res r = case r of
 
 reply-and-close: I64 -> U8 -> String -> Unit
 reply-and-close fd tag msg =
-  let _ = ignore-res (send-frame fd tag (string-to-bytes msg))
+  let _ = ignore-res (send-frame fd tag (to-bytes msg))
   in ignore-res (raw-net-close fd)
 
 #[diverges]
@@ -113,20 +114,20 @@ serve-loop check-hook listener cache count = case raw-net-accept listener of
         let _ = reply-and-close client resp-ok "bye"
         in 0
       else if eq-u8 tag req-check then
-        let path-s = case string-from-bytes payload of Some s -> string-strip s; None -> ""
-        in case fs-read (path-from-string path-s) of
+        let path-s = case from-bytes payload of Some s -> string-strip s; None -> ""
+        in case read (from-string path-s) of
           Err _ ->
             let _ = reply-and-close client resp-err ("read failed: " <> path-s)
             in serve-loop check-hook listener cache count
           Ok src ->
-            let key = string-from-u64 (bit-xor-u64 (fnv64a payload) (fnv64a src)) in
-            case hash-map-lookup key cache of
+            let key = from-u64 (bit-xor-u64 (fnv64a payload) (fnv64a src)) in
+            case hash-map/lookup key cache of
               Some code ->
                 let _ = reply-and-close client resp-ok ("ok code=" <> int-to-string code <> " cache_hit=true")
                 in serve-loop check-hook listener cache count
               None -> do
                 code <- check-hook path-s
-                let next-cache = hash-map-insert key code cache
+                let next-cache = hash-map/insert key code cache
                 let _ = reply-and-close client resp-ok ("ok code=" <> int-to-string code <> " cache_hit=false")
                 serve-loop check-hook listener next-cache (count + 1)
       else
@@ -141,17 +142,17 @@ close-and-err fd msg =
     1
 
 send-client-cmd: String -> U8 -> [IO] Int
-send-client-cmd sock tag = case raw-unix-connect (string-to-bytes sock) of
+send-client-cmd sock tag = case raw-unix-connect (to-bytes sock) of
   Err _ -> do
     _ <- write-str ("cinch --serve: cannot connect to " <> sock <> "\n")
     1
-  Ok fd -> case send-frame fd tag (bytes-new 0) of
+  Ok fd -> case send-frame fd tag (new 0) of
     Err msg -> close-and-err fd msg
     Ok () -> case recv-frame fd of
       Err msg -> close-and-err fd msg
       Ok (rtag, body) ->
         let _ = ignore-res (raw-net-close fd)
-            txt = case string-from-bytes body of Some s -> s; None -> ""
+            txt = case from-bytes body of Some s -> s; None -> ""
         in write-resp rtag txt
 
 write-resp: U8 -> String -> [IO] Int
@@ -159,7 +160,7 @@ write-resp rtag txt = do
   _ <- write-str (txt <> "\n")
   if eq-u8 rtag resp-ok then 0 else 1
 
-parse-serve-args: List String -> Option String -> Option String -> Result String (String, String)
+parse-serve-args: list/List String -> Option String -> Option String -> Result String (String, String)
 parse-serve-args args cmd-opt sock-opt = case args of
   [] ->
     let cmd = case cmd-opt of Some c -> c; None -> "serve"
@@ -175,7 +176,7 @@ parse-serve-args args cmd-opt sock-opt = case args of
     else Err ("cinch --serve: unknown option `" <> w <> "`")
 
 -- | Entry point for `cinch --serve [ping|shutdown] [--socket <path>]`.
-run-serve-daemon-cli: (String -> [IO] Int) -> List String -> [IO] Int
+run-serve-daemon-cli: (String -> [IO] Int) -> list/List String -> [IO] Int
 run-serve-daemon-cli check-hook args = case parse-serve-args args None None of
   Err msg -> do
     _ <- write-str (msg <> "\n")
@@ -184,14 +185,14 @@ run-serve-daemon-cli check-hook args = case parse-serve-args args None None of
     "ping" -> send-client-cmd sock req-ping
     "shutdown" -> send-client-cmd sock req-shutdown
     _ ->
-      let _ = raw-fs-remove (string-to-bytes sock) False in
-      case raw-unix-listen (string-to-bytes sock) of
+      let _ = raw-fs-remove (to-bytes sock) False in
+      case raw-unix-listen (to-bytes sock) of
         Err _ -> do
           _ <- write-str ("cinch --serve: failed to bind " <> sock <> "\n")
           1
         Ok listener -> do
           _ <- write-str ("cinch --serve: listening on " <> sock <> "\n")
-          code <- serve-loop check-hook listener hash-map-empty 0
+          code <- serve-loop check-hook listener empty 0
           let _ = ignore-res (raw-listener-close listener)
-              _ = raw-fs-remove (string-to-bytes sock) False
+              _ = raw-fs-remove (to-bytes sock) False
           code

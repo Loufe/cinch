@@ -7,7 +7,7 @@
 //! slices):
 //!
 //! - `String` is IMMUTABLE: no API ever exposes its backing mutably.
-//!   `string-to-bytes` copies out, `string-from-bytes` copies in, the
+//!   `string/to-bytes` copies out, `string/from-bytes` copies in, the
 //!   representation constructor is module-private, and mutation
 //!   exists only on plain `Bytes` (the prelude `Data.String` states
 //!   the contract).
@@ -105,7 +105,7 @@ fn write_project(files: &[(&str, &str)]) -> PathBuf {
 
 /// `"hello"` has type `String`: the ascription checks and the
 /// concatenation and length probes run end to end. A literal is not a
-/// `Bytes` value (the buffer is behind the copying `string-to-bytes`).
+/// `Bytes` value (the buffer is behind the copying `string/to-bytes`).
 #[test]
 fn literal_has_string_type_and_round_trips() {
     expect_ok(
@@ -160,7 +160,7 @@ fn lexer_rejections_match_the_lexer() {
 // ------------------------------------------------------- equality and opacity
 
 /// Literal equality stays byte semantics (`Eq String`/`Ord String` over
-/// `string-compare`). The type is OPAQUE: the representation
+/// `string/compare`). The type is OPAQUE: the representation
 /// constructor is module-private. The self-hosted frontend also matches
 /// string patterns by content. The seed retains its named syntax refusal.
 #[test]
@@ -189,7 +189,7 @@ fn literal_equality_stays_byte_semantics() {
 /// The literal is a constant: a collection literal over string
 /// literals folds at the `LitFold` boundary to constant data (the
 /// observable the boundary reports) while a construction over a
-/// runtime value keeps its `from-list` call, and the folded constant
+/// runtime value keeps its `from-list/list` call, and the folded constant
 /// runs correctly.
 #[test]
 fn constants_fold_at_the_litfold_boundary() {
@@ -229,7 +229,7 @@ fn staging_strings_are_unchanged() {
 /// `#[no-alloc]` function may use literals in ordinary terms (and in
 /// staging terms), and the `jpl` profile's rule 3 reports zero
 /// allocation sites; the alloc-site fact fires only where construction
-/// genuinely allocates (e.g. `string-from-bytes`'s copy).
+/// genuinely allocates (e.g. `string/from-bytes`'s copy).
 #[test]
 fn jpl_no_allocation_treatment_pinned() {
     let report = check_report_profile(
@@ -272,8 +272,8 @@ fn jpl_no_allocation_treatment_pinned() {
 
 /// The immutability contract, pinned both ways: mutation through the
 /// copied-out `Bytes` is never observed through the `String`
-/// (`string-to-bytes` copies), and a buffer wrapped by
-/// `string-from-bytes` can be mutated afterwards without changing the
+/// (`string/to-bytes` copies), and a buffer wrapped by
+/// `string/from-bytes` can be mutated afterwards without changing the
 /// string (the conversion copies in).
 #[test]
 fn string_backing_is_never_mutable_through_the_api() {

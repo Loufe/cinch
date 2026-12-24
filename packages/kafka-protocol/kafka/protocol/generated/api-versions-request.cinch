@@ -2,22 +2,21 @@
 -- API key: 18 | Valid versions: 0-6 | Flexible versions: 3+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (KafkaString, mk-kafka-string, null-kafka-string)
+import kafka/protocol/wire (Error, UnsupportedVersion, put-i32-be, run-put-with, get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export ApiVersionsRequest (..), default-api-versions-request, put-api-versions-request, get-api-versions-request, encode-api-versions-request, decode-api-versions-request
-export api-versions-request-meta, api-versions-request-min-version, api-versions-request-max-version
+export ApiVersionsRequest (..), default, put, get, encode, decode
+export api-versions-request-meta, min-version, max-version
 
 data ApiVersionsRequest = {
   client-software-name: KafkaString,
@@ -26,19 +25,19 @@ data ApiVersionsRequest = {
   node-id: I32,
 
 }
-default-api-versions-request: ApiVersionsRequest
-default-api-versions-request = ApiVersionsRequest { client-software-name = mk-kafka-string "", client-software-version = mk-kafka-string "", cluster-id = null-kafka-string, node-id = -1 }
+default: ApiVersionsRequest
+default = ApiVersionsRequest { client-software-name = mk-kafka-string "", client-software-version = mk-kafka-string "", cluster-id = null-kafka-string, node-id = -1 }
 
-put-api-versions-request: I16 -> BytesBuilder %1 -> ApiVersionsRequest -> BytesBuilder
-put-api-versions-request ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> ApiVersionsRequest -> BytesBuilder
+put ver bb0 msg =
   let bb1 = if ge-i16 ver 3 then (put-versioned-string ver 3) bb0 msg.client-software-name else bb0 in
   let bb2 = if ge-i16 ver 3 then (put-versioned-string ver 3) bb1 msg.client-software-version else bb1 in
   let bb3 = if ge-i16 ver 5 then (put-versioned-string ver 3) bb2 msg.cluster-id else bb2 in
   let bb4 = if ge-i16 ver 5 then put-i32-be bb3 msg.node-id else bb3 in
   if ge-i16 ver 3 then put-empty-tagged-fields bb4 else bb4
 
-get-api-versions-request: I16 -> Bytes -> I64 -> I64 -> Result WireError (ApiVersionsRequest, I64)
-get-api-versions-request ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (ApiVersionsRequest, I64)
+get ver buf p0 end =
   case (if ge-i16 ver 3 then get-versioned-string ver 3 buf p0 end else Ok (mk-kafka-string "", p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -56,32 +55,32 @@ get-api-versions-request ver buf p0 end =
                     Ok p-tags ->
                       Ok (ApiVersionsRequest { client-software-name = v0, client-software-version = v1, cluster-id = v2, node-id = v3 }, p-tags)
 
-api-versions-request-min-version: I16
-api-versions-request-min-version = 0
+min-version: I16
+min-version = 0
 
-api-versions-request-max-version: I16
-api-versions-request-max-version = 6
+max-version: I16
+max-version = 6
 
-api-versions-request-meta: MessageMeta
-api-versions-request-meta = MessageMeta { api-key = 18, min-version = 0, max-version = 6, flexible-version = Some 3 }
+api-versions-request-meta: Meta
+api-versions-request-meta = Meta { api-key = 18, min-version = 0, max-version = 6, flexible-version = Some 3 }
 
-encode-api-versions-request: I16 -> ApiVersionsRequest -> Result WireError Bytes
-encode-api-versions-request ver msg =
+encode: I16 -> ApiVersionsRequest -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 0 && le-i16 ver 6 then
-    Ok (run-wire-put-with (put-api-versions-request ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "ApiVersionsRequest" ver)
+    Err (UnsupportedVersion "ApiVersionsRequest" ver)
 
-decode-api-versions-request: I16 -> Bytes -> Result WireError ApiVersionsRequest
-decode-api-versions-request ver buf =
+decode: I16 -> Bytes -> Result Error ApiVersionsRequest
+decode ver buf =
   if ge-i16 ver 0 && le-i16 ver 6 then
-    run-wire-get (get-api-versions-request ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "ApiVersionsRequest" ver)
+    Err (UnsupportedVersion "ApiVersionsRequest" ver)
 
-instance KafkaMessage_ApiVersionsRequest: KafkaMessage ApiVersionsRequest
+instance KafkaMessage_ApiVersionsRequest: Message ApiVersionsRequest
   message-meta _ = api-versions-request-meta
 
 instance WireCodec_ApiVersionsRequest: WireCodec ApiVersionsRequest
-  wire-encode ver msg = encode-api-versions-request ver msg
-  wire-decode ver buf = decode-api-versions-request ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

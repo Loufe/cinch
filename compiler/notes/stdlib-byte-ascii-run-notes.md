@@ -1,6 +1,6 @@
 # Sealed ASCII run observation
 
-`byte-view-ascii-space-run-end :: ByteView -> Nat -> Bool -> Option Nat`
+`view/ascii-space-run-end :: view/View -> Nat -> Bool -> Option Nat`
 observes the maximal selected ASCII class run from an owner-relative byte
 position. `True` selects `09..0D` and `20`; `False` selects other ASCII bytes.
 Either class stops before a non-ASCII byte. The logical end returns `Some end`;

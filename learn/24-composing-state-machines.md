@@ -63,10 +63,6 @@ Compile-time `machine` checking gives exhaustive small-scope guarantees (up to a
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/finite
-import data/list
-import data/option
-import data/result
 import effect/test/property
 
 data Vault = { balance: Nat }

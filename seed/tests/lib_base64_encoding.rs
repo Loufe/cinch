@@ -34,11 +34,11 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
 
 fn b64_configuration(fixture: &Value) -> String {
     let mut entries = vec![
-        "base64-standard-encoding".to_owned(),
-        "(base64-strict base64-standard-encoding)".to_owned(),
-        "base64-url-encoding".to_owned(),
-        "base64-raw-standard-encoding".to_owned(),
-        "(base64-strict base64-raw-url-encoding)".to_owned(),
+        "standard-encoding".to_owned(),
+        "(encoding/strict encoding/standard-encoding)".to_owned(),
+        "url-encoding".to_owned(),
+        "raw-standard-encoding".to_owned(),
+        "(encoding/strict encoding/raw-url-encoding)".to_owned(),
     ];
     for scheme in &fixture["schemes"].as_array().unwrap()[5..] {
         let padding_num = scheme["padding"].as_i64().unwrap();
@@ -54,9 +54,9 @@ fn b64_configuration(fixture: &Value) -> String {
         ));
     }
     let mut lines = vec![
-        "  -- | Select each independent fixture's exact public encoding configuration.".to_owned(),
+        "-- | Select each independent fixture's exact public encoding configuration.".to_owned(),
         common::cinch_corpus::source("lib_base64_encoding", "b64_configuration").to_owned(),
-        "  configuration n =".to_owned(),
+        "configuration n =".to_owned(),
     ];
     for (i, entry) in entries[..entries.len() - 1].iter().enumerate() {
         let kw = if i == 0 { "if" } else { "else if" };
@@ -114,13 +114,13 @@ fn case_source(name: &str) -> String {
     } else if name == "strict" {
         for row in fixture["strict"].as_array().unwrap() {
             let encoding = if row["raw"].as_bool().unwrap() {
-                "base64-raw-standard-encoding"
+                "raw-standard-encoding"
             } else {
-                "base64-standard-encoding"
+                "standard-encoding"
             };
             let input_hex = hex_encode_bytes(row["input"].as_str().unwrap().as_bytes());
             checks.push(format!(
-                "malformed (base64-strict {encoding}) {} {} {}",
+                "malformed (encoding/strict {encoding}) {} {} {}",
                 b64_quoted(&input_hex),
                 b64_quoted(row["decoded"].as_str().unwrap()),
                 b64_flag(row["error"].as_bool().unwrap()),
@@ -133,24 +133,24 @@ fn case_source(name: &str) -> String {
             let input_str = row["input"].as_str().unwrap();
             let alphabet = hex_decode_bytes(input_str);
             let pattern = if alphabet.len() != 64 {
-                format!("Base64AlphabetLength {}", alphabet.len())
+                format!("encoding/AlphabetLength {}", alphabet.len())
             } else if row["reference_failure"]
                 .as_str()
                 .unwrap()
                 .contains("newline")
             {
                 let offset = alphabet.iter().position(|&v| v == 10 || v == 13).unwrap();
-                format!("Base64AlphabetNewline {offset}")
+                format!("encoding/AlphabetNewline {offset}")
             } else {
                 let offset = alphabet
                     .iter()
                     .enumerate()
                     .position(|(i, v)| alphabet[..i].contains(v))
                     .unwrap();
-                format!("Base64AlphabetDuplicate {offset}")
+                format!("encoding/AlphabetDuplicate {offset}")
             };
             checks.push(format!(
-                "(case base64-encoding (hex {}) of Err ({pattern}) -> True; other -> False)",
+                "(case encoding/encoding (hex {}) of Err ({pattern}) -> True; other -> False)",
                 b64_quoted(input_str)
             ));
         }

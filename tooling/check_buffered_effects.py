@@ -36,17 +36,18 @@ def main() -> None:
     positive_source=positive/'Main.cinch'
     positive_source.write_text('''-- | The same cell operations are admitted when their I/O row is present.
 module Main where
+  import effect/buffered/internal/cell as cell
   import Effect.Buffered.Internal.Cell
   import Data.Nat
   -- | Allocate under the matching region's explicit I/O effect.
   good-new :: forall r. Nat ->{IO r} IoCell r Nat
-  good-new value = cell-new value
+  good-new value = cell/new value
   -- | Read under the matching region's explicit I/O effect.
   good-read :: forall r. IoCell r Nat ->{IO r} Nat
-  good-read cell = cell-read cell
+  good-read cell = cell/read cell
   -- | Write under the matching region's explicit I/O effect.
   good-write :: forall r. IoCell r Nat ->{IO r} Unit
-  good-write cell = cell-write cell 0
+  good-write cell = cell/write cell 0
   -- | Typecheck-only sentinel.
   main :: Int
   main = 0
@@ -56,9 +57,9 @@ module Main where
     accepted,positive_diagnostic,positive_command=check(positive)
     if accepted.returncode:raise ValueError('effectful controls failed before negative comparison: '+positive_diagnostic)
     cases={
-        'pure-new':'bad :: forall r. Nat -> IoCell r Nat\n  bad value = cell-new value',
-        'pure-read':'bad :: forall r. IoCell r Nat -> Nat\n  bad cell = cell-read cell',
-        'pure-write':'bad :: forall r. IoCell r Nat -> Unit\n  bad cell = cell-write cell 0',
+        'pure-new':'bad :: forall r. Nat -> IoCell r Nat\n  bad value = cell/new value',
+        'pure-read':'bad :: forall r. IoCell r Nat -> Nat\n  bad cell = cell/read cell',
+        'pure-write':'bad :: forall r. IoCell r Nat -> Unit\n  bad cell = cell/write cell 0',
         'private-storage':'bad :: forall r. IoCell r Nat -> Array Nat\n  bad cell = case cell of StoredCell storage -> storage',
     }
     reports=[]

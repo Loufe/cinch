@@ -53,7 +53,7 @@ def main() -> None:
     consumer = "-- | Reach production raw numeric rounding and IEEE construction on foreign targets.\nmodule Main where\n  import Data.Machine\n" + "\n".join(primitives) + '''
   -- | Keep dynamic safe-shift rounding reachable without a foreign execution claim.
   main :: Int
-  main = let owner = bytes-new 8 in let prefix = wrapping-i64-to-u64 (bytes-data owner) in let count = bit-and-u32 (wrapping-i64-to-u32 (bytes-data owner)) 127 in if is-finite-f64 (numeric-float-from-bits (numeric-hex-round prefix count 1)) then 0 else 1
+  main = let owner = bytes/new 8 in let prefix = wrapping-i64-to-u64 (bytes-data owner) in let count = bit-and-u32 (wrapping-i64-to-u32 (bytes-data owner)) 127 in if is-finite-f64 (numeric-float-from-bits (numeric-hex-round prefix count 1)) then 0 else 1
 '''
     entry = directory / "Main.cinch"
     entry.write_text(consumer)

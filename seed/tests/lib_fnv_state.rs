@@ -136,7 +136,7 @@ fn fnv_checkpoint_errors_match_independent_variant_and_length_checks() {
 /// Mutation cannot affect retained hash branches, loaded states or later fresh observations.
 #[test]
 fn fnv_state_observations_and_inputs_do_not_create_mutable_aliases() {
-    run("aliases && fnv-state-error-message InvalidFnvStateIdentifier == \"FNV state identifier does not match the selected variant\" && fnv-state-error-message (InvalidFnvStateSize 20 19) == \"FNV state requires 20 bytes; received 19\"");
+    run("aliases && state/error-message InvalidFnvStateIdentifier == \"FNV state identifier does not match the selected variant\" && state/error-message (InvalidFnvStateSize 20 19) == \"FNV state requires 20 bytes; received 19\"");
 }
 
 /// Corrupt each identifier byte independently while retaining an otherwise valid complete checkpoint.
@@ -166,7 +166,7 @@ fn fnv_stream_writers_and_copies_preserve_counts_failures_and_continuations() {
 /// One-byte reads keep a large input bounded in live heap and stack, under both reclamation modes.
 #[test]
 fn fnv_single_byte_stream_copy_releases_previous_continuations() {
-    run("case fnv-copy 1 (reader-from-bytes (bytes-new 65536)) (fnv-writer fnv128a-state) of (Ok count, (source, writer)) -> count == 65536 && same (fnv-state-sum (fnv-writer-state writer)) (fnv-state-sum (fnv-state-update fnv128a-state (bytes-new 65536))); other -> False");
+    run("case fnv/copy 1 (stream/reader-from-bytes (bytes/new 65536)) (fnv/writer state/fnv128a) of (Ok count, (source, writer)) -> count == 65536 && same (state/sum (fnv/writer-state writer)) (state/sum (state/update state/fnv128a (bytes/new 65536))); other -> False");
 }
 
 /// Every new library declaration uses canonical documentation and public prose names Cinch's contracts.

@@ -6,48 +6,54 @@
 -- Inspect the resulting model, printed lines, window title, quit state, cell
 -- `Buffer`, plain-text snapshot, or ANSI output.
 
+import data/string as string
 import algebra/arithmetic
 import data/bool
 import data/char
 import data/int
 import data/list
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, from-int, length, from-i64, concat, sb-len)
 import relation/eq
 import relation/ord
 import terminal-ui/ansi
-import terminal-ui/app
+import terminal-ui/app (
+  DisplayMode, Inline, Framebuffer, CursorSpec, Text, Canvas, WithCursor, view-unwrap, view-to-buffer,
+  Cmd, CmdNone, CmdQuit, CmdBatch, CmdSequence, CmdTick, CmdMsg, CmdSetTitle, CmdEnterAltScreen,
+  CmdExitAltScreen, CmdToggleAltScreen, CmdClearScreen, CmdPrintln, CmdPrintLines, CmdCursorHide,
+  CmdCursorShow, CmdCopyClipboard, CmdBell, CmdSuspend, CmdExec, CmdShell, CmdReadFile, CmdRequest,
+  ProgramConfig, config-inline, App, PendingTick)
 import terminal-ui/buffer
-import terminal-ui/color
+import terminal-ui/color as color
 import terminal-ui/event
-import terminal-ui/layout
+import terminal-ui/layout as layout
 
 export PendingExec (..), PendingShell (..), PendingReadFile (..), PendingRequest (..)
-export TestProgram (..), test-program-new, test-program-new-with
-export test-send-event, test-send-key, test-send-char, test-type-text
-export test-send-mouse, test-click
-export test-send-msg, test-resize, test-advance-ms
-export test-pending-execs, test-resolve-exec
-export test-pending-shells, test-resolve-shell
-export test-pending-reads, test-resolve-read
-export test-pending-requests, test-resolve-request
-export test-model, test-is-quit, test-is-alt-screen, test-display-mode
-export test-title, test-printed-lines, test-pending-scroll, test-size
-export test-clipboard, test-bells, test-suspends, test-cursor
-export test-render-buffer, test-render-plain, test-render-ansi, test-view-contains
+export Program (..), program-new, program-new-with
+export send-event, send-key, send-char, type-text
+export send-mouse, click
+export send-msg, resize, advance-ms
+export pending-execs, resolve-exec
+export pending-shells, resolve-shell
+export pending-reads, resolve-read
+export pending-requests, resolve-request
+export model, is-quit, is-alt-screen, display-mode
+export title, printed-lines, pending-scroll, size
+export clipboard, bells, suspends, cursor
+export render-buffer, render-plain, render-ansi, view-contains
 
 data PendingExec msg = {
-  pe-prog: String,
-  pe-args: List String,
-  pe-on-done: Int -> msg,
+  prog: String,
+  args: List String,
+  on-done: Int -> msg,
 
 }
 data PendingShell msg = {
-  ps-prog: String,
-  ps-args: List String,
-  ps-on-done: Result String (Int, String) -> msg,
+  prog: String,
+  args: List String,
+  on-done: Result String (Int, String) -> msg,
 
 }
 data PendingReadFile msg = {
@@ -61,26 +67,26 @@ data PendingRequest msg = {
   pq-on-done: Result String String -> msg,
 
 }
-data TestProgram model msg = {
-  tp-app: App model msg,
-  tp-model: model,
-  tp-width: Nat,
-  tp-height: Nat,
-  tp-now-ms: Nat,
-  tp-quit: Bool,
-  tp-alt-screen: Bool,
-  tp-title: String,
-  tp-printed: List String,
-  tp-pending-scroll: List String,
-  tp-clipboard: Option String,
-  tp-bells: Nat,
-  tp-suspends: Nat,
-  tp-ticks: List (PendingTick msg),
-  tp-queue: List msg,
-  tp-execs: List (PendingExec msg),
-  tp-shells: List (PendingShell msg),
-  tp-reads: List (PendingReadFile msg),
-  tp-requests: List (PendingRequest msg),
+data Program model msg = {
+  app: App model msg,
+  model: model,
+  width: Nat,
+  height: Nat,
+  now-ms: Nat,
+  quit: Bool,
+  alt-screen: Bool,
+  title: String,
+  printed: List String,
+  pending-scroll: List String,
+  clipboard: Option String,
+  bells: Nat,
+  suspends: Nat,
+  ticks: List (PendingTick msg),
+  queue: List msg,
+  execs: List (PendingExec msg),
+  shells: List (PendingShell msg),
+  reads: List (PendingReadFile msg),
+  requests: List (PendingRequest msg),
 
 }
 append-xs: forall a. List a -> List a -> List a
@@ -88,295 +94,295 @@ append-xs a b = case a of
   Nil -> b
   Cons x xs -> Cons x (append-xs xs b)
 
-tp-enter-alt: forall model msg. TestProgram model msg -> TestProgram model msg
-tp-enter-alt tp = TestProgram
-  { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-  , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = True
-  , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-  , tp-clipboard = tp.tp-clipboard
-  , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-  , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+tp-enter-alt: forall model msg. Program model msg -> Program model msg
+tp-enter-alt tp = Program
+  { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+  , now-ms = tp.now-ms, quit = tp.quit, alt-screen = True
+  , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+  , clipboard = tp.clipboard
+  , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+  , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
   }
 
-tp-exit-alt: forall model msg. TestProgram model msg -> TestProgram model msg
-tp-exit-alt tp = TestProgram
-  { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-  , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = False
-  , tp-title = tp.tp-title
-  , tp-printed = append-xs tp.tp-printed tp.tp-pending-scroll
-  , tp-pending-scroll = Nil
-  , tp-clipboard = tp.tp-clipboard
-  , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-  , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+tp-exit-alt: forall model msg. Program model msg -> Program model msg
+tp-exit-alt tp = Program
+  { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+  , now-ms = tp.now-ms, quit = tp.quit, alt-screen = False
+  , title = tp.title
+  , printed = append-xs tp.printed tp.pending-scroll
+  , pending-scroll = Nil
+  , clipboard = tp.clipboard
+  , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+  , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
   }
 
-tp-commit-lines: forall model msg. List String -> TestProgram model msg -> TestProgram model msg
+tp-commit-lines: forall model msg. List String -> Program model msg -> Program model msg
 tp-commit-lines ls tp =
-  if tp.tp-alt-screen then
-    TestProgram
-      { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-      , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-      , tp-title = tp.tp-title, tp-printed = tp.tp-printed
-      , tp-pending-scroll = append-xs tp.tp-pending-scroll ls
-      , tp-clipboard = tp.tp-clipboard
-      , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-      , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+  if tp.alt-screen then
+    Program
+      { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+      , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+      , title = tp.title, printed = tp.printed
+      , pending-scroll = append-xs tp.pending-scroll ls
+      , clipboard = tp.clipboard
+      , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+      , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
       }
   else
-    TestProgram
-      { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-      , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-      , tp-title = tp.tp-title, tp-printed = append-xs tp.tp-printed ls
-      , tp-pending-scroll = tp.tp-pending-scroll
-      , tp-clipboard = tp.tp-clipboard
-      , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-      , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+    Program
+      { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+      , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+      , title = tp.title, printed = append-xs tp.printed ls
+      , pending-scroll = tp.pending-scroll
+      , clipboard = tp.clipboard
+      , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+      , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
       }
 
-apply-test-cmd: forall model msg. Cmd msg -> TestProgram model msg -> TestProgram model msg
+apply-test-cmd: forall model msg. Cmd msg -> Program model msg -> Program model msg
 apply-test-cmd cmd tp = case cmd of
   CmdNone -> tp
-  CmdQuit -> TestProgram
-    { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-    , tp-now-ms = tp.tp-now-ms, tp-quit = True, tp-alt-screen = tp.tp-alt-screen
-    , tp-title = tp.tp-title
-    , tp-printed = append-xs tp.tp-printed tp.tp-pending-scroll
-    , tp-pending-scroll = Nil
-    , tp-clipboard = tp.tp-clipboard
-    , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-    , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+  CmdQuit -> Program
+    { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+    , now-ms = tp.now-ms, quit = True, alt-screen = tp.alt-screen
+    , title = tp.title
+    , printed = append-xs tp.printed tp.pending-scroll
+    , pending-scroll = Nil
+    , clipboard = tp.clipboard
+    , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+    , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
     }
   CmdBatch a b -> apply-test-cmd b (apply-test-cmd a tp)
   CmdSequence a b -> apply-test-cmd b (apply-test-cmd a tp)
   CmdTick delay mk ->
-    let pt = PendingTick { pt-due-ms = tp.tp-now-ms + delay, pt-mk = mk } in
-    TestProgram
-      { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-      , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-      , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-      , tp-clipboard = tp.tp-clipboard
-      , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = Cons pt tp.tp-ticks, tp-queue = tp.tp-queue
-      , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+    let pt = PendingTick { due-ms = tp.now-ms + delay, mk = mk } in
+    Program
+      { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+      , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+      , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+      , clipboard = tp.clipboard
+      , bells = tp.bells, suspends = tp.suspends, ticks = Cons pt tp.ticks, queue = tp.queue
+      , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
       }
-  CmdMsg m -> TestProgram
-    { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-    , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-    , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-    , tp-clipboard = tp.tp-clipboard
-    , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = append-xs tp.tp-queue [m]
-    , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+  CmdMsg m -> Program
+    { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+    , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+    , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+    , clipboard = tp.clipboard
+    , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = append-xs tp.queue [m]
+    , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
     }
-  CmdSetTitle t -> TestProgram
-    { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-    , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-    , tp-title = t, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-    , tp-clipboard = tp.tp-clipboard
-    , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-    , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+  CmdSetTitle t -> Program
+    { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+    , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+    , title = t, printed = tp.printed, pending-scroll = tp.pending-scroll
+    , clipboard = tp.clipboard
+    , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+    , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
     }
   CmdEnterAltScreen -> tp-enter-alt tp
   CmdExitAltScreen -> tp-exit-alt tp
-  CmdToggleAltScreen -> if tp.tp-alt-screen then tp-exit-alt tp else tp-enter-alt tp
+  CmdToggleAltScreen -> if tp.alt-screen then tp-exit-alt tp else tp-enter-alt tp
   CmdClearScreen -> tp
   CmdPrintln line -> tp-commit-lines [line] tp
   CmdPrintLines ls -> tp-commit-lines ls tp
   CmdCursorHide -> tp
   CmdCursorShow -> tp
-  CmdCopyClipboard text -> TestProgram
-    { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-    , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-    , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-    , tp-clipboard = Some text
-    , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-    , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+  CmdCopyClipboard text -> Program
+    { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+    , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+    , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+    , clipboard = Some text
+    , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+    , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
     }
-  CmdBell -> TestProgram
-    { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-    , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-    , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-    , tp-clipboard = tp.tp-clipboard
-    , tp-bells = tp.tp-bells + 1, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-    , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+  CmdBell -> Program
+    { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+    , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+    , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+    , clipboard = tp.clipboard
+    , bells = tp.bells + 1, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+    , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
     }
-  CmdSuspend -> TestProgram
-    { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-    , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-    , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-    , tp-clipboard = tp.tp-clipboard
-    , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends + 1, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-    , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+  CmdSuspend -> Program
+    { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+    , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+    , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+    , clipboard = tp.clipboard
+    , bells = tp.bells, suspends = tp.suspends + 1, ticks = tp.ticks, queue = tp.queue
+    , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
     }
   CmdExec prog args on-done ->
-    let pe = PendingExec { pe-prog = prog, pe-args = args, pe-on-done = on-done } in
-    TestProgram
-      { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-      , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-      , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-      , tp-clipboard = tp.tp-clipboard
-      , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-      , tp-execs = append-xs tp.tp-execs [pe], tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+    let pe = PendingExec { prog = prog, args = args, on-done = on-done } in
+    Program
+      { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+      , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+      , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+      , clipboard = tp.clipboard
+      , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+      , execs = append-xs tp.execs [pe], shells = tp.shells, reads = tp.reads, requests = tp.requests
       }
   CmdShell prog args on-done ->
-    let ps = PendingShell { ps-prog = prog, ps-args = args, ps-on-done = on-done } in
-    TestProgram
-      { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-      , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-      , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-      , tp-clipboard = tp.tp-clipboard
-      , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-      , tp-execs = tp.tp-execs, tp-shells = append-xs tp.tp-shells [ps], tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+    let ps = PendingShell { prog = prog, args = args, on-done = on-done } in
+    Program
+      { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+      , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+      , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+      , clipboard = tp.clipboard
+      , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+      , execs = tp.execs, shells = append-xs tp.shells [ps], reads = tp.reads, requests = tp.requests
       }
   CmdReadFile path on-done ->
     let pr = PendingReadFile { pr-path = path, pr-on-done = on-done } in
-    TestProgram
-      { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-      , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-      , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-      , tp-clipboard = tp.tp-clipboard
-      , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-      , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = append-xs tp.tp-reads [pr], tp-requests = tp.tp-requests
+    Program
+      { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+      , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+      , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+      , clipboard = tp.clipboard
+      , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+      , execs = tp.execs, shells = tp.shells, reads = append-xs tp.reads [pr], requests = tp.requests
       }
   CmdRequest tag payload on-done ->
     let pq = PendingRequest { pq-tag = tag, pq-payload = payload, pq-on-done = on-done } in
-    TestProgram
-      { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-      , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-      , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-      , tp-clipboard = tp.tp-clipboard
-      , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-      , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = append-xs tp.tp-requests [pq]
+    Program
+      { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+      , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+      , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+      , clipboard = tp.clipboard
+      , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+      , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = append-xs tp.requests [pq]
       }
 
-drain-test: forall model msg. Nat -> TestProgram model msg -> TestProgram model msg
+drain-test: forall model msg. Nat -> Program model msg -> Program model msg
 drain-test fuel tp =
-  if fuel == 0 || tp.tp-quit then tp
-  else case tp.tp-queue of
+  if fuel == 0 || tp.quit then tp
+  else case tp.queue of
     Nil -> tp
     Cons m rest ->
-      let tp0 = TestProgram
-            { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-            , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-            , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-            , tp-clipboard = tp.tp-clipboard
-            , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = rest
-            , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+      let tp0 = Program
+            { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+            , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+            , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+            , clipboard = tp.clipboard
+            , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = rest
+            , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
             }
       in
-      case tp0.tp-app.app-update m tp0.tp-model of
+      case tp0.app.app-update m tp0.model of
         (next-model, cmd) ->
-          let tp1 = TestProgram
-                { tp-app = tp0.tp-app, tp-model = next-model, tp-width = tp0.tp-width, tp-height = tp0.tp-height
-                , tp-now-ms = tp0.tp-now-ms, tp-quit = tp0.tp-quit, tp-alt-screen = tp0.tp-alt-screen
-                , tp-title = tp0.tp-title, tp-printed = tp0.tp-printed, tp-pending-scroll = tp0.tp-pending-scroll
-                , tp-clipboard = tp0.tp-clipboard
-                , tp-bells = tp0.tp-bells, tp-suspends = tp0.tp-suspends, tp-ticks = tp0.tp-ticks, tp-queue = tp0.tp-queue
-                , tp-execs = tp0.tp-execs, tp-shells = tp0.tp-shells, tp-reads = tp0.tp-reads, tp-requests = tp0.tp-requests
+          let tp1 = Program
+                { app = tp0.app, model = next-model, width = tp0.width, height = tp0.height
+                , now-ms = tp0.now-ms, quit = tp0.quit, alt-screen = tp0.alt-screen
+                , title = tp0.title, printed = tp0.printed, pending-scroll = tp0.pending-scroll
+                , clipboard = tp0.clipboard
+                , bells = tp0.bells, suspends = tp0.suspends, ticks = tp0.ticks, queue = tp0.queue
+                , execs = tp0.execs, shells = tp0.shells, reads = tp0.reads, requests = tp0.requests
                 }
           in
           drain-test (fuel - 1) (apply-test-cmd cmd tp1)
 
 -- | Create a headless `TestProgram` configured from `ProgramConfig` (e.g., `config-hybrid`,
 -- `config-inline`, `config-default`) with terminal viewport `w x h`.
-test-program-new-with: forall model msg. ProgramConfig -> Nat -> Nat -> App model msg -> TestProgram model msg
-test-program-new-with cfg w h app = case app.app-init of
+program-new-with: forall model msg. ProgramConfig -> Nat -> Nat -> App model msg -> Program model msg
+program-new-with cfg w h app = case app.app-init of
   (m0, cmd0) ->
-    let tp0 = TestProgram
-          { tp-app = app, tp-model = m0, tp-width = w, tp-height = h
-          , tp-now-ms = 0, tp-quit = False, tp-alt-screen = cfg.pc-alt-screen
-          , tp-title = "", tp-printed = Nil, tp-pending-scroll = Nil
-          , tp-clipboard = None, tp-bells = 0, tp-suspends = 0
-          , tp-ticks = Nil, tp-queue = Nil
-          , tp-execs = Nil, tp-shells = Nil, tp-reads = Nil, tp-requests = Nil
+    let tp0 = Program
+          { app = app, model = m0, width = w, height = h
+          , now-ms = 0, quit = False, alt-screen = cfg.alt-screen
+          , title = "", printed = Nil, pending-scroll = Nil
+          , clipboard = None, bells = 0, suspends = 0
+          , ticks = Nil, queue = Nil
+          , execs = Nil, shells = Nil, reads = Nil, requests = Nil
           }
     in
     let tp1 = apply-test-cmd cmd0 tp0 in
     let tp2 = drain-test 64 tp1 in
-    test-send-event (EventResize w h) tp2
+    send-event (Resize w h) tp2
 
 -- | Create a headless `TestProgram` with terminal viewport `w x h` (inline mode default).
-test-program-new: forall model msg. Nat -> Nat -> App model msg -> TestProgram model msg
-test-program-new w h app = test-program-new-with config-inline w h app
+program-new: forall model msg. Nat -> Nat -> App model msg -> Program model msg
+program-new w h app = program-new-with config-inline w h app
 
-test-send-msg: forall model msg. msg -> TestProgram model msg -> TestProgram model msg
-test-send-msg m tp =
-  if tp.tp-quit then tp
+send-msg: forall model msg. msg -> Program model msg -> Program model msg
+send-msg m tp =
+  if tp.quit then tp
   else
-    let tp1 = TestProgram
-          { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-          , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-          , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-          , tp-clipboard = tp.tp-clipboard
-          , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks
-          , tp-queue = append-xs tp.tp-queue [m]
-          , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+    let tp1 = Program
+          { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+          , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+          , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+          , clipboard = tp.clipboard
+          , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks
+          , queue = append-xs tp.queue [m]
+          , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
           }
     in drain-test 64 tp1
 
-test-send-event: forall model msg. Event -> TestProgram model msg -> TestProgram model msg
-test-send-event ev tp =
-  if tp.tp-quit then tp
-  else case tp.tp-app.app-on-event ev of
+send-event: forall model msg. Event -> Program model msg -> Program model msg
+send-event ev tp =
+  if tp.quit then tp
+  else case tp.app.app-on-event ev of
     None -> tp
-    Some m -> test-send-msg m tp
+    Some m -> send-msg m tp
 
-test-send-key: forall model msg. KeyEvent -> TestProgram model msg -> TestProgram model msg
-test-send-key ke tp = test-send-event (EventKey ke) tp
+send-key: forall model msg. KeyEvent -> Program model msg -> Program model msg
+send-key ke tp = send-event (Key ke) tp
 
-test-send-char: forall model msg. Char -> TestProgram model msg -> TestProgram model msg
-test-send-char c tp = test-send-key (key-char c) tp
+send-char: forall model msg. Char -> Program model msg -> Program model msg
+send-char c tp = send-key (key-char c) tp
 
-test-send-mouse: forall model msg. MouseEvent -> TestProgram model msg -> TestProgram model msg
-test-send-mouse me tp = test-send-event (EventMouse me) tp
+send-mouse: forall model msg. MouseEvent -> Program model msg -> Program model msg
+send-mouse me tp = send-event (Mouse me) tp
 
 -- | Simulate a left mouse button press at `(x, y)`.
-test-click: forall model msg. Nat -> Nat -> TestProgram model msg -> TestProgram model msg
-test-click x y tp = test-send-mouse (mouse-event x y MouseLeft MousePress mods-none) tp
+click: forall model msg. Nat -> Nat -> Program model msg -> Program model msg
+click x y tp = send-mouse (mouse x y MouseLeft MousePress mods-none) tp
 
-type-loop: forall model msg. String -> Nat -> Nat -> TestProgram model msg -> TestProgram model msg
+type-loop: forall model msg. String -> Nat -> Nat -> Program model msg -> Program model msg
 type-loop s i len tp =
-  if i >= len || tp.tp-quit then tp
-  else case string-char-at s i of
+  if i >= len || tp.quit then tp
+  else case char-at s i of
     None -> tp
-    Some c -> type-loop s (i + 1) len (test-send-char c tp)
+    Some c -> type-loop s (i + 1) len (send-char c tp)
 
-test-type-text: forall model msg. String -> TestProgram model msg -> TestProgram model msg
-test-type-text s tp = type-loop s 0 (string-length s) tp
+type-text: forall model msg. String -> Program model msg -> Program model msg
+type-text s tp = type-loop s 0 (string/length s) tp
 
-test-resize: forall model msg. Nat -> Nat -> TestProgram model msg -> TestProgram model msg
-test-resize w h tp =
-  let tp1 = TestProgram
-        { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = w, tp-height = h
-        , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-        , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-        , tp-clipboard = tp.tp-clipboard
-        , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-        , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+resize: forall model msg. Nat -> Nat -> Program model msg -> Program model msg
+resize w h tp =
+  let tp1 = Program
+        { app = tp.app, model = tp.model, width = w, height = h
+        , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+        , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+        , clipboard = tp.clipboard
+        , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+        , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
         }
-  in test-send-event (EventResize w h) tp1
+  in send-event (Resize w h) tp1
 
 split-ticks: forall msg. Nat -> List (PendingTick msg) -> List msg -> List (PendingTick msg) -> (List msg, List (PendingTick msg))
 split-ticks now ticks fired kept = case ticks of
   Nil -> (reverse fired, reverse kept)
   Cons t rest ->
-    if t.pt-due-ms <= now then split-ticks now rest (Cons (t.pt-mk now) fired) kept
+    if t.due-ms <= now then split-ticks now rest (Cons (t.mk now) fired) kept
     else split-ticks now rest fired (Cons t kept)
 
 -- | Advance virtual time by `delta-ms` and fire any due `CmdTick` callbacks.
-test-advance-ms: forall model msg. Nat -> TestProgram model msg -> TestProgram model msg
-test-advance-ms delta tp =
-  if tp.tp-quit then tp
+advance-ms: forall model msg. Nat -> Program model msg -> Program model msg
+advance-ms delta tp =
+  if tp.quit then tp
   else
-    let now = tp.tp-now-ms + delta in
-    case split-ticks now tp.tp-ticks Nil Nil of
+    let now = tp.now-ms + delta in
+    case split-ticks now tp.ticks Nil Nil of
       (fired, kept) ->
-        let tp1 = TestProgram
-              { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-              , tp-now-ms = now, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-              , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-              , tp-clipboard = tp.tp-clipboard
-              , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = kept
-              , tp-queue = append-xs tp.tp-queue fired
-              , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+        let tp1 = Program
+              { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+              , now-ms = now, quit = tp.quit, alt-screen = tp.alt-screen
+              , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+              , clipboard = tp.clipboard
+              , bells = tp.bells, suspends = tp.suspends, ticks = kept
+              , queue = append-xs tp.queue fired
+              , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = tp.requests
               }
         in drain-test 64 tp1
 
@@ -384,136 +390,136 @@ test-advance-ms delta tp =
 -- Deterministic resolution of captured Exec / Shell / ReadFile / Request
 -- ------------------------------------------------------------------
 
-test-pending-execs: forall model msg. TestProgram model msg -> List (PendingExec msg)
-test-pending-execs tp = tp.tp-execs
+pending-execs: forall model msg. Program model msg -> List (PendingExec msg)
+pending-execs tp = tp.execs
 
-test-resolve-exec: forall model msg. Int -> TestProgram model msg -> TestProgram model msg
-test-resolve-exec exit-code tp = case tp.tp-execs of
+resolve-exec: forall model msg. Int -> Program model msg -> Program model msg
+resolve-exec exit-code tp = case tp.execs of
   Nil -> tp
   Cons pe rest ->
-    let tp1 = TestProgram
-          { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-          , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-          , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-          , tp-clipboard = tp.tp-clipboard
-          , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-          , tp-execs = rest, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+    let tp1 = Program
+          { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+          , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+          , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+          , clipboard = tp.clipboard
+          , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+          , execs = rest, shells = tp.shells, reads = tp.reads, requests = tp.requests
           }
-    in test-send-msg (pe.pe-on-done exit-code) tp1
+    in send-msg (pe.on-done exit-code) tp1
 
-test-pending-shells: forall model msg. TestProgram model msg -> List (PendingShell msg)
-test-pending-shells tp = tp.tp-shells
+pending-shells: forall model msg. Program model msg -> List (PendingShell msg)
+pending-shells tp = tp.shells
 
-test-resolve-shell: forall model msg. Result String (Int, String) -> TestProgram model msg -> TestProgram model msg
-test-resolve-shell res tp = case tp.tp-shells of
+resolve-shell: forall model msg. Result String (Int, String) -> Program model msg -> Program model msg
+resolve-shell res tp = case tp.shells of
   Nil -> tp
   Cons ps rest ->
-    let tp1 = TestProgram
-          { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-          , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-          , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-          , tp-clipboard = tp.tp-clipboard
-          , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-          , tp-execs = tp.tp-execs, tp-shells = rest, tp-reads = tp.tp-reads, tp-requests = tp.tp-requests
+    let tp1 = Program
+          { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+          , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+          , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+          , clipboard = tp.clipboard
+          , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+          , execs = tp.execs, shells = rest, reads = tp.reads, requests = tp.requests
           }
-    in test-send-msg (ps.ps-on-done res) tp1
+    in send-msg (ps.on-done res) tp1
 
-test-pending-reads: forall model msg. TestProgram model msg -> List (PendingReadFile msg)
-test-pending-reads tp = tp.tp-reads
+pending-reads: forall model msg. Program model msg -> List (PendingReadFile msg)
+pending-reads tp = tp.reads
 
-test-resolve-read: forall model msg. Result String String -> TestProgram model msg -> TestProgram model msg
-test-resolve-read res tp = case tp.tp-reads of
+resolve-read: forall model msg. Result String String -> Program model msg -> Program model msg
+resolve-read res tp = case tp.reads of
   Nil -> tp
   Cons pr rest ->
-    let tp1 = TestProgram
-          { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-          , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-          , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-          , tp-clipboard = tp.tp-clipboard
-          , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-          , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = rest, tp-requests = tp.tp-requests
+    let tp1 = Program
+          { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+          , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+          , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+          , clipboard = tp.clipboard
+          , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+          , execs = tp.execs, shells = tp.shells, reads = rest, requests = tp.requests
           }
-    in test-send-msg (pr.pr-on-done res) tp1
+    in send-msg (pr.pr-on-done res) tp1
 
-test-pending-requests: forall model msg. TestProgram model msg -> List (PendingRequest msg)
-test-pending-requests tp = tp.tp-requests
+pending-requests: forall model msg. Program model msg -> List (PendingRequest msg)
+pending-requests tp = tp.requests
 
-test-resolve-request: forall model msg. Result String String -> TestProgram model msg -> TestProgram model msg
-test-resolve-request res tp = case tp.tp-requests of
+resolve-request: forall model msg. Result String String -> Program model msg -> Program model msg
+resolve-request res tp = case tp.requests of
   Nil -> tp
   Cons pq rest ->
-    let tp1 = TestProgram
-          { tp-app = tp.tp-app, tp-model = tp.tp-model, tp-width = tp.tp-width, tp-height = tp.tp-height
-          , tp-now-ms = tp.tp-now-ms, tp-quit = tp.tp-quit, tp-alt-screen = tp.tp-alt-screen
-          , tp-title = tp.tp-title, tp-printed = tp.tp-printed, tp-pending-scroll = tp.tp-pending-scroll
-          , tp-clipboard = tp.tp-clipboard
-          , tp-bells = tp.tp-bells, tp-suspends = tp.tp-suspends, tp-ticks = tp.tp-ticks, tp-queue = tp.tp-queue
-          , tp-execs = tp.tp-execs, tp-shells = tp.tp-shells, tp-reads = tp.tp-reads, tp-requests = rest
+    let tp1 = Program
+          { app = tp.app, model = tp.model, width = tp.width, height = tp.height
+          , now-ms = tp.now-ms, quit = tp.quit, alt-screen = tp.alt-screen
+          , title = tp.title, printed = tp.printed, pending-scroll = tp.pending-scroll
+          , clipboard = tp.clipboard
+          , bells = tp.bells, suspends = tp.suspends, ticks = tp.ticks, queue = tp.queue
+          , execs = tp.execs, shells = tp.shells, reads = tp.reads, requests = rest
           }
-    in test-send-msg (pq.pq-on-done res) tp1
+    in send-msg (pq.pq-on-done res) tp1
 
 -- ------------------------------------------------------------------
 -- Inspectors
 -- ------------------------------------------------------------------
 
-test-model: forall model msg. TestProgram model msg -> model
-test-model tp = tp.tp-model
+model: forall model msg. Program model msg -> model
+model tp = tp.model
 
-test-is-quit: forall model msg. TestProgram model msg -> Bool
-test-is-quit tp = tp.tp-quit
+is-quit: forall model msg. Program model msg -> Bool
+is-quit tp = tp.quit
 
-test-is-alt-screen: forall model msg. TestProgram model msg -> Bool
-test-is-alt-screen tp = tp.tp-alt-screen
+is-alt-screen: forall model msg. Program model msg -> Bool
+is-alt-screen tp = tp.alt-screen
 
-test-display-mode: forall model msg. TestProgram model msg -> DisplayMode
-test-display-mode tp = if tp.tp-alt-screen then ModeFramebuffer else ModeInline
+display-mode: forall model msg. Program model msg -> DisplayMode
+display-mode tp = if tp.alt-screen then Framebuffer else Inline
 
-test-title: forall model msg. TestProgram model msg -> String
-test-title tp = tp.tp-title
+title: forall model msg. Program model msg -> String
+title tp = tp.title
 
-test-printed-lines: forall model msg. TestProgram model msg -> List String
-test-printed-lines tp = tp.tp-printed
+printed-lines: forall model msg. Program model msg -> List String
+printed-lines tp = tp.printed
 
-test-pending-scroll: forall model msg. TestProgram model msg -> List String
-test-pending-scroll tp = tp.tp-pending-scroll
+pending-scroll: forall model msg. Program model msg -> List String
+pending-scroll tp = tp.pending-scroll
 
-test-size: forall model msg. TestProgram model msg -> (Nat, Nat)
-test-size tp = (tp.tp-width, tp.tp-height)
+size: forall model msg. Program model msg -> (Nat, Nat)
+size tp = (tp.width, tp.height)
 
-test-clipboard: forall model msg. TestProgram model msg -> Option String
-test-clipboard tp = tp.tp-clipboard
+clipboard: forall model msg. Program model msg -> Option String
+clipboard tp = tp.clipboard
 
-test-bells: forall model msg. TestProgram model msg -> Nat
-test-bells tp = tp.tp-bells
+bells: forall model msg. Program model msg -> Nat
+bells tp = tp.bells
 
-test-suspends: forall model msg. TestProgram model msg -> Nat
-test-suspends tp = tp.tp-suspends
+suspends: forall model msg. Program model msg -> Nat
+suspends tp = tp.suspends
 
-test-cursor: forall model msg. TestProgram model msg -> Option CursorSpec
-test-cursor tp = case view-unwrap (tp.tp-app.app-view tp.tp-model) of
+cursor: forall model msg. Program model msg -> Option CursorSpec
+cursor tp = case view-unwrap (tp.app.app-view tp.model) of
   (_v, cur) -> cur
 
-test-render-buffer: forall model msg. TestProgram model msg -> Buffer
-test-render-buffer tp = view-to-buffer tp.tp-width tp.tp-height (tp.tp-app.app-view tp.tp-model)
+render-buffer: forall model msg. Program model msg -> Buffer
+render-buffer tp = view-to-buffer tp.width tp.height (tp.app.app-view tp.model)
 
-test-render-plain: forall model msg. TestProgram model msg -> String
-test-render-plain tp = case view-unwrap (tp.tp-app.app-view tp.tp-model) of
+render-plain: forall model msg. Program model msg -> String
+render-plain tp = case view-unwrap (tp.app.app-view tp.model) of
   (base, _cur) -> case base of
-    ViewText s -> strip-ansi s
-    ViewCanvas _ -> buf-to-plain (test-render-buffer tp)
-    ViewWithCursor _ _ -> ""
+    Text s -> strip s
+    Canvas _ -> buf-to-plain (render-buffer tp)
+    WithCursor _ _ -> ""
 
-test-render-ansi: forall model msg. TestProgram model msg -> String
-test-render-ansi tp = case view-unwrap (tp.tp-app.app-view tp.tp-model) of
+render-ansi: forall model msg. Program model msg -> String
+render-ansi tp = case view-unwrap (tp.app.app-view tp.model) of
   (base, _cur) -> case base of
-    ViewText s -> s
-    ViewCanvas _ -> buf-to-ansi (test-render-buffer tp)
-    ViewWithCursor _ _ -> ""
+    Text s -> s
+    Canvas _ -> buf-to-ansi (render-buffer tp)
+    WithCursor _ _ -> ""
 
 str-contains: String -> String -> Bool
 str-contains hay needle =
-  let hlen = string-length hay in
-  let nlen = string-length needle in
+  let hlen = string/length hay in
+  let nlen = string/length needle in
   if nlen == 0 then True
   else if nlen > hlen then False
   else contains-at hay needle 0 hlen nlen
@@ -522,8 +528,8 @@ str-contains hay needle =
 contains-at: String -> String -> Nat -> Nat -> Nat -> Bool
 contains-at hay needle i hlen nlen =
   if i + nlen > hlen then False
-  else if string-slice hay i (i + nlen) == needle then True
+  else if slice hay i (i + nlen) == needle then True
   else contains-at hay needle (i + 1) hlen nlen
 
-test-view-contains: forall model msg. String -> TestProgram model msg -> Bool
-test-view-contains needle tp = str-contains (test-render-plain tp) needle
+view-contains: forall model msg. String -> Program model msg -> Bool
+view-contains needle tp = str-contains (render-plain tp) needle

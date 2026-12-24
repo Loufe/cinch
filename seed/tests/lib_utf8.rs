@@ -115,7 +115,7 @@ fn utf8_validation_and_first_error_agree_with_rust() {
             input.resize(48, 0);
             let padded_code = observe(&input);
             cases.push_str(&format!(
-                " && vector-ok (bytes-from-u8s [{literal}]) {final_code} {padded_code}"
+                " && vector-ok (bytes/from-u8s [{literal}]) {final_code} {padded_code}"
             ));
         }
     }

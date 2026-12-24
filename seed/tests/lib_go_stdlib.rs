@@ -14,7 +14,7 @@ fn field<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 fn bytes(hex: &str) -> String {
-    let mut literal = String::from("(bytes-from-list ");
+    let mut literal = String::from("(bytes/from-list ");
     for pair in hex.as_bytes().chunks_exact(2) {
         let value = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
         write!(literal, "(Cons {value} ").unwrap();
@@ -222,18 +222,16 @@ fn new_library_declarations_have_canonical_documentation() {
 /// without claiming execution on foreign hardware.
 #[test]
 fn inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets() {
-    let source = [
-        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
-        include_str!("../../packages/stdlib/text/binary.cinch"),
-        include_str!("../../packages/stdlib/text/adler32.cinch"),
-        include_str!("../../packages/stdlib/text/crc64.cinch"),
-        include_str!("../../packages/stdlib/text/checksum.cinch"),
-        include_str!("../../packages/stdlib/text/hex.cinch"),
-        include_str!("../../packages/stdlib/text/base32.cinch"),
-        include_str!("../../packages/stdlib/text/fnv.cinch"),
-        common::cinch_corpus::source("lib_go_stdlib", "inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets"),
-    ]
-    .join("\n");
+    let modules = [
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("text/adler32.cinch", include_str!("../../packages/stdlib/text/adler32.cinch")),
+        ("text/crc64.cinch", include_str!("../../packages/stdlib/text/crc64.cinch")),
+        ("text/checksum.cinch", include_str!("../../packages/stdlib/text/checksum.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/base32.cinch", include_str!("../../packages/stdlib/text/base32.cinch")),
+        ("text/fnv.cinch", include_str!("../../packages/stdlib/text/fnv.cinch")),
+    ];
     let dir = tempfile::tempdir().unwrap();
     for (name, triple, arch, endian, crc) in [
         (
@@ -280,18 +278,9 @@ fn inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets() {
         if crc {
             profile.features.push("ArmCrc32".into());
         }
-        let source_copy = source.clone();
-        let program = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                cinch::driver::check_sources_profile(&source_copy, "kernels.cinch", &profile)
-                    .map(|program| (profile, program))
-            })
-            .unwrap()
-            .join()
-            .unwrap()
+        let main = common::cinch_corpus::source("lib_go_stdlib", "inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets");
+        let ir = common::project_ir("lib_go_stdlib", &modules, main, &profile)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let ir = cinch::codegen::emit_for(&program.0, &program.1).unwrap();
         assert!(
             !ir.contains("crc32q"),
             "{name}: x86 instruction leaked into foreign target"
@@ -370,10 +359,10 @@ fn fixed_width_binary_matches_go_and_validates_writes() {
         }
     }
     checks.extend([
-        "case binary-read-u64 BigEndian (bytes-new 7) 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-read-u16 LittleEndian (bytes-new 2) 3 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-put-u16 LittleEndian (bytes-new 2) 3 1 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-put-u64 LittleEndian (bytes-new 8) 0 0xFFFFFFFFFFFFFFFF of\n    Err _ -> False\n    Ok _ -> True".into(),
+        "case binary/read-u64 BigEndian (bytes/new 7) 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/read-u16 LittleEndian (bytes/new 2) 3 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/put-u16 LittleEndian (bytes/new 2) 3 1 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/put-u64 LittleEndian (bytes/new 8) 0 0xFFFFFFFFFFFFFFFF of\n    Err _ -> False\n    Ok _ -> True".into(),
     ]);
     run("fixed-width", checks);
 }
@@ -386,7 +375,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
         let x = field(v, "value");
         let encoded = field(v, "uvarint");
         checks.push(format!(
-            "bytes-equal (binary-uvarint {x}) {}",
+            "bytes-equal (binary/uvarint {x}) {}",
             bytes(encoded)
         ));
         checks.push(format!(
@@ -399,7 +388,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
         let x = field(v, "value");
         let encoded = field(v, "varint");
         checks.push(format!(
-            "bytes-equal (binary-varint ({x})) {}",
+            "bytes-equal (binary/varint ({x})) {}",
             bytes(encoded)
         ));
         checks.push(format!(
@@ -410,7 +399,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
     }
     for h in ["", "80", "808080808080808080"] {
         checks.push(format!(
-            "case binary-read-uvarint {} 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False",
+            "case binary/read-uvarint {} 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False",
             bytes(h)
         ));
     }
@@ -419,7 +408,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
         "ffffffffffffffffff80",
         "8080808080808080808000",
     ] {
-        checks.push(format!("case binary-read-uvarint {} 0 of\n    Err BinaryVarintOverflow -> True\n    _ -> False", bytes(h)));
+        checks.push(format!("case binary/read-uvarint {} 0 of\n    Err binary/VarintOverflow -> True\n    _ -> False", bytes(h)));
     }
     checks.push(format!("uvarint-is {} 0 0 2", bytes("8000")));
     run("varints", checks);
@@ -431,22 +420,22 @@ fn hexadecimal_matches_go_and_names_invalid_bytes() {
     let mut checks = Vec::new();
     for v in data["buffers"].as_array().unwrap() {
         let h = field(v, "hex");
-        checks.push(format!("hex-encode {} == {h:?}", bytes(h)));
+        checks.push(format!("hex/encode {} == {h:?}", bytes(h)));
         checks.push(format!("hex-is {h:?} {}", bytes(h)));
         checks.push(format!("hex-is {:?} {}", h.to_uppercase(), bytes(h)));
     }
     checks.extend([
-        "hex-encoded-length 3 == 6 && hex-decoded-length 7 == 3".into(),
-        "case hex-decode \"0\" of\n    Err OddHexLength -> True\n    _ -> False".into(),
-        "case hex-decode \"00x\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 120\n    _ -> False".into(),
-        "case hex-decode \"00é\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 195\n    _ -> False".into(),
-        "case hex-decode \"0x\" of\n    Err (InvalidHexByte i v) -> i == 1 && v == 120\n    _ -> False".into(),
-        "case hex-decode \" 0\" of\n    Err (InvalidHexByte i _) -> i == 0\n    _ -> False".into(),
+        "hex/encoded-length 3 == 6 && hex/decoded-length 7 == 3".into(),
+        "case hex/decode \"0\" of\n    Err OddHexLength -> True\n    _ -> False".into(),
+        "case hex/decode \"00x\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 120\n    _ -> False".into(),
+        "case hex/decode \"00é\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 195\n    _ -> False".into(),
+        "case hex/decode \"0x\" of\n    Err (InvalidHexByte i v) -> i == 1 && v == 120\n    _ -> False".into(),
+        "case hex/decode \" 0\" of\n    Err (InvalidHexByte i _) -> i == 0\n    _ -> False".into(),
     ]);
     for lane in 0..8 {
         let mut encoded = "0000000000000000".to_owned();
         encoded.replace_range(8 + lane..9 + lane, "!");
-        checks.push(format!("case hex-decode {encoded:?} of\n    Err (InvalidHexByte i v) -> i == {} && v == 33\n    _ -> False", 8 + lane));
+        checks.push(format!("case hex/decode {encoded:?} of\n    Err (InvalidHexByte i v) -> i == {} && v == 33\n    _ -> False", 8 + lane));
     }
     run("hex", checks);
 }
@@ -457,31 +446,31 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
     let mut checks = Vec::new();
     for v in data["buffers"].as_array().unwrap() {
         let b = bytes(field(v, "hex"));
-        for (key, alphabet) in [("base32", "Base32Standard"), ("base32_hex", "Base32Hex")] {
+        for (key, alphabet) in [("base32", "Standard"), ("base32_hex", "Hex")] {
             let encoded = field(v, key);
             let raw = encoded.trim_end_matches('=');
-            checks.push(format!("base32-encode {alphabet} {b} == {encoded:?}"));
+            checks.push(format!("base32/encode {alphabet} {b} == {encoded:?}"));
             checks.push(format!("base32-is {alphabet} {encoded:?} {b}"));
-            checks.push(format!("base32-raw-encode {alphabet} {b} == {raw:?}"));
+            checks.push(format!("base32/raw-encode {alphabet} {b} == {raw:?}"));
             checks.push(format!("raw-is {alphabet} {raw:?} {b}"));
         }
     }
     checks.push(format!(
-        "base32-is Base32Standard \"MZ======\" {}",
+        "base32-is base32/Standard \"MZ======\" {}",
         bytes("66")
     ));
     checks.push(format!(
-        "base32-is Base32Standard \"MZ\\r\\nXW6===\\n\" {}",
+        "base32-is base32/Standard \"MZ\\r\\nXW6===\\n\" {}",
         bytes("666f6f")
     ));
     checks.push(format!(
-        "base32-is Base32Standard \"MZXW6YTB\\r\\nOI======\\n\" {}",
+        "base32-is base32/Standard \"MZXW6YTB\\r\\nOI======\\n\" {}",
         bytes("666f6f626172")
     ));
     for lane in 0..8 {
         let mut encoded = "MZXW6YTBMZXW6YTB".to_owned();
         encoded.replace_range(8 + lane..9 + lane, "!");
-        checks.push(format!("case base32-decode Base32Standard {encoded:?} of\n    Err (InvalidBase32Character c) -> char-code c == 33\n    _ -> False"));
+        checks.push(format!("case base32/decode base32/Standard {encoded:?} of\n    Err (InvalidBase32Character c) -> char/code c == 33\n    _ -> False"));
     }
     for s in [
         "M",
@@ -497,12 +486,12 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
         "M!======",
     ] {
         checks.push(format!(
-            "case base32-decode Base32Standard {s:?} of\n    Err _ -> True\n    Ok _ -> False"
+            "case base32/decode base32/Standard {s:?} of\n    Err _ -> True\n    Ok _ -> False"
         ));
     }
     for s in ["M", "MZX", "MZXW6Y", "MY======", "my", "M!"] {
         checks.push(format!(
-            "case base32-raw-decode Base32Standard {s:?} of\n    Err _ -> True\n    Ok _ -> False"
+            "case base32/raw-decode base32/Standard {s:?} of\n    Err _ -> True\n    Ok _ -> False"
         ));
     }
     run("base32", checks);
@@ -514,23 +503,23 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
 fn base32_scalar_tails_follow_long_simd_prefixes() {
     let mut checks = Vec::new();
     for (alphabet, quantum, tail) in [
-        ("Base32Standard", "MZXW6YTB", "MY"),
-        ("Base32Hex", "CPNMUOJ1", "CO"),
+        ("Standard", "MZXW6YTB", "MY"),
+        ("Hex", "CPNMUOJ1", "CO"),
     ] {
-        let prefix = format!("(string-repeat 256 {quantum:?})");
-        let expected = "(string-to-bytes (string-concat (string-repeat 256 \"fooba\") \"f\"))";
+        let prefix = format!("(string/repeat 256 {quantum:?})");
+        let expected = "(string/to-bytes (string/concat (string/repeat 256 \"fooba\") \"f\"))";
         for suffix in [format!("{tail}======"), format!("\r\n{tail}===\r\n===\n")] {
-            checks.push(format!("base32-is {alphabet} (string-concat {prefix} {suffix:?}) {expected}"));
+            checks.push(format!("base32-is {alphabet} (string/concat {prefix} {suffix:?}) {expected}"));
         }
-        checks.push(format!("raw-is {alphabet} (string-concat {prefix} {tail:?}) {expected}"));
+        checks.push(format!("raw-is {alphabet} (string/concat {prefix} {tail:?}) {expected}"));
         for scalar in ['é', '€', '🦀'] {
             for lane in 0..8 {
                 let suffix = format!("{}{}", &quantum[..lane], scalar);
-                checks.push(format!("case base32-decode {alphabet} (string-concat {prefix} {suffix:?}) of\n    Err (InvalidBase32Character c) -> char-code c == {}\n    _ -> False", scalar as u32));
+                checks.push(format!("case base32/decode {alphabet} (string/concat {prefix} {suffix:?}) of\n    Err (InvalidBase32Character c) -> char/code c == {}\n    _ -> False", scalar as u32));
             }
         }
-        checks.push(format!("case base32-raw-decode {alphabet} (string-concat {prefix} \"M\") of\n    Err (InvalidBase32Length count) -> count == 2049\n    _ -> False"));
-        checks.push(format!("case base32-decode {alphabet} (string-concat {prefix} \"====\") of\n    Err InvalidBase32Padding -> True\n    _ -> False"));
+        checks.push(format!("case base32/raw-decode {alphabet} (string/concat {prefix} \"M\") of\n    Err (InvalidBase32Length count) -> count == 2049\n    _ -> False"));
+        checks.push(format!("case base32/decode {alphabet} (string/concat {prefix} \"====\") of\n    Err InvalidBase32Padding -> True\n    _ -> False"));
     }
     run("base32-long-prefix-tails", checks);
 }
@@ -541,7 +530,7 @@ fn checksums_match_go_and_update_over_every_split() {
     let mut checks = Vec::new();
     for v in data["buffers"].as_array().unwrap() {
         let b = bytes(field(v, "hex"));
-        checks.push(format!("eq-u32 (adler32-sum {b}) {}", field(v, "adler32")));
+        checks.push(format!("eq-u32 (adler32/sum {b}) {}", field(v, "adler32")));
         checks.push(format!("eq-u32 (crc32-sum {b}) {}", field(v, "crc32_ieee")));
         for poly in ["ieee", "castagnoli", "koopman"] {
             checks.push(format!(
@@ -551,7 +540,7 @@ fn checksums_match_go_and_update_over_every_split() {
         }
         for poly in ["iso", "ecma"] {
             checks.push(format!(
-                "eq-u64 (crc64-sum crc64-{poly} {b}) {}",
+                "eq-u64 (crc64/sum crc64-{poly} {b}) {}",
                 field(v, &format!("crc64_{poly}"))
             ));
         }
@@ -562,13 +551,13 @@ fn checksums_match_go_and_update_over_every_split() {
         let a = bytes(&h[..split * 2]);
         let b = bytes(&h[split * 2..]);
         checks.push(format!(
-            "eq-u32 (adler32-update (adler32-sum {a}) {b}) 152961502"
+            "eq-u32 (adler32/update (adler32/sum {a}) {b}) 152961502"
         ));
         for poly in ["ieee", "castagnoli", "koopman"] {
             checks.push(format!("eq-u32 (crc32-update crc32-{poly} (crc32-with crc32-{poly} {a}) {b}) (crc32-with crc32-{poly} {})", bytes(h)));
         }
         for poly in ["iso", "ecma"] {
-            checks.push(format!("eq-u64 (crc64-update crc64-{poly} (crc64-sum crc64-{poly} {a}) {b}) (crc64-sum crc64-{poly} {})", bytes(h)));
+            checks.push(format!("eq-u64 (crc64/update crc64-{poly} (crc64/sum crc64-{poly} {a}) {b}) (crc64/sum crc64-{poly} {})", bytes(h)));
         }
     }
     run("checksums", checks.clone());

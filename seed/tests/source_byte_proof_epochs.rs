@@ -47,7 +47,7 @@ fn actual_unchanged_observers_and_historical_scalars_remain_valid() {
 #[test]
 fn actual_source_proofs_cannot_cross_byte_write_epochs() {
     on_compiler_stack(|| {
-        let signature = "  stale: (left: Bytes) -> (right: Bytes) -> Eq (bytes-compare left right) 0 -> ByteClaim\n";
+        let signature = "  stale: (left: Bytes) -> (right: Bytes) -> Eq (bytes/compare left right) 0 -> ByteClaim\n";
         let cases = [
             ("mutation", "  stale left right h =\n    let written = write-first left in\n    ByteClaim left right (by simp [h])\n"),
             ("possible-alias", "  stale left right h =\n    let alias = right in\n    let written = write-first alias in\n    ByteClaim left right (by simp [h])\n"),
@@ -89,7 +89,7 @@ fn actual_source_copy_proof_seals_and_body_mutation_is_rejected() {
         let body = common::cinch_corpus::source("source_byte_proof_epochs", "actual_source_copy_proof_seals_and_body_mutation_is_rejected");
         check_sources(&source(body), "Main.cinch")
             .unwrap_or_else(|error| panic!("actual source copy proof must seal: {error}"));
-        let changed = body.replace("bytes-copy-range out input 0 0 size", "bytes-copy-range out input 0 0 0");
+        let changed = body.replace("bytes/copy-range out input 0 0 size", "bytes/copy-range out input 0 0 0");
         assert_ne!(body, changed);
         let error = check_sources(&source(&changed), "Main.cinch")
             .expect_err("changing the actual checked copy body must break its attached source proof");
@@ -140,11 +140,11 @@ fn forward_scalar_footprint_cases(check: fn(&str, &str) -> Result<(), String>) {
         assert!(error.contains("deferred byte footprint") && error.contains("did not discharge"),
             "transitive observer: {error}");
         for (case, body) in [
-            ("write/read", "let bytes = bytes-new 1 in let written = bytes-set bytes 0 7 in if bytes-get bytes 0 == 0 then 1 else 2"),
-            ("read", "let bytes = bytes-new 1 in if bytes-get bytes 0 == 0 then 1 else 2"),
+            ("write/read", "let bytes = bytes/new 1 in let written = bytes/set bytes 0 7 in if bytes/get bytes 0 == 0 then 1 else 2"),
+            ("read", "let bytes = bytes/new 1 in if bytes/get bytes 0 == 0 then 1 else 2"),
             // Both actual retained branches count, even when the condition
             // is a proof-independent literal.
-            ("all-branches", "if False then let bytes = bytes-new 1 in if bytes-get bytes 0 == 0 then 1 else 2 else 1"),
+            ("all-branches", "if False then let bytes = bytes/new 1 in if bytes/get bytes 0 == 0 then 1 else 2 else 1"),
             ("dynamic", "let identity :: Nat -> Nat; identity value = value in if identity saved < 128 then 1 else 2"),
         ] {
             let error = check(&declarations.replace("BODY", body), "Main.cinch")

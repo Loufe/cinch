@@ -122,11 +122,11 @@ fn actual_positional_result_preserves_checked_arithmetic_and_observation_epoch()
     common::cinch_corpus::source("native_core_loop", "copy")
 }
         checked(copy_src());
-        let short = copy_src().replace("bytes-new (bytes-len src + 1)", "bytes-new 0");
+        let short = copy_src().replace("bytes/new (bytes/len src + 1)", "bytes/new 0");
         let error = checked_with_edits(&short, &[]).err().expect("a too-short actual allocation cannot satisfy the copy bound");
         assert!(error.message.contains("needs `Dec` evidence"), "{error:?}");
         let nat = include_str!("../../packages/stdlib/data/nat.cinch");
-        let arithmetic = "(+) x y = nat-add x y";
+        let arithmetic = "(+) x y = nat/add x y";
         assert_eq!(nat.matches(arithmetic).count(), 1);
         let false_arithmetic = nat.replacen(arithmetic, "(+) x y = 0", 1);
         let error = checked_with_edits(copy_src(), &[("Data/Nat.cinch", false_arithmetic)])

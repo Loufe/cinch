@@ -1,6 +1,10 @@
 -- | Checked defining field facts for task properties, separate from runtime constructor authority.
+import data/hash-map as hash-map
+import data/list as list
+import data/string as string
+import cinch/ast as ast
 import cinch/ast
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import cinch/type/syntax (KFun, KRegion, KType, Kind, Quant, UApp, UArg, UBound, UCon, UEnd, UFun, UPi, URow, UTuple, UType, borrow-constructor-kind)
 import cinch/type/pretty (empty-store)
 import cinch/type/subst (free-metas, kind-equal, store-errors, type-kind, unify, valid-type)
@@ -13,7 +17,7 @@ import cinch/nominal (interface-global, nominal-entry-valid, global-data-core-li
 import cinch/builtin (array-type-name, cell-type-name)
 import cinch/export-type (export-global, export-parameters)
 import cinch/document
-import text/parse (ParseOutcome, Parsed)
+import text/parse (Outcome, Parsed)
 import text/lex/token (Span)
 import text/scan (string-drop, string-starts-with)
 import algebra/semigroup
@@ -42,8 +46,8 @@ is-meta-usage-owner owner = is-mult-usage-owner owner || is-direct-usage-owner o
 -- | A validated field table supplies no source constructor names, descriptors, tags or bodies.
 data UsageShape = {
   name: String,
-  parameters: List Quant,
-  fields: List (String, List UType),
+  parameters: list/List Quant,
+  fields: list/List (String, list/List UType),
 
 }
 -- A checked single-constructor shape can validate the field type in
@@ -62,11 +66,11 @@ scalar: String -> Bool
 scalar name = elem name ["Nat", "Int", "Bool", "Unit", "Bytes", "Symbol", "Char", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64"]
 
 -- | Read only Type and Region binders in the initial first-order field tier.
-parameters: (seq: ResultSequencing String) => Json -> Nat -> Result String (List Quant)
+parameters: (seq: ResultSequencing String) => Json -> Nat -> Result String (list/List Quant)
 parameters rows index = case rows of
   JArr row rest -> case (field "name" row, field "kind" row, field "implicit" row) of
     (JStr name, JStr role, JBool automatic) ->
-      if string-length name == 0 then Err "empty ownership parameter"
+      if string/length name == 0 then Err "empty ownership parameter"
       else do
         more <- parameters rest (index + 1)
         if elem name (quant-names more) then Err "duplicate ownership parameter"
@@ -79,26 +83,26 @@ parameters rows index = case rows of
   other -> Err "invalid ownership parameter table"
 
 -- | Preserve definition-site binder names in canonical field syntax.
-quant-names: List Quant -> List String
-quant-names rows = map (\first -> (first: Quant).name) rows
+quant-names: list/List Quant -> list/List String
+quant-names rows = list/map (\first -> (first: Quant).name) rows
 
 -- | Find a parameter without inferring a role from a consumer's field use.
-parameter: String -> List Quant -> Option Quant
+parameter: String -> list/List Quant -> Option Quant
 parameter name rows = find (\first -> name == (first: Quant).name) rows
 
 -- | Parse field syntax under the exact defining binders, retaining lexical binder validation.
-parameter-prefix: List Quant -> String
+parameter-prefix: list/List Quant -> String
 parameter-prefix rows = case rows of
   [] -> ""
-  other -> string-concat-all ["forall ", parameter-words rows, ". "]
+  other -> concat-all ["forall ", parameter-words rows, ". "]
 
 -- | Preserve implicitness and roles when constructing the parser's binder environment.
-parameter-words: List Quant -> String
-parameter-words rows = string-join (map (\first -> string-concat-all [if (first: Quant).only then "{" else "(", first.name, ": ", kind-text (first.kind), if first.only then "}" else ")"]) rows) " "
+parameter-words: list/List Quant -> String
+parameter-words rows = join (list/map (\first -> concat-all [if (first: Quant).only then "{" else "(", first.name, ": ", kind-text (first.kind), if first.only then "}" else ")"]) rows) " "
 
 -- | Remove only the generated outer binder group, never a field's own unsupported forall.
-field-syntax: List Quant -> String -> Result String TypeExpr
-field-syntax params spelling = case parse-scheme "ownership-field" (string-to-bytes (string-concat (parameter-prefix params) spelling)) of
+field-syntax: list/List Quant -> String -> Result String TypeExpr
+field-syntax params spelling = case parse-scheme "ownership-field" (to-bytes (string/concat (parameter-prefix params) spelling)) of
   Parsed syntax [] -> (case params of
     [] -> Ok syntax
     other -> (case syntax of
@@ -107,20 +111,20 @@ field-syntax params spelling = case parse-scheme "ownership-field" (string-to-by
   other -> Err "invalid ownership field syntax"
 
 -- | Verify the generated lexical binder group exactly, including roles, names, arity and implicitness.
-binding-syntax-matches: List Quant -> TypeExpr -> Bool
+binding-syntax-matches: list/List Quant -> TypeExpr -> Bool
 binding-syntax-matches params syntax = case (params, syntax) of
   ([], TQuantifiersEnd sp) -> True
   (first : rest, TQuantifier sp name automatic (TName at role) more) -> name == first.name
     && automatic == first.only && role == kind-text (first.kind) && binding-syntax-matches rest more
   other -> False
 
-has-dot-chars: List Char -> Bool
-has-dot-chars cs = any (\c -> char-code c == 46) cs
+has-dot-chars: list/List Char -> Bool
+has-dot-chars cs = any (\c -> code c == 46) cs
 
 has-dot: String -> Bool
 has-dot name = has-dot-chars (unpack name)
 
-usage-app-args: (seq: OptionSequencing) => List Quant -> TypeExpr -> Option (List (UType, Kind))
+usage-app-args: (seq: OptionSequencing) => list/List Quant -> TypeExpr -> Option (list/List (UType, Kind))
 usage-app-args params args = case args of
   TArgsEnd sp -> Some []
   TArg sp first rest -> case first of
@@ -138,10 +142,10 @@ usage-app-args params args = case args of
       Some ((carrier, KType) : more)
   other -> None
 
-usage-arg-kinds: List (UType, Kind) -> List Kind
-usage-arg-kinds items = map (\pair -> case pair of (ty, k) -> k) items
+usage-arg-kinds: list/List (UType, Kind) -> list/List Kind
+usage-arg-kinds items = list/map (\pair -> case pair of (ty, k) -> k) items
 
-apply-usage-args: UType -> List (UType, Kind) -> UType
+apply-usage-args: UType -> list/List (UType, Kind) -> UType
 apply-usage-args head items = foldl (\acc pair -> case pair of (ty, k) -> UApp acc ty) head items
 
 -- Keep the actual defining identity. Instantiation looks up structural
@@ -153,7 +157,7 @@ usage-container name = if cell-type-name name || array-type-name name then Some 
   else None
 
 -- | Decode only closed first-order fields with actual kernel or nominal carrier kinds.
-field-type: (seq: OptionSequencing) => List Quant -> TypeExpr -> Option UType
+field-type: (seq: OptionSequencing) => list/List Quant -> TypeExpr -> Option UType
 field-type params syntax = case syntax of
   TName sp name -> (case parameter name params of
     Some bound -> if kind-equal bound.kind KType then Some (UBound bound.id bound.name KType) else None
@@ -181,7 +185,7 @@ field-type params syntax = case syntax of
   other -> None
 
 -- | Decode every tuple member; an unsupported member never becomes an empty successful shape.
-field-types: (seq: OptionSequencing) => List Quant -> TypeExpr -> Option UType
+field-types: (seq: OptionSequencing) => list/List Quant -> TypeExpr -> Option UType
 field-types params fields = case fields of
   TArgsEnd sp -> Some UEnd
   TArg sp first rest -> do
@@ -191,14 +195,14 @@ field-types params fields = case fields of
   other -> None
 
 -- | Require a constructor result to apply its actual owner to exactly the defining parameters.
-result-matches: String -> List Quant -> TypeExpr -> Bool
+result-matches: String -> list/List Quant -> TypeExpr -> Bool
 result-matches owner params syntax = case (syntax, params) of
   (TName sp name, []) -> name == owner
   (TApp sp (TName at name) arguments, first : rest) -> name == owner && result-arguments params arguments
   other -> False
 
 -- | Refuse changed argument order, role witnesses and constructor-local result indices.
-result-arguments: List Quant -> TypeExpr -> Bool
+result-arguments: list/List Quant -> TypeExpr -> Bool
 result-arguments params arguments = case (params, arguments) of
   ([], TArgsEnd sp) -> True
   (first : rest, TArg sp (TName at name) more) -> name == first.name && result-arguments rest more
@@ -213,7 +217,7 @@ constructor-modules-agree owner rows = case rows of
   other -> False
 
 -- | Parse all actual fields without invoking general type inference or accepting source aliases.
-decoded-fields: (seq: ResultSequencing String) => List Quant -> Json -> Result String (List UType)
+decoded-fields: (seq: ResultSequencing String) => list/List Quant -> Json -> Result String (list/List UType)
 decoded-fields params rows = case rows of
   JArr (JStr spelling) rest -> do
     syntax <- field-syntax params spelling
@@ -226,7 +230,7 @@ decoded-fields params rows = case rows of
   other -> Err "invalid ownership fields"
 
 -- | Check result ownership before retaining any field facts.
-decoded-constructors: (seq: ResultSequencing String) => String -> List Quant -> Json -> Result String (List (String, List UType))
+decoded-constructors: (seq: ResultSequencing String) => String -> list/List Quant -> Json -> Result String (list/List (String, list/List UType))
 decoded-constructors owner params rows = case rows of
   JArr row rest -> case (field "identity" row, field "result" row) of
     (JStr identity, JStr result) -> do
@@ -252,9 +256,9 @@ read-usage-shape kinds row = do
 data UsageCache
   | UsageCache: (HashMap String (Json, (String -> Option Kind) -> Result String UsageShape)) -> UsageCache
 empty-usage-cache: UsageCache
-empty-usage-cache = UsageCache hash-map-empty
+empty-usage-cache = UsageCache empty
 cached-usage: UsageCache -> String -> Json -> Option ((String -> Option Kind) -> Result String UsageShape)
-cached-usage (UsageCache entries) name row = case hash-map-lookup name entries of
+cached-usage (UsageCache entries) name row = case hash-map/lookup name entries of
   Some (old, decode) | json-eq old row -> Some decode
   other -> None
 cache-usage-row: UsageCache -> Json -> UsageCache
@@ -262,7 +266,7 @@ cache-usage-row cache row = case field "identity" row of
   JStr name -> (case cached-usage cache name row of
     Some known -> cache
     None -> (case cache of
-      UsageCache entries -> UsageCache (hash-map-insert name (row, prepare-usage-shape row) entries)))
+      UsageCache entries -> UsageCache (hash-map/insert name (row, prepare-usage-shape row) entries)))
   other -> cache
 usage-decoder: UsageCache -> String -> Json -> ((String -> Option Kind) -> Result String UsageShape)
 usage-decoder cache name row = case cached-usage cache name row of
@@ -280,7 +284,7 @@ prepare-usage-shape row = case read-usage-header row of
 data UsageHeader = {
   field0: String,
   field1: String,
-  field2: List Quant,
+  field2: list/List Quant,
   field3: Json,
 
 }
@@ -297,7 +301,7 @@ read-usage-header row = if not (nominal-entry-valid row) then Err "invalid defin
     (other, other-kind, Err error) -> Err error
     other -> Err "invalid defining ownership contract"
 
-decode-usage-fields: UsageHeader -> Result String (List (String, List UType))
+decode-usage-fields: UsageHeader -> Result String (list/List (String, list/List UType))
 decode-usage-fields (UsageHeader owner symbol params rows) = decoded-constructors owner params rows
 
 usage-type-nominals-known: (String -> Option Kind) -> UType -> Bool
@@ -312,13 +316,13 @@ usage-type-nominals-known kinds ty = case ty of
   UEnd -> True
   other -> False
 
-usage-fields-nominals-known: (String -> Option Kind) -> List UType -> Bool
+usage-fields-nominals-known: (String -> Option Kind) -> list/List UType -> Bool
 usage-fields-nominals-known kinds fields = all (usage-type-nominals-known kinds) fields
 
-usage-constructors-nominals-known: (String -> Option Kind) -> List (String, List UType) -> Bool
+usage-constructors-nominals-known: (String -> Option Kind) -> list/List (String, list/List UType) -> Bool
 usage-constructors-nominals-known kinds rows = all (\pair -> case pair of (name, fields) -> usage-fields-nominals-known kinds fields) rows
 
-admit-usage-header: (seq: ResultSequencing String) => UsageHeader -> (Unit -> Result String (List (String, List UType))) -> (String -> Option Kind) -> Result String UsageShape
+admit-usage-header: (seq: ResultSequencing String) => UsageHeader -> (Unit -> Result String (list/List (String, list/List UType))) -> (String -> Option Kind) -> Result String UsageShape
 admit-usage-header (UsageHeader owner symbol params rows) fields kinds =
   if not (declared-owner-kind symbol (kind-arrow params) kinds) then Err "ownership owner kind disagrees with its defining header"
   else do
@@ -332,11 +336,11 @@ declared-owner-kind owner expected find = case find owner of
   Some actual -> kind-equal actual expected
 
 -- | Build a nominal's full kind from its declared parameter sequence.
-kind-arrow: List Quant -> Kind
+kind-arrow: list/List Quant -> Kind
 kind-arrow params = foldr (\first acc -> KFun ((first: Quant).kind) acc) KType params
 
 -- | Bind actual type arguments only when every declared role and arity agrees.
-actual-pairs: List Quant -> List UType -> Option (List (Nat, UType))
+actual-pairs: list/List Quant -> list/List UType -> Option (list/List (Nat, UType))
 actual-pairs params actuals = case (params, actuals) of
   ([], []) -> Some []
   (first : rest, value : more) -> if kind-equal (first.kind) (type-kind value) then
@@ -344,7 +348,7 @@ actual-pairs params actuals = case (params, actuals) of
   other -> None
 
 -- | Instantiate checked private fields solely for structural task-property and provenance walks.
-usage-fields-for: UsageShape -> List UType -> Option (List UType)
+usage-fields-for: UsageShape -> list/List UType -> Option (list/List UType)
 usage-fields-for shape actuals = case shape of
   UsageShape owner params fields ->
     if is-meta-usage-owner owner then None
@@ -353,8 +357,8 @@ usage-fields-for shape actuals = case shape of
       None -> None)
 
 -- | Preserve every field while substituting definition-site binders with checked actual arguments.
-instantiate-fields: List (Nat, UType) -> List UType -> List UType
-instantiate-fields pairs fields = map (substitute-bound pairs) fields
+instantiate-fields: list/List (Nat, UType) -> list/List UType -> list/List UType
+instantiate-fields pairs fields = list/map (substitute-bound pairs) fields
 
 -- | Recheck field scope and owner roles whenever a later Core typing context is closed.
 usage-shape-closed: KindIndex -> UsageShape -> Bool
@@ -373,7 +377,7 @@ usage-shape-closed kinds shape = case shape of
       None -> False)
 
 -- | Validate every field as a scheme under the complete definition-site Type and Region scope.
-closed-fields: KindIndex -> List Quant -> List UType -> Bool
+closed-fields: KindIndex -> list/List Quant -> list/List UType -> Bool
 closed-fields kinds params fields = all (\first -> scheme-well-formed-in kinds empty-type-scope (MkScheme params first)) fields
 
 -- | Compare decoded duplicate proofs semantically, after the loader checks their defining bytes.
@@ -386,41 +390,41 @@ instance Eq_UsageShape: Eq UsageShape
   (/=) a b = not (usage-equal a b)
 
 -- | Preserve every defining parameter role and implicitness when merging proof occurrences.
-same-parameters: List Quant -> List Quant -> Bool
+same-parameters: list/List Quant -> list/List Quant -> Bool
 same-parameters first second =
-  list-length first == list-length second
+  length-nat first == length-nat second
     && all (\pair -> case pair of (a, b) -> (a: Quant).id == (b: Quant).id && kind-equal (a.kind) (b.kind) && a.only == b.only) (zip first second)
 
 -- | Preserve complete constructor alternatives internally without creating source bindings or runtime tags.
-all-fields: List (String, List UType) -> List UType
+all-fields: list/List (String, list/List UType) -> list/List UType
 all-fields rows = concat-map (\pair -> case pair of (name, fields) -> fields) rows
 
 -- | Compare every defining alternative, including private zero-field constructors.
-same-constructors: List (String, List UType) -> List (String, List UType) -> Bool
+same-constructors: list/List (String, list/List UType) -> list/List (String, list/List UType) -> Bool
 same-constructors first second =
-  list-length first == list-length second
+  length-nat first == length-nat second
     && all (\pair -> case pair of ((a, fields), (b, more)) -> a == b && same-fields fields more) (zip first second)
 
 data UsageConstructor = {
   field0: String,
-  field1: List Quant,
-  field2: List UType,
+  field1: list/List Quant,
+  field2: list/List UType,
 
 }
-usage-constructor-claims: UsageShape -> List (String, UsageConstructor)
+usage-constructor-claims: UsageShape -> list/List (String, UsageConstructor)
 usage-constructor-claims (UsageShape owner params constructors) =
   usage-constructor-claims-go owner params constructors
-usage-constructor-claims-go: String -> List Quant -> List (String, List UType) -> List (String, UsageConstructor)
+usage-constructor-claims-go: String -> list/List Quant -> list/List (String, list/List UType) -> list/List (String, UsageConstructor)
 usage-constructor-claims-go owner params constructors =
   if is-meta-usage-owner owner then []
   else filter-map (\pair -> case pair of
     (name, fields) -> if name == "#share" then None else Some (name, UsageConstructor owner params fields)) constructors
 
-all-type-quants: List Quant -> Bool
+all-type-quants: list/List Quant -> Bool
 all-type-quants qs = all (\q -> kind-equal ((q: Quant).kind) KType) qs
 
-share-param-bounds: List Quant -> List UType
-share-param-bounds qs = map (\q -> UBound ((q: Quant).id) (q.name) KType) qs
+share-param-bounds: list/List Quant -> list/List UType
+share-param-bounds qs = list/map (\q -> UBound ((q: Quant).id) (q.name) KType) qs
 
 export-share-usage-shape: Json -> Option UsageShape
 export-share-usage-shape row = case (field "share" row, field "kind" row, field "identity" row) of
@@ -476,7 +480,7 @@ usage-constructor-agrees (UsageConstructor owner params expected) scheme = case 
       None -> False))
 
 -- | Read ordinary actual constructor fields and verify the final owner with lexical binders preserved.
-actual-constructor-fields: String -> List Quant -> UType -> Option (List UType)
+actual-constructor-fields: String -> list/List Quant -> UType -> Option (list/List UType)
 actual-constructor-fields owner params ty = case ty of
   UFun field rest -> (case actual-constructor-fields owner params rest of Some fields -> Some (field : fields); None -> None)
   UPi id name field (URow UEnd) rest -> (case actual-constructor-fields owner params rest of Some fields -> Some (field : fields); None -> None)
@@ -499,13 +503,13 @@ same-field-pair a b =
       other -> False)
     other -> False)
 
-same-fields: List UType -> List UType -> Bool
+same-fields: list/List UType -> list/List UType -> Bool
 same-fields first second =
-  list-length first == list-length second && all (\pair -> case pair of (a, b) -> same-field-pair a b) (zip first second)
+  length-nat first == length-nat second && all (\pair -> case pair of (a, b) -> same-field-pair a b) (zip first second)
 
 -- | Align constructor binders from their actual regular result, retaining roles and lexical identities.
-constructor-pairs: List Quant -> List Quant -> UType -> Option (List (Nat, UType))
-constructor-pairs actual declared body = if list-length actual /= list-length declared then None else
+constructor-pairs: list/List Quant -> list/List Quant -> UType -> Option (list/List (Nat, UType))
+constructor-pairs actual declared body = if length-nat actual /= length-nat declared then None else
   (case result-actuals (constructor-result-type body) [] of
     Some arguments -> result-binding-pairs declared arguments actual []
     None -> None)
@@ -518,18 +522,18 @@ constructor-result-type ty = case ty of
   other -> ty
 
 -- | Preserve the checked nominal result's exact application order before assigning any binder names.
-result-actuals: UType -> List UType -> Option (List UType)
+result-actuals: UType -> list/List UType -> Option (list/List UType)
 result-actuals ty arguments = case ty of
   UApp first last -> result-actuals first (last : arguments)
   UCon name kind -> Some arguments
   other -> None
 
 -- | Find a quantified binder by its actual identity rather than its source spelling or position.
-quantified-id: Nat -> List Quant -> Option Quant
+quantified-id: Nat -> list/List Quant -> Option Quant
 quantified-id id rows = find (\first -> id == (first: Quant).id) rows
 
 -- | Check binder uniqueness, complete coverage and every declared role before substituting field types.
-result-binding-pairs: List Quant -> List UType -> List Quant -> List Nat -> Option (List (Nat, UType))
+result-binding-pairs: list/List Quant -> list/List UType -> list/List Quant -> list/List Nat -> Option (list/List (Nat, UType))
 result-binding-pairs declared arguments actual seen = case (declared, arguments) of
   ([], []) -> Some []
   (wanted : more, (UBound id name role) : rest) -> if elem id seen then None else
@@ -544,19 +548,19 @@ result-binding-pairs declared arguments actual seen = case (declared, arguments)
 
 -- | Refuse duplicated constructor-result binders even when their printed names or kinds happen to agree.
 -- | Resolve a checked parameter by binder identity, retaining the exporter's canonical source spelling.
-bound-name: Nat -> Kind -> List Quant -> List (String, String, Bool) -> Option String
+bound-name: Nat -> Kind -> list/List Quant -> list/List (String, String, Bool) -> Option String
 bound-name id role params names = case (params, names) of
   (first : rest, (name, kind, automatic) : more) -> if id == first.id then
     (if kind-equal role (first.kind) then Some name else None) else bound-name id role rest more
   other -> None
 
-unwrap-usage-spine: UType -> List UType -> (UType, List UType)
+unwrap-usage-spine: UType -> list/List UType -> (UType, list/List UType)
 unwrap-usage-spine ty args = case ty of
   UApp first last -> unwrap-usage-spine first (last : args)
   other -> (ty, args)
 
 #[diverges]
-checked-nominal-args: Bool -> List Quant -> List (String, String, Bool) -> List UType -> Option (List (String, Kind))
+checked-nominal-args: Bool -> list/List Quant -> list/List (String, String, Bool) -> list/List UType -> Option (list/List (String, Kind))
 checked-nominal-args allow-nominals params names args = case args of
   [] -> Some []
   first : rest -> case first of
@@ -567,15 +571,15 @@ checked-nominal-args allow-nominals params names args = case args of
       (Some text, Some more) -> Some ((text, KType) : more)
       other -> None)
 
-checked-arg-kinds: List (String, Kind) -> List Kind
-checked-arg-kinds items = map (\pair -> case pair of (text, k) -> k) items
+checked-arg-kinds: list/List (String, Kind) -> list/List Kind
+checked-arg-kinds items = list/map (\pair -> case pair of (text, k) -> k) items
 
-checked-arg-words: List (String, Kind) -> String
-checked-arg-words items = string-concat-all (map (\pair -> case pair of (text, k) -> string-concat " " text) items)
+checked-arg-words: list/List (String, Kind) -> String
+checked-arg-words items = concat-all (list/map (\pair -> case pair of (text, k) -> string/concat " " text) items)
 
 -- | Print only the same closed first-order carriers accepted by the ownership reader.
 #[diverges]
-checked-field: Bool -> List Quant -> List (String, String, Bool) -> UType -> Option String
+checked-field: Bool -> list/List Quant -> list/List (String, String, Bool) -> UType -> Option String
 checked-field allow-nominals params names ty = case ty of
   UCon name KType -> if scalar name then Some name else if allow-nominals then
     (case export-global name of
@@ -583,21 +587,21 @@ checked-field allow-nominals params names ty = case ty of
       other -> None)
     else None
   UBound id name KType -> bound-name id KType params names
-  UTuple fields -> (case checked-tuple allow-nominals params names fields of Some text -> Some (string-concat-all ["(", text, ")"]); None -> None)
+  UTuple fields -> (case checked-tuple allow-nominals params names fields of Some text -> Some (concat-all ["(", text, ")"]); None -> None)
   UApp first last -> case unwrap-usage-spine ty [] of
     (UCon name kind, [UBound id region KRegion, carrier]) | (name == "Ref" || name == "Mut") && kind-equal kind borrow-constructor-kind ->
       (case (bound-name id KRegion params names, checked-field allow-nominals params names carrier) of
-        (Some rname, Some value) -> Some (string-concat-all ["(", name, " ", rname, " ", value, ")"])
+        (Some rname, Some value) -> Some (concat-all ["(", name, " ", rname, " ", value, ")"])
         other -> None)
     (UCon name kind, [carrier]) | kind-equal kind (KFun KType KType) ->
       (case export-global name of
         Ok public -> (case usage-container public of
           Some container -> (case checked-field allow-nominals params names carrier of
-            Some value -> Some (string-concat-all ["(", public, " ", value, ")"])
+            Some value -> Some (concat-all ["(", public, " ", value, ")"])
             None -> None)
           None -> if allow-nominals && has-dot public then
             (case checked-field allow-nominals params names carrier of
-              Some value -> Some (string-concat-all ["(", public, " ", value, ")"])
+              Some value -> Some (concat-all ["(", public, " ", value, ")"])
               None -> None)
             else None)
         Err text -> None)
@@ -605,7 +609,7 @@ checked-field allow-nominals params names ty = case ty of
       (case export-global name of
         Ok public | has-dot public -> (case checked-nominal-args allow-nominals params names args of
           Some rendered | kind-equal kind (foldr KFun KType (checked-arg-kinds rendered)) ->
-            Some (string-concat-all ["(", public, checked-arg-words rendered, ")"])
+            Some (concat-all ["(", public, checked-arg-words rendered, ")"])
           other -> None)
         other -> None)
     other -> None
@@ -613,36 +617,36 @@ checked-field allow-nominals params names ty = case ty of
 
 -- | Preserve every tuple component; callbacks, hidden indices and unsupported fields yield no proof.
 #[diverges]
-checked-tuple: Bool -> List Quant -> List (String, String, Bool) -> UType -> Option String
+checked-tuple: Bool -> list/List Quant -> list/List (String, String, Bool) -> UType -> Option String
 checked-tuple allow-nominals params names fields = case fields of
   UEnd -> Some ""
   UArg first rest -> (case (checked-field allow-nominals params names first, checked-tuple allow-nominals params names rest) of
-    (Some value, Some more) -> Some (string-concat-all [value, (case rest of UEnd -> ""; other -> ", "), more])
+    (Some value, Some more) -> Some (concat-all [value, (case rest of UEnd -> ""; other -> ", "), more])
     other -> None)
   other -> None
 
 -- | Require the exact result owner and definition-site argument identities after binder substitution.
-checked-result: String -> List Quant -> UType -> Bool
+checked-result: String -> list/List Quant -> UType -> Bool
 checked-result owner params ty = case params of
   [] -> (case ty of UCon name kind -> owner == name && kind-equal kind KType; other -> False)
   other -> checked-result-spine owner params ty []
 
 -- | Compare a nominal result's complete application spine without accepting indices or existentials.
-checked-result-spine: String -> List Quant -> UType -> List UType -> Bool
+checked-result-spine: String -> list/List Quant -> UType -> list/List UType -> Bool
 checked-result-spine owner params ty arguments = case ty of
   UApp first last -> checked-result-spine owner params first (last : arguments)
   UCon name kind -> owner == name && kind-equal kind (kind-arrow params) && checked-result-arguments params arguments
   other -> False
 
 -- | Preserve parameter order and nominal roles in constructor result witnesses.
-checked-result-arguments: List Quant -> List UType -> Bool
+checked-result-arguments: list/List Quant -> list/List UType -> Bool
 checked-result-arguments params arguments = case (params, arguments) of
   ([], []) -> True
   (first : rest, (UBound id name kind) : more) -> id == first.id && kind-equal kind (first.kind) && checked-result-arguments rest more
   other -> False
 
 -- | Export all ordinary fields and refuse constrained, erased, dependent or effectful constructor arrows.
-checked-fields: Bool -> String -> List Quant -> List (String, String, Bool) -> UType -> Option Json
+checked-fields: Bool -> String -> list/List Quant -> list/List (String, String, Bool) -> UType -> Option Json
 checked-fields allow-nominals owner params names ty = case ty of
   UFun first rest -> (case (checked-field allow-nominals params names first, checked-fields allow-nominals owner params names rest) of
     (Some field, Some more) -> Some (JArr (JStr field) more)
@@ -653,15 +657,15 @@ checked-fields allow-nominals owner params names ty = case ty of
   other -> if checked-result owner params ty then Some JArrEnd else None
 
 -- | Print the actual complete nominal result using the same defining parameter names as its header.
-result-text: String -> List (String, String, Bool) -> String
-result-text owner params = case params of [] -> owner; other -> string-concat-all ["(", owner, result-words params, ")"]
+result-text: String -> list/List (String, String, Bool) -> String
+result-text owner params = case params of [] -> owner; other -> concat-all ["(", owner, result-words params, ")"]
 
 -- | Preserve every defining parameter in a result witness without materializing a value argument.
-result-words: List (String, String, Bool) -> String
-result-words params = string-concat-all (map (\triple -> case triple of (name, kind, automatic) -> string-concat " " name) params)
+result-words: list/List (String, String, Bool) -> String
+result-words params = concat-all (list/map (\triple -> case triple of (name, kind, automatic) -> string/concat " " name) params)
 
 -- | Emit one usage-only row per actual constructor; one unsupported constructor suppresses the entire proof.
-checked-constructors: Bool -> String -> String -> List Quant -> List (String, String, Bool) -> List CoreConstructor -> Option Json
+checked-constructors: Bool -> String -> String -> list/List Quant -> list/List (String, String, Bool) -> list/List CoreConstructor -> Option Json
 checked-constructors allow-nominals owner identity params names constructors = case constructors of
   [] -> Some JArrEnd
   first : rest -> let scheme = first.constructor-scheme in
@@ -688,13 +692,13 @@ usage-fields-json-with-nominals: CoreData -> Option Json
 usage-fields-json-with-nominals declaration = usage-fields-json-mode True declaration
 
 -- | Keep the first proof tier restricted to explicitly representable Type and Region parameters.
-valid-roles: List (String, String, Bool) -> Bool
+valid-roles: list/List (String, String, Bool) -> Bool
 valid-roles params = all (\triple -> case triple of (name, role, automatic) -> role == "Type" || role == "Region") params
 
 usage-sep-char: Char -> Bool
-usage-sep-char c = let code = char-code c in code == 32 || code == 40 || code == 41 || code == 44
+usage-sep-char c = let code = code c in code == 32 || code == 40 || code == 41 || code == 44
 
-usage-field-tokens: List Char -> List Char -> List String -> List String
+usage-field-tokens: list/List Char -> list/List Char -> list/List String -> list/List String
 usage-field-tokens chars cur acc = case chars of
   [] -> (case cur of
     [] -> acc
@@ -705,12 +709,12 @@ usage-field-tokens chars cur acc = case chars of
       other -> let tok = pack (reverse cur) in usage-field-tokens rest [] (if has-dot tok then tok : acc else acc))
     else usage-field-tokens rest (c : cur) acc
 
-usage-fields-refs: Json -> List String -> List String
+usage-fields-refs: Json -> list/List String -> list/List String
 usage-fields-refs rows acc = case rows of
   JArr (JStr spelling) rest -> usage-fields-refs rest (usage-field-tokens (unpack spelling) [] acc)
   other -> acc
 
-usage-json-references: Json -> List String
+usage-json-references: Json -> list/List String
 usage-json-references rows = case rows of
   JArr row rest -> usage-fields-refs (field "fields" row) (usage-json-references rest)
   other -> []

@@ -2,84 +2,88 @@
 -- terminal logger with badges, prefixes, timestamps, key-value fields, and
 -- ANSI / plain-text / JSON formatters.
 
+import terminal-ui/style as style
+import text/builder as builder
+import data/bytes as bytes
+import data/string as string
 import algebra/arithmetic
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/char
 import data/list
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (Builder, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
-import text/builder
+import text/builder (Builder, add-string, run)
 import text/show
 import terminal-ui/ansi
-import terminal-ui/color
-import terminal-ui/style
-import terminal-ui/term
+import terminal-ui/color (Profile, TrueColor, ansi256, hex-or, theme-dark-bg)
+import terminal-ui/style (Style, fg, bg, bold, apply-inline-with)
+import terminal-ui/term (write-str)
 
-export LogLevel, LogDebug, LogInfo, LogWarn, LogError, LogFatal, log-level-rank, log-level-name
-export LogFormat, LogFormatText, LogFormatJson
+export Level, Debug, Info, Warn, Error, Fatal, level-rank, level-name
+export Format, Text, Json
 export Logger (..), logger-new, logger-level, logger-prefix, logger-format
 export logger-profile, logger-timestamp, logger-with-fields
-export log-format, log-write, log-debug, log-info, log-warn, log-error
+export format, write, debug, info, warn, error
 
-data LogLevel
-  | LogDebug: LogLevel
-  | LogInfo: LogLevel
-  | LogWarn: LogLevel
-  | LogError: LogLevel
-  | LogFatal: LogLevel
+data Level
+  | Debug: Level
+  | Info: Level
+  | Warn: Level
+  | Error: Level
+  | Fatal: Level
 
-log-level-rank: LogLevel -> Nat
-log-level-rank lvl = case lvl of
-  LogDebug -> 0
-  LogInfo -> 1
-  LogWarn -> 2
-  LogError -> 3
-  LogFatal -> 4
+level-rank: Level -> Nat
+level-rank lvl = case lvl of
+  Debug -> 0
+  Info -> 1
+  Warn -> 2
+  Error -> 3
+  Fatal -> 4
 
-log-level-name: LogLevel -> String
-log-level-name lvl = case lvl of
-  LogDebug -> "DEBU"
-  LogInfo -> "INFO"
-  LogWarn -> "WARN"
-  LogError -> "ERRO"
-  LogFatal -> "FATA"
+level-name: Level -> String
+level-name lvl = case lvl of
+  Debug -> "DEBU"
+  Info -> "INFO"
+  Warn -> "WARN"
+  Error -> "ERRO"
+  Fatal -> "FATA"
 
-log-level-json-name: LogLevel -> String
+log-level-json-name: Level -> String
 log-level-json-name lvl = case lvl of
-  LogDebug -> "debug"
-  LogInfo -> "info"
-  LogWarn -> "warn"
-  LogError -> "error"
-  LogFatal -> "fatal"
+  Debug -> "debug"
+  Info -> "info"
+  Warn -> "warn"
+  Error -> "error"
+  Fatal -> "fatal"
 
-data LogFormat
-  | LogFormatText: LogFormat
-  | LogFormatJson: LogFormat
+data Format
+  | Text: Format
+  | Json: Format
 
 data Logger = {
-  lg-level: LogLevel,
+  lg-level: Level,
   lg-prefix: String,
-  lg-format: LogFormat,
-  lg-profile: ColorProfile,
+  lg-format: Format,
+  lg-profile: Profile,
   lg-timestamp: Option String,
   lg-fields: List (String, String),
 
 }
 logger-new: Logger
 logger-new = Logger
-  { lg-level = LogInfo
+  { lg-level = Info
   , lg-prefix = ""
-  , lg-format = LogFormatText
-  , lg-profile = ProfileTrueColor
+  , lg-format = Text
+  , lg-profile = TrueColor
   , lg-timestamp = None
   , lg-fields = Nil
   }
 
-logger-level: LogLevel -> Logger -> Logger
+logger-level: Level -> Logger -> Logger
 logger-level lvl lg = Logger
   { lg-level = lvl, lg-prefix = lg.lg-prefix, lg-format = lg.lg-format
   , lg-profile = lg.lg-profile, lg-timestamp = lg.lg-timestamp, lg-fields = lg.lg-fields
@@ -91,13 +95,13 @@ logger-prefix p lg = Logger
   , lg-profile = lg.lg-profile, lg-timestamp = lg.lg-timestamp, lg-fields = lg.lg-fields
   }
 
-logger-format: LogFormat -> Logger -> Logger
+logger-format: Format -> Logger -> Logger
 logger-format fmt lg = Logger
   { lg-level = lg.lg-level, lg-prefix = lg.lg-prefix, lg-format = fmt
   , lg-profile = lg.lg-profile, lg-timestamp = lg.lg-timestamp, lg-fields = lg.lg-fields
   }
 
-logger-profile: ColorProfile -> Logger -> Logger
+logger-profile: Profile -> Logger -> Logger
 logger-profile prof lg = Logger
   { lg-level = lg.lg-level, lg-prefix = lg.lg-prefix, lg-format = lg.lg-format
   , lg-profile = prof, lg-timestamp = lg.lg-timestamp, lg-fields = lg.lg-fields
@@ -119,18 +123,18 @@ logger-with-fields kvs lg = Logger
   , lg-fields = append-kvs lg.lg-fields kvs
   }
 
-level-style: LogLevel -> Style
+level-style: Level -> Style
 level-style lvl = case lvl of
-  LogDebug -> style-new |> style-bold True |> style-fg (color-hex-or "#BD93F9")
-  LogInfo -> style-new |> style-bold True |> style-fg (color-hex-or "#8BE9FD")
-  LogWarn -> style-new |> style-bold True |> style-fg (color-hex-or "#FFB86C")
-  LogError -> style-new |> style-bold True |> style-fg (color-hex-or "#FF5555")
-  LogFatal -> style-new |> style-bold True |> style-fg (color-hex-or "#FAFAFA") |> style-bg (color-hex-or "#FF5555")
+  Debug -> style/new |> bold True |> fg (hex-or "#BD93F9")
+  Info -> style/new |> bold True |> fg (hex-or "#8BE9FD")
+  Warn -> style/new |> bold True |> fg (hex-or "#FFB86C")
+  Error -> style/new |> bold True |> fg (hex-or "#FF5555")
+  Fatal -> style/new |> bold True |> fg (hex-or "#FAFAFA") |> bg (hex-or "#FF5555")
 
 escape-json-str: String -> String
 escape-json-str s =
-  let bs = string-to-bytes s in
-  builder-run (esc-loop bs 0 (bytes-len bs) builder-new)
+  let bs = to-bytes s in
+  run (esc-loop bs 0 (bytes/len bs) builder/new)
 
 esc-loop: Bytes -> Nat -> Nat -> Builder -> Builder
 esc-loop bs i len acc =
@@ -140,75 +144,75 @@ esc-loop bs i len acc =
     Some (c, w) ->
       let step = if w == 0 then 1 else w in
       let piece =
-            if eq-char c '"' then "\\\""
-            else if eq-char c '\\' then "\\\\"
-            else if char-code c == 10 then "\\n"
-            else if char-code c == 9 then "\\t"
+            if eq c '"' then "\\\""
+            else if eq c '\\' then "\\\\"
+            else if code c == 10 then "\\n"
+            else if code c == 9 then "\\t"
             else char-string c
-      in esc-loop bs (i + step) len (builder-add-string piece acc)
+      in esc-loop bs (i + step) len (add-string piece acc)
 
 json-kv: String -> String -> String
-json-kv k v = string-concat-all ["\"", escape-json-str k, "\":\"", escape-json-str v, "\""]
+json-kv k v = concat-all ["\"", escape-json-str k, "\":\"", escape-json-str v, "\""]
 
-format-text-fields: ColorProfile -> List (String, String) -> String
+format-text-fields: Profile -> List (String, String) -> String
 format-text-fields prof kvs = case kvs of
   Nil -> ""
   _ ->
-    let key-st = style-new |> style-fg (color-ansi256 244) in
-    let eq-st = style-new |> style-fg (color-ansi256 240) in
+    let key-st = style/new |> fg (ansi256 244) in
+    let eq-st = style/new |> fg (ansi256 240) in
     let parts = map (\kv -> case kv of
-          (k, v) -> string-concat-all
-            [ style-apply-inline-with prof theme-dark-bg key-st k
-            , style-apply-inline-with prof theme-dark-bg eq-st "="
+          (k, v) -> concat-all
+            [ apply-inline-with prof theme-dark-bg key-st k
+            , apply-inline-with prof theme-dark-bg eq-st "="
             , v
             ]) kvs
-    in string-concat " " (string-join parts " ")
+    in string/concat " " (join parts " ")
 
 -- | Format a structured log entry (`None` when filtered below `lg-level`).
-log-format: Logger -> LogLevel -> String -> List (String, String) -> Option String
-log-format lg lvl msg fields =
-  if log-level-rank lvl < log-level-rank lg.lg-level then None
+format: Logger -> Level -> String -> List (String, String) -> Option String
+format lg lvl msg fields =
+  if level-rank lvl < level-rank lg.lg-level then None
   else
     let all-fields = append-kvs lg.lg-fields fields in
     case lg.lg-format of
-      LogFormatJson ->
+      Json ->
         let ts-part = case lg.lg-timestamp of Some ts -> [json-kv "time" ts]; None -> Nil in
-        let pref-part = if string-byte-length lg.lg-prefix > 0 then [json-kv "prefix" lg.lg-prefix] else Nil in
+        let pref-part = if byte-length lg.lg-prefix > 0 then [json-kv "prefix" lg.lg-prefix] else Nil in
         let core = [json-kv "level" (log-level-json-name lvl), json-kv "msg" msg] in
         let extra = map (\kv -> case kv of (k, v) -> json-kv k v) all-fields in
         let parts = append-s ts-part (append-s pref-part (append-s core extra)) in
-        Some (string-concat-all ["{", string-join parts ",", "}"])
-      LogFormatText ->
+        Some (concat-all ["{", join parts ",", "}"])
+      Text ->
         let prof = lg.lg-profile in
         let ts-s = case lg.lg-timestamp of
-              Some ts -> string-concat (style-apply-inline-with prof theme-dark-bg (style-new |> style-fg (color-ansi256 242)) ts) " "
+              Some ts -> string/concat (apply-inline-with prof theme-dark-bg (style/new |> fg (ansi256 242)) ts) " "
               None -> ""
         in
-        let badge = style-apply-inline-with prof theme-dark-bg (level-style lvl) (log-level-name lvl) in
+        let badge = apply-inline-with prof theme-dark-bg (level-style lvl) (level-name lvl) in
         let pref-s =
-              if string-byte-length lg.lg-prefix > 0 then
-                string-concat-all [" ", style-apply-inline-with prof theme-dark-bg (style-new |> style-bold True) lg.lg-prefix, ":"]
+              if byte-length lg.lg-prefix > 0 then
+                concat-all [" ", apply-inline-with prof theme-dark-bg (style/new |> bold True) lg.lg-prefix, ":"]
               else ""
         in
         let kv-s = format-text-fields prof all-fields in
-        Some (string-concat-all [ts-s, badge, pref-s, " ", msg, kv-s])
+        Some (concat-all [ts-s, badge, pref-s, " ", msg, kv-s])
 
 append-s: List String -> List String -> List String
 append-s a b = case a of Nil -> b; Cons x xs -> Cons x (append-s xs b)
 
-log-write: Logger -> LogLevel -> String -> List (String, String) -> [IO] Unit
-log-write lg lvl msg fields = case log-format lg lvl msg fields of
+write: Logger -> Level -> String -> List (String, String) -> [IO] Unit
+write lg lvl msg fields = case format lg lvl msg fields of
   None -> ()
-  Some line -> term-write-str (string-concat line "\n")
+  Some line -> write-str (string/concat line "\n")
 
-log-debug: Logger -> String -> List (String, String) -> [IO] Unit
-log-debug lg msg fields = log-write lg LogDebug msg fields
+debug: Logger -> String -> List (String, String) -> [IO] Unit
+debug lg msg fields = write lg Debug msg fields
 
-log-info: Logger -> String -> List (String, String) -> [IO] Unit
-log-info lg msg fields = log-write lg LogInfo msg fields
+info: Logger -> String -> List (String, String) -> [IO] Unit
+info lg msg fields = write lg Info msg fields
 
-log-warn: Logger -> String -> List (String, String) -> [IO] Unit
-log-warn lg msg fields = log-write lg LogWarn msg fields
+warn: Logger -> String -> List (String, String) -> [IO] Unit
+warn lg msg fields = write lg Warn msg fields
 
-log-error: Logger -> String -> List (String, String) -> [IO] Unit
-log-error lg msg fields = log-write lg LogError msg fields
+error: Logger -> String -> List (String, String) -> [IO] Unit
+error lg msg fields = write lg Error msg fields

@@ -71,10 +71,12 @@ Below, `spin` notices cancellation at `poll-cancel`, writes 'C' (byte 67), and r
 
 <!-- cinch:run stdout="C" exit=0 -->
 ```cinch
+import data/bytes as bytes
+
 fill: InRange 0 255 Nat -> Bytes
 fill v =
-  let b = bytes-new 1
-      _ = bytes-set b 0 v
+  let b = bytes/new 1
+      _ = bytes/set b 0 v
   in b
 
 put-byte: InRange 0 255 Nat -> [IO r] Unit
@@ -181,7 +183,7 @@ An executable entry module defines `main` with either a pure or effectful signat
 
 The process exit code is the low 8 bits of the returned `Int` (so 300 becomes 44, and -1 becomes 255).
 
-Command-line arguments after the entry file under `cinch run` reach `process-args` in `effect/process` (pass `--` before arguments starting with a dash; see [Chapter 01](01-using-the-compiler.md#entry-points-and-exit-statuses)).
+Command-line arguments after the entry file under `cinch run` reach `process/args` in `effect/process` (pass `--` before arguments starting with a dash; see [Chapter 01](01-using-the-compiler.md#entry-points-and-exit-statuses)).
 
 Four exit statuses are reserved for runtime faults rather than application return values:
 
@@ -225,7 +227,7 @@ Four compiler-installed builtins provide minimal runtime I/O:
 
 | Builtin | Type | Behavior |
 | --- | --- | --- |
-| `ioWrite` | `Bytes -> [IO r] Unit` | Writes bytes to stdout and flushes (convert strings via `string-to-bytes`). |
+| `ioWrite` | `Bytes -> [IO r] Unit` | Writes bytes to stdout and flushes (convert strings via `string/to-bytes`). |
 | `ioRead` | `Nat -> [IO r] Option Bytes` | Reads up to `n` bytes from stdin; returns `None` at EOF. |
 | `ioSleep` / `sleep-or-cancel` | `Nat -> [IO r, Cancel r] Unit` | Sleeps for `n` milliseconds; wakes early on cancellation. |
 | `poll-cancel` | `[Cancel r] Bool` | Returns `True` if cancellation has been requested for the current task. |
@@ -266,7 +268,7 @@ main = do
 | `tvar-new`, `tvar-read`, `tvar-write` | `a -> STM (TVar a)`, `TVar a -> STM a`, `TVar a -> a -> STM Unit` | Create, read, and write a `TVar` inside a transaction. |
 | `tvar-modify`, `tvar-swap`, `tvar-state` | `TVar a -> (a -> a) -> STM Unit`, `TVar a -> a -> STM a`, `TVar a -> (a -> (b, a)) -> STM b` | Atomic read-modify-write helpers. |
 | `tvar-new-io`, `tvar-read-io` | `a -> [STM] TVar a`, `TVar a -> [STM] a` | Single-operation creation and read outside `atomically`. |
-| `stm-pure`, `stm-bind`, `stm-map`, `stm-then` | `a -> STM a`, `STM a -> (a -> STM b) -> STM b`, ... | Explicit monadic combinators (also available via `Functor`, `Applicative`, `Monad`, and `Alternative`). |
+| `stm-pure`, `stm-bind`, `stm/map`, `stm-then` | `a -> STM a`, `STM a -> (a -> STM b) -> STM b`, ... | Explicit monadic combinators (also available via `Functor`, `Applicative`, `Monad`, and `Alternative`). |
 
 In the `Alternative` instance, `retry` acts as empty and `or-else` as choice; when importing both option and STM modules, write `import data/option hiding (or-else)`.
 
@@ -280,12 +282,12 @@ import data/machine
 
 produce: TMVar Nat -> I64 -> Nat -> [STM] Nat
 produce slot n x = if n == 0 then 0 else do
-  atomically (tmvar-put slot x)
+  atomically (tmvar/put slot x)
   produce slot (wrapping-sub-i64 n 1) (x + 1)
 
 consume: TMVar Nat -> I64 -> Nat -> [STM] Nat
 consume slot n acc = if n == 0 then acc else
-  let x = atomically (tmvar-take slot)
+  let x = atomically (tmvar/take slot)
   in consume slot (wrapping-sub-i64 n 1) (acc + x)
 
 work: TMVar Nat -> [Async r, Cancel r, STM] Result LoadError (Nat, Nat)
@@ -296,7 +298,7 @@ work slot = withScope (\s -> do
 
 main: [Async r, Cancel r, STM] Int
 main = do
-  slot <- tmvar-new-empty-io ()
+  slot <- tmvar/new-empty-io ()
   case work slot of
     Ok (total, _) -> if total == 500500 then 0 else 1
     Err _ -> 2
@@ -306,7 +308,7 @@ Standard transactional data structures ship as library modules over `TVar`:
 
 | Module | Data structure |
 | --- | --- |
-| `effect/stm/tmvar` | Empty-or-full synchronized cell (`tmvar-take` blocks when empty, `tmvar-put` when full). |
+| `effect/stm/tmvar` | Empty-or-full synchronized cell (`tmvar/take` blocks when empty, `tmvar/put` when full). |
 | `effect/stm/tqueue` | Unbounded transactional FIFO queue. |
 | `effect/stm/tbqueue` | Bounded transactional FIFO queue (writes block at capacity). |
 | `effect/stm/tsem` | Counting transactional semaphore. |
@@ -327,11 +329,12 @@ STM uses versioned write locks with a global version clock (TL2) integrated with
 
 <!-- cinch:reject contains="effect rows do not match" -->
 ```cinch
+import data/bytes as bytes
 import effect/stm
 
 loud: TVar Nat -> [IO r] STM Nat
 loud t = stm-bind (tvar-read t) (\n -> do
-  ioWrite (bytes-new 1)
+  ioWrite (bytes/new 1)
   stm-pure n)
 
 main: Int
@@ -342,12 +345,13 @@ main = 0
 
 <!-- cinch:reject contains="multiplicity %1" -->
 ```cinch
+import data/bytes as bytes
 import effect/stm
 
 bad: TVar Nat -> Bytes %1 -> STM Nat
 bad t b = do (Stm)
   a <- tvar-read t
-  pure (a + bytes-len b)
+  pure (a + bytes/len b)
 
 main: Int
 main = 0
@@ -357,10 +361,11 @@ main = 0
 
 <!-- cinch:reject contains="shareable evidence" -->
 ```cinch
+import data/bytes as bytes
 import effect/stm
 
 size: TVar Bytes -> [STM] Nat
-size t = bytes-len (atomically (tvar-read t))
+size t = bytes/len (atomically (tvar-read t))
 
 work: TVar Bytes -> [Async r, Cancel r, STM] Result LoadError (Nat, Nat)
 work t = withScope (\s -> do
@@ -374,14 +379,14 @@ main = 0
 
 # Fair `MVar` and temporal handoff guarantees
 
-When concurrent tasks need starvation-free synchronization, use `effect/concurrent/mvar` rather than optimistic `effect/stm`. An `MVar a` is a single-slot cell backed by a strict-FIFO ticketed mutex and FIFO waiter queues. Nonblocking calls (such as `mvar-try-take`) never steal a slot reserved for a queued waiter, and cancellable variants preserve committed handoffs.
+When concurrent tasks need starvation-free synchronization, use `effect/concurrent/mvar` rather than optimistic `effect/stm`. An `MVar a` is a single-slot cell backed by a strict-FIFO ticketed mutex and FIFO waiter queues. Nonblocking calls (such as `mvar/try-take`) never steal a slot reserved for a queued waiter, and cancellable variants preserve committed handoffs.
 
 | Operation | Effect row | Behavior |
 | --- | --- | --- |
-| `mvar-new`, `mvar-new-empty` | `[MVar]` | Allocate a full or empty `MVar a`. |
-| `mvar-take`, `mvar-put`, `mvar-read`, `mvar-swap` | `[MVar]` | Blocking FIFO-served take, put, non-destructive read, and atomic swap. |
-| `mvar-try-take`, `mvar-try-put`, `mvar-try-read`, `mvar-is-empty` | `[MVar]` | Nonblocking immediate operations; never jump ahead of queued waiters. |
-| `mvar-take-or-cancel`, `mvar-put-or-cancel`, `mvar-read-or-cancel`, `mvar-swap-or-cancel` | `[MVar, Cancel r]` | Cancellable blocking operations; unregister cleanly if cancelled before commit. |
+| `mvar/new`, `mvar/new-empty` | `[MVar]` | Allocate a full or empty `MVar a`. |
+| `mvar/take`, `mvar/put`, `mvar/read`, `mvar/swap` | `[MVar]` | Blocking FIFO-served take, put, non-destructive read, and atomic swap. |
+| `mvar/try-take`, `mvar/try-put`, `mvar/try-read`, `mvar/is-empty` | `[MVar]` | Nonblocking immediate operations; never jump ahead of queued waiters. |
+| `mvar/take-or-cancel`, `mvar/put-or-cancel`, `mvar/read-or-cancel`, `mvar/swap-or-cancel` | `[MVar, Cancel r]` | Cancellable blocking operations; unregister cleanly if cancelled before commit. |
 
 Because `MVar` guarantees FIFO handoff fairness at runtime, a `#[liveness(fair_handoff)]` specification on a `machine` over `MVar` discharges automatically without an unverified assumption:
 
@@ -391,8 +396,8 @@ import effect/concurrent/mvar
 
 exchange: MVar Nat -> Nat -> [MVar] Nat
 exchange slot x = do
-  _ <- mvar-put slot x
-  mvar-take slot
+  _ <- mvar/put slot x
+  mvar/take slot
 
 #[liveness(fair_handoff)]
 machine MvarFair
@@ -429,18 +434,18 @@ See [Chapter 17](17-upgrades-and-temporal-contracts.md#concurrency-fairness-cont
 
 `effect/channel` provides typed bounded MPMC channels (`Channel a`) with split sender and receiver endpoints, atomic multi-channel `select`, and structured `race` combinators:
 
-- **Explicit capacity and FIFO fairness.** `channel-new n` allocates a bounded FIFO buffer (`0` creates a synchronous rendezvous channel). Strict-FIFO `FairMutex` queues discharge `#[liveness(fair_handoff)]` automatically.
-- **Ownership transfer at commit.** `channel-send` and its variants take `a %1` and return `Result (SendError a) Unit`, returning unsent payloads intact on failure (`SendClosed`, full, or cancelled) while committed sends win cancellation races.
-- **Closure draining.** `channel-close` is idempotent: buffered items drain in FIFO order while blocked senders wake with `SendClosed` and blocked receivers wake with `RecvClosed`.
+- **Explicit capacity and FIFO fairness.** `channel/new n` allocates a bounded FIFO buffer (`0` creates a synchronous rendezvous channel). Strict-FIFO `FairMutex` queues discharge `#[liveness(fair_handoff)]` automatically.
+- **Ownership transfer at commit.** `channel/send` and its variants take `a %1` and return `Result (SendError a) Unit`, returning unsent payloads intact on failure (`SendClosed`, full, or cancelled) while committed sends win cancellation races.
+- **Closure draining.** `channel/close` is idempotent: buffered items drain in FIFO order while blocked senders wake with `SendClosed` and blocked receivers wake with `RecvClosed`.
 - **Deadlock-free multi-channel selection.** `select-recv2`, `select-send-recv`, and `select-recv-any` lock channels in canonical address order, poll in rotating fairness order, and return uncommitted send payloads intact.
 - **Structured racing.** `race`, `race-timeout`, and `concurrently-or-cancel` run `%1` computations inside a fresh scope, cancel losing siblings on the first win, and await every sibling's cleanup before returning.
 
 | Operation | Effect row | Behavior |
 | --- | --- | --- |
-| `channel-new`, `channel-pair`, `channel-close`, `channel-len`, `channel-is-closed` | `[Channel]` | Create, split, close, and inspect bounded channels (`channel-capacity` is pure). |
-| `channel-send`, `channel-recv`, `channel-recv-all` | `[Channel]` | Blocking FIFO send and receive. |
-| `channel-try-send`, `channel-try-recv` | `[Channel]` | Nonblocking immediate operations; preserve unsent messages. |
-| `channel-send-or-cancel`, `channel-send-timeout`, `channel-recv-or-cancel`, `channel-recv-timeout` | `[Channel, Cancel r]` | Cancellable / timed channel operations; committed handoffs win races. |
+| `channel/new`, `channel/pair`, `channel/close`, `channel/len`, `channel/is-closed` | `[Channel]` | Create, split, close, and inspect bounded channels (`channel/capacity` is pure). |
+| `channel/send`, `channel/recv`, `channel/recv-all` | `[Channel]` | Blocking FIFO send and receive. |
+| `channel/try-send`, `channel/try-recv` | `[Channel]` | Nonblocking immediate operations; preserve unsent messages. |
+| `channel/send-or-cancel`, `channel/send-timeout`, `channel/recv-or-cancel`, `channel/recv-timeout` | `[Channel, Cancel r]` | Cancellable / timed channel operations; committed handoffs win races. |
 | `select-recv2`, `select-recv3`, `select-send-recv`, `select-send2`, `select-recv-any` | `[Channel]` | Atomic multi-channel select (plus `try-`, `-or-cancel`, and `-timeout` forms). |
 | `race`, `race3`, `race-ok`, `race-ok3`, `race-first`, `race-timeout`, `concurrently-or-cancel` | `[Async r, Cancel r, ..e]` | Structured task racing with cooperative cancellation and cleanup acknowledgment. |
 
@@ -453,17 +458,17 @@ import data/list
 
 main: [Channel] Int
 main = do
-  tx <- channel-new (1: Nat)
-  rx <- channel-new (1: Nat)
-  s1 <- channel-send tx [1, 2]
-  s2 <- channel-send rx (55: Nat)
+  tx <- channel/new (1: Nat)
+  rx <- channel/new (1: Nat)
+  s1 <- channel/send tx [1, 2]
+  s2 <- channel/send rx (55: Nat)
   o1 <- select-send-recv tx [9, 10] rx
-  d1 <- channel-recv tx
+  d1 <- channel/recv tx
   o2 <- select-send-recv tx [3, 4] rx
-  got <- channel-recv tx
+  got <- channel/recv tx
   case (s1, s2, d1, o1, o2, got) of
     (Ok (), Ok (), Ok _, Received returned (Ok 55), SentOk, Ok sent) ->
-      if sum-list 0 returned == 19 && sum-list 0 sent == 7 then 0 else 2
+      if list/sum 0 returned == 19 && list/sum 0 sent == 7 then 0 else 2
     _ -> 1
 ```
 
@@ -474,8 +479,8 @@ main = do
 import effect/channel
 
 relay: Channel Nat -> Channel Nat -> [Channel] Result (SendError Nat) Unit
-relay src dst = case channel-recv src of
-  Ok v -> channel-send dst v
+relay src dst = case channel/recv src of
+  Ok v -> channel/send dst v
   Err _ -> Ok ()
 
 #[liveness(fair_handoff)]

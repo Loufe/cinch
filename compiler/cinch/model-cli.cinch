@@ -7,6 +7,11 @@
 --   cinch model trace <file.cinch> <MachineName> [--state <N> | --deadlock | --where <pred>]
 --   cinch model dot <file.cinch> <MachineName> [-o <out.dot>]
 
+import data/hash-map as hash-map
+import effect/fs as fs
+import data/list as list
+import data/bytes as bytes
+import data/char as char
 import algebra/semigroup
 import cinch/ast (Program, Module, Decl, Expr, ContractClause, ContractFormula,
                   DFun, DMachine, DContract, decl-spine, decls-of, module-decls, module-name-index)
@@ -23,31 +28,32 @@ import cinch/check (check-and-retain)
 import cinch/stage (expand-stages-with-report, explain-expansion-errors)
 import cinch/temporal-mc/types (McActionReport, McContractReport, McRefinesReport, McMachineReport)
 import data/bool
-import data/bytes (bytes-len)
-import data/char (char-code)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length, map, reverse, any, find, foldl, foldr, zip, nth, take)
+import data/bytes (len)
+import data/char (code)
+import data/hash-map (HashMap, empty)
+import data/list (length-nat, map, reverse, any, find, foldl, foldr, zip, nth, take)
 import data/machine (wrapping-add-i64, wrapping-sub-i64)
-import data/nat (nat-to-i64, nat-to-int, saturating-sub)
-import data/option (Option, Some, None, map-option, from-option)
+import data/nat (to-i64, to-int, saturating-sub)
+import data/option (Option, Some, None, from)
+import data/option as option
 import function/combinators (snd)
-import data/path (path-from-string)
+import data/path (from-string)
 import data/result (Result, Ok, Err)
-import data/string (pack, string-compare, string-concat, string-concat-all, string-from-bytes, string-join, string-length, string-to-bytes, unpack)
-import effect/fs (fs-read, fs-write)
-import effect/process (command, process-run)
-import prim/sys (sys-write)
+import data/string (pack, compare, concat, concat-all, from-bytes, join, length, to-bytes, unpack)
+import effect/fs (read)
+import effect/process (command, run)
+import prim/sys (write)
 import text/lex/token (Span)
-import text/parse (Parsed, Failed, ParseError, EFail, EUnexpected, bundle-errors, error-messages, render-item)
+import text/parse (Parsed, Failed, Error, EFail, EUnexpected, bundle-errors, error-messages, render-item)
 import text/scan (string-drop, string-ends-with, string-lines, string-starts-with, string-strip, string-take)
 import text/show (nat-to-string)
 
 export run-model-cli
 
-model-exe-bases: [IO] List String
+model-exe-bases: [IO] list/List String
 model-exe-bases =
-  case process-run (command (path-from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
-    Ok (0, bs) -> case string-from-bytes bs of
+  case run (command (from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
+    Ok (0, bs) -> case from-bytes bs of
       Some raw ->
         let exe = string-strip raw in
         if exe == "" then [] else ancestor-base-candidates (parent-dir exe) 8 []
@@ -72,26 +78,26 @@ zero-span = Span 0 0 0 0
 -- ------------------------------------------------------------- stdio & env
 
 write-stdout: String -> [IO] Unit
-write-stdout text = case ioWrite (string-to-bytes text) of _ -> ()
+write-stdout text = case ioWrite (to-bytes text) of _ -> ()
 
 #[diverges]
 write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
 write-fd-loop fd buf i =
-  let len = nat-to-i64 (bytes-len buf) in
+  let len = to-i64 (bytes/len buf) in
   case i < len of
     False -> ()
-    True -> case sys-write fd buf i (wrapping-sub-i64 len i) of
+    True -> case write fd buf i (wrapping-sub-i64 len i) of
       Err _ -> ()
       Ok 0 -> ()
       Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
 
 write-stderr: String -> [IO] Unit
-write-stderr text = write-fd-loop 2 (string-to-bytes text) 0
+write-stderr text = write-fd-loop 2 (to-bytes text) 0
 
 env-model-fail-on-capped: Unit -> [IO] Bool
 env-model-fail-on-capped u =
-  case process-run (command (path-from-string "printenv") ["CINCH_MODEL_FAIL_ON_CAPPED"]) "" of
-    Ok (0, out-bytes) -> case string-from-bytes out-bytes of
+  case run (command (from-string "printenv") ["CINCH_MODEL_FAIL_ON_CAPPED"]) "" of
+    Ok (0, out-bytes) -> case from-bytes out-bytes of
       Some raw ->
         let v = string-strip raw in
         v == "1" || v == "true" || v == "TRUE" || v == "yes" || v == "YES"
@@ -109,10 +115,10 @@ parent-dir path =
       [] -> "/"
       xs -> pack xs
 
-drop-until-slash: List Char -> List Char
+drop-until-slash: list/List Char -> list/List Char
 drop-until-slash cs = case cs of
   [] -> []
-  c : rest -> if char-code c == 47 then rest else drop-until-slash rest
+  c : rest -> if char/code c == 47 then rest else drop-until-slash rest
 
 join-path-str: String -> String -> String
 join-path-str dir rel =
@@ -120,10 +126,10 @@ join-path-str dir rel =
   else if string-ends-with "/" dir then dir <> rel
   else dir <> "/" <> rel
 
-replace-dot-chars: List Char -> List Char
+replace-dot-chars: list/List Char -> list/List Char
 replace-dot-chars cs = case cs of
   [] -> []
-  c : rest -> (if char-code c == 46 then '/' else c) : replace-dot-chars rest
+  c : rest -> (if char/code c == 46 then '/' else c) : replace-dot-chars rest
 
 replace-dots-with-slashes: String -> String
 replace-dots-with-slashes s =
@@ -135,11 +141,11 @@ find-pkg-root dir depth =
   if depth == 0 then None
   else
     let marker = join-path-str dir "package.toml" in
-    case fs-read (path-from-string marker) of
+    case read (from-string marker) of
       Ok _ -> Some dir
       Err _ ->
         let ws-marker = join-path-str dir "packages.toml" in
-        case fs-read (path-from-string ws-marker) of
+        case read (from-string ws-marker) of
           Ok _ -> Some dir
           Err _ ->
             if dir == "." || dir == "/" || dir == "" then None
@@ -150,7 +156,7 @@ find-pkg-root dir depth =
 
 -- -------------------------------------------------- base.cpk auto-discovery
 
-try-load-first-interfaces: List String -> [IO] List LoadedInterface
+try-load-first-interfaces: list/List String -> [IO] list/List LoadedInterface
 try-load-first-interfaces candidates = case candidates of
   [] -> []
   p : rest -> case read-interfaces p of
@@ -158,7 +164,7 @@ try-load-first-interfaces candidates = case candidates of
     Err _ -> try-load-first-interfaces rest
 
 #[diverges]
-ancestor-base-candidates: String -> Nat -> List String -> List String
+ancestor-base-candidates: String -> Nat -> list/List String -> list/List String
 ancestor-base-candidates dir depth acc =
   if depth == 0 then reverse acc
   else
@@ -171,7 +177,7 @@ ancestor-base-candidates dir depth acc =
       if up == dir then reverse next-acc
       else ancestor-base-candidates up (saturating-sub depth 1) next-acc
 
-load-model-interfaces: Option String -> String -> [IO] Result String (List LoadedInterface)
+load-model-interfaces: Option String -> String -> [IO] Result String (list/List LoadedInterface)
 load-model-interfaces manifest-opt entry-file = case manifest-opt of
   Some path -> case read-interfaces path of
     Ok loaded -> Ok loaded
@@ -190,21 +196,21 @@ load-model-interfaces manifest-opt entry-file = case manifest-opt of
 
 -- ------------------------------------------------ source & import loading
 
-has-iface-module: String -> List LoadedInterface -> Bool
+has-iface-module: String -> list/List LoadedInterface -> Bool
 has-iface-module name ifaces = any (\iface -> iface.name == name) ifaces
 
 first-word: String -> String
 first-word s = pack (take-non-space (unpack (string-strip s)))
 
-take-non-space: List Char -> List Char
+take-non-space: list/List Char -> list/List Char
 take-non-space cs = case cs of
   [] -> []
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code == 32 || code == 9 || code == 13 || code == 10 || code == 40 then []
     else c : take-non-space rest
 
-extract-import-names: List String -> List String -> List String
+extract-import-names: list/List String -> list/List String -> list/List String
 extract-import-names lines acc = case lines of
   [] -> reverse acc
   line : rest ->
@@ -215,16 +221,16 @@ extract-import-names lines acc = case lines of
       else extract-import-names rest (mod-name : acc)
     else extract-import-names rest acc
 
-first-existing-file: List String -> [IO] Option (String, String)
+first-existing-file: list/List String -> [IO] Option (String, String)
 first-existing-file candidates = case candidates of
   [] -> None
-  p : rest -> case fs-read (path-from-string p) of
-    Ok bs -> case string-from-bytes bs of
+  p : rest -> case read (from-string p) of
+    Ok bs -> case from-bytes bs of
       Some txt -> Some (p, txt)
       None -> first-existing-file rest
     Err _ -> first-existing-file rest
 
-resolve-imported-paths: String -> Option String -> List LoadedInterface -> List String -> List String -> [IO] List String
+resolve-imported-paths: String -> Option String -> list/List LoadedInterface -> list/List String -> list/List String -> [IO] list/List String
 resolve-imported-paths root pkg-root ifaces mods acc = case mods of
   [] -> reverse acc
   m : rest ->
@@ -241,23 +247,23 @@ resolve-imported-paths root pkg-root ifaces mods acc = case mods of
         None -> resolve-imported-paths root pkg-root ifaces rest acc
 
 #[diverges]
-load-file-closure: String -> Option String -> List LoadedInterface
-  -> List String -> HashMap String Bool -> List (String, String) -> [IO] Result String (List (String, String))
+load-file-closure: String -> Option String -> list/List LoadedInterface
+  -> list/List String -> HashMap String Bool -> list/List (String, String) -> [IO] Result String (list/List (String, String))
 load-file-closure root pkg-root ifaces queue visited ordered = case queue of
   [] -> Ok ordered
-  path : rest -> case hash-map-lookup path visited of
+  path : rest -> case hash-map/lookup path visited of
     Some True -> load-file-closure root pkg-root ifaces rest visited ordered
-    other -> case fs-read (path-from-string path) of
+    other -> case read (from-string path) of
       Err _ -> Err (path <> ": failed to read file")
-      Ok bs -> case string-from-bytes bs of
+      Ok bs -> case from-bytes bs of
         None -> Err (path <> ": file is not valid UTF-8")
         Some text -> do
-          let visited2 = hash-map-insert path True visited
+          let visited2 = hash-map/insert path True visited
           let imports = extract-import-names (string-lines text) []
           deps <- resolve-imported-paths root pkg-root ifaces imports []
           load-file-closure root pkg-root ifaces (deps <> rest) visited2 ((path, text) : ordered)
 
-join-file-texts: List (String, String) -> String
+join-file-texts: list/List (String, String) -> String
 join-file-texts files = case files of
   [] -> ""
   [(_, txt)] -> txt
@@ -265,7 +271,7 @@ join-file-texts files = case files of
 
 -- ------------------------------------------- parse / elaborate / inspect
 
-render-parse-errors: List ParseError -> String
+render-parse-errors: list/List Error -> String
 render-parse-errors errs = case errs of
   [] -> "parse error"
   e : rest ->
@@ -278,13 +284,13 @@ render-parse-errors errs = case errs of
       [] -> msg
       _ -> msg <> "; " <> render-parse-errors rest
 
-render-diags: List Diagnostic -> String
+render-diags: list/List Diagnostic -> String
 render-diags ds = case ds of
   [] -> ""
   [d] -> render-diagnostic d
   d : rest -> render-diagnostic d <> "\n" <> render-diags rest
 
-module-has-machine: String -> String -> List Decl -> Option String
+module-has-machine: String -> String -> list/List Decl -> Option String
 module-has-machine mod-name wanted ds = case ds of
   [] -> None
   DMachine _ mname _ : rest ->
@@ -292,7 +298,7 @@ module-has-machine mod-name wanted ds = case ds of
     else module-has-machine mod-name wanted rest
   _ : rest -> module-has-machine mod-name wanted rest
 
-inject-where-in-modules: String -> Expr -> List Module -> (List Module, Bool)
+inject-where-in-modules: String -> Expr -> list/List Module -> (list/List Module, Bool)
 inject-where-in-modules wanted pred-expr ms = case ms of
   [] -> ([], False)
   (Module sp mod-name decls) : rest ->
@@ -305,36 +311,36 @@ inject-where-in-modules wanted pred-expr ms = case ms of
         let (rest2, found) = inject-where-in-modules wanted pred-expr rest in
         ((Module sp mod-name decls) : rest2, found)
 
-parse-where-predicate: List LoadedInterface -> String -> Result String Expr
+parse-where-predicate: list/List LoadedInterface -> String -> Result String Expr
 parse-where-predicate ifaces pred-text =
   let wrapped = "tracePred = " <> string-strip pred-text <> "\n" in
   let fix-headers = module-name-index (interface-fixity-headers ifaces) in
-  case parse-program-with-index "<where>" (string-to-bytes wrapped) fix-headers of
+  case parse-program-with-index "<where>" (to-bytes wrapped) fix-headers of
     Failed bundle -> Err ("invalid --where predicate: " <> render-parse-errors (bundle-errors bundle))
     Parsed prog _ -> case prog.modules of
       m : _ -> extract-trace-pred (module-decls m)
       [] -> Err "could not parse --where predicate"
 
-extract-trace-pred: List Decl -> Result String Expr
+extract-trace-pred: list/List Decl -> Result String Expr
 extract-trace-pred ds = case ds of
   DFun _ _ (([], body) : _) : _ -> Ok body
   _ : rest -> extract-trace-pred rest
   [] -> Err "could not parse --where predicate"
 
 load-and-inspect: Option String -> String -> Option (String, String)
-  -> [IO] Result String (List McMachineReport, Option (Nat, String))
+  -> [IO] Result String (list/List McMachineReport, Option (Nat, String))
 load-and-inspect manifest-opt file where-opt =
   case load-model-interfaces manifest-opt file of
     Err msg -> Err msg
     Ok ifaces -> do
       let root = parent-dir file
       pkg-root <- find-pkg-root root 8
-      case load-file-closure root pkg-root ifaces [file] hash-map-empty [] of
+      case load-file-closure root pkg-root ifaces [file] empty [] of
         Err msg -> Err msg
         Ok ordered-files ->
           let bundle-text = join-file-texts ordered-files
               fix-headers = module-name-index (interface-fixity-headers ifaces)
-          in case parse-program-with-index file (string-to-bytes bundle-text) fix-headers of
+          in case parse-program-with-index file (to-bytes bundle-text) fix-headers of
             Failed bundle -> Err (file <> ": " <> render-parse-errors (bundle-errors bundle))
             Parsed prog0 _ ->
               case maybe-inject-where ifaces prog0 where-opt of
@@ -351,7 +357,7 @@ load-and-inspect manifest-opt file where-opt =
                           Err diags -> Err (render-diags (explain-expansion-errors expanded diags))
                           Ok res -> Ok res
 
-maybe-inject-where: List LoadedInterface -> Program -> Option (String, String) -> Result String Program
+maybe-inject-where: list/List LoadedInterface -> Program -> Option (String, String) -> Result String Program
 maybe-inject-where ifaces prog where-opt = case where-opt of
   None -> Ok prog
   Some (machine-name, pred-text) ->
@@ -364,31 +370,31 @@ maybe-inject-where ifaces prog where-opt = case where-opt of
 
 -- ----------------------------------------------------- report lookup & stats
 
-find-report: List McMachineReport -> String -> Option McMachineReport
+find-report: list/List McMachineReport -> String -> Option McMachineReport
 find-report reps wanted = find (\r -> r.rep-name == wanted || (r.rep-module <> "." <> r.rep-name) == wanted) reps
 
 report-edge-count: McMachineReport -> Nat
 report-edge-count r = sum-edge-lens (r.rep-edges) 0
 
-sum-edge-lens: List (List (String, Nat)) -> Nat -> Nat
-sum-edge-lens rows acc = foldl (\acc row -> acc + list-length row) acc rows
+sum-edge-lens: list/List (list/List (String, Nat)) -> Nat -> Nat
+sum-edge-lens rows acc = foldl (\acc row -> acc + length-nat row) acc rows
 
-any-contract-failed: List McContractReport -> Bool
+any-contract-failed: list/List McContractReport -> Bool
 any-contract-failed cs = any (\c -> not (c.con-passed)) cs
 
-any-refines-failed: List McRefinesReport -> Bool
+any-refines-failed: list/List McRefinesReport -> Bool
 any-refines-failed rs = any (\r -> not (r.ref-passed)) rs
 
-any-report-failed: List McMachineReport -> Bool
+any-report-failed: list/List McMachineReport -> Bool
 any-report-failed reps = any (\r -> any-contract-failed (r.rep-contracts) || any-refines-failed (r.rep-refinements)) reps
 
-filter-capped: List McMachineReport -> List McMachineReport
+filter-capped: list/List McMachineReport -> list/List McMachineReport
 filter-capped reps = filter (\r -> r.rep-capped) reps
 
 -- ---------------------------------------------------------- text formatting
 
-join-sep: String -> List String -> String
-join-sep sep xs = string-join xs sep
+join-sep: String -> list/List String -> String
+join-sep sep xs = join xs sep
 
 format-action-line: McActionReport -> String
 format-action-line a =
@@ -405,7 +411,7 @@ format-action-line a =
       "    - " <> a.act-name <> " (" <> a.act-result-kind <> ") params: " <> join-sep " x " rendered <> fair-tag
 
 
-format-contract-lines: McContractReport -> List String
+format-contract-lines: McContractReport -> list/List String
 format-contract-lines c =
   let status = if c.con-passed then "PASS" else "FAIL" in
   let assm = case c.con-assumptions of
@@ -415,7 +421,7 @@ format-contract-lines c =
   if c.con-passed then [hdr]
   else hdr : map (\l -> "      " <> l) (string-lines (c.con-detail))
 
-format-refines-lines: McRefinesReport -> List String
+format-refines-lines: McRefinesReport -> list/List String
 format-refines-lines rf =
   let status = if rf.ref-passed then "PASS" else "FAIL"
       m = if rf.ref-has-measure then " (with measure)" else ""
@@ -423,7 +429,7 @@ format-refines-lines rf =
   in if rf.ref-passed then [hdr]
   else hdr : map (\l -> "      " <> l) (string-lines (rf.ref-detail))
 
-concat-lists: forall a. List (List a) -> List a
+concat-lists: forall a. list/List (list/List a) -> list/List a
 concat-lists xss = case xss of
   [] -> []
   xs : rest -> xs <> concat-lists rest
@@ -432,10 +438,10 @@ format-summary: McMachineReport -> String
 format-summary r =
   let cap-note = if r.rep-capped then " [CAPPED at max_states=" <> nat-to-string (r.rep-max-states) <> "]" else "" in
   let l1 = ["machine " <> r.rep-module <> "." <> r.rep-name <> " (state :: " <> r.rep-state-type <> ")" <> cap-note] in
-  let l2 = ["  explored: " <> nat-to-string (list-length (r.rep-states)) <> " state(s), "
+  let l2 = ["  explored: " <> nat-to-string (length-nat (r.rep-states)) <> " state(s), "
             <> nat-to-string (report-edge-count r) <> " transition(s), max depth "
             <> nat-to-string (r.rep-diameter) <> ", "
-            <> nat-to-string (list-length (r.rep-deadlocks)) <> " deadlock(s)"] in
+            <> nat-to-string (length-nat (r.rep-deadlocks)) <> " deadlock(s)"] in
   let l-sym = case r.rep-symmetry-types of
         [] -> []
         syms -> ["  symmetry: [" <> join-sep ", " syms <> "] (" <> nat-to-string (r.rep-symmetry-merged) <> " symmetric state(s) merged)"] in
@@ -443,7 +449,7 @@ format-summary r =
         [] -> []
         ps ->
           let rendered = map (\(a, b) -> a <> " || " <> b) ps in
-          ["  POR independent pairs (" <> nat-to-string (list-length ps) <> "): " <> join-sep ", " rendered] in
+          ["  POR independent pairs (" <> nat-to-string (length-nat ps) <> "): " <> join-sep ", " rendered] in
   let init-str = case r.rep-states of s0 : _ -> s0; [] -> "" in
   let l-init = ["  init: " <> init-str] in
   let l-acts = "  actions:" : map format-action-line (r.rep-actions) in
@@ -460,14 +466,14 @@ format-summary r =
 
 -- ---------------------------------------------------------- JSON formatting
 
-json-arr-of: List Json -> Json
+json-arr-of: list/List Json -> Json
 json-arr-of = foldr JArr JArrEnd
 
-json-str-arr: List String -> Json
+json-str-arr: list/List String -> Json
 json-str-arr xs = json-arr-of (map (\s -> JStr s) xs)
 
-json-nat-arr: List Nat -> Json
-json-nat-arr xs = json-arr-of (map (\n -> JNum (nat-to-int n)) xs)
+json-nat-arr: list/List Nat -> Json
+json-nat-arr xs = json-arr-of (map (\n -> JNum (to-int n)) xs)
 
 action-to-json: McActionReport -> Json
 action-to-json a =
@@ -500,7 +506,7 @@ por-pair-to-json: (String, String) -> Json
 por-pair-to-json p = case p of
   (a, b) -> json-arr-of [JStr a, JStr b]
 
-json-obj-of: List (String, Json) -> Json
+json-obj-of: list/List (String, Json) -> Json
 json-obj-of pairs = case pairs of
   [] -> JObjEnd
   (k, v) : rest -> JObj k v (json-obj-of rest)
@@ -511,13 +517,13 @@ report-to-json r =
     [ ("module", JStr (r.rep-module))
     , ("name", JStr (r.rep-name))
     , ("state_type", JStr (r.rep-state-type))
-    , ("max_states", JNum (nat-to-int (r.rep-max-states)))
+    , ("max_states", JNum (to-int (r.rep-max-states)))
     , ("capped", JBool (r.rep-capped))
-    , ("state_count", JNum (nat-to-int (list-length (r.rep-states))))
-    , ("edge_count", JNum (nat-to-int (report-edge-count r)))
-    , ("diameter", JNum (nat-to-int (r.rep-diameter)))
+    , ("state_count", JNum (to-int (length-nat (r.rep-states))))
+    , ("edge_count", JNum (to-int (report-edge-count r)))
+    , ("diameter", JNum (to-int (r.rep-diameter)))
     , ("deadlocks", json-nat-arr (r.rep-deadlocks))
-    , ("symmetry_merged", JNum (nat-to-int (r.rep-symmetry-merged)))
+    , ("symmetry_merged", JNum (to-int (r.rep-symmetry-merged)))
     , ("symmetry_types", json-str-arr (r.rep-symmetry-types))
     , ("por_independent_pairs", json-arr-of (map por-pair-to-json (r.rep-por-pairs)))
     , ("fair", json-str-arr (r.rep-fair))
@@ -529,18 +535,18 @@ report-to-json r =
     , ("refinements", json-arr-of (map refines-to-json (r.rep-refinements)))
     ]
 
-reports-json-text: List McMachineReport -> String
+reports-json-text: list/List McMachineReport -> String
 reports-json-text reps =
   let doc = json-arr-of (map report-to-json reps) in
-  case string-from-bytes (ordered-json-bytes doc) of
+  case from-bytes (ordered-json-bytes doc) of
     Some s -> s
     None -> "[]"
 
 -- ----------------------------------------------------------- BFS trace text
 
-find-edge-diff: List (String, Nat) -> List (Option String) -> String -> Nat -> Option String
+find-edge-diff: list/List (String, Nat) -> list/List (Option String) -> String -> Nat -> Option String
 find-edge-diff es ds lbl dst =
-  from-option None (map-option snd (find (\pair -> case pair of ((l, v), d) -> l == lbl && v == dst) (zip es ds)))
+  from None (option/map snd (find (\pair -> case pair of ((l, v), d) -> l == lbl && v == dst) (zip es ds)))
 
 lookup-edge-diff: McMachineReport -> Nat -> String -> Nat -> Option String
 lookup-edge-diff r src lbl dst =
@@ -549,14 +555,14 @@ lookup-edge-diff r src lbl dst =
     other -> None
 
 #[diverges]
-build-trace-chain: List (Option (Nat, String)) -> Nat -> List (Nat, String, Nat) -> List (Nat, String, Nat)
+build-trace-chain: list/List (Option (Nat, String)) -> Nat -> list/List (Nat, String, Nat) -> list/List (Nat, String, Nat)
 build-trace-chain parents cur acc =
   if cur == 0 then acc
   else case nth cur parents of
     Some (Some (prev, lbl)) -> build-trace-chain parents prev ((prev, lbl, cur) : acc)
     other -> acc
 
-render-chain-lines: McMachineReport -> List (Nat, String, Nat) -> Nat -> List String -> List String
+render-chain-lines: McMachineReport -> list/List (Nat, String, Nat) -> Nat -> list/List String -> list/List String
 render-chain-lines r chain step acc = case chain of
   [] -> reverse acc
   (prev-idx, lbl, s-idx) : rest ->
@@ -569,7 +575,7 @@ render-chain-lines r chain step acc = case chain of
 
 format-trace-to: McMachineReport -> Nat -> Option String
 format-trace-to r goal =
-  if goal >= list-length (r.rep-states) then None
+  if goal >= length-nat (r.rep-states) then None
   else
     let chain = build-trace-chain (r.rep-parents) goal [] in
     let init-str = case r.rep-states of s0 : _ -> s0; [] -> "" in
@@ -579,11 +585,11 @@ format-trace-to r goal =
 
 -- ------------------------------------------------------------ Graphviz DOT
 
-dot-escape-chars: List Char -> List Char -> List Char
+dot-escape-chars: list/List Char -> list/List Char -> list/List Char
 dot-escape-chars cs acc = case cs of
   [] -> reverse acc
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code == 92 then dot-escape-chars rest ('\\' : '\\' : acc)
     else if code == 34 then dot-escape-chars rest ('"' : '\\' : acc)
     else dot-escape-chars rest (c : acc)
@@ -591,7 +597,7 @@ dot-escape-chars cs acc = case cs of
 dot-escape: String -> String
 dot-escape s = pack (dot-escape-chars (unpack s) [])
 
-dot-node-lines: Nat -> List String -> List (List (String, Nat)) -> List String -> List String
+dot-node-lines: Nat -> list/List String -> list/List (list/List (String, Nat)) -> list/List String -> list/List String
 dot-node-lines idx states edges acc = case (states, edges) of
   (st : srest, es : erest) ->
     let is-dead = case es of [] -> True; _ -> False in
@@ -605,14 +611,14 @@ dot-node-lines idx states edges acc = case (states, edges) of
     in dot-node-lines (idx + 1) srest erest (line : acc)
   other -> reverse acc
 
-dot-edge-lines-for: Nat -> List (String, Nat) -> List String -> List String
+dot-edge-lines-for: Nat -> list/List (String, Nat) -> list/List String -> list/List String
 dot-edge-lines-for u es acc = case es of
   [] -> acc
   (lbl, v) : rest ->
     let line = "  s" <> nat-to-string u <> " -> s" <> nat-to-string v <> " [label=\"" <> dot-escape lbl <> "\"];" in
     dot-edge-lines-for u rest (line : acc)
 
-dot-all-edge-lines: Nat -> List (List (String, Nat)) -> List String -> List String
+dot-all-edge-lines: Nat -> list/List (list/List (String, Nat)) -> list/List String -> list/List String
 dot-all-edge-lines u rows acc = case rows of
   [] -> reverse acc
   es : rest -> dot-all-edge-lines (u + 1) rest (dot-edge-lines-for u es acc)
@@ -630,7 +636,7 @@ report-to-dot r =
 
 -- ---------------------------------------------------------- CLI subcommands
 
-extract-interfaces-opt: Option String -> List String -> List String -> Result String (Option String, List String)
+extract-interfaces-opt: Option String -> list/List String -> list/List String -> Result String (Option String, list/List String)
 extract-interfaces-opt cur args acc = case args of
   [] -> Ok (cur, reverse acc)
   "--interfaces" : path : rest -> extract-interfaces-opt (Some path) rest acc
@@ -640,17 +646,17 @@ extract-interfaces-opt cur args acc = case args of
       extract-interfaces-opt (Some (string-drop 13 w)) rest acc
     else extract-interfaces-opt cur rest (w : acc)
 
-print-capped-errors: List McMachineReport -> [IO] Unit
+print-capped-errors: list/List McMachineReport -> [IO] Unit
 print-capped-errors ms = case ms of
   [] -> ()
   m : rest -> do
     write-stderr
       ("cinch model inspect: machine `" <> m.rep-module <> "." <> m.rep-name
        <> "` hit state exploration cap (`max_states = " <> nat-to-string (m.rep-max-states)
-       <> "`, explored " <> nat-to-string (list-length (m.rep-states)) <> " states)\n")
+       <> "`, explored " <> nat-to-string (length-nat (m.rep-states)) <> " states)\n")
     print-capped-errors rest
 
-print-summaries: List McMachineReport -> Bool -> [IO] Unit
+print-summaries: list/List McMachineReport -> Bool -> [IO] Unit
 print-summaries reps first = case reps of
   [] -> ()
   r : rest -> do
@@ -658,7 +664,7 @@ print-summaries reps first = case reps of
     write-stdout (format-summary r <> "\n")
     print-summaries rest False
 
-parse-inspect-args: List String -> Option String -> Option String -> Bool -> Bool -> Bool
+parse-inspect-args: list/List String -> Option String -> Option String -> Bool -> Bool -> Bool
   -> Result (Int, String) (Option String, Option String, Bool, Bool, Bool)
 parse-inspect-args args file filter as-json fail-cap help = case args of
   [] -> Ok (file, filter, as-json, fail-cap, help)
@@ -672,7 +678,7 @@ parse-inspect-args args file filter as-json fail-cap help = case args of
       (Some _, None) -> parse-inspect-args rest file (Some w) as-json fail-cap help
       (Some _, Some _) -> Err (2, "cinch model inspect: unexpected argument `" <> w <> "`")
 
-cli-inspect: Option String -> List String -> [IO] Int
+cli-inspect: Option String -> list/List String -> [IO] Int
 cli-inspect manifest-opt args =
   case parse-inspect-args args None None False False False of
     Err (code, msg) -> do
@@ -721,7 +727,7 @@ parse-state-index word =
     Some n -> if n <= 18446744073709551615 then Some n else None
     None -> None
 
-parse-trace-args: List String -> Option String -> Option String -> Option Nat -> Bool -> Option String -> Bool
+parse-trace-args: list/List String -> Option String -> Option String -> Option Nat -> Bool -> Option String -> Bool
   -> Result (Int, String) (Option String, Option String, Option Nat, Bool, Option String, Bool)
 parse-trace-args args file mname state-id want-dead pred-src help = case args of
   [] -> Ok (file, mname, state-id, want-dead, pred-src, help)
@@ -740,7 +746,7 @@ parse-trace-args args file mname state-id want-dead pred-src help = case args of
       (Some _, None) -> parse-trace-args rest file (Some w) state-id want-dead pred-src help
       (Some _, Some _) -> Err (2, "cinch model trace: unexpected argument `" <> w <> "`")
 
-cli-trace: Option String -> List String -> [IO] Int
+cli-trace: Option String -> list/List String -> [IO] Int
 cli-trace manifest-opt args =
   case parse-trace-args args None None None False None False of
     Err (code, msg) -> do
@@ -794,10 +800,10 @@ print-trace-to-goal report goal = case format-trace-to report goal of
     0
   None -> do
     write-stderr ("cinch model trace: state #" <> nat-to-string goal <> " out of range (machine `"
-                  <> report.rep-name <> "` has " <> nat-to-string (list-length (report.rep-states)) <> " state(s))\n")
+                  <> report.rep-name <> "` has " <> nat-to-string (length-nat (report.rep-states)) <> " state(s))\n")
     1
 
-parse-dot-args: List String -> Option String -> Option String -> Option String -> Bool
+parse-dot-args: list/List String -> Option String -> Option String -> Option String -> Bool
   -> Result (Int, String) (Option String, Option String, Option String, Bool)
 parse-dot-args args file mname out-path help = case args of
   [] -> Ok (file, mname, out-path, help)
@@ -811,7 +817,7 @@ parse-dot-args args file mname out-path help = case args of
       (Some _, None) -> parse-dot-args rest file (Some w) out-path help
       (Some _, Some _) -> Err (2, "cinch model dot: unexpected argument `" <> w <> "`")
 
-cli-dot: Option String -> List String -> [IO] Int
+cli-dot: Option String -> list/List String -> [IO] Int
 cli-dot manifest-opt args =
   case parse-dot-args args None None None False of
     Err (code, msg) -> do
@@ -832,7 +838,7 @@ cli-dot manifest-opt args =
           Some report ->
             let dot = report-to-dot report in
             case out-opt of
-              Some p -> case fs-write (path-from-string p) (string-to-bytes (dot <> "\n")) of
+              Some p -> case fs/write (from-string p) (to-bytes (dot <> "\n")) of
                 Ok _ -> 0
                 Err _ -> do
                   write-stderr ("cinch model dot: failed to write " <> p <> "\n")
@@ -846,7 +852,7 @@ cli-dot manifest-opt args =
 
 -- ------------------------------------------------------------- entry point
 
-run-model-cli: Option String -> List String -> [IO] Int
+run-model-cli: Option String -> list/List String -> [IO] Int
 run-model-cli manifest-opt raw-args =
   case extract-interfaces-opt manifest-opt raw-args [] of
     Err msg -> do

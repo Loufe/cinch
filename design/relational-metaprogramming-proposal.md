@@ -85,7 +85,7 @@ All compile-time definitions use one consistent keyword—**`meta`** (retiring D
 #[check(not (string/starts-with path "//"), "route path cannot start with //")]
 #[foreign-key(handler -> meta/functions.symbol)]
 meta table Route = {
-  method: HttpMethod,
+  method: types/Method,
   path: String,
   handler: Symbol,
   auth: AuthLevel,
@@ -99,7 +99,7 @@ meta lattice FieldDoc   (owner: Symbol, field: String): Const String
 -- 3. Typed attribute declaration (Lean 4 `register_attr` meets relational tables!):
 --    Typechecks args at attribute sites, catches typos (`#[rute]` -> error), drives LSP autocomplete,
 --    AND automatically populates a typed `meta table` (`attr/route`), eliminating manual string parsing!
-meta attr route (method: HttpMethod, path: String) on Function
+meta attr route (method: types/Method, path: String) on Function
 meta attr db-query () on Function
 meta attr reads-pii (kind: PiiKind) on Function
 
@@ -233,7 +233,7 @@ Two standard-library ergonomics prevent metaprogramming code from drowning in bo
 
    A quotation checked as `ExprAst`, `AltAst`, `FieldAst` or `StmtAst` is untyped syntax, checked where it lands: a quoted alternative's pattern is checked against the scrutinee it lands under, never a placeholder. An `ExprAst` spliced where a pattern belongs is the pattern it spells (`Seg a0 a1`, however the application nests). A quotation takes its kind from the type it is expected at, including through a call: `foldr (\x r -> quote-value { if $(x) then $(r) else False }) (quote-value { True }) xs` builds `ExprAst` where the call is expected at `ExprAst` and `Code Bool` where it is expected at `Code Bool`, and a splice of a lambda parameter is checked once the call fixes the parameter's type. In a meta function, a quotation bound by a `let` without a signature takes its kind from its uses (spliced into syntax it is `ExprAst`); one its uses leave undecided is typed code. A quotation's own binders are renamed by hygiene, so a binder that separately built code reads is spliced in: `parse-json $(ast/var "v") = ...`, `\$(ast/var "obj") -> ...`.
 
-   A plain value spliced with `$(e)` reifies to the syntax it stands for: a `Symbol` to the symbol constant, a `Name` to a reference to the binding it names, and a `Nat` or `Int` to the integer literal it is, of whichever numeric type it lands at (`$(list-length c.arg_types)` is `2` at `Int`, `U64`, or `Nat` alike).
+   A plain value spliced with `$(e)` reifies to the syntax it stands for: a `Symbol` to the symbol constant, a `Name` to a reference to the binding it names, and a `Nat` or `Int` to the integer literal it is, of whichever numeric type it lands at (`$(list/length-nat c.arg_types)` is `2` at `Int`, `U64`, or `Nat` alike).
 
    The `meta/ast` builders are ordinary `meta` functions over these quotations, read under the `ast` qualifier (`import meta/ast as ast`):
 
@@ -1565,7 +1565,7 @@ Notice how *every* output—routes, diagnostics, generated `dispatch`, and `buil
 -- web/router.cinch (library package `web`)
 import meta/compiler (diag, decl, artifact)
 
-data HttpMethod | Get | Post | Put | Delete
+data types/Method | Get | Post | Put | Delete
 data AuthLevel  | Public | Required | Admin
 
 open data RouteError (scope = world)
@@ -1573,7 +1573,7 @@ open data RouteError (scope = world)
   | BadRequest String
 
 meta table Route = {
-  method: HttpMethod,
+  method: types/Method,
   path: String,
   handler: Symbol,
   auth: AuthLevel,
@@ -1608,7 +1608,7 @@ meta rule check-duplicate-routes = do
 meta rule emit-router-and-openapi = do
   routes <- sort-by (\r -> (r.path, r.method)) world/Route
   insert compiler/ValueDecl (decl/here (quote-value
-    dispatch: HttpMethod -> String -> Request -> [IO r] Response
+    dispatch: types/Method -> String -> Request -> [IO r] Response
     dispatch method path req =
       $(build-router-match routes [| method |] [| path |] [| req |])))
   insert compiler/Artifact (artifact/json "openapi.json" (render-openapi routes))

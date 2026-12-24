@@ -1,19 +1,22 @@
 -- Runtime object layouts and codegen queries. No source checker is
 -- required to consume an admitted ABI or to lower a call against it.
+import data/hash-map as hash-map
+import data/list as list
+import data/bytes as bytes
 import cinch/soa/index (nat-to-u64-clamped)
 import cinch/load (LoadedInterface, ImportedValue)
 import cinch/nominal (interface-global, raw-interface-global, global-data-string-string)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap)
 import cinch/document
-import data/nat (nat-from-int)
+import data/nat (from-int)
 import text/lex (bytes-slice)
-import text/parse (ParseOutcome, Parsed)
+import text/parse (Outcome, Parsed)
 import algebra/semigroup
-import data/path (path-from-string)
-import effect/fs (fs-read)
+import data/path (from-string)
+import effect/fs (read)
 import effect/sequencing (ResultSequencing, OptionSequencing)
 import data/list (any, zip-with, foldl, find, map)
-import data/string (string-concat-all)
+import data/string (concat-all)
 
 export RuntimeObject (..), RuntimeUnit (..), LentContract (..), extend-runtime-object
 export runtime-inventory, byte-at, field
@@ -30,7 +33,7 @@ export object-string-layout, object-constructor-layout, llvm-data-bytes, object-
 -- "Perceus", PLDI 2021). When present, `entry` is a C-ABI worker taking
 -- `width` word (`i64`) arguments whose `modes[i] == True` slots are borrowed.
 data LentContract = {
-  modes: List Bool,
+  modes: list/List Bool,
   entry: String,
   width: Nat,
 }
@@ -38,21 +41,21 @@ data LssTarget = {
   fn-symbol: String,
   env-len: Nat,
   arity: Nat,
-  capture-params: List Nat,
+  capture-params: list/List Nat,
 }
 data LssUnitSummary = {
   ret-closed: Bool,
-  ret-params: List Nat,
-  ret-targets: List LssTarget,
-  called-params: List Bool,
+  ret-params: list/List Nat,
+  ret-targets: list/List LssTarget,
+  called-params: list/List Bool,
 }
 data RuntimeUnit = {
   symbol: String,
   closure: String,
-  params: List Nat,
+  params: list/List Nat,
   result: Option Nat,
   lent: Option LentContract,
-  non-escape: Option (List Bool),
+  non-escape: Option (list/List Bool),
   result-niche: Option (String, String, Nat, Int),
 }
 data RuntimeObject = {
@@ -62,21 +65,21 @@ data RuntimeObject = {
   dictionaries: HashMap String Json,
   families: HashMap String Json,
   constructors: Json,
-  lent-fns: HashMap String (List Bool),
-  lent-methods: HashMap String (List Bool),
-  non-escape-fns: HashMap String (List Bool),
+  lent-fns: HashMap String (list/List Bool),
+  lent-methods: HashMap String (list/List Bool),
+  non-escape-fns: HashMap String (list/List Bool),
   lss-summaries: HashMap String LssUnitSummary,
-  exported-unit-list: List RuntimeUnit,
+  exported-unit-list: list/List RuntimeUnit,
 }
-object-lent-fns: RuntimeObject -> HashMap String (List Bool)
+object-lent-fns: RuntimeObject -> HashMap String (list/List Bool)
 object-lent-fns value = value.lent-fns
-object-lent-methods: RuntimeObject -> HashMap String (List Bool)
+object-lent-methods: RuntimeObject -> HashMap String (list/List Bool)
 object-lent-methods value = value.lent-methods
-object-non-escape-fns: RuntimeObject -> HashMap String (List Bool)
+object-non-escape-fns: RuntimeObject -> HashMap String (list/List Bool)
 object-non-escape-fns value = value.non-escape-fns
 object-lss-summaries: RuntimeObject -> HashMap String LssUnitSummary
 object-lss-summaries value = value.lss-summaries
-object-exported-units: RuntimeObject -> List RuntimeUnit
+object-exported-units: RuntimeObject -> list/List RuntimeUnit
 object-exported-units value = value.exported-unit-list
 -- Point lookup with the same authority as exported-unit-list. Variants
 -- and raw aliases must not become defining interface identities.
@@ -86,42 +89,42 @@ object-exported-unit name obj = case object-unit name obj of
   other -> None
 -- Keep output collision checks separate from source export authorization.
 object-has-unit-symbol: String -> RuntimeObject -> Bool
-object-has-unit-symbol symbol value = case hash-map-lookup symbol value.units of
+object-has-unit-symbol symbol value = case hash-map/lookup symbol value.units of
   Some _ -> True
   None -> False
 field: String -> Json -> Json
 field name doc = case doc of JObj key value rest -> if name == key then value else field name rest; other -> JNull
 has: String -> HashMap String () -> Bool
-has name names = case hash-map-lookup name names of Some present -> True; None -> False
+has name names = case hash-map/lookup name names of Some present -> True; None -> False
 -- Inventory membership is insufficient: require an actual loaded value
 -- export as well. Private helpers and dictionary workers do not bind names.
 object-unit: String -> RuntimeObject -> Option RuntimeUnit
 object-unit name value = object-variant name [] value
-variant-classes: List Nat -> String
-variant-classes codes = string-concat-all (map (\code -> if code == 0 then "R" else if code == 1 then "O" else if code == 2 then "T" else "W") codes)
-variant-name: String -> List Nat -> String
+variant-classes: list/List Nat -> String
+variant-classes codes = concat-all (map (\code -> if code == 0 then "R" else if code == 1 then "O" else if code == 2 then "T" else "W") codes)
+variant-name: String -> list/List Nat -> String
 variant-name name codes = case codes of [] -> name; other -> name <> "@" <> variant-classes codes
-object-variant: String -> List Nat -> RuntimeObject -> Option RuntimeUnit
+object-variant: String -> list/List Nat -> RuntimeObject -> Option RuntimeUnit
 object-variant name codes value = case (raw-interface-global name, value) of
   (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) ->
-    if has raw exports then hash-map-lookup (variant-name raw codes) units else None
+    if has raw exports then hash-map/lookup (variant-name raw codes) units else None
   other -> None
 instance-symbols: Json -> HashMap String () -> HashMap String ()
 instance-symbols rows symbols = case rows of
   JArr row rest -> (case field "id" row of
-    JStr name -> instance-symbols rest (hash-map-insert name () symbols)
+    JStr name -> instance-symbols rest (hash-map/insert name () symbols)
     other -> instance-symbols rest symbols)
   other -> symbols
-exported-instances: List LoadedInterface -> HashMap String () -> HashMap String ()
+exported-instances: list/List LoadedInterface -> HashMap String () -> HashMap String ()
 exported-instances interfaces symbols = foldl (\acc first -> instance-symbols (field "instances" (field "exports" ((first: LoadedInterface).doc))) acc) symbols interfaces
 -- Factory workers do not bind ordinary source values. Their authority is
 -- a checked instance export and its actual selected native inventory row.
-object-dictionary: String -> List Nat -> RuntimeObject -> Option (RuntimeUnit, String, Nat, List Nat)
+object-dictionary: String -> list/List Nat -> RuntimeObject -> Option (RuntimeUnit, String, Nat, list/List Nat)
 object-dictionary name codes value = case (raw-interface-global name, value) of
   (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> if not (has raw instances) then None else
-    (let key = variant-name raw codes in case hash-map-lookup key dictionaries of
-      Some row -> (case (field "class" row, field "context_arity" row, classes (field "fields" row), hash-map-lookup (key <> ".mk") units) of
-        (JStr owner, JNum count, Some fields, Some unit) -> if count < 0 then None else Some (unit, interface-global owner, nat-from-int count, fields)
+    (let key = variant-name raw codes in case hash-map/lookup key dictionaries of
+      Some row -> (case (field "class" row, field "context_arity" row, classes (field "fields" row), hash-map/lookup (key <> ".mk") units) of
+        (JStr owner, JNum count, Some fields, Some unit) -> if count < 0 then None else Some (unit, interface-global owner, from-int count, fields)
         other -> None)
       None -> None)
   other -> None
@@ -131,49 +134,49 @@ conditional-method-at index rows = case rows of
   other -> None
 -- A closed conditional method is callable through its actual exported
 -- instance and checked declaring slot, never through ordinary value scope.
-object-conditional-unit: String -> String -> Nat -> String -> List Nat -> RuntimeObject -> Option RuntimeUnit
+object-conditional-unit: String -> String -> Nat -> String -> list/List Nat -> RuntimeObject -> Option RuntimeUnit
 object-conditional-unit owner dictionary slot name codes value = case (codes, raw-interface-global dictionary, value) of
   ([], Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> if not (has raw instances) then None else
-    (case hash-map-lookup raw dictionaries of
+    (case hash-map/lookup raw dictionaries of
       Some row -> (case (field "class" row, field "context_arity" row, conditional-method-at slot (field "methods" row)) of
-        (JStr actual-owner, JNum 0, Some method) -> if owner == interface-global actual-owner && name == interface-global method then hash-map-lookup method units else None
+        (JStr actual-owner, JNum 0, Some method) -> if owner == interface-global actual-owner && name == interface-global method then hash-map/lookup method units else None
         other -> None)
       None -> None)
   other -> None
 -- A factory containing only actual function workers (arity > context-arity)
 -- has no strict value initialization to preserve. Select its worker through
 -- the exported instance, representation vector, and physical class slot.
-unit-arity-gt: List Nat -> Nat -> Bool
-unit-arity-gt params n = list-length params > n
-function-fields-only: HashMap String RuntimeUnit -> List Nat -> Json -> Nat -> Bool
+unit-arity-gt: list/List Nat -> Nat -> Bool
+unit-arity-gt params n = length-nat params > n
+function-fields-only: HashMap String RuntimeUnit -> list/List Nat -> Json -> Nat -> Bool
 function-fields-only units fields methods context-arity = case (fields, methods) of
   ([], JArrEnd) -> True
-  (1 : rest, JArr (JStr name) more) -> (case hash-map-lookup name units of
+  (1 : rest, JArr (JStr name) more) -> (case hash-map/lookup name units of
     Some unit -> unit-arity-gt (unit.params) context-arity && function-fields-only units rest more context-arity
     None -> False)
   other -> False
-closed-function-fields: HashMap String RuntimeUnit -> List Nat -> Json -> Bool
+closed-function-fields: HashMap String RuntimeUnit -> list/List Nat -> Json -> Bool
 closed-function-fields units fields methods = function-fields-only units fields methods 0
-family-physical-slot: Nat -> List Nat -> List (Nat, Nat, List Nat) -> Option Nat
+family-physical-slot: Nat -> list/List Nat -> list/List (Nat, Nat, list/List Nat) -> Option Nat
 family-physical-slot wanted own-codes slots =
   case find (\(logical, physical, codes) -> logical == wanted && own-codes == codes) slots of
     Some (logical, physical, codes) -> Some physical
     None -> None
-object-specialized-method-unit: String -> String -> List Nat -> Nat -> List Nat -> Nat -> RuntimeObject -> Option RuntimeUnit
+object-specialized-method-unit: String -> String -> list/List Nat -> Nat -> list/List Nat -> Nat -> RuntimeObject -> Option RuntimeUnit
 object-specialized-method-unit owner factory factory-codes slot own-codes context-arity value = case (raw-interface-global factory, value) of
   (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> if not (has raw instances) then None else
     (let key = variant-name raw factory-codes in
-     case hash-map-lookup key dictionaries of
+     case hash-map/lookup key dictionaries of
       Some row -> (case (field "class" row, field "context_arity" row, classes (field "fields" row)) of
         (JStr actual-owner, JNum count, Some fields) ->
-          if count < 0 || nat-from-int count /= context-arity || owner /= interface-global actual-owner
+          if count < 0 || from-int count /= context-arity || owner /= interface-global actual-owner
             || not (function-fields-only units fields (field "methods" row) context-arity) then None
           else let physical-opt = (case object-family owner value of
             Some (declared, slots) -> family-physical-slot slot own-codes slots
             None -> case own-codes of [] -> Some slot; other -> None) in
             (case physical-opt of
               Some physical -> (case conditional-method-at physical (field "methods" row) of
-                Some method -> hash-map-lookup method units
+                Some method -> hash-map/lookup method units
                 None -> None)
               None -> None)
         other -> None)
@@ -183,17 +186,17 @@ object-closed-method-unit: String -> String -> Nat -> RuntimeObject -> Option Ru
 object-closed-method-unit owner factory slot value =
   object-specialized-method-unit owner factory [] slot [] 0 value
 #[diverges]
-own-classes: String -> Nat -> Option (List Nat)
-own-classes text index = let bytes = string-to-bytes text in if index < bytes-len bytes then
-  (let byte = bytes-get bytes index in if byte /= 82 && byte /= 79 && byte /= 84 && byte /= 87 then None else
+own-classes: String -> Nat -> Option (list/List Nat)
+own-classes text index = let bytes = to-bytes text in if index < len bytes then
+  (let byte = get bytes index in if byte /= 82 && byte /= 79 && byte /= 84 && byte /= 87 then None else
     case own-classes text (index + 1) of Some rest -> Some ((if byte == 82 then 0 else if byte == 79 then 1 else if byte == 84 then 2 else 3) : rest); None -> None)
-  else if index == bytes-len bytes then Some [] else None
+  else if index == len bytes then Some [] else None
 root-row-fields: Json -> Bool
 root-row-fields row = case row of
   JObjEnd -> True
   JObj key value rest -> (key == "symbol" || key == "classes") && root-row-fields rest
   other -> False
-unit-root-rows: Json -> Result String (List (String, List Nat))
+unit-root-rows: Json -> Result String (list/List (String, list/List Nat))
 unit-root-rows rows = case rows of
   JArrEnd -> Ok []
   JArr row rest -> (case (field "symbol" row, field "classes" row) of
@@ -204,7 +207,7 @@ unit-root-rows rows = case rows of
         (other, Err message) -> Err message)
     other -> Err "object unit root requires a symbol and classes")
   other -> Err "object unit roots must be an array"
-unit-root-fields: Json -> Result String (List (String, List Nat))
+unit-root-fields: Json -> Result String (list/List (String, list/List Nat))
 unit-root-fields doc = case doc of
   JObjEnd -> Ok []
   JObj key value rest -> case unit-root-fields rest of
@@ -215,29 +218,29 @@ unit-root-fields doc = case doc of
         (case value of JArrEnd -> Ok more; other -> Err "explicit dictionary and method specialization roots are not implemented")
       else Err "unknown object roots field"
   other -> Err "object roots must be a JSON object"
-read-object-unit-roots: String -> [IO] Result String (List (String, List Nat))
-read-object-unit-roots path = case fs-read (path-from-string path) of
+read-object-unit-roots: String -> [IO] Result String (list/List (String, list/List Nat))
+read-object-unit-roots path = case read (from-string path) of
   Err error -> Err "cannot read object roots"
   Ok bytes -> case parse-json path bytes of
     Parsed doc [] -> (case field "schema" doc of JNum 1 -> unit-root-fields doc; other -> Err "object roots require schema 1")
     other -> Err "object roots are not valid JSON"
 
-family-slots: Json -> Nat -> Nat -> Option (List (Nat, Nat, List Nat))
+family-slots: Json -> Nat -> Nat -> Option (list/List (Nat, Nat, list/List Nat))
 family-slots rows declared next = case rows of
   JArr row rest -> (case (field "logical" row, field "physical" row, field "own" row) of
-    (JNum logical, JNum physical, JStr text) -> if logical < 0 || nat-from-int logical >= declared || physical /= nat-to-int next then None else
+    (JNum logical, JNum physical, JStr text) -> if logical < 0 || from-int logical >= declared || physical /= to-int next then None else
       (case (own-classes text 0, family-slots rest declared (next + 1)) of
-        (Some codes, Some more) -> Some ((nat-from-int logical, next, codes) : more)
+        (Some codes, Some more) -> Some ((from-int logical, next, codes) : more)
         other -> None)
     other -> None)
   JArrEnd -> Some []
   other -> None
-object-family: String -> RuntimeObject -> Option (Nat, List (Nat, Nat, List Nat))
+object-family: String -> RuntimeObject -> Option (Nat, list/List (Nat, Nat, list/List Nat))
 object-family owner value = case (raw-interface-global owner, value) of
-  (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> (case hash-map-lookup raw families of
+  (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> (case hash-map/lookup raw families of
     Some row -> (case field "declared_methods" row of
-      JNum count | count >= 0 -> (case family-slots (field "slots" row) (nat-from-int count) 0 of
-        Some slots -> Some (nat-from-int count, slots)
+      JNum count | count >= 0 -> (case family-slots (field "slots" row) (from-int count) 0 of
+        Some slots -> Some (from-int count, slots)
         None -> None)
       other -> None)
     None -> None)
@@ -250,16 +253,16 @@ object-string-layout: String -> RuntimeObject -> Option Nat
 object-string-layout name value = case value of
   RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units -> if name /= global-data-string-string then None else
     (case (field "descriptor" (field "data/string.StrBuf" constructors), field "escaped" (field "data/string.StrBuf" constructors), field "arity" (field "data/string.StrBuf" constructors), field "tag" (field "data/string.StrBuf" constructors)) of
-      (JNum descriptor, JBool False, JNum 1, JNum 0) -> if descriptor == 256 then Some (nat-from-int descriptor) else None
+      (JNum descriptor, JBool False, JNum 1, JNum 0) -> if descriptor == 256 then Some (from-int descriptor) else None
       other -> None)
-object-constructor-layout: String -> List Nat -> RuntimeObject -> Option (Nat, Nat, Nat, Bool)
+object-constructor-layout: String -> list/List Nat -> RuntimeObject -> Option (Nat, Nat, Nat, Bool)
 object-constructor-layout name codes value = case (raw-interface-global name, value) of
   (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) ->
     if not (has raw exports) then None
     else let row = field (variant-name raw codes) constructors in
       (case (field "tag" row, field "arity" row, field "descriptor" row, field "escaped" row) of
         (JNum tag, JNum arity, JNum descriptor, JBool escaped) | tag >= 0 && arity >= 0 && descriptor >= 0 ->
-          Some (nat-from-int tag, nat-from-int arity, nat-from-int descriptor, escaped)
+          Some (from-int tag, from-int arity, from-int descriptor, escaped)
         other -> None)
   other -> None
 -- Package ABI V<size>a<alignment>: u32 bytes, u16 alignment. Codes
@@ -269,8 +272,8 @@ encode-val-class sz al = 4 + sz * 65536 + al
 
 class-digits: Bytes -> Nat -> Nat -> Nat -> Option (Nat, Nat)
 class-digits bs i limit acc =
-  if i < bytes-len bs then
-    let d = bytes-get bs i in
+  if i < len bs then
+    let d = get bs i in
     if 48 <= d && d <= 57 then
       let n = 10 * acc + (d - 48) in
       if n <= limit then class-digits bs (i + 1) limit n else None
@@ -282,7 +285,7 @@ value-class bs =
   if byte-at bs 0 /= 86 then None else case class-digits bs 1 4294967295 0 of
     Some (sep, size) | sep > 1 && byte-at bs sep == 97 ->
       case class-digits bs (sep + 1) 65535 0 of
-        Some (end, align) | end == bytes-len bs && align > 0 -> Some (encode-val-class size align)
+        Some (end, align) | end == len bs && align > 0 -> Some (encode-val-class size align)
         _ -> None
     _ -> None
 
@@ -294,10 +297,10 @@ class-code doc = case doc of
   JStr "O" -> Some 1
   JStr "T" -> Some 2
   JStr "W" -> Some 3
-  JStr name -> value-class (string-to-bytes name)
+  JStr name -> value-class (to-bytes name)
 
   other -> None
-classes: Json -> Option (List Nat)
+classes: Json -> Option (list/List Nat)
 classes doc = case doc of
   JArr first rest -> (case (class-code first, classes rest) of (Some code, Some more) -> Some (code : more); other -> None)
   JArrEnd -> Some []
@@ -341,63 +344,63 @@ unit-body-fields row = case row of
     | (p == "params") && r == "result" && s == "symbol" -> Some (name, params, result)
   other -> None
 
-parse-bools: Json -> Option (List Bool)
+parse-bools: Json -> Option (list/List Bool)
 parse-bools doc = case doc of
   JArr (JBool b) rest -> (case parse-bools rest of Some more -> Some (b : more); None -> None)
   JArrEnd -> Some []
   other -> None
 
 
-has-wide-signature: List Nat -> Option Nat -> Bool
+has-wide-signature: list/List Nat -> Option Nat -> Bool
 has-wide-signature params result =
   any (\code -> code >= 3) params || (case result of Some code -> code >= 3; None -> True)
 
-parse-lent-contract: List Nat -> Option Nat -> Json -> Json -> Json -> Result String (Option LentContract)
+parse-lent-contract: list/List Nat -> Option Nat -> Json -> Json -> Json -> Result String (Option LentContract)
 parse-lent-contract params result lent-doc entry-doc width-doc = case (lent-doc, entry-doc, width-doc) of
   (JNull, JNull, JNull) -> Ok None
   (modes-doc, JStr entry, JNum width) ->
     (case parse-bools modes-doc of
-      Some modes | width >= 0 && list-length modes == list-length params && string-byte-length entry > 0 && nat-from-int width >= list-length params ->
+      Some modes | width >= 0 && length-nat modes == length-nat params && byte-length entry > 0 && from-int width >= length-nat params ->
         if has-wide-signature params result || not (any (\b -> b) modes) then Ok None
-        else Ok (Some (LentContract modes entry (nat-from-int width)))
+        else Ok (Some (LentContract modes entry (from-int width)))
       other -> Err "malformed runtime object lent contract")
   other -> Err "malformed runtime object lent contract"
 
-parse-non-escape-mask: List Nat -> Json -> Result String (Option (List Bool))
+parse-non-escape-mask: list/List Nat -> Json -> Result String (Option (list/List Bool))
 parse-non-escape-mask params doc = case doc of
   JNull -> Ok None
   other -> case parse-bools doc of
-    Some mask | list-length mask == list-length params ->
+    Some mask | length-nat mask == length-nat params ->
       if any (\b -> b) mask then Ok (Some mask) else Ok None
     other2 -> Err "malformed runtime object non_escape mask"
 
 result-niche-contract: Json -> Option (String, String, Nat, Int)
 result-niche-contract row = case field "result_niche" row of
   JArr (JStr empty) (JArr (JStr payload) (JArr (JNum tag) (JArr (JBool neg) (JArr (JNum n) JArrEnd)))) | (tag == 0 || tag == 1) && n >= 0 && n <= (if neg then 9223372036854775808 else 9223372036854775807) ->
-    Some (interface-global (base-unit-symbol empty), interface-global (base-unit-symbol payload), nat-from-int tag, if neg then 0 - n else n)
+    Some (interface-global (base-unit-symbol empty), interface-global (base-unit-symbol payload), from-int tag, if neg then 0 - n else n)
   other -> None
 
 -- Keep the unit table and its public indexes in lockstep. Each layer
 -- starts fresh variant masks and extends the provider's finished tables.
 data UnitInventory = {
   functions: HashMap String RuntimeUnit,
-  borrowed: (List String, HashMap String LentAccum),
-  non-escaping: (List String, HashMap String LentAccum),
+  borrowed: (list/List String, HashMap String LentAccum),
+  non-escaping: (list/List String, HashMap String LentAccum),
   summaries: Result String (HashMap String LssUnitSummary),
-  public-units: List RuntimeUnit,
+  public-units: list/List RuntimeUnit,
 }
 
 units: Json -> HashMap String () -> HashMap String RuntimeUnit ->
-  (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum) ->
-  Result String (HashMap String LssUnitSummary) -> List RuntimeUnit -> Result String UnitInventory
+  (list/List String, HashMap String LentAccum) -> (list/List String, HashMap String LentAccum) ->
+  Result String (HashMap String LssUnitSummary) -> list/List RuntimeUnit -> Result String UnitInventory
 units doc exports table borrowed non-escaping summaries public-units = case doc of
   JArr row rest -> (case unit-fields row of
     (JStr name, JStr closure, JNum arity, arguments, result, lent-doc, lent-entry-doc, lent-width-doc, lss-doc, non-esc-doc) ->
       (case classes arguments of
         None -> Err "malformed runtime object unit"
         Some params ->
-          if string-byte-length name == 0 || closure /= name <> ".object-closure" || arity < 0 || nat-from-int arity /= list-length params then Err "invalid or duplicate runtime object unit" else
-          (case hash-map-lookup name table of
+          if byte-length name == 0 || closure /= name <> ".object-closure" || arity < 0 || from-int arity /= length-nat params then Err "invalid or duplicate runtime object unit" else
+          (case hash-map/lookup name table of
             Some prior -> Err "invalid or duplicate runtime object unit"
             None ->
               let result-opt = (case result of
@@ -412,7 +415,7 @@ units doc exports table borrowed non-escaping summaries public-units = case doc 
                   (_, Err message) -> Err message
                   (Ok lent-opt, Ok non-esc-opt) ->
                     let unit = RuntimeUnit name closure params res-code lent-opt non-esc-opt (result-niche-contract row)
-                        next = hash-map-insert name unit table
+                        next = hash-map/insert name unit table
                         base = base-unit-symbol name
                     in if has base exports then
                       let key = interface-global base in
@@ -431,25 +434,25 @@ units doc exports table borrowed non-escaping summaries public-units = case doc 
 -- borrowed iff EVERY variant where `params[i]` is counted (`O`/`T`) has
 -- `lent.modes[i] == True`, and at least one variant has `params[i]` counted.
 data LentAccum = {
-  allowed: List Bool,
-  seen: List Bool,
+  allowed: list/List Bool,
+  seen: list/List Bool,
 
 }
 #[diverges]
 find-at-byte: Bytes -> Nat -> Option Nat
 find-at-byte bs index =
-  if index < bytes-len bs then
-    if bytes-get bs index == 64 then Some index else find-at-byte bs (index + 1)
+  if index < len bs then
+    if get bs index == 64 then Some index else find-at-byte bs (index + 1)
   else None
 
 base-unit-symbol: String -> String
 base-unit-symbol sym =
-  let bs = string-to-bytes sym in
+  let bs = to-bytes sym in
   case find-at-byte bs 0 of
-    Some at | at <= bytes-len bs -> (case string-from-bytes (bytes-slice bs 0 (nat-to-u64-clamped at)) of Some prefix -> prefix; None -> sym)
+    Some at | at <= len bs -> (case from-bytes (bytes-slice bs 0 (nat-to-u64-clamped at)) of Some prefix -> prefix; None -> sym)
     other -> sym
 
-lent-mode-at: List Bool -> Nat -> Bool
+lent-mode-at: list/List Bool -> Nat -> Bool
 lent-mode-at xs idx = case xs of
   [] -> False
   b : rest -> if idx == 0 then b else lent-mode-at rest (idx - 1)
@@ -463,144 +466,144 @@ is-counted-class: Nat -> Bool
 is-counted-class code = code == 1 || code == 2
 
 #[diverges]
-repeat-false: Nat -> List Bool
+repeat-false: Nat -> list/List Bool
 repeat-false n = if n == 0 then [] else False : (repeat-false (n - 1))
 
-init-lent-allowed: List Nat -> Option LentContract -> Nat -> List Bool
+init-lent-allowed: list/List Nat -> Option LentContract -> Nat -> list/List Bool
 init-lent-allowed params lent-opt idx = case params of
   [] -> []
   code : rest ->
     let flag = if is-counted-class code then unit-mode-at lent-opt idx else True in
     flag : (init-lent-allowed rest lent-opt (idx + 1))
 
-init-lent-seen: List Nat -> Option LentContract -> Nat -> List Bool
+init-lent-seen: list/List Nat -> Option LentContract -> Nat -> list/List Bool
 init-lent-seen params lent-opt idx = case params of
   [] -> []
   code : rest ->
     let flag = if is-counted-class code then unit-mode-at lent-opt idx else False in
     flag : (init-lent-seen rest lent-opt (idx + 1))
 
-merge-lent-allowed: List Nat -> List Bool -> Option LentContract -> Nat -> List Bool
+merge-lent-allowed: list/List Nat -> list/List Bool -> Option LentContract -> Nat -> list/List Bool
 merge-lent-allowed params old lent-opt idx = case (params, old) of
   (code : prest, a : arest) ->
     let next = if is-counted-class code then a && unit-mode-at lent-opt idx else a in
     next : (merge-lent-allowed prest arest lent-opt (idx + 1))
   other -> []
 
-merge-lent-seen: List Nat -> List Bool -> Option LentContract -> Nat -> List Bool
+merge-lent-seen: list/List Nat -> list/List Bool -> Option LentContract -> Nat -> list/List Bool
 merge-lent-seen params old lent-opt idx = case (params, old) of
   (code : prest, s : srest) ->
     let next = if is-counted-class code then s || unit-mode-at lent-opt idx else s in
     next : (merge-lent-seen prest srest lent-opt (idx + 1))
   other -> []
 
-accum-lent-unit: String -> List Nat -> Option LentContract -> (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum)
+accum-lent-unit: String -> list/List Nat -> Option LentContract -> (list/List String, HashMap String LentAccum) -> (list/List String, HashMap String LentAccum)
 accum-lent-unit key params lent-opt state = case state of
-  (keys, accums) -> case hash-map-lookup key accums of
+  (keys, accums) -> case hash-map/lookup key accums of
     None ->
       let entry = LentAccum (init-lent-allowed params lent-opt 0) (init-lent-seen params lent-opt 0) in
-      (key : keys, hash-map-insert key entry accums)
+      (key : keys, hash-map/insert key entry accums)
     Some (LentAccum old-allowed old-seen) ->
       let entry =
-            if list-length old-allowed /= list-length params then
-              let z = repeat-false (list-length old-allowed) in LentAccum z z
+            if length-nat old-allowed /= length-nat params then
+              let z = repeat-false (length-nat old-allowed) in LentAccum z z
             else LentAccum (merge-lent-allowed params old-allowed lent-opt 0) (merge-lent-seen params old-seen lent-opt 0) in
-      (keys, hash-map-insert key entry accums)
+      (keys, hash-map/insert key entry accums)
 
-zip-bool-and: List Bool -> List Bool -> List Bool
+zip-bool-and: list/List Bool -> list/List Bool -> list/List Bool
 zip-bool-and xs ys = zip-with (\a b -> a && b) xs ys
 
-finalize-lent-table: List String -> HashMap String LentAccum -> HashMap String (List Bool) -> HashMap String (List Bool)
+finalize-lent-table: list/List String -> HashMap String LentAccum -> HashMap String (list/List Bool) -> HashMap String (list/List Bool)
 finalize-lent-table keys accums out = case keys of
   [] -> out
   key : rest ->
-    let next = (case hash-map-lookup key accums of
+    let next = (case hash-map/lookup key accums of
           Some (LentAccum allowed seen) ->
             let mask = zip-bool-and allowed seen in
-            if any (\b -> b) mask then hash-map-insert key mask out else out
+            if any (\b -> b) mask then hash-map/insert key mask out else out
           None -> out) in
     finalize-lent-table rest accums next
 
-finish-mask: (List String, HashMap String LentAccum) -> HashMap String (List Bool) -> HashMap String (List Bool)
+finish-mask: (list/List String, HashMap String LentAccum) -> HashMap String (list/List Bool) -> HashMap String (list/List Bool)
 finish-mask (keys, accums) out = finalize-lent-table keys accums out
 
-unit-non-escape-at: Option (List Bool) -> Nat -> Bool
+unit-non-escape-at: Option (list/List Bool) -> Nat -> Bool
 unit-non-escape-at non-esc-opt idx = case non-esc-opt of
   Some ne -> lent-mode-at ne idx
   None -> False
 
-init-non-esc-allowed: List Nat -> Option (List Bool) -> Nat -> List Bool
+init-non-esc-allowed: list/List Nat -> Option (list/List Bool) -> Nat -> list/List Bool
 init-non-esc-allowed params ne-opt idx = case params of
   [] -> []
   code : rest ->
     let flag = if is-counted-class code then unit-non-escape-at ne-opt idx else True in
     flag : (init-non-esc-allowed rest ne-opt (idx + 1))
 
-init-non-esc-seen: List Nat -> Option (List Bool) -> Nat -> List Bool
+init-non-esc-seen: list/List Nat -> Option (list/List Bool) -> Nat -> list/List Bool
 init-non-esc-seen params ne-opt idx = case params of
   [] -> []
   code : rest ->
     let flag = if is-counted-class code then unit-non-escape-at ne-opt idx else False in
     flag : (init-non-esc-seen rest ne-opt (idx + 1))
 
-merge-non-esc-allowed: List Nat -> List Bool -> Option (List Bool) -> Nat -> List Bool
+merge-non-esc-allowed: list/List Nat -> list/List Bool -> Option (list/List Bool) -> Nat -> list/List Bool
 merge-non-esc-allowed params old ne-opt idx = case (params, old) of
   (code : prest, a : arest) ->
     let next = if is-counted-class code then a && unit-non-escape-at ne-opt idx else a in
     next : (merge-non-esc-allowed prest arest ne-opt (idx + 1))
   other -> []
 
-merge-non-esc-seen: List Nat -> List Bool -> Option (List Bool) -> Nat -> List Bool
+merge-non-esc-seen: list/List Nat -> list/List Bool -> Option (list/List Bool) -> Nat -> list/List Bool
 merge-non-esc-seen params old ne-opt idx = case (params, old) of
   (code : prest, s : srest) ->
     let next = if is-counted-class code then s || unit-non-escape-at ne-opt idx else s in
     next : (merge-non-esc-seen prest srest ne-opt (idx + 1))
   other -> []
 
-accum-non-esc-unit: String -> List Nat -> Option (List Bool) -> (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum)
+accum-non-esc-unit: String -> list/List Nat -> Option (list/List Bool) -> (list/List String, HashMap String LentAccum) -> (list/List String, HashMap String LentAccum)
 accum-non-esc-unit key params ne-opt state = case state of
-  (keys, accums) -> case hash-map-lookup key accums of
+  (keys, accums) -> case hash-map/lookup key accums of
     None ->
       let entry = LentAccum (init-non-esc-allowed params ne-opt 0) (init-non-esc-seen params ne-opt 0) in
-      (key : keys, hash-map-insert key entry accums)
+      (key : keys, hash-map/insert key entry accums)
     Some (LentAccum old-allowed old-seen) ->
       let entry =
-            if list-length old-allowed /= list-length params then
-              let z = repeat-false (list-length old-allowed) in LentAccum z z
+            if length-nat old-allowed /= length-nat params then
+              let z = repeat-false (length-nat old-allowed) in LentAccum z z
             else LentAccum (merge-non-esc-allowed params old-allowed ne-opt 0) (merge-non-esc-seen params old-seen ne-opt 0) in
-      (keys, hash-map-insert key entry accums)
+      (keys, hash-map/insert key entry accums)
 
-parse-nats: Json -> Option (List Nat)
+parse-nats: Json -> Option (list/List Nat)
 parse-nats doc = case doc of
   JArr (JNum n) rest | n >= 0 ->
     (case parse-nats rest of
-      Some more -> Some (nat-from-int n : more)
+      Some more -> Some (from-int n : more)
       None -> None)
   JArrEnd -> Some []
   other -> None
 
-parse-lss-targets: Json -> Option (List LssTarget)
+parse-lss-targets: Json -> Option (list/List LssTarget)
 parse-lss-targets doc = case doc of
   JArr (JArr (JStr sym) (JArr (JNum elen) (JArr (JNum ar) JArrEnd))) rest | elen >= 0 && ar >= 0 ->
     (case parse-lss-targets rest of
-      Some more -> Some (LssTarget sym (nat-from-int elen) (nat-from-int ar) [] : more)
+      Some more -> Some (LssTarget sym (from-int elen) (from-int ar) [] : more)
       None -> None)
   JArrEnd -> Some []
   other -> None
 
 -- Legacy target triples have no projection. Positional rows are
 -- accepted only as a complete vector, one per target in wire order.
-attach-captures: Nat -> List LssTarget -> Json -> Option (List LssTarget)
+attach-captures: Nat -> list/List LssTarget -> Json -> Option (list/List LssTarget)
 attach-captures count targets rows = case (targets, rows) of
   ([], JArrEnd) -> Some []
   (target : rest, JArr row more) -> case (parse-nats row, attach-captures count rest more) of
-    (Some slots, Some tail) | list-length slots == target.env-len && target.env-len < target.arity
+    (Some slots, Some tail) | length-nat slots == target.env-len && target.env-len < target.arity
         && not (any (\i -> i >= count) slots) ->
       Some (LssTarget { ..target, capture-params = slots } : tail)
     _ -> None
   _ -> None
 
-parse-lss-summary: List Nat -> Json -> Result String (Option LssUnitSummary)
+parse-lss-summary: list/List Nat -> Json -> Result String (Option LssUnitSummary)
 parse-lss-summary params doc = case doc of
   JNull -> Ok None
   other ->
@@ -612,41 +615,41 @@ parse-lss-summary params doc = case doc of
       (Some rc, Some rp, Some rt, Some cp) ->
         (case field "ret_capture_params" doc of
           JNull -> Ok (Some (LssUnitSummary rc rp rt cp))
-          rows -> case attach-captures (list-length params) rt rows of
-            Some targets | rc && list-length cp == list-length params -> Ok (Some (LssUnitSummary rc rp targets cp))
+          rows -> case attach-captures (length-nat params) rt rows of
+            Some targets | rc && length-nat cp == length-nat params -> Ok (Some (LssUnitSummary rc rp targets cp))
             _ -> Ok None)
       other2 -> Err "malformed runtime object lss summary"
 
 -- Preserve the first summary error, but report it only after checking
 -- every unit and the interface identity, as in the admission protocol.
-add-unit-summary: String -> List Nat -> Json -> Result String (HashMap String LssUnitSummary) -> Result String (HashMap String LssUnitSummary)
+add-unit-summary: String -> list/List Nat -> Json -> Result String (HashMap String LssUnitSummary) -> Result String (HashMap String LssUnitSummary)
 add-unit-summary name params doc current = case current of
   Err _ -> current
   Ok acc -> case parse-lss-summary params doc of
     Err message -> Err message
     Ok None -> current
-    Ok (Some sum) -> Ok (hash-map-insert name sum (hash-map-insert (interface-global name) sum acc))
+    Ok (Some sum) -> Ok (hash-map/insert name sum (hash-map/insert (interface-global name) sum acc))
 
-family-logical-slot: Nat -> List (Nat, Nat, List Nat) -> Option Nat
+family-logical-slot: Nat -> list/List (Nat, Nat, list/List Nat) -> Option Nat
 family-logical-slot phys slots =
   case find (\(logical, p, codes) -> p == phys) slots of
     Some (logical, p, codes) -> Some logical
     None -> None
 
-raw-object-family-slots: String -> HashMap String Json -> Option (List (Nat, Nat, List Nat))
-raw-object-family-slots owner families = case hash-map-lookup owner families of
+raw-object-family-slots: String -> HashMap String Json -> Option (list/List (Nat, Nat, list/List Nat))
+raw-object-family-slots owner families = case hash-map/lookup owner families of
   Some row -> (case field "declared_methods" row of
-    JNum count | count >= 0 -> family-slots (field "slots" row) (nat-from-int count) 0
+    JNum count | count >= 0 -> family-slots (field "slots" row) (from-int count) 0
     other -> None)
   None -> None
 
-collect-dict-methods-lent: String -> Option (List (Nat, Nat, List Nat)) -> Json -> Nat -> HashMap String RuntimeUnit -> (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum)
+collect-dict-methods-lent: String -> Option (list/List (Nat, Nat, list/List Nat)) -> Json -> Nat -> HashMap String RuntimeUnit -> (list/List String, HashMap String LentAccum) -> (list/List String, HashMap String LentAccum)
 collect-dict-methods-lent factory-global family-opt methods phys units-map state = case methods of
   JArr (JStr method-name) rest ->
     let logical-opt = (case family-opt of
           Some slots -> family-logical-slot phys slots
           None -> Some phys) in
-    let next = (case (logical-opt, hash-map-lookup method-name units-map) of
+    let next = (case (logical-opt, hash-map/lookup method-name units-map) of
           (Some logical, Some unit) ->
             let key = factory-global <> "#" <> nat-to-string logical in
             accum-lent-unit key (unit.params) (unit.lent) state
@@ -654,7 +657,7 @@ collect-dict-methods-lent factory-global family-opt methods phys units-map state
     collect-dict-methods-lent factory-global family-opt rest (phys + 1) units-map next
   other -> state
 
-collect-lent-methods: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String Json -> (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum)
+collect-lent-methods: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String Json -> (list/List String, HashMap String LentAccum) -> (list/List String, HashMap String LentAccum)
 collect-lent-methods rows units-map instances families state = case rows of
   JObj key row rest ->
     let base-factory = base-unit-symbol key in
@@ -662,7 +665,7 @@ collect-lent-methods rows units-map instances families state = case rows of
           (case (field "class" row, field "context_arity" row, classes (field "fields" row)) of
             (JStr owner, JNum count, Some fields) | count >= 0 ->
               let methods = field "methods" row in
-              if function-fields-only units-map fields methods (nat-from-int count) then
+              if function-fields-only units-map fields methods (from-int count) then
                 collect-dict-methods-lent (interface-global base-factory) (raw-object-family-slots owner families) methods 0 units-map state
               else state
             other -> state) in
@@ -674,23 +677,23 @@ finish-inventory (UnitInventory functions borrowed non-escaping summaries public
   case summaries of
     Err message -> Err message
     Ok lss ->
-      let methods = collect-lent-methods dicts-doc functions (base.instances) (base.families) ([], hash-map-empty) in
+      let methods = collect-lent-methods dicts-doc functions (base.instances) (base.families) ([], hash-map/empty) in
       Ok (RuntimeObject functions (base.exports) (base.instances) (base.dictionaries) (base.families) (base.constructors)
         (finish-mask borrowed (base.lent-fns)) (finish-mask methods (base.lent-methods))
         (finish-mask non-escaping (base.non-escape-fns)) lss public-units)
 -- The first row for a key wins, as in an ordered metadata lookup.
 index-dictionaries: Json -> HashMap String Json
-index-dictionaries rows = merge-dictionaries rows hash-map-empty
+index-dictionaries rows = merge-dictionaries rows hash-map/empty
 merge-dictionaries: Json -> HashMap String Json -> HashMap String Json
 merge-dictionaries rows acc = case rows of
-  JObj key value rest -> hash-map-insert key value (merge-dictionaries rest acc)
+  JObj key value rest -> hash-map/insert key value (merge-dictionaries rest acc)
   other -> acc
 index-families: Json -> HashMap String Json
-index-families rows = merge-families rows hash-map-empty
+index-families rows = merge-families rows hash-map/empty
 merge-families: Json -> HashMap String Json -> HashMap String Json
 merge-families rows acc = case rows of
   JArr row rest -> (case (field "class" row, field "declared_methods" row) of
-    (JStr name, JNum count) -> hash-map-insert name row (merge-families rest acc)
+    (JStr name, JNum count) -> hash-map/insert name row (merge-families rest acc)
     other -> merge-families rest acc)
   other -> acc
 merge-json-objects: Json -> Json -> Json
@@ -710,7 +713,7 @@ extend-runtime-object base iface delta =
     families1 = merge-families (field "method_families" delta) (base.families)
     dicts1 = merge-dictionaries dicts-doc (base.dictionaries)
     ctors1 = merge-json-objects (field "constructors" delta) (base.constructors)
-  in case units units-doc exports1 (base.units) ([], hash-map-empty) ([], hash-map-empty)
+  in case units units-doc exports1 (base.units) ([], hash-map/empty) ([], hash-map/empty)
             (Ok (base.lss-summaries)) (base.exported-unit-list) of
     Err message -> Err message
     Ok inventory ->
@@ -718,7 +721,7 @@ extend-runtime-object base iface delta =
             dictionaries = dicts1, families = families1, constructors = ctors1 } in
       finish-inventory inventory dicts-doc updated
 
-exported-symbols: List LoadedInterface -> HashMap String () -> HashMap String ()
+exported-symbols: list/List LoadedInterface -> HashMap String () -> HashMap String ()
 exported-symbols interfaces symbols = foldl (\acc first -> type-ctor-symbols (field "types" (field "exports" ((first: LoadedInterface).doc))) (value-symbols (first.values) acc)) symbols interfaces
 type-ctor-symbols: Json -> HashMap String () -> HashMap String ()
 type-ctor-symbols rows symbols = case rows of
@@ -727,34 +730,34 @@ type-ctor-symbols rows symbols = case rows of
 ctor-row-symbols: Json -> HashMap String () -> HashMap String ()
 ctor-row-symbols rows symbols = case rows of
   JArr row rest -> case field "symbol" row of
-    JStr sym -> ctor-row-symbols rest (hash-map-insert sym () symbols)
+    JStr sym -> ctor-row-symbols rest (hash-map/insert sym () symbols)
     other -> ctor-row-symbols rest symbols
   other -> symbols
-value-symbols: List ImportedValue -> HashMap String () -> HashMap String ()
-value-symbols values symbols = foldl (\acc first -> hash-map-insert ((first: ImportedValue).symbol) () acc) symbols values
+value-symbols: list/List ImportedValue -> HashMap String () -> HashMap String ()
+value-symbols values symbols = foldl (\acc first -> hash-map/insert ((first: ImportedValue).symbol) () acc) symbols values
 
 -- Materialize the ABI tables after the admission layer has checked the
 -- target, code identity and producer contracts. Propagate both errors
 -- in the same order as the unit decoder.
-runtime-inventory: List LoadedInterface -> Json -> Result String Bool -> Result String RuntimeObject
+runtime-inventory: list/List LoadedInterface -> Json -> Result String Bool -> Result String RuntimeObject
 runtime-inventory interfaces doc matched =
   (let units-doc = field "units" doc in
    let dicts-doc = field "dictionaries" doc in
-   let exports = exported-symbols interfaces hash-map-empty in
-   case (units units-doc exports hash-map-empty ([], hash-map-empty) ([], hash-map-empty) (Ok hash-map-empty) [], matched) of
+   let exports = exported-symbols interfaces hash-map/empty in
+   case (units units-doc exports hash-map/empty ([], hash-map/empty) ([], hash-map/empty) (Ok hash-map/empty) [], matched) of
     (Ok inventory, Ok matches) ->
       if matches then
-        let instances = exported-instances interfaces hash-map-empty
+        let instances = exported-instances interfaces hash-map/empty
             families = index-families (field "method_families" doc)
-            base = RuntimeObject hash-map-empty exports instances (index-dictionaries dicts-doc) families (field "constructors" doc)
-              hash-map-empty hash-map-empty hash-map-empty hash-map-empty []
+            base = RuntimeObject hash-map/empty exports instances (index-dictionaries dicts-doc) families (field "constructors" doc)
+              hash-map/empty hash-map/empty hash-map/empty hash-map/empty []
         in finish-inventory inventory dicts-doc base
       else Err "runtime object checked interface identity mismatch"
     (Err message, other-files) -> Err message
     (other-units, Err message) -> Err message)
 
 byte-at: Bytes -> Nat -> Nat
-byte-at src i = if i < bytes-len src then bytes-get src i else 256
+byte-at src i = if i < len src then get src i else 256
 #[diverges]
 
 -- Encode every UTF-8 byte, so source operators and non-ASCII names cannot
@@ -765,27 +768,27 @@ hex-digit n = if n < 10 then 48 + n else if n < 16 then 55 + n else 48
 #[diverges]
 write-llvm-bytes: Bytes -> Nat -> Bytes -> Nat -> Unit
 write-llvm-bytes input index output pos =
-  if index < bytes-len input && pos + 2 < bytes-len output then
-    let byte = bytes-get input index
-        slash = bytes-set output pos 92
-        high = bytes-set output (pos + 1) (hex-digit (byte / 16))
-        low = bytes-set output (pos + 2) (hex-digit (byte % 16))
+  if index < len input && pos + 2 < len output then
+    let byte = get input index
+        slash = bytes/set output pos 92
+        high = bytes/set output (pos + 1) (hex-digit (byte / 16))
+        low = bytes/set output (pos + 2) (hex-digit (byte % 16))
     in write-llvm-bytes input (index + 1) output (pos + 3)
   else ()
 
 -- Each byte becomes exactly three ASCII bytes, including the backslash.
 llvm-bytes: Bytes -> String
-llvm-bytes bytes = let output = bytes-new (3 * bytes-len bytes) in
+llvm-bytes bytes = let output = bytes/new (3 * len bytes) in
   let filled = write-llvm-bytes bytes 0 output 0 in
-  case string-from-bytes output of Some text -> text; None -> ""
+  case from-bytes output of Some text -> text; None -> ""
 llvm-object-symbol: String -> String
-llvm-object-symbol name = "@\"" <> llvm-bytes (string-to-bytes name) <> "\""
+llvm-object-symbol name = "@\"" <> llvm-bytes (to-bytes name) <> "\""
 llvm-data-bytes: String -> String
-llvm-data-bytes text = let bytes = string-to-bytes text in
+llvm-data-bytes text = let bytes = to-bytes text in
   if plain-llvm-bytes bytes 0 then text else llvm-bytes bytes
 #[diverges]
 plain-llvm-bytes: Bytes -> Nat -> Bool
-plain-llvm-bytes bytes offset = if offset < bytes-len bytes then
-  let byte = bytes-get bytes offset in
+plain-llvm-bytes bytes offset = if offset < len bytes then
+  let byte = get bytes offset in
   byte >= 32 && byte <= 126 && byte /= 34 && byte /= 92 && plain-llvm-bytes bytes (offset + 1)
   else True

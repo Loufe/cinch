@@ -17,10 +17,12 @@
 --   5. Static thread-locality (`program-uses-concurrency`) and nullary enum
 --      detection (`is-immortal-enum-data`).
 
+import data/hash-map as hash-map
+import data/string as string
 import cinch/nominal (GlobalSymbol)
 import category/foldable (foldr)
 import data/list hiding (foldr)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import text/scan (string-starts-with)
 import cinch/soa/table (any-flag)
 import cinch/core/arena (CoreArena, core-arena-flatten, core-arena-referenced-locals, core-arena-local-use-counts)
@@ -51,7 +53,7 @@ data ImportedBorrows = {
 
 }
 empty-imported-borrows: ImportedBorrows
-empty-imported-borrows = ImportedBorrows hash-map-empty hash-map-empty hash-map-empty
+empty-imported-borrows = ImportedBorrows empty empty empty
 
 split-non-escape-with-lent: List Bool -> Option (List Bool) -> Nat -> (List Bool, List Bool)
 split-non-escape-with-lent ne lent-opt idx = case ne of
@@ -89,24 +91,24 @@ hashmap-mono-suffix-global evidence = case evidence of
 hashmap-mono-borrow-key: String -> Nat -> List CoreEvidence -> Option String
 hashmap-mono-borrow-key name argc evidence =
   let prefix-opt =
-        if name == "i.data$2fhash$2dmap$2ehash$2dmap$2dlookup" && argc == 2 then Some name
-        else if name == "i.data$2fhash$2dmap$2ehash$2dmap$2dinsert" && argc == 3 then Some name
-        else if name == "i.data$2fhash$2dmap$2ehash$2dmap$2ddelete" && argc == 2 then Some name
+        if name == "i.data$2fhash$2dmap$2elookup" && argc == 2 then Some name
+        else if name == "i.data$2fhash$2dmap$2einsert" && argc == 3 then Some name
+        else if name == "i.data$2fhash$2dmap$2edelete" && argc == 2 then Some name
         else None in
   case prefix-opt of
     None -> None
     Some prefix -> case hashmap-mono-suffix-global evidence of
-      Some suffix -> Some (string-concat prefix suffix)
+      Some suffix -> Some (string/concat prefix suffix)
       None -> None
 
 lookup-exact-mask: String -> Nat -> HashMap String (List Bool) -> Option (List Bool)
-lookup-exact-mask key n-args table = case hash-map-lookup key table of
-  Some mask | list-length mask == n-args -> Some mask
+lookup-exact-mask key n-args table = case hash-map/lookup key table of
+  Some mask | length-nat mask == n-args -> Some mask
   other -> None
 
 lookup-ev-mask: String -> Nat -> Nat -> HashMap String (List Bool) -> Option (List Bool)
-lookup-ev-mask key n-ev n-args table = case hash-map-lookup key table of
-  Some full | list-length full == n-ev + n-args -> Some (drop n-ev full)
+lookup-ev-mask key n-ev n-args table = case hash-map/lookup key table of
+  Some full | length-nat full == n-ev + n-args -> Some (drop n-ev full)
   other -> None
 
 -- Resolve a Core call head against imported cross-object `lent` masks.
@@ -118,12 +120,12 @@ lookup-imported-call-mask h n-args imported = case h of
     (case hashmap-mono-borrow-key name n-args evidence of
       Some mono-key -> (case lookup-exact-mask mono-key n-args (imported.imported-fns) of
         Some m -> Some m
-        None -> lookup-ev-mask name (list-length evidence) n-args (imported.imported-fns))
-      None -> lookup-ev-mask name (list-length evidence) n-args (imported.imported-fns))
+        None -> lookup-ev-mask name (length-nat evidence) n-args (imported.imported-fns))
+      None -> lookup-ev-mask name (length-nat evidence) n-args (imported.imported-fns))
   CMethod sp ty name owner slot actuals evidence ->
     (case evidence of
       [CEInstance _ _ factory _ subdicts] ->
-        let key = string-concat factory (string-concat "#" (nat-to-string slot)) in
+        let key = string/concat factory (string/concat "#" (nat-to-string slot)) in
         lookup-ev-mask key (evidence-arg-count subdicts) n-args (imported.imported-methods)
       other -> None)
   other -> None
@@ -143,14 +145,14 @@ clear-indices mask idxs = case idxs of
 
 same-bool-maps: List CoreDefinition -> HashMap String (List Bool) -> HashMap String (List Bool) -> Bool
 same-bool-maps definitions left right =
-  all (\d -> case (hash-map-lookup (d: CoreDefinition).name left, hash-map-lookup (d: CoreDefinition).name right) of
+  all (\d -> case (hash-map/lookup (d: CoreDefinition).name left, hash-map/lookup (d: CoreDefinition).name right) of
     (None, None) -> True
     (Some a, Some b) -> a == b
     _ -> False) definitions
 
 same-arena-phases: List CoreDefinition -> HashMap String Bool -> HashMap String Bool -> Bool
 same-arena-phases definitions left right =
-  all (\d -> case (hash-map-lookup (d: CoreDefinition).name left, hash-map-lookup (d: CoreDefinition).name right) of
+  all (\d -> case (hash-map/lookup (d: CoreDefinition).name left, hash-map/lookup (d: CoreDefinition).name right) of
     (None, None) -> True
     (Some a, Some b) -> a == b
     _ -> False) definitions
@@ -309,7 +311,7 @@ arm-has-reuse-alloc arity term =
     CTuple sp ty fields -> tuple-arg-count fields == arity
     other -> case call-head term of
       CUse sp ty (GlobalSymbol name) role actuals | role == "constructor" ->
-        list-length (call-args term []) == arity
+        length-nat (call-args term []) == arity
       other -> False
 
 #[diverges]
@@ -576,13 +578,13 @@ frame-borrow-app: List (Nat, Nat) -> HashMap String (List Bool) -> Bool -> CoreT
 frame-borrow-app pids fborrows in-case-scrut term unsafe =
   let h = call-head term
       args = call-args term []
-      n-args = list-length args
+      n-args = length-nat args
   in case h of
     CUse sp ty (GlobalSymbol name) role actuals | not in-case-scrut && not (role == "foreign") && not (role == "constructor") ->
       if is-readonly-builtin-name name then
         frame-borrow-readonly-args pids fborrows args unsafe
-      else (case hash-map-lookup name fborrows of
-        Some bm | list-length bm == n-args -> frame-borrow-call-args pids fborrows args bm 0 unsafe
+      else (case hash-map/lookup name fborrows of
+        Some bm | length-nat bm == n-args -> frame-borrow-call-args pids fborrows args bm 0 unsafe
         other -> frame-borrow-list pids fborrows args unsafe)
     other ->
       let u1 = frame-borrow-term pids fborrows False h unsafe in
@@ -637,23 +639,23 @@ init-frame-borrows defs borrows owned-only acc = case defs of
   [] -> ([], acc)
   d : rest -> case init-frame-borrows rest borrows owned-only acc of
     (elig, m) ->
-      let blocked = case hash-map-lookup (d.name) owned-only of Some True -> True; other -> False in
+      let blocked = case hash-map/lookup (d.name) owned-only of Some True -> True; other -> False in
       if blocked then (elig, m)
-      else case hash-map-lookup (d.name) borrows of
-        Some mask | any-flag mask -> ((d, list-length mask) : elig, hash-map-insert (d.name) mask m)
+      else case hash-map/lookup (d.name) borrows of
+        Some mask | any-flag mask -> ((d, length-nat mask) : elig, hash-map/insert (d.name) mask m)
         other -> (elig, m)
 
 apply-bool-updates: List (String, List Bool) -> HashMap String (List Bool) -> Bool -> (HashMap String (List Bool), Bool)
 apply-bool-updates updates m changed = case updates of
   [] -> (m, changed)
-  (name, mask) : rest -> apply-bool-updates rest (hash-map-insert name mask m) True
+  (name, mask) : rest -> apply-bool-updates rest (hash-map/insert name mask m) True
 
 frame-borrow-batch: HashMap String (List Bool) -> List (CoreDefinition, Nat) -> List (String, List Bool) -> (List (String, List Bool), List (CoreDefinition, Nat))
 frame-borrow-batch fborrows batch updates = case batch of
   [] -> (reverse updates, [])
   (d, arity) : rest ->
     let name = d.name in
-    let cur = (case hash-map-lookup name fborrows of Some m -> m; None -> []) in
+    let cur = (case hash-map/lookup name fborrows of Some m -> m; None -> []) in
     if not (any-flag cur) then frame-borrow-batch fborrows rest updates
     else
       let bad = frame-borrow-clauses (d.clauses) cur fborrows []
@@ -679,7 +681,7 @@ frame-borrow-merge-batches batches m changed active-rev = case batches of
 
 frame-borrow-sweep: List (CoreDefinition, Nat) -> HashMap String (List Bool) -> (HashMap String (List Bool), Bool, List (CoreDefinition, Nat))
 frame-borrow-sweep elig fborrows =
-  if list-length elig < 32 then
+  if length-nat elig < 32 then
     case frame-borrow-batch fborrows elig [] of
       (us, active) -> case apply-bool-updates us fborrows False of
         (m1, ch1) -> (m1, ch1, active)
@@ -690,7 +692,7 @@ frame-borrow-sweep elig fborrows =
 
 frame-borrow-fixpoint: Nat -> List (CoreDefinition, Nat) -> HashMap String (List Bool) -> HashMap String (List Bool)
 frame-borrow-fixpoint fuel elig fborrows =
-  if fuel == 0 then hash-map-empty
+  if fuel == 0 then empty
   else case frame-borrow-sweep elig fborrows of
     (next, True, active) -> frame-borrow-fixpoint (fuel - 1) active next
     (next, False, _) -> next
@@ -700,10 +702,10 @@ frame-borrow-fixpoint fuel elig fborrows =
 -- or opaque imported calls — safe to receive stack-allocated `RC_FRAME` blocks.
 compute-frame-borrows: List CoreDefinition -> HashMap String (List Bool) -> HashMap String Bool -> HashMap String (List Bool)
 compute-frame-borrows definitions borrows owned-only =
-  case init-frame-borrows definitions borrows owned-only hash-map-empty of
+  case init-frame-borrows definitions borrows owned-only empty of
     (elig, initial) ->
       let settled = frame-borrow-fixpoint 4096 elig initial in
-      prune-bool-map elig settled hash-map-empty
+      prune-bool-map elig settled empty
 
 -- Collect parameter indices that may escape (returned, stored, captured,
 -- passed to a non-consumed/non-borrowed callee, or forwarded to a consumed
@@ -783,18 +785,18 @@ escape-app: List (Nat, Nat) -> List Nat -> HashMap String (List Bool) -> HashMap
 escape-app pids singles borrows consumed imported in-tail in-case-scrut term escaped =
   let h = call-head term
       args = call-args term []
-      n-args = list-length args
+      n-args = length-nat args
   in case h of
     CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
       if is-readonly-builtin-name name then
         escape-readonly-args pids singles borrows consumed imported args escaped
       else
         let (imp-b, imp-c) = imported-frame-masks name n-args imported in
-        let bmask = if in-case-scrut then None else (case hash-map-lookup name borrows of
-              Some bm | list-length bm == n-args -> Some bm
+        let bmask = if in-case-scrut then None else (case hash-map/lookup name borrows of
+              Some bm | length-nat bm == n-args -> Some bm
               other -> imp-b) in
-        let cmask = (case hash-map-lookup name consumed of
-              Some cm | list-length cm == n-args -> Some cm
+        let cmask = (case hash-map/lookup name consumed of
+              Some cm | length-nat cm == n-args -> Some cm
               other -> imp-c) in
         (case (bmask, cmask) of
           (None, None) -> escape-list pids singles borrows consumed imported False args escaped
@@ -880,7 +882,7 @@ consumed-eligible d =
   if name == "main" || name == "Main.main" then None
   else case (d.givens, d.openings, d.clauses) of
     ([], [], (CoreClause sp pats body) : rest) ->
-      let n = list-length (own-runtime-params pats) in
+      let n = length-nat (own-runtime-params pats) in
       if n == 0 then None else Some n
     other -> None
 
@@ -889,7 +891,7 @@ init-consumed defs acc = case defs of
   [] -> ([], acc)
   d : rest -> case init-consumed rest acc of
     (elig, m) -> case consumed-eligible d of
-      Some arity -> ((d, arity) : elig, hash-map-insert (d.name) (replicate arity True) m)
+      Some arity -> ((d, arity) : elig, hash-map/insert (d.name) (replicate arity True) m)
       None -> (elig, m)
 
 consumed-batch: HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> List (CoreDefinition, Nat) -> List (String, List Bool) -> (List (String, List Bool), List (CoreDefinition, Nat))
@@ -897,7 +899,7 @@ consumed-batch borrows consumed imported batch updates = case batch of
   [] -> (reverse updates, [])
   (d, arity) : rest ->
     let name = d.name in
-    let cur = (case hash-map-lookup name consumed of Some m -> m; None -> []) in
+    let cur = (case hash-map/lookup name consumed of Some m -> m; None -> []) in
     if not (any-flag cur) then consumed-batch borrows consumed imported rest updates
     else
       let esc = escape-clauses (d.clauses) borrows consumed imported []
@@ -911,7 +913,7 @@ consumed-batch borrows consumed imported batch updates = case batch of
 
 consumed-sweep: List (CoreDefinition, Nat) -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> (HashMap String (List Bool), Bool, List (CoreDefinition, Nat))
 consumed-sweep elig borrows consumed imported =
-  if list-length elig < 32 then
+  if length-nat elig < 32 then
     case consumed-batch borrows consumed imported elig [] of
       (us, active) -> case apply-bool-updates us consumed False of
         (m1, ch1) -> (m1, ch1, active)
@@ -922,7 +924,7 @@ consumed-sweep elig borrows consumed imported =
 
 consumed-fixpoint: Nat -> List (CoreDefinition, Nat) -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> HashMap String (List Bool)
 consumed-fixpoint fuel elig borrows consumed imported =
-  if fuel == 0 then hash-map-empty
+  if fuel == 0 then empty
   else case consumed-sweep elig borrows consumed imported of
     (next, True, active) -> consumed-fixpoint (fuel - 1) active borrows next imported
     (next, False, _) -> next
@@ -932,8 +934,8 @@ prune-bool-map elig m out = case elig of
   [] -> out
   (d, arity) : rest ->
     let name = d.name in
-    let next = (case hash-map-lookup name m of
-          Some mask | any-flag mask -> hash-map-insert name mask out
+    let next = (case hash-map/lookup name m of
+          Some mask | any-flag mask -> hash-map/insert name mask out
           other -> out) in
     prune-bool-map rest m next
 
@@ -941,10 +943,10 @@ prune-bool-map elig m out = case elig of
 -- masks for stack/frame escape analysis.
 compute-consumed-params: List CoreDefinition -> HashMap String (List Bool) -> ImportedBorrows -> HashMap String (List Bool)
 compute-consumed-params definitions borrows imported =
-  case init-consumed definitions hash-map-empty of
+  case init-consumed definitions empty of
     (elig, initial) ->
       let settled = consumed-fixpoint 4096 elig borrows initial imported in
-      prune-bool-map elig settled hash-map-empty
+      prune-bool-map elig settled empty
 
 -- Classify how `let id = rhs in body` uses `id`:
 --   0 = escapes (must stay heap-allocated)
@@ -1047,7 +1049,7 @@ frame-use-app: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -
 frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
   let h = call-head term
       args = call-args term []
-      n-args = list-length args
+      n-args = length-nat args
   in case h of
     CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
       -- Tail call cannot pass a stack frame pointer (D104: musttail/self-loop overwrites frame).
@@ -1056,11 +1058,11 @@ frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
         frame-use-readonly-args needle borrows consumed imported args
       else
         let (imp-b, imp-c) = imported-frame-masks name n-args imported in
-        let bmask = if in-case-scrut then None else (case hash-map-lookup name borrows of
-              Some bm | list-length bm == n-args -> Some bm
+        let bmask = if in-case-scrut then None else (case hash-map/lookup name borrows of
+              Some bm | length-nat bm == n-args -> Some bm
               other -> imp-b) in
-        let cmask = (case hash-map-lookup name consumed of
-              Some cm | list-length cm == n-args -> Some cm
+        let cmask = (case hash-map/lookup name consumed of
+              Some cm | length-nat cm == n-args -> Some cm
               other -> imp-c) in
         frame-use-call-args needle borrows consumed imported args bmask cmask 0
     CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
@@ -1239,7 +1241,7 @@ term-non-escaping safe term = case term of
     if role == "constructor" then True
     else if role == "foreign" then False
     else if is-pure-non-escaping-builtin name then True
-    else (case hash-map-lookup name safe of Some True -> True; other -> False)
+    else (case hash-map/lookup name safe of Some True -> True; other -> False)
   CQualifiedUse sp ty (GlobalSymbol name) role actuals ev ->
     not (role == "foreign") && is-pure-closed-method ty ev
   CMethod sp ty name owner slot actuals ev ->
@@ -1283,7 +1285,7 @@ app-non-escaping safe term =
       if role == "constructor" then True
       else if role == "foreign" then False
       else if is-pure-non-escaping-builtin name then True
-      else (case hash-map-lookup name safe of Some True -> True; other -> False)
+      else (case hash-map/lookup name safe of Some True -> True; other -> False)
     CQualifiedUse sp ty (GlobalSymbol name) role actuals ev ->
       not (role == "foreign") && is-pure-closed-method ty ev
     CMethod sp ty name owner slot actuals ev ->
@@ -1322,23 +1324,23 @@ clauses-non-escaping safe clauses = case clauses of
 init-non-escaping: List CoreDefinition -> HashMap String Bool -> HashMap String Bool
 init-non-escaping defs acc = case defs of
   [] -> acc
-  d : rest -> init-non-escaping rest (hash-map-insert (d.name) True acc)
+  d : rest -> init-non-escaping rest (hash-map/insert (d.name) True acc)
 
 non-escaping-sweep: List CoreDefinition -> HashMap String Bool -> Bool -> (HashMap String Bool, Bool)
 non-escaping-sweep defs safe changed = case defs of
   [] -> (safe, changed)
   d : rest ->
     let name = d.name in
-    let cur = (case hash-map-lookup name safe of Some True -> True; other -> False) in
+    let cur = (case hash-map/lookup name safe of Some True -> True; other -> False) in
     if not cur then non-escaping-sweep rest safe changed
     else
       let ok = clauses-non-escaping safe (d.clauses) in
       if ok then non-escaping-sweep rest safe changed
-      else non-escaping-sweep rest (hash-map-insert name False safe) True
+      else non-escaping-sweep rest (hash-map/insert name False safe) True
 
 non-escaping-fixpoint: Nat -> List CoreDefinition -> HashMap String Bool -> HashMap String Bool
 non-escaping-fixpoint fuel defs safe =
-  if fuel == 0 then hash-map-empty
+  if fuel == 0 then empty
   else case non-escaping-sweep defs safe False of
     (next, True) -> non-escaping-fixpoint (fuel - 1) defs next
     (next, False) -> next
@@ -1348,7 +1350,7 @@ non-escaping-fixpoint fuel defs safe =
 term-calls-alloc-loop: HashMap String Bool -> CoreTerm -> Bool
 term-calls-alloc-loop alloc-loops term = case term of
   CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
-    (case hash-map-lookup name alloc-loops of Some True -> True; other -> False)
+    (case hash-map/lookup name alloc-loops of Some True -> True; other -> False)
   other -> terms-call-alloc-loop alloc-loops (runtime-term-children term)
 
 #[diverges]
@@ -1387,8 +1389,8 @@ collect-allocating-loops defs tail-groups acc = case defs of
   [] -> acc
   d : rest ->
     let name = d.name in
-    let next = case hash-map-lookup name tail-groups of
-          Some g -> if clauses-allocate-ctor (d.clauses) then hash-map-insert name True acc else acc
+    let next = case hash-map/lookup name tail-groups of
+          Some g -> if clauses-allocate-ctor (d.clauses) then hash-map/insert name True acc else acc
           None -> acc in
     collect-allocating-loops rest tail-groups next
 
@@ -1439,15 +1441,15 @@ clauses-call-self self clauses = case clauses of
 -- helper that produces scratch traffic. Each such function gets a bounded
 -- local phase arena freed immediately on return.
 compute-arena-phases: List CoreDefinition -> HashMap String (Nat, Nat) -> HashMap String Bool
-compute-arena-phases definitions tail-groups = hash-map-empty
+compute-arena-phases definitions tail-groups = empty
 
 select-arena-phases: List CoreDefinition -> HashMap String (Nat, Nat) -> HashMap String Bool -> HashMap String Bool -> HashMap String Bool -> HashMap String Bool
 select-arena-phases defs tail-groups safe alloc-loops out = case defs of
   [] -> out
   d : rest ->
     let name = d.name in
-    let in-tail-group = (case hash-map-lookup name tail-groups of Some g -> True; None -> False) in
-    let is-safe = (case hash-map-lookup name safe of Some True -> True; other -> False) in
+    let in-tail-group = (case hash-map/lookup name tail-groups of Some g -> True; None -> False) in
+    let is-safe = (case hash-map/lookup name safe of Some True -> True; other -> False) in
     let ok = not (name == "main" || name == "Main.main")
           && not in-tail-group
           && is-safe
@@ -1458,7 +1460,7 @@ select-arena-phases defs tail-groups safe alloc-loops out = case defs of
                   && not (clauses-call-self name (d.clauses))
                   && clauses-call-alloc-loop alloc-loops (d.clauses)
                 other -> False) in
-    let next = if ok then hash-map-insert name True out else out in
+    let next = if ok then hash-map/insert name True out else out in
     select-arena-phases rest tail-groups safe alloc-loops next
 
 -- =========================================================================
@@ -1547,7 +1549,7 @@ uniq-type-head-name ty = case refinement-view ty of
 type-is-non-nullary-unique-in: HashMap String Bool -> UType -> Bool
 type-is-non-nullary-unique-in ret-uniq ty =
   case uniq-type-head-name ty of
-    Some name -> (case hash-map-lookup (string-concat "#uniq:" name) ret-uniq of Some True -> True; _ -> False)
+    Some name -> (case hash-map/lookup (string/concat "#uniq:" name) ret-uniq of Some True -> True; _ -> False)
     None -> False
 
 -- A nonempty tuple or constructor made entirely of static addresses
@@ -1614,7 +1616,7 @@ app-is-unique-alloc ret-uniq term =
   case call-head term of
     CUse sp ty (GlobalSymbol name) role actuals ->
       if role == "constructor" then constructor-needs-storage term
-      else (case hash-map-lookup name ret-uniq of
+      else (case hash-map/lookup name ret-uniq of
         Some True -> True
         other -> False)
     other -> False
@@ -1629,7 +1631,7 @@ init-returns-unique defs active out = case defs of
     let eligible = case (d.givens, d.openings, d.clauses) of
           ([], [], first : more) -> True
           other -> False in
-    if eligible then init-returns-unique rest (d : active) (hash-map-insert (d.name) True out)
+    if eligible then init-returns-unique rest (d : active) (hash-map/insert (d.name) True out)
     else init-returns-unique rest active out
 
 step-returns-unique: List CoreDefinition -> HashMap String Bool -> List CoreDefinition -> HashMap String Bool -> Bool -> (List CoreDefinition, HashMap String Bool, Bool)
@@ -1637,7 +1639,7 @@ step-returns-unique active prev next-active out changed = case active of
   [] -> (reverse next-active, out, changed)
   d : rest ->
     if clauses-return-unique prev (d.clauses) then
-      step-returns-unique rest prev (d : next-active) (hash-map-insert (d.name) True out) changed
+      step-returns-unique rest prev (d : next-active) (hash-map/insert (d.name) True out) changed
     else
       step-returns-unique rest prev next-active out True
 
@@ -1645,7 +1647,7 @@ step-returns-unique active prev next-active out changed = case active of
 fixpoint-returns-unique: Nat -> List CoreDefinition -> HashMap String Bool -> HashMap String Bool
 fixpoint-returns-unique fuel active prev =
   if fuel == 0 then prev
-  else case step-returns-unique active prev [] hash-map-empty False of
+  else case step-returns-unique active prev [] empty False of
     (next-active, next, True) -> fixpoint-returns-unique (fuel - 1) next-active next
     (_, next, False) -> next
 
@@ -1653,5 +1655,5 @@ fixpoint-returns-unique fuel active prev =
 -- returns a freshly-allocated uniquely-owned non-nullary constructor/tuple.
 compute-returns-unique: List CoreDefinition -> HashMap String Bool
 compute-returns-unique defs =
-  case init-returns-unique defs [] hash-map-empty of
+  case init-returns-unique defs [] empty of
     (active, initial) -> fixpoint-returns-unique 4096 active initial

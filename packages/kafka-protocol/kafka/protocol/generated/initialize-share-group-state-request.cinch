@@ -2,23 +2,23 @@
 -- API key: 83 | Valid versions: 0 | Flexible versions: 0+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (KafkaString, mk-kafka-string, KafkaArray, empty-kafka-array, Uuid, null-uuid)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-i32-be, put-i64-be, run-put-with, get-i32-be, get-i64-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export InitializeShareGroupStateRequestPartitionData (..), default-initialize-share-group-state-request-partition-data, put-initialize-share-group-state-request-partition-data, get-initialize-share-group-state-request-partition-data, InitializeStateData (..), default-initialize-state-data
-export put-initialize-state-data, get-initialize-state-data, InitializeShareGroupStateRequest (..), default-initialize-share-group-state-request, put-initialize-share-group-state-request, get-initialize-share-group-state-request
-export encode-initialize-share-group-state-request, decode-initialize-share-group-state-request, initialize-share-group-state-request-meta, initialize-share-group-state-request-min-version, initialize-share-group-state-request-max-version
+export InitializeShareGroupStateRequestPartitionData (..), default-partition-data, put-partition-data, get-partition-data, InitializeStateData (..), default-initialize-state-data
+export put-initialize-state-data, get-initialize-state-data, InitializeShareGroupStateRequest (..), default, put, get
+export encode, decode, initialize-share-group-state-request-meta, min-version, max-version
 
 data InitializeShareGroupStateRequestPartitionData = {
   partition: I32,
@@ -26,18 +26,18 @@ data InitializeShareGroupStateRequestPartitionData = {
   start-offset: I64,
 
 }
-default-initialize-share-group-state-request-partition-data: InitializeShareGroupStateRequestPartitionData
-default-initialize-share-group-state-request-partition-data = InitializeShareGroupStateRequestPartitionData { partition = 0, state-epoch = 0, start-offset = 0 }
+default-partition-data: InitializeShareGroupStateRequestPartitionData
+default-partition-data = InitializeShareGroupStateRequestPartitionData { partition = 0, state-epoch = 0, start-offset = 0 }
 
-put-initialize-share-group-state-request-partition-data: I16 -> BytesBuilder %1 -> InitializeShareGroupStateRequestPartitionData -> BytesBuilder
-put-initialize-share-group-state-request-partition-data ver bb0 msg =
+put-partition-data: I16 -> BytesBuilder %1 -> InitializeShareGroupStateRequestPartitionData -> BytesBuilder
+put-partition-data ver bb0 msg =
   let bb1 = put-i32-be bb0 msg.partition in
   let bb2 = put-i32-be bb1 msg.state-epoch in
   let bb3 = put-i64-be bb2 msg.start-offset in
   if ge-i16 ver 0 then put-empty-tagged-fields bb3 else bb3
 
-get-initialize-share-group-state-request-partition-data: I16 -> Bytes -> I64 -> I64 -> Result WireError (InitializeShareGroupStateRequestPartitionData, I64)
-get-initialize-share-group-state-request-partition-data ver buf p0 end =
+get-partition-data: I16 -> Bytes -> I64 -> I64 -> Result Error (InitializeShareGroupStateRequestPartitionData, I64)
+get-partition-data ver buf p0 end =
   case get-i32-be buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -53,7 +53,7 @@ get-initialize-share-group-state-request-partition-data ver buf p0 end =
                   Ok (InitializeShareGroupStateRequestPartitionData { partition = v0, state-epoch = v1, start-offset = v2 }, p-tags)
 
 data InitializeStateData = {
-  topic-id: KafkaUuid,
+  topic-id: Uuid,
   partitions: KafkaArray InitializeShareGroupStateRequestPartitionData,
 
 }
@@ -63,15 +63,15 @@ default-initialize-state-data = InitializeStateData { topic-id = null-uuid, part
 put-initialize-state-data: I16 -> BytesBuilder %1 -> InitializeStateData -> BytesBuilder
 put-initialize-state-data ver bb0 msg =
   let bb1 = put-kafka-uuid bb0 msg.topic-id in
-  let bb2 = (put-versioned-array ver 0 (put-initialize-share-group-state-request-partition-data ver)) bb1 msg.partitions in
+  let bb2 = (put-versioned-array ver 0 (put-partition-data ver)) bb1 msg.partitions in
   if ge-i16 ver 0 then put-empty-tagged-fields bb2 else bb2
 
-get-initialize-state-data: I16 -> Bytes -> I64 -> I64 -> Result WireError (InitializeStateData, I64)
+get-initialize-state-data: I16 -> Bytes -> I64 -> I64 -> Result Error (InitializeStateData, I64)
 get-initialize-state-data ver buf p0 end =
   case get-kafka-uuid buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
-      case get-versioned-array ver 0 (get-initialize-share-group-state-request-partition-data ver) buf p1 end of
+      case get-versioned-array ver 0 (get-partition-data ver) buf p1 end of
         Err e -> Err e
         Ok (v1, p2) ->
           case (if ge-i16 ver 0 then skip-tagged-fields buf p2 end else Ok p2) of
@@ -84,17 +84,17 @@ data InitializeShareGroupStateRequest = {
   topics: KafkaArray InitializeStateData,
 
 }
-default-initialize-share-group-state-request: InitializeShareGroupStateRequest
-default-initialize-share-group-state-request = InitializeShareGroupStateRequest { group-id = mk-kafka-string "", topics = empty-kafka-array }
+default: InitializeShareGroupStateRequest
+default = InitializeShareGroupStateRequest { group-id = mk-kafka-string "", topics = empty-kafka-array }
 
-put-initialize-share-group-state-request: I16 -> BytesBuilder %1 -> InitializeShareGroupStateRequest -> BytesBuilder
-put-initialize-share-group-state-request ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> InitializeShareGroupStateRequest -> BytesBuilder
+put ver bb0 msg =
   let bb1 = (put-versioned-string ver 0) bb0 msg.group-id in
   let bb2 = (put-versioned-array ver 0 (put-initialize-state-data ver)) bb1 msg.topics in
   if ge-i16 ver 0 then put-empty-tagged-fields bb2 else bb2
 
-get-initialize-share-group-state-request: I16 -> Bytes -> I64 -> I64 -> Result WireError (InitializeShareGroupStateRequest, I64)
-get-initialize-share-group-state-request ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (InitializeShareGroupStateRequest, I64)
+get ver buf p0 end =
   case get-versioned-string ver 0 buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -106,32 +106,32 @@ get-initialize-share-group-state-request ver buf p0 end =
             Ok p-tags ->
               Ok (InitializeShareGroupStateRequest { group-id = v0, topics = v1 }, p-tags)
 
-initialize-share-group-state-request-min-version: I16
-initialize-share-group-state-request-min-version = 0
+min-version: I16
+min-version = 0
 
-initialize-share-group-state-request-max-version: I16
-initialize-share-group-state-request-max-version = 0
+max-version: I16
+max-version = 0
 
-initialize-share-group-state-request-meta: MessageMeta
-initialize-share-group-state-request-meta = MessageMeta { api-key = 83, min-version = 0, max-version = 0, flexible-version = Some 0 }
+initialize-share-group-state-request-meta: Meta
+initialize-share-group-state-request-meta = Meta { api-key = 83, min-version = 0, max-version = 0, flexible-version = Some 0 }
 
-encode-initialize-share-group-state-request: I16 -> InitializeShareGroupStateRequest -> Result WireError Bytes
-encode-initialize-share-group-state-request ver msg =
+encode: I16 -> InitializeShareGroupStateRequest -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 0 && le-i16 ver 0 then
-    Ok (run-wire-put-with (put-initialize-share-group-state-request ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "InitializeShareGroupStateRequest" ver)
+    Err (UnsupportedVersion "InitializeShareGroupStateRequest" ver)
 
-decode-initialize-share-group-state-request: I16 -> Bytes -> Result WireError InitializeShareGroupStateRequest
-decode-initialize-share-group-state-request ver buf =
+decode: I16 -> Bytes -> Result Error InitializeShareGroupStateRequest
+decode ver buf =
   if ge-i16 ver 0 && le-i16 ver 0 then
-    run-wire-get (get-initialize-share-group-state-request ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "InitializeShareGroupStateRequest" ver)
+    Err (UnsupportedVersion "InitializeShareGroupStateRequest" ver)
 
-instance KafkaMessage_InitializeShareGroupStateRequest: KafkaMessage InitializeShareGroupStateRequest
+instance KafkaMessage_InitializeShareGroupStateRequest: Message InitializeShareGroupStateRequest
   message-meta _ = initialize-share-group-state-request-meta
 
 instance WireCodec_InitializeShareGroupStateRequest: WireCodec InitializeShareGroupStateRequest
-  wire-encode ver msg = encode-initialize-share-group-state-request ver msg
-  wire-decode ver buf = decode-initialize-share-group-state-request ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

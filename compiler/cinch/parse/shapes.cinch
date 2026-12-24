@@ -1,17 +1,21 @@
 -- Structural shapes are compiled to ordinary constrained functions.
 -- No layout assumptions: the adapters project by label, and an open
 -- update rebuilds the caller's original record through its constructor.
+import cinch/nominal (definition-home, definition-member)
+import cinch/ast as ast
+import data/string as string
 import cinch/ast
 import cinch/ast/codec (source-identity-type)
 import cinch/document
 import cinch/ast/spelling (type-spelling)
 import text/lex/token (Span)
 import text/show (nat-to-string)
-import text/scan (string-starts-with, string-drop, string-join, string-split-on)
+import text/scan (string-starts-with, string-drop, join, string-split-on)
 import algebra/semigroup
 import data/list
 import data/ordering (Ordering, LT, EQ, GT)
 
+export derive-lib
 export lower-shapes, expand-shapes, carrier-name, imported-views, public-views
 
 data Headers = {
@@ -85,7 +89,7 @@ effects hs ty = case ty of
 
 compare-label: String -> String -> Ordering
 compare-label a b =
-  let n = string-compare a b
+  let n = string/compare a b
   in if n < 0 then LT else if n > 0 then GT else EQ
 
 field-order: (String, TypeExpr) -> (String, TypeExpr) -> Ordering
@@ -97,7 +101,7 @@ literal-labels fields = case fields of
   _ -> []
 
 carrier-name: Expr -> String
-carrier-name fields = "Shape$" <> string-join "$" (sort-by compare-label (literal-labels fields))
+carrier-name fields = "Shape$" <> join "$" (sort-by compare-label (literal-labels fields))
 
 shape-of: Headers -> TypeExpr -> Option (List (String, TypeExpr), Option String)
 shape-of hs ty = case ty of
@@ -132,7 +136,7 @@ domain hs i build a b = case shape-of hs a of
   Some (fields, tail) ->
     let site = type-expr-span a
         row = TName site (row-name i)
-        key = string-join "$" (map fst fields)
+        key = join "$" (map fst fields)
     in case tail of
       None -> case domains hs (i + 1) b of
         (body, vs) -> (build row body, View site i key fields False : vs)
@@ -212,7 +216,7 @@ adapter owner v d = case d of
         writer = DFun sp ("change$" <> v.key) [([PVar sp "transform", PVar sp "raw"], update)]
         methods = if v.update then [reader,writer] else [reader]
         target = apply-type sp (prefix <> "View$" <> v.key) (data-type sp name ps : types)
-    in if list-length labels /= list-length types then None
+    in if length-nat labels /= length-nat types then None
        else Some (DInstance sp True ("View$" <> v.key <> "$" <> prefix <> name) ps target (decl-spine sp methods))
   _ -> None
 
@@ -384,7 +388,7 @@ source-records modules d = case d of
 imported-view: Decl -> Option View
 imported-view d = case d of
   DClass sp name ps members | string-starts-with "View$" name ->
-    Some (view-header sp (string-drop 5 name, list-length (decls-of members) > 1))
+    Some (view-header sp (string-drop 5 name, length-nat (decls-of members) > 1))
   _ -> None
 
 view-header: Span -> (String, Bool) -> View
@@ -396,7 +400,7 @@ view-header sp pair = case pair of
 public-views: List Decl -> List (String, Bool)
 public-views ds = filter-map (\d -> case d of
   DClass _ name _ members | string-starts-with "View$" name && public-alias ds name ->
-    Some (string-drop 5 name, list-length (decls-of members) > 1)
+    Some (string-drop 5 name, length-nat (decls-of members) > 1)
   _ -> None) ds
 
 -- A caller may introduce a new record after its dependency was compiled.
@@ -437,3 +441,27 @@ imported-views external headers modules m =
   in case (local, remote) of
     ([], []) -> m
     _ -> Module { ..m, decls = decl-spine m.span (ds <> local <> remote) }
+
+derive-generic-alias: String
+derive-generic-alias = "__CinchGeneric"
+
+derive-json-types-alias: String
+derive-json-types-alias = "__CinchJsonTypes"
+
+derive-json-generic-alias: String
+derive-json-generic-alias = "__CinchJsonGeneric"
+
+derive-string-alias: String
+derive-string-alias = "__CinchString"
+
+-- | A library definition, spelled through the import its deriver generates.
+derive-lib: String -> String
+derive-lib identity =
+  let member = definition-member identity in
+  case definition-home identity of
+    "data/generic" -> derive-generic-alias <> "." <> member
+    "text/json/types" -> derive-json-types-alias <> "." <> member
+    "text/json/generic" -> derive-json-generic-alias <> "." <> member
+    "data/string" -> derive-string-alias <> "." <> member
+    "effect/throw" -> "#trace/" <> member
+    home -> home <> "." <> member

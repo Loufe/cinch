@@ -2,27 +2,28 @@
 -- API key: 20 | Valid versions: 1-6 | Flexible versions: 4+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (
+  KafkaString, null-kafka-string, KafkaArray, empty-kafka-array, Uuid, null-uuid)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-i16-be, put-i32-be, run-put-with, get-i16-be, get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export DeletableTopicResult (..), default-deletable-topic-result, put-deletable-topic-result, get-deletable-topic-result, DeleteTopicsResponse (..), default-delete-topics-response
-export put-delete-topics-response, get-delete-topics-response, encode-delete-topics-response, decode-delete-topics-response, delete-topics-response-meta, delete-topics-response-min-version
-export delete-topics-response-max-version
+export DeletableTopicResult (..), default-deletable-topic-result, put-deletable-topic-result, get-deletable-topic-result, DeleteTopicsResponse (..), default
+export put, get, encode, decode, delete-topics-response-meta, min-version
+export max-version
 
 data DeletableTopicResult = {
   name: KafkaString,
-  topic-id: KafkaUuid,
+  topic-id: Uuid,
   error-code: I16,
   error-message: KafkaString,
 
@@ -38,7 +39,7 @@ put-deletable-topic-result ver bb0 msg =
   let bb4 = if ge-i16 ver 5 then (put-versioned-string ver 4) bb3 msg.error-message else bb3 in
   if ge-i16 ver 4 then put-empty-tagged-fields bb4 else bb4
 
-get-deletable-topic-result: I16 -> Bytes -> I64 -> I64 -> Result WireError (DeletableTopicResult, I64)
+get-deletable-topic-result: I16 -> Bytes -> I64 -> I64 -> Result Error (DeletableTopicResult, I64)
 get-deletable-topic-result ver buf p0 end =
   case get-versioned-string ver 4 buf p0 end of
     Err e -> Err e
@@ -62,17 +63,17 @@ data DeleteTopicsResponse = {
   responses: KafkaArray DeletableTopicResult,
 
 }
-default-delete-topics-response: DeleteTopicsResponse
-default-delete-topics-response = DeleteTopicsResponse { throttle-time-ms = 0, responses = empty-kafka-array }
+default: DeleteTopicsResponse
+default = DeleteTopicsResponse { throttle-time-ms = 0, responses = empty-kafka-array }
 
-put-delete-topics-response: I16 -> BytesBuilder %1 -> DeleteTopicsResponse -> BytesBuilder
-put-delete-topics-response ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> DeleteTopicsResponse -> BytesBuilder
+put ver bb0 msg =
   let bb1 = if ge-i16 ver 1 then put-i32-be bb0 msg.throttle-time-ms else bb0 in
   let bb2 = (put-versioned-array ver 4 (put-deletable-topic-result ver)) bb1 msg.responses in
   if ge-i16 ver 4 then put-empty-tagged-fields bb2 else bb2
 
-get-delete-topics-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (DeleteTopicsResponse, I64)
-get-delete-topics-response ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (DeleteTopicsResponse, I64)
+get ver buf p0 end =
   case (if ge-i16 ver 1 then get-i32-be buf p0 end else Ok (0, p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -84,32 +85,32 @@ get-delete-topics-response ver buf p0 end =
             Ok p-tags ->
               Ok (DeleteTopicsResponse { throttle-time-ms = v0, responses = v1 }, p-tags)
 
-delete-topics-response-min-version: I16
-delete-topics-response-min-version = 1
+min-version: I16
+min-version = 1
 
-delete-topics-response-max-version: I16
-delete-topics-response-max-version = 6
+max-version: I16
+max-version = 6
 
-delete-topics-response-meta: MessageMeta
-delete-topics-response-meta = MessageMeta { api-key = 20, min-version = 1, max-version = 6, flexible-version = Some 4 }
+delete-topics-response-meta: Meta
+delete-topics-response-meta = Meta { api-key = 20, min-version = 1, max-version = 6, flexible-version = Some 4 }
 
-encode-delete-topics-response: I16 -> DeleteTopicsResponse -> Result WireError Bytes
-encode-delete-topics-response ver msg =
+encode: I16 -> DeleteTopicsResponse -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 1 && le-i16 ver 6 then
-    Ok (run-wire-put-with (put-delete-topics-response ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "DeleteTopicsResponse" ver)
+    Err (UnsupportedVersion "DeleteTopicsResponse" ver)
 
-decode-delete-topics-response: I16 -> Bytes -> Result WireError DeleteTopicsResponse
-decode-delete-topics-response ver buf =
+decode: I16 -> Bytes -> Result Error DeleteTopicsResponse
+decode ver buf =
   if ge-i16 ver 1 && le-i16 ver 6 then
-    run-wire-get (get-delete-topics-response ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "DeleteTopicsResponse" ver)
+    Err (UnsupportedVersion "DeleteTopicsResponse" ver)
 
-instance KafkaMessage_DeleteTopicsResponse: KafkaMessage DeleteTopicsResponse
+instance KafkaMessage_DeleteTopicsResponse: Message DeleteTopicsResponse
   message-meta _ = delete-topics-response-meta
 
 instance WireCodec_DeleteTopicsResponse: WireCodec DeleteTopicsResponse
-  wire-encode ver msg = encode-delete-topics-response ver msg
-  wire-decode ver buf = decode-delete-topics-response ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

@@ -56,18 +56,19 @@
 -- from String/Bytes; splitting a command line into words and escaping
 -- words back is that conversion family, so the home is Text.
 
+import data/string as string
 import data/bool
 import data/char
 import data/list
 import data/nat
-import data/option
-import data/result
-import data/string
-import text/scan (string-join as scan-string-join)
+import data/option hiding (map)
+import data/result hiding (from, map)
+import data/string hiding (join, sb-is-empty, from-int, length, from-i64, concat, sb-finish)
+import text/scan (join as scan-string-join)
 
-export ShellwordsError, UnterminatedSingleQuote, UnterminatedDoubleQuote
-export shellwords-split, shellwords-escape, shellwords-join
-export render-shellwords-error
+export Error, UnterminatedSingleQuote, UnterminatedDoubleQuote
+export split, escape, join
+export render-error
 
 
 -- -----------------------------------------------------------------
@@ -76,12 +77,12 @@ export render-shellwords-error
 -- left open.
 -- -----------------------------------------------------------------
 
-data ShellwordsError
-  | UnterminatedSingleQuote: ShellwordsError
-  | UnterminatedDoubleQuote: ShellwordsError
+data Error
+  | UnterminatedSingleQuote: Error
+  | UnterminatedDoubleQuote: Error
 
-render-shellwords-error: ShellwordsError -> String
-render-shellwords-error e = case e of
+render-error: Error -> String
+render-error e = case e of
   UnterminatedSingleQuote -> "unterminated single quote"
   UnterminatedDoubleQuote -> "unterminated double quote"
 
@@ -94,26 +95,26 @@ render-shellwords-error e = case e of
 -- is in progress (set by any field scalar, a backslash, or a quote,
 -- including a quoted empty word, so `''` and `""` survive as empty
 -- scalars).
-shellwords-split: String -> Result ShellwordsError (List String)
-shellwords-split s = split-loop (unpack s) Nil False Nil
+split: String -> Result Error (List String)
+split s = split-loop (unpack s) Nil False Nil
 
 #[diverges]
-split-loop: List Char -> List Char -> Bool -> List String -> Result ShellwordsError (List String)
+split-loop: List Char -> List Char -> Bool -> List String -> Result Error (List String)
 split-loop input word started acc = case input of
   Nil -> Ok (reverse (finish started word acc))
   Cons c rest ->
     if space-char c then
       if started then split-loop rest Nil False (Cons (pack (reverse word)) acc)
       else split-loop rest Nil False acc
-    else if eq-char c '\'' then case sq-loop rest word of
+    else if eq c '\'' then case sq-loop rest word of
       Err e -> Err e
       Ok r -> case r of
         (rest2, word2) -> split-loop rest2 word2 True acc
-    else if eq-char c '"' then case dq-loop rest word of
+    else if eq c '"' then case dq-loop rest word of
       Err e -> Err e
       Ok r -> case r of
         (rest2, word2) -> split-loop rest2 word2 True acc
-    else if eq-char c '\\' then case rest of
+    else if eq c '\\' then case rest of
       Nil -> split-loop Nil (Cons c word) True acc
       Cons d rest2 -> split-loop rest2 (Cons d word) True acc
     else split-loop rest (Cons c word) True acc
@@ -125,21 +126,21 @@ finish started word acc =
 
 -- Single-quoted content: everything up to the closing quote is
 -- literal, including whitespace, backslashes and newlines.
-sq-loop: List Char -> List Char -> Result ShellwordsError (List Char, List Char)
+sq-loop: List Char -> List Char -> Result Error (List Char, List Char)
 sq-loop input word = case input of
   Nil -> Err UnterminatedSingleQuote
-  Cons c rest -> if eq-char c '\'' then Ok (rest, word) else sq-loop rest (Cons c word)
+  Cons c rest -> if eq c '\'' then Ok (rest, word) else sq-loop rest (Cons c word)
 
 -- Double-quoted content: a backslash escapes only the double-quote
 -- set (see the header); every other backslash is retained, and a
 -- backslash with nothing after it leaves the quote open, so the quote
 -- is unterminated.
-dq-loop: List Char -> List Char -> Result ShellwordsError (List Char, List Char)
+dq-loop: List Char -> List Char -> Result Error (List Char, List Char)
 dq-loop input word = case input of
   Nil -> Err UnterminatedDoubleQuote
   Cons c rest ->
-    if eq-char c '"' then Ok (rest, word)
-    else if eq-char c '\\' then case rest of
+    if eq c '"' then Ok (rest, word)
+    else if eq c '\\' then case rest of
       Nil -> Err UnterminatedDoubleQuote
       Cons d rest2 ->
         if dq-escape d then dq-loop rest2 (Cons d word)
@@ -148,22 +149,22 @@ dq-loop input word = case input of
 
 dq-escape: Char -> Bool
 dq-escape c =
-  if eq-char c '$' then True
-  else if eq-char c '`' then True
-  else if eq-char c '"' then True
-  else if eq-char c '\\' then True
-  else eq-char c '\n'
+  if eq c '$' then True
+  else if eq c '`' then True
+  else if eq c '"' then True
+  else if eq c '\\' then True
+  else eq c '\n'
 
 -- The shell's whitespace class (Ruby's `\s`): space, tab, LF, CR, FF,
 -- VT.
 space-char: Char -> Bool
 space-char c =
-  if eq-char c ' ' then True
-  else if eq-char c '\t' then True
-  else if eq-char c '\n' then True
-  else if eq-char c '\r' then True
-  else if eq-char c '\u{c}' then True
-  else eq-char c '\u{b}'
+  if eq c ' ' then True
+  else if eq c '\t' then True
+  else if eq c '\n' then True
+  else if eq c '\r' then True
+  else if eq c '\u{c}' then True
+  else eq c '\u{b}'
 
 -- -----------------------------------------------------------------
 -- Escaping (Ruby Shellwords.escape / shelljoin, single-quote form).
@@ -176,25 +177,25 @@ safe-char c =
   if c >= 'a' && c <= 'z' then True
   else if c >= 'A' && c <= 'Z' then True
   else if c >= '0' && c <= '9' then True
-  else if eq-char c '_' then True
-  else if eq-char c '-' then True
-  else if eq-char c '.' then True
-  else if eq-char c ',' then True
-  else if eq-char c ':' then True
-  else if eq-char c '+' then True
-  else if eq-char c '/' then True
-  else eq-char c '@'
+  else if eq c '_' then True
+  else if eq c '-' then True
+  else if eq c '.' then True
+  else if eq c ',' then True
+  else if eq c ':' then True
+  else if eq c '+' then True
+  else if eq c '/' then True
+  else eq c '@'
 
 all-safe: List Char -> Bool
 all-safe cs = case cs of
   Nil -> True
   Cons c rest -> if safe-char c then all-safe rest else False
 
-shellwords-escape: String -> String
-shellwords-escape s =
-  if string-byte-length s == 0 then "''"
+escape: String -> String
+escape s =
+  if byte-length s == 0 then "''"
   else if all-safe (unpack s) then s
-  else string-concat "'" (string-concat (pack (quote-each (unpack s))) "'")
+  else string/concat "'" (string/concat (pack (quote-each (unpack s))) "'")
 
 -- Each `'` written `'\''` (close, escaped quote, reopen); every other
 -- scalar is itself.
@@ -205,7 +206,7 @@ quote-each cs = case cs of
 
 quote-char: Char -> List Char
 quote-char c =
-  if eq-char c '\'' then Cons '\'' (Cons '\\' (Cons '\'' (Cons '\'' Nil)))
+  if eq c '\'' then Cons '\'' (Cons '\\' (Cons '\'' (Cons '\'' Nil)))
   else Cons c Nil
 
 concat-chars: List Char -> List Char -> List Char
@@ -215,8 +216,8 @@ concat-chars xs ys = case xs of
 
 -- Escape every element and separate with one space (Ruby's
 -- `shelljoin`).
-shellwords-join: List String -> String
-shellwords-join xs = join-words (map shellwords-escape xs)
+join: List String -> String
+join xs = join-words (map escape xs)
 
 -- | Separate escaped words with one space while preserving their existing quoting.
 join-words: List String -> String

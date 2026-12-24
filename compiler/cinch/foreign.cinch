@@ -1,5 +1,8 @@
 -- C boundary plans are built from checked types. A source name or a display
 -- string never supplies a calling convention, ownership fact or total body.
+import data/list as list
+import data/string as string
+import data/bool as bool
 import cinch/core/scheme (contract-scheme-closed)
 import cinch/type/syntax (KEffect, KRegion, KType, Quant, UApp, UArg, UCon, UEnd, UFun, UFunEff, UPi, URefine, URequire, URow, UType)
 import cinch/type/subst (foreign-pointer, kind-equal, refinement-view, type-kind, valid-type)
@@ -15,7 +18,7 @@ import cinch/vector-memory (VectorContext, OrdinaryVl, StreamingVl, vector-selec
 import cinch/export-type (export-type, export-global, export-display-scheme)
 import cinch/interface (fnv-source-hash)
 import cinch/document
-import data/nat (nat-to-int)
+import data/nat (to-int)
 import data/char (is-ascii-alpha-numeric, is-ascii-digit)
 import category/foldable (all)
 import data/list (filter-map, find, elem, any)
@@ -34,11 +37,11 @@ data FamilyCandidates = {
   fallback: Option PrimitiveFragment,
   matched: Option (String, PrimitiveFragment),
   matched-isa: Nat,
-  variants: List RuntimePrimVariant,
+  variants: list/List RuntimePrimVariant,
 }
 data ForeignPlan = {
   boundary: ForeignBoundary,
-  inline: Option (InlinePrimitive, Option String, List String, Json, Option PrimProofFact, List TrustReceipt),
+  inline: Option (InlinePrimitive, Option String, list/List String, Json, Option PrimProofFact, list/List TrustReceipt),
 }
 foreign-inline: ForeignPlan -> Option InlinePrimitive
 foreign-inline plan = case plan of ForeignPlan boundary inline -> (case inline of Some (body, identity, trust, selection, proof-fact, receipts) -> Some body; None -> None)
@@ -56,7 +59,7 @@ pure-primitive-arrows ty = case refinement-view ty of
   URefine id name base pred -> pure-primitive-arrows base
   UCon name KType -> True
   other -> False
-foreign-primitive-assumptions: ForeignPlan -> Option (Option String, List String)
+foreign-primitive-assumptions: ForeignPlan -> Option (Option String, list/List String)
 foreign-primitive-assumptions plan = case plan of
   ForeignPlan boundary inline ->
     (case inline of Some (body, identity, trust, selection, proof-fact, receipts) -> Some (identity, trust); None -> None)
@@ -68,15 +71,15 @@ foreign-primitive-proof: ForeignPlan -> Option PrimProofFact
 foreign-primitive-proof plan = case plan of
   ForeignPlan boundary (Some (body, identity, trust, selection, proof-fact, receipts)) -> proof-fact
   other -> None
-extract-cache-entries: List TrustReceipt -> List (String, String, String)
+extract-cache-entries: list/List TrustReceipt -> list/List (String, String, String)
 extract-cache-entries rs = filter-map (\r ->
   let p = r.evidence-payload in
-  if string-length p > 0 then Some (r.goal-hash, r.prover-id, p) else None) rs
-foreign-primitive-cache-entries: ForeignPlan -> List (String, String, String)
+  if string/length p > 0 then Some (r.goal-hash, r.prover-id, p) else None) rs
+foreign-primitive-cache-entries: ForeignPlan -> list/List (String, String, String)
 foreign-primitive-cache-entries plan = case plan of
   ForeignPlan boundary (Some (body, identity, trust, selection, proof-fact, receipts)) -> extract-cache-entries receipts
   other -> []
-nonempty-ir-lines: List String -> List (List String)
+nonempty-ir-lines: list/List String -> list/List (list/List String)
 nonempty-ir-lines lines = filter-map (\line -> case ir-line-words line of [] -> None; words -> Some words) lines
 i64-cmp-total-name: String -> Option String
 i64-cmp-total-name pred =
@@ -88,7 +91,7 @@ i64-cmp-total-name pred =
   "sgt" -> Some "I64Gt"
   "sge" -> Some "I64Ge"
   _ -> None
-foreign-primitive-total-op: ForeignPlan -> Option (String, List String, String)
+foreign-primitive-total-op: ForeignPlan -> Option (String, list/List String, String)
 foreign-primitive-total-op plan = case foreign-inline plan of
   Some (InlinePrimitive owner family [] (Some (PrimitiveFragment fragment symbols immarg uses)) assembly [] 0) ->
     (case nonempty-ir-lines (string-split-on "\n" fragment) of
@@ -108,8 +111,8 @@ foreign-llvm-type parameter =
   else if parameter.class == "ptr" then "ptr"
   else case parameter.parameter-type of
     UCon name KType -> if name == "F32" then "float" else if name == "F64" then "double"
-      else string-concat "i" (nat-to-string (parameter.width * 8))
-    other -> string-concat "i" (nat-to-string (parameter.width * 8))
+      else string/concat "i" (nat-to-string (parameter.width * 8))
+    other -> string/concat "i" (nat-to-string (parameter.width * 8))
 -- Pointer and scalar sizes follow the target profile's pointer/word width
 -- (32-bit -> 4 bytes on wasm32/32-bit targets; 64-bit -> 8 bytes on 64-bit targets).
 ptr-byte-width: Nat -> Nat
@@ -127,20 +130,20 @@ scalar: String -> Option (Nat, Bool)
 scalar name = scalar-for 64 name
 head-name: UType -> Option String
 head-name ty = case ty of UCon name kind -> Some name; UApp head argument -> head-name head; other -> None
-lookup-aggregate: String -> List (String, Nat, Nat) -> Option (Nat, Nat)
+lookup-aggregate: String -> list/List (String, Nat, Nat) -> Option (Nat, Nat)
 lookup-aggregate name entries = case find (\(n, sz, al) -> n == name) entries of
   Some (n, sz, al) -> Some (sz, al)
   None -> None
-parameter-for: Nat -> List String -> List (String, Nat, Nat) -> UType -> Result String ForeignParameter
+parameter-for: Nat -> list/List String -> list/List (String, Nat, Nat) -> UType -> Result String ForeignParameter
 parameter-for word-bits abstracts aggregates ty =
   let pb = ptr-byte-width word-bits in
-  if not (valid-type ty && kind-equal (type-kind ty) KType) then Err "foreign boundary needs a closed proper carrier" else case ty of
+  if bool/not (valid-type ty && kind-equal (type-kind ty) KType) then Err "foreign boundary needs a closed proper carrier" else case ty of
     UCon name KType -> if name == "Unit" then Ok (ForeignParameter ty "unit" "value" 0 1 False False)
       else (case scalar-for word-bits name of
         Some (width, signed) -> Ok (ForeignParameter ty "scalar" "value" width width signed False)
         None -> (case lookup-aggregate name aggregates of
           Some (sz, al) -> Ok (ForeignParameter ty "aggregate" "value" sz al False False)
-          None -> if not (elem name ["Int", "Nat", "Bool", "Bytes", "String", "Char", "Symbol"]) && elem name abstracts then Ok (ForeignParameter ty "ptr" "opaque-handle" pb pb False False) else Err (string-concat name " has no C representation at the foreign boundary")))
+          None -> if bool/not (elem name ["Int", "Nat", "Bool", "Bytes", "String", "Char", "Symbol"]) && elem name abstracts then Ok (ForeignParameter ty "ptr" "opaque-handle" pb pb False False) else Err (string/concat name " has no C representation at the foreign boundary")))
     UApp (UCon name kind) pointee -> if foreign-pointer ty then
         Ok (ForeignParameter ty "ptr" (if name == "RawPtr" then "raw" else if name == "Borrowed" then "borrowed" else "maybe-null") pb pb False (name == "MaybeNull"))
       else if elem name ["Owned", "Retained", "Out"] then Err "foreign ownership, retention and out-cell protocols require their checked resource plans"
@@ -148,7 +151,7 @@ parameter-for word-bits abstracts aggregates ty =
     UApp (UApp (UCon name _) _) _ | foreign-pointer ty ->
       Ok (ForeignParameter ty "ptr" "owned" pb pb False False)
     other -> Err "refined, polymorphic, proof and function values cannot be assumed to have a C representation"
-region-quantifiers: List Quant -> Bool
+region-quantifiers: list/List Quant -> Bool
 region-quantifiers qs = all (\q -> kind-equal (q.kind) KRegion) qs
 closed-labels: UType -> Bool
 closed-labels labels = case labels of UEnd -> True; UArg label rest -> kind-equal (type-kind label) KEffect && valid-type label && closed-labels rest; other -> False
@@ -184,7 +187,7 @@ arrow-envelope-error importing row result = case row of
     UFun domain more -> if closed-row row then envelope-error importing result else Some "foreign effect rows must be closed and explicit"
     UFunEff domain effects more -> if closed-row row then envelope-error importing result else Some "foreign effect rows must be closed and explicit"
     UPi id name domain effects more -> if closed-row row then envelope-error importing result else Some "foreign effect rows must be closed and explicit"
-    other -> if importing && not (accounted-labels labels) then Some "foreign import needs a function type, closed explicit rows and accounted result effects: a foreign import must declare its effects because an external function is not pure"
+    other -> if importing && bool/not (accounted-labels labels) then Some "foreign import needs a function type, closed explicit rows and accounted result effects: a foreign import must declare its effects because an external function is not pure"
       else if closed-row row then None else Some "foreign effect rows must be closed and explicit"
   other -> Some "foreign effect rows must be closed and explicit"
 #[diverges]
@@ -200,37 +203,37 @@ unwrap-require: UType -> (UType, Bool)
 unwrap-require ty = case ty of
   URequire preds body -> case unwrap-require body of (inner, _) -> (inner, True)
   other -> (ty, False)
-parameters-for: Bool -> String -> Bool -> Option (Option String) -> Nat -> List String -> List (String, Nat, Nat) -> UType -> List ForeignParameter -> Result String (List ForeignParameter, ForeignParameter)
+parameters-for: Bool -> String -> Bool -> Option (Option String) -> Nat -> list/List String -> list/List (String, Nat, Nat) -> UType -> list/List ForeignParameter -> Result String (list/List ForeignParameter, ForeignParameter)
 parameters-for importing symbol is-jpl trust word-bits abstracts aggregates ty backwards = case ty of
   UFun domain result -> add-parameter-for importing symbol is-jpl trust word-bits abstracts aggregates domain result backwards
   UFunEff domain row result -> add-parameter-for importing symbol is-jpl trust word-bits abstracts aggregates domain result backwards
   UPi id name domain row result -> add-parameter-for importing symbol is-jpl trust word-bits abstracts aggregates domain result backwards
   other ->
     let (after-req, has-req) = unwrap-require ty in
-    if not importing && has-req then
+    if bool/not importing && has-req then
       Err "a foreign export cannot have a `using` precondition: C callers cannot be statically checked to satisfy Cinch preconditions; validate the arguments in Cinch instead"
     else
       let res-refined = is-refined-type after-req in
       let res-carrier = unwrap-refinement after-req in
       let has-trust = case trust of Some _ -> True; None -> False in
-      if not importing && has-trust then
+      if bool/not importing && has-trust then
         Err "`#[trust-contract]` attaches to a `foreign import` declaration, not `foreign export`"
       else if importing && res-refined then
         (if has-trust then
           (if is-jpl then
-            Err (string-concat-all ["`#[trust-contract]` on foreign import `", symbol, "` is forbidden under `#[profile(\"jpl\")]`: the JPL profile rejects unchecked foreign postcondition assumptions; return the plain C carrier type and validate it in Cinch instead"])
+            Err (concat-all ["`#[trust-contract]` on foreign import `", symbol, "` is forbidden under `#[profile(\"jpl\")]`: the JPL profile rejects unchecked foreign postcondition assumptions; return the plain C carrier type and validate it in Cinch instead"])
            else case parameter-for word-bits abstracts aggregates res-carrier of Err error -> Err error; Ok result -> Ok (reverse backwards, result))
          else if string-starts-with "cinch_" symbol then
            (case parameter-for word-bits abstracts aggregates res-carrier of Err error -> Err error; Ok result -> Ok (reverse backwards, result))
          else
-           Err (string-concat-all ["foreign import `", symbol, "` has a refined return type, but external C return guarantees are not checked automatically; either return the plain C type and validate it in Cinch, or add `#[trust-contract]` (or `#[trust-contract(\"reason\")]`) to explicitly record this assumption in the build manifest"]))
+           Err (concat-all ["foreign import `", symbol, "` has a refined return type, but external C return guarantees are not checked automatically; either return the plain C type and validate it in Cinch, or add `#[trust-contract]` (or `#[trust-contract(\"reason\")]`) to explicitly record this assumption in the build manifest"]))
       else if importing && has-trust then
-        Err (string-concat-all ["`#[trust-contract]` on foreign import `", symbol, "` requires a refined return type; parameter preconditions are checked statically by Cinch without `#[trust-contract]`"])
+        Err (concat-all ["`#[trust-contract]` on foreign import `", symbol, "` requires a refined return type; parameter preconditions are checked statically by Cinch without `#[trust-contract]`"])
       else
         (case parameter-for word-bits abstracts aggregates res-carrier of Err error -> Err error; Ok result -> Ok (reverse backwards, result))
-add-parameter-for: Bool -> String -> Bool -> Option (Option String) -> Nat -> List String -> List (String, Nat, Nat) -> UType -> UType -> List ForeignParameter -> Result String (List ForeignParameter, ForeignParameter)
+add-parameter-for: Bool -> String -> Bool -> Option (Option String) -> Nat -> list/List String -> list/List (String, Nat, Nat) -> UType -> UType -> list/List ForeignParameter -> Result String (list/List ForeignParameter, ForeignParameter)
 add-parameter-for importing symbol is-jpl trust word-bits abstracts aggregates domain result backwards =
-  if not importing && is-refined-type domain then
+  if bool/not importing && is-refined-type domain then
     Err "a foreign export cannot have a refined parameter: C callers cannot be statically checked to satisfy Cinch preconditions; accept the plain C carrier type and validate it in Cinch"
   else
     let carrier = if importing then unwrap-refinement domain else domain in
@@ -242,30 +245,30 @@ add-parameter-for importing symbol is-jpl trust word-bits abstracts aggregates d
 -- other nonempty symbol is a C object name, quoted as an LLVM global.
 reserved-symbol: String -> Bool
 reserved-symbol name = string-starts-with "cinch.prim." name || string-starts-with "cinch.runtime." name
-foreign-plan: Nat -> List String -> String -> Scheme -> Result String ForeignPlan
+foreign-plan: Nat -> list/List String -> String -> Scheme -> Result String ForeignPlan
 foreign-plan word-bits abstracts symbol scheme = checked-foreign-plan-for True word-bits abstracts [] False False False None symbol scheme
-foreign-export-plan: Nat -> List String -> String -> Scheme -> Result String ForeignPlan
+foreign-export-plan: Nat -> list/List String -> String -> Scheme -> Result String ForeignPlan
 foreign-export-plan word-bits abstracts symbol scheme = checked-foreign-plan-for False word-bits abstracts [] False False False None symbol scheme
-foreign-plan-with-values: Nat -> List String -> List (String, Nat, Nat) -> Bool -> Bool -> String -> Scheme -> Result String ForeignPlan
+foreign-plan-with-values: Nat -> list/List String -> list/List (String, Nat, Nat) -> Bool -> Bool -> String -> Scheme -> Result String ForeignPlan
 foreign-plan-with-values word-bits abstracts aggregates has-byval has-sret symbol scheme = checked-foreign-plan-for True word-bits abstracts aggregates has-byval has-sret False None symbol scheme
-foreign-plan-checked: Nat -> List String -> List (String, Nat, Nat) -> Bool -> Bool -> Bool -> Option (Option String) -> String -> Scheme -> Result String ForeignPlan
+foreign-plan-checked: Nat -> list/List String -> list/List (String, Nat, Nat) -> Bool -> Bool -> Bool -> Option (Option String) -> String -> Scheme -> Result String ForeignPlan
 foreign-plan-checked = checked-foreign-plan-for True
-foreign-export-plan-with-values: Nat -> List String -> List (String, Nat, Nat) -> Bool -> Bool -> String -> Scheme -> Result String ForeignPlan
+foreign-export-plan-with-values: Nat -> list/List String -> list/List (String, Nat, Nat) -> Bool -> Bool -> String -> Scheme -> Result String ForeignPlan
 foreign-export-plan-with-values word-bits abstracts aggregates has-byval has-sret symbol scheme = checked-foreign-plan-for False word-bits abstracts aggregates has-byval has-sret False None symbol scheme
 
-checked-foreign-plan-for: Bool -> Nat -> List String -> List (String, Nat, Nat) -> Bool -> Bool -> Bool -> Option (Option String) -> String -> Scheme -> Result String ForeignPlan
+checked-foreign-plan-for: Bool -> Nat -> list/List String -> list/List (String, Nat, Nat) -> Bool -> Bool -> Bool -> Option (Option String) -> String -> Scheme -> Result String ForeignPlan
 checked-foreign-plan-for importing word-bits abstracts aggregates has-byval has-sret is-jpl trust symbol scheme = if word-bits /= 32 && word-bits /= 64 then Err "foreign boundary target ABI is not supported"
-  else if reserved-symbol symbol then Err (string-concat-all ["foreign symbol ", symbol, " is not a cinch intrinsic; only cinch.prim.* and cinch.runtime.* intrinsics are supported in the bootstrap slice"])
-  else if string-length symbol == 0 then Err "foreign symbol is empty"
-  else if not importing && (string-starts-with "llvm." symbol || string-starts-with "cinch." symbol || (string-starts-with "cinch_" symbol && not (string-starts-with "cinch_export_" symbol))) then Err "reserved foreign export symbol"
+  else if reserved-symbol symbol then Err (concat-all ["foreign symbol ", symbol, " is not a cinch intrinsic; only cinch.prim.* and cinch.runtime.* intrinsics are supported in the bootstrap slice"])
+  else if string/length symbol == 0 then Err "foreign symbol is empty"
+  else if bool/not importing && (string-starts-with "llvm." symbol || string-starts-with "cinch." symbol || (string-starts-with "cinch_" symbol && bool/not (string-starts-with "cinch_export_" symbol))) then Err "reserved foreign export symbol"
   else case (if symbol == "cinch_active_mutant_id" then None else envelope-error importing (scheme-body scheme)) of
     Some error -> Err error
-    None -> if not (contract-scheme-closed scheme) then Err "foreign scheme has an unbound or unresolved contract"
-      else if not (region-quantifiers (scheme-params scheme)) || list-length (scheme-requirements scheme) /= 0 then Err "foreign binding cannot be polymorphic or constrained"
+    None -> if bool/not (contract-scheme-closed scheme) then Err "foreign scheme has an unbound or unresolved contract"
+      else if bool/not (region-quantifiers (scheme-params scheme)) || length-nat (scheme-requirements scheme) /= 0 then Err "foreign binding cannot be polymorphic or constrained"
       else case parameters-for importing symbol is-jpl trust word-bits abstracts aggregates (scheme-body scheme) [] of
         Err error -> Err error
         Ok (arguments, result) ->
-          if result.class == "aggregate" && not has-sret then
+          if result.class == "aggregate" && bool/not has-sret then
             Err "a foreign result cannot be an aggregate without `#[sret]`"
           else Ok (ForeignPlan (ForeignBoundary symbol scheme arguments result (if importing then trust else None)) None)
 #[diverges]
@@ -290,7 +293,7 @@ primitive-use-result-for word-bits ty = case refinement-view ty of
   URefine id name base pred -> primitive-use-result-for word-bits base
   UCon name KType | (name == "Unit") -> Ok (ForeignParameter ty "unit" "value" 0 1 False False)
   other -> primitive-carrier-for word-bits ty
-primitive-use-parameters-for: Nat -> UType -> List ForeignParameter -> Result String (List ForeignParameter, ForeignParameter)
+primitive-use-parameters-for: Nat -> UType -> list/List ForeignParameter -> Result String (list/List ForeignParameter, ForeignParameter)
 primitive-use-parameters-for word-bits ty backwards = case ty of
   UFun domain rest -> case primitive-carrier-for word-bits domain of
     Ok argument -> primitive-use-parameters-for word-bits rest (argument : backwards)
@@ -309,14 +312,14 @@ primitive-use-parameters-for word-bits ty backwards = case ty of
 check-prim-use-contract-for: Nat -> (String, Scheme) -> Result String PrimUseContract
 check-prim-use-contract-for word-bits entry = case entry of
   (sym, scheme) ->
-    if reserved-symbol sym then Err (string-concat-all ["the intrinsic namespaces are reserved: uses must not name ", sym])
-    else if string-length sym == 0 then Err "a uses entry needs a non-empty symbol name"
-    else if not (contract-scheme-closed scheme) || list-length (scheme-requirements scheme) /= 0 || not (prim-allowed-quants (scheme-params scheme)) then
+    if reserved-symbol sym then Err (concat-all ["the intrinsic namespaces are reserved: uses must not name ", sym])
+    else if string/length sym == 0 then Err "a uses entry needs a non-empty symbol name"
+    else if bool/not (contract-scheme-closed scheme) || length-nat (scheme-requirements scheme) /= 0 || bool/not (prim-allowed-quants (scheme-params scheme)) then
       Err "a uses entry needs a monomorphic or pointer-polymorphic unconstrained machine ABI"
     else case primitive-use-parameters-for word-bits (scheme-body scheme) [] of
       Err error -> Err error
       Ok (params, result) -> Ok (PrimUseContract sym params result)
-check-prim-uses-for: Nat -> List (String, Scheme) -> Result String (List PrimUseContract)
+check-prim-uses-for: Nat -> list/List (String, Scheme) -> Result String (list/List PrimUseContract)
 check-prim-uses-for word-bits entries = case entries of
   [] -> Ok []
   entry : rest -> case check-prim-use-contract-for word-bits entry of
@@ -324,11 +327,11 @@ check-prim-uses-for word-bits entries = case entries of
     Ok entry-contract -> case check-prim-uses-for word-bits rest of
       Err error -> Err error
       Ok more -> Ok (entry-contract : more)
-prim-use-symbols: List PrimUseContract -> List String
+prim-use-symbols: list/List PrimUseContract -> list/List String
 prim-use-symbols contracts = case contracts of
   [] -> []
-  c : rest -> (string-concat "@" (c.use-symbol)) : (prim-use-symbols rest)
-primitive-parameters-for: Nat -> UType -> List ForeignParameter -> Result String (List ForeignParameter, ForeignParameter)
+  c : rest -> (string/concat "@" (c.use-symbol)) : (prim-use-symbols rest)
+primitive-parameters-for: Nat -> UType -> list/List ForeignParameter -> Result String (list/List ForeignParameter, ForeignParameter)
 primitive-parameters-for word-bits ty backwards = case ty of
   UFun domain rest -> primitive-domain-for word-bits domain rest backwards
   UFunEff domain row rest -> if closed-row row then primitive-domain-for word-bits domain rest backwards
@@ -339,16 +342,16 @@ primitive-parameters-for word-bits ty backwards = case ty of
     ([], result) -> Err "a prim declaration needs a function type"
     (arguments, Ok result) -> Ok (reverse arguments, result)
     (arguments, Err message) -> Err message)
-primitive-domain-for: Nat -> UType -> UType -> List ForeignParameter -> Result String (List ForeignParameter, ForeignParameter)
+primitive-domain-for: Nat -> UType -> UType -> list/List ForeignParameter -> Result String (list/List ForeignParameter, ForeignParameter)
 primitive-domain-for word-bits domain rest backwards = case primitive-carrier-for word-bits domain of
   Ok argument -> primitive-parameters-for word-bits rest (argument : backwards)
   Err error -> Err error
-prim-allowed-quants: List Quant -> Bool
+prim-allowed-quants: list/List Quant -> Bool
 prim-allowed-quants qs = all (\q -> kind-equal ((q: Quant).kind) KType || kind-equal ((q: Quant).kind) KRegion) qs
-immediate-indices-valid: Nat -> List Nat -> List Nat -> Bool
+immediate-indices-valid: Nat -> list/List Nat -> list/List Nat -> Bool
 immediate-indices-valid arity indices seen = case indices of
   [] -> True
-  first : rest -> first < arity && not (elem first seen) && immediate-indices-valid arity rest (first : seen)
+  first : rest -> first < arity && bool/not (elem first seen) && immediate-indices-valid arity rest (first : seen)
 allowed-intrinsic: String -> Bool
 allowed-intrinsic symbol =
   string-starts-with "@llvm.bswap." symbol
@@ -385,26 +388,26 @@ allowed-intrinsic symbol =
     || string-starts-with "@llvm.smul.with.overflow." symbol
     || string-starts-with "@llvm.umul.with.overflow." symbol
     || symbol == "@llvm.vector.reduce.add.v16i32"
-ir-line-words: String -> List String
+ir-line-words: String -> list/List String
 ir-line-words line = case string-split-on ";" line of
   [] -> []
   code : rest -> string-words (pack (ir-token-chars (unpack code)))
-ir-token-chars: List Char -> List Char
+ir-token-chars: list/List Char -> list/List Char
 ir-token-chars chars = case chars of
   [] -> []
-  first : rest -> let code = char-code first in
+  first : rest -> let code = code first in
     (if code == 40 || code == 41 || code == 44 || code == 61 then ' ' else first) : (ir-token-chars rest)
-ir-symbols: List String -> List String
+ir-symbols: list/List String -> list/List String
 ir-symbols words = case words of
   [] -> []
   word : rest -> if string-starts-with "@" word then word : (ir-symbols rest) else ir-symbols rest
 ir-no-unsafe-punctuation: String -> Bool
 ir-no-unsafe-punctuation line =
-  not (string-contains "\"" line || string-contains "!" line || string-contains "\\" line || string-contains ":" line
+  bool/not (string-contains "\"" line || string-contains "!" line || string-contains "\\" line || string-contains ":" line
     || string-contains "#" line)
-ir-has-word: List String -> List String -> Bool
+ir-has-word: list/List String -> list/List String -> Bool
 ir-has-word forbidden words = any (\word -> elem word forbidden) words
-ir-instruction: List String -> List String
+ir-instruction: list/List String -> list/List String
 ir-instruction words = case words of
   first : rest -> if string-starts-with "%" first then rest else words
   [] -> []
@@ -428,7 +431,7 @@ register-asm-prefix prefix = case string-words prefix of
       keyword : types -> keyword == "asm" && (case reverse types of
         [scalar] -> machine-integer scalar
         brace : fields -> brace == "{" && (case reverse fields of
-          close : members -> close == "}" && list-length members /= 0 &&
+          close : members -> close == "}" && length-nat members /= 0 &&
             all machine-integer (string-words (pack (ir-token-chars (unpack (string-unwords members)))))
           [] -> False)
         [] -> False)
@@ -437,15 +440,15 @@ register-asm-prefix prefix = case string-words prefix of
 
 local-ir-name: String -> Bool
 local-ir-name name = case unpack name of
-  sigil : chars -> char-code sigil == 37 && list-length chars /= 0 &&
-    all (\c -> is-ascii-alpha-numeric c || char-code c == 95 || char-code c == 46) chars
+  sigil : chars -> code sigil == 37 && length-nat chars /= 0 &&
+    all (\c -> is-ascii-alpha-numeric c || code c == 95 || code c == 46) chars
   [] -> False
 
-all-ascii-digits: List Char -> Bool
+all-ascii-digits: list/List Char -> Bool
 all-ascii-digits cs = all is-ascii-digit cs
 
 decimal-digits: String -> Bool
-decimal-digits value = string-length value /= 0 && all-ascii-digits (unpack value)
+decimal-digits value = string/length value /= 0 && all-ascii-digits (unpack value)
 
 register-constraint: String -> Bool
 register-constraint value = decimal-digits value ||
@@ -467,13 +470,13 @@ register-instruction instruction = case string-words instruction of
 register-placeholder: String -> Bool
 register-placeholder value = let operand = string-strip value in
   if string-starts-with "${" operand && string-ends-with ":w}" operand then
-    (let end = string-length operand in if 3 <= end then decimal-digits (string-slice operand 2 (end - 3)) else False)
-  else string-starts-with "$" operand && decimal-digits (string-slice operand 1 (string-length operand))
+    (let end = string/length operand in if 3 <= end then decimal-digits (slice operand 2 (end - 3)) else False)
+  else string-starts-with "$" operand && decimal-digits (slice operand 1 (string/length operand))
 
 register-call-arguments: String -> Bool
 register-call-arguments suffix = string-starts-with "(" suffix && string-ends-with ")" suffix &&
-  (let end = string-length suffix in if 1 <= end then
-    all register-call-argument (string-split-on "," (string-slice suffix 1 (end - 1))) else False)
+  (let end = string/length suffix in if 1 <= end then
+    all register-call-argument (string-split-on "," (slice suffix 1 (end - 1))) else False)
 
 register-call-argument: String -> Bool
 register-call-argument argument = case string-words argument of
@@ -489,7 +492,7 @@ memory-call-operand: String -> String -> Bool
 memory-call-operand ty argument = case string-words argument of
   [actual, value] -> actual == ty && (local-ir-name value
     || (if ty == "ptr" then value == "null" else decimal-digits value
-      || (string-starts-with "-" value && decimal-digits (string-slice value 1 (string-length value)))))
+      || (string-starts-with "-" value && decimal-digits (slice value 1 (string/length value)))))
   other -> False
 contained-memory-call: String -> String -> Bool
 contained-memory-call symbol raw =
@@ -498,9 +501,9 @@ contained-memory-call symbol raw =
     [prefix, tail] -> (case string-words prefix of
         [op, result, callee] -> op == "call" && result == "void" && callee == symbol
         other -> False) &&
-      (let end = string-length tail in if 1 <= end then
-        (if not (string-ends-with ")" tail) then False else
-          let arguments = string-slice tail 0 (end - 1) in
+      (let end = string/length tail in if 1 <= end then
+        (if bool/not (string-ends-with ")" tail) then False else
+          let arguments = slice tail 0 (end - 1) in
           if string-ends-with "," (string-strip arguments) then False else case string-split-on "," arguments of
             [destination, source, count, volatility] ->
               memory-call-operand "ptr" destination
@@ -513,39 +516,39 @@ contained-memory-call symbol raw =
         else False)
     other -> False
 
-first-ir-return: String -> List String -> Bool
+first-ir-return: String -> list/List String -> Bool
 first-ir-return result words =
   if result == "void" then (case words of operation : ([actual]) -> operation == "ret" && actual == "void"; other -> False)
   else (case words of
     operation : actual : ([operand]) -> operation == "ret" && actual == result
     other -> False)
 -- | Helper for acyclic forward-only local LLVM labels and branches.
-valid-label-chars: List Char -> Bool
-valid-label-chars cs = all (\c -> is-ascii-alpha-numeric c || char-code c == 95 || char-code c == 46 || char-code c == 45 || char-code c == 36) cs
+valid-label-chars: list/List Char -> Bool
+valid-label-chars cs = all (\c -> is-ascii-alpha-numeric c || code c == 95 || code c == 46 || code c == 45 || code c == 36) cs
 
 ir-label-name: String -> Option String
 ir-label-name raw =
   let code = case string-split-on ";" raw of [] -> ""; c : _ -> string-strip c in
-  if string-length code > 1 && string-ends-with ":" code && not (string-contains " " code) then
-    let name = string-slice code 0 (string-length code - 1) in
+  if string/length code > 1 && string-ends-with ":" code && bool/not (string-contains " " code) then
+    let name = slice code 0 (string/length code - 1) in
     if valid-label-chars (unpack name) then Some name
     else None
   else None
 
-ir-remaining-labels: List String -> List String
+ir-remaining-labels: list/List String -> list/List String
 ir-remaining-labels ls = case ls of
   [] -> []
   l : rest -> case ir-label-name l of
     Some nm -> nm : (ir-remaining-labels rest)
     None -> ir-remaining-labels rest
 
-ir-valid-forward-br: List String -> List String -> Bool
+ir-valid-forward-br: list/List String -> list/List String -> Bool
 ir-valid-forward-br words future-labels = case words of
   ["br", "label", dst] ->
-    string-starts-with "%" dst && string-length dst > 1 && elem (string-slice dst 1 (string-length dst)) future-labels
+    string-starts-with "%" dst && string/length dst > 1 && elem (slice dst 1 (string/length dst)) future-labels
   ["br", "i1", cond, "label", t-dst, "label", f-dst] ->
-    string-starts-with "%" t-dst && string-length t-dst > 1 && elem (string-slice t-dst 1 (string-length t-dst)) future-labels
-      && string-starts-with "%" f-dst && string-length f-dst > 1 && elem (string-slice f-dst 1 (string-length f-dst)) future-labels
+    string-starts-with "%" t-dst && string/length t-dst > 1 && elem (slice t-dst 1 (string/length t-dst)) future-labels
+      && string-starts-with "%" f-dst && string/length f-dst > 1 && elem (slice f-dst 1 (string/length f-dst)) future-labels
   other -> False
 
 -- | Pure register-only crypto/SIMD/CRC inline-asm whitelist modeled by `cinch/prim-verify`.
@@ -554,15 +557,15 @@ ir-valid-forward-br words future-labels = case words of
 strip-asm-arch-ext: String -> String
 strip-asm-arch-ext tpl =
   let s = string-strip tpl in
-  if string-starts-with ".arch_extension aes\\0A" s then string-strip (string-slice s 22 (string-length s))
-  else if string-starts-with ".arch_extension crc\\0A" s then string-strip (string-slice s 22 (string-length s))
+  if string-starts-with ".arch_extension aes\\0A" s then string-strip (slice s 22 (string/length s))
+  else if string-starts-with ".arch_extension crc\\0A" s then string-strip (slice s 22 (string/length s))
   else s
 
-join-asm-words: List String -> String
+join-asm-words: list/List String -> String
 join-asm-words ws = case ws of
   [] -> ""
   [w] -> w
-  w : rest -> string-concat w (string-concat " " (join-asm-words rest))
+  w : rest -> string/concat w (string/concat " " (join-asm-words rest))
 
 normalize-asm-ws: String -> String
 normalize-asm-ws s = join-asm-words (string-words s)
@@ -582,11 +585,11 @@ is-verified-arm-crc-ops dbits cons rest = case string-split-on "," rest of
 is-verified-pclmulqdq: String -> Bool
 is-verified-pclmulqdq compact =
   if string-starts-with "pclmulqdq " compact then
-    case string-split-on "," (string-slice compact 10 (string-length compact)) of
+    case string-split-on "," (slice compact 10 (string/length compact)) of
       [imm-raw, op1, op2] ->
         let imm0 = string-strip imm-raw in
-        let imm = if string-starts-with "$$" imm0 then string-slice imm0 2 (string-length imm0)
-                  else if string-starts-with "$" imm0 then string-slice imm0 1 (string-length imm0)
+        let imm = if string-starts-with "$$" imm0 then slice imm0 2 (string/length imm0)
+                  else if string-starts-with "$" imm0 then slice imm0 1 (string/length imm0)
                   else imm0 in
         decimal-digits imm && string-strip op1 == "$2" && string-strip op2 == "$0"
       other -> False
@@ -600,22 +603,22 @@ verified-register-asm-call raw-line =
     [prefix, tpl-raw, comma, cons-raw, suffix] ->
       let pwords = string-words (pack (ir-token-chars (unpack prefix)))
           is-intel = elem "inteldialect" pwords
-          no-sideeffect = not (elem "sideeffect" pwords) && not (string-contains "@" prefix) && not (string-contains "@" suffix)
+          no-sideeffect = bool/not (elem "sideeffect" pwords) && bool/not (string-contains "@" prefix) && bool/not (string-contains "@" suffix)
           cons = string-strip cons-raw
           suf = string-strip suffix
-          suf-ok = string-starts-with "(" suf && string-ends-with ")" suf && not (string-contains "asm" suf) && not (string-contains "call" suf)
+          suf-ok = string-starts-with "(" suf && string-ends-with ")" suf && bool/not (string-contains "asm" suf) && bool/not (string-contains "call" suf)
           compact = normalize-asm-ws (strip-asm-arch-ext tpl-raw)
-      in if string-strip comma /= "," || not no-sideeffect || not suf-ok then False
-      else if (not is-intel && ((compact == "pshufb $2, $0" && cons == "=x,0,x") || (compact == "vpshufb $2, $1, $0" && cons == "=x,x,x")))
+      in if string-strip comma /= "," || bool/not no-sideeffect || bool/not suf-ok then False
+      else if (bool/not is-intel && ((compact == "pshufb $2, $0" && cons == "=x,0,x") || (compact == "vpshufb $2, $1, $0" && cons == "=x,x,x")))
            || (is-intel && ((compact == "pshufb $0, $2" && cons == "=x,0,x") || (compact == "vpshufb $0, $1, $2" && cons == "=x,x,x"))) then True
       else if (compact == "tbl $0.16b, {$1.16b}, $2.16b" || compact == "tbl $0.16b, { $1.16b }, $2.16b") && (cons == "=w,w,w" || cons == "=&w,w,w") then True
       else if (cons == "=r,0,r" || cons == "=r,0,q") && (
-        (not is-intel && elem compact ["crc32b $2, $0", "crc32l $2, $0", "crc32q $2, $0"])
+        (bool/not is-intel && elem compact ["crc32b $2, $0", "crc32l $2, $0", "crc32q $2, $0"])
         || (is-intel && elem compact ["crc32b $0, $2", "crc32l $0, $2", "crc32q $0, $2", "crc32 $0, $2"])) then True
       else if (cons == "=r,r,r" || cons == "=r,0,r") && (
-        (string-starts-with "crc32cb " compact && is-verified-arm-crc-ops 8 cons (string-slice compact 8 (string-length compact)))
-        || (string-starts-with "crc32cw " compact && is-verified-arm-crc-ops 32 cons (string-slice compact 8 (string-length compact)))
-        || (string-starts-with "crc32cx " compact && is-verified-arm-crc-ops 64 cons (string-slice compact 8 (string-length compact)))) then True
+        (string-starts-with "crc32cb " compact && is-verified-arm-crc-ops 8 cons (slice compact 8 (string/length compact)))
+        || (string-starts-with "crc32cw " compact && is-verified-arm-crc-ops 32 cons (slice compact 8 (string/length compact)))
+        || (string-starts-with "crc32cx " compact && is-verified-arm-crc-ops 64 cons (slice compact 8 (string/length compact)))) then True
       else if cons == "=x,0,x" && (elem compact ["aesenc $2, $0", "aesenclast $2, $0", "aesdec $2, $0", "aesdeclast $2, $0"] || is-verified-pclmulqdq compact) then True
       else if cons == "=w,0,w" && elem compact ["aese $0.16b, $2.16b\\0Aaesmc $0.16b, $0.16b", "aese $0.16b, $2.16b", "aesd $0.16b, $2.16b\\0Aaesimc $0.16b, $0.16b", "aesd $0.16b, $2.16b"] then True
       else if cons == "=w,w,w" && compact == "pmull $0.1q, $1.1d, $2.1d" then True
@@ -630,7 +633,7 @@ data VectorContainmentContext = {
   vector-identity: String,
   vector-body-index: Nat,
   vector-scheme: Scheme,
-  vector-proof-cache: List (String, String),
+  vector-proof-cache: list/List (String, String),
   vector-replay-only: Bool,
   vector-target-profile: Option TargetProfile,
 }
@@ -642,7 +645,7 @@ allowed-vector-intrinsic: String -> Bool
 allowed-vector-intrinsic symbol = elem symbol [
   "@llvm.vscale.i64", "@llvm.get.active.lane.mask.nxv16i1.i64",
   "@llvm.masked.load.nxv16i8.p0", "@llvm.masked.store.nxv16i8.p0"]
-contained-ir: String -> Bool -> Bool -> Bool -> Bool -> List String -> List String -> Bool -> List String -> Result String (List String)
+contained-ir: String -> Bool -> Bool -> Bool -> Bool -> list/List String -> list/List String -> Bool -> list/List String -> Result String (list/List String)
 contained-ir result pure trusted verified vector-certified use-symbols lines returned symbols = case lines of
   [] -> if returned then Ok symbols else Err "containment (grammar): an LLVM fragment needs one final return"
   line : rest ->
@@ -651,34 +654,34 @@ contained-ir result pure trusted verified vector-certified use-symbols lines ret
       None ->
         let words = ir-line-words line in
         (case ir-instruction words of
-          [] -> if list-length words == 0 then contained-ir result pure trusted verified vector-certified use-symbols rest returned symbols
+          [] -> if length-nat words == 0 then contained-ir result pure trusted verified vector-certified use-symbols rest returned symbols
             else Err "containment (grammar): an LLVM result binding needs an instruction"
           operation : arguments ->
             if ir-has-word ["invoke", "callbr", "resume", "catchswitch", "catchpad", "cleanuppad", "cleanupret", "catchret", "landingpad"] words then
               Err "containment (no-unwind): the inline body may unwind"
             else if ir-has-word ["define", "declare"] words then Err "containment (signature discipline): a fragment declares extra parameters or results"
             else if (pure && ir-has-word ["store", "atomicrmw", "cmpxchg", "fence", "volatile"] words)
-                || (not trusted && ir-has-word ["load", "store", "atomicrmw", "cmpxchg", "fence", "volatile"] words) then
+                || (bool/not trusted && ir-has-word ["load", "store", "atomicrmw", "cmpxchg", "fence", "volatile"] words) then
               Err "containment (determinism of effects): this LLVM memory operation has no checked buffer contract"
             else if returned then Err "containment (grammar): an instruction follows the return"
             else if operation == "call" && elem "asm" arguments then
-              if not trusted && not (verified && verified-register-asm-call line) then
+              if bool/not trusted && bool/not (verified && verified-register-asm-call line) then
                 Err "containment: mark an embedded assembly call unsafe to trust its effects"
               else contained-ir result pure trusted verified vector-certified use-symbols rest False symbols
-            else if not (ir-no-unsafe-punctuation line) then Err "containment (no-escape): unsupported LLVM labels, metadata or quoted operands"
+            else if bool/not (ir-no-unsafe-punctuation line) then Err "containment (no-escape): unsupported LLVM labels, metadata or quoted operands"
             else if operation == "br" then
               if ir-valid-forward-br words (ir-remaining-labels rest) || vector-certified then
                 contained-ir result pure trusted verified vector-certified use-symbols rest False symbols
               else Err "containment (no-escape): jumps, allocation, pointers and embedded assembly are forbidden"
-            else if ir-has-word ["br", "switch", "indirectbr", "alloca", "unreachable", "asm", "va_arg"] words || (not trusted && ir-has-word ["getelementptr", "ptr", "inttoptr", "ptrtoint"] words) then
+            else if ir-has-word ["br", "switch", "indirectbr", "alloca", "unreachable", "asm", "va_arg"] words || (bool/not trusted && ir-has-word ["getelementptr", "ptr", "inttoptr", "ptrtoint"] words) then
               Err "containment (no-escape): jumps, allocation, pointers and embedded assembly are forbidden"
             else if operation == "ret" then
-              if first-ir-return result words && list-length (ir-symbols arguments) == 0 then contained-ir result pure trusted verified vector-certified use-symbols rest True symbols
+              if first-ir-return result words && length-nat (ir-symbols arguments) == 0 then contained-ir result pure trusted verified vector-certified use-symbols rest True symbols
               else Err "containment (signature discipline): LLVM return disagrees with the declared result"
-            else if operation == "call" && not (elem "call" arguments) then (case ir-symbols arguments of
+            else if operation == "call" && bool/not (elem "call" arguments) then (case ir-symbols arguments of
               [symbol] -> if memory-intrinsic symbol then
-                  (if not trusted || pure then Err "containment (determinism of effects): a memory intrinsic requires an unsafe body with a non-pure checked effect row"
-                   else if not (contained-memory-call symbol line) then Err "containment (signature discipline): unsupported memory intrinsic ABI or volatile form"
+                  (if bool/not trusted || pure then Err "containment (determinism of effects): a memory intrinsic requires an unsafe body with a non-pure checked effect row"
+                   else if bool/not (contained-memory-call symbol line) then Err "containment (signature discipline): unsupported memory intrinsic ABI or volatile form"
                    else contained-ir result pure trusted verified vector-certified use-symbols rest False (if elem symbol symbols then symbols else symbol : symbols))
                 else if elem symbol use-symbols then
                   (if trusted then contained-ir result pure trusted verified vector-certified use-symbols rest False symbols
@@ -687,25 +690,25 @@ contained-ir result pure trusted verified vector-certified use-symbols lines ret
                   contained-ir result pure trusted verified vector-certified use-symbols rest False (if elem symbol symbols then symbols else symbol : symbols)
                 else Err "containment (no-escape): the call has no checked intrinsic or uses contract"
               other -> Err "containment (no-escape): an indirect or ambiguous call is forbidden")
-            else if elem "call" arguments || list-length (ir-symbols arguments) /= 0 then
+            else if elem "call" arguments || length-nat (ir-symbols arguments) /= 0 then
               Err "containment (no-escape): unchecked calls and symbols are forbidden"
             else if elem operation ["add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor",
                 "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "icmp", "fcmp", "select", "phi", "extractvalue", "insertvalue",
                 "trunc", "zext", "sext", "fptrunc", "fpext", "fptoui", "fptosi", "uitofp", "sitofp", "bitcast", "freeze",
                 "extractelement", "insertelement", "shufflevector"]
                 || (trusted && elem operation ["inttoptr", "ptrtoint", "getelementptr", "load"])
-                || (trusted && not pure && elem operation ["store", "atomicrmw", "cmpxchg", "fence"]) then
+                || (trusted && bool/not pure && elem operation ["store", "atomicrmw", "cmpxchg", "fence"]) then
               contained-ir result pure trusted verified vector-certified use-symbols rest False symbols
-            else Err (string-concat "containment (grammar): unsupported LLVM instruction " operation))
-vector-contained-ir: VectorContainmentContext -> Nat -> String -> Bool -> Bool -> Bool -> List Expr -> List Nat -> List String -> String -> Result String (List String)
+            else Err (string/concat "containment (grammar): unsupported LLVM instruction " operation))
+vector-contained-ir: VectorContainmentContext -> Nat -> String -> Bool -> Bool -> Bool -> list/List Expr -> list/List Nat -> list/List String -> String -> Result String (list/List String)
 vector-contained-ir metadata word-bits result pure trusted verified clauses immediates use-symbols fragment =
   let lines = string-split-on "\n" fragment in
   case contained-ir result pure trusted verified False use-symbols lines False [] of
     Ok symbols -> Ok symbols
     Err ordinary-error ->
-      if list-length immediates /= 0 || list-length use-symbols /= 0 then Err ordinary-error
+      if length-nat immediates /= 0 || length-nat use-symbols /= 0 then Err ordinary-error
       else case metadata.vector-target-profile of
-        None -> Err (string-concat ordinary-error "; a vector cycle certificate requires the actual target profile")
+        None -> Err (string/concat ordinary-error "; a vector cycle certificate requires the actual target profile")
         Some profile ->
           if profile.word-size /= word-bits then Err "vector certificate target profile and checked word size disagree"
           else case condition-static-isa clauses profile of
@@ -714,7 +717,7 @@ vector-contained-ir metadata word-bits result pure trusted verified clauses imme
               let features = isa-llvm-features (profile.arch) required-isa in
               let streaming = string-contains "+sme" features && string-contains "<vscale x" fragment in
               let trust-id = if trusted then primitive-identity (metadata.vector-symbol)
-                    (string-concat-all ["llvm\n", condition-text clauses, "\n", fragment, "\n[]\n", immediate-list immediates]) else "" in
+                    (concat-all ["llvm\n", condition-text clauses, "\n", fragment, "\n[]\n", immediate-list immediates]) else "" in
               case vector-selected-primitive-payload (metadata.vector-unit) (metadata.vector-identity)
                 (metadata.vector-body-index) "llvm" required-isa features streaming trust-id of
                 Err error -> Err error
@@ -725,11 +728,11 @@ vector-contained-ir metadata word-bits result pure trusted verified clauses imme
                         "cinch-vector-conditional-valid-span@1;no-live-allocation-authority" in
                   case verify-vector-memory-conditional context (metadata.vector-scheme)
                     fragment (metadata.vector-proof-cache) (metadata.vector-replay-only) of
-                    Err error -> Err (string-concat-all [ordinary-error, "; exact-body vector exception rejected: ", error])
+                    Err error -> Err (concat-all [ordinary-error, "; exact-body vector exception rejected: ", error])
                     Ok certificate -> contained-ir result pure trusted verified True use-symbols lines False []
 -- Source-only checking may retain an already projected declaration, but it
 -- cannot invent a target for an unprojected conditional body or certify cycles.
-checked-target: Option TargetProfile -> PrimTarget -> String -> List Expr -> Result String PrimTarget
+checked-target: Option TargetProfile -> PrimTarget -> String -> list/List Expr -> Result String PrimTarget
 checked-target requested selected family clauses = case requested of
   Some profile -> primitive-target family clauses profile
   None -> case selected of
@@ -737,36 +740,36 @@ checked-target requested selected family clauses = case requested of
       [] -> Ok ApplicablePrimitive
       other -> Err "primitive selection requires the actual target profile"
     other -> Ok selected
-condition-text: List Expr -> String
+condition-text: list/List Expr -> String
 condition-text clauses = case condition-render clauses of Ok rendered -> rendered; Err message -> ""
-immediate-text: List Nat -> String
+immediate-text: list/List Nat -> String
 immediate-text positions = case positions of
   [] -> ""
   [position] -> nat-to-string position
-  position : rest -> string-concat-all [nat-to-string position, ", ", immediate-text rest]
-immediate-list: List Nat -> String
-immediate-list positions = string-concat-all ["[", immediate-text positions, "]"]
+  position : rest -> concat-all [nat-to-string position, ", ", immediate-text rest]
+immediate-list: list/List Nat -> String
+immediate-list positions = concat-all ["[", immediate-text positions, "]"]
 primitive-identity: String -> String -> String
-primitive-identity symbol text = string-concat-all ["prim:", symbol, "#", fnv-source-hash (string-to-bytes text)]
+primitive-identity symbol text = concat-all ["prim:", symbol, "#", fnv-source-hash (to-bytes text)]
 -- This is the Native assumed-body encoding. The checked uses list is
 -- empty in this tier. Source order, whitespace and immarg order matter.
-primitive-body-text: List PrimBody -> String
+primitive-body-text: list/List PrimBody -> String
 primitive-body-text bodies = case bodies of
   [] -> ""
   (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
-    string-concat-all [family, "\n", condition-text when, "\n", fragment, "[]", immediate-list immediates, primitive-body-text rest]
-primitive-trust: String -> List PrimBody -> List String
+    concat-all [family, "\n", condition-text when, "\n", fragment, "[]", immediate-list immediates, primitive-body-text rest]
+primitive-trust: String -> list/List PrimBody -> list/List String
 primitive-trust symbol bodies = case bodies of
   [] -> []
   (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
     let more = primitive-trust symbol rest in
-    if unverified then (primitive-identity symbol (string-concat-all
+    if unverified then (primitive-identity symbol (concat-all
       [family, "\n", condition-text when, "\n", fragment, "\n[]\n", immediate-list immediates])) : more else more
 contained-assembly: String -> Bool
 contained-assembly fragment = let words = string-words (pack (ir-token-chars (unpack fragment))) in
-  list-length words /= 0 && not (ir-has-word ["syscall", "svc", "int", "udf", "brk", "hlt", "ud2", "trap",
+  length-nat words /= 0 && bool/not (ir-has-word ["syscall", "svc", "int", "udf", "brk", "hlt", "ud2", "trap",
     "call", "callq", "bl", "blr", "ret", "jmp", "br"] words)
-has-variant-mask: Nat -> List RuntimePrimVariant -> Bool
+has-variant-mask: Nat -> list/List RuntimePrimVariant -> Bool
 has-variant-mask mask vs = any (\variant -> (variant: RuntimePrimVariant).variant-mask == mask) vs
 
 #[diverges]
@@ -781,7 +784,7 @@ variant-more-specific a b =
       pb = isa-popcount b
   in pa > pb || (pa == pb && a > b)
 
-insert-runtime-variant: RuntimePrimVariant -> List RuntimePrimVariant -> List RuntimePrimVariant
+insert-runtime-variant: RuntimePrimVariant -> list/List RuntimePrimVariant -> list/List RuntimePrimVariant
 insert-runtime-variant v vs = case v of
   RuntimePrimVariant vm vf vfrag -> case vs of
     [] -> [v]
@@ -790,26 +793,26 @@ insert-runtime-variant v vs = case v of
         if variant-more-specific vm fm then v : (first : rest)
         else first : (insert-runtime-variant v rest)
 
-record-candidate: Nat -> Option TargetProfile -> String -> List Expr -> Bool -> PrimitiveFragment -> FamilyCandidates -> Result String FamilyCandidates
+record-candidate: Nat -> Option TargetProfile -> String -> list/List Expr -> Bool -> PrimitiveFragment -> FamilyCandidates -> Result String FamilyCandidates
 record-candidate word-bits requested family clauses holds fragment candidates = case candidates of
   FamilyCandidates fallback matched matched-isa variants -> case clauses of
     [] -> (case fallback of
-      Some prior -> Err (string-concat-all ["two baseline `", family, "` bodies overlap"])
+      Some prior -> Err (concat-all ["two baseline `", family, "` bodies overlap"])
       None -> Ok (FamilyCandidates (Some fragment) matched matched-isa variants))
     other ->
-      if not holds then
+      if bool/not holds then
         (if word-bits /= 64 then Ok candidates
         else case requested of
           None -> Ok candidates
           Some profile -> case condition-runtime-isa clauses profile of
             Ok (Some mask) ->
               let feats = isa-llvm-features (profile.arch) mask in
-              if mask /= 0 && string-length feats > 0 && not (has-variant-mask mask variants) then
+              if mask /= 0 && string/length feats > 0 && bool/not (has-variant-mask mask variants) then
                 Ok (FamilyCandidates fallback matched matched-isa (insert-runtime-variant (RuntimePrimVariant mask feats fragment) variants))
               else Ok candidates
             other-rt -> Ok candidates)
       else (case matched of
-        Some prior -> Err (string-concat-all ["overlapping `when` conditions in family `", family, "`"])
+        Some prior -> Err (concat-all ["overlapping `when` conditions in family `", family, "`"])
         None ->
           let static-isa = case requested of
                 None -> 0
@@ -823,7 +826,7 @@ family-body candidates = case candidates of
 
 -- Keep a worker for each applicable family. Calls prefer a guarded body
 -- from either family before falling back to an unconditional body.
-choose-primitive: String -> FamilyCandidates -> FamilyCandidates -> List String -> Result String (InlinePrimitive, Option String)
+choose-primitive: String -> FamilyCandidates -> FamilyCandidates -> list/List String -> Result String (InlinePrimitive, Option String)
 choose-primitive owner llvm assembly missing =
   let finish = \family condition fragment variants req-isa -> case fragment of
         PrimitiveFragment text symbols immediates contracts -> Ok (InlinePrimitive owner family immediates (family-body llvm) (family-body assembly) variants req-isa, condition) in
@@ -832,25 +835,25 @@ choose-primitive owner llvm assembly missing =
     (other, FamilyCandidates base (Some (clause, fragment)) req-isa vs) -> finish "asm" (Some clause) fragment [] req-isa
     (FamilyCandidates (Some fragment) None _ vs, other) -> finish "llvm" None fragment vs 0
     (other, FamilyCandidates (Some fragment) None _ vs) -> finish "asm" None fragment vs 0
-    other -> Err (string-concat-all ["no body applies to the current target profile: ", strings "; " (reverse missing), ". ", when-vocabulary])
+    other -> Err (concat-all ["no body applies to the current target profile: ", strings "; " (reverse missing), ". ", when-vocabulary])
 
-body-word-bits-for: Nat -> List Expr -> Nat
+body-word-bits-for: Nat -> list/List Expr -> Nat
 body-word-bits-for default-bits when =
   let cond = condition-text when in
   if string-contains "word-size 32" cond then 32
   else if string-contains "word-size 64" cond then 64
   else default-bits
 
-checked-prim-bodies: Nat -> VectorContainmentContext -> String -> Bool -> List PrimBody -> List (List (String, Scheme)) -> Nat -> String -> Bool -> FamilyCandidates -> FamilyCandidates -> List String -> Result String (InlinePrimitive, Option String)
+checked-prim-bodies: Nat -> VectorContainmentContext -> String -> Bool -> list/List PrimBody -> list/List (list/List (String, Scheme)) -> Nat -> String -> Bool -> FamilyCandidates -> FamilyCandidates -> list/List String -> Result String (InlinePrimitive, Option String)
 checked-prim-bodies word-bits vector-context owner pure bodies body-uses arity result ptr-sized llvm assembly missing = case bodies of
   [] -> choose-primitive owner llvm assembly missing
   (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
     let (this-uses, rest-uses) = case body-uses of [] -> ([], []); u : us -> (u, us) in
     let bbits = body-word-bits-for word-bits when in
-    if not (immediate-indices-valid arity immediates []) then Err "duplicate or out-of-range immarg parameter"
-    else if elem family ["clr", "jvm"] then Err (string-concat family " target-IR family is reserved")
-    else if family == "asm" && not unverified then Err "an assembly fragment must mark it `unsafe`"
-    else if family == "asm" && not (contained-assembly fragment) then Err "containment (no-escape): the assembly has an empty or escaping fragment"
+    if bool/not (immediate-indices-valid arity immediates []) then Err "duplicate or out-of-range immarg parameter"
+    else if elem family ["clr", "jvm"] then Err (string/concat family " target-IR family is reserved")
+    else if family == "asm" && bool/not unverified then Err "an assembly fragment must mark it `unsafe`"
+    else if family == "asm" && bool/not (contained-assembly fragment) then Err "containment (no-escape): the assembly has an empty or escaping fragment"
     else (case check-prim-uses-for bbits this-uses of
       Err message -> Err message
       Ok contracts -> (case checked-target (vector-context.vector-target-profile) selected family when of
@@ -868,12 +871,12 @@ checked-prim-bodies word-bits vector-context owner pure bodies body-uses arity r
           else if family == "asm" then (case record-candidate word-bits (vector-context.vector-target-profile) family when holds (PrimitiveFragment fragment [] immediates contracts) assembly of
             Err message -> Err message
             Ok next -> checked-prim-bodies word-bits (vector-next-containment vector-context) owner pure rest rest-uses arity result ptr-sized llvm next reason)
-          else Err (string-concat "unsupported inline primitive family " family)))
-primitive-layout: Scheme -> Result String (List ForeignParameter, ForeignParameter)
+          else Err (string/concat "unsupported inline primitive family " family)))
+primitive-layout: Scheme -> Result String (list/List ForeignParameter, ForeignParameter)
 primitive-layout scheme = primitive-layout-for 64 scheme
-primitive-layout-for: Nat -> Scheme -> Result String (List ForeignParameter, ForeignParameter)
+primitive-layout-for: Nat -> Scheme -> Result String (list/List ForeignParameter, ForeignParameter)
 primitive-layout-for word-bits scheme =
-  if not (contract-scheme-closed scheme) || not (prim-allowed-quants (scheme-params scheme)) || list-length (scheme-requirements scheme) /= 0 then
+  if bool/not (contract-scheme-closed scheme) || bool/not (prim-allowed-quants (scheme-params scheme)) || length-nat (scheme-requirements scheme) /= 0 then
     Err "a prim declaration needs a monomorphic or pointer-polymorphic checked signature"
   else primitive-parameters-for word-bits (scheme-body scheme) []
 verify-justification-word: Option RewriteJustification -> Option String
@@ -881,16 +884,16 @@ verify-justification-word ev = case ev of
   Some (RewriteTerm (EVar sp word)) | is-verify-justification-word word -> Some word
   other -> None
 
-bodies-use-verify: List PrimBody -> Bool
+bodies-use-verify: list/List PrimBody -> Bool
 bodies-use-verify bodies = any (\body -> case verify-justification-word ((body: PrimBody).field6) of Some w -> True; None -> False) bodies
 
 local-symbol-name: String -> String
 local-symbol-name sym = local-symbol-loop (unpack sym) []
 
-local-symbol-loop: List Char -> List Char -> String
+local-symbol-loop: list/List Char -> list/List Char -> String
 local-symbol-loop cs acc = case cs of
   [] -> pack (reverse acc)
-  c : rest -> if char-code c == 46 then local-symbol-loop rest [] else local-symbol-loop rest (c : acc)
+  c : rest -> if code c == 46 then local-symbol-loop rest [] else local-symbol-loop rest (c : acc)
 
 #[diverges]
 carrier-base-name: UType -> String
@@ -913,21 +916,21 @@ param-to-verify-spec pname p =
     bool = is-bool,
   }
 
-extract-scheme-meta: UType -> Nat -> (List String, List UType, List (Nat, UType), Option (String, UType))
+extract-scheme-meta: UType -> Nat -> (list/List String, list/List UType, list/List (Nat, UType), Option (String, UType))
 extract-scheme-meta ty idx = case ty of
   URequire preds rest ->
     case extract-scheme-meta rest idx of
       (names, reqs, ppreds, post) -> (names, collect-require-preds preds <> reqs, ppreds, post)
   UFun domain rest ->
-    let (dpreds, dname) = domain-refinements idx domain (string-concat "arg" (nat-to-string idx)) in
+    let (dpreds, dname) = domain-refinements idx domain (string/concat "arg" (nat-to-string idx)) in
     case extract-scheme-meta rest (idx + 1) of
       (names, reqs, ppreds, post) -> (dname : names, reqs, dpreds <> ppreds, post)
   UFunEff domain row rest ->
-    let (dpreds, dname) = domain-refinements idx domain (string-concat "arg" (nat-to-string idx)) in
+    let (dpreds, dname) = domain-refinements idx domain (string/concat "arg" (nat-to-string idx)) in
     case extract-scheme-meta rest (idx + 1) of
       (names, reqs, ppreds, post) -> (dname : names, reqs, dpreds <> ppreds, post)
   UPi id name domain row rest ->
-    let pname = if string-length name > 0 then name else string-concat "arg" (nat-to-string idx) in
+    let pname = if string/length name > 0 then name else string/concat "arg" (nat-to-string idx) in
     let (dpreds, dname) = domain-refinements idx domain pname in
     case extract-scheme-meta rest (idx + 1) of
       (names, reqs, ppreds, post) -> (dname : names, reqs, dpreds <> ppreds, post)
@@ -936,20 +939,20 @@ extract-scheme-meta ty idx = case ty of
       URefine id name base pred -> ([], [], [], Some (name, pred))
       other2 -> ([], [], [], None)
 
-collect-require-preds: UType -> List UType
+collect-require-preds: UType -> list/List UType
 collect-require-preds u = case u of
   UArg p rest -> p : (collect-require-preds rest)
   UEnd -> []
   other -> [u]
 
-domain-refinements: Nat -> UType -> String -> (List (Nat, UType), String)
+domain-refinements: Nat -> UType -> String -> (list/List (Nat, UType), String)
 domain-refinements idx ty fallback = case refinement-view ty of
   URefine id name base pred ->
-    let nm = if string-length name > 0 then name else fallback in
+    let nm = if string/length name > 0 then name else fallback in
     ([(idx, pred)], nm)
   other -> ([], fallback)
 
-build-param-specs: List String -> List ForeignParameter -> List PrimParamSpec
+build-param-specs: list/List String -> list/List ForeignParameter -> list/List PrimParamSpec
 build-param-specs names params = case (names, params) of
   (nm : nr, p : pr) -> (param-to-verify-spec nm p) : (build-param-specs nr pr)
   ([], p : pr) -> (param-to-verify-spec "arg" p) : (build-param-specs [] pr)
@@ -961,7 +964,7 @@ adjust-spec-word-size bits p =
     PrimParamSpec { ..p, width = bits }
   else p
 
-adjust-specs-word-size: Nat -> List PrimParamSpec -> List PrimParamSpec
+adjust-specs-word-size: Nat -> list/List PrimParamSpec -> list/List PrimParamSpec
 adjust-specs-word-size bits ps = case ps of
   [] -> []
   p : rest -> (adjust-spec-word-size bits p) : (adjust-specs-word-size bits rest)
@@ -972,25 +975,25 @@ spec-identity-string spec-opt = case spec-opt of
   Some (EVar sp fn-name) ->
     let display = case export-global fn-name of Ok g -> g; Err e -> fn-name in
     let h = fnv-source-hash (canonical-bytes (source-identity-expr (EVar sp fn-name))) in
-    Some (string-concat-all [display, "#", h])
+    Some (concat-all [display, "#", h])
   Some expr ->
     let h = fnv-source-hash (canonical-bytes (source-identity-expr expr)) in
-    Some (string-concat "inline-spec#" h)
+    Some (string/concat "inline-spec#" h)
 
-bodies-have-explicit-word-bits: Nat -> List PrimBody -> Bool
+bodies-have-explicit-word-bits: Nat -> list/List PrimBody -> Bool
 bodies-have-explicit-word-bits want bodies = any (\body ->
     let other-default = if want == 32 then 64 else 32 in
     (body.field1) == "llvm" && body-word-bits-for other-default (body.field4) == want) bodies
 
-effective-fallback-word-bits: Nat -> List PrimBody -> Nat
+effective-fallback-word-bits: Nat -> list/List PrimBody -> Nat
 effective-fallback-word-bits default-bits bodies =
   let has32 = bodies-have-explicit-word-bits 32 bodies
       has64 = bodies-have-explicit-word-bits 64 bodies
-  in if has32 && not has64 then 64
-  else if has64 && not has32 then 32
+  in if has32 && bool/not has64 then 64
+  else if has64 && bool/not has32 then 32
   else default-bits
 
-verify-prim-bodies-loop: Nat -> String -> Bool -> String -> List (String, String) -> Bool -> List PrimParamSpec -> PrimParamSpec -> List UType -> List (Nat, UType) -> Option UType -> Option Expr -> List SpecDef -> String -> List PrimBody -> List TrustReceipt -> Bool -> Result String (Bool, List TrustReceipt)
+verify-prim-bodies-loop: Nat -> String -> Bool -> String -> list/List (String, String) -> Bool -> list/List PrimParamSpec -> PrimParamSpec -> list/List UType -> list/List (Nat, UType) -> Option UType -> Option Expr -> list/List SpecDef -> String -> list/List PrimBody -> list/List TrustReceipt -> Bool -> Result String (Bool, list/List TrustReceipt)
 verify-prim-bodies-loop word-bits symbol is-jpl verify-mode proof-cache replay-only pspecs rspec req-preds param-preds postcond spec-opt spec-defs spec-display bodies acc all-verified = case bodies of
   [] -> Ok (all-verified, acc)
   (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
@@ -998,55 +1001,55 @@ verify-prim-bodies-loop word-bits symbol is-jpl verify-mode proof-cache replay-o
       None -> verify-prim-bodies-loop word-bits symbol is-jpl verify-mode proof-cache replay-only pspecs rspec req-preds param-preds postcond spec-opt spec-defs spec-display rest acc False
       Some jword ->
         if family /= "llvm" then
-          Err (string-concat-all ["prim `", symbol, "`: `justify ", jword, "` is supported only for `llvm` bodies"])
+          Err (concat-all ["prim `", symbol, "`: `justify ", jword, "` is supported only for `llvm` bodies"])
         else
           let bbits = body-word-bits-for word-bits when
               body-pspecs = adjust-specs-word-size bbits pspecs
               body-rspec = adjust-spec-word-size bbits rspec
           in case verify-prim-body-cached symbol is-jpl verify-mode jword proof-cache replay-only fragment body-pspecs body-rspec req-preds param-preds postcond spec-opt spec-defs spec-display unverified of
             OutcomeDisproved detail ->
-              Err (string-concat-all ["prim `", symbol, "` failed formal verification: ", detail])
+              Err (concat-all ["prim `", symbol, "` failed formal verification: ", detail])
             OutcomeRejected detail ->
-              Err (string-concat-all ["prim `", symbol, "` verification rejected by policy: ", detail])
+              Err (concat-all ["prim `", symbol, "` verification rejected by policy: ", detail])
             OutcomeOpen detail ->
-              Err (string-concat-all ["prim `", symbol, "` verification failed (unproved): ", detail])
+              Err (concat-all ["prim `", symbol, "` verification failed (unproved): ", detail])
             OutcomeVerified receipts ->
               verify-prim-bodies-loop word-bits symbol is-jpl verify-mode proof-cache replay-only pspecs rspec req-preds param-preds postcond spec-opt spec-defs spec-display rest (acc <> receipts) all-verified
             OutcomeAssumed receipts ->
               verify-prim-bodies-loop word-bits symbol is-jpl verify-mode proof-cache replay-only pspecs rspec req-preds param-preds postcond spec-opt spec-defs spec-display rest (acc <> receipts) False
 
-collect-same-width-llvm-bodies: Nat -> Nat -> List PrimBody -> List (String, String)
+collect-same-width-llvm-bodies: Nat -> Nat -> list/List PrimBody -> list/List (String, String)
 collect-same-width-llvm-bodies default-bits want-bits bodies = case bodies of
   [] -> []
   (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
     let bbits = body-word-bits-for default-bits when in
-    if family == "llvm" && not unverified && bbits == want-bits then
+    if family == "llvm" && bool/not unverified && bbits == want-bits then
       case verify-justification-word justification of
         Some jword -> (fragment, jword) : (collect-same-width-llvm-bodies default-bits want-bits rest)
         None -> collect-same-width-llvm-bodies default-bits want-bits rest
     else collect-same-width-llvm-bodies default-bits want-bits rest
 
-verify-cross-target-pairs: String -> Bool -> String -> List (String, String) -> Bool -> List PrimParamSpec -> PrimParamSpec -> List UType -> List (Nat, UType) -> String -> List (String, String) -> List TrustReceipt -> Bool -> Result String (Bool, List TrustReceipt)
+verify-cross-target-pairs: String -> Bool -> String -> list/List (String, String) -> Bool -> list/List PrimParamSpec -> PrimParamSpec -> list/List UType -> list/List (Nat, UType) -> String -> list/List (String, String) -> list/List TrustReceipt -> Bool -> Result String (Bool, list/List TrustReceipt)
 verify-cross-target-pairs symbol is-jpl verify-mode proof-cache replay-only pspecs rspec req-preds param-preds ref-frag others acc all-verified = case others of
   [] -> Ok (all-verified, acc)
   (other-frag, jword) : rest ->
     case verify-prim-cross-target symbol is-jpl verify-mode jword proof-cache replay-only ref-frag other-frag pspecs rspec req-preds param-preds of
       OutcomeDisproved detail ->
-        Err (string-concat-all ["prim `", symbol, "` failed cross-target equivalence: ", detail])
+        Err (concat-all ["prim `", symbol, "` failed cross-target equivalence: ", detail])
       OutcomeRejected detail ->
-        Err (string-concat-all ["prim `", symbol, "` cross-target verification rejected by policy: ", detail])
+        Err (concat-all ["prim `", symbol, "` cross-target verification rejected by policy: ", detail])
       OutcomeOpen detail ->
-        Err (string-concat-all ["prim `", symbol, "` cross-target verification failed (unproved): ", detail])
+        Err (concat-all ["prim `", symbol, "` cross-target verification failed (unproved): ", detail])
       OutcomeVerified receipts ->
         verify-cross-target-pairs symbol is-jpl verify-mode proof-cache replay-only pspecs rspec req-preds param-preds ref-frag rest (acc <> receipts) all-verified
       OutcomeAssumed receipts ->
         verify-cross-target-pairs symbol is-jpl verify-mode proof-cache replay-only pspecs rspec req-preds param-preds ref-frag rest (acc <> receipts) False
 
 -- | Check a declared primitive body against its validated layout and containment rules.
-primitive-plan: Option TargetProfile -> Nat -> String -> Scheme -> Option Expr -> List PrimBody -> List (List (String, Scheme)) -> (Nat -> RewriteJustification -> Result String String) -> Bool -> String -> List SpecDef -> List (String, String) -> Bool -> Result String ForeignPlan
+primitive-plan: Option TargetProfile -> Nat -> String -> Scheme -> Option Expr -> list/List PrimBody -> list/List (list/List (String, Scheme)) -> (Nat -> RewriteJustification -> Result String String) -> Bool -> String -> list/List SpecDef -> list/List (String, String) -> Bool -> Result String ForeignPlan
 primitive-plan requested-profile word-bits name scheme spec-opt bodies body-uses check-law is-jpl verify-mode spec-defs proof-cache replay-only =
   case (export-global name, primitive-layout-for word-bits scheme) of
-    (Ok symbol, Ok (arguments, result)) -> let arity = list-length arguments in
+    (Ok symbol, Ok (arguments, result)) -> let arity = length-nat arguments in
       let pure = pure-primitive-arrows (scheme-body scheme) in
       let ptr-sized = case result.parameter-type of UCon rname KType -> elem rname ["Usize", "Isize"]; other -> False in
       let fb-bits = effective-fallback-word-bits word-bits bodies in
@@ -1060,7 +1063,7 @@ primitive-plan requested-profile word-bits name scheme spec-opt bodies body-uses
           if bodies-use-verify bodies then
             let (pnames, req-preds, param-preds, post-meta) = extract-scheme-meta (scheme-body scheme) 0 in
             let (post-binder, postcond) = case post-meta of
-                  Some (bn, pr) -> (if string-length bn > 0 then bn else "r", Some pr)
+                  Some (bn, pr) -> (if string/length bn > 0 then bn else "r", Some pr)
                   None -> ("result", None) in
             let pspecs = build-param-specs pnames arguments in
             let rspec = param-to-verify-spec post-binder result in
@@ -1087,13 +1090,13 @@ primitive-plan requested-profile word-bits name scheme spec-opt bodies body-uses
                       (case export-display-scheme scheme of
                         Err message -> Err message
                         Ok signature-text ->
-                          let identity = string-concat-all ["prim:", symbol, ":", signature-text, ":spec[", spec-display, "]"]
+                          let identity = concat-all ["prim:", symbol, ":", signature-text, ":spec[", spec-display, "]"]
                               proof-fact = MkPrimProofFact (local-symbol-name symbol) spec-display "llvm-sem@21.1" (worst-trust-tier receipts) (receipts-tcb-union receipts)
-                          in Ok (ForeignPlan (ForeignBoundary (string-concat-all [symbol, ".", family]) scheme arguments result None)
+                          in Ok (ForeignPlan (ForeignBoundary (concat-all [symbol, ".", family]) scheme arguments result None)
                             (Some (body, None, trust, selection-document-verified body condition identity "verified" spec-id-opt receipts trust bodies, Some proof-fact, receipts))))
                     else
                       let identity = primitive-identity symbol (primitive-body-text bodies) in
-                      Ok (ForeignPlan (ForeignBoundary (string-concat-all [symbol, ".", family]) scheme arguments result None)
+                      Ok (ForeignPlan (ForeignBoundary (concat-all [symbol, ".", family]) scheme arguments result None)
                         (Some (body, Some identity, trust, selection-document-verified body condition identity "assumed" spec-id-opt receipts trust bodies, None, receipts)))))
           else
             (case primitive-laws (check-law arity) bodies True [] of
@@ -1103,17 +1106,17 @@ primitive-plan requested-profile word-bits name scheme spec-opt bodies body-uses
                   Err message -> Err message
                   Ok identity -> let assumed = if justified then None else Some identity in
                     let declared = if justified then laws <> trust else trust in
-                    Ok (ForeignPlan (ForeignBoundary (string-concat-all [symbol, ".", family]) scheme arguments result None)
+                    Ok (ForeignPlan (ForeignBoundary (concat-all [symbol, ".", family]) scheme arguments result None)
                       (Some (body, assumed, declared, selection-document body condition identity justified trust bodies, None, []))))))
     (Err message, other) -> Err message
     (other, Err message) -> Err message
 
-selection-document-verified: InlinePrimitive -> Option String -> String -> String -> Option String -> List TrustReceipt -> List String -> List PrimBody -> Json
+selection-document-verified: InlinePrimitive -> Option String -> String -> String -> Option String -> list/List TrustReceipt -> list/List String -> list/List PrimBody -> Json
 selection-document-verified body condition identity tier-name spec-id-opt receipts trust bodies = case body of
   InlinePrimitive owner family immediates llvm assembly variants req-isa ->
     let why = case condition of
-          None -> string-concat-all ["the baseline `", family, "` body (the fallback when no `when` condition matches)"]
-          Some clause -> string-concat-all ["the `", family, "` body's `when ", clause, "` condition holds in the target profile"] in
+          None -> concat-all ["the baseline `", family, "` body (the fallback when no `when` condition matches)"]
+          Some clause -> concat-all ["the `", family, "` body's `when ", clause, "` condition holds in the target profile"] in
     let tail-fields =
           JObj "trust" (trust-document bodies trust)
             (JObj "immarg" (immediate-document immediates)
@@ -1129,7 +1132,7 @@ selection-document-verified body condition identity tier-name spec-id-opt receip
           (JObj "tier" (JStr tier-name)
             (JObj "why" (JStr why) with-spec))))
 
-primitive-laws: (RewriteJustification -> Result String String) -> List PrimBody -> Bool -> List String -> Result String (Bool, List String)
+primitive-laws: (RewriteJustification -> Result String String) -> list/List PrimBody -> Bool -> list/List String -> Result String (Bool, list/List String)
 primitive-laws check-law bodies justified laws = case bodies of
   [] -> Ok (justified, reverse laws)
   (PrimBody sp family fragment unverified clauses projected evidence uses immediates) : rest -> case evidence of
@@ -1138,51 +1141,51 @@ primitive-laws check-law bodies justified laws = case bodies of
       Err message -> Err message
       Ok identity -> primitive-laws check-law rest justified (if elem identity laws then laws else identity : laws))
 
-primitive-contract: String -> Scheme -> List PrimBody -> Bool -> List String -> Result String String
+primitive-contract: String -> Scheme -> list/List PrimBody -> Bool -> list/List String -> Result String String
 primitive-contract symbol scheme bodies justified laws = if justified then (case export-display-scheme scheme of
-  Ok signature-text -> Ok (string-concat-all ["prim:", symbol, ":", signature-text, ":laws[", strings "," laws, "]"])
+  Ok signature-text -> Ok (concat-all ["prim:", symbol, ":", signature-text, ":laws[", strings "," laws, "]"])
   Err message -> Err message) else Ok (primitive-identity symbol (primitive-body-text bodies))
 
 -- Keep target selection in the artifact manifest. Interface assumptions
 -- continue to use the target-independent identities of all checked bodies.
-selection-document: InlinePrimitive -> Option String -> String -> Bool -> List String -> List PrimBody -> Json
+selection-document: InlinePrimitive -> Option String -> String -> Bool -> list/List String -> list/List PrimBody -> Json
 selection-document body condition identity justified trust bodies = case body of
   InlinePrimitive owner family immediates llvm assembly variants req-isa ->
     let why = case condition of
-          None -> string-concat-all ["the baseline `", family, "` body (the fallback when no `when` condition matches)"]
-          Some clause -> string-concat-all ["the `", family, "` body's `when ", clause, "` condition holds in the target profile"] in
+          None -> concat-all ["the baseline `", family, "` body (the fallback when no `when` condition matches)"]
+          Some clause -> concat-all ["the `", family, "` body's `when ", clause, "` condition holds in the target profile"] in
     JObj "family" (JStr family) (JObj "condition" (case condition of None -> JNull; Some clause -> JStr clause)
       (JObj "identity" (JStr identity) (JObj "tier" (JStr (if justified then "justified" else "assumed")) (JObj "why" (JStr why)
         (JObj "trust" (trust-document bodies trust) (JObj "immarg" (immediate-document immediates)
           (JObj "uses" JArrEnd (JObj "validation" (validation-document bodies) JObjEnd))))))))
-trust-document: List PrimBody -> List String -> Json
+trust-document: list/List PrimBody -> list/List String -> Json
 trust-document bodies identities = case bodies of
   [] -> JArrEnd
   (PrimBody site family fragment unverified clauses projected justification uses immediates) : rest ->
     if unverified then (case identities of
-      identity : more -> JArr (JStr (string-concat-all [family, ": declared under `unsafe`, trusted not verified (", identity, ")"])) (trust-document rest more)
+      identity : more -> JArr (JStr (concat-all [family, ": declared under `unsafe`, trusted not verified (", identity, ")"])) (trust-document rest more)
       [] -> JArrEnd)
     else trust-document rest identities
-immediate-document: List Nat -> Json
-immediate-document positions = case positions of [] -> JArrEnd; i : rest -> JArr (JNum (nat-to-int i)) (immediate-document rest)
-validation-document: List PrimBody -> Json
+immediate-document: list/List Nat -> Json
+immediate-document positions = case positions of [] -> JArrEnd; i : rest -> JArr (JNum (to-int i)) (immediate-document rest)
+validation-document: list/List PrimBody -> Json
 validation-document bodies = case bodies of
   [] -> JArrEnd
   (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
     let detail = if family == "llvm" then "llvm: containment validated: checked return, permitted instructions and calls"
           else "asm: containment validated structurally for escaping instructions" in
     JArr (JStr detail) (validation-document rest)
-strings: String -> List String -> String
-strings delimiter values = case values of [] -> ""; [first] -> first; first : rest -> string-concat-all [first, delimiter, strings delimiter rest]
-visible-regions: List Quant -> List (Nat, UType)
+strings: String -> list/List String -> String
+strings delimiter values = case values of [] -> ""; [first] -> first; first : rest -> concat-all [first, delimiter, strings delimiter rest]
+visible-regions: list/List Quant -> list/List (Nat, UType)
 visible-regions qs = case qs of [] -> []; q : rest -> (q.id, UCon (q.name) KRegion) : (visible-regions rest)
 append: Result String String -> String -> Result String String -> Result String String
 append first delimiter second = case (first, second) of
-  (Ok a, Ok b) -> Ok (string-concat-all [a, delimiter, b])
+  (Ok a, Ok b) -> Ok (concat-all [a, delimiter, b])
   (Err error, other) -> Err error
   (other, Err error) -> Err error
 surround: Result String String -> Result String String
-surround result = case result of Ok value -> Ok (string-concat-all ["(", value, ")"]); Err error -> Err error
+surround result = case result of Ok value -> Ok (concat-all ["(", value, ")"]); Err error -> Err error
 boundary-type-text: UType -> Result String String
 boundary-type-text ty = case ty of
   UApp head arg -> if foreign-pointer ty then append (boundary-type-text head) " " (if foreign-pointer arg then surround (boundary-type-text arg) else boundary-type-text arg)
@@ -1190,8 +1193,8 @@ boundary-type-text ty = case ty of
   UFun domain result -> surround (append (boundary-type-text domain) " -> " (boundary-type-text result))
   UFunEff domain row result -> case labels-text row of
     Err error -> Err error
-    Ok labels -> let effects = case labels of [] -> ""; other -> string-concat-all ["{", strings ", " labels, "}"] in
-      surround (append (boundary-type-text domain) (string-concat-all [" ->", effects, " "]) (boundary-type-text result))
+    Ok labels -> let effects = case labels of [] -> ""; other -> concat-all ["{", strings ", " labels, "}"] in
+      surround (append (boundary-type-text domain) (concat-all [" ->", effects, " "]) (boundary-type-text result))
   other -> export-type ty
 display-body: ForeignPlan -> Result String String
 display-body plan = let scheme = (plan.boundary).scheme in
@@ -1202,29 +1205,29 @@ foreign-notes: ForeignPlan -> String
 foreign-notes plan = case (plan.boundary).trust-contract of
   None -> "foreign import"
   Some None -> "foreign import (trust-contract)"
-  Some (Some reason) -> string-concat-all ["foreign import (trust-contract: ", reason, ")"]
+  Some (Some reason) -> concat-all ["foreign import (trust-contract: ", reason, ")"]
 foreign-trust-contract: ForeignPlan -> Option String
 foreign-trust-contract plan = case (plan.boundary).trust-contract of
   None -> None
   Some reason-opt ->
     let sig = case display-body plan of Ok s -> s; Err _ -> "" in
     case reason-opt of
-      None -> Some (string-concat-all ["foreign-contract:", (plan.boundary).symbol, ":", sig])
-      Some reason -> Some (string-concat-all ["foreign-contract:", (plan.boundary).symbol, ":", sig, " (reason: ", reason, ")"])
-region-names: List Quant -> List String
+      None -> Some (concat-all ["foreign-contract:", (plan.boundary).symbol, ":", sig])
+      Some reason -> Some (concat-all ["foreign-contract:", (plan.boundary).symbol, ":", sig, " (reason: ", reason, ")"])
+region-names: list/List Quant -> list/List String
 region-names qs = case qs of [] -> []; q : rest -> (q.name) : (region-names rest)
 foreign-display-scheme: ForeignPlan -> Result String String
 foreign-display-scheme plan = case display-body plan of
   Err error -> Err error
-  Ok body -> let qs = scheme-params ((plan.boundary).scheme) in Ok (string-concat (case qs of [] -> ""; other -> string-concat-all ["forall ", strings " " (region-names qs), " . "]) body)
+  Ok body -> let qs = scheme-params ((plan.boundary).scheme) in Ok (string/concat (case qs of [] -> ""; other -> concat-all ["forall ", strings " " (region-names qs), " . "]) body)
 parameter-document: ForeignParameter -> Result String Json
 parameter-document item = case item of
   ForeignParameter ty category role width align signed nullable -> case boundary-type-text ty of
     Err error -> Err error
     Ok spelling -> Ok (JObj "type" (JStr spelling) (JObj "class" (JStr category) (JObj "role" (JStr role)
-      (JObj "allocator" (JStr "") (JObj "nullable" (JBool nullable) (JObj "width" (JNum (nat-to-int width))
-        (JObj "align" (JNum (nat-to-int align)) (JObj "signed" (JBool signed) (JObj "offsets" JArrEnd JObjEnd)))))))))
-parameter-documents: List ForeignParameter -> Result String Json
+      (JObj "allocator" (JStr "") (JObj "nullable" (JBool nullable) (JObj "width" (JNum (to-int width))
+        (JObj "align" (JNum (to-int align)) (JObj "signed" (JBool signed) (JObj "offsets" JArrEnd JObjEnd)))))))))
+parameter-documents: list/List ForeignParameter -> Result String Json
 parameter-documents params = case params of
   [] -> Ok JArrEnd
   first : rest -> case (parameter-document first, parameter-documents rest) of
@@ -1233,10 +1236,10 @@ parameter-documents params = case params of
     (other, Err error) -> Err error
 label-text: UType -> Result String String
 label-text ty = case ty of
-  UApp (UCon name kind) arg -> case export-type arg of Ok value -> Ok (string-concat-all [name, " ", value]); Err error -> Err error
+  UApp (UCon name kind) arg -> case export-type arg of Ok value -> Ok (concat-all [name, " ", value]); Err error -> Err error
   UCon name KEffect -> Ok (if name == "#kernel.ForeignIO" then "IO" else name)
   other -> Err "invalid checked foreign effect label"
-effect-text: UType -> Result String (List String)
+effect-text: UType -> Result String (list/List String)
 effect-text ty = case ty of
   UFun domain result -> effect-text result
   UFunEff domain row result -> case (labels-text row, effect-text result) of
@@ -1248,7 +1251,7 @@ effect-text ty = case ty of
     (Err error, other) -> Err error
     (other, Err error) -> Err error
   other -> Ok []
-labels-text: UType -> Result String (List String)
+labels-text: UType -> Result String (list/List String)
 labels-text row = case row of
   URow labels -> labels-text labels
   UEnd -> Ok []

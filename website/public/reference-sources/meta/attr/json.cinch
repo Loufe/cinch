@@ -1,0 +1,310 @@
+-- Meta.Attr.Json: the `#[json(...)]` attribute, the options of the
+-- `ToJSON` and `FromJSON` derivers (design/relational-metaprogramming-proposal.md
+-- section 14.2).
+--
+-- A type's `#[json(...)]` configures how its derived instances encode it,
+-- every option optional, later attributes overriding earlier ones:
+--
+--   #[json(field_label = "snake_case", drop_prefix = "usr", omit_nothing)]
+--   data User = { usrFirstName: String, usrNick: Option String }
+--     deriving (ToJSON, FromJSON)
+--
+--   field_label, constructor_tag    "identity", "snake_case", "camel_case"
+--                                   or "kebab_case": how a field label or
+--                                   constructor tag is spelled
+--   drop_prefix                     a prefix cut from each field label
+--   sum                             "tagged_object" (the default),
+--                                   "untagged", "object_with_single_field"
+--                                   or "two_elem_array"
+--   tag_field, contents_field       the keys of a tagged object ("tag",
+--                                   "contents")
+--   omit_nothing                    leave out `Option` fields that are `None`
+--   allow_omitted_fields            read a missing `Option` field as `None`
+--                                   (on by default)
+--   reject_unknown                  refuse an object with other keys
+--   unwrap_unary_records            encode a one-field record as its field
+--   tag_single_constructors         tag a type of one constructor too
+--   all_nullary_to_string_tag       encode a type whose constructors have
+--                                   no fields as the tag string (on by
+--                                   default)
+--
+-- A flag option is `name`, `name = true` or `name = false`. A record
+-- field's `#[json(...)]` takes the one option `flatten`. Every use of the
+-- attribute is checked where it is written, whether or not a deriving
+-- clause reads it: one whose options do not read is refused with the
+-- option named.
+
+import data/list as list
+import data/result as result
+import data/bool
+import data/char
+import data/core
+import data/list hiding (Nil, Cons, List, sum)
+import data/option as option
+import data/option hiding (map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, length, concat)
+import data/reflect hiding (List, type-expr-text, module-path-name)
+import relation/eq ((==))
+import meta/compiler (diag)
+
+export Casing, Identity, SnakeCase, CamelCase, KebabCase
+export SumMode, TaggedObject, Untagged, ObjectWithSingleField, TwoElemArray
+export Options (..), options, field-label, constructor-tag
+
+
+-- On a type, the options its derived instances encode it with; on a
+-- record field, how that field is encoded.
+meta attr json: list/List AttrArg on Type, Field
+
+
+-- How a field label or constructor tag is spelled.
+data Casing
+  | Identity: Casing
+  | SnakeCase: Casing
+  | CamelCase: Casing
+  | KebabCase: Casing
+
+-- How a value of a type with several constructors is encoded.
+data SumMode
+  | TaggedObject: SumMode
+  | Untagged: SumMode
+  | ObjectWithSingleField: SumMode
+  | TwoElemArray: SumMode
+
+data Options = {
+  field_label: Casing,
+  drop_prefix: String,
+  constructor_tag: Casing,
+  sum: SumMode,
+  tag_field: String,
+  contents_field: String,
+  omit_nothing: Bool,
+  allow_omitted_fields: Bool,
+  reject_unknown: Bool,
+  unwrap_unary_records: Bool,
+  tag_single_constructors: Bool,
+  all_nullary_to_string_tag: Bool,
+}
+
+-- Why a `#[json(...)]` attribute does not read.
+data OptionError
+  | NoOptions: OptionError
+  | MissingValue: String -> OptionError
+  | NotAString: String -> OptionError
+  | NotABool: String -> String -> OptionError
+  | UnknownCasing: String -> String -> OptionError
+  | UnknownSum: String -> OptionError
+  | UnknownOption: String -> OptionError
+  | NoFieldOption: OptionError
+  | UnknownFieldOption: String -> OptionError
+
+
+-- The options the `#[json(...)]` attributes among `attrs` set, read in
+-- order over the defaults.
+options: list/List Attr -> Result OptionError Options
+options attrs = apply-attrs defaults attrs
+
+defaults: Options
+defaults = Options {
+  field_label = Identity,
+  drop_prefix = "",
+  constructor_tag = Identity,
+  sum = TaggedObject,
+  tag_field = "tag",
+  contents_field = "contents",
+  omit_nothing = False,
+  allow_omitted_fields = True,
+  reject_unknown = False,
+  unwrap_unary_records = False,
+  tag_single_constructors = False,
+  all_nullary_to_string_tag = True,
+}
+
+apply-attrs: Options -> list/List Attr -> Result OptionError Options
+apply-attrs opts attrs = case attrs of
+  list/Nil -> Ok opts
+  list/Cons a rest | a.name == "json" -> case a.args of
+    list/Nil -> Err NoOptions
+    args -> case apply-args opts args of
+      Ok next -> apply-attrs next rest
+      Err e -> Err e
+  list/Cons _ rest -> apply-attrs opts rest
+
+apply-args: Options -> list/List AttrArg -> Result OptionError Options
+apply-args opts args = case args of
+  list/Nil -> Ok opts
+  list/Cons arg rest -> case apply-arg opts arg of
+    Ok next -> apply-args next rest
+    Err e -> Err e
+
+-- One option: `name` or `name = value`.
+apply-arg: Options -> AttrArg -> Result OptionError Options
+apply-arg opts arg = case arg of
+  AttrFlag key -> apply-option opts key None
+  AttrKeyed key value -> apply-option opts key (Some value)
+  other -> Err (UnknownOption (arg-text other))
+
+apply-option: Options -> String -> Option AttrArg -> Result OptionError Options
+apply-option opts key value = case key of
+  "field_label" -> result/map (\c -> Options { ..opts, field_label = c }) (casing-value key value)
+  "drop_prefix" -> result/map (\s -> Options { ..opts, drop_prefix = s }) (string-value key value)
+  "constructor_tag" -> result/map (\c -> Options { ..opts, constructor_tag = c }) (casing-value key value)
+  "sum" -> result/map (\m -> Options { ..opts, sum = m }) (sum-value key value)
+  "tag_field" -> result/map (\s -> Options { ..opts, tag_field = s }) (string-value key value)
+  "contents_field" -> result/map (\s -> Options { ..opts, contents_field = s }) (string-value key value)
+  "omit_nothing" -> result/map (\b -> Options { ..opts, omit_nothing = b }) (bool-value key value)
+  "allow_omitted_fields" -> result/map (\b -> Options { ..opts, allow_omitted_fields = b }) (bool-value key value)
+  "reject_unknown" -> result/map (\b -> Options { ..opts, reject_unknown = b }) (bool-value key value)
+  "unwrap_unary_records" -> result/map (\b -> Options { ..opts, unwrap_unary_records = b }) (bool-value key value)
+  "tag_single_constructors" -> result/map (\b -> Options { ..opts, tag_single_constructors = b }) (bool-value key value)
+  "all_nullary_to_string_tag" -> result/map (\b -> Options { ..opts, all_nullary_to_string_tag = b }) (bool-value key value)
+  _ -> Err (UnknownOption key)
+
+-- The quoted string `key = "..."` gives.
+string-value: String -> Option AttrArg -> Result OptionError String
+string-value key value = case value of
+  None -> Err (MissingValue key)
+  Some (AttrString s) -> Ok s
+  Some _ -> Err (NotAString key)
+
+-- A bare flag is on; `= true` and `= false` say which.
+bool-value: String -> Option AttrArg -> Result OptionError Bool
+bool-value key value = case value of
+  None -> Ok True
+  Some (AttrBool b) -> Ok b
+  Some other -> Err (NotABool key (arg-text other))
+
+casing-value: String -> Option AttrArg -> Result OptionError Casing
+casing-value key value = case string-value key value of
+  Err e -> Err e
+  Ok "identity" -> Ok Identity
+  Ok "snake_case" -> Ok SnakeCase
+  Ok "camel_case" -> Ok CamelCase
+  Ok "kebab_case" -> Ok KebabCase
+  Ok other -> Err (UnknownCasing key other)
+
+sum-value: String -> Option AttrArg -> Result OptionError SumMode
+sum-value key value = case string-value key value of
+  Err e -> Err e
+  Ok "tagged_object" -> Ok TaggedObject
+  Ok "untagged" -> Ok Untagged
+  Ok "object_with_single_field" -> Ok ObjectWithSingleField
+  Ok "two_elem_array" -> Ok TwoElemArray
+  Ok other -> Err (UnknownSum other)
+
+-- Why one `#[json(...)]` written with the arguments `args` does not
+-- read, if it does not: on a type (`field` is `None`) as options over the
+-- defaults, on a record field as the one option `flatten`.
+attr-error: Option String -> list/List AttrArg -> Option OptionError
+attr-error field args = case field of
+  None -> case args of
+    list/Nil -> Some NoOptions
+    _ -> case apply-args defaults args of
+      Ok _ -> None
+      Err e -> Some e
+  Some _ -> case args of
+    list/Nil -> Some NoFieldOption
+    _ -> find-map not-flatten args
+
+not-flatten: AttrArg -> Option OptionError
+not-flatten arg = case arg of
+  AttrFlag "flatten" -> None
+  other -> Some (UnknownFieldOption (arg-text other))
+
+find-map: (a -> Option b) -> list/List a -> Option b
+find-map f xs = case xs of
+  list/Nil -> None
+  list/Cons x rest -> case f x of
+    Some y -> Some y
+    None -> find-map f rest
+
+-- An attribute argument as the source spells it.
+arg-text: AttrArg -> String
+arg-text arg = case arg of
+  AttrFlag name -> name
+  AttrKeyed key value -> concat-all [key, " = ", arg-text value]
+  AttrString s -> concat-all ["\"", s, "\""]
+  AttrInt i -> from-int i
+  AttrBool b -> if b then "true" else "false"
+  AttrCall name args -> concat-all [name, "(", join (map arg-text args) ", ", ")"]
+  AttrText text -> text
+
+message: OptionError -> String
+message e = case e of
+  NoOptions -> "`#[json(...)]` requires at least one option"
+  MissingValue key -> concat-all ["`#[json(", key, " = \"...\")]` requires a value"]
+  NotAString key -> concat-all ["`#[json(", key, " = ...)]` expects a quoted string literal"]
+  NotABool key other -> concat-all ["`#[json(", key, " = ", other, ")]` expects `true` or `false`"]
+  UnknownCasing key other -> concat-all [
+    "unknown `", key, "` value `", other,
+    "` in `#[json(...)]` (expected `identity`, `snake_case`, `camel_case`, or `kebab_case`)"]
+  UnknownSum other -> concat-all [
+    "unknown `sum` mode `", other,
+    "` in `#[json(...)]` (expected `tagged_object`, `untagged`, `object_with_single_field`, or `two_elem_array`)"]
+  UnknownOption key -> concat-all ["unknown option `", key, "` in `#[json(...)]`"]
+  NoFieldOption -> "`#[json(...)]` on a field requires an option (`flatten`)"
+  UnknownFieldOption item -> concat-all ["unknown field option `", item, "` in `#[json(...)]` (a record field takes `flatten`)"]
+
+
+-- A `#[json(...)]` whose options do not read is refused where it is
+-- written, on a type or a record field.
+scoped meta rule refuse-json-options = do
+  a <- attr/json
+  -- Qualified: a bare `to-list` in a rule collects the rows of a query.
+  e <- option/to-list (attr-error a.field a.value)
+  insert compiler/Diagnostic (diag/error "E-JSON-OPTION" a.span (message e) |> diag/for-symbol a.target)
+
+
+-- A field label: `drop_prefix` cut from the field's name, then spelled
+-- as `field_label` says.
+field-label: Options -> String -> String
+field-label opts name = spell opts.field_label (without-prefix opts.drop_prefix name)
+
+without-prefix: String -> String -> String
+without-prefix prefix name =
+  if not (prefix == "") && has-prefix prefix name
+  then pack (drop (length-nat (unpack prefix)) (unpack name))
+  else name
+
+-- A constructor tag: the constructor's name spelled as `constructor_tag`
+-- says.
+constructor-tag: Options -> String -> String
+constructor-tag opts name = spell opts.constructor_tag name
+
+spell: Casing -> String -> String
+spell casing s = case casing of
+  Identity -> s
+  SnakeCase -> pack (separated '_' (unpack s) False False)
+  KebabCase -> pack (separated '-' (unpack s) False False)
+  CamelCase -> pack (camel (unpack s) True False)
+
+-- Words joined by `sep`, lowered: a word starts at a `-` or `_` (which
+-- becomes `sep`), at a capital after a lower-case letter or digit, and at
+-- the last capital of a run followed by a lower-case letter
+-- (`HTTPServer` is `http_server`). `after-lower` and `after-upper` say
+-- what the previous character was.
+separated: Char -> list/List Char -> Bool -> Bool -> list/List Char
+separated sep cs after-lower after-upper = case cs of
+  list/Nil -> list/Nil
+  list/Cons c rest | c == '-' || c == '_' -> list/Cons sep (separated sep rest False False)
+  list/Cons c rest | is-ascii-upper c ->
+    let lowered = list/Cons (to-lower-ascii c) (separated sep rest False True) in
+    if after-lower || (after-upper && starts-lower rest) then list/Cons sep lowered else lowered
+  list/Cons c rest -> list/Cons c (separated sep rest (is-ascii-lower c || is-ascii-digit c) False)
+
+starts-lower: list/List Char -> Bool
+starts-lower cs = case cs of
+  list/Cons c _ -> is-ascii-lower c
+  list/Nil -> False
+
+-- camelCase: the first letter lowered, every letter after a `-` or `_`
+-- raised, the separators dropped. A separator before the first letter
+-- raises nothing.
+camel: list/List Char -> Bool -> Bool -> list/List Char
+camel cs first raise = case cs of
+  list/Nil -> list/Nil
+  list/Cons c rest | c == '-' || c == '_' -> camel rest first (raise || not first)
+  list/Cons c rest | first -> list/Cons (to-lower-ascii c) (camel rest False False)
+  list/Cons c rest | raise -> list/Cons (to-upper-ascii c) (camel rest False False)
+  list/Cons c rest -> list/Cons c (camel rest False False)

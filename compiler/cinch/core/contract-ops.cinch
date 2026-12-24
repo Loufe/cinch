@@ -1,4 +1,8 @@
 -- Core contract operations shared by reduction and type checking.
+import data/bool as bool
+import data/list as list
+import data/string as string
+import data/int as int
 import cinch/soa/index (nat-to-u64-clamped)
 import cinch/nominal (GlobalSymbol)
 import cinch/index
@@ -14,9 +18,9 @@ import cinch/total-semantics (total-numeric-reading, total-numeric-operation)
 import cinch/body-contract
 import cinch/guarded
 import cinch/document
-import data/nat (nat-to-int, nat-from-int, nat-div)
-import data/int (int-div, int-rem)
-import data/string (string-byte-length, string-utf8-first)
+import data/nat (to-int, from-int, div)
+import data/int (rem)
+import data/string (byte-length, utf8-first)
 import text/lex/token (Span)
 import text/show (show)
 import text/scan (string-starts-with, string-ends-with, string-drop, string-take, string-split-on)
@@ -39,14 +43,14 @@ reflexive-equality predicate = closed-type predicate && valid-type predicate && 
 -- Evidence is legal only in an erased operand position.
 scope-index: ProofScope -> Nat -> String -> UType -> Option UType
 scope-index scope id name ty = case proof-local id scope of
-  Some declared -> if not (contract-equal ty declared) then None else case scope-value id scope of
+  Some declared -> if bool/not (contract-equal ty declared) then None else case scope-value id scope of
     Some value -> if scope-index-valid declared value then Some value else None
     None -> Some (UIndex ty (IRigid id name 0))
   None -> None
 -- Class identity and a method slot do not establish the selected body's
 -- numeric semantics. Such a strict RHS still binds a fresh runtime value;
 -- it cannot become a definitional arithmetic alias without body authority.
-facts-after-writes: ProofScope -> List Proposition -> List (Span, Option UType) -> List Proposition
+facts-after-writes: ProofScope -> list/List Proposition -> list/List (Span, Option UType) -> list/List Proposition
 facts-after-writes gamma facts writes = case writes of
   [] -> facts
   other -> case facts of
@@ -55,7 +59,7 @@ facts-after-writes gamma facts writes = case writes of
       (case mutable-fact-write gamma writes first of None -> first : live; Some sp -> live)
 spine-literal: CoreTerm -> Bool
 spine-literal term = case term of
-  CChar sp ty text -> contract-equal ty (UCon "Char" KType) && (case string-utf8-first text of Some (c, n) -> n == string-byte-length text; None -> False)
+  CChar sp ty text -> contract-equal ty (UCon "Char" KType) && (case utf8-first text of Some (c, n) -> n == byte-length text; None -> False)
   CInt sp ty text -> valid-number-literal ty text
   CUnit sp ty -> contract-equal ty (UCon "Unit" KType)
   CUse sp ty (GlobalSymbol name) role [] -> bool-type ty && role == "constructor"
@@ -67,7 +71,7 @@ literal-spine-length term = case core-list-element (core-type term) of
   Some element -> case term of
     CUse sp ty (GlobalSymbol name) role actuals | (name == global-data-core-nil) && role == "constructor" -> Some 0
     CApply sp ty (CApply at partial (CUse site function (GlobalSymbol name) role actuals) head) rest ->
-      if not (name == global-data-core-cons && role == "constructor"
+      if bool/not (name == global-data-core-cons && role == "constructor"
         && spine-literal head && contract-equal element (core-type head)
         && contract-equal function (UFun element (UFun ty ty)) && contract-equal partial (UFun ty ty)
         && contract-equal ty (core-type rest)) then None else (case literal-spine-length rest of
@@ -111,7 +115,7 @@ forgotten-tuple-fields fields targets = case fields of
   other -> False
 -- Every path producing a refinement retains either its checked producer
 -- or an introduction certificate. A literal's annotated type is no proof.
-writes-move-nothing: ProofScope -> List Proposition -> Bool
+writes-move-nothing: ProofScope -> list/List Proposition -> Bool
 writes-move-nothing gamma facts = case facts of
   [] -> case gamma.proofs of [] -> True; other -> False
   other -> False
@@ -120,17 +124,17 @@ writes-move-nothing gamma facts = case facts of
 -- every level of a left-nested spine with no proof bindings or facts.
 required-body: UType -> UType
 required-body ty = case ty of URequire predicates body -> required-body body; other -> ty
-proof-fact-present: Proposition -> List Proposition -> Bool
+proof-fact-present: Proposition -> list/List Proposition -> Bool
 proof-fact-present goal facts = any (\first -> proposition-equal goal first) facts
 
-simp-unfold-body: BodyBinding -> List STerm -> Option STerm
+simp-unfold-body: BodyBinding -> list/List STerm -> Option STerm
 simp-unfold-body binding args = case sterm-list-to-arith-args args of
   Some aargs -> case total-numeric-reading (binding-function binding) aargs of
     Some reading -> Some (sterm-from-arith reading)
     None -> None
   None -> None
 
-check-goals: List Proposition -> List Proposition -> List Proof -> Bool
+check-goals: list/List Proposition -> list/List Proposition -> list/List Proof -> Bool
 check-goals hypotheses goals evidence = case goals of
   [] -> case evidence of [] -> True; other -> False
   goal : rest -> case evidence of first : more -> check-proof hypotheses goal first && check-goals hypotheses rest more; [] -> False
@@ -142,17 +146,17 @@ arithmetic-index gamma term = case term of
   AMinus a b -> case arithmetic-index gamma a of Some x -> (case arithmetic-index gamma b of Some y -> Some (ISubtract x y); None -> None); None -> None
   ATimes a b -> case arithmetic-index gamma a of Some x -> (case arithmetic-index gamma b of Some y -> Some (IMultiply x y); None -> None); None -> None
   other -> None
-variable-index: List (Nat, UType) -> String -> Option IndexTerm
+variable-index: list/List (Nat, UType) -> String -> Option IndexTerm
 variable-index gamma name = case gamma of
   [] -> None
   (id, ty) : rest -> if arithmetic-equal (proof-variable id) (AVariable name) then Some (IRigid id name 0) else variable-index rest name
 pure-ctor-result-type: UType -> Bool
 pure-ctor-result-type ty = case ty of
-  UCon owner KType -> string-length owner > 0
+  UCon owner KType -> string/length owner > 0
   UApp f x -> valid-type ty && kind-equal (type-kind ty) KType
   other -> False
 
-ctor-args-spine: CoreTerm -> List CoreTerm -> Option (String, UType, List CoreTerm)
+ctor-args-spine: CoreTerm -> list/List CoreTerm -> Option (String, UType, list/List CoreTerm)
 ctor-args-spine term acc = case term of
   CApply sp result fn child -> ctor-args-spine fn (child : acc)
   CUse at ctor-ty (GlobalSymbol name) role actuals | (role == "constructor") ->
@@ -160,7 +164,7 @@ ctor-args-spine term acc = case term of
     else Some (name, ctor-ty, acc)
   other -> None
 
-ctor-arrow-matches: UType -> List CoreTerm -> UType -> Bool
+ctor-arrow-matches: UType -> list/List CoreTerm -> UType -> Bool
 ctor-arrow-matches ctor-ty args result-ty = case (ctor-ty, args) of
   (UFun domain rest, first : more) -> contract-equal domain (core-type first) && ctor-arrow-matches rest more result-ty
   (other, []) -> contract-equal ctor-ty result-ty && pure-ctor-result-type ctor-ty
@@ -173,27 +177,27 @@ nullary-constructor-index term = case ctor-args-spine term [] of
     else None
   other -> None
 
-constructor-app-parts: CoreTerm -> Option (String, UType, List CoreTerm)
+constructor-app-parts: CoreTerm -> Option (String, UType, list/List CoreTerm)
 constructor-app-parts term = case ctor-args-spine term [] of
   Some (name, ctor-ty, args) -> case args of
     [] -> None
     _ : _ -> if ctor-arrow-matches ctor-ty args (core-type term) then Some (name, ctor-ty, args) else None
   other -> None
 
-checked-constructor-index: String -> UType -> Option (List UType) -> Option UType
+checked-constructor-index: String -> UType -> Option (list/List UType) -> Option UType
 checked-constructor-index name arrow args = case args of
   None -> None
   Some values ->
     let index = UIndexConstructor name arrow (pack-ctor-arg-spine values) in
     if typed-index-admissible index then Some index else None
 
-pack-ctor-arg-spine: List UType -> UType
+pack-ctor-arg-spine: list/List UType -> UType
 pack-ctor-arg-spine values = case values of
   [] -> UEnd
   [single] -> single
   first : rest -> pack-uargs values
 
-pack-uargs: List UType -> UType
+pack-uargs: list/List UType -> UType
 pack-uargs values = case values of
   [] -> UEnd
   first : rest -> UArg first (pack-uargs rest)
@@ -213,7 +217,7 @@ core-utype-has-bisim ty = case ty of
   UQual _ b -> core-utype-has-bisim b
   other -> False
 
-lookup-lam-bound: Nat -> List (Nat, String, UType) -> Option UType
+lookup-lam-bound: Nat -> list/List (Nat, String, UType) -> Option UType
 lookup-lam-bound wanted env = case env of
   [] -> None
   (id, name, ty) : rest -> if id == wanted then Some (UIndex ty (IBound id name)) else lookup-lam-bound wanted rest
@@ -228,9 +232,9 @@ core-bisim-math-op: ProofScope -> CoreTerm -> CoreTerm -> CoreTerm -> Option Str
 core-bisim-math-op gamma method first second = case method of
   CMethod _ _ _ _ _ _ _ -> numeric-method-for-types gamma method (core-type first) (core-type second)
   CUse _ _ (GlobalSymbol sym) _ _ ->
-    if sym == "+" || sym == "b.+" || sym == "data/nat.nat-add" then Some "+"
-    else if sym == "-" || sym == "b.-" || sym == "data/nat.nat-sub" then Some "-"
-    else if sym == "*" || sym == "b.*" || sym == "data/nat.nat-mul" then Some "*"
+    if sym == "+" || sym == "b.+" || sym == "data/nat.add" then Some "+"
+    else if sym == "-" || sym == "b.-" || sym == "data/nat.sub" then Some "-"
+    else if sym == "*" || sym == "b.*" || sym == "data/nat.mul" then Some "*"
     else None
   other -> None
 
@@ -255,7 +259,7 @@ numeric-method-for-types gamma method first second = case selected-method-functi
 -- A type-only caller has no selected implementation body to inspect.
 #[diverges]
 pow2-int: Int -> Int
-pow2-int n = if n <= 0 then 1 else let half = pow2-int (int-div n 2) in if int-rem n 2 == 0 then half * half else 2 * half * half
+pow2-int n = if n <= 0 then 1 else let half = pow2-int (int/div n 2) in if rem n 2 == 0 then half * half else 2 * half * half
 
 -- Exact comparison of finite IEEE-754 float bits against an integer bound:
 -- returns Some (-1) for <, Some 0 for ==, Some 1 for >, None for NaN/Inf.
@@ -272,8 +276,8 @@ cmp-float-bits-int carrier bits bound =
   in if abs-bits >= exp-mask then None
   else if abs-bits == 0 then Some (if 0 < bound then -1 else if 0 > bound then 1 else 0)
   else
-    let exp-field = if is-f32 then int-div abs-bits 8388608 else int-div abs-bits 4503599627370496
-        frac = if is-f32 then int-rem abs-bits 8388608 else int-rem abs-bits 4503599627370496
+    let exp-field = if is-f32 then int/div abs-bits 8388608 else int/div abs-bits 4503599627370496
+        frac = if is-f32 then rem abs-bits 8388608 else rem abs-bits 4503599627370496
         unbiased = exp-field - bias
     in if exp-field == 0 || unbiased < 0 then
       -- 0 < |x| < 1
@@ -287,8 +291,8 @@ cmp-float-bits-int carrier bits bound =
       let d = pow2-int (mant-bits - unbiased)
           sig = mant-mod + frac
       in if d > 0 then
-        let ip = int-div sig d
-            rp = int-rem sig d
+        let ip = int/div sig d
+            rp = rem sig d
         in if neg then
           let iv = 0 - ip in
           if iv < bound then Some -1
@@ -318,8 +322,8 @@ exact-integral-float-bits carrier bits =
   in if abs-bits >= exp-mask then None
   else if abs-bits == 0 then Some 0
   else
-    let exp-field = if is-f32 then int-div abs-bits 8388608 else int-div abs-bits 4503599627370496
-        frac = if is-f32 then int-rem abs-bits 8388608 else int-rem abs-bits 4503599627370496
+    let exp-field = if is-f32 then int/div abs-bits 8388608 else int/div abs-bits 4503599627370496
+        frac = if is-f32 then rem abs-bits 8388608 else rem abs-bits 4503599627370496
         unbiased = exp-field - bias
     in if exp-field == 0 || unbiased < 0 then None
     else if unbiased >= mant-bits then
@@ -329,8 +333,8 @@ exact-integral-float-bits carrier bits =
       let d = pow2-int (mant-bits - unbiased)
           sig = mant-mod + frac
       in if d > 0 then
-        if int-rem sig d == 0 then
-          let ip = int-div sig d in
+        if rem sig d == 0 then
+          let ip = int/div sig d in
           Some (if neg then 0 - ip else ip)
         else None
       else None
@@ -357,7 +361,7 @@ eval-float-literal-pred-bits id carrier bits predicate =
     UPropOr a b -> case (eval-float-literal-pred-bits id carrier bits a, eval-float-literal-pred-bits id carrier bits b) of
       (Some x, Some y) -> Some (x || y)
       other -> None
-    UPropNot a -> case eval-float-literal-pred-bits id carrier bits a of Some x -> Some (not x); None -> None
+    UPropNot a -> case eval-float-literal-pred-bits id carrier bits a of Some x -> Some (bool/not x); None -> None
     UPropNotNaN x | is-refined-binder id x -> Some (abs-bits <= exp-mask)
     UPropFinite x | is-refined-binder id x -> Some (abs-bits < exp-mask)
     UPropNonZero x | is-refined-binder id x -> Some (abs-bits > 0 && abs-bits <= exp-mask)
@@ -393,15 +397,15 @@ eval-float-literal-predicate id carrier text predicate = case float-string-bits 
   Some bits -> eval-float-literal-pred-bits id carrier bits predicate
   None -> None
 
-guarded-call-spine: ProofScope -> CoreTerm -> List CoreTerm -> Option (GuardedBinding, List CoreTerm)
+guarded-call-spine: ProofScope -> CoreTerm -> list/List CoreTerm -> Option (GuardedBinding, list/List CoreTerm)
 guarded-call-spine gamma term arguments = case term of
   CApply sp ty function argument -> guarded-call-spine gamma function (argument : arguments)
   CApplyEff sp ty (URow UEnd) function argument -> guarded-call-spine gamma function (argument : arguments)
   CUse sp ty (GlobalSymbol name) role [] -> if role /= "external" && role /= "value" then None else (case guarded-binding name (gamma.guarded-bodies) of
-    Some binding -> if guarded-matches name role (mono ty) binding && list-length arguments == binding.arity then Some (binding, arguments) else None
+    Some binding -> if guarded-matches name role (mono ty) binding && length-nat arguments == binding.arity then Some (binding, arguments) else None
     None -> None)
   other -> None
-structural-core-spine: CoreTerm -> List CoreTerm -> (CoreTerm, List CoreTerm)
+structural-core-spine: CoreTerm -> list/List CoreTerm -> (CoreTerm, list/List CoreTerm)
 structural-core-spine term arguments = case term of
   CApply sp ty fun argument -> structural-core-spine fun (argument : arguments)
   CApplyEff sp ty (URow UEnd) fun argument -> structural-core-spine fun (argument : arguments)
@@ -426,20 +430,20 @@ core-strict-functional-type ty = case ty of
   UPi id name domain (URow UEnd) result -> core-strict-functional-value domain && core-strict-functional-type result
   URequire predicates body -> core-strict-functional-type body
   other -> core-strict-functional-value ty
-core-strict-functional-symbols: UType -> Nat -> Option (List Arithmetic)
+core-strict-functional-symbols: UType -> Nat -> Option (list/List Arithmetic)
 core-strict-functional-symbols function index = case function of
-  UFun domain result -> if not (nat-type domain) then None else case core-strict-functional-symbols result (index + 1) of
+  UFun domain result -> if bool/not (nat-type domain) then None else case core-strict-functional-symbols result (index + 1) of
     Some more -> Some (AVariable ("#strict-input:" <> nat-to-string index) : more)
     None -> None
-  UFunEff domain (URow UEnd) result -> if not (nat-type domain) then None else case core-strict-functional-symbols result (index + 1) of
+  UFunEff domain (URow UEnd) result -> if bool/not (nat-type domain) then None else case core-strict-functional-symbols result (index + 1) of
     Some more -> Some (AVariable ("#strict-input:" <> nat-to-string index) : more)
     None -> None
-  UPi id name domain (URow UEnd) result -> if not (nat-type domain) then None else case core-strict-functional-symbols result (index + 1) of
+  UPi id name domain (URow UEnd) result -> if bool/not (nat-type domain) then None else case core-strict-functional-symbols result (index + 1) of
     Some more -> Some (AVariable ("#strict-input:" <> nat-to-string index) : more)
     None -> None
   URequire predicates body -> core-strict-functional-symbols body index
   other -> if nat-type function then Some [] else None
-core-strict-functional-patterns: ProofScope -> List CorePattern -> Bool
+core-strict-functional-patterns: ProofScope -> list/List CorePattern -> Bool
 core-strict-functional-patterns gamma patterns = all (\first -> core-strict-functional-pattern gamma first) patterns
 core-strict-functional-pattern: ProofScope -> CorePattern -> Bool
 core-strict-functional-pattern gamma pattern = case pattern of
@@ -452,20 +456,20 @@ core-strict-functional-pattern gamma pattern = case pattern of
   CPDone sp -> True
   CPConstructor sp ty name actuals function (CPDone end) -> bool-type ty && (case gamma.core-sources of Some sources -> core-bv-constructor-authorized sources name function actuals; None -> False)
   other -> False
-opaque-call-kind: List UType -> UType -> Kind
+opaque-call-kind: list/List UType -> UType -> Kind
 opaque-call-kind arguments result = case arguments of
   [] -> value-kind result
   first : rest -> KFun KType (opaque-call-kind rest result)
-core-primitive-view: UType -> List Scheme -> Bool
+core-primitive-view: UType -> list/List Scheme -> Bool
 core-primitive-view function views = any (\scheme -> body-schemes-equal (mono function) scheme) views
 core-primitive-source-matches: String -> String -> Scheme -> PrimitiveImplementation -> Bool
 core-primitive-source-matches name role scheme implementation = case implementation of
   RuntimePrimitive payload -> role == "intrinsic" && payload == ("runtime:" <> name)
   InlinePrimitiveBody body -> role == "foreign"
-  ForeignPrimitiveBody boundary -> role == "foreign" && string-length (boundary.symbol) > 0 && body-schemes-equal scheme (boundary.scheme)
+  ForeignPrimitiveBody boundary -> role == "foreign" && string/length (boundary.symbol) > 0 && body-schemes-equal scheme (boundary.scheme)
 core-bv-llvm-width: String -> Option Nat
 core-bv-llvm-width text = if text == "i1" then Some 1 else if text == "i8" then Some 8 else if text == "i16" then Some 16 else if text == "i32" then Some 32 else if text == "i64" then Some 64 else if text == "i128" then Some 128 else None
-core-bv-operand: Nat -> String -> List (String, BvExpr) -> Option BvExpr
+core-bv-operand: Nat -> String -> list/List (String, BvExpr) -> Option BvExpr
 core-bv-operand width token registers = if string-starts-with "%" token then
   (case registers of
     [] -> None
@@ -473,13 +477,13 @@ core-bv-operand width token registers = if string-starts-with "%" token then
   else if token == "true" && width == 1 then Some (BvConstant 1 1)
   else if token == "false" && width == 1 then Some (BvConstant 1 0)
   else case decimal-value token of Some number -> Some (BvConstant width number); None -> None
-core-bv-register-present: String -> List (String, BvExpr) -> Bool
+core-bv-register-present: String -> list/List (String, BvExpr) -> Bool
 core-bv-register-present key registers = is-some (lookup key registers)
 core-bv-log-width: Nat -> Nat
-core-bv-log-width width = if width <= 1 then 0 else 1 + core-bv-log-width (nat-div width 2)
+core-bv-log-width width = if width <= 1 then 0 else 1 + core-bv-log-width (div width 2)
 core-bv-shift: String -> Nat -> BvExpr -> BvExpr -> Option BvExpr
 core-bv-shift operation width first second =
-  let bounded = BvComparison BvUnsignedLess second (BvConstant (expression-width second) (nat-to-int width)) in
+  let bounded = BvComparison BvUnsignedLess second (BvConstant (expression-width second) (to-int width)) in
   case prove-equality 200000 bounded (BvConstant 1 1) of
     None -> None
     Some certificate ->
@@ -513,11 +517,11 @@ core-bv-swap width offset input acc = if offset + 8 > width then acc else
   in core-bv-swap width (offset + 8) input (BvBinary width BvOr acc placed)
 -- Every SSA instruction and return is consumed. Unknown flags, opcodes,
 -- malformed types, duplicate registers and poison-producing shifts reject.
-core-bv-instruction: Bool -> List String -> List (String, BvExpr) -> Option (String, BvExpr)
+core-bv-instruction: Bool -> list/List String -> list/List (String, BvExpr) -> Option (String, BvExpr)
 core-bv-instruction little tokens registers = case core-bv-vector-instruction little tokens registers of
   Some value -> Some value
   None -> core-bv-scalar-instruction tokens registers
-core-bv-scalar-instruction: List String -> List (String, BvExpr) -> Option (String, BvExpr)
+core-bv-scalar-instruction: list/List String -> list/List (String, BvExpr) -> Option (String, BvExpr)
 core-bv-scalar-instruction tokens registers = case tokens of
   [output, "select", "i1", condition, carrier, yes, actual, no] -> if carrier /= actual then None else case core-bv-llvm-width carrier of
     Some width -> case (core-bv-operand 1 condition registers, core-bv-operand width yes registers, core-bv-operand width no registers) of
@@ -530,7 +534,7 @@ core-bv-scalar-instruction tokens registers = case tokens of
       other -> None
     None -> None
   [output, operation, source, input, "to", destination] -> case (core-bv-llvm-width source, core-bv-llvm-width destination) of
-    (Some before, Some after) -> if not ((operation == "trunc" && after < before) || ((operation == "zext" || operation == "sext") && after > before) || (operation == "bitcast" && before == after)) then None else
+    (Some before, Some after) -> if bool/not ((operation == "trunc" && after < before) || ((operation == "zext" || operation == "sext") && after > before) || (operation == "bitcast" && before == after)) then None else
       case core-bv-operand before input registers of Some value -> Some (output, BvResize after (operation == "sext") value); None -> None
     other -> None
   [output, "call", carrier, intrinsic, input-carrier, input] -> case core-bv-llvm-width carrier of
@@ -549,20 +553,20 @@ core-bv-scalar-instruction tokens registers = case tokens of
       other -> None
     None -> None
   other -> None
-core-bv-instructions: Bool -> List (List String) -> List (String, BvExpr) -> Option BvExpr
+core-bv-instructions: Bool -> list/List (list/List String) -> list/List (String, BvExpr) -> Option BvExpr
 core-bv-instructions little lines registers = case lines of
   [["ret", carrier, value]] -> case core-bv-llvm-width carrier of Some width -> core-bv-operand width value registers; None -> None
   instruction : rest -> case core-bv-instruction little instruction registers of
-    Some (output, value) -> if not (string-starts-with "%" output) || core-bv-register-present output registers then None else core-bv-instructions little rest ((output, value) : registers)
+    Some (output, value) -> if bool/not (string-starts-with "%" output) || core-bv-register-present output registers then None else core-bv-instructions little rest ((output, value) : registers)
     None -> None
   [] -> None
-core-bv-constructor: String -> List CoreData -> Option CoreConstructor
+core-bv-constructor: String -> list/List CoreData -> Option CoreConstructor
 core-bv-constructor name declarations = case declarations of
   [] -> None
   declaration : rest -> case core-bv-find-constructor name (core-data-constructors declaration) of Some constructor -> Some constructor; None -> core-bv-constructor name rest
-core-bv-find-constructor: String -> List CoreConstructor -> Option CoreConstructor
+core-bv-find-constructor: String -> list/List CoreConstructor -> Option CoreConstructor
 core-bv-find-constructor name constructors = find (\first -> name == first.constructor-name) constructors
-core-bv-constructor-authorized: TotalCoreSources -> String -> UType -> List UType -> Bool
+core-bv-constructor-authorized: TotalCoreSources -> String -> UType -> list/List UType -> Bool
 core-bv-constructor-authorized sources name function actuals =
   if (name == "True" || name == "False") && bool-type function then (case actuals of [] -> True; other -> False) else
   case core-bv-constructor name (sources.declarations) of
@@ -574,9 +578,9 @@ core-bv-constructor-authorized sources name function actuals =
 -- branch. It walks every retained body and uses the same LLVM interpreter.
 core-bv-scalar-type: UType -> Bool
 core-bv-scalar-type ty = case core-bv-width ty of Some width -> True; None -> bool-type ty || (case ty of UFun a b -> core-bv-scalar-type a && core-bv-scalar-type b; UFunEff a (URow UEnd) b -> core-bv-scalar-type a && core-bv-scalar-type b; other -> False)
-core-bv-scalar-patterns: List CorePattern -> Bool
+core-bv-scalar-patterns: list/List CorePattern -> Bool
 core-bv-scalar-patterns patterns = all (\pattern -> case pattern of CPVar sp ty id name -> core-bv-scalar-type ty; CPWild sp ty -> core-bv-scalar-type ty; CPInt sp ty text -> core-bv-scalar-type ty; other -> False) patterns
-core-bv-scalar-inputs: UType -> Nat -> Option (List CoreBytesValue, UType)
+core-bv-scalar-inputs: UType -> Nat -> Option (list/List CoreBytesValue, UType)
 core-bv-scalar-inputs function index = case function of
   UFun domain result -> case core-bv-width domain of
     Some width -> case core-bv-scalar-inputs result (index + 1) of Some (more, out) -> Some (CBWord domain (BvVariable width ("#llvm-argument:" <> nat-to-string index)) : more, out); None -> None
@@ -587,92 +591,92 @@ core-bv-scalar-inputs function index = case function of
   other -> if core-bv-scalar-type function then Some ([], function) else None
 core-bv-little-endian: ProofScope -> Bool
 core-bv-little-endian gamma = case gamma.core-sources of Some sources -> (case sources.profile of Some profile -> profile.endian == "little"; None -> False); None -> False
-core-bv-vector-lines: List (List String) -> List (List String)
+core-bv-vector-lines: list/List (list/List String) -> list/List (list/List String)
 core-bv-vector-lines lines = map core-bv-vector-tokens lines
-core-bv-vector-tokens: List String -> List String
+core-bv-vector-tokens: list/List String -> list/List String
 core-bv-vector-tokens tokens = case tokens of
   [] -> []
   count : rest -> case rest of
-    "x" : element : tail | string-starts-with "<" count && string-ends-with ">" element && string-length element > 0 ->
-      ("v" <> string-drop 1 count <> string-take (nat-to-u64-clamped (string-length element - 1)) element) : core-bv-vector-tokens tail
+    "x" : element : tail | string-starts-with "<" count && string-ends-with ">" element && string/length element > 0 ->
+      ("v" <> string-drop 1 count <> string-take (nat-to-u64-clamped (string/length element - 1)) element) : core-bv-vector-tokens tail
     other -> count : core-bv-vector-tokens rest
 core-bv-vector-type: String -> Option (Nat, Nat)
-core-bv-vector-type carrier = if not (string-starts-with "v" carrier) then None else case string-split-on "i" (string-drop 1 carrier) of
+core-bv-vector-type carrier = if bool/not (string-starts-with "v" carrier) then None else case string-split-on "i" (string-drop 1 carrier) of
   [count, bits] -> case (decimal-value count, core-bv-llvm-width ("i" <> bits)) of
-    (Some lanes, Some width) -> if lanes <= 0 || lanes > 128 || nat-from-int lanes * width > 128 then None else Some (nat-from-int lanes, width)
+    (Some lanes, Some width) -> if lanes <= 0 || lanes > 128 || from-int lanes * width > 128 then None else Some (from-int lanes, width)
     other -> None
   other -> None
 -- A shuffle mask is `<N x i32>` whatever the lane width, so its bits are
 -- not bounded by the widest value a register holds.
 core-bv-mask-lanes: String -> Option Nat
-core-bv-mask-lanes carrier = if not (string-starts-with "v" carrier) then None else case string-split-on "i" (string-drop 1 carrier) of
+core-bv-mask-lanes carrier = if bool/not (string-starts-with "v" carrier) then None else case string-split-on "i" (string-drop 1 carrier) of
   [count, "32"] -> case decimal-value count of
-    Some lanes -> if lanes <= 0 || lanes > 128 then None else Some (nat-from-int lanes)
+    Some lanes -> if lanes <= 0 || lanes > 128 then None else Some (from-int lanes)
     None -> None
   other -> None
-core-bv-register: String -> List (String, BvExpr) -> Option BvExpr
+core-bv-register: String -> list/List (String, BvExpr) -> Option BvExpr
 core-bv-register token registers = case registers of [] -> None; (key, value) : rest -> if token == key then Some value else core-bv-register token rest
-core-bv-poison-lanes: Nat -> Nat -> List BvExpr
+core-bv-poison-lanes: Nat -> Nat -> list/List BvExpr
 core-bv-poison-lanes count width = if count == 0 then [] else BvPoison width : core-bv-poison-lanes (count - 1) width
-core-bv-vector-operand: Nat -> Nat -> String -> List (String, BvExpr) -> Option (List BvExpr)
+core-bv-vector-operand: Nat -> Nat -> String -> list/List (String, BvExpr) -> Option (list/List BvExpr)
 core-bv-vector-operand count width token registers = if token == "poison" || token == "undef" then Some (core-bv-poison-lanes count width) else
-  case core-bv-register token registers of Some (BvPack total lane values) -> if total == count * width && lane == width && list-length values == count then Some values else None; other -> None
-core-bv-extract-lanes: Nat -> Nat -> Nat -> BvExpr -> List BvExpr
+  case core-bv-register token registers of Some (BvPack total lane values) -> if total == count * width && lane == width && length-nat values == count then Some values else None; other -> None
+core-bv-extract-lanes: Nat -> Nat -> Nat -> BvExpr -> list/List BvExpr
 core-bv-extract-lanes count width offset value = if count == 0 then [] else
   BvResize width False (BvShift (expression-width value) BvLshr value (BvLiteral offset)) : core-bv-extract-lanes (count - 1) width (offset + width) value
-core-bv-repeat-lane: Nat -> BvExpr -> List BvExpr
+core-bv-repeat-lane: Nat -> BvExpr -> list/List BvExpr
 core-bv-repeat-lane count value = if count == 0 then [] else value : core-bv-repeat-lane (count - 1) value
-core-bv-lane-at: Nat -> List BvExpr -> Option BvExpr
+core-bv-lane-at: Nat -> list/List BvExpr -> Option BvExpr
 core-bv-lane-at index values = case values of [] -> None; first : rest -> if index == 0 then Some first else core-bv-lane-at (index - 1) rest
-core-bv-insert-lane: Nat -> BvExpr -> List BvExpr -> Option (List BvExpr)
+core-bv-insert-lane: Nat -> BvExpr -> list/List BvExpr -> Option (list/List BvExpr)
 core-bv-insert-lane index value values = case values of
   [] -> None
   first : rest -> if index == 0 then Some (value : rest) else case core-bv-insert-lane (index - 1) value rest of Some more -> Some (first : more); None -> None
-core-bv-map-lanes: String -> List BvExpr -> List BvExpr -> Option (List BvExpr)
+core-bv-map-lanes: String -> list/List BvExpr -> list/List BvExpr -> Option (list/List BvExpr)
 core-bv-map-lanes operation first second = case (first, second) of
   ([], []) -> Some []
   (a : rest, b : more) -> case (core-bv-binary operation (expression-width a) a b, core-bv-map-lanes operation rest more) of (Some value, Some tail) -> Some (value : tail); other -> None
   other -> None
-core-bv-compare-lanes: String -> List BvExpr -> List BvExpr -> Option (List BvExpr)
+core-bv-compare-lanes: String -> list/List BvExpr -> list/List BvExpr -> Option (list/List BvExpr)
 core-bv-compare-lanes relation first second = case (first, second) of
   ([], []) -> Some []
   (a : rest, b : more) -> case (core-bv-compare relation a b, core-bv-compare-lanes relation rest more) of (Some value, Some tail) -> Some (value : tail); other -> None
   other -> None
-core-bv-resize-lanes: Nat -> Bool -> List BvExpr -> List BvExpr
+core-bv-resize-lanes: Nat -> Bool -> list/List BvExpr -> list/List BvExpr
 core-bv-resize-lanes width signed values = map (\first -> BvResize width signed first) values
-core-bv-rotate-lanes: Bool -> Nat -> List BvExpr -> List BvExpr -> Option (List BvExpr)
+core-bv-rotate-lanes: Bool -> Nat -> list/List BvExpr -> list/List BvExpr -> Option (list/List BvExpr)
 core-bv-rotate-lanes left width values amounts = case (values, amounts) of
   ([], []) -> Some []
   (value : rest, amount : more) -> case core-bv-rotate-lanes left width rest more of Some tail -> Some (BvShift width (if left then BvRol else BvRor) value (BvLimited (core-bv-log-width width) amount) : tail); None -> None
   other -> None
-core-bv-vector-cast: Bool -> String -> String -> String -> String -> List (String, BvExpr) -> Option BvExpr
+core-bv-vector-cast: Bool -> String -> String -> String -> String -> list/List (String, BvExpr) -> Option BvExpr
 core-bv-vector-cast little operation source input destination registers = case (core-bv-vector-type source, core-bv-vector-type destination) of
-  (None, Some (count, lane)) -> if not little || operation /= "bitcast" then None else case core-bv-llvm-width source of
+  (None, Some (count, lane)) -> if bool/not little || operation /= "bitcast" then None else case core-bv-llvm-width source of
     Some width -> if width /= count * lane then None else case core-bv-operand width input registers of Some value -> Some (BvPack width lane (core-bv-extract-lanes count lane 0 value)); None -> None
     None -> None
-  (Some (count, lane), None) -> if not little || operation /= "bitcast" then None else case core-bv-llvm-width destination of
+  (Some (count, lane), None) -> if bool/not little || operation /= "bitcast" then None else case core-bv-llvm-width destination of
     Some width -> if width /= count * lane then None else case core-bv-vector-operand count lane input registers of Some values -> Some (BvResize width False (BvPack width lane values)); None -> None
     None -> None
   (Some (count, lane), Some (actual, after)) -> case core-bv-vector-operand count lane input registers of
     Some values -> if operation == "bitcast" then
-      (if not little || count * lane /= actual * after then None else Some (BvPack (actual * after) after (core-bv-extract-lanes actual after 0 (BvResize (count * lane) False (BvPack (count * lane) lane values)))))
-      else if count /= actual || not ((operation == "trunc" && after < lane) || ((operation == "sext" || operation == "zext") && after > lane)) then None
+      (if bool/not little || count * lane /= actual * after then None else Some (BvPack (actual * after) after (core-bv-extract-lanes actual after 0 (BvResize (count * lane) False (BvPack (count * lane) lane values)))))
+      else if count /= actual || bool/not ((operation == "trunc" && after < lane) || ((operation == "sext" || operation == "zext") && after > lane)) then None
       else Some (BvPack (count * after) after (core-bv-resize-lanes after (operation == "sext") values))
     None -> None
   other -> None
-core-bv-vector-instruction: Bool -> List String -> List (String, BvExpr) -> Option (String, BvExpr)
+core-bv-vector-instruction: Bool -> list/List String -> list/List (String, BvExpr) -> Option (String, BvExpr)
 core-bv-vector-instruction little tokens registers = case tokens of
   [output, operation, source, input, "to", destination] -> case core-bv-vector-cast little operation source input destination registers of Some value -> Some (output, value); None -> None
   [output, "insertelement", carrier, vector, scalar, input, "i64", index] -> case (core-bv-vector-type carrier, core-bv-llvm-width scalar, decimal-value index) of
-    (Some (count, lane), Some width, Some position) -> if width /= lane || position < 0 || position >= nat-to-int count then None else
+    (Some (count, lane), Some width, Some position) -> if width /= lane || position < 0 || position >= to-int count then None else
       case (core-bv-vector-operand count lane vector registers, core-bv-operand lane input registers) of
-        (Some values, Some value) -> case core-bv-insert-lane (nat-from-int position) value values of Some more -> Some (output, BvPack (count * lane) lane more); None -> None
+        (Some values, Some value) -> case core-bv-insert-lane (from-int position) value values of Some more -> Some (output, BvPack (count * lane) lane more); None -> None
         other -> None
     other -> None
   [output, "extractelement", carrier, input, "i64", index] -> case (core-bv-vector-type carrier, decimal-value index) of
-    (Some (count, lane), Some position) -> if position < 0 || position >= nat-to-int count then None else
+    (Some (count, lane), Some position) -> if position < 0 || position >= to-int count then None else
       case core-bv-vector-operand count lane input registers of
-        Some values -> case core-bv-lane-at (nat-from-int position) values of Some value -> Some (output, value); None -> None
+        Some values -> case core-bv-lane-at (from-int position) values of Some value -> Some (output, value); None -> None
         None -> None
     other -> None
   [output, "shufflevector", carrier, input, actual, second, mask-carrier, "zeroinitializer"] -> if carrier /= actual then None else case (core-bv-vector-type carrier, core-bv-mask-lanes mask-carrier) of
@@ -700,7 +704,7 @@ core-bv-vector-instruction little tokens registers = case tokens of
 core-bytes-value-type: CoreBytesValue -> UType
 core-bytes-value-type value = case value of CBNumber ty n -> core-bytes-runtime-carrier ty; CBBuffer ty ref -> core-bytes-runtime-carrier ty; CBConstruct ty name fields -> core-bytes-runtime-carrier ty; CBCallable term arguments -> core-bytes-callable-type (core-type term) arguments; CBClosure term locals scope facts -> core-type term; CBCondition predicate -> UCon "Bool" KType; CBWord ty word -> core-bytes-runtime-carrier ty; CBPromotedWord ty word -> UCon "Int" KType; CBBoolean word -> UCon "Bool" KType; CBComparison first second -> UCon "I64" KType
 -- A partly applied callable has the type left after the arguments it holds.
-core-bytes-callable-type: UType -> List CoreBytesValue -> UType
+core-bytes-callable-type: UType -> list/List CoreBytesValue -> UType
 core-bytes-callable-type ty arguments = case arguments of
   [] -> ty
   _ : rest -> core-bytes-callable-type (core-bytes-callable-result ty) rest
@@ -719,7 +723,7 @@ core-bytes-runtime-carrier ty = case refinement-view ty of
   other -> ty
 float-refinement-identity-bits: Nat -> UType -> Int -> UType -> Option Int
 float-refinement-identity-bits id carrier bits value = case typed-index-carrier value of
-  Some actual -> if not (body-types-equal actual carrier) then None else case value of
+  Some actual -> if bool/not (body-types-equal actual carrier) then None else case value of
     UIndexForget inner -> float-refinement-identity-bits id carrier bits inner
     UBound bound name (KValue declared) -> if id == bound && body-types-equal declared carrier then Some bits else None
     UIndex declared (IBound bound name) -> if id == bound then Some bits else None

@@ -11,50 +11,58 @@
 --
 -- With a document root it serves `api.json`, `index.html` and `app.js` from
 -- memory, each with the `ETag` and `Last-Modified` nginx would send for the file.
-import crypto/tls
+import net/http/router as router
+import data/path as path
+import crypto/tls as tls
+import data/list as list
+import crypto/tls (
+  Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256, X25519, P256, load-x509-key-pair,
+  FeaturePolicy, feature-policy-default, config-default, config-with-certificate,
+  config-with-session-tickets, config-with-cipher-suites, config-with-curves, config-with-alpn,
+  config-with-feature-policy)
 import data/bool
 import data/bytes
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/path
-import data/result
-import data/string
-import effect/file (fs-stat, file-stat-size, file-stat-mtime-ns)
-import effect/fs (fs-read)
-import effect/process
-import effect/random (random-bytes)
+import data/option hiding (from-list, map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import effect/file (fs-stat, stat-size, stat-mtime-ns)
+import effect/fs as fs
+import effect/process as process
+import effect/random (bytes)
 import engine/timer
 import engine/types
-import net/http/router
+import net/http/router (route-method-get, builder-new, add, freeze)
 import net/http/uring
 import prim/atomic
-import prim/sys/io/linux
-import text/strconv
+import prim/sys/io/linux hiding (is-err)
+import text/strconv (parse-int, format-uint)
 
 foreign import ccall "fork" c-fork: [IO] I32
 
 say: String -> [IO] Unit
-say s = ioWrite (string-to-bytes (string-concat-all [s, "\n"]))
+say s = ioWrite (to-bytes (concat-all [s, "\n"]))
 
-arg-or: List String -> Nat -> I64 -> I64
+arg-or: list/List String -> Nat -> I64 -> I64
 arg-or args i fallback = case nth i args of
   None -> fallback
   Some s -> case parse-int s 10 64 of
     Ok n -> n
     Err _ -> fallback
 
-routes: Unit -> Result String RouterBuilder
-routes _ = case router-add (router-builder-new ()) route-method-get "/plaintext" 1 of
+routes: Unit -> Result String router/Builder
+routes _ = case add (builder-new ()) route-method-get "/plaintext" 1 of
   Err e -> Err e
-  Ok b1 -> case router-add b1 route-method-get "/json" 2 of
+  Ok b1 -> case add b1 route-method-get "/json" 2 of
     Err e -> Err e
-    Ok b2 -> case router-add b2 route-method-get "/api.json" 3 of
+    Ok b2 -> case add b2 route-method-get "/api.json" 3 of
       Err e -> Err e
-      Ok b3 -> case router-add b3 route-method-get "/index.html" 4 of
+      Ok b3 -> case add b3 route-method-get "/index.html" 4 of
         Err e -> Err e
-        Ok b4 -> router-add b4 route-method-get "/app.js" 5
+        Ok b4 -> add b4 route-method-get "/app.js" 5
 
 hex: U64 -> String
 hex n = case format-uint n 16 of
@@ -69,41 +77,41 @@ validators size mtime = case coarse-clock-new of
     coarse-date-refresh clock mtime
     date <- coarse-date-to-string clock
     coarse-clock-destroy clock
-    string-concat-all ["ETag: \"", hex mtime, "-", hex size, "\"\r\nLast-Modified: ", date, "\r\n"]
+    concat-all ["ETag: \"", hex mtime, "-", hex size, "\"\r\nLast-Modified: ", date, "\r\n"]
 
-asset: UringWorker -> String -> U32 -> String -> String -> [IO, MVar] Bool
+asset: Worker -> String -> U32 -> String -> String -> [IO, MVar] Bool
 asset w root id name content-type = do
-  let file = path-join (path-from-string root) (path-from-string name)
-  case (fs-read file, fs-stat file) of
+  let file = path/join (from-string root) (from-string name)
+  case (fs/read file, fs-stat file) of
     (Ok body, Ok st) -> do
-      extra <- validators (file-stat-size st) (div-u64 (wrapping-i64-to-u64 (file-stat-mtime-ns st)) 1000000000)
-      uring-worker-asset w id content-type extra body
+      extra <- validators (stat-size st) (div-u64 (wrapping-i64-to-u64 (stat-mtime-ns st)) 1000000000)
+      worker-asset w id content-type extra body
     _ -> do
-      say (string-concat-all ["cannot read ", name, " under ", root])
+      say (concat-all ["cannot read ", name, " under ", root])
       False
 
 -- The certificate and key of a TLS server, restricted to what the benchmark
 -- negotiates: TLS 1.3, AES-128-GCM first, X25519, HTTP/1.1. Session tickets
 -- are sealed under `ticket-key`, which every worker shares, so a client that
 -- comes back resumes whichever worker it lands on. An empty key issues none.
-tls-config: String -> String -> Bytes -> [IO] Option TlsConfig
+tls-config: String -> String -> Bytes -> [IO] Option tls/Config
 tls-config cert-path key-path ticket-key =
-  case (fs-read (path-from-string cert-path), fs-read (path-from-string key-path)) of
-    (Ok cert, Ok key) -> case tls-load-x509-key-pair cert key of
+  case (fs/read (from-string cert-path), fs/read (from-string key-path)) of
+    (Ok cert, Ok key) -> case load-x509-key-pair cert key of
       Err _ -> None
       Ok pair -> Some
-        $ tls-config-with-session-tickets ticket-key
-        $ tls-config-with-feature-policy ticket-policy
-        $ tls-config-with-alpn ["http/1.1"]
-        $ tls-config-with-curves [CurveX25519, CurveP256]
-        $ tls-config-with-cipher-suites [TlsAes128GcmSha256, TlsAes256GcmSha384, TlsChacha20Poly1305Sha256]
-        $ tls-config-with-certificate pair tls-config-default
+        $ config-with-session-tickets ticket-key
+        $ config-with-feature-policy ticket-policy
+        $ config-with-alpn ["http/1.1"]
+        $ config-with-curves [X25519, P256]
+        $ config-with-cipher-suites [Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256]
+        $ config-with-certificate pair config-default
     _ -> None
 
-ticket-policy: TlsFeaturePolicy
+ticket-policy: FeaturePolicy
 ticket-policy =
-  let fp = tls-feature-policy-default in
-  TlsFeaturePolicy {
+  let fp = feature-policy-default in
+  FeaturePolicy {
     fp-require-ems = fp.fp-require-ems,
     fp-require-reneg-info = fp.fp-require-reneg-info,
     fp-enforce-downgrade-canary = fp.fp-enforce-downgrade-canary,
@@ -115,28 +123,28 @@ ticket-policy =
     fp-pqc-only = fp.fp-pqc-only
   }
 
-serve: UringWorker -> List String -> Bytes -> [IO, MVar] I32
+serve: Worker -> list/List String -> Bytes -> [IO, MVar] I32
 serve w args ticket-key = case (nth 3 args, nth 4 args) of
   (Some cert, Some key) -> do
     config <- tls-config cert key ticket-key
     case config of
       None -> do { say "cannot load the certificate and key"; -1 }
       Some c -> do
-        tls <- uring-tls-new c
-        uring-worker-run-tls w tls
-  _ -> uring-worker-run w
+        tls <- tls-new c
+        worker-run-tls w tls
+  _ -> worker-run w
 
-worker: List String -> U16 -> U32 -> Bytes -> [IO, MVar] Int
+worker: list/List String -> U16 -> U32 -> Bytes -> [IO, MVar] Int
 worker args port core ticket-key =
   case routes () of
     Err e -> do { say e; 2 }
-    Ok builder -> case router-freeze builder of
+    Ok builder -> case freeze builder of
       Err e -> do { say e; 3 }
-      Ok router -> case uring-worker-new port router of
+      Ok router -> case worker-new port router of
         Err _ -> do { say "cannot set up the ring or the listener"; 4 }
         Ok w -> do
-          uring-worker-route w 1 200 "text/plain" "Hello, World!"
-          uring-worker-route w 2 200 "application/json" "{\"message\":\"Hello, World!\"}"
+          worker-route w 1 200 "text/plain" "Hello, World!"
+          worker-route w 2 200 "application/json" "{\"message\":\"Hello, World!\"}"
           loaded <- case nth 2 args of
             None -> True
             Some root -> do
@@ -147,12 +155,12 @@ worker args port core ticket-key =
           if not loaded then 6
             else do
               rc <- serve w args ticket-key
-              say (string-concat-all ["worker ", string-from-u64 (u32-to-u64 core), " stopped: ", string-from-i64 (i32-to-i64 rc)])
+              say (concat-all ["worker ", from-u64 (u32-to-u64 core), " stopped: ", from-i64 (i32-to-i64 rc)])
               5
 
 -- Fork one process per remaining worker; the process left at the end is worker 0.
 #[diverges]
-spawn: List String -> U16 -> U32 -> U32 -> Bytes -> [IO, MVar] Int
+spawn: list/List String -> U16 -> U32 -> U32 -> Bytes -> [IO, MVar] Int
 spawn args port core count ticket-key =
   if ge-u32 core count then worker args port 0 ticket-key
   else do
@@ -161,7 +169,7 @@ spawn args port core count ticket-key =
       else spawn args port (wrapping-add-u32 core 1) count ticket-key
 
 main: [IO, MVar] Int
-main = case process-args of
+main = case process/args of
   Err _ -> 1
   Ok args -> do
     let
@@ -171,5 +179,5 @@ main = case process-args of
       -- handshake, which is what the full-handshake benchmark row measures.
       tickets = case nth 5 args of { Some "no-tickets" -> False; _ -> True }
     -- One ticket key for all workers, drawn before the first fork.
-    ticket-key <- if tickets then random-bytes 32 else bytes-new 0
+    ticket-key <- if tickets then bytes 32 else new 0
     spawn args port 1 count ticket-key

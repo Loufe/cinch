@@ -102,9 +102,11 @@ Writing bytes to stdout with `ioWrite` (root `IO r` is supplied by `main` automa
 
 <!-- cinch:run exit=0 stdout="hi\n" -->
 ```cinch
+import data/bytes as bytes
+
 main: [IO r] Int
 main =
-  case ioWrite (bytes-from-u8s [104, 105, 10]) of
+  case ioWrite (bytes/from-u8s [104, 105, 10]) of
     () -> 0
 ```
 
@@ -338,9 +340,11 @@ move-city new-city = set .user.address.city new-city
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 safe-div: Nat -> Nat -> Option Nat
 safe-div n d = case decide (NonZero d) of
-  Yes w -> Some (nat-div n (NonZero d w))
+  Yes w -> Some (nat/div n (NonZero d w))
   No _ -> None
 
 main: Int
@@ -503,12 +507,12 @@ Everything outside the tables above lives in standard-library `.cinch` modules (
 | Arithmetic classes & operators | `algebra/arithmetic` | `Add`, `Div`, `NonZero`, `+`, `/` |
 | Bitwise classes & operators | `algebra/bits` | `Bits`, `&`, `<<` |
 | Equality & ordering | `relation/eq`, `relation/ord` | `Eq`, `Ord`, `==`, `<` |
-| Arbitrary-precision integers | `data/nat`, `data/int` | `nat-add`, `checked-div`, `int-mod-nat` |
+| Arbitrary-precision integers | `data/nat`, `data/int` | `nat/add`, `checked-div`, `int/mod-nat` |
 | Machine scalars | `data/machine` | `checked-add-u8`, `u8-to-i32`, `max-bound-i64` |
-| Text, bytes, symbols, chars | `data/string`, `data/bytes`, `data/symbol`, `data/char` | `string-to-bytes`, `bytes-get`, `intern`, `char-code` |
-| Containers | `data/list`, `data/option`, `data/result`, `data/map` | `map-option`, `Ok`, `map-lookup` |
+| Text, bytes, symbols, chars | `data/string`, `data/bytes`, `data/symbol`, `data/char` | `string/to-bytes`, `bytes/get`, `intern`, `char/code` |
+| Containers | `data/list`, `data/option`, `data/result`, `data/map` | `option/map`, `Ok`, `map-lookup` |
 | Optics | `optic`, `optic/mapped` | `Optic`, `IxOptic`, `get`, `preview`, `set`, `over`, `>>>` |
 | Relational metaprogramming | `meta/compiler`, `meta/ast`, `meta/lattice`, `meta/derive`, `meta/std`, `meta/taint` | `diag/error`, `Lattice`, `ParamNeeds`, `calls/repeated`, `TaintConfig` |
-| High-level I/O & concurrency | `effect/sequencing`, `effect/io`, `effect/concurrent`, `effect/fs` | `fs-read`, `read-config-bytes`, `fetch` |
+| High-level I/O & concurrency | `effect/sequencing`, `effect/io`, `effect/concurrent`, `effect/fs` | `fs/read`, `read-config-bytes`, `fetch` |
 
 Prefer the high-level wrappers in `effect/io` and `effect/concurrent` over calling low-level installed primitives (`ioRead`, `ioWrite`, `spawn`) directly.

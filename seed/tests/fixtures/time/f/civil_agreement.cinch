@@ -13,33 +13,41 @@
 -- (1 year 1 month rounding down, 1 year 2 months rounding up; the
 -- hand derivations are in fixtures/time/d/window_shift.cinch).
 -- No TZif file is read: the zones are UTC and the fixed offset +05:30.
+import data/time/zoned/arithmetic as zoned-arithmetic
+import data/time/span as span
+import data/time/zone as zone
 import data/machine
 import data/wide
-import data/option
+import data/option hiding (from)
 import data/ordering
-import data/result
+import data/result hiding (from, map)
 import relation/eq
 import relation/ord
-import data/time/unit
-import data/time/duration
-import data/time/timestamp
+import data/time/unit (
+  TimeUnit, Year, Month, Week, RoundMode, Ceil, Floor, Expand, Trunc, HalfCeil, HalfFloor, HalfExpand,
+  HalfTrunc, HalfEven, with-largest, with-smallest, with-increment, with-mode)
+import data/time/duration as duration
+import data/time/timestamp (epoch)
 import data/time/date (Date)
 import data/time/date as D
 import data/time/time-of-day (TimeOfDay)
 import data/time/time-of-day as T
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
-import data/time/offset
-import data/time/zone
-import data/time/zoned
-import data/time/span
-import data/time/arithmetic
-import data/time/zoned/arithmetic
+import data/time/offset as offset
+import data/time/zone (Compatible, Zone, fixed)
+import data/time/zoned (Zoned, from-timestamp, from-datetime)
+import data/time/span (
+  Span, Calendar, years, months, weeks, milliseconds, microseconds, nanoseconds, fieldwise-eq,
+  span-round-relative, total-relative)
+import data/time/arithmetic (
+  Difference, difference-default, difference-largest, datetime-until-with, datetime-since-with)
+import data/time/zoned/arithmetic (span-round-zoned, span-total-zoned)
 
 at: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> DateTime
 at y mo d h mi s ns = case D/date y mo d of
   None -> DT/min-datetime
-  Some day -> case T/time-of-day-checked h mi s ns of
+  Some day -> case T/checked h mi s ns of
     None -> DT/min-datetime
     Some t -> DT/datetime day t
 
@@ -50,13 +58,13 @@ hours-on h x = case DT/add-seconds-nanos (wrapping-mul-i64 h 3600) 0 x of
   Some d -> d
 
 -- The reading in the zone (a fixed zone has no gaps or folds).
-zd: TimeZone -> DateTime -> Zoned
-zd z x = case zoned-from-datetime Compatible z x of
-  Err _ -> zoned-from-timestamp z timestamp-epoch
+zd: Zone -> DateTime -> Zoned
+zd z x = case from-datetime Compatible z x of
+  Err _ -> from-timestamp z epoch
   Ok v -> v
 
-india: TimeZone
-india = zone-fixed (offset-of-seconds 19800)
+india: Zone
+india = fixed (offset/of-seconds 19800)
 
 mode-of: I64 -> RoundMode
 mode-of i =
@@ -67,23 +75,23 @@ mode-of i =
 df: TimeUnit -> TimeUnit -> I64 -> RoundMode -> Difference
 df l s i m = with-largest l (with-smallest s (with-increment i (with-mode m difference-default)))
 
-zf: TimeUnit -> TimeUnit -> I64 -> RoundMode -> ZonedDifference
-zf l s i m = with-mode m (with-increment i (with-smallest s (zoned-difference-largest l)))
+zf: TimeUnit -> TimeUnit -> I64 -> RoundMode -> zoned-arithmetic/Difference
+zf l s i m = with-mode m (with-increment i (with-smallest s (zoned-arithmetic/difference-largest l)))
 
-sr: TimeUnit -> TimeUnit -> I64 -> RoundMode -> SpanRound
-sr l s i m = with-largest l (with-smallest s (with-increment i (with-mode m span-round-default)))
+sr: TimeUnit -> TimeUnit -> I64 -> RoundMode -> span/Round
+sr l s i m = with-largest l (with-smallest s (with-increment i (with-mode m span/round-default)))
 
 -- Both accepted with the same fields, or both refused.
-agree: Result SpanError (Span Calendar) -> Result ZonedError (Span Calendar) -> Bool
+agree: Result span/Error (Span Calendar) -> Result zoned-arithmetic/Error (Span Calendar) -> Bool
 agree c z = case c of
   Err _ -> case z of
     Err _ -> True
     Ok _ -> False
   Ok x -> case z of
     Err _ -> False
-    Ok y -> span-fieldwise-eq x y
+    Ok y -> fieldwise-eq x y
 
-agree-total: Result SpanError (I128, I128) -> Result ZonedError (I128, I128) -> Bool
+agree-total: Result span/Error (I128, I128) -> Result zoned-arithmetic/Error (I128, I128) -> Bool
 agree-total c z = case c of
   Err _ -> case z of
     Err _ -> True
@@ -94,36 +102,36 @@ agree-total c z = case c of
       (n, d) -> case q of
         (m, e) -> eq-i128 n m && eq-i128 d e
 
-ym-is: Result ZonedError (Span Calendar) -> I64 -> I64 -> Bool
+ym-is: Result zoned-arithmetic/Error (Span Calendar) -> I64 -> I64 -> Bool
 ym-is r y mo = case r of
   Err _ -> False
-  Ok x -> span-years x == y && span-months x == mo && span-weeks x == 0 && span-days x == 0
-          && span-hours x == 0 && span-minutes x == 0 && span-seconds x == 0
-          && span-milliseconds x == 0 && span-microseconds x == 0 && span-nanoseconds x == 0
+  Ok x -> years x == y && months x == mo && weeks x == 0 && span/days x == 0
+          && span/hours x == 0 && span/minutes x == 0 && span/seconds x == 0
+          && milliseconds x == 0 && microseconds x == 0 && nanoseconds x == 0
 
 -- `until` and `since` in both engines for one pair of readings and
 -- one choice of units, increment and mode.
-pair-ok: TimeZone -> TimeUnit -> TimeUnit -> I64 -> RoundMode -> DateTime -> DateTime -> Bool
+pair-ok: Zone -> TimeUnit -> TimeUnit -> I64 -> RoundMode -> DateTime -> DateTime -> Bool
 pair-ok z l s i m a b =
-  agree (datetime-until-with (df l s i m) a b) (zoned-until-with (zf l s i m) (zd z a) (zd z b))
-  && agree (datetime-since-with (df l s i m) a b) (zoned-since-with (zf l s i m) (zd z a) (zd z b))
+  agree (datetime-until-with (df l s i m) a b) (zoned-arithmetic/until-with (zf l s i m) (zd z a) (zd z b))
+  && agree (datetime-since-with (df l s i m) a b) (zoned-arithmetic/since-with (zf l s i m) (zd z a) (zd z b))
 
 -- The unrounded difference as a span, then that span rounded and
 -- totalled from the same anchor in both engines.
-span-ok: TimeZone -> TimeUnit -> TimeUnit -> I64 -> RoundMode -> DateTime -> DateTime -> Bool
+span-ok: Zone -> TimeUnit -> TimeUnit -> I64 -> RoundMode -> DateTime -> DateTime -> Bool
 span-ok z l s i m a b = case datetime-until-with (difference-largest Year) a b of
   Err _ -> False
   Ok x ->
-    agree (span-round-relative (sr l s i m) (RelativeDateTime a) x) (span-round-zoned (sr l s i m) (zd z a) x)
-    && agree-total (span-total-relative s (RelativeDateTime a) x) (span-total-zoned s (zd z a) x)
+    agree (span-round-relative (sr l s i m) (span/DateTime a) x) (span-round-zoned (sr l s i m) (zd z a) x)
+    && agree-total (total-relative s (span/DateTime a) x) (span-total-zoned s (zd z a) x)
 
-all-modes: TimeZone -> TimeUnit -> TimeUnit -> I64 -> DateTime -> DateTime -> I64 -> Bool
+all-modes: Zone -> TimeUnit -> TimeUnit -> I64 -> DateTime -> DateTime -> I64 -> Bool
 all-modes z l s i a b k =
   if k > 8 then True
   else if pair-ok z l s i (mode-of k) a b then all-modes z l s i a b (wrapping-add-i64 k 1)
   else False
 
-all-modes-span: TimeZone -> TimeUnit -> TimeUnit -> I64 -> DateTime -> DateTime -> I64 -> Bool
+all-modes-span: Zone -> TimeUnit -> TimeUnit -> I64 -> DateTime -> DateTime -> I64 -> Bool
 all-modes-span z l s i a b k =
   if k > 8 then True
   else if span-ok z l s i (mode-of k) a b then all-modes-span z l s i a b (wrapping-add-i64 k 1)
@@ -133,7 +141,7 @@ all-modes-span z l s i a b k =
 -- day), destinations seven hours apart from `b0`, every mode.
 -- `back` swaps the two, for the negative direction; `spans` takes
 -- the span operations instead of the differences.
-dests: TimeZone -> TimeUnit -> TimeUnit -> I64 -> Bool -> Bool -> DateTime -> DateTime -> I64 -> I64 -> Bool
+dests: Zone -> TimeUnit -> TimeUnit -> I64 -> Bool -> Bool -> DateTime -> DateTime -> I64 -> I64 -> Bool
 dests z l s i back spans a b0 j n =
   if j >= n then True
   else
@@ -143,7 +151,7 @@ dests z l s i back spans a b0 j n =
     let ok = if spans then all-modes-span z l s i from unto 0 else all-modes z l s i from unto 0 in
     if ok then dests z l s i back spans a b0 (wrapping-add-i64 j 1) n else False
 
-sweep: TimeZone -> TimeUnit -> TimeUnit -> I64 -> Bool -> Bool -> DateTime -> DateTime -> I64 -> I64 -> I64 -> Bool
+sweep: Zone -> TimeUnit -> TimeUnit -> I64 -> Bool -> Bool -> DateTime -> DateTime -> I64 -> I64 -> I64 -> Bool
 sweep z l s i back spans a0 b0 k days n =
   if k >= days then True
   else if dests z l s i back spans (hours-on (wrapping-mul-i64 k 24) a0) b0 0 n
@@ -156,13 +164,13 @@ check-header-case: Int
 check-header-case =
   let a = at 2024 1 31 12 0 0 0 in
   let b = at 2025 3 1 11 0 0 0 in
-  if ym-is (zoned-until-with (zf Year Month 1 Trunc) (zd zone-utc a) (zd zone-utc b)) 1 1
-     && ym-is (zoned-until-with (zf Year Month 1 Ceil) (zd zone-utc a) (zd zone-utc b)) 1 2
-     && ym-is (zoned-until-with (zf Year Month 1 Expand) (zd zone-utc a) (zd zone-utc b)) 1 2
-     && ym-is (zoned-since-with (zf Year Month 1 Floor) (zd zone-utc a) (zd zone-utc b)) (-1) (-2)
-     && all-modes zone-utc Year Month 1 a b 0
-     && all-modes zone-utc Month Month 1 a b 0
-     && all-modes-span zone-utc Year Month 1 a b 0
+  if ym-is (zoned-arithmetic/until-with (zf Year Month 1 Trunc) (zd zone/utc a) (zd zone/utc b)) 1 1
+     && ym-is (zoned-arithmetic/until-with (zf Year Month 1 Ceil) (zd zone/utc a) (zd zone/utc b)) 1 2
+     && ym-is (zoned-arithmetic/until-with (zf Year Month 1 Expand) (zd zone/utc a) (zd zone/utc b)) 1 2
+     && ym-is (zoned-arithmetic/since-with (zf Year Month 1 Floor) (zd zone/utc a) (zd zone/utc b)) (-1) (-2)
+     && all-modes zone/utc Year Month 1 a b 0
+     && all-modes zone/utc Month Month 1 a b 0
+     && all-modes-span zone/utc Year Month 1 a b 0
   then 0 else 1
 
 -- 2: years from a leap day (2024-02-29T12:00 until 2027-03-01T11:00
@@ -171,9 +179,9 @@ check-leap-day: Int
 check-leap-day =
   let a = at 2024 2 29 12 0 0 0 in
   let b = at 2027 3 1 11 0 0 0 in
-  if ym-is (zoned-until-with (zf Year Year 1 Trunc) (zd zone-utc a) (zd zone-utc b)) 3 0
-     && ym-is (zoned-until-with (zf Year Year 1 Ceil) (zd india a) (zd india b)) 4 0
-     && all-modes zone-utc Year Year 1 a b 0
+  if ym-is (zoned-arithmetic/until-with (zf Year Year 1 Trunc) (zd zone/utc a) (zd zone/utc b)) 3 0
+     && ym-is (zoned-arithmetic/until-with (zf Year Year 1 Ceil) (zd india a) (zd india b)) 4 0
+     && all-modes zone/utc Year Year 1 a b 0
      && all-modes india Year Year 1 a b 0
      && all-modes-span india Year Year 1 a b 0
   then 0 else 2
@@ -184,13 +192,13 @@ check-leap-day =
 -- 2025-02-26T01:00 for a week, across the end of February 2025.
 check-months-forward: Int
 check-months-forward =
-  if sweep zone-utc Year Month 1 False False (at 2024 1 26 12 0 0 0) (at 2025 2 26 1 0 0 0) 0 38 24
+  if sweep zone/utc Year Month 1 False False (at 2024 1 26 12 0 0 0) (at 2025 2 26 1 0 0 0) 0 38 24
   then 0 else 4
 
 -- 8: the same pairs backward (from the destination to the anchor).
 check-months-backward: Int
 check-months-backward =
-  if sweep zone-utc Year Month 1 True False (at 2024 1 26 12 0 0 0) (at 2025 2 26 1 0 0 0) 0 38 24
+  if sweep zone/utc Year Month 1 True False (at 2024 1 26 12 0 0 0) (at 2025 2 26 1 0 0 0) 0 38 24
   then 0 else 8
 
 -- 16: months as the largest unit too, and an increment of 2, at
@@ -206,23 +214,23 @@ check-months-other-units =
 -- destinations around the end of February 2027.
 check-years: Int
 check-years =
-  if sweep zone-utc Year Year 1 False False (at 2024 2 26 12 0 0 0) (at 2027 2 26 1 0 0 0) 0 8 24
-     && sweep zone-utc Year Year 1 True False (at 2024 2 26 12 0 0 0) (at 2027 2 26 1 0 0 0) 0 8 24
-     && sweep zone-utc Year Year 3 False False (at 2024 2 26 12 0 0 0) (at 2027 2 26 1 0 0 0) 0 8 24
+  if sweep zone/utc Year Year 1 False False (at 2024 2 26 12 0 0 0) (at 2027 2 26 1 0 0 0) 0 8 24
+     && sweep zone/utc Year Year 1 True False (at 2024 2 26 12 0 0 0) (at 2027 2 26 1 0 0 0) 0 8 24
+     && sweep zone/utc Year Year 3 False False (at 2024 2 26 12 0 0 0) (at 2027 2 26 1 0 0 0) 0 8 24
   then 0 else 32
 
 -- 64: the span operations (round and total) over the month pairs.
 check-spans-months: Int
 check-spans-months =
-  if sweep zone-utc Year Month 1 False True (at 2024 1 28 12 0 0 0) (at 2025 2 26 1 0 0 0) 0 6 24
-     && sweep zone-utc Year Month 1 True True (at 2024 1 28 12 0 0 0) (at 2025 2 26 1 0 0 0) 0 6 24
+  if sweep zone/utc Year Month 1 False True (at 2024 1 28 12 0 0 0) (at 2025 2 26 1 0 0 0) 0 6 24
+     && sweep zone/utc Year Month 1 True True (at 2024 1 28 12 0 0 0) (at 2025 2 26 1 0 0 0) 0 6 24
   then 0 else 64
 
 -- 128: the span operations over the year pairs, and weeks (which
 -- never shift) for good measure.
 check-spans-years-and-weeks: Int
 check-spans-years-and-weeks =
-  if sweep zone-utc Year Year 1 False True (at 2024 2 26 12 0 0 0) (at 2027 2 26 1 0 0 0) 0 8 24
+  if sweep zone/utc Year Year 1 False True (at 2024 2 26 12 0 0 0) (at 2027 2 26 1 0 0 0) 0 8 24
      && sweep india Year Week 1 False False (at 2024 1 28 12 0 0 0) (at 2025 2 27 1 0 0 0) 0 6 12
      && sweep india Month Week 2 True True (at 2024 1 28 12 0 0 0) (at 2025 2 27 1 0 0 0) 0 6 12
   then 0 else 128

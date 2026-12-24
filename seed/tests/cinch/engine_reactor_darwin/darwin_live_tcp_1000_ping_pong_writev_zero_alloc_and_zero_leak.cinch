@@ -1,28 +1,29 @@
 
+import data/int as int
 import data/bool
 import data/machine
 import data/result
 import engine/types
 import engine/reactor/darwin
 import prim/atomic
-import prim/sys/io/darwin
+import prim/sys/io/darwin hiding (is-err, errno)
 
 -- | Non-blocking exact read of `want` bytes from `fd` into `buf + got`,
 -- polling `rx` with `darwin-reactor-poll` whenever `EAGAIN` is encountered.
 -- Zero heap allocations and zero atomic RC ops.
-recv-exact: DarwinReactor -> Fd -> I64 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] I32
+recv-exact: Reactor -> Fd -> I64 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] I32
 recv-exact rx fd buf cqe-buf got want budget =
   if ge-u32 got want then wrapping-u32-to-i32 got
   else if eq-u32 budget 0 then -60
   else do
     let rem = wrapping-sub-u32 want got
-    nr <- darwin-recv-dma fd (wrapping-add-i64 buf (u32-to-i64 got)) rem
+    nr <- recv-dma fd (wrapping-add-i64 buf (u32-to-i64 got)) rem
     if gt-i32 nr 0 then
       recv-exact rx fd buf cqe-buf (wrapping-add-u32 got (wrapping-i32-to-u32 nr)) want budget
       else if eq-i32 nr 0 then
         0
       else if eq-i32 nr -35 || eq-i32 nr -4 then do
-        _ <- darwin-reactor-poll rx 100000000 cqe-buf 16
+        _ <- poll rx 100000000 cqe-buf 16
         recv-exact rx fd buf cqe-buf got want (wrapping-sub-u32 budget 1)
       else
         nr
@@ -30,20 +31,20 @@ recv-exact rx fd buf cqe-buf got want budget =
 -- | Write a 2-segment scatter-gather 64-byte frame (8B seq header + 56B body)
 -- using `darwin-writev-dma`, handling `EAGAIN` via `darwin-reactor-poll`.
 -- Zero heap allocations.
-writev-frame: DarwinReactor -> Fd -> I64 -> I64 -> I64 -> I64 -> U32 -> [IO, MVar] I32
+writev-frame: Reactor -> Fd -> I64 -> I64 -> I64 -> I64 -> U32 -> [IO, MVar] I32
 writev-frame rx fd hdr-buf body-buf iov-buf cqe-buf budget =
   if eq-u32 budget 0 then -60
   else do
-    _ <- darwin-iovec-write iov-buf 0 hdr-buf 8
-    _ <- darwin-iovec-write iov-buf 1 body-buf 56
-    nw <- darwin-writev-dma fd iov-buf 2
+    _ <- iovec-write iov-buf 0 hdr-buf 8
+    _ <- iovec-write iov-buf 1 body-buf 56
+    nw <- writev-dma fd iov-buf 2
     if eq-i32 nw 64 then 64
       else if gt-i32 nw 0 then do
         -- Finish rare partial write over loopback directly from contiguous scratch
-        _ <- darwin-reactor-poll rx 10000000 cqe-buf 16
+        _ <- poll rx 10000000 cqe-buf 16
         nw
       else if eq-i32 nw -35 || eq-i32 nw -4 then do
-        _ <- darwin-reactor-poll rx 100000000 cqe-buf 16
+        _ <- poll rx 100000000 cqe-buf 16
         writev-frame rx fd hdr-buf body-buf iov-buf cqe-buf (wrapping-sub-u32 budget 1)
       else
         nw
@@ -73,14 +74,14 @@ verify-frame rx-buf seq idx =
       else verify-frame rx-buf seq (wrapping-add-u32 idx 1)
 
 -- | Wait for listener acceptance over kqueue, returning `fd-invalid ()` on timeout/error.
-accept-loop: DarwinReactor -> Fd -> I64 -> U32 -> [IO, MVar] Fd
+accept-loop: Reactor -> Fd -> I64 -> U32 -> [IO, MVar] Fd
 accept-loop rx lfd cqe-buf budget =
   if eq-u32 budget 0 then fd-invalid ()
   else
-    case darwin-tcp-accept-nonblock lfd of
+    case tcp-accept-nonblock lfd of
       Ok cfd -> cfd
       Err IoAgain -> do
-        _ <- darwin-reactor-poll rx 100000000 cqe-buf 16
+        _ <- poll rx 100000000 cqe-buf 16
         accept-loop rx lfd cqe-buf (wrapping-sub-u32 budget 1)
       Err _ -> fd-invalid ()
 
@@ -89,7 +90,7 @@ accept-loop rx lfd cqe-buf budget =
 --   2. Server polls `kqueue` + receives 64B via `darwin-recv-dma`, verifies, and echoes via `darwin-writev-dma`
 --   3. Client polls `kqueue` + receives 64B via `darwin-recv-dma`, verifies exact payload
 -- Must perform 0 heap allocations and 0 atomic RC ops across all 1,000 iterations!
-ping-pong-loop: DarwinReactor -> Fd -> Fd -> I64 -> U64 -> U64 -> [IO, MVar] I32
+ping-pong-loop: Reactor -> Fd -> Fd -> I64 -> U64 -> U64 -> [IO, MVar] I32
 ping-pong-loop rx cli srv slab iter limit =
   if ge-u64 iter limit then 0
   else do
@@ -132,66 +133,66 @@ ping-pong-loop rx cli srv slab iter limit =
 
 main: [IO, MVar] Int
 main =
-  case darwin-reactor-new 256 of
+  case new 256 of
     Err _ -> 1
     Ok rx -> do
       slab-u64 <- engine-dma-alloc 4096 4096
       case eq-u64 slab-u64 0 of
         True -> do
-          _ <- darwin-reactor-destroy rx
+          _ <- destroy rx
           2
         False ->
           let slab = wrapping-u64-to-i64 slab-u64 in
           let cqe-buf = wrapping-add-i64 slab 1024 in
-          case darwin-tcp-listen-reuseport 0 128 of
+          case tcp-listen-reuseport 0 128 of
             Err _ -> do
               _ <- engine-dma-free slab-u64 4096
-              _ <- darwin-reactor-destroy rx
+              _ <- destroy rx
               3
             Ok (lfd, port) -> do
               let tok-lis = io-token-pack op-code-accept 1 1
               let tok-srv = io-token-pack op-code-recv 1 2
               let tok-cli = io-token-pack op-code-recv 1 3
-              _ <- darwin-reactor-arm-read rx lfd tok-lis
-              case darwin-tcp-connect-nonblock ipv4-loopback port of
+              _ <- arm-read rx lfd tok-lis
+              case tcp-connect-nonblock ipv4-loopback port of
                 Err _ -> do
-                  _ <- darwin-close-fd lfd
+                  _ <- close-fd lfd
                   _ <- engine-dma-free slab-u64 4096
-                  _ <- darwin-reactor-destroy rx
+                  _ <- destroy rx
                   4
                 Ok cli -> do
                   -- Flush listener arm & wait for incoming connection
-                  _ <- darwin-reactor-poll rx 500000000 cqe-buf 16
+                  _ <- poll rx 500000000 cqe-buf 16
                   srv <- accept-loop rx lfd cqe-buf 64
                   case fd-is-valid srv of
                     False -> do
-                      _ <- darwin-close-fd cli
-                      _ <- darwin-close-fd lfd
+                      _ <- close-fd cli
+                      _ <- close-fd lfd
                       _ <- engine-dma-free slab-u64 4096
-                      _ <- darwin-reactor-destroy rx
+                      _ <- destroy rx
                       5
                     True -> do
                       -- Arm server & client sockets for edge-triggered EVFILT_READ and flush
-                      _ <- darwin-reactor-arm-read rx srv tok-srv
-                      _ <- darwin-reactor-arm-read rx cli tok-cli
-                      _ <- darwin-reactor-poll rx 0 cqe-buf 16
-                      t0 <- darwin-reactor-now-ns rx
+                      _ <- arm-read rx srv tok-srv
+                      _ <- arm-read rx cli tok-cli
+                      _ <- poll rx 0 cqe-buf 16
+                      t0 <- now-ns rx
                       -- Reset thread allocation & atomic RC counters right before steady-state 1,000 ping-pong loop!
                       _ <- engine-thread-counters-reset ()
                       loop-rc <- ping-pong-loop rx cli srv slab 0 1000
                       allocs <- engine-thread-alloc-count ()
                       atomic-rcs <- engine-thread-atomic-rc-count ()
-                      t1 <- darwin-reactor-now-ns rx
+                      t1 <- now-ns rx
                       -- Test disarming both fds (only READ was armed, so WRITE EV_DELETE gets ENOENT which must be suppressed!)
-                      dis1 <- darwin-reactor-disarm rx srv
-                      dis2 <- darwin-reactor-disarm rx cli
-                      dis-nev <- darwin-reactor-poll rx 0 cqe-buf 16
-                      _ <- darwin-close-fd srv
-                      _ <- darwin-close-fd cli
-                      _ <- darwin-close-fd lfd
+                      dis1 <- disarm rx srv
+                      dis2 <- disarm rx cli
+                      dis-nev <- poll rx 0 cqe-buf 16
+                      _ <- close-fd srv
+                      _ <- close-fd cli
+                      _ <- close-fd lfd
                       _ <- engine-dma-free slab-u64 4096
-                      _ <- darwin-reactor-destroy rx
-                      if ne-i32 loop-rc 0 then int-from-i64 (i32-to-i64 loop-rc)
+                      _ <- destroy rx
+                      if ne-i32 loop-rc 0 then int/from-i64 (i32-to-i64 loop-rc)
                         else if ne-u64 allocs 0 then 20
                         else if ne-u64 atomic-rcs 0 then 21
                         else if lt-u64 t1 t0 || eq-u64 t1 0 then 22

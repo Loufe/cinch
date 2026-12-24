@@ -14,16 +14,21 @@
 -- path first by text order, then oldest, then first set) with the jar that has dropped expired cookies and
 -- recorded the access. Times are Unix seconds and are passed in, so the jar is deterministic.
 
+import text/cookie as cookie
+import text/url as url
+import data/bool as bool
 import data/bytes
 import data/list
 import data/nat
-import data/result
-import data/string
-import text/cookie
-import text/punycode (punycode-to-ascii)
-import text/url (Url, url-scheme, url-host, url-path)
+import data/result hiding (map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import text/cookie (
+  Cookie, name, value, quoted, expires, max-age, secure, http-only, same-site, SameSite, SameSiteUnset,
+  SameSiteDefault, SameSiteLax, SameSiteStrict, is-ipv4, ascii-lower)
+import text/punycode (to-ascii)
+import text/url (Url)
 
-export CookieJar (..), cookie-jar-new, jar-set-cookies, jar-cookies, jar-set-cookies-url, jar-cookies-url, jar-size
+export CookieJar (..), new, set-cookies, cookies, set-cookies-url, cookies-url, size
 
 -- | A stored cookie: name, value, whether quoted, domain, path, SameSite text, Secure, HttpOnly, whether it
 -- persists, whether it is host-only, expiry, creation time, last access time and creation sequence number.
@@ -37,18 +42,18 @@ data CookieJar
   | CookieJar: Option (String -> String) -> List (String, List Entry) -> Nat -> CookieJar
 
 -- | An empty jar, optionally with a public suffix function (domain to its public suffix).
-cookie-jar-new: Option (String -> String) -> CookieJar
-cookie-jar-new psl = CookieJar psl Nil 0
+new: Option (String -> String) -> CookieJar
+new psl = CookieJar psl Nil 0
 
 -- | How many cookies the jar holds.
-jar-size: CookieJar -> Nat
-jar-size jar = case jar of CookieJar psl groups seq -> count-groups groups 0
+size: CookieJar -> Nat
+size jar = case jar of CookieJar psl groups seq -> count-groups groups 0
 
 -- | Entries across groups.
 count-groups: List (String, List Entry) -> Nat -> Nat
 count-groups groups acc = case groups of
   Nil -> acc
-  Cons g rest -> (case g of (k, es) -> count-groups rest (acc + list-length es))
+  Cons g rest -> (case g of (k, es) -> count-groups rest (acc + length-nat es))
 
 -- ---------------------------------------------------------------------
 -- Hosts and domains.
@@ -56,7 +61,7 @@ count-groups groups acc = case groups of
 
 -- | The byte at an offset, zero outside the buffer.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | Saturating subtraction.
 minus: Nat -> Nat -> Nat
@@ -64,21 +69,21 @@ minus a b = if b <= a then a - b else 0
 
 -- | n bytes from an offset, copied.
 slice: Bytes -> Nat -> Nat -> Bytes
-slice b o n = let out = bytes-new n in let c = (if o + n <= bytes-len b then bytes-copy-range out b 0 o n else ()) in out
+slice b o n = let out = bytes/new n in let c = (if o + n <= len b then copy-range out b 0 o n else ()) in out
 
 -- | Bytes as text (empty when not UTF-8).
 text: Bytes -> String
-text b = case string-from-bytes b of
+text b = case from-bytes b of
   Some s -> s
   None -> ""
 
 -- | Occurrences of a byte from i.
 count-byte: Bytes -> Nat -> Nat -> Nat -> Nat
-count-byte b v i acc = if i >= bytes-len b then acc else count-byte b v (i + 1) (if at b i == v then acc + 1 else acc)
+count-byte b v i acc = if i >= len b then acc else count-byte b v (i + 1) (if at b i == v then acc + 1 else acc)
 
 -- | The first index of a byte from i.
 index-of: Bytes -> Nat -> Nat -> Option Nat
-index-of b v i = if i >= bytes-len b then None else if at b i == v then Some i else index-of b v (i + 1)
+index-of b v i = if i >= len b then None else if at b i == v then Some i else index-of b v (i + 1)
 
 -- | The last index of a byte before end.
 last-of: Bytes -> Nat -> Nat -> Option Nat
@@ -86,7 +91,7 @@ last-of b v end = if end == 0 then None else if at b (minus end 1) == v then Som
 
 -- | Whether bytes from i hold "]:".
 has-bracket-colon: Bytes -> Nat -> Bool
-has-bracket-colon b i = if i + 1 >= bytes-len b then False else (at b i == 93 && at b (i + 1) == 58) || has-bracket-colon b (i + 1)
+has-bracket-colon b i = if i + 1 >= len b then False else (at b i == 93 && at b (i + 1) == 58) || has-bracket-colon b (i + 1)
 
 -- | Whether a host carries a port.
 has-port: Bytes -> Bool
@@ -96,13 +101,13 @@ has-port b =
 
 -- | The host of host:port, or None when the form is malformed.
 split-host: Bytes -> Option Bytes
-split-host b = case last-of b 58 (bytes-len b) of
+split-host b = case last-of b 58 (len b) of
   None -> None
   Some i ->
     if at b 0 == 91 then
       (case index-of b 93 0 of
         None -> None
-        Some end -> if end + 1 == i && no-byte (slice b (end + 1) (minus (bytes-len b) (end + 1))) 93 && no-byte (slice b 1 (minus (bytes-len b) 1)) 91 then Some (slice b 1 (minus end 1)) else None)
+        Some end -> if end + 1 == i && no-byte (slice b (end + 1) (minus (len b) (end + 1))) 93 && no-byte (slice b 1 (minus (len b) 1)) 91 then Some (slice b 1 (minus end 1)) else None)
     else
       let host = slice b 0 i in
       if no-byte host 58 && no-byte b 91 && no-byte b 93 then Some host else None
@@ -116,59 +121,59 @@ no-byte b v = case index-of b v 0 of
 -- | The canonical host: port removed, trailing dot removed, Punycode labels, ASCII lower case.
 canonical-host: String -> Option String
 canonical-host host =
-  let b0 = string-to-bytes host in
+  let b0 = to-bytes host in
   let b1 = if has-port b0 then split-host b0 else Some b0 in
   case b1 of
     None -> None
     Some b ->
-      let trimmed = if bytes-len b > 0 && at b (minus (bytes-len b) 1) == 46 then slice b 0 (minus (bytes-len b) 1) else b in
-      (case punycode-to-ascii (text trimmed) of
+      let trimmed = if len b > 0 && at b (minus (len b) 1) == 46 then slice b 0 (minus (len b) 1) else b in
+      (case to-ascii (text trimmed) of
         Err e -> None
-        Ok ascii -> (case cookie-ascii-lower ascii of
+        Ok ascii -> (case ascii-lower ascii of
           Some lower -> Some lower
           None -> Some ""))
 
 -- | Whether a host is an IP address (anything with ":" or "%", or dotted-decimal IPv4).
 is-ip: String -> Bool
-is-ip host = let b = string-to-bytes host in not (no-byte b 58) || not (no-byte b 37) || cookie-is-ipv4 host
+is-ip host = let b = to-bytes host in bool/not (no-byte b 58) || bool/not (no-byte b 37) || is-ipv4 host
 
 -- | Whether s ends with "." and the suffix (and is longer than it).
 dot-suffix: String -> String -> Bool
 dot-suffix s suffix =
-  let b = string-to-bytes s in
-  let x = string-to-bytes suffix in
-  bytes-len b > bytes-len x && at b (minus (bytes-len b) (bytes-len x + 1)) == 46
-    && bytes-content-eq (slice b (minus (bytes-len b) (bytes-len x)) (bytes-len x)) x
+  let b = to-bytes s in
+  let x = to-bytes suffix in
+  len b > len x && at b (minus (len b) (len x + 1)) == 46
+    && content-eq (slice b (minus (len b) (len x)) (len x)) x
 
 -- | The group key of a host: its registrable domain, or the host itself for IP addresses and suffixes.
 jar-key: String -> Option (String -> String) -> String
 jar-key host psl =
   if is-ip host then host
   else
-    let b = string-to-bytes host in
+    let b = to-bytes host in
     case psl of
-      None -> (case last-of b 46 (bytes-len b) of
+      None -> (case last-of b 46 (len b) of
         None -> host
         Some i -> if i == 0 then host else key-before b i)
       Some f ->
         let suffix = f host in
         if suffix == host then host
         else
-          let i = minus (bytes-len b) (bytes-len (string-to-bytes suffix)) in
-          if i == 0 || not (at b (minus i 1) == 46) then host else key-before b i
+          let i = minus (len b) (len (to-bytes suffix)) in
+          if i == 0 || bool/not (at b (minus i 1) == 46) then host else key-before b i
 
 -- | The text after the dot before position i - 1.
 key-before: Bytes -> Nat -> String
 key-before b i = case last-of b 46 (minus i 1) of
   None -> text b
-  Some d -> text (slice b (d + 1) (minus (bytes-len b) (d + 1)))
+  Some d -> text (slice b (d + 1) (minus (len b) (d + 1)))
 
 -- | The default path of a request path: its directory, or "/".
 default-path: String -> String
 default-path path =
-  let b = string-to-bytes path in
-  if bytes-len b == 0 || not (at b 0 == 47) then "/"
-  else case last-of b 47 (bytes-len b) of
+  let b = to-bytes path in
+  if len b == 0 || bool/not (at b 0 == 47) then "/"
+  else case last-of b 47 (len b) of
     Some i -> if i == 0 then "/" else text (slice b 0 i)
     None -> "/"
 
@@ -178,23 +183,23 @@ domain-and-type psl host domain =
   if domain == "" then Some (host, True)
   else if is-ip host then (if host == domain then Some (host, True) else None)
   else
-    let b0 = string-to-bytes domain in
-    let b = if at b0 0 == 46 then slice b0 1 (minus (bytes-len b0) 1) else b0 in
-    if bytes-len b == 0 || at b 0 == 46 then None
-    else case cookie-ascii-lower (text b) of
+    let b0 = to-bytes domain in
+    let b = if at b0 0 == 46 then slice b0 1 (minus (len b0) 1) else b0 in
+    if len b == 0 || at b 0 == 46 then None
+    else case ascii-lower (text b) of
       None -> None
       Some d ->
-        let db = string-to-bytes d in
-        if at db (minus (bytes-len db) 1) == 46 then None
+        let db = to-bytes d in
+        if at db (minus (len db) 1) == 46 then None
         else if public-suffix-blocks psl d then (if host == d then Some (host, True) else None)
-        else if not (host == d) && not (dot-suffix host d) then None
+        else if bool/not (host == d) && bool/not (dot-suffix host d) then None
         else Some (d, False)
 
 -- | Whether a domain is itself a public suffix (or covers one).
 public-suffix-blocks: Option (String -> String) -> String -> Bool
 public-suffix-blocks psl d = case psl of
   None -> False
-  Some f -> let ps = f d in not (ps == "") && not (dot-suffix d ps)
+  Some f -> let ps = f d in bool/not (ps == "") && bool/not (dot-suffix d ps)
 
 -- ---------------------------------------------------------------------
 -- Entries.
@@ -206,7 +211,7 @@ end-of-time = 253402300799
 
 -- | An entry's identity: domain, path and name.
 entry-id: Entry -> String
-entry-id e = case e of Entry n v q d p ss s h ps ho ex cr la sq -> string-concat-all [d, ";", p, ";", n]
+entry-id e = case e of Entry n v q d p ss s h ps ho ex cr la sq -> concat-all [d, ";", p, ";", n]
 
 -- | What a Set-Cookie does: store an entry, delete the entry with an identity, or nothing.
 data Change
@@ -220,17 +225,17 @@ data Change
 -- | The change a cookie makes for a host at a time.
 change-of: Option (String -> String) -> Cookie -> Int -> String -> String -> Change
 change-of psl c now def-path host =
-  let cp = string-to-bytes (cookie-path c) in
-  let path = if bytes-len cp == 0 || not (at cp 0 == 47) then def-path else cookie-path c in
-  case domain-and-type psl host (cookie-domain c) of
+  let cp = to-bytes (cookie/path c) in
+  let path = if len cp == 0 || bool/not (at cp 0 == 47) then def-path else cookie/path c in
+  case domain-and-type psl host (cookie/domain c) of
     None -> Skip
     Some dt -> (case dt of
       (domain, host-only) ->
-        let id = string-concat-all [domain, ";", path, ";", cookie-name c] in
-        let make = Entry (cookie-name c) (cookie-value c) (cookie-quoted c) domain path (same-site-text (cookie-same-site c)) (cookie-secure c) (cookie-http-only c) in
-        if cookie-max-age c < 0 then Remove id
-        else if cookie-max-age c > 0 then Store (make True host-only (now + cookie-max-age c) 0 0 0)
-        else (case cookie-expires c of
+        let id = concat-all [domain, ";", path, ";", name c] in
+        let make = Entry (name c) (value c) (quoted c) domain path (same-site-text (same-site c)) (secure c) (http-only c) in
+        if max-age c < 0 then Remove id
+        else if max-age c > 0 then Store (make True host-only (now + max-age c) 0 0 0)
+        else (case expires c of
           None -> Store (make False host-only end-of-time 0 0 0)
           Some t -> if t <= now then Remove id else Store (make True host-only t 0 0 0)))
 
@@ -245,28 +250,28 @@ same-site-text ss = case ss of
 -- | Whether an entry should be sent to a host and path over a scheme.
 should-send: Entry -> Bool -> String -> String -> Bool
 should-send e https host path = case e of
-  Entry n v q d p ss s h ps ho ex cr la sq -> (d == host || (not ho && dot-suffix host d)) && path-match p path && (https || not s)
+  Entry n v q d p ss s h ps ho ex cr la sq -> (d == host || (bool/not ho && dot-suffix host d)) && path-match p path && (https || bool/not s)
 
 -- | Whether a cookie path matches a request path.
 path-match: String -> String -> Bool
 path-match cookie-path request =
   if request == cookie-path then True
   else
-    let c = string-to-bytes cookie-path in
-    let r = string-to-bytes request in
-    bytes-len c > 0 && bytes-len r > bytes-len c && bytes-content-eq (slice r 0 (bytes-len c)) c
-      && (at c (minus (bytes-len c) 1) == 47 || at r (bytes-len c) == 47)
+    let c = to-bytes cookie-path in
+    let r = to-bytes request in
+    len c > 0 && len r > len c && content-eq (slice r 0 (len c)) c
+      && (at c (minus (len c) 1) == 47 || at r (len c) == 47)
 
 -- ---------------------------------------------------------------------
 -- Setting and reading.
 -- ---------------------------------------------------------------------
 
 -- | Store the cookies a response to scheme://host/path set at a time.
-jar-set-cookies: CookieJar -> String -> String -> String -> List Cookie -> Int -> CookieJar
-jar-set-cookies jar scheme host path cookies now = case cookies of
+set-cookies: CookieJar -> String -> String -> String -> List Cookie -> Int -> CookieJar
+set-cookies jar scheme host path cookies now = case cookies of
   Nil -> jar
   other ->
-    if not (scheme == "http" || scheme == "https") then jar
+    if bool/not (scheme == "http" || scheme == "https") then jar
     else case canonical-host host of
       None -> jar
       Some h -> (case jar of
@@ -335,9 +340,9 @@ drop-group groups key = case groups of
 
 -- | The cookies to send with a request to scheme://host/path at a time, and the jar after dropping expired
 -- cookies and recording the access.
-jar-cookies: CookieJar -> String -> String -> String -> Int -> (List Cookie, CookieJar)
-jar-cookies jar scheme host path now =
-  if not (scheme == "http" || scheme == "https") then (Nil, jar)
+cookies: CookieJar -> String -> String -> String -> Int -> (List Cookie, CookieJar)
+cookies jar scheme host path now =
+  if bool/not (scheme == "http" || scheme == "https") then (Nil, jar)
   else case canonical-host host of
     None -> (Nil, jar)
     Some h -> (case jar of
@@ -388,7 +393,7 @@ insert-entry e sorted = case sorted of
 before: Entry -> Entry -> Bool
 before a b = case (a, b) of
   (Entry n v q d p ss s h ps ho ex cr la sq, Entry n2 v2 q2 d2 p2 ss2 s2 h2 ps2 ho2 ex2 cr2 la2 sq2) ->
-    let order = bytes-compare (string-to-bytes p2) (string-to-bytes p) in
+    let order = compare (to-bytes p2) (to-bytes p) in
     if lt-i64 order 0 then True
     else if lt-i64 0 order then False
     else if cr < cr2 then True
@@ -407,9 +412,9 @@ quoted-cookie: String -> String -> Bool -> Cookie
 quoted-cookie n v q = Cookie n v q "" "" None "" 0 False False SameSiteUnset False "" Nil
 
 -- | Store the cookies a response from a URL set at a time.
-jar-set-cookies-url: CookieJar -> Url -> List Cookie -> Int -> CookieJar
-jar-set-cookies-url jar u cookies now = jar-set-cookies jar (text (url-scheme u)) (text (url-host u)) (text (url-path u)) cookies now
+set-cookies-url: CookieJar -> Url -> List Cookie -> Int -> CookieJar
+set-cookies-url jar u cookies now = set-cookies jar (text (url/scheme u)) (text (url/host u)) (text (url/path u)) cookies now
 
 -- | The cookies to send with a request to a URL at a time, and the next jar.
-jar-cookies-url: CookieJar -> Url -> Int -> (List Cookie, CookieJar)
-jar-cookies-url jar u now = jar-cookies jar (text (url-scheme u)) (text (url-host u)) (text (url-path u)) now
+cookies-url: CookieJar -> Url -> Int -> (List Cookie, CookieJar)
+cookies-url jar u now = cookies jar (text (url/scheme u)) (text (url/host u)) (text (url/path u)) now

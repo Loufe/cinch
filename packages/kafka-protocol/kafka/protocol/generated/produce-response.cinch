@@ -2,25 +2,28 @@
 -- API key: 0 | Valid versions: 3-14 | Flexible versions: 9+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (
+  KafkaString, mk-kafka-string, null-kafka-string, KafkaArray, empty-kafka-array, Uuid, null-uuid,
+  empty-tagged-fields, lookup-tagged-field, insert-tagged-field)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-i16-be, put-i32-be, put-i64-be, run-put-with, get-i16-be, get-i32-be,
+  get-i64-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export BatchIndexAndErrorMessage (..), default-batch-index-and-error-message, put-batch-index-and-error-message, get-batch-index-and-error-message, ProduceResponseLeaderIdAndEpoch (..), default-produce-response-leader-id-and-epoch
-export put-produce-response-leader-id-and-epoch, get-produce-response-leader-id-and-epoch, PartitionProduceResponse (..), default-partition-produce-response, put-partition-produce-response, get-partition-produce-response
-export TopicProduceResponse (..), default-topic-produce-response, put-topic-produce-response, get-topic-produce-response, ProduceResponseNodeEndpoint (..), default-produce-response-node-endpoint
-export put-produce-response-node-endpoint, get-produce-response-node-endpoint, ProduceResponse (..), default-produce-response, put-produce-response, get-produce-response
-export encode-produce-response, decode-produce-response, produce-response-meta, produce-response-min-version, produce-response-max-version
+export BatchIndexAndErrorMessage (..), default-batch-index-and-error-message, put-batch-index-and-error-message, get-batch-index-and-error-message, ProduceResponseLeaderIdAndEpoch (..), default-leader-id-and-epoch
+export put-leader-id-and-epoch, get-leader-id-and-epoch, PartitionProduceResponse (..), default-partition-produce-response, put-partition-produce-response, get-partition-produce-response
+export TopicProduceResponse (..), default-topic-produce-response, put-topic-produce-response, get-topic-produce-response, ProduceResponseNodeEndpoint (..), default-node-endpoint
+export put-node-endpoint, get-node-endpoint, ProduceResponse (..), default, put, get
+export encode, decode, produce-response-meta, min-version, max-version
 
 data BatchIndexAndErrorMessage = {
   batch-index: I32,
@@ -36,7 +39,7 @@ put-batch-index-and-error-message ver bb0 msg =
   let bb2 = if ge-i16 ver 8 then (put-versioned-string ver 9) bb1 msg.batch-index-error-message else bb1 in
   if ge-i16 ver 9 then put-empty-tagged-fields bb2 else bb2
 
-get-batch-index-and-error-message: I16 -> Bytes -> I64 -> I64 -> Result WireError (BatchIndexAndErrorMessage, I64)
+get-batch-index-and-error-message: I16 -> Bytes -> I64 -> I64 -> Result Error (BatchIndexAndErrorMessage, I64)
 get-batch-index-and-error-message ver buf p0 end =
   case (if ge-i16 ver 8 then get-i32-be buf p0 end else Ok (0, p0)) of
     Err e -> Err e
@@ -54,17 +57,17 @@ data ProduceResponseLeaderIdAndEpoch = {
   leader-epoch: I32,
 
 }
-default-produce-response-leader-id-and-epoch: ProduceResponseLeaderIdAndEpoch
-default-produce-response-leader-id-and-epoch = ProduceResponseLeaderIdAndEpoch { leader-id = -1, leader-epoch = -1 }
+default-leader-id-and-epoch: ProduceResponseLeaderIdAndEpoch
+default-leader-id-and-epoch = ProduceResponseLeaderIdAndEpoch { leader-id = -1, leader-epoch = -1 }
 
-put-produce-response-leader-id-and-epoch: I16 -> BytesBuilder %1 -> ProduceResponseLeaderIdAndEpoch -> BytesBuilder
-put-produce-response-leader-id-and-epoch ver bb0 msg =
+put-leader-id-and-epoch: I16 -> BytesBuilder %1 -> ProduceResponseLeaderIdAndEpoch -> BytesBuilder
+put-leader-id-and-epoch ver bb0 msg =
   let bb1 = if ge-i16 ver 10 then put-i32-be bb0 msg.leader-id else bb0 in
   let bb2 = if ge-i16 ver 10 then put-i32-be bb1 msg.leader-epoch else bb1 in
   if ge-i16 ver 9 then put-empty-tagged-fields bb2 else bb2
 
-get-produce-response-leader-id-and-epoch: I16 -> Bytes -> I64 -> I64 -> Result WireError (ProduceResponseLeaderIdAndEpoch, I64)
-get-produce-response-leader-id-and-epoch ver buf p0 end =
+get-leader-id-and-epoch: I16 -> Bytes -> I64 -> I64 -> Result Error (ProduceResponseLeaderIdAndEpoch, I64)
+get-leader-id-and-epoch ver buf p0 end =
   case (if ge-i16 ver 10 then get-i32-be buf p0 end else Ok (-1, p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -88,7 +91,7 @@ data PartitionProduceResponse = {
 
 }
 default-partition-produce-response: PartitionProduceResponse
-default-partition-produce-response = PartitionProduceResponse { index = 0, error-code = 0, base-offset = 0, log-append-time-ms = -1, log-start-offset = -1, record-errors = empty-kafka-array, error-message = null-kafka-string, current-leader = default-produce-response-leader-id-and-epoch }
+default-partition-produce-response = PartitionProduceResponse { index = 0, error-code = 0, base-offset = 0, log-append-time-ms = -1, log-start-offset = -1, record-errors = empty-kafka-array, error-message = null-kafka-string, current-leader = default-leader-id-and-epoch }
 
 put-partition-produce-response: I16 -> BytesBuilder %1 -> PartitionProduceResponse -> BytesBuilder
 put-partition-produce-response ver bb0 msg =
@@ -101,11 +104,11 @@ put-partition-produce-response ver bb0 msg =
   let bb7 = if ge-i16 ver 8 then (put-versioned-string ver 9) bb6 msg.error-message else bb6 in
   if ge-i16 ver 9 then
     let tf0 = empty-tagged-fields in
-    let tf1 = if ge-i16 ver 10 then insert-tagged-field 0 (run-wire-put-with (put-produce-response-leader-id-and-epoch ver) msg.current-leader) tf0 else tf0 in
+    let tf1 = if ge-i16 ver 10 then insert-tagged-field 0 (run-put-with (put-leader-id-and-epoch ver) msg.current-leader) tf0 else tf0 in
     put-tagged-fields bb7 tf1
   else bb7
 
-get-partition-produce-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (PartitionProduceResponse, I64)
+get-partition-produce-response: I16 -> Bytes -> I64 -> I64 -> Result Error (PartitionProduceResponse, I64)
 get-partition-produce-response ver buf p0 end =
   case get-i32-be buf p0 end of
     Err e -> Err e
@@ -131,12 +134,12 @@ get-partition-produce-response ver buf p0 end =
                               case (if ge-i16 ver 9 then get-tagged-fields buf p7 end else Ok (empty-tagged-fields, p7)) of
                                 Err e -> Err e
                                 Ok (tmap, p-tags) ->
-                                  let tv0 = if ge-i16 ver 10 then (case lookup-tagged-field 0 tmap of None -> default-produce-response-leader-id-and-epoch; Some tb -> case run-wire-get (\buf _p end -> get-produce-response-leader-id-and-epoch ver buf 0 end) tb of Ok x -> x; Err _ -> default-produce-response-leader-id-and-epoch) else default-produce-response-leader-id-and-epoch in
+                                  let tv0 = if ge-i16 ver 10 then (case lookup-tagged-field 0 tmap of None -> default-leader-id-and-epoch; Some tb -> case run-get (\buf _p end -> get-leader-id-and-epoch ver buf 0 end) tb of Ok x -> x; Err _ -> default-leader-id-and-epoch) else default-leader-id-and-epoch in
                                   Ok (PartitionProduceResponse { index = v0, error-code = v1, base-offset = v2, log-append-time-ms = v3, log-start-offset = v4, record-errors = v5, error-message = v6, current-leader = tv0 }, p-tags)
 
 data TopicProduceResponse = {
   name: KafkaString,
-  topic-id: KafkaUuid,
+  topic-id: Uuid,
   partition-responses: KafkaArray PartitionProduceResponse,
 
 }
@@ -150,7 +153,7 @@ put-topic-produce-response ver bb0 msg =
   let bb3 = (put-versioned-array ver 9 (put-partition-produce-response ver)) bb2 msg.partition-responses in
   if ge-i16 ver 9 then put-empty-tagged-fields bb3 else bb3
 
-get-topic-produce-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (TopicProduceResponse, I64)
+get-topic-produce-response: I16 -> Bytes -> I64 -> I64 -> Result Error (TopicProduceResponse, I64)
 get-topic-produce-response ver buf p0 end =
   case (if le-i16 ver 12 then get-versioned-string ver 9 buf p0 end else Ok (mk-kafka-string "", p0)) of
     Err e -> Err e
@@ -173,19 +176,19 @@ data ProduceResponseNodeEndpoint = {
   rack: KafkaString,
 
 }
-default-produce-response-node-endpoint: ProduceResponseNodeEndpoint
-default-produce-response-node-endpoint = ProduceResponseNodeEndpoint { node-id = 0, host = mk-kafka-string "", port = 0, rack = null-kafka-string }
+default-node-endpoint: ProduceResponseNodeEndpoint
+default-node-endpoint = ProduceResponseNodeEndpoint { node-id = 0, host = mk-kafka-string "", port = 0, rack = null-kafka-string }
 
-put-produce-response-node-endpoint: I16 -> BytesBuilder %1 -> ProduceResponseNodeEndpoint -> BytesBuilder
-put-produce-response-node-endpoint ver bb0 msg =
+put-node-endpoint: I16 -> BytesBuilder %1 -> ProduceResponseNodeEndpoint -> BytesBuilder
+put-node-endpoint ver bb0 msg =
   let bb1 = if ge-i16 ver 10 then put-i32-be bb0 msg.node-id else bb0 in
   let bb2 = if ge-i16 ver 10 then (put-versioned-string ver 9) bb1 msg.host else bb1 in
   let bb3 = if ge-i16 ver 10 then put-i32-be bb2 msg.port else bb2 in
   let bb4 = if ge-i16 ver 10 then (put-versioned-string ver 9) bb3 msg.rack else bb3 in
   if ge-i16 ver 9 then put-empty-tagged-fields bb4 else bb4
 
-get-produce-response-node-endpoint: I16 -> Bytes -> I64 -> I64 -> Result WireError (ProduceResponseNodeEndpoint, I64)
-get-produce-response-node-endpoint ver buf p0 end =
+get-node-endpoint: I16 -> Bytes -> I64 -> I64 -> Result Error (ProduceResponseNodeEndpoint, I64)
+get-node-endpoint ver buf p0 end =
   case (if ge-i16 ver 10 then get-i32-be buf p0 end else Ok (0, p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -209,21 +212,21 @@ data ProduceResponse = {
   node-endpoints: KafkaArray ProduceResponseNodeEndpoint,
 
 }
-default-produce-response: ProduceResponse
-default-produce-response = ProduceResponse { responses = empty-kafka-array, throttle-time-ms = 0, node-endpoints = empty-kafka-array }
+default: ProduceResponse
+default = ProduceResponse { responses = empty-kafka-array, throttle-time-ms = 0, node-endpoints = empty-kafka-array }
 
-put-produce-response: I16 -> BytesBuilder %1 -> ProduceResponse -> BytesBuilder
-put-produce-response ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> ProduceResponse -> BytesBuilder
+put ver bb0 msg =
   let bb1 = (put-versioned-array ver 9 (put-topic-produce-response ver)) bb0 msg.responses in
   let bb2 = if ge-i16 ver 1 then put-i32-be bb1 msg.throttle-time-ms else bb1 in
   if ge-i16 ver 9 then
     let tf0 = empty-tagged-fields in
-    let tf1 = if ge-i16 ver 10 then insert-tagged-field 0 (run-wire-put-with (put-compact-array (put-produce-response-node-endpoint ver)) msg.node-endpoints) tf0 else tf0 in
+    let tf1 = if ge-i16 ver 10 then insert-tagged-field 0 (run-put-with (put-compact-array (put-node-endpoint ver)) msg.node-endpoints) tf0 else tf0 in
     put-tagged-fields bb2 tf1
   else bb2
 
-get-produce-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (ProduceResponse, I64)
-get-produce-response ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (ProduceResponse, I64)
+get ver buf p0 end =
   case get-versioned-array ver 9 (get-topic-produce-response ver) buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -233,35 +236,35 @@ get-produce-response ver buf p0 end =
           case (if ge-i16 ver 9 then get-tagged-fields buf p2 end else Ok (empty-tagged-fields, p2)) of
             Err e -> Err e
             Ok (tmap, p-tags) ->
-              let tv0 = if ge-i16 ver 10 then (case lookup-tagged-field 0 tmap of None -> empty-kafka-array; Some tb -> case run-wire-get (\buf _p end -> get-compact-array (get-produce-response-node-endpoint ver) buf 0 end) tb of Ok x -> x; Err _ -> empty-kafka-array) else empty-kafka-array in
+              let tv0 = if ge-i16 ver 10 then (case lookup-tagged-field 0 tmap of None -> empty-kafka-array; Some tb -> case run-get (\buf _p end -> get-compact-array (get-node-endpoint ver) buf 0 end) tb of Ok x -> x; Err _ -> empty-kafka-array) else empty-kafka-array in
               Ok (ProduceResponse { responses = v0, throttle-time-ms = v1, node-endpoints = tv0 }, p-tags)
 
-produce-response-min-version: I16
-produce-response-min-version = 3
+min-version: I16
+min-version = 3
 
-produce-response-max-version: I16
-produce-response-max-version = 14
+max-version: I16
+max-version = 14
 
-produce-response-meta: MessageMeta
-produce-response-meta = MessageMeta { api-key = 0, min-version = 3, max-version = 14, flexible-version = Some 9 }
+produce-response-meta: Meta
+produce-response-meta = Meta { api-key = 0, min-version = 3, max-version = 14, flexible-version = Some 9 }
 
-encode-produce-response: I16 -> ProduceResponse -> Result WireError Bytes
-encode-produce-response ver msg =
+encode: I16 -> ProduceResponse -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 3 && le-i16 ver 14 then
-    Ok (run-wire-put-with (put-produce-response ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "ProduceResponse" ver)
+    Err (UnsupportedVersion "ProduceResponse" ver)
 
-decode-produce-response: I16 -> Bytes -> Result WireError ProduceResponse
-decode-produce-response ver buf =
+decode: I16 -> Bytes -> Result Error ProduceResponse
+decode ver buf =
   if ge-i16 ver 3 && le-i16 ver 14 then
-    run-wire-get (get-produce-response ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "ProduceResponse" ver)
+    Err (UnsupportedVersion "ProduceResponse" ver)
 
-instance KafkaMessage_ProduceResponse: KafkaMessage ProduceResponse
+instance KafkaMessage_ProduceResponse: Message ProduceResponse
   message-meta _ = produce-response-meta
 
 instance WireCodec_ProduceResponse: WireCodec ProduceResponse
-  wire-encode ver msg = encode-produce-response ver msg
-  wire-decode ver buf = decode-produce-response ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

@@ -148,8 +148,8 @@ fn formal_proofs_are_mutation_sensitive_and_catch_real_bugs() {
     // guard before `txn-evt-produce`) MUST be disproved by `bv_decide` AND caught by `KafkaTxnMachine`!
     let tampered_kernel = include_str!("../../packages/kafka-client/Kafka/Client/Kernel.cinch")
         .replace(
-            "if eq-u8 part-added 1 then kernel-pack txn-phase-in-txn 1\n        else kernel-pack txn-phase-in-txn 0",
-            "kernel-pack txn-phase-in-txn 1",
+            "if eq-u8 part-added 1 then pack txn-phase-in-txn 1\n        else pack txn-phase-in-txn 0",
+            "pack txn-phase-in-txn 1",
         );
     assert_ne!(
         tampered_kernel,

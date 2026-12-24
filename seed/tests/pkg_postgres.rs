@@ -265,6 +265,6 @@ fn kernel_guard_mutations_fail_their_proofs() {
         &original,
         "  else if ne-u8 li 0 then 1\n",
         "  else if ne-u8 li 0 then 0\n",
-        "pg-checkin-never-leaks-listen-or-tx",
+        "checkin-never-leaks-listen-or-tx",
     );
 }

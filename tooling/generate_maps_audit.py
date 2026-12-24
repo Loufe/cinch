@@ -55,7 +55,7 @@ def operations() -> list[dict]:
     """Keep each of the ten reference records open with concrete capability gaps."""
     rows = [
         ("All", "An invocation enumerates current key/value pairs; yield False stops calls immediately.",
-         ["map-to-list/map-fold", "hash-map-to-list/hash-map-fold", "hash-table-to-list/hash-table-for-each", "btree-to-list/btree-for-each", "index-map-to-list/index-map-fold"],
+         ["map/to-list, map/fold", "hash-map/to-list, hash-map/fold", "hash-table/to-list, hash-table/for-each", "btree/to-list, btree/for-each", "index-map/to-list, index-map/fold"],
          "Lists are eager; pure folds do not stop their storage walk; effectful for-each returns Unit. No pair producer or effectful stop protocol. Mutable for-each snapshots differ from live deletion semantics.",
          ["stop after zero/one/middle/all entries", "repeat same iterator after source mutation", "delete unvisited entry", "insert during callback", "retained key/value owners"]),
         ("Clone", "A shallow independent map preserving nil; keys and values are assigned, not recursively cloned.",
@@ -63,7 +63,7 @@ def operations() -> list[dict]:
          "No named clone. Returning a mutable handle aliases its cells, so cannot implement clone. Rebuilding changes layout/order/capacity and requires key capabilities; non-reflexive entries must remain present. Nil has no base-map representation.",
          ["source/clone insert-delete isolation", "shared mutable payload remains shared", "drop source before clone", "nil versus allocated empty", "NaN-key entry multiplicity"]),
         ("Collect", "Consume a pair sequence into a fresh allocated map; the last equal-key occurrence wins.",
-         ["mutable hash-table-from-list/btree-from-list/index-map-from-list are last-wins", "persistent insert in a left fold is last-wins", "Data.Producer is a pure pull-state building block"],
+         ["mutable hash-table/from-list, btree/from-list and index-map/from-list are last-wins", "persistent insert in a left fold is last-wins", "Data.Producer is a pure pull-state building block"],
          "No sequence consumer. map-from-pairs and hash-map-from-pairs are first-wins and are not direct equivalents. Existing Producer steps cannot perform arbitrary Mut/IO effects.",
          ["empty input yields allocated empty", "duplicate pairs keep last value", "managed values survive input release", "sequence callback timing"]),
         ("Copy", "Overwrite/add every source binding in an existing destination; source values win equal keys.",
@@ -87,11 +87,11 @@ def operations() -> list[dict]:
          "No public sequence/bulk-insert into an existing mutable map. A constructor creates a different map. Need explicit producer effects, ownership and self-derived sequence mutation policy.",
          ["last duplicate wins", "empty sequence", "overwrite releases old value", "sequence reads/mutates destination", "early producer failure policy"]),
         ("Keys", "Repeated invocations enumerate current keys, stop on yield False, and do not promise order.",
-         ["map-keys", "hash-map-keys", "hash-table-keys", "btree-keys", "index-map-keys"],
+         ["map/keys", "hash-map/keys", "hash-table/keys", "btree/keys", "index-map/keys"],
          "All existing key views are eager lists. No map-specific lazy/reusable producer. Mutable capture-at-creation versus capture-at-invocation and live deletion behavior remain unresolved.",
          ["empty", "stop without reading later keys", "reuse after mutation", "order-insensitive membership including NaN multiplicity"]),
         ("Values", "Repeated invocations enumerate current values, preserve duplicates, and stop on yield False.",
-         ["map-values", "hash-map-values", "hash-table-values", "btree-values", "index-map-values"],
+         ["map/values", "hash-map/values", "hash-table/values", "btree/values", "index-map/values"],
          "All existing value views are eager lists. No early-stop mutable sequence. Do not deduplicate values or pair independently obtained key/value views from an unstable-order map.",
          ["duplicate values", "owner retained after source clear", "stop timing", "reuse after mutation", "NaN values and signed zeros"]),
     ]

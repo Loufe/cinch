@@ -203,7 +203,7 @@ fn unboxed_wrapper_selects_its_own_dictionary_and_checks_its_law() {
         assert!(main.laws.iter().any(|l| l.instance == instance && l.law == "involution"
             && l.status == "checked (2 samples)"), "{:?}", main.laws);
     }
-    expect_err("broken-wrapper-law.cinch", &unboxed_flip_src().replace("Flagged (not x)", "Flagged True"),
+    expect_err("broken-wrapper-law.cinch", &unboxed_flip_src().replace("Flagged (bool/not x)", "Flagged True"),
         "instance `Main.FlipFlag` breaks class law");
 }
 
@@ -230,6 +230,6 @@ fn unpacked_record_laws_use_the_record_instance() {
     assert_eq!(layout.repr, "unpack(bits)");
     assert!(main.laws.iter().any(|l| l.instance == "Main.ToggleSwitch"
         && l.law == "involution" && l.status == "checked (3 samples)"), "{:?}", main.laws);
-    let broken = source.replace("BitsOf (not a) b", "BitsOf True b");
+    let broken = source.replace("BitsOf (bool/not a) b", "BitsOf True b");
     expect_err("broken-unpack", &broken, "instance `Main.ToggleSwitch` breaks class law");
 }

@@ -72,6 +72,8 @@
 -- for the ladder and the toolkit a project ships beside these artifacts.
 
 
+import data/nat as nat
+import data/string as string
 import data/bool
 import data/bytes
 import text/fnv (fnv64a, fnv64a-update)
@@ -79,10 +81,10 @@ import data/int
 import cinch/document
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/string
-import text/parse (ParseOutcome, Parsed, Failed)
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import text/parse (Outcome, Parsed, Failed)
 import text/show (int-to-string, nat-to-string)
 import text/json (digest-hex)
 
@@ -125,16 +127,16 @@ iface-schema-contract = 12
 -- Whether this reader can recompute the identity of a document written at
 -- schema `n`.
 iface-schema-supported: Nat -> Bool
-iface-schema-supported n = nat-cmp n iface-schema-contract == 0 || nat-cmp n iface-schema-version == 0
+iface-schema-supported n = nat/cmp n iface-schema-contract == 0 || nat/cmp n iface-schema-version == 0
 
 -- ----------------------------------------------------------------- bytes
 
 -- Do the `k` bytes at `hi` and `ni` agree? Used by the needle search,
 -- which only asks about ranges inside both buffers.
-bytes-equal-at: (hi + k <= bytes-len hay, ni + k <= bytes-len needle) => (hay: Bytes) -> (hi: Nat) -> (needle: Bytes) -> (ni: Nat) -> (k: Nat) -> Bool
+bytes-equal-at: (hi + k <= len hay, ni + k <= len needle) => (hay: Bytes) -> (hi: Nat) -> (needle: Bytes) -> (ni: Nat) -> (k: Nat) -> Bool
 bytes-equal-at hay hi needle ni k =
   if k == 0 then True
-  else if nat-cmp (bytes-get hay hi) (bytes-get needle ni) == 0 then bytes-equal-at hay (hi + 1) needle (ni + 1) (k - 1)
+  else if nat/cmp (get hay hi) (get needle ni) == 0 then bytes-equal-at hay (hi + 1) needle (ni + 1) (k - 1)
   else False
 
 -- `hay` with the half-open range `[lo, hi)` replaced by `repl`: the prefix,
@@ -142,24 +144,24 @@ bytes-equal-at hay hi needle ni k =
 -- that is not inside `hay` (the callers never pass one) leaves it as is.
 bytes-splice: Bytes -> Nat -> Nat -> Bytes -> Bytes
 bytes-splice hay lo hi repl =
-  if lo <= hi && hi <= bytes-len hay then
-    let suffix = bytes-len hay - hi
-        out = bytes-new (suffix + lo + bytes-len repl)
+  if lo <= hi && hi <= len hay then
+    let suffix = len hay - hi
+        out = new (suffix + lo + len repl)
         u = copy-bytes-into out hay 0 0 lo
-        v = copy-bytes-into out repl lo 0 (bytes-len repl)
-        w = copy-bytes-into out hay (lo + bytes-len repl) hi suffix
+        v = copy-bytes-into out repl lo 0 (len repl)
+        w = copy-bytes-into out hay (lo + len repl) hi suffix
     in out
   else hay
 
 -- Is this byte one of the JSON insignificant whitespace bytes?
 is-space-byte: Nat -> Bool
 is-space-byte n =
-  nat-cmp n 32 == 0 || nat-cmp n 10 == 0 || nat-cmp n 9 == 0 || nat-cmp n 13 == 0
+  nat/cmp n 32 == 0 || nat/cmp n 10 == 0 || nat/cmp n 9 == 0 || nat/cmp n 13 == 0
 
 skip-spaces: Bytes -> Nat -> Nat
 skip-spaces b i =
-  if i < bytes-len b then
-    if is-space-byte (bytes-get b i) then skip-spaces b (i + 1)
+  if i < len b then
+    if is-space-byte (get b i) then skip-spaces b (i + 1)
     else i
   else i
 
@@ -172,9 +174,9 @@ skip-spaces b i =
 -- `bytes-splice` refuses as a range outside the buffer.
 string-stop: Bytes -> Nat -> Nat
 string-stop b i =
-  if i < bytes-len b then
-    if nat-cmp (bytes-get b i) 92 == 0 then string-stop b (i + 2)
-    else if nat-cmp (bytes-get b i) 34 == 0 then i
+  if i < len b then
+    if nat/cmp (get b i) 92 == 0 then string-stop b (i + 2)
+    else if nat/cmp (get b i) 34 == 0 then i
     else string-stop b (i + 1)
   else i
 
@@ -187,11 +189,11 @@ array-stop b open = brackets-scan b (open + 1) 1 0
 -- The scan runs inside `depth` open brackets, at least one (the
 -- array's own): the close at depth one ends it, so a deeper close has
 -- a level to drop.
-#[decreases(bytes-len b - i)]
+#[decreases(len b - i)]
 brackets-scan: (1 <= depth) => Bytes -> Nat -> (depth: Nat) -> Nat -> Nat
 brackets-scan b i depth in-str =
-  if i < bytes-len b then
-    let byte = bytes-get b i in
+  if i < len b then
+    let byte = get b i in
     if in-str == 1 && byte == 92 then brackets-scan b (i + 2) depth 1
     else if byte == 34 then brackets-scan b (i + 1) depth (if in-str == 1 then 0 else 1)
     else if in-str == 1 then brackets-scan b (i + 1) depth 1
@@ -206,18 +208,18 @@ brackets-scan b i depth in-str =
 -- goes through `JsonValue::write_canonical`). It is a substring search and
 -- not a line search because the canonical form has no lines.
 key-needle: String -> String
-key-needle k = string-concat "\"" (string-concat k "\":")
+key-needle k = string/concat "\"" (string/concat k "\":")
 
 key-at: Bytes -> Bytes -> Nat -> Bool
-key-at hay needle at = at + bytes-len needle <= bytes-len hay
-  && bytes-equal-at hay at needle 0 (bytes-len needle)
+key-at hay needle at = at + len needle <= len hay
+  && bytes-equal-at hay at needle 0 (len needle)
 
 -- The compiler field precedes the exports. Only compare a needle at an
 -- outer string, skipping nested contracts and escaped quotes in values.
-#[decreases(bytes-len hay - i)]
+#[decreases(len hay - i)]
 forward-key: Bytes -> Bytes -> Nat -> Nat -> Option Nat
-forward-key hay needle i depth = if i < bytes-len hay then
-  let byte = bytes-get hay i in
+forward-key hay needle i depth = if i < len hay then
+  let byte = get hay i in
   if byte == 34 then if depth == 1 && key-at hay needle i then Some i
     else
       let next = string-stop hay (i + 1) + 1 in
@@ -230,23 +232,23 @@ forward-key hay needle i depth = if i < bytes-len hay then
 -- A quote is escaped exactly when an odd run of backslashes precedes it.
 #[decreases(i)]
 quote-escaped: Bytes -> Nat -> Bool -> Bool
-quote-escaped hay i odd = if i > 0 && i <= bytes-len hay then
-  if bytes-get hay (i - 1) == 92 then quote-escaped hay (i - 1) (not odd) else odd
+quote-escaped hay i odd = if i > 0 && i <= len hay then
+  if get hay (i - 1) == 92 then quote-escaped hay (i - 1) (not odd) else odd
   else odd
 
 #[decreases(end)]
 string-open: Bytes -> Nat -> Nat
-string-open hay end = if end > 0 && end <= bytes-len hay then
+string-open hay end = if end > 0 && end <= len hay then
   let i = end - 1 in
-  if bytes-get hay i == 34 && not (quote-escaped hay i False) then i else string-open hay i
+  if get hay i == 34 && not (quote-escaped hay i False) then i else string-open hay i
   else 0
 
 -- source_hash and units follow the exports in canonical files. Start at
 -- the end so a small suffix does not require scanning the export table.
 #[decreases(end)]
 backward-key: Bytes -> Bytes -> Nat -> Nat -> Option Nat
-backward-key hay needle end depth = if end > 0 && end <= bytes-len hay then
-  let i = end - 1 in let byte = bytes-get hay i in
+backward-key hay needle end depth = if end > 0 && end <= len hay then
+  let i = end - 1 in let byte = get hay i in
   if byte == 34 then let open = string-open hay i in
     if depth == 1 && key-at hay needle open then Some open
     else if open < end then backward-key hay needle open depth else None
@@ -257,13 +259,13 @@ backward-key hay needle end depth = if end > 0 && end <= bytes-len hay then
 
 value-start: Bytes -> String -> Option Nat
 value-start hay key =
-  let needle = string-to-bytes (key-needle key) in
+  let needle = to-bytes (key-needle key) in
   let position = if key == "compiler" then forward-key hay needle 0 0
-        else backward-key hay needle (bytes-len hay) 0 in
+        else backward-key hay needle (len hay) 0 in
   case position of
     None -> None
-    Some p -> let at = skip-spaces hay (p + bytes-len needle) in
-      if at < bytes-len hay then Some at else None
+    Some p -> let at = skip-spaces hay (p + len needle) in
+      if at < len hay then Some at else None
 
 -- `hay` with the string value of top-level key `key` blanked: the bytes
 -- between the value's quotes are removed, so `"source_hash":"123"` becomes
@@ -272,9 +274,9 @@ blank-field-string: Bytes -> String -> Bytes
 blank-field-string hay key = case value-start hay key of
   None -> hay
   Some open ->
-    if open < bytes-len hay && nat-cmp (bytes-get hay open) 34 == 0 then
+    if open < len hay && nat/cmp (get hay open) 34 == 0 then
       let close = string-stop hay (open + 1) in
-      if close == open + 1 then hay else bytes-splice hay (open + 1) close (bytes-new 0)
+      if close == open + 1 then hay else bytes-splice hay (open + 1) close (new 0)
     else hay
 
 -- `hay` with the value of top-level key `key` replaced by `[]`, whatever its
@@ -284,10 +286,10 @@ empty-array-field: Bytes -> String -> Bytes
 empty-array-field hay key = case value-start hay key of
   None -> hay
   Some open ->
-    if open < bytes-len hay && nat-cmp (bytes-get hay open) 91 == 0 then
+    if open < len hay && nat/cmp (get hay open) 91 == 0 then
       let close = array-stop hay open in
-      if nat-cmp close (bytes-len hay) < 0 then
-        if close == open + 1 then hay else bytes-splice hay open (close + 1) (string-to-bytes "[]")
+      if nat/cmp close (len hay) < 0 then
+        if close == open + 1 then hay else bytes-splice hay open (close + 1) (to-bytes "[]")
       else hay
     else hay
 
@@ -295,7 +297,7 @@ empty-array-field hay key = case value-start hay key of
 
 -- Interface hashes use the full unsigned decimal representation.
 u64-decimal: U64 -> String
-u64-decimal h = string-from-u64 h
+u64-decimal h = from-u64 h
 
 -- The FNV-1a 64 spelling the interface's `source_hash` must carry for these
 -- source bytes (`interface::content_hash`).
@@ -304,11 +306,11 @@ fnv-source-hash src = u64-decimal (hash-source-blocks src 0 0xCBF29CE484222325)
 
 -- Object files and source slabs can be tens of MiB. Load eight bytes at
 -- once, in wire order, keeping the FNV dependency chain in registers.
-#[decreases(bytes-len src - i)]
+#[decreases(len src - i)]
 hash-source-blocks: Bytes -> Nat -> U64 -> U64
 hash-source-blocks src i h =
-  if i + 8 <= bytes-len src then
-    let word = bytes-load-le64 src i
+  if i + 8 <= len src then
+    let word = load-le64 src i
         a = fnv-byte h (bit-and-u64 word 255)
         b = fnv-byte a (bit-and-u64 (wrapping-shr-u64 word 8) 255)
         c = fnv-byte b (bit-and-u64 (wrapping-shr-u64 word 16) 255)
@@ -317,7 +319,7 @@ hash-source-blocks src i h =
         f = fnv-byte e (bit-and-u64 (wrapping-shr-u64 word 40) 255)
         g = fnv-byte f (bit-and-u64 (wrapping-shr-u64 word 48) 255)
     in hash-source-blocks src (i + 8) (fnv-byte g (wrapping-shr-u64 word 56))
-  else if i < bytes-len src then hash-source-blocks src (i + 1) (fnv-byte h (u8-to-u64 (bytes-get-u8 src i)))
+  else if i < len src then hash-source-blocks src (i + 1) (fnv-byte h (u8-to-u64 (get-u8 src i)))
   else h
 
 -- Hash the same byte stream as ordered-json-bytes without assembling the
@@ -334,7 +336,7 @@ fnv-json-value hash value = case value of
   JBool yes -> if yes
     then fnv-byte (fnv-byte (fnv-byte (fnv-byte hash 116) 114) 117) 101
     else fnv-byte (fnv-byte (fnv-byte (fnv-byte (fnv-byte hash 102) 97) 108) 115) 101
-  JNum number -> fnv64a-update hash (string-to-bytes (int-to-string number))
+  JNum number -> fnv64a-update hash (to-bytes (int-to-string number))
   JFloat number -> fnv64a-update hash (ordered-json-bytes value)
   JStr text -> fnv-json-string hash text
   JArr first rest -> fnv-json-array (fnv-json-value (fnv-byte hash 91) first) rest
@@ -363,21 +365,21 @@ fnv-json-fields hash object = case object of
 
 fnv-json-string: U64 -> String -> U64
 fnv-json-string hash text =
-  let raw = string-to-bytes text
+  let raw = to-bytes text
       unescaped = hold-json-scan raw (json-string-unescaped (bytes-data raw) raw 0)
   in if unescaped then fnv-byte (fnv64a-update (fnv-byte hash 34) raw) 34
   else fnv64a-update hash (ordered-json-bytes (JStr text))
 
 hold-json-scan: Bytes -> Bool -> Bool
-hold-json-scan raw result = case bytes-len raw of _ -> result
+hold-json-scan raw result = case len raw of _ -> result
 
 json-string-unescaped: I64 -> (raw: Bytes) -> (at: Nat) -> Bool
 json-string-unescaped address raw at =
-  let length = bytes-len raw in
+  let length = len raw in
   if at + 8 <= length then
-    json-word-unescaped address (nat-to-i64 at) && json-string-unescaped address raw (at + 8)
-  else if at < bytes-len raw then
-    let byte = bytes-get raw at in
+    json-word-unescaped address (nat/to-i64 at) && json-string-unescaped address raw (at + 8)
+  else if at < len raw then
+    let byte = get raw at in
     byte >= 32 && byte /= 34 && byte /= 92 && json-string-unescaped address raw (at + 1)
   else True
 
@@ -441,7 +443,7 @@ string-field key doc = case json-field key doc of
 nat-field: String -> Json -> Option Nat
 nat-field key doc = case json-field key doc of
   Some v -> case v of
-    JNum n -> if n < 0 then None else Some (nat-from-int n)
+    JNum n -> if n < 0 then None else Some (from-int n)
     other -> None
   None -> None
 
@@ -455,7 +457,7 @@ field-strings-of key items = map (\item -> item-field-string key item) items
 item-field-string: String -> Json -> String
 item-field-string key item = case string-field key item of
   Some s -> s
-  None -> empty-string
+  None -> empty
 
 -- --------------------------------------------------------- the questions
 
@@ -494,14 +496,14 @@ iface-value-schemes doc = case json-field "exports" doc of
 item-field-number: String -> Json -> String
 item-field-number key item = case nat-field key item of
   Some n -> nat-to-string n
-  None -> empty-string
+  None -> empty
 
 fixity-row: Json -> String
 fixity-row item =
-  string-concat (item-field-string "op" item)
-    (string-concat " "
-      (string-concat (item-field-string "assoc" item)
-        (string-concat " " (item-field-number "prec" item))))
+  string/concat (item-field-string "op" item)
+    (string/concat " "
+      (string/concat (item-field-string "assoc" item)
+        (string/concat " " (item-field-number "prec" item))))
 
 
 -- The recorded fixity rows, or `None` when the interface carries no
@@ -550,8 +552,8 @@ iface-contract: Bytes -> Json -> Option Bytes
 iface-contract src doc = case iface-schema doc of
   None -> None
   Some n ->
-    if nat-cmp n iface-schema-version == 0 then legacy-contract src doc
-    else if nat-cmp n iface-schema-contract == 0 then schema12-contract doc
+    if nat/cmp n iface-schema-version == 0 then legacy-contract src doc
+    else if nat/cmp n iface-schema-contract == 0 then schema12-contract doc
     else None
 
 -- The three root fields both rules blank, as a presence check and the
@@ -589,8 +591,8 @@ contract-document: Json -> Json
 contract-document doc = case iface-schema doc of
   None -> doc
   Some n ->
-    if nat-cmp n iface-schema-contract == 0 then project-contract doc
-    else if nat-cmp n iface-schema-version == 0 then legacy-projection doc
+    if nat/cmp n iface-schema-contract == 0 then project-contract doc
+    else if nat/cmp n iface-schema-version == 0 then legacy-projection doc
     else doc
 
 -- Schema 10's projection structurally: blank the two strings, clear `units`.
@@ -836,8 +838,8 @@ iface-hash src doc = case iface-contract src doc of
 iface-implementation-hash: Json -> Option String
 iface-implementation-hash doc = case iface-schema doc of
   Some n ->
-    if nat-cmp n iface-schema-contract == 0 then
-      Some (fnv-source-hash (string-to-bytes (implementation-text (field-of "exports" doc))))
+    if nat/cmp n iface-schema-contract == 0 then
+      Some (fnv-source-hash (to-bytes (implementation-text (field-of "exports" doc))))
     else None
   None -> None
 
@@ -845,7 +847,7 @@ iface-implementation-hash doc = case iface-schema doc of
 -- body half, then each implementation table as its key name followed by its
 -- canonical bytes, in the seed's order.
 implementation-text: Json -> String
-implementation-text exports = string-concat-all
+implementation-text exports = concat-all
   [ canonical-json (body-table (field-of "native_module" exports))
   , implementation-tail "typed_templates" exports
   , implementation-tail "prim_evidence" exports ]
@@ -854,8 +856,8 @@ implementation-text exports = string-concat-all
 -- seed appends exactly the key name and the canonical table, in that order.
 implementation-tail: String -> Json -> String
 implementation-tail key doc = case json-field key doc of
-  Some value -> string-concat key (canonical-json value)
-  None -> empty-string
+  Some value -> string/concat key (canonical-json value)
+  None -> empty
 
 -- A root or nested object entry, or `JNull` when absent. `json-field`
 -- answers `Option`; the projection callers here want the value itself.
@@ -875,11 +877,11 @@ all-elem xs ys = all (\x -> elem x ys) xs
 -- artifact sorted them.
 list-permutation: List String -> List String -> Bool
 list-permutation xs ys =
-  if nat-cmp (list-length xs) (list-length ys) == 0 then all-elem xs ys && all-elem ys xs
+  if nat/cmp (length-nat xs) (length-nat ys) == 0 then all-elem xs ys && all-elem ys xs
   else False
 
 all-non-empty: List String -> Bool
-all-non-empty xs = all (\x -> x /= empty-string) xs
+all-non-empty xs = all (\x -> x /= empty) xs
 
 -- ----------------------------------------------------- the answers as data
 
@@ -936,7 +938,7 @@ iface-fixity-rows-match doc expected = case iface-fixity-rows doc of
 -- ------------------------------------------------------------- the report
 
 line-of: String -> String -> String
-line-of key value = string-concat key (string-concat " " (string-concat value "\n"))
+line-of key value = string/concat key (string/concat " " (string/concat value "\n"))
 
 -- The rows of one table as a list of lines. A list and not a nested
 -- concatenation: a right-nested `string-concat` over a table is quadratic in
@@ -947,7 +949,7 @@ prefixed-lines: String -> List String -> List String
 prefixed-lines prefix xs = map (\x -> line-of prefix x) xs
 
 value-lines: List String -> List String -> List String
-value-lines names schemes = zip-with (\n s -> line-of "value" (string-concat n (string-concat " :: " s))) names schemes
+value-lines names schemes = zip-with (\n s -> line-of "value" (string/concat n (string/concat " :: " s))) names schemes
 
 option-text: Option String -> String
 option-text o = case o of
@@ -961,7 +963,7 @@ option-number o = case o of
 
 list-length-text: Option (List String) -> String
 list-length-text o = case o of
-  Some xs -> nat-to-string (list-length xs)
+  Some xs -> nat-to-string (length-nat xs)
   None -> "-"
 
 -- The whole reading as text: one `key value` line per fact, the value list
@@ -972,10 +974,10 @@ list-length-text o = case o of
 iface-report: Bytes -> Bytes -> Bytes -> String
 iface-report src source copy = case iface-parse src of
   None -> "iface-report: the artifact does not parse\n"
-  Some doc -> string-concat (facts-report src source copy doc) (contract-report src doc)
+  Some doc -> string/concat (facts-report src source copy doc) (contract-report src doc)
 
 facts-report: Bytes -> Bytes -> Bytes -> Json -> String
-facts-report src source copy doc = string-concat-all (report-lines src source copy doc)
+facts-report src source copy doc = concat-all (report-lines src source copy doc)
 
 -- Every fact as one line (the `import`, `value` and `fixity` rows are
 -- already newline-terminated by their own renderers), so the report is one
@@ -1002,20 +1004,20 @@ fact-imports-line: Json -> String
 fact-imports-line doc = line-of "imports" (list-length-text (iface-import-names doc))
 
 fact-imports: Json -> String
-fact-imports doc = string-concat-all (prefixed-lines "import" (option-list (iface-import-names doc)))
+fact-imports doc = concat-all (prefixed-lines "import" (option-list (iface-import-names doc)))
 
 fact-values-line: Json -> String
 fact-values-line doc = line-of "values" (list-length-text (iface-value-names doc))
 
 fact-values: Json -> String
 fact-values doc =
-  string-concat-all (value-lines (option-list (iface-value-names doc)) (option-list (iface-value-schemes doc)))
+  concat-all (value-lines (option-list (iface-value-names doc)) (option-list (iface-value-schemes doc)))
 
 fact-fixities-line: Json -> String
 fact-fixities-line doc = line-of "fixities" (list-length-text (iface-fixity-rows doc))
 
 fact-fixities: Json -> String
-fact-fixities doc = string-concat-all (prefixed-lines "fixity" (option-list (iface-fixity-rows doc)))
+fact-fixities doc = concat-all (prefixed-lines "fixity" (option-list (iface-fixity-rows doc)))
 
 fact-iface-hash: Bytes -> Json -> String
 fact-iface-hash src doc = line-of "iface-hash" (option-text (iface-hash src doc))
@@ -1034,6 +1036,6 @@ yes-no b = if b then "yes" else "no"
 contract-report: Bytes -> Json -> String
 contract-report src doc = case iface-contract src doc of
   None -> "--- contract ---\nthe artifact does not record the identity fields\n--- end ---\n"
-  Some c -> case string-from-bytes c of
-    Some t -> string-concat "--- contract ---\n" (string-concat t "--- end ---\n")
+  Some c -> case from-bytes c of
+    Some t -> string/concat "--- contract ---\n" (string/concat t "--- end ---\n")
     None -> "--- contract ---\nthe contract is not text\n--- end ---\n"

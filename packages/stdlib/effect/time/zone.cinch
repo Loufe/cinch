@@ -43,29 +43,34 @@
 --     them (`posixrules`, `right/...` parse or not on their merits;
 --     `../x` and `/x` are refused unread).
 
+import effect/fs as fs
+import data/time/zone/tzif as tzif
+import data/path as path
 import algebra/arithmetic
 import data/bytes
 import data/machine
 import data/nat
-import data/option
-import data/path
-import data/result
-import data/string
-import effect/fs
+import data/option hiding (from-list)
+import data/path (Path, from-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import effect/fs (
+  NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError, IsFile,
+  IsDirectory, IsOther, file-meta-kind, read, metadata)
 import relation/eq
 import relation/ord
-import data/time/timestamp
-import data/time/zone
-import data/time/zone/tzif
-import data/time/zoned
+import data/time/timestamp as timestamp
+import data/time/zone (Zone, utc)
+import data/time/zone/tzif (parse)
+import data/time/zoned (Zoned, from-timestamp)
 import effect/time (now)
 
 export TzDb, tzdb-system, tzdb-at, tzdb-directory
-export TzLookupError, TzInvalidName, TzNotFound, TzUnreadable, TzMalformed
+export TzLookupError, InvalidName, NotFound, Unreadable, Malformed
 export tzdb-valid-name, tzdb-lookup
-export SystemZoneSource, SystemFromEtcTimezone, SystemFromEtcLocaltime, SystemFallbackUtc
-export SystemZone, system-zone-time-zone, system-zone-source
-export system-time-zone, system-time-zone-source
+export SystemZoneSource, FromEtcTimezone, FromEtcLocaltime, FallbackUtc
+export SystemZone, system-zone-time, system-zone-source
+export system-time, system-time-zone-source
 export zoned-now, zoned-now-system
 
 
@@ -77,29 +82,29 @@ data TzDb
 data TzLookupError
   -- The name is not a zone name (the header's grammar); no file was
   -- touched.
-  | TzInvalidName: TzLookupError
+  | InvalidName: TzLookupError
   -- The database has no file of that name (or it is a directory).
-  | TzNotFound: TzLookupError
+  | NotFound: TzLookupError
   -- The file exists and could not be read.
-  | TzUnreadable: FsError -> TzLookupError
+  | Unreadable: fs/Error -> TzLookupError
   -- The file is not a usable TZif file.
-  | TzMalformed: TzifError -> TzLookupError
+  | Malformed: tzif/Error -> TzLookupError
 
 -- Where `system-time-zone` found its answer.
 data SystemZoneSource
   -- /etc/timezone named a zone the system database has.
-  | SystemFromEtcTimezone: SystemZoneSource
+  | FromEtcTimezone: SystemZoneSource
   -- The contents of /etc/localtime (named "Etc/Unknown").
-  | SystemFromEtcLocaltime: SystemZoneSource
+  | FromEtcLocaltime: SystemZoneSource
   -- Neither worked: UTC.
-  | SystemFallbackUtc: SystemZoneSource
+  | FallbackUtc: SystemZoneSource
 
 -- The system zone and where it came from.
 data SystemZone
-  | MkSystemZone: TimeZone -> SystemZoneSource -> SystemZone
+  | MkSystemZone: Zone -> SystemZoneSource -> SystemZone
 
-system-zone-time-zone: SystemZone -> TimeZone
-system-zone-time-zone s = case s of
+system-zone-time: SystemZone -> Zone
+system-zone-time s = case s of
   MkSystemZone z _ -> z
 
 system-zone-source: SystemZone -> SystemZoneSource
@@ -129,7 +134,7 @@ tzdb-directory db = case db of
 -- -----------------------------------------------------------------
 
 byte-at: Bytes -> Nat -> I64
-byte-at b i = if i < bytes-len b then nat-to-i64 (bytes-get b i) else -1
+byte-at b i = if i < len b then to-i64 (get b i) else -1
 
 -- A letter, a digit, `.`, `_`, `+` or `-`.
 is-name-byte: I64 -> Bool
@@ -159,13 +164,13 @@ component-ok comp-len all-dots =
 
 valid-name-bytes: Bytes -> Bool
 valid-name-bytes b =
-  if bytes-len b == 0 then False
-  else if bytes-len b > 255 then False
+  if len b == 0 then False
+  else if len b > 255 then False
   else valid-from b 0 0 True
 
 -- Whether a string is a zone name (the header's grammar). Pure.
 tzdb-valid-name: String -> Bool
-tzdb-valid-name name = valid-name-bytes (string-to-bytes name)
+tzdb-valid-name name = valid-name-bytes (to-bytes name)
 
 -- -----------------------------------------------------------------
 -- Lookup.
@@ -177,35 +182,35 @@ tzdb-valid-name name = valid-name-bytes (string-to-bytes name)
 -- `fs-read` is never pointed at a directory (it sizes its buffer
 -- from `lseek`, which on a directory can answer an enormous
 -- length and exhaust the heap).
-tzdb-lookup: TzDb -> String -> [IO] Result TzLookupError TimeZone
+tzdb-lookup: TzDb -> String -> [IO] Result TzLookupError Zone
 tzdb-lookup db name =
   if tzdb-valid-name name then
-    case read-regular (path-join (path-from-string (tzdb-directory db)) (path-from-string name)) of
+    case read-regular (path/join (from-string (tzdb-directory db)) (from-string name)) of
       Err e -> Err (lookup-error e)
-      Ok content -> case parse-tzif name content of
-        Err e -> Err (TzMalformed e)
+      Ok content -> case parse name content of
+        Err e -> Err (Malformed e)
         Ok z -> Ok z
-  else Err TzInvalidName
+  else Err InvalidName
 
 -- The bytes of a regular file; anything else at the path (a
 -- directory, a device) is `NotFound`.
-read-regular: Path -> [IO] Result FsError Bytes
-read-regular path = case fs-metadata path of
+read-regular: Path -> [IO] Result fs/Error Bytes
+read-regular path = case metadata path of
   Err e -> Err e
   Ok file-meta -> case file-meta-kind file-meta of
-    FileIsDirectory -> Err NotFound
-    FileIsOther -> Err NotFound
-    FileIsFile -> fs-read path
+    IsDirectory -> Err fs/NotFound
+    IsOther -> Err fs/NotFound
+    IsFile -> read path
 
-lookup-error: FsError -> TzLookupError
+lookup-error: fs/Error -> TzLookupError
 lookup-error e = case e of
-  NotFound -> TzNotFound
-  IsADirectory -> TzNotFound
-  NotADirectory -> TzNotFound
-  PermissionDenied -> TzUnreadable e
-  AlreadyExists -> TzUnreadable e
-  InvalidName -> TzUnreadable e
-  IoError -> TzUnreadable e
+  fs/NotFound -> NotFound
+  IsADirectory -> NotFound
+  NotADirectory -> NotFound
+  PermissionDenied -> Unreadable e
+  AlreadyExists -> Unreadable e
+  fs/InvalidName -> Unreadable e
+  IoError -> Unreadable e
 
 -- -----------------------------------------------------------------
 -- The system zone.
@@ -221,15 +226,15 @@ word-end b i = if gt-i64 (byte-at b i) 32 then word-end b (i + 1) else i
 first-word: Bytes -> Option String
 first-word b =
   let n = word-end b 0 in
-  if n <= bytes-len b then
-    let out = bytes-new n in
-    let u = bytes-copy-range out b 0 0 n in
-    string-from-bytes out
+  if n <= len b then
+    let out = new n in
+    let u = copy-range out b 0 0 n in
+    from-bytes out
   else None
 
 -- The zone /etc/timezone names, if it names one the database has.
-from-etc-timezone: [IO] Option TimeZone
-from-etc-timezone = case read-regular (path-from-string "/etc/timezone") of
+from-etc-timezone: [IO] Option Zone
+from-etc-timezone = case read-regular (from-string "/etc/timezone") of
   Err _ -> None
   Ok content -> case first-word content of
     None -> None
@@ -238,10 +243,10 @@ from-etc-timezone = case read-regular (path-from-string "/etc/timezone") of
       Ok z -> Some z
 
 -- The zone /etc/localtime holds, under the name "Etc/Unknown".
-from-etc-localtime: [IO] Option TimeZone
-from-etc-localtime = case read-regular (path-from-string "/etc/localtime") of
+from-etc-localtime: [IO] Option Zone
+from-etc-localtime = case read-regular (from-string "/etc/localtime") of
   Err _ -> None
-  Ok content -> case parse-tzif "Etc/Unknown" content of
+  Ok content -> case parse "Etc/Unknown" content of
     Err _ -> None
     Ok z -> Some z
 
@@ -251,23 +256,23 @@ from-etc-localtime = case read-regular (path-from-string "/etc/localtime") of
 -- REFUSALS.)
 system-time-zone-source: [IO] SystemZone
 system-time-zone-source = case from-etc-timezone of
-  Some z -> MkSystemZone z SystemFromEtcTimezone
+  Some z -> MkSystemZone z FromEtcTimezone
   None -> case from-etc-localtime of
-    Some z -> MkSystemZone z SystemFromEtcLocaltime
-    None -> MkSystemZone zone-utc SystemFallbackUtc
+    Some z -> MkSystemZone z FromEtcLocaltime
+    None -> MkSystemZone utc FallbackUtc
 
 -- The system's zone.
-system-time-zone: [IO] TimeZone
-system-time-zone = system-zone-time-zone (system-time-zone-source)
+system-time: [IO] Zone
+system-time = system-zone-time (system-time-zone-source)
 
 -- -----------------------------------------------------------------
 -- Now.
 -- -----------------------------------------------------------------
 
 -- The current instant read in a zone.
-zoned-now: TimeZone -> [IO] Zoned
-zoned-now z = zoned-from-timestamp z (now)
+zoned-now: Zone -> [IO] Zoned
+zoned-now z = from-timestamp z (now)
 
 -- The current instant read in the system's zone.
 zoned-now-system: [IO] Zoned
-zoned-now-system = zoned-from-timestamp (system-time-zone) (now)
+zoned-now-system = from-timestamp (system-time) (now)

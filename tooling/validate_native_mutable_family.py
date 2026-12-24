@@ -38,7 +38,7 @@ def preserved_cases(path: Path) -> list[dict]:
         expression = expression.lstrip()
         prefix = ""
         if expression.startswith("string-concat "):
-            match = re.match(r"string-concat ([a-z-]+)\s+", expression)
+            match = re.match(r"string/concat ([a-z-]+)\s+", expression)
             if not match or match[1] not in prefixes:
                 raise ValueError("unsupported preserved source expression")
             prefix = prefixes[match[1]]

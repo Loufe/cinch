@@ -56,7 +56,7 @@ Local recursive helpers use `letrec`, where each binding carries a signature and
 
 `foldr` captures the recursion pattern once: supply the empty-list value and the step function. `total-fold xs = foldr (\x acc -> x + acc) 0 xs` computes the same sum as `total`.
 
-`data/list` (re-exported by `prelude`) provides list-specific `foldr` and `map`, while `category/foldable` and `category/functor` provide generic versions across containers:
+The `prelude` versions work on any container: `map` comes from `category/functor`, and `foldr`, `foldl`, `any`, `all`, `elem`, `not-elem`, `find`, `length`, and `is-empty` come from `category/foldable`. `data/list` keeps list-only versions, such as `list/map`. `category/foldable` has more:
 
 | Name | Signature | Result |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ Local recursive helpers use `letrec`, where each binding carries a signature and
 
 Partial operations return `Option` rather than crashing on an empty container. `data/list` also provides `sum-list: Add a => a -> List a -> a`, so `sum-list 0 xs` sums a list with an explicit zero seed and only an `Add` constraint.
 
-If you call a generic `category/foldable` combinator directly on an inline list literal, bind the literal to a typed name first (`xs: List Nat; xs = [3, 4, 5]`) so the literal's type is settled before resolution.
+An inline literal works too: in `elem name ["add", "sub"]` nothing else names a container, so the literal is a `List`.
 
 # Choose what happens next
 
@@ -88,9 +88,6 @@ build a tree first.
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/nat
-import data/int
-
 with-fee: forall r. Nat -> (Nat -> r) -> r
 with-fee price done = done (price + 3)
 
@@ -141,21 +138,24 @@ When underflow is a valid runtime outcome rather than a bug, use `checked-sub li
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/map as map
+
 prices: Map Nat Nat
 prices = {1 => 7, 2 => 12}
 
 main: Int
-main = case map-lookup 2 prices of
+main = case map/lookup 2 prices of
   None -> 1
   Some price -> if price == 12 then 0 else 2
 ```
 
-Unlike a record's fixed fields, `{1 => 7, 2 => 12}` builds an ordered `Map` whose keys are values checked through `FromMap`. See [data/map](../library/data/map.md) for operations such as `map-insert` (adding or updating a key) and `map-to-list` (converting entries to sorted pairs).
+Unlike a record's fixed fields, `{1 => 7, 2 => 12}` builds an ordered `Map` whose keys are values checked through `FromMap`. See [data/map](../library/data/map.md) for operations such as `map-insert` (adding or updating a key) and `map/to-list` (converting entries to sorted pairs).
 
 # The complete program
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/list as list
 import category/foldable
 
 total: List Nat -> Nat
@@ -195,11 +195,11 @@ main =
     && total-acc sample == 12
     && total-fold sample == 12
     && total-generic sample == 12
-    && sum-list 0 (doubled [1, 2]) == 6
-    && sum-list 0 (case partition (\x -> 3 < x) sample of
+    && list/sum 0 (doubled [1, 2]) == 6
+    && list/sum 0 (case partition (\x -> 3 < x) sample of
       (yes, _) -> yes) == 9
-    && sum-list 0 (sort [3, 1, 2]) == 6
-    && list-length sample == 3
+    && list/sum 0 (sort [3, 1, 2]) == 6
+    && list/length sample == 3
     then case top sample of
       None -> 1
       Some largest -> case margin largest 0 of
@@ -250,7 +250,7 @@ all-over bound xs = case xs of
   Cons y rest -> if bound < y then all-over bound rest else False
 ```
 
-In the standard library, `list-length` computes `count` and `all (\y -> bound < y) xs` computes `all-over`.
+In the standard library, `list/length` computes `count` and `all (\y -> bound < y) xs` computes `all-over`.
 
 </details>
 

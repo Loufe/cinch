@@ -449,75 +449,75 @@ fn source_absent_mvar_operations_keep_complete_effects() {
     std::fs::remove_file(source.join("Producer.cinch")).unwrap();
     assert!(!directory.join("MVarOwner.cinch").exists());
     for (name, domain, result, effects, application) in [
-        ("mvar-new", "I64", "Cells.MVar I64", "MVar", "value"),
-        ("mvar-new-empty", "Unit", "Cells.MVar I64", "MVar", "value"),
+        ("new", "I64", "Cells.MVar I64", "MVar", "value"),
+        ("new-empty", "Unit", "Cells.MVar I64", "MVar", "value"),
         (
-            "mvar-take",
+            "take",
             "Cells.MVar I64",
             "I64",
             "MVar, Diverge",
             "value",
         ),
         (
-            "mvar-put",
+            "put",
             "Cells.MVar I64",
             "Unit",
             "MVar, Diverge",
             "value 7",
         ),
         (
-            "mvar-read",
+            "read",
             "Cells.MVar I64",
             "I64",
             "MVar, Diverge",
             "value",
         ),
         (
-            "mvar-swap",
+            "swap",
             "Cells.MVar I64",
             "I64",
             "MVar, Diverge",
             "value 7",
         ),
         (
-            "mvar-try-take",
+            "try-take",
             "Cells.MVar I64",
             "Option I64",
             "MVar",
             "value",
         ),
-        ("mvar-try-put", "Cells.MVar I64", "Bool", "MVar", "value 7"),
+        ("try-put", "Cells.MVar I64", "Bool", "MVar", "value 7"),
         (
-            "mvar-try-read",
+            "try-read",
             "Cells.MVar I64",
             "Option I64",
             "MVar",
             "value",
         ),
-        ("mvar-is-empty", "Cells.MVar I64", "Bool", "MVar", "value"),
+        ("is-empty", "Cells.MVar I64", "Bool", "MVar", "value"),
         (
-            "mvar-take-or-cancel",
+            "take-or-cancel",
             "Cells.MVar I64",
             "Option I64",
             "MVar, Cancel r, Diverge",
             "value",
         ),
         (
-            "mvar-put-or-cancel",
+            "put-or-cancel",
             "Cells.MVar I64",
             "Bool",
             "MVar, Cancel r, Diverge",
             "value 7",
         ),
         (
-            "mvar-read-or-cancel",
+            "read-or-cancel",
             "Cells.MVar I64",
             "Option I64",
             "MVar, Cancel r, Diverge",
             "value",
         ),
         (
-            "mvar-swap-or-cancel",
+            "swap-or-cancel",
             "Cells.MVar I64",
             "Option I64",
             "MVar, Cancel r, Diverge",
@@ -587,7 +587,7 @@ fn source_absent_mvar_intrinsics_reject_contradictory_authority() {
                     .exports
                     .foreign
                     .iter_mut()
-                    .find(|row| row.symbol == "cell-new")
+                    .find(|row| row.symbol == "new")
                     .unwrap()
                     .effects = "IO".into()
             }
@@ -596,7 +596,7 @@ fn source_absent_mvar_intrinsics_reject_contradictory_authority() {
                     .exports
                     .foreign
                     .iter_mut()
-                    .find(|row| row.symbol == "cell-new")
+                    .find(|row| row.symbol == "new")
                     .unwrap()
                     .abi = "not-ccall".into()
             }
@@ -605,7 +605,7 @@ fn source_absent_mvar_intrinsics_reject_contradictory_authority() {
                     .exports
                     .foreign
                     .iter_mut()
-                    .find(|row| row.symbol == "cell-new")
+                    .find(|row| row.symbol == "new")
                     .unwrap()
                     .kind = "import".into()
             }
@@ -614,7 +614,7 @@ fn source_absent_mvar_intrinsics_reject_contradictory_authority() {
                     .exports
                     .foreign
                     .iter_mut()
-                    .find(|row| row.symbol == "cell-new")
+                    .find(|row| row.symbol == "new")
                     .unwrap()
                     .external = "cinch.runtime.mvarRead".into()
             }
@@ -623,7 +623,7 @@ fn source_absent_mvar_intrinsics_reject_contradictory_authority() {
                     .exports
                     .values
                     .iter_mut()
-                    .find(|row| row.name == "cell-new")
+                    .find(|row| row.name == "new")
                     .unwrap();
                 let checked = value.resolved.as_mut().unwrap();
                 assert!(checked.scheme.contains("a: Type"));
@@ -689,14 +689,14 @@ fn source_absent_mvar_handles_do_not_invent_payload_sharing() {
     std::fs::remove_file(source.join("Producer.cinch")).unwrap();
     let mut sharing_outcomes = Vec::new();
     for (carrier, read, payload, expected) in [
-        ("MVarCell", "cell-read", "Nat", 0),
-        ("MVarCell", "cell-read", "Bytes", 4),
+        ("MVarCell", "read", "Nat", 0),
+        ("MVarCell", "read", "Bytes", 4),
         // Genuine private-field facts must prove the public wrapper without revealing its constructor.
-        ("Cells.MVar", "Cells.mvar-read", "Nat", 0),
-        ("Cells.MVar", "Cells.mvar-read", "Bytes", 4),
+        ("Cells.MVar", "Cells.read", "Nat", 0),
+        ("Cells.MVar", "Cells.read", "Bytes", 4),
     ] {
         let observe = if payload == "Bytes" {
-            format!("bytes-len ({read} cell)")
+            format!("bytes/len ({read} cell)")
         } else {
             format!("{read} cell")
         };
@@ -718,16 +718,16 @@ fn source_absent_mvar_handles_do_not_invent_payload_sharing() {
         (
             "public Bytes",
             "Cells.MVar Bytes",
-            "Cells.mvar-is-empty cell",
+            "Cells.is-empty cell",
             4,
         ),
         (
             "public Nat",
             "Cells.MVar Nat",
-            "Cells.mvar-is-empty cell",
+            "Cells.is-empty cell",
             0,
         ),
-        ("owned Bytes", "Bytes", "bytes-len cell == 0", 0),
+        ("owned Bytes", "Bytes", "bytes/len cell == 0", 0),
     ] {
         let declaration = common::cinch_corpus::fill(&common::cinch_corpus::source("interface_mvar_contracts", "source_absent_mvar_handles_do_not_invent_payload_sharing_2"), &[("_n_domain", &(domain).to_string()), ("_n_observation", &(observation).to_string())]);
         let (status, report) = consumer(
@@ -966,9 +966,9 @@ fn source_known_mvar_sharing_uses_real_private_fields() {
     let (directory, _) = producer();
     for (payload, accepted) in [("Nat", true), ("Bytes", false)] {
         let observe = if payload == "Bytes" {
-            "bytes-len (mvar-read cell)"
+            "bytes/len (mvar/read cell)"
         } else {
-            "mvar-read cell"
+            "mvar/read cell"
         };
         let source = common::cinch_corpus::fill(&common::cinch_corpus::source("interface_mvar_contracts", "source_known_mvar_sharing_uses_real_private_fields"), &[("_n_payload", &(payload).to_string()), ("_n_observe", &(observe).to_string())]);
         let evidence = attempt(&directory, payload);

@@ -16,11 +16,13 @@ import cinch/infer
 import cinch/core (CoreData, core-data-name, core-data-params)
 import cinch/type (Quant, kind-text)
 import cinch/report (Diagnostic, render-diagnostics)
-import text/parse (ParseOutcome, Parsed, Failed)
+import text/parse (Outcome, Parsed, Failed)
+import data/char as char
 import data/json
 import data/list
-import data/option
-import data/string
+import data/nat as nat
+import data/option hiding (map, from-list, to-list)
+import data/string as string
 
 -- | Compare a diagnostic prefix without relying on a locale-specific string search.
 starts: List Char -> List Char -> Bool
@@ -28,7 +30,7 @@ starts needle haystack = case needle of
   Nil -> True
   Cons first rest -> case haystack of
     Nil -> False
-    Cons actual more -> char-code first == char-code actual && starts rest more
+    Cons actual more -> char/code first == char/code actual && starts rest more
 
 -- | Search a finite diagnostic for a required semantic refusal category.
 contains-chars: List Char -> List Char -> Bool
@@ -78,7 +80,7 @@ result-ok accepted expected kinds result =
 
 -- | Parse and resolve a real source program before checking its typing and nominal contracts.
 evaluate: String -> Bool -> String -> List (String, List String) -> (Bool, String)
-evaluate source accepted expected kinds = case parse-program "nested-array-positivity" (string-to-bytes source) of
+evaluate source accepted expected kinds = case parse-program "nested-array-positivity" (string/to-bytes source) of
   Parsed program Nil -> if program-unmodeled-count program == 0 then
     case resolve-program program of
       (resolved, Nil) ->
@@ -94,7 +96,7 @@ evaluate source accepted expected kinds = case parse-program "nested-array-posit
 first-failure: List Bool -> Nat -> Int
 first-failure values index = case values of
   Nil -> 0
-  Cons first rest -> if first then first-failure rest (index + 1) else nat-to-int index
+  Cons first rest -> if first then first-failure rest (index + 1) else nat/to-int index
 
 -- | Observe one checked verdict independently of its optional diagnostic payload.
 verdict: (Bool, String) -> Bool

@@ -154,7 +154,7 @@ fn phase_indexed_tls_channel_and_typed_socket_refute_wrong_phase() {
     // Negative 1: passing TlsChanClosed (phase 2) to tls-typed-conn (requires phase 1)
     let bad_tls_conn = common::cinch_corpus::source("net_formal_proofs", "phase_indexed_tls_channel_and_typed_socket_refute_wrong_phase_2");
     let err = check_project("bad-tls-conn", bad_tls_conn)
-        .expect_err("passing TlsChanClosed (phase 2) to tls-typed-conn (phase 1) must be statically rejected");
+        .expect_err("passing fast/ChanClosed (phase 2) to fast/typed-conn (phase 1) must be statically rejected");
     assert!(
         !err.contains("unknown name"),
         "rejection must be a GADT phase type error, not an import error; got: {err}"
@@ -163,7 +163,7 @@ fn phase_indexed_tls_channel_and_typed_socket_refute_wrong_phase() {
     // Negative 2: passing TlsChanClosed (phase 2) to tls-typed-seal-in-place (requires phase 1)
     let bad_tls_seal = common::cinch_corpus::source("net_formal_proofs", "phase_indexed_tls_channel_and_typed_socket_refute_wrong_phase_3");
     let err = check_project("bad-tls-seal", bad_tls_seal)
-        .expect_err("passing TlsTypedChannel 2 to tls-typed-seal-in-place (phase 1) must be statically rejected");
+        .expect_err("passing fast/TypedChannel 2 to fast/typed-seal-in-place (phase 1) must be statically rejected");
     assert!(
         !err.contains("unknown name"),
         "rejection must be a GADT phase type error, not an import error; got: {err}"
@@ -172,7 +172,7 @@ fn phase_indexed_tls_channel_and_typed_socket_refute_wrong_phase() {
     // Negative 3: passing TypedSocketClosed (phase 0) to net-typed-read (requires phase 2)
     let bad_sock_read = common::cinch_corpus::source("net_formal_proofs", "phase_indexed_tls_channel_and_typed_socket_refute_wrong_phase_4");
     let err = check_project("bad-sock-read", bad_sock_read)
-        .expect_err("passing TypedSocketClosed (phase 0) to net-typed-read (phase 2) must be statically rejected");
+        .expect_err("passing net/Closed (phase 0) to net/typed-read (phase 2) must be statically rejected");
     assert!(
         !err.contains("unknown name"),
         "rejection must be a GADT phase type error, not an import error; got: {err}"
@@ -181,7 +181,7 @@ fn phase_indexed_tls_channel_and_typed_socket_refute_wrong_phase() {
     // Negative 4: passing TypedSocketClosed (phase 0) to net-typed-accept (requires phase 1)
     let bad_sock_accept = common::cinch_corpus::source("net_formal_proofs", "phase_indexed_tls_channel_and_typed_socket_refute_wrong_phase_5");
     let err = check_project("bad-sock-accept", bad_sock_accept)
-        .expect_err("passing TypedSocketClosed (phase 0) to net-typed-accept (phase 1) must be statically rejected");
+        .expect_err("passing net/Closed (phase 0) to net/typed-accept (phase 1) must be statically rejected");
     assert!(
         !err.contains("unknown name"),
         "rejection must be a GADT phase type error, not an import error; got: {err}"
@@ -199,12 +199,12 @@ fn verify_codegen_proves_real_networking_prelude_modules() {
             let selected = common::external_frontend::configured()
                 .expect("selected compiler configuration");
             for (module, required) in [
-                ("Crypto.Tls.Kernel", &["tls-kernel-step-record"][..]),
-                ("Net.Aeron.Protocol", &["aeron-data-header-make"][..]),
-                ("Net.Quic.Varint", &["varint-decoded-ok", "quic-varint-len"][..]),
-                ("Net.Http.V2.Frame", &["h2-frame-write-header-dma"][..]),
-                ("Net.Http.WebSocket.Frame", &["ws-opcode-to-u8"][..]),
-                ("Net.Tls.Fast", &["tls-fast-conn-store-kernel-state", "tls-fast-record-seal-in-place"][..]),
+                ("Crypto.Tls.Kernel", &["kernel-step-record"][..]),
+                ("Net.Aeron.Protocol", &["data-header-make"][..]),
+                ("Net.Quic.Varint", &["decoded-ok", "varint-len"][..]),
+                ("Net.Http.V2.Frame", &["frame-write-header-dma"][..]),
+                ("Net.Http.WebSocket.Frame", &["opcode-to-u8"][..]),
+                ("Net.Tls.Fast", &["tls-fast-conn-store-kernel-state", "fast-record-seal-in-place"][..]),
             ] {
                 let mut command = match &selected {
                     Some(frontend) => {

@@ -1,23 +1,26 @@
 
+import text/lex as lex
+import cinch/ast as ast
+import data/string as string
 import cinch/ast
 import cinch/ast/codec (type-unmodeled-count)
 import cinch/report
-import text/lex (Span, span-start, span-end, span-line, span-col,
+import text/lex (Span, span-start, span-end, span-col,
                  Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPrimFrag,
                  TPunct, TAttr, TInnerAttr, TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt,
                  TEOF, LToken, mk-ltoken, lt-span, lt-virtual, lt-token,
-                 Lexed, LexedTokens, LexedFail, LexErrorKind, lex-error-message,
-                 lex-source, lex-source-slice, lex-tokens, bytes-slice)
-import text/parse (ParseOutcome, Parsed, Failed, ParseErrorBundle, Bundle,
-                   ParseError, EFail)
-import data/array
+                 Lexed, Tokens, Fail, ErrorKind, error-message,
+                 source, source-slice, bytes-slice)
+import text/parse (Outcome, Parsed, Failed, ErrorBundle, Bundle,
+                   Error, EFail)
+import data/array as array
 import data/bool
 import data/bytes
 import data/char
 import data/list
-import data/nat
+import data/nat hiding (rem)
 import data/option (Option, None, Some)
-import data/string
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import algebra/semigroup
 
 export token-budget
@@ -71,9 +74,9 @@ op-name-of t = case t of
 -- The operators an expression chain may continue with: the operator
 -- class, the contextual `|`, and the dollar application.
 bytes-to-string: Bytes -> String
-bytes-to-string b = case string-from-bytes b of
+bytes-to-string b = case from-bytes b of
   Some s -> s
-  None -> empty-string
+  None -> empty
 
 -- Packed structural signatures contain compiler-only names such as
 -- Api.View$port$retry and source$0. Join their contiguous tokens only
@@ -95,7 +98,7 @@ scheme-name first build name tokens = case tokens of
       suffix ->
         let joined = name <> "$" <> suffix
             sp = sp-of first
-            site = Span (span-start sp) (span-end (sp-of part)) (span-line sp) (span-col sp)
+            site = Span (span-start sp) (span-end (sp-of part)) (lex/span-line sp) (span-col sp)
         in scheme-name (mk-ltoken site False (build joined)) build joined rest
   _ -> first : scheme-names tokens
 
@@ -107,10 +110,10 @@ scheme-name-part token = case token of
   TInt s -> s
   _ -> ""
 
-parse-scheme: String -> Bytes -> ParseOutcome TypeExpr
-parse-scheme name src = case lex-tokens src of
-  LexedFail s k -> Failed (Bundle name src ([EFail s (lex-error-message k)]))
-  LexedTokens toks -> case parse-type (if any (\t -> is-punct-t (lt-token t) "$") toks then scheme-names toks else toks) src of
+parse-scheme: String -> Bytes -> Outcome TypeExpr
+parse-scheme name src = case lex/tokens src of
+  Fail s k -> Failed (Bundle name src ([EFail s (error-message k)]))
+  Tokens toks -> case parse-type (if any (\t -> is-punct-t (lt-token t) "$") toks then scheme-names toks else toks) src of
     POk ty rest -> if scheme-end rest && type-unmodeled-count ty == 0 then Parsed ty []
       else Failed (Bundle name src ([EFail (type-expr-span ty) "unsupported or trailing interface scheme syntax"]))
     PBad -> Failed (Bundle name src ([EFail (Span 0 0 1 1) "malformed interface scheme"]))
@@ -123,7 +126,7 @@ scheme-end toks = case toks of
 
 -- A path's segments joined by the qualification separator.
 join-dots: List String -> String
-join-dots rev = string-join (reverse rev) "/"
+join-dots rev = join (reverse rev) "/"
 
 -- A module path: `data/list/map`, `cinch/type`, `semigroup/(<>)`. A
 -- tight `/` separates the segments, and a segment may be a keyword
@@ -148,10 +151,10 @@ path-paren-op: List LToken -> Ps String
 path-paren-op toks = case toks of
   op : rest -> case lt-token op of
     TOp s -> case rest of
-      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (string-concat-all ["(", s, ")"]) rest2 else PBad
+      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (concat-all ["(", s, ")"]) rest2 else PBad
       [] -> PBad
     TPunct s -> case rest of
-      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (string-concat-all ["(", s, ")"]) rest2 else PBad
+      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (concat-all ["(", s, ")"]) rest2 else PBad
       [] -> PBad
     _ -> PBad
   [] -> PBad
@@ -180,8 +183,8 @@ path-more toks acc = case toks of
 -- backing source still need their own length.
 token-budget: List LToken -> Bytes -> Nat
 token-budget toks src =
-  let n = bytes-len src
-  in if n == 0 then list-length toks else n * 4 + 4
+  let n = len src
+  in if n == 0 then length-nat toks else n * 4 + 4
 
 type-fuel: List LToken -> Bytes -> Nat
 type-fuel toks src = token-budget toks src * 16 + 64
@@ -439,7 +442,7 @@ effect-row-items-f toks src acc tail fuel =
         (case rest of
           v : more -> case lt-token v of
             TVar name -> if elem name tail then PBad else effect-row-items-f more src acc (name : tail) (fuel - 1)
-            TCon name -> effect-row-items-f more src (TName (sp-of v) (string-concat ".." name) : acc) tail (fuel - 1)
+            TCon name -> effect-row-items-f more src (TName (sp-of v) (string/concat ".." name) : acc) tail (fuel - 1)
             other -> PBad
           [] -> PBad)
       else if is-punct-t (lt-token t) "|" then PBad
@@ -561,13 +564,13 @@ parse-bound-f toks src fuel =
               POk ty rest3 -> POk (s, ty) rest3
               PBad -> PBad
           else case parse-type-infix-f toks src 0 (fuel - 1) of
-            POk ty rest3 -> POk (empty-string, ty) rest3
+            POk ty rest3 -> POk (empty, ty) rest3
             PBad -> PBad
         [] -> case parse-type-infix-f toks src 0 (fuel - 1) of
-          POk ty rest3 -> POk (empty-string, ty) rest3
+          POk ty rest3 -> POk (empty, ty) rest3
           PBad -> PBad
       _ -> case parse-type-infix-f toks src 0 (fuel - 1) of
-        POk ty rest3 -> POk (empty-string, ty) rest3
+        POk ty rest3 -> POk (empty, ty) rest3
         PBad -> PBad
     [] -> PBad
 
@@ -610,7 +613,7 @@ exists-rest-f sp toks src acc fuel =
             other -> PBad
           PBad -> PBad
         other -> PBad
-    dot : rest | is-punct-t (lt-token dot) "." && list-length acc > 0 ->
+    dot : rest | is-punct-t (lt-token dot) "." && length-nat acc > 0 ->
       case parse-type-f rest src (fuel - 1) of
         POk body rest2 -> POk (wrap-exists sp acc body) rest2
         PBad -> PBad

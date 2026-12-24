@@ -5,12 +5,14 @@
 -- then structural lexicographic order), an explicit occurs-check on every
 -- oriented rewrite rule, and bounded fuel on all loops.
 
+import data/list as list
+import data/nat as nat
+import data/bool as bool
 import algebra/semigroup
 import cinch/proof (Arithmetic, AInteger, AVariable, APlus, AMinus, ATimes, ACall, AArgument, AArgumentsEnd, Comparison, Less, AtMost, Equal, Unequal, AtLeast, Greater, Proposition, PTruth, PFalsehood, PCompare, PBoth, PEither, PNegate, comparison-equal, prove-omega)
-import data/bytes (bytes-len, bytes-get)
-import data/int (int-div, int-rem, int-to-i64)
-import data/nat (nat-to-i64)
-import data/string (string-byte-length, string-compare, string-slice, string-to-bytes)
+import data/bytes (len, get)
+import data/int (div, rem, to-i64)
+import data/string (byte-length, compare, slice, to-bytes)
 import prim/machine (wrapping-i64-to-u32, wrapping-i64-to-u64, wrapping-add-u32, wrapping-mul-u64, bit-and-u64, bit-or-u64, bit-xor-u64, wrapping-shl-u64, wrapping-shr-u64, eq-u64, ne-u64)
 
 export STerm, SInt, SVar, SAdd, SSub, SMul, SApp, SArg, SArgsEnd, sapp, sargs-from-list, sargs-to-list
@@ -49,16 +51,16 @@ data SParamSort
   | SPExact: String -> SParamSort
 
 data SLemma
-  | SLemmaEq: List (String, SParamSort) -> List SProp -> STerm -> STerm -> SLemma
-  | SLemmaProp: List (String, SParamSort) -> List SProp -> SProp -> SLemma
+  | SLemmaEq: list/List (String, SParamSort) -> list/List SProp -> STerm -> STerm -> SLemma
+  | SLemmaProp: list/List (String, SParamSort) -> list/List SProp -> SProp -> SLemma
 
 data SSorts = {
-  sorts-nat-vars: List String,
-  sorts-int-vars: List String,
-  sorts-nat-fns: List String,
-  sorts-int-fns: List String,
-  sorts-exact-values: List (STerm, String),
-  sorts-exact-fns: List (String, String),
+  sorts-nat-vars: list/List String,
+  sorts-int-vars: list/List String,
+  sorts-nat-fns: list/List String,
+  sorts-int-fns: list/List String,
+  sorts-exact-values: list/List (STerm, String),
+  sorts-exact-fns: list/List (String, String),
 
 }
 empty-ssorts: SSorts
@@ -66,7 +68,7 @@ empty-ssorts = SSorts [] [] [] [] [] []
 
 data SSimpStep
   | SSimpClosed: SSimpStep
-  | SSimpTransformed: SProp -> List SProp -> SSimpStep
+  | SSimpTransformed: SProp -> list/List SProp -> SSimpStep
 
 data SRule = {
   rule-from: STerm,
@@ -75,13 +77,13 @@ data SRule = {
 }
 data SPoly = {
   poly-const: Int,
-  poly-terms: List (List STerm, Int),
+  poly-terms: list/List (list/List STerm, Int),
 
 }
 data SContext = {
-  ctx-rules: SMap (List SRule),
-  ctx-facts: SMap (List SProp),
-  ctx-fact-list: List SProp,
+  ctx-rules: SMap (list/List SRule),
+  ctx-facts: SMap (list/List SProp),
+  ctx-fact-list: list/List SProp,
   ctx-contra: Bool,
 
 }
@@ -95,10 +97,10 @@ sm-empty = SMEmpty
 
 sm-u64-of-int: Int -> U64
 sm-u64-of-int x =
-  if -9223372036854775808 <= x && x <= 9223372036854775807 then wrapping-i64-to-u64 (int-to-i64 x)
+  if -9223372036854775808 <= x && x <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 x)
   else
-    let r = int-rem x 9223372036854775807 in
-    if -9223372036854775808 <= r && r <= 9223372036854775807 then wrapping-i64-to-u64 (int-to-i64 r)
+    let r = rem x 9223372036854775807 in
+    if -9223372036854775808 <= r && r <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 r)
     else 0
 
 sm-lookup-u64-at: forall a. Nat -> U32 -> U64 -> SMap a -> Option a
@@ -159,13 +161,13 @@ sm-mix-u64 h x = wrapping-mul-u64 (bit-xor-u64 h x) 1099511628211
 
 sm-bytes-hash: Bytes -> Nat -> U64 -> U64
 sm-bytes-hash bs i h =
-  if i < bytes-len bs then
-    let b = wrapping-i64-to-u64 (nat-to-i64 (bytes-get bs i)) in
+  if i < len bs then
+    let b = wrapping-i64-to-u64 (nat/to-i64 (get bs i)) in
     sm-bytes-hash bs (i + 1) (sm-mix-u64 h b)
   else h
 
 sm-str-hash: String -> U64
-sm-str-hash s = sm-bytes-hash (string-to-bytes s) 0 14695981039346656037
+sm-str-hash s = sm-bytes-hash (to-bytes s) 0 14695981039346656037
 
 -- Overflow-safe integer arithmetic within +-HALF_MAX (i64::MAX / 2).
 -- Exceeding these bounds simply skips constant folding rather than wrapping.
@@ -190,36 +192,36 @@ safe-sub a b = if in-half-range a && in-half-range b then Some (a - b) else None
 safe-mul: Int -> Int -> Option Int
 safe-mul a b =
   if a == 0 || b == 0 then Some 0
-  else if not (in-half-range a && in-half-range b) then None
+  else if bool/not (in-half-range a && in-half-range b) then None
   else
     let aa = if a < 0 then 0 - a else a
         bb = if b < 0 then 0 - b else b
     in if bb == 0 then None
-    else if aa > int-div half-max bb then None else Some (a * b)
+    else if aa > div half-max bb then None else Some (a * b)
 
-sargs-from-list: List STerm -> STerm
+sargs-from-list: list/List STerm -> STerm
 sargs-from-list xs = case xs of
   [] -> SArgsEnd
   first : rest -> SArg first (sargs-from-list rest)
 
-sargs-to-list: STerm -> List STerm
+sargs-to-list: STerm -> list/List STerm
 sargs-to-list args = case args of
   SArg first rest -> first : (sargs-to-list rest)
   other -> []
 
-sapp: String -> List STerm -> STerm
+sapp: String -> list/List STerm -> STerm
 sapp name args = SApp name (sargs-from-list args)
 
 -- Conversions between cinch/proof and STerm/SProp.
 simp-arith-call-name: String -> String
 simp-arith-call-name name =
-  if string-compare name "#tf:fn:" >= 0 && string-compare name "#tf:fn;" < 0 then
-    string-slice name 4 (string-byte-length name)
+  if compare name "#tf:fn:" >= 0 && compare name "#tf:fn;" < 0 then
+    slice name 4 (byte-length name)
   else name
 
 simp-sterm-call-name: String -> String
 simp-sterm-call-name name =
-  if string-compare name "fn:" >= 0 && string-compare name "fn;" < 0 then
+  if compare name "fn:" >= 0 && compare name "fn;" < 0 then
     "#tf:" <> name
   else name
 
@@ -234,7 +236,7 @@ sterm-from-arith a = case a of
   AArgument x xs -> SArg (sterm-from-arith x) (sterm-from-arith xs)
   AArgumentsEnd -> SArgsEnd
 
-sterm-list-to-arith-args: List STerm -> Option Arithmetic
+sterm-list-to-arith-args: list/List STerm -> Option Arithmetic
 sterm-list-to-arith-args xs = case xs of
   [] -> Some AArgumentsEnd
   first : rest -> case sterm-to-arith first of
@@ -304,7 +306,7 @@ cmp-nat: Nat -> Nat -> Int
 cmp-nat a b = if a < b then -1 else if a > b then 1 else 0
 
 cmp-str: String -> String -> Int
-cmp-str a b = let o = string-compare a b in if o < 0 then -1 else if o > 0 then 1 else 0
+cmp-str a b = let o = compare a b in if o < 0 then -1 else if o > 0 then 1 else 0
 
 sterm-weight: STerm -> Nat
 sterm-weight t = case t of
@@ -421,7 +423,7 @@ sprop-compare a b =
       tb = sprop-tag b
   in if ta /= tb then cmp-int ta tb
   else case (a, b) of
-    (SLit x, SLit y) -> if x == y then 0 else if not x then -1 else 1
+    (SLit x, SLit y) -> if x == y then 0 else if bool/not x then -1 else 1
     (SAtom x, SAtom y) -> cmp-str x y
     (SPred fx ax, SPred fy ay) -> let c = cmp-str fx fy in if c == 0 then sterm-compare ax ay else c
     (SCmp ox ax bx, SCmp oy ay by) ->
@@ -435,7 +437,7 @@ sprop-compare a b =
 
 sprop-equal: SProp -> SProp -> Bool
 sprop-equal a b = case (a, b) of
-  (SLit x, SLit y) -> (x && y) || (not x && not y)
+  (SLit x, SLit y) -> (x && y) || (bool/not x && bool/not y)
   (SAtom x, SAtom y) -> x == y
   (SPred f1 a1, SPred f2 a2) -> f1 == f2 && sterm-equal a1 a2
   (SCmp o1 a1 b1, SCmp o2 a2 b2) -> comparison-equal o1 o2 && sterm-equal a1 a2 && sterm-equal b1 b2
@@ -459,17 +461,17 @@ sprop-hash p = case p of
 max-poly-terms: Nat
 max-poly-terms = 32
 
-insert-factor: STerm -> List STerm -> List STerm
+insert-factor: STerm -> list/List STerm -> list/List STerm
 insert-factor x xs = case xs of
   [] -> [x]
   first : rest -> if sterm-compare x first <= 0 then x : xs else first : (insert-factor x rest)
 
-mul-monomial: List STerm -> List STerm -> List STerm
+mul-monomial: list/List STerm -> list/List STerm -> list/List STerm
 mul-monomial xs ys = case xs of
   [] -> ys
   first : rest -> mul-monomial rest (insert-factor first ys)
 
-cmp-monomial-items: List STerm -> List STerm -> Int
+cmp-monomial-items: list/List STerm -> list/List STerm -> Int
 cmp-monomial-items xs ys = case (xs, ys) of
   ([], []) -> 0
   ([], _ : _) -> -1
@@ -478,12 +480,12 @@ cmp-monomial-items xs ys = case (xs, ys) of
     let c = sterm-compare x y in
     if c == 0 then cmp-monomial-items xr yr else c
 
-cmp-monomial: List STerm -> List STerm -> Int
+cmp-monomial: list/List STerm -> list/List STerm -> Int
 cmp-monomial xs ys =
-  let c = cmp-nat (list-length xs) (list-length ys) in
+  let c = cmp-nat (length-nat xs) (length-nat ys) in
   if c /= 0 then c else cmp-monomial-items xs ys
 
-poly-add-term-list: List STerm -> Int -> List (List STerm, Int) -> Option (List (List STerm, Int))
+poly-add-term-list: list/List STerm -> Int -> list/List (list/List STerm, Int) -> Option (list/List (list/List STerm, Int))
 poly-add-term-list mono coeff terms =
   if coeff == 0 then Some terms
   else case terms of
@@ -499,15 +501,15 @@ poly-add-term-list mono coeff terms =
         Some more -> Some ((m, c) : more)
         None -> None
 
-poly-add-term: List STerm -> Int -> SPoly -> Option SPoly
+poly-add-term: list/List STerm -> Int -> SPoly -> Option SPoly
 poly-add-term mono coeff p = case p of
   SPoly c terms -> case mono of
     [] -> case safe-add c coeff of Some nc -> Some (SPoly nc terms); None -> None
     _ : _ -> case poly-add-term-list mono coeff terms of
-      Some nt -> if list-length nt > max-poly-terms then None else Some (SPoly c nt)
+      Some nt -> if length-nat nt > max-poly-terms then None else Some (SPoly c nt)
       None -> None
 
-poly-add-terms: List (List STerm, Int) -> SPoly -> Option SPoly
+poly-add-terms: list/List (list/List STerm, Int) -> SPoly -> Option SPoly
 poly-add-terms items acc = case items of
   [] -> Some acc
   (m, c) : rest -> case poly-add-term m c acc of
@@ -520,7 +522,7 @@ poly-add a b = case (a, b) of
     Some nc -> poly-add-terms tb (SPoly nc ta)
     None -> None
 
-neg-terms: List (List STerm, Int) -> Option (List (List STerm, Int))
+neg-terms: list/List (list/List STerm, Int) -> Option (list/List (list/List STerm, Int))
 neg-terms terms = case terms of
   [] -> Some []
   (m, c) : rest -> case safe-neg c of
@@ -543,9 +545,9 @@ poly-sub a b = case poly-neg b of
   None -> None
 
 poly-parts: SPoly -> Nat
-poly-parts p = case p of SPoly c terms -> list-length terms + (if c == 0 then 0 else 1)
+poly-parts p = case p of SPoly c terms -> length-nat terms + (if c == 0 then 0 else 1)
 
-poly-scale-into: Int -> List (List STerm, Int) -> SPoly -> Option SPoly
+poly-scale-into: Int -> list/List (list/List STerm, Int) -> SPoly -> Option SPoly
 poly-scale-into factor terms acc = case terms of
   [] -> Some acc
   (m, c) : rest -> case safe-mul factor c of
@@ -554,7 +556,7 @@ poly-scale-into factor terms acc = case terms of
       None -> None
     None -> None
 
-poly-mul-one: List STerm -> Int -> List (List STerm, Int) -> SPoly -> Option SPoly
+poly-mul-one: list/List STerm -> Int -> list/List (list/List STerm, Int) -> SPoly -> Option SPoly
 poly-mul-one m1 c1 terms acc = case terms of
   [] -> Some acc
   (m2, c2) : rest -> case safe-mul c1 c2 of
@@ -563,7 +565,7 @@ poly-mul-one m1 c1 terms acc = case terms of
       None -> None
     None -> None
 
-poly-mul-pairs: List (List STerm, Int) -> List (List STerm, Int) -> SPoly -> Option SPoly
+poly-mul-pairs: list/List (list/List STerm, Int) -> list/List (list/List STerm, Int) -> SPoly -> Option SPoly
 poly-mul-pairs xs ys acc = case xs of
   [] -> Some acc
   (m1, c1) : rest -> case poly-mul-one m1 c1 ys acc of
@@ -587,17 +589,17 @@ poly-mul a b =
 poly-as-const: SPoly -> Option Int
 poly-as-const p = case p of SPoly c terms -> (case terms of [] -> Some c; other -> None)
 
-monomial-to-sterm: List STerm -> STerm
+monomial-to-sterm: list/List STerm -> STerm
 monomial-to-sterm xs = case xs of
   [] -> SInt 1
   first : rest -> monomial-fold first rest
 
-monomial-fold: STerm -> List STerm -> STerm
+monomial-fold: STerm -> list/List STerm -> STerm
 monomial-fold acc xs = case xs of
   [] -> acc
   first : rest -> monomial-fold (SMul acc first) rest
 
-split-signed-terms: List (List STerm, Int) -> (List STerm, List STerm)
+split-signed-terms: list/List (list/List STerm, Int) -> (list/List STerm, list/List STerm)
 split-signed-terms terms = case terms of
   [] -> ([], [])
   (m, c) : rest -> case split-signed-terms rest of
@@ -610,12 +612,12 @@ split-signed-terms terms = case terms of
         Some abs-c -> (pos, (SMul (SInt abs-c) base) : neg)
         None -> ((SMul (SInt c) base) : pos, neg)
 
-fold-adds: STerm -> List STerm -> STerm
+fold-adds: STerm -> list/List STerm -> STerm
 fold-adds acc xs = case xs of
   [] -> acc
   first : rest -> fold-adds (SAdd acc first) rest
 
-fold-subs: STerm -> List STerm -> STerm
+fold-subs: STerm -> list/List STerm -> STerm
 fold-subs acc xs = case xs of
   [] -> acc
   first : rest -> fold-subs (SSub acc first) rest
@@ -669,7 +671,7 @@ poly-normalize term = case term of
 
 -- Cancel identical additive monomials with matching sign on both sides of a
 -- comparison, plus shared non-negative / non-positive constant offsets.
-lookup-mono-coeff: List STerm -> List (List STerm, Int) -> Option Int
+lookup-mono-coeff: list/List STerm -> list/List (list/List STerm, Int) -> Option Int
 lookup-mono-coeff mono terms = case terms of
   [] -> None
   (m, c) : rest ->
@@ -678,7 +680,7 @@ lookup-mono-coeff mono terms = case terms of
     else if ord == 0 then Some c
     else lookup-mono-coeff mono rest
 
-shared-monomials: List (List STerm, Int) -> List (List STerm, Int) -> List (List STerm, Int)
+shared-monomials: list/List (list/List STerm, Int) -> list/List (list/List STerm, Int) -> list/List (list/List STerm, Int)
 shared-monomials left right = case left of
   [] -> []
   (m, cl) : rest ->
@@ -690,7 +692,7 @@ shared-monomials left right = case left of
         else tail
       None -> tail
 
-subtract-shared: List (List STerm, Int) -> SPoly -> SPoly -> (SPoly, SPoly, Bool)
+subtract-shared: list/List (list/List STerm, Int) -> SPoly -> SPoly -> (SPoly, SPoly, Bool)
 subtract-shared items pl pr = case items of
   [] -> (pl, pr, False)
   (m, c) : rest -> case safe-neg c of
@@ -717,7 +719,7 @@ cancel-common-additive lhs rhs = case (poly-of lhs, poly-of rhs) of
   other -> (lhs, rhs)
 
 -- First-order pattern matching & sort soundness for `#[simp]` / explicit lemmas.
-str-member: String -> List String -> Bool
+str-member: String -> list/List String -> Bool
 str-member wanted xs = case xs of
   [] -> False
   first : rest -> first == wanted || str-member wanted rest
@@ -741,12 +743,12 @@ is-int-sterm sorts t = case t of
   SApp f _ -> str-member f (sorts.sorts-nat-fns) || str-member f (sorts.sorts-int-fns)
   other -> False
 
-exact-sterm-sort: STerm -> String -> List (STerm, String) -> Bool
+exact-sterm-sort: STerm -> String -> list/List (STerm, String) -> Bool
 exact-sterm-sort wanted expected entries = case entries of
   [] -> False
   (value, actual) : rest -> (sterm-equal wanted value && expected == actual) || exact-sterm-sort wanted expected rest
 
-exact-function-sort: String -> String -> List (String, String) -> Bool
+exact-function-sort: String -> String -> list/List (String, String) -> Bool
 exact-function-sort wanted expected entries = case entries of
   [] -> False
   (name, actual) : rest -> (wanted == name && expected == actual) || exact-function-sort wanted expected rest
@@ -770,36 +772,36 @@ sterm-mentions-var name t = case t of
   SArg x xs -> sterm-mentions-var name x || sterm-mentions-var name xs
   other -> False
 
-lookup-param-sort: String -> List (String, SParamSort) -> Option SParamSort
+lookup-param-sort: String -> list/List (String, SParamSort) -> Option SParamSort
 lookup-param-sort v params = case params of
   [] -> None
   (p, s) : rest -> if p == v then Some s else lookup-param-sort v rest
 
-is-spattern-var: STerm -> List (String, SParamSort) -> Bool
+is-spattern-var: STerm -> list/List (String, SParamSort) -> Bool
 is-spattern-var t params = case t of
   SVar v -> (case lookup-param-sort v params of Some _ -> True; None -> False)
   other -> False
 
-all-srhs-params-bound: STerm -> STerm -> List (String, SParamSort) -> Bool
+all-srhs-params-bound: STerm -> STerm -> list/List (String, SParamSort) -> Bool
 all-srhs-params-bound lhs rhs params = case params of
   [] -> True
   (p, _) : rest ->
-    (not (sterm-mentions-var p rhs) || sterm-mentions-var p lhs)
+    (bool/not (sterm-mentions-var p rhs) || sterm-mentions-var p lhs)
       && all-srhs-params-bound lhs rhs rest
 
-lookup-subst: String -> List (String, STerm) -> Option STerm
+lookup-subst: String -> list/List (String, STerm) -> Option STerm
 lookup-subst v subst = case subst of
   [] -> None
   (p, t) : rest -> if p == v then Some t else lookup-subst v rest
 
-complete-lemma-substitution: List (String, SParamSort) -> List (String, STerm) -> Bool
+complete-lemma-substitution: list/List (String, SParamSort) -> list/List (String, STerm) -> Bool
 complete-lemma-substitution params subst = case params of
   [] -> True
   (name, _) : rest -> case lookup-subst name subst of
     Some _ -> complete-lemma-substitution rest subst
     None -> False
 
-match-sterm-pat: List (String, SParamSort) -> SSorts -> STerm -> STerm -> List (String, STerm) -> Option (List (String, STerm))
+match-sterm-pat: list/List (String, SParamSort) -> SSorts -> STerm -> STerm -> list/List (String, STerm) -> Option (list/List (String, STerm))
 match-sterm-pat params sorts pat subject subst = case pat of
   SVar v -> case lookup-param-sort v params of
     Some psort -> (case lookup-subst v subst of
@@ -831,7 +833,7 @@ match-sterm-pat params sorts pat subject subst = case pat of
     other -> None)
   other -> if sterm-equal pat subject then Some subst else None
 
-match-sprop-pat: List (String, SParamSort) -> SSorts -> SProp -> SProp -> List (String, STerm) -> Option (List (String, STerm))
+match-sprop-pat: list/List (String, SParamSort) -> SSorts -> SProp -> SProp -> list/List (String, STerm) -> Option (list/List (String, STerm))
 match-sprop-pat params sorts pat subject subst = case (pat, subject) of
   (SLit a, SLit b) -> if a == b then Some subst else None
   (SAtom a, SAtom b) -> if a == b then Some subst else None
@@ -851,7 +853,7 @@ match-sprop-pat params sorts pat subject subst = case (pat, subject) of
     None -> None)
   other -> None
 
-subst-sterm-map: List (String, STerm) -> STerm -> STerm
+subst-sterm-map: list/List (String, STerm) -> STerm -> STerm
 subst-sterm-map subst term = case subst of
   [] -> term
   _ : _ -> case term of
@@ -863,7 +865,7 @@ subst-sterm-map subst term = case subst of
     SArg x xs -> SArg (subst-sterm-map subst x) (subst-sterm-map subst xs)
     other -> other
 
-subst-sprop-map: List (String, STerm) -> SProp -> SProp
+subst-sprop-map: list/List (String, STerm) -> SProp -> SProp
 subst-sprop-map subst p = case p of
   SLit b -> SLit b
   SAtom name -> SAtom name
@@ -873,14 +875,14 @@ subst-sprop-map subst p = case p of
   SAnd a b -> SAnd (subst-sprop-map subst a) (subst-sprop-map subst b)
   SOr a b -> SOr (subst-sprop-map subst a) (subst-sprop-map subst b)
 
-sprops-to-props: List SProp -> List Proposition
+sprops-to-props: list/List SProp -> list/List Proposition
 sprops-to-props xs = case xs of
   [] -> []
   p : rest -> case sprop-to-prop p of
     Some q -> q : sprops-to-props rest
     None -> sprops-to-props rest
 
-omega-discharges-side: List SProp -> SProp -> Bool
+omega-discharges-side: list/List SProp -> SProp -> Bool
 omega-discharges-side ctx-facts goal =
   case sprop-to-prop goal of
     None -> False
@@ -892,9 +894,9 @@ omega-discharges-side ctx-facts goal =
 
 -- Head-symbol discrimination index for O(1) lemma bucket lookup.
 data SLemmaIndex = {
-  lidx-by-head: SMap (List SLemma),
-  lidx-catchall: List SLemma,
-  lidx-props: List SLemma,
+  lidx-by-head: SMap (list/List SLemma),
+  lidx-catchall: list/List SLemma,
+  lidx-props: list/List SLemma,
 
 }
 sterm-head-hash: STerm -> Option U64
@@ -905,7 +907,7 @@ sterm-head-hash t = case t of
   SMul _ _ -> Some (sm-str-hash "op:*")
   other -> None
 
-build-slemma-index-go: List SLemma -> SMap (List SLemma) -> List SLemma -> List SLemma -> SLemmaIndex
+build-slemma-index-go: list/List SLemma -> SMap (list/List SLemma) -> list/List SLemma -> list/List SLemma -> SLemmaIndex
 build-slemma-index-go lemmas by-head catchall props = case lemmas of
   [] -> SLemmaIndex by-head catchall props
   l : rest -> case l of
@@ -917,7 +919,7 @@ build-slemma-index-go lemmas by-head catchall props = case lemmas of
         None -> build-slemma-index-go rest by-head (catchall <> [l]) props)
     SLemmaProp _ _ _ -> build-slemma-index-go rest by-head catchall (props <> [l])
 
-build-slemma-index: List SLemma -> SLemmaIndex
+build-slemma-index: list/List SLemma -> SLemmaIndex
 build-slemma-index lemmas = build-slemma-index-go lemmas sm-empty [] []
 
 try-orient-eq: STerm -> STerm -> Option SRule
@@ -930,7 +932,7 @@ try-orient-eq raw-l raw-r =
     else if c < 0 then (if sterm-contains l r then None else Some (SRule r l))
     else None
 
-extend-contextual-rules: List SProp -> SMap (List SRule) -> SMap (List SRule)
+extend-contextual-rules: list/List SProp -> SMap (list/List SRule) -> SMap (list/List SRule)
 extend-contextual-rules facts rule-map = case facts of
   [] -> rule-map
   f : rest ->
@@ -942,7 +944,7 @@ extend-contextual-rules facts rule-map = case facts of
     extend-contextual-rules rest next-map
 
 #[decreases(fuel)]
-discharge-spreconditions-b: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> List (String, STerm) -> List SProp -> Bool
+discharge-spreconditions-b: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> list/List (String, STerm) -> list/List SProp -> Bool
 discharge-spreconditions-b fuel unfold rule-map lemmas lidx sorts ctx-facts cond-depth subst pres =
   if fuel == 0 then False
   else case pres of
@@ -958,7 +960,7 @@ discharge-spreconditions-b fuel unfold rule-map lemmas lidx sorts ctx-facts cond
         ok && discharge-spreconditions-b (fuel - 1) unfold rule-map lemmas lidx sorts ctx-facts cond-depth subst rest
 
 #[decreases(fuel)]
-match-eq-lemma-list-b: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> STerm -> List SLemma -> Option STerm
+match-eq-lemma-list-b: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> STerm -> list/List SLemma -> Option STerm
 match-eq-lemma-list-b fuel unfold rule-map all-lemmas lidx sorts ctx-facts cond-depth term candidates =
   if fuel == 0 then None
   else case candidates of
@@ -967,7 +969,7 @@ match-eq-lemma-list-b fuel unfold rule-map all-lemmas lidx sorts ctx-facts cond-
       (case match-sterm-pat params sorts lhs term [] of
         Some subst ->
           let next = subst-sterm-map subst rhs in
-          if not (complete-lemma-substitution params subst) || sterm-equal next term then
+          if bool/not (complete-lemma-substitution params subst) || sterm-equal next term then
             match-eq-lemma-list-b (fuel - 1) unfold rule-map all-lemmas lidx sorts ctx-facts cond-depth term rest
           else if discharge-spreconditions-b (fuel - 1) unfold rule-map all-lemmas lidx sorts ctx-facts cond-depth subst pres then
             Some next
@@ -976,7 +978,7 @@ match-eq-lemma-list-b fuel unfold rule-map all-lemmas lidx sorts ctx-facts cond-
     other : rest -> match-eq-lemma-list-b (fuel - 1) unfold rule-map all-lemmas lidx sorts ctx-facts cond-depth term rest
 
 #[decreases(fuel)]
-match-eq-lemma-ctx-b: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> STerm -> Option STerm
+match-eq-lemma-ctx-b: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> STerm -> Option STerm
 match-eq-lemma-ctx-b fuel unfold rule-map all-lemmas lidx sorts ctx-facts cond-depth term =
   if fuel == 0 then None
   else
@@ -990,7 +992,7 @@ match-eq-lemma-ctx-b fuel unfold rule-map all-lemmas lidx sorts ctx-facts cond-d
       None -> match-eq-lemma-list-b (fuel - 1) unfold rule-map all-lemmas lidx sorts ctx-facts cond-depth term (lidx.lidx-catchall)
 
 #[decreases(fuel)]
-match-prop-lemma-ctx-b: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> SProp -> List SLemma -> Bool
+match-prop-lemma-ctx-b: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> SProp -> list/List SLemma -> Bool
 match-prop-lemma-ctx-b fuel unfold rule-map all-lemmas lidx sorts ctx-facts cond-depth prop candidates =
   if fuel == 0 then False
   else case candidates of
@@ -1005,22 +1007,22 @@ match-prop-lemma-ctx-b fuel unfold rule-map all-lemmas lidx sorts ctx-facts cond
     other : rest -> match-prop-lemma-ctx-b (fuel - 1) unfold rule-map all-lemmas lidx sorts ctx-facts cond-depth prop rest
 
 -- Term and proposition simplification with oriented rules + lemmas + helper unfolding.
-match-rule-bucket: STerm -> List SRule -> Option STerm
+match-rule-bucket: STerm -> list/List SRule -> Option STerm
 match-rule-bucket term rules = case rules of
   [] -> None
   (SRule lhs rhs) : rest -> if sterm-equal term lhs then Some rhs else match-rule-bucket term rest
 
-match-rule: STerm -> SMap (List SRule) -> Option STerm
+match-rule: STerm -> SMap (list/List SRule) -> Option STerm
 match-rule term rule-map = case sm-lookup-u64 (sterm-hash term) rule-map of
   None -> None
   Some bucket -> match-rule-bucket term bucket
 
-simplify-sterm: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> Nat -> STerm -> STerm
+simplify-sterm: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> Nat -> STerm -> STerm
 simplify-sterm unfold rule-map lemmas sorts fuel term =
   simplify-sterm-ctx-b 8192 unfold rule-map lemmas (build-slemma-index lemmas) sorts [] 0 fuel term
 
 #[decreases(budget)]
-simplify-sterm-ctx-b: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> Nat -> STerm -> STerm
+simplify-sterm-ctx-b: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> Nat -> STerm -> STerm
 simplify-sterm-ctx-b budget unfold rule-map lemmas lidx sorts ctx-facts cond-depth fuel term =
   if budget == 0 || fuel == 0 then term
   else
@@ -1051,13 +1053,13 @@ simplify-sterm-ctx-b budget unfold rule-map lemmas lidx sorts ctx-facts cond-dep
                 None -> cur1
               other -> cur1
 
-simplify-sterm-ctx: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> Nat -> STerm -> STerm
+simplify-sterm-ctx: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> Nat -> STerm -> STerm
 simplify-sterm-ctx unfold rule-map lemmas lidx sorts ctx-facts cond-depth fuel term =
   simplify-sterm-ctx-b 8192 unfold rule-map lemmas lidx sorts ctx-facts cond-depth fuel term
 
 negate-sprop: SProp -> SProp
 negate-sprop p = case p of
-  SLit b -> SLit (not b)
+  SLit b -> SLit (bool/not b)
   SNot q -> q
   SAnd a b -> SOr (negate-sprop a) (negate-sprop b)
   SOr a b -> SAnd (negate-sprop a) (negate-sprop b)
@@ -1069,7 +1071,7 @@ negate-sprop p = case p of
   SCmp AtLeast a b -> SCmp Less a b
   other -> SNot other
 
-no-unfold: String -> List STerm -> Option STerm
+no-unfold: String -> list/List STerm -> Option STerm
 no-unfold name args = None
 
 #[decreases(fuel)]
@@ -1165,7 +1167,7 @@ sprop-node-size prop = case prop of
   other -> 1
 
 #[decreases(fuel)]
-simplify-and-pair-f: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> SProp -> SProp -> SProp
+simplify-and-pair-f: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> SProp -> SProp -> SProp
 simplify-and-pair-f fuel unfold rule-map lemmas sorts sa sb =
   if fuel == 0 then SAnd sa sb
   else case (sa, sb) of
@@ -1194,12 +1196,12 @@ simplify-and-pair-f fuel unfold rule-map lemmas sorts sa sb =
       else if sprop-compare sa sb > 0 then SAnd sb sa
       else SAnd sa sb
 
-simplify-and-pair: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> SProp -> SProp -> SProp
+simplify-and-pair: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> SProp -> SProp -> SProp
 simplify-and-pair unfold rule-map lemmas sorts sa sb =
   simplify-and-pair-f 8192 unfold rule-map lemmas sorts sa sb
 
 #[decreases(fuel)]
-simplify-or-pair-f: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> SProp -> SProp -> SProp
+simplify-or-pair-f: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> SProp -> SProp -> SProp
 simplify-or-pair-f fuel unfold rule-map lemmas sorts sa sb =
   if fuel == 0 then SOr sa sb
   else case (sa, sb) of
@@ -1228,22 +1230,22 @@ simplify-or-pair-f fuel unfold rule-map lemmas sorts sa sb =
       else if sprop-compare sa sb > 0 then SOr sb sa
       else SOr sa sb
 
-simplify-or-pair: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> SProp -> SProp -> SProp
+simplify-or-pair: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> SProp -> SProp -> SProp
 simplify-or-pair unfold rule-map lemmas sorts sa sb =
   simplify-or-pair-f 8192 unfold rule-map lemmas sorts sa sb
 
 #[decreases(fuel)]
-simplify-sprop-once-f: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> SProp -> SProp
+simplify-sprop-once-f: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> SProp -> SProp
 simplify-sprop-once-f fuel unfold rule-map lemmas sorts prop =
   if fuel == 0 then prop
   else simplify-sprop-once-ctx-f (fuel - 1) unfold rule-map lemmas (build-slemma-index lemmas) sorts [] 0 prop
 
-simplify-sprop-once: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> SProp -> SProp
+simplify-sprop-once: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> SProp -> SProp
 simplify-sprop-once unfold rule-map lemmas sorts prop =
   simplify-sprop-once-f 8192 unfold rule-map lemmas sorts prop
 
 #[decreases(fuel)]
-simplify-sprop-once-ctx-f: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> SProp -> SProp
+simplify-sprop-once-ctx-f: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> SProp -> SProp
 simplify-sprop-once-ctx-f fuel unfold rule-map lemmas lidx sorts ctx-facts cond-depth prop =
   if fuel == 0 then prop
   else
@@ -1294,47 +1296,47 @@ simplify-sprop-once-ctx-f fuel unfold rule-map lemmas lidx sorts ctx-facts cond-
       SLit _ -> res
       other -> if match-prop-lemma-ctx-b (fuel - 1) unfold rule-map lemmas lidx sorts ctx-facts cond-depth res (lidx.lidx-props) then SLit True else res
 
-simplify-sprop-once-ctx: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> SProp -> SProp
+simplify-sprop-once-ctx: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> SProp -> SProp
 simplify-sprop-once-ctx unfold rule-map lemmas lidx sorts ctx-facts cond-depth prop =
   simplify-sprop-once-ctx-f 8192 unfold rule-map lemmas lidx sorts ctx-facts cond-depth prop
 
-no-helper-unfold: String -> List STerm -> Option STerm
+no-helper-unfold: String -> list/List STerm -> Option STerm
 no-helper-unfold function arguments = None
 
 #[decreases(budget)]
-simplify-sprop-loop-ctx-b: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> Nat -> SProp -> SProp
+simplify-sprop-loop-ctx-b: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> Nat -> SProp -> SProp
 simplify-sprop-loop-ctx-b budget unfold rule-map lemmas lidx sorts ctx-facts cond-depth fuel prop =
   if budget == 0 || fuel == 0 then prop
   else
     let rewritten = simplify-sprop-once-ctx-f (budget - 1) no-helper-unfold rule-map lemmas lidx sorts ctx-facts cond-depth prop in
-    if not (sprop-equal rewritten prop) then
+    if bool/not (sprop-equal rewritten prop) then
       simplify-sprop-loop-ctx-b (budget - 1) unfold rule-map lemmas lidx sorts ctx-facts cond-depth (fuel - 1) rewritten
     else let next = simplify-sprop-once-ctx-f (budget - 1) unfold rule-map lemmas lidx sorts ctx-facts cond-depth prop in
       if sprop-equal next prop then prop
         else simplify-sprop-loop-ctx-b (budget - 1) unfold rule-map lemmas lidx sorts ctx-facts cond-depth (fuel - 1) next
 
 #[decreases(budget)]
-simplify-sprop-fixpoint-ctx-b: Nat -> (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> SProp -> SProp
+simplify-sprop-fixpoint-ctx-b: Nat -> (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> SProp -> SProp
 simplify-sprop-fixpoint-ctx-b budget unfold rule-map lemmas lidx sorts ctx-facts cond-depth prop =
   if budget == 0 then prop
   else simplify-sprop-loop-ctx-b (budget - 1) unfold rule-map lemmas lidx sorts ctx-facts cond-depth 16 prop
 
-simplify-sprop-fixpoint-ctx: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> Nat -> SProp -> SProp
+simplify-sprop-fixpoint-ctx: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> Nat -> SProp -> SProp
 simplify-sprop-fixpoint-ctx unfold rule-map lemmas lidx sorts ctx-facts cond-depth prop =
   simplify-sprop-fixpoint-ctx-b 8192 unfold rule-map lemmas lidx sorts ctx-facts cond-depth prop
 
-simplify-sprop-fixpoint: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> SProp -> SProp
+simplify-sprop-fixpoint: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> SProp -> SProp
 simplify-sprop-fixpoint unfold rule-map lemmas sorts prop =
   simplify-sprop-fixpoint-ctx unfold rule-map lemmas (build-slemma-index lemmas) sorts [] 0 prop
 
 -- Hypothesis unpacking, equality orientation, and bounded inter-reduction.
-unpack-sprop: SProp -> List SProp
+unpack-sprop: SProp -> list/List SProp
 unpack-sprop p = case p of
   SLit True -> []
   SAnd a b -> unpack-sprop a <> unpack-sprop b
   other -> [other]
 
-simplify-initial-hyps: (String -> List STerm -> Option STerm) -> List SLemma -> SSorts -> List SProp -> (List SProp, Bool)
+simplify-initial-hyps: (String -> list/List STerm -> Option STerm) -> list/List SLemma -> SSorts -> list/List SProp -> (list/List SProp, Bool)
 simplify-initial-hyps unfold lemmas sorts hyps = case hyps of
   [] -> ([], False)
   first : rest ->
@@ -1343,18 +1345,18 @@ simplify-initial-hyps unfold lemmas sorts hyps = case hyps of
     case simplify-initial-hyps unfold lemmas sorts rest of
       (more, contra) -> (unpack-sprop sp <> more, is-false || contra)
 
-collect-direct-eqs: List SProp -> List (STerm, STerm)
+collect-direct-eqs: list/List SProp -> list/List (STerm, STerm)
 collect-direct-eqs facts = case facts of
   [] -> []
   (SCmp Equal l r) : rest -> (l, r) : (collect-direct-eqs rest)
   other : rest -> collect-direct-eqs rest
 
-spair-has: STerm -> STerm -> List (STerm, STerm) -> Bool
+spair-has: STerm -> STerm -> list/List (STerm, STerm) -> Bool
 spair-has a b xs = case xs of
   [] -> False
   (x, y) : rest -> (sterm-equal a x && sterm-equal b y) || spair-has a b rest
 
-collect-antisym-scan: List SProp -> SMap (List (STerm, STerm)) -> List (STerm, STerm)
+collect-antisym-scan: list/List SProp -> SMap (list/List (STerm, STerm)) -> list/List (STerm, STerm)
 collect-antisym-scan facts seen = case facts of
   [] -> []
   (SCmp AtMost a b) : rest ->
@@ -1369,32 +1371,32 @@ collect-antisym-scan facts seen = case facts of
     in if has-rev then (b, a) : tail else tail
   other : rest -> collect-antisym-scan rest seen
 
-rule-insert-map: SRule -> SMap (List SRule) -> SMap (List SRule)
+rule-insert-map: SRule -> SMap (list/List SRule) -> SMap (list/List SRule)
 rule-insert-map rule rule-map = case rule of
   SRule lhs _ ->
     let h = sterm-hash lhs in
     let bucket = case sm-lookup-u64 h rule-map of Some xs -> xs; None -> [] in
     sm-set-u64 h (rule : bucket) rule-map
 
-build-rule-map: List SRule -> SMap (List SRule) -> SMap (List SRule)
+build-rule-map: list/List SRule -> SMap (list/List SRule) -> SMap (list/List SRule)
 build-rule-map rules acc = case rules of
   [] -> acc
   r : rest -> build-rule-map rest (rule-insert-map r acc)
 
-replace-rule-bucket: STerm -> STerm -> List SRule -> List SRule
+replace-rule-bucket: STerm -> STerm -> list/List SRule -> list/List SRule
 replace-rule-bucket lhs new-rhs rules = case rules of
   [] -> []
   (SRule f t) : rest ->
     if sterm-equal f lhs then (SRule f new-rhs) : rest
     else (SRule f t) : (replace-rule-bucket lhs new-rhs rest)
 
-replace-rule-rhs: STerm -> STerm -> List SRule -> SMap (List SRule) -> (List SRule, SMap (List SRule))
+replace-rule-rhs: STerm -> STerm -> list/List SRule -> SMap (list/List SRule) -> (list/List SRule, SMap (list/List SRule))
 replace-rule-rhs lhs new-rhs rules rule-map =
   let h = sterm-hash lhs in
   let bucket = case sm-lookup-u64 h rule-map of Some xs -> xs; None -> [] in
   (replace-rule-bucket lhs new-rhs rules, sm-set-u64 h (replace-rule-bucket lhs new-rhs bucket) rule-map)
 
-inter-reduce-rules: (String -> List STerm -> Option STerm) -> List SLemma -> SSorts -> SRule -> SMap (List SRule) -> List SRule -> (List SRule, List (STerm, STerm))
+inter-reduce-rules: (String -> list/List STerm -> Option STerm) -> list/List SLemma -> SSorts -> SRule -> SMap (list/List SRule) -> list/List SRule -> (list/List SRule, list/List (STerm, STerm))
 inter-reduce-rules unfold lemmas sorts new-rule single-map rules = case new-rule of
   SRule lhs rhs -> case rules of
     [] -> ([], [])
@@ -1403,12 +1405,12 @@ inter-reduce-rules unfold lemmas sorts new-rule single-map rules = case new-rule
         if sterm-contains olhs lhs then (kept, (olhs, orhs) : requeued)
         else if sterm-contains orhs lhs then
           let reduced-rhs = simplify-sterm unfold single-map lemmas sorts 32 orhs in
-          if not (sterm-equal olhs reduced-rhs) && not (sterm-contains reduced-rhs olhs) then
+          if bool/not (sterm-equal olhs reduced-rhs) && bool/not (sterm-contains reduced-rhs olhs) then
             ((SRule olhs reduced-rhs) : kept, requeued)
           else (kept, (olhs, reduced-rhs) : requeued)
         else ((SRule olhs orhs) : kept, requeued)
 
-complete-rules: (String -> List STerm -> Option STerm) -> List SLemma -> SSorts -> Nat -> List (STerm, STerm) -> List SRule -> SMap (List SRule) -> Bool -> (SMap (List SRule), Bool)
+complete-rules: (String -> list/List STerm -> Option STerm) -> list/List SLemma -> SSorts -> Nat -> list/List (STerm, STerm) -> list/List SRule -> SMap (list/List SRule) -> Bool -> (SMap (list/List SRule), Bool)
 complete-rules unfold lemmas sorts fuel queue rules rule-map contra =
   if fuel == 0 then (rule-map, contra)
   else case queue of
@@ -1435,7 +1437,7 @@ complete-rules unfold lemmas sorts fuel queue rules rule-map contra =
                         else (rules, rule-map) in
                   complete-rules unfold lemmas sorts (fuel - 1) (rest <> [(existing-rhs, rhs)]) next-rules next-map contra
               None ->
-                if list-length rules >= 64 then complete-rules unfold lemmas sorts (fuel - 1) rest rules rule-map contra
+                if length-nat rules >= 64 then complete-rules unfold lemmas sorts (fuel - 1) rest rules rule-map contra
                 else
                   let nr = SRule lhs rhs
                       single-map = rule-insert-map nr sm-empty
@@ -1444,7 +1446,7 @@ complete-rules unfold lemmas sorts fuel queue rules rule-map contra =
                       let next-rules = kept <> [nr] in
                       complete-rules unfold lemmas sorts (fuel - 1) (rest <> requeued) next-rules (build-rule-map next-rules sm-empty) contra
 
-simplify-hyps-with-rules: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SSorts -> List SProp -> (List SProp, Bool)
+simplify-hyps-with-rules: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SSorts -> list/List SProp -> (list/List SProp, Bool)
 simplify-hyps-with-rules unfold rule-map lemmas sorts facts = case facts of
   [] -> ([], False)
   first : rest ->
@@ -1453,17 +1455,17 @@ simplify-hyps-with-rules unfold rule-map lemmas sorts facts = case facts of
     case simplify-hyps-with-rules unfold rule-map lemmas sorts rest of
       (more, contra) -> (unpack-sprop sp <> more, is-false || contra)
 
-sprop-member: SProp -> List SProp -> Bool
+sprop-member: SProp -> list/List SProp -> Bool
 sprop-member wanted xs = case xs of
   [] -> False
   first : rest -> sprop-equal wanted first || sprop-member wanted rest
 
-sprop-member-map: SProp -> SMap (List SProp) -> Bool
+sprop-member-map: SProp -> SMap (list/List SProp) -> Bool
 sprop-member-map wanted fact-map = case sm-lookup-u64 (sprop-hash wanted) fact-map of
   None -> False
   Some bucket -> sprop-member wanted bucket
 
-build-fact-map: List SProp -> SMap (List SProp) -> SMap (List SProp)
+build-fact-map: list/List SProp -> SMap (list/List SProp) -> SMap (list/List SProp)
 build-fact-map facts acc = case facts of
   [] -> acc
   p : rest ->
@@ -1472,14 +1474,14 @@ build-fact-map facts acc = case facts of
     let next-acc = if sprop-member p bucket then acc else sm-set-u64 h (p : bucket) acc in
     build-fact-map rest next-acc
 
-has-contradictory-pair: List SProp -> SMap (List SProp) -> Bool
+has-contradictory-pair: list/List SProp -> SMap (list/List SProp) -> Bool
 has-contradictory-pair facts fact-map = case facts of
   [] -> False
   first : rest ->
     let neg = simplify-sprop-once no-unfold sm-empty [] empty-ssorts (negate-sprop first) in
     sprop-member-map neg fact-map || has-contradictory-pair rest fact-map
 
-build-simp-context: (String -> List STerm -> Option STerm) -> List SLemma -> SSorts -> List SProp -> SContext
+build-simp-context: (String -> list/List STerm -> Option STerm) -> list/List SLemma -> SSorts -> list/List SProp -> SContext
 build-simp-context unfold lemmas sorts raw-hyps =
   case simplify-initial-hyps unfold lemmas sorts raw-hyps of
     (initial-facts, contra0) ->
@@ -1492,7 +1494,7 @@ build-simp-context unfold lemmas sorts raw-hyps =
                   contra = contra1 || contra2 || has-contradictory-pair simplified-facts fact-map
               in SContext rule-map fact-map simplified-facts contra
 
-prove-subgoal: (String -> List STerm -> Option STerm) -> SContext -> List SLemma -> SLemmaIndex -> SSorts -> Nat -> SProp -> Bool
+prove-subgoal: (String -> list/List STerm -> Option STerm) -> SContext -> list/List SLemma -> SLemmaIndex -> SSorts -> Nat -> SProp -> Bool
 prove-subgoal unfold ctx lemmas lidx sorts depth goal =
   let norm = simplify-sprop-fixpoint-ctx unfold (ctx.ctx-rules) lemmas lidx sorts (ctx.ctx-fact-list) 0 goal in
   case norm of
@@ -1506,10 +1508,10 @@ prove-subgoal unfold ctx lemmas lidx sorts depth goal =
           other2 -> ctx.ctx-contra)
       else ctx.ctx-contra
 
-simp-prove: (String -> List STerm -> Option STerm) -> List SProp -> SProp -> Bool
+simp-prove: (String -> list/List STerm -> Option STerm) -> list/List SProp -> SProp -> Bool
 simp-prove unfold hyps goal = simp-prove-with unfold [] empty-ssorts hyps goal
 
-simp-prove-with: (String -> List STerm -> Option STerm) -> List SLemma -> SSorts -> List SProp -> SProp -> Bool
+simp-prove-with: (String -> list/List STerm -> Option STerm) -> list/List SLemma -> SSorts -> list/List SProp -> SProp -> Bool
 simp-prove-with unfold lemmas sorts hyps goal =
   let lidx = build-slemma-index lemmas in
   case simplify-sprop-fixpoint-ctx unfold sm-empty lemmas lidx sorts [] 0 goal of
@@ -1518,7 +1520,7 @@ simp-prove-with unfold lemmas sorts hyps goal =
       let ctx = build-simp-context unfold lemmas sorts hyps in
       prove-subgoal unfold ctx lemmas lidx sorts 12 goal
 
-simp-step-with: (String -> List STerm -> Option STerm) -> List SLemma -> SSorts -> List SProp -> SProp -> SSimpStep
+simp-step-with: (String -> list/List STerm -> Option STerm) -> list/List SLemma -> SSorts -> list/List SProp -> SProp -> SSimpStep
 simp-step-with unfold lemmas sorts hyps goal =
   let lidx = build-slemma-index lemmas in
   case simplify-sprop-fixpoint-ctx unfold sm-empty lemmas lidx sorts [] 0 goal of
@@ -1532,7 +1534,7 @@ simp-step-with unfold lemmas sorts hyps goal =
           SLit True -> SSimpClosed
           other2 -> SSimpTransformed next-goal (ctx.ctx-fact-list)
 
-simplify-hyps-ctx-pass: (String -> List STerm -> Option STerm) -> SMap (List SRule) -> List SLemma -> SLemmaIndex -> SSorts -> List SProp -> List SProp -> (List SProp, Bool)
+simplify-hyps-ctx-pass: (String -> list/List STerm -> Option STerm) -> SMap (list/List SRule) -> list/List SLemma -> SLemmaIndex -> SSorts -> list/List SProp -> list/List SProp -> (list/List SProp, Bool)
 simplify-hyps-ctx-pass unfold rule-map lemmas lidx sorts all-facts remaining = case remaining of
   [] -> ([], False)
   first : rest ->
@@ -1541,7 +1543,7 @@ simplify-hyps-ctx-pass unfold rule-map lemmas lidx sorts all-facts remaining = c
     case simplify-hyps-ctx-pass unfold rule-map lemmas lidx sorts all-facts rest of
       (more, contra) -> (unpack-sprop sp <> more, is-false || contra)
 
-simp-all-step-with: (String -> List STerm -> Option STerm) -> List SLemma -> SSorts -> List SProp -> SProp -> SSimpStep
+simp-all-step-with: (String -> list/List STerm -> Option STerm) -> list/List SLemma -> SSorts -> list/List SProp -> SProp -> SSimpStep
 simp-all-step-with unfold lemmas sorts hyps goal =
   let lidx = build-slemma-index lemmas
       ctx1 = build-simp-context unfold lemmas sorts hyps
@@ -1553,7 +1555,7 @@ simp-all-step-with unfold lemmas sorts hyps goal =
 
 -- Top-down non-recursive rewrite for `rw [h]`: replaces matching occurrences
 -- once without recursing into the replacement, guaranteeing termination.
-rw-sterm-single: List (String, SParamSort) -> SSorts -> STerm -> STerm -> STerm -> (STerm, Bool)
+rw-sterm-single: list/List (String, SParamSort) -> SSorts -> STerm -> STerm -> STerm -> (STerm, Bool)
 rw-sterm-single params sorts lhs rhs term =
   case match-sterm-pat params sorts lhs term [] of
     Some subst | complete-lemma-substitution params subst -> (subst-sterm-map subst rhs, True)
@@ -1579,7 +1581,7 @@ rw-sterm-single params sorts lhs rhs term =
         (SArg nx nxs, cx || cxs)
       other -> (term, False)
 
-rw-sprop-single: List (String, SParamSort) -> SSorts -> STerm -> STerm -> SProp -> (SProp, Bool)
+rw-sprop-single: list/List (String, SParamSort) -> SSorts -> STerm -> STerm -> SProp -> (SProp, Bool)
 rw-sprop-single params sorts lhs rhs prop = case prop of
   SLit b -> (SLit b, False)
   SAtom name -> (SAtom name, False)

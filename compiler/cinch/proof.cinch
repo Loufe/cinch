@@ -11,13 +11,17 @@
 -- This is the compiled certificate-check tier, not a reflected soundness
 -- theorem. Source obligations are not discharged by this module alone.
 
+import data/list as list
+import data/string as string
+import data/bytes as bytes
+import data/nat as nat
 import algebra/semigroup
-import data/bytes (bytes-len, bytes-get)
-import data/int (int-div, int-from-i64, int-rem, int-to-i64)
+import data/bytes (len, get)
+import data/int (div, from-i64, rem, to-i64)
 import data/machine (min-bound-i64)
-import data/nat (nat-to-i64, nat-from-int, checked-nat-to-i64)
+import data/nat (from-int, checked-to-i64)
 import data/array-list (ArrayList, arraylist-empty, arraylist-get, arraylist-push)
-import data/string (string-compare, string-to-bytes)
+import data/string (compare, to-bytes)
 import prim/machine (wrapping-i64-to-u32, wrapping-i64-to-u64, wrapping-add-u32, wrapping-mul-u64, bit-and-u64, bit-or-u64, bit-xor-u64, wrapping-shl-u64, wrapping-shr-u64, eq-u64, ne-u64)
 import relation/eq (Eq)
 import text/show (Show)
@@ -85,12 +89,12 @@ data Citation
   | Derived: Nat -> Citation
 
 data Certificate
-  | Farkas: List (Int, Citation) -> Certificate
+  | Farkas: list/List (Int, Citation) -> Certificate
   | Split: Citation -> Certificate -> Certificate -> Certificate
   -- Chvatal-Gomory / GCD cut: positive combination `weights` whose variable
   -- coefficients are all divisible by `divisor > 1`; pushes the floor-tightened
   -- row onto `derived` and refutes the rest with `continuation`.
-  | GcdCut: List (Int, Citation) -> Int -> Certificate -> Certificate
+  | GcdCut: list/List (Int, Citation) -> Int -> Certificate -> Certificate
   -- Sound integer case split over valid linear `Arithmetic` expression and
   -- integer bound `k`: left pushes `expr <= k`, right pushes `expr >= k + 1`.
   | IntSplit: Arithmetic -> Int -> Certificate -> Certificate -> Certificate
@@ -153,11 +157,11 @@ instance Eq_Proposition: Eq Proposition
 valid-arithmetic: Arithmetic -> Bool
 valid-arithmetic a = case a of
   AInteger n -> True
-  AVariable name -> string-length name > 0
+  AVariable name -> string/length name > 0
   APlus x y -> valid-arithmetic x && valid-arithmetic y
   AMinus x y -> valid-arithmetic x && valid-arithmetic y
   ATimes x y -> valid-arithmetic x && valid-arithmetic y
-  ACall name args -> string-length name > 0 && valid-arguments args
+  ACall name args -> string/length name > 0 && valid-arguments args
   other -> False
 valid-arguments: Arithmetic -> Bool
 valid-arguments args = case args of
@@ -191,13 +195,13 @@ normal-comparison positive op a b = case op of
     else PEither (PCompare Less a b) (PCompare Less b a)
   Unequal -> if not positive then PBoth (PCompare AtMost b a) (PCompare AtMost a b)
     else PEither (PCompare Less a b) (PCompare Less b a)
-conjuncts-onto: Proposition -> List Proposition -> List Proposition
+conjuncts-onto: Proposition -> list/List Proposition -> list/List Proposition
 conjuncts-onto p rest = case p of
   PBoth a b -> conjuncts-onto a (conjuncts-onto b rest)
   other -> p : rest
-conjuncts: Proposition -> List Proposition
+conjuncts: Proposition -> list/List Proposition
 conjuncts p = conjuncts-onto p []
-at: forall a. Nat -> List a -> Option a
+at: forall a. Nat -> list/List a -> Option a
 at index xs = nth index xs
 citation-equal: Citation -> Citation -> Bool
 citation-equal a b = case (a, b) of
@@ -206,7 +210,7 @@ citation-equal a b = case (a, b) of
   (Alternative depth c, Alternative other d) -> depth == other && c == d
   (Derived a, Derived b) -> a == b
   other -> False
-cited: List Proposition -> Proposition -> List Proposition -> Citation -> Option Proposition
+cited: list/List Proposition -> Proposition -> list/List Proposition -> Citation -> Option Proposition
 cited hypotheses goal alternatives reference = case reference of
   Hypothesis index conjunct -> case at index hypotheses of
     Some h -> at conjunct (conjuncts (normal True h))
@@ -220,12 +224,12 @@ cited hypotheses goal alternatives reference = case reference of
 -- Affine expressions and rows are private. Certificate data contains
 -- citations and positive multipliers only; the checker reconstructs rows.
 data Row = {
-  terms: List (Arithmetic, Int),
+  terms: list/List (Arithmetic, Int),
   constant: Int,
 }
 data SearchRow = {
   field0: Row,
-  field1: List (Int, Citation),
+  field1: list/List (Int, Citation),
 }
 -- A trusted row must encode mathematical arithmetic. On a word-backed
 -- evaluator a wrapped bound or coefficient must never become evidence.
@@ -245,9 +249,9 @@ exact-scale by x =
   if by == 1 then Some x
   else if by == -1 then exact-sub 0 x
   else if by == 0 then Some 0
-  else let z = by * x in if int-div z by == x then Some z else None
+  else let z = by * x in if div z by == x then Some z else None
 
-add-term: Arithmetic -> Int -> List (Arithmetic, Int) -> Option (List (Arithmetic, Int))
+add-term: Arithmetic -> Int -> list/List (Arithmetic, Int) -> Option (list/List (Arithmetic, Int))
 add-term key amount terms = if amount == 0 then Some terms else case terms of
   [] -> Some [(key, amount)]
   (other, coefficient) : rest -> if arithmetic-equal key other then
@@ -260,7 +264,7 @@ add-term key amount terms = if amount == 0 then Some terms else case terms of
 
 -- Fuse scaling and merging so a citation never constructs a temporary
 -- scaled list. A failed operation invalidates the entire row.
-add-scaled-terms: Int -> List (Arithmetic, Int) -> List (Arithmetic, Int) -> Option (List (Arithmetic, Int))
+add-scaled-terms: Int -> list/List (Arithmetic, Int) -> list/List (Arithmetic, Int) -> Option (list/List (Arithmetic, Int))
 add-scaled-terms by terms acc = case terms of
   [] -> Some acc
   (key, coefficient) : rest -> case exact-scale by coefficient of
@@ -276,7 +280,7 @@ add-scaled-row by row total = case (row, total) of
           (case exact-scale by x of Some z -> exact-add y z; None -> None) in
     merge-row by xs ys constant
 
-merge-row: Int -> List (Arithmetic, Int) -> List (Arithmetic, Int) -> Option Int -> Option Row
+merge-row: Int -> list/List (Arithmetic, Int) -> list/List (Arithmetic, Int) -> Option Int -> Option Row
 merge-row by xs ys constant = case constant of
   None -> None
   Some n -> case add-scaled-terms by xs ys of
@@ -332,16 +336,16 @@ contradiction row = case row of Row [] constant -> constant < 0; other -> False
 -- branch premise or stored result is accepted as a source assumption.
 floor-div: Int -> Int -> Int
 floor-div c g = if g <= 0 then 0 else
-  let q = int-div c g
-      r = int-rem c g
+  let q = div c g
+      r = rem c g
   in if r < 0 then q - 1 else q
-terms-divisible: Int -> List (Arithmetic, Int) -> Bool
-terms-divisible g terms = if g <= 1 then False else all (\(key, amount) -> int-rem amount g == 0) terms
+terms-divisible: Int -> list/List (Arithmetic, Int) -> Bool
+terms-divisible g terms = if g <= 1 then False else all (\(key, amount) -> rem amount g == 0) terms
 -- Derived citations are numbered in insertion order. Each split extends
 -- its own persistent prefix, so siblings can reuse the same next index.
-cited-row: List Proposition -> Proposition -> List Proposition -> ArrayList Row -> Citation -> Option Row
+cited-row: list/List Proposition -> Proposition -> list/List Proposition -> ArrayList Row -> Citation -> Option Row
 cited-row hypotheses goal alternatives derived reference = case reference of
-  Derived id -> (case checked-nat-to-i64 id of
+  Derived id -> (case checked-to-i64 id of
     Some index -> arraylist-get derived (wrapping-i64-to-u64 index)
     None -> None)
   other -> case cited hypotheses goal alternatives reference of
@@ -356,7 +360,7 @@ cited-row hypotheses goal alternatives derived reference = case reference of
 -- This weakening is valid only for bounds, never affine coefficients.
 add-bounds: Int -> Int -> Option Int
 add-bounds x y = case exact-add x y of
-  None -> if x < 0 && y < 0 then Some (int-from-i64 min-bound-i64) else None
+  None -> if x < 0 && y < 0 then Some (from-i64 min-bound-i64) else None
   sum -> sum
 
 scaled-bound: Int -> Int -> Int -> Int -> Option Int
@@ -366,7 +370,7 @@ scaled-bound a x b y = case exact-scale a x of
     None -> None
     Some by -> add-bounds ax by
 
-sum-citations: List Proposition -> Proposition -> List Proposition -> ArrayList Row -> List (Int, Citation) -> Option Row
+sum-citations: list/List Proposition -> Proposition -> list/List Proposition -> ArrayList Row -> list/List (Int, Citation) -> Option Row
 sum-citations hypotheses goal alternatives derived weights = case weights of
   [] -> Some (Row [] 0)
   [(1, reference)] -> cited-row hypotheses goal alternatives derived reference
@@ -403,7 +407,7 @@ bound-implies claim wanted = case (claim, wanted) of
       || (arithmetic-equal a x && ordered-endpoints strict-ok b y)
   other -> False
 
-direct-bound: List Proposition -> Proposition -> List (Int, Citation) -> Bool
+direct-bound: list/List Proposition -> Proposition -> list/List (Int, Citation) -> Bool
 direct-bound hypotheses goal weights = case weights of
   [(1, Hypothesis h c), (1, NegatedGoal 0)] ->
     (case cited hypotheses goal [] (Hypothesis h c) of
@@ -411,7 +415,7 @@ direct-bound hypotheses goal weights = case weights of
       None -> False)
   other -> False
 
-check-refutation: List Proposition -> Proposition -> List Proposition -> ArrayList Row -> Certificate -> Bool
+check-refutation: list/List Proposition -> Proposition -> list/List Proposition -> ArrayList Row -> Certificate -> Bool
 check-refutation hypotheses goal alternatives derived certificate = case certificate of
   Farkas [] -> False
   Farkas weights -> direct-bound hypotheses goal weights ||
@@ -441,14 +445,14 @@ check-refutation hypotheses goal alternatives derived certificate = case certifi
               check-refutation hypotheses goal alternatives (arraylist-push derived le-row) left
               && check-refutation hypotheses goal alternatives (arraylist-push derived ge-row) right
             other -> False
-check-normal-proof: List Proposition -> Proposition -> Proof -> Bool
+check-normal-proof: list/List Proposition -> Proposition -> Proof -> Bool
 check-normal-proof hypotheses goal evidence = case evidence of
   Trivial -> case normal True goal of PTruth -> True; other -> False
   Conjunction left right -> case normal True goal of
     PBoth a b -> check-normal-proof hypotheses a left && check-normal-proof hypotheses b right
     other -> False
   Refutation certificate -> check-refutation hypotheses goal [] arraylist-empty certificate
-check-proof: List Proposition -> Proposition -> Proof -> Bool
+check-proof: list/List Proposition -> Proposition -> Proof -> Bool
 check-proof hypotheses goal evidence = all valid-proposition hypotheses && valid-proposition goal && check-normal-proof hypotheses goal evidence
 
 -- Untrusted dense-ID Fourier-Motzkin and Omega search. Elimination never
@@ -459,31 +463,31 @@ int-abs x = if x < 0 then 0 - x else x
 #[decreases(fuel)]
 int-gcd-pos-f: Nat -> Int -> Int -> Int
 int-gcd-pos-f fuel a b =
-  if fuel == 0 || b <= 0 then a else int-gcd-pos-f (fuel - 1) b (int-rem a b)
+  if fuel == 0 || b <= 0 then a else int-gcd-pos-f (fuel - 1) b (rem a b)
 
 int-gcd-pos: Int -> Int -> Int
 int-gcd-pos a b =
   let ab = int-abs b in
-  if 0 <= ab then int-gcd-pos-f (nat-from-int ab + 1) a b else a
+  if 0 <= ab then int-gcd-pos-f (from-int ab + 1) a b else a
 int-gcd: Int -> Int -> Int
 int-gcd a b =
   let ab = int-abs b in
-  if 0 <= ab then int-gcd-pos-f (nat-from-int ab + 1) a ab else a
-terms-gcd-acc: Int -> List (Arithmetic, Int) -> Int
+  if 0 <= ab then int-gcd-pos-f (from-int ab + 1) a ab else a
+terms-gcd-acc: Int -> list/List (Arithmetic, Int) -> Int
 terms-gcd-acc g terms = if g == 1 then 1 else case terms of
   [] -> g
   (key, amount) : rest -> terms-gcd-acc (int-gcd g amount) rest
-terms-gcd: List (Arithmetic, Int) -> Int
+terms-gcd: list/List (Arithmetic, Int) -> Int
 terms-gcd terms = terms-gcd-acc 0 terms
-weights-gcd-acc: Int -> List (Int, Citation) -> Int
+weights-gcd-acc: Int -> list/List (Int, Citation) -> Int
 weights-gcd-acc g weights = if g == 1 then 1 else case weights of
   [] -> g
   (coefficient, reference) : rest -> weights-gcd-acc (int-gcd g coefficient) rest
-div-terms: Int -> List (Arithmetic, Int) -> List (Arithmetic, Int)
-div-terms g terms = if g <= 1 then terms else map (\(key, amount) -> (key, int-div amount g)) terms
-div-weights: Int -> List (Int, Citation) -> List (Int, Citation)
-div-weights g weights = if g <= 1 then weights else map (\(coefficient, reference) -> (int-div coefficient g, reference)) weights
-normalize-weights: List (Int, Citation) -> List (Int, Citation)
+div-terms: Int -> list/List (Arithmetic, Int) -> list/List (Arithmetic, Int)
+div-terms g terms = if g <= 1 then terms else map (\(key, amount) -> (key, div amount g)) terms
+div-weights: Int -> list/List (Int, Citation) -> list/List (Int, Citation)
+div-weights g weights = if g <= 1 then weights else map (\(coefficient, reference) -> (div coefficient g, reference)) weights
+normalize-weights: list/List (Int, Citation) -> list/List (Int, Citation)
 normalize-weights weights = let g = weights-gcd-acc 0 weights in
   if g <= 1 then weights else div-weights g weights
 normalize-search-row: SearchRow -> SearchRow
@@ -491,7 +495,7 @@ normalize-search-row row = case row of
   SearchRow (Row terms constant) weights ->
     let g = weights-gcd-acc (terms-gcd-acc (int-abs constant) terms) weights in
     if g <= 1 then row
-    else SearchRow (Row (div-terms g terms) (int-div constant g)) (div-weights g weights)
+    else SearchRow (Row (div-terms g terms) (div constant g)) (div-weights g weights)
 arithmetic-tag: Arithmetic -> Int
 arithmetic-tag a = case a of
   AInteger _ -> 0
@@ -505,7 +509,7 @@ arithmetic-tag a = case a of
 cmp-int: Int -> Int -> Int
 cmp-int a b = if a < b then -1 else if a > b then 1 else 0
 cmp-string: String -> String -> Int
-cmp-string a b = let o = string-compare a b in if o < 0 then -1 else if o > 0 then 1 else 0
+cmp-string a b = let o = compare a b in if o < 0 then -1 else if o > 0 then 1 else 0
 arithmetic-compare: Arithmetic -> Arithmetic -> Int
 arithmetic-compare a b = case (a, b) of
   (AInteger x, AInteger y) -> cmp-int x y
@@ -517,7 +521,7 @@ arithmetic-compare a b = case (a, b) of
   (AArgument x xs, AArgument y ys) -> let c = arithmetic-compare x y in if c == 0 then arithmetic-compare xs ys else c
   (AArgumentsEnd, AArgumentsEnd) -> 0
   other -> cmp-int (arithmetic-tag a) (arithmetic-tag b)
-insert-sorted-term: Arithmetic -> Int -> List (Arithmetic, Int) -> List (Arithmetic, Int)
+insert-sorted-term: Arithmetic -> Int -> list/List (Arithmetic, Int) -> list/List (Arithmetic, Int)
 insert-sorted-term key amount terms = if amount == 0 then terms else case terms of
   [] -> [(key, amount)]
   (other, coefficient) : rest ->
@@ -526,14 +530,14 @@ insert-sorted-term key amount terms = if amount == 0 then terms else case terms 
     else if ord == 0 then
       (if coefficient + amount == 0 then rest else (other, coefficient + amount) : rest)
     else (other, coefficient) : (insert-sorted-term key amount rest)
-canonicalize-terms: List (Arithmetic, Int) -> List (Arithmetic, Int)
+canonicalize-terms: list/List (Arithmetic, Int) -> list/List (Arithmetic, Int)
 canonicalize-terms terms = case terms of
   [] -> []
   (key, amount) : rest -> insert-sorted-term key amount (canonicalize-terms rest)
 canonicalize-search-row: SearchRow -> SearchRow
 canonicalize-search-row row = case row of
   SearchRow (Row terms constant) weights -> SearchRow (Row (canonicalize-terms terms) constant) weights
-merge-scaled-terms: Int -> List (Arithmetic, Int) -> Int -> List (Arithmetic, Int) -> List (Arithmetic, Int)
+merge-scaled-terms: Int -> list/List (Arithmetic, Int) -> Int -> list/List (Arithmetic, Int) -> list/List (Arithmetic, Int)
 merge-scaled-terms x first y second = case (first, second) of
   ([], []) -> []
   ([], (k, b) : rest) -> let v = y * b in if v == 0 then merge-scaled-terms x first y rest else (k, v) : (merge-scaled-terms x first y rest)
@@ -546,18 +550,18 @@ merge-scaled-terms x first y second = case (first, second) of
       let v = y * b in if v == 0 then merge-scaled-terms x first y r2 else (k2, v) : (merge-scaled-terms x first y r2)
     else
       let v = x * a + y * b in if v == 0 then merge-scaled-terms x r1 y r2 else (k1, v) : (merge-scaled-terms x r1 y r2)
-scale-dir: Int -> Bool -> List (Arithmetic, Int) -> List (Arithmetic, Int)
-scale-dir g neg terms = if g <= 0 then terms else map (\(k, a) -> let q = int-div a g in (k, if neg then 0 - q else q)) terms
-weighted-add: Int -> Citation -> List (Int, Citation) -> List (Int, Citation)
+scale-dir: Int -> Bool -> list/List (Arithmetic, Int) -> list/List (Arithmetic, Int)
+scale-dir g neg terms = if g <= 0 then terms else map (\(k, a) -> let q = div a g in (k, if neg then 0 - q else q)) terms
+weighted-add: Int -> Citation -> list/List (Int, Citation) -> list/List (Int, Citation)
 weighted-add by reference weights = case weights of
   [] -> [(by, reference)]
   (coefficient, old) : rest -> if citation-equal reference old then (coefficient + by, old) : rest
     else (coefficient, old) : (weighted-add by reference rest)
-weighted-plus: List (Int, Citation) -> List (Int, Citation) -> List (Int, Citation)
+weighted-plus: list/List (Int, Citation) -> list/List (Int, Citation) -> list/List (Int, Citation)
 weighted-plus first second = foldl (\acc (by, reference) -> weighted-add by reference acc) second first
-weighted-scale: Int -> List (Int, Citation) -> List (Int, Citation)
+weighted-scale: Int -> list/List (Int, Citation) -> list/List (Int, Citation)
 weighted-scale by weights = map (\(coefficient, reference) -> (by * coefficient, reference)) weights
-coefficient: Arithmetic -> List (Arithmetic, Int) -> Int
+coefficient: Arithmetic -> list/List (Arithmetic, Int) -> Int
 coefficient key terms = case terms of [] -> 0; (other, amount) : rest -> if arithmetic-equal key other then amount else coefficient key rest
 row-coefficient: Arithmetic -> SearchRow -> Int
 row-coefficient key row = case row of SearchRow (Row terms constant) weights -> coefficient key terms
@@ -571,12 +575,12 @@ combine-pair key positive negative =
       an = 0 - row-coefficient key negative
       g = int-gcd ap an
   in if g <= 1 then combine an positive ap negative
-  else combine (int-div an g) positive (int-div ap g) negative
-opposite-certificate: Int -> Int -> List (Int, Citation) -> Int -> Int -> List (Int, Citation) -> Option Certificate
+  else combine (div an g) positive (div ap g) negative
+opposite-certificate: Int -> Int -> list/List (Int, Citation) -> Int -> Int -> list/List (Int, Citation) -> Option Certificate
 opposite-certificate g1 c1 w1 g2 c2 w2 =
   if c1 >= 0 && c2 >= 0 then None else
   let d = int-gcd g1 g2 in
-  let (a, b) = if d <= 1 then (g2, g1) else (int-div g2 d, int-div g1 d) in
+  let (a, b) = if d <= 1 then (g2, g1) else (div g2 d, div g1 d) in
   case scaled-bound a c1 b c2 of
     Some bound | bound < 0 ->
       let combined = weighted-plus (weighted-scale a w1) (weighted-scale b w2) in
@@ -584,14 +588,14 @@ opposite-certificate g1 c1 w1 g2 c2 w2 =
     _ -> None
 
 data OmegaCut = {
-  cut-weights: List (Int, Citation),
+  cut-weights: list/List (Int, Citation),
   cut-divisor: Int,
   cut-row: Row,
 }
 data OmegaFmResult
   | OmegaRefuted: Certificate -> OmegaFmResult
-  | OmegaCuts: List OmegaCut -> OmegaFmResult
-  | OmegaFeasible: Option (List (Arithmetic, Int), Int, Int) -> OmegaFmResult
+  | OmegaCuts: list/List OmegaCut -> OmegaFmResult
+  | OmegaFeasible: Option (list/List (Arithmetic, Int), Int, Int) -> OmegaFmResult
 
 -- Unboxed 256-bit set and radix-4 trie for dense variable IDs in FM/Omega.
 data PBitSet = {
@@ -607,7 +611,7 @@ pbs-empty = PBitSet 0 0 0 0
 pbs-word-mask: Int -> U64
 pbs-word-mask bit =
   if 0 <= bit && bit <= 63 then
-    wrapping-shl-u64 1 (wrapping-i64-to-u32 (int-to-i64 bit))
+    wrapping-shl-u64 1 (wrapping-i64-to-u32 (to-i64 bit))
   else 0
 
 pbs-has: Int -> PBitSet -> Bool
@@ -644,10 +648,10 @@ pm-empty = PMEmpty
 
 pm-u64-of-int: Int -> U64
 pm-u64-of-int x =
-  if -9223372036854775808 <= x && x <= 9223372036854775807 then wrapping-i64-to-u64 (int-to-i64 x)
+  if -9223372036854775808 <= x && x <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 x)
   else
-    let r = int-rem x 9223372036854775807 in
-    if -9223372036854775808 <= r && r <= 9223372036854775807 then wrapping-i64-to-u64 (int-to-i64 r)
+    let r = rem x 9223372036854775807 in
+    if -9223372036854775808 <= r && r <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 r)
     else 0
 
 pm-lookup-u64-at: forall a. Nat -> U32 -> U64 -> PMap a -> Option a
@@ -709,7 +713,7 @@ pm-set-u64 key val m = pm-set-u64-at 32 0 key val m
 pm-set: forall a. Int -> a -> PMap a -> PMap a
 pm-set key val m = pm-set-u64-at 32 0 (pm-u64-of-int key) val m
 
-pm-values: forall a. PMap a -> List a -> List a
+pm-values: forall a. PMap a -> list/List a -> list/List a
 pm-values m acc = case m of
   PMEmpty -> acc
   PMLeaf _ v -> v : acc
@@ -720,13 +724,13 @@ pm-mix-u64 h x = wrapping-mul-u64 (bit-xor-u64 h x) 1099511628211
 
 pm-bytes-hash: Bytes -> Nat -> U64 -> U64
 pm-bytes-hash bs i h =
-  if i < bytes-len bs then
-    let b = wrapping-i64-to-u64 (nat-to-i64 (bytes-get bs i)) in
+  if i < bytes/len bs then
+    let b = wrapping-i64-to-u64 (nat/to-i64 (get bs i)) in
     pm-bytes-hash bs (i + 1) (pm-mix-u64 h b)
   else h
 
 pm-str-hash: String -> U64
-pm-str-hash s = pm-bytes-hash (string-to-bytes s) 0 14695981039346656037
+pm-str-hash s = pm-bytes-hash (to-bytes s) 0 14695981039346656037
 
 parith-hash: Arithmetic -> U64
 parith-hash term = case term of
@@ -739,24 +743,24 @@ parith-hash term = case term of
   AArgument x rest -> pm-mix-u64 (pm-mix-u64 47 (parith-hash x)) (parith-hash rest)
   AArgumentsEnd -> 53
 
-idir-hash-acc: List (Int, Int) -> U64 -> U64
+idir-hash-acc: list/List (Int, Int) -> U64 -> U64
 idir-hash-acc xs h = case xs of
   [] -> h
   (v, a) : rest -> idir-hash-acc rest (pm-mix-u64 (pm-mix-u64 h (pm-u64-of-int v)) (pm-u64-of-int a))
 
-idir-hash: List (Int, Int) -> U64
+idir-hash: list/List (Int, Int) -> U64
 idir-hash xs = idir-hash-acc xs 14695981039346656037
 
 data PVarTab = {
   pvt-next: Int,
   pvt-by-id: PMap Arithmetic,
-  pvt-by-hash: PMap (List (Arithmetic, Int)),
+  pvt-by-hash: PMap (list/List (Arithmetic, Int)),
 
 }
 pvt-empty: PVarTab
 pvt-empty = PVarTab 0 pm-empty pm-empty
 
-pvt-bucket-find: Arithmetic -> List (Arithmetic, Int) -> Option Int
+pvt-bucket-find: Arithmetic -> list/List (Arithmetic, Int) -> Option Int
 pvt-bucket-find k xs = case xs of
   [] -> None
   (a, id) : rest -> if arithmetic-equal k a then Some id else pvt-bucket-find k rest
@@ -773,21 +777,21 @@ pvt-intern k vt =
       in (id, vt1)
 
 data IFmRow = {
-  ifr-terms: List (Int, Int),
+  ifr-terms: list/List (Int, Int),
   ifr-const: Int,
-  ifr-weights: List (Int, Citation),
+  ifr-weights: list/List (Int, Citation),
   ifr-bits: PBitSet,
 
 }
-ipbs-of-terms-acc: List (Int, Int) -> PBitSet -> PBitSet
+ipbs-of-terms-acc: list/List (Int, Int) -> PBitSet -> PBitSet
 ipbs-of-terms-acc ts acc = case ts of
   [] -> acc
   (v, _) : rest -> ipbs-of-terms-acc rest (pbs-set v acc)
 
-ipbs-of-terms: List (Int, Int) -> PBitSet
+ipbs-of-terms: list/List (Int, Int) -> PBitSet
 ipbs-of-terms ts = ipbs-of-terms-acc ts pbs-empty
 
-iinsert-term: Int -> Int -> List (Int, Int) -> List (Int, Int)
+iinsert-term: Int -> Int -> list/List (Int, Int) -> list/List (Int, Int)
 iinsert-term v amount terms =
   if amount == 0 then terms
   else case terms of
@@ -799,7 +803,7 @@ iinsert-term v amount terms =
         if s == 0 then rest else (u, s) : rest
       else (u, c) : (iinsert-term v amount rest)
 
-iintern-terms: List (Arithmetic, Int) -> PVarTab -> List (Int, Int) -> (List (Int, Int), PVarTab)
+iintern-terms: list/List (Arithmetic, Int) -> PVarTab -> list/List (Int, Int) -> (list/List (Int, Int), PVarTab)
 iintern-terms terms vt acc = case terms of
   [] -> (acc, vt)
   (k, a) : rest ->
@@ -808,35 +812,35 @@ iintern-terms terms vt acc = case terms of
       let (v, vt1) = pvt-intern k vt in
       iintern-terms rest vt1 (iinsert-term v a acc)
 
-iterms-gcd-acc: Int -> List (Int, Int) -> Int
+iterms-gcd-acc: Int -> list/List (Int, Int) -> Int
 iterms-gcd-acc g terms =
   if g == 1 then 1
   else case terms of
     [] -> g
     (_, a) : rest -> iterms-gcd-acc (int-gcd g a) rest
 
-iterms-gcd: List (Int, Int) -> Int
+iterms-gcd: list/List (Int, Int) -> Int
 iterms-gcd terms = iterms-gcd-acc 0 terms
 
-idiv-iterms: Int -> List (Int, Int) -> List (Int, Int)
-idiv-iterms g terms = if g <= 1 then terms else map (\(v, a) -> (v, int-div a g)) terms
+idiv-iterms: Int -> list/List (Int, Int) -> list/List (Int, Int)
+idiv-iterms g terms = if g <= 1 then terms else map (\(v, a) -> (v, div a g)) terms
 
-iscale-idir: Int -> Bool -> List (Int, Int) -> List (Int, Int)
+iscale-idir: Int -> Bool -> list/List (Int, Int) -> list/List (Int, Int)
 iscale-idir g neg terms = if g <= 0 then terms else case terms of
   [] -> []
   (v, a) : rest ->
-    let q = int-div a g in
+    let q = div a g in
     (v, if neg then 0 - q else q) : (iscale-idir g neg rest)
 
-inormalize-row: List (Int, Int) -> Int -> List (Int, Citation) -> IFmRow
+inormalize-row: list/List (Int, Int) -> Int -> list/List (Int, Citation) -> IFmRow
 inormalize-row terms constant weights =
   let g = weights-gcd-acc (iterms-gcd-acc (int-abs constant) terms) weights in
   if g <= 1 then IFmRow terms constant weights (ipbs-of-terms terms)
   else
     let nt = idiv-iterms g terms in
-    IFmRow nt (int-div constant g) (div-weights g weights) (ipbs-of-terms nt)
+    IFmRow nt (div constant g) (div-weights g weights) (ipbs-of-terms nt)
 
-imerge-scaled-terms: Int -> List (Int, Int) -> Int -> List (Int, Int) -> List (Int, Int)
+imerge-scaled-terms: Int -> list/List (Int, Int) -> Int -> list/List (Int, Int) -> list/List (Int, Int)
 imerge-scaled-terms x first y second = case (first, second) of
   ([], []) -> []
   ([], (v, b) : rest) ->
@@ -859,7 +863,7 @@ imerge-scaled-terms x first y second = case (first, second) of
 icombine-pair: Int -> IFmRow -> Int -> IFmRow -> Option IFmRow
 icombine-pair ap p an n =
   let g = int-gcd ap an in
-  let (mp, mn) = if g > 1 then (int-div an g, int-div ap g) else (an, ap) in
+  let (mp, mn) = if g > 1 then (div an g, div ap g) else (an, ap) in
   case scaled-bound mp (p.ifr-const) mn (n.ifr-const) of
     None -> None
     Some next-const ->
@@ -871,11 +875,11 @@ data IDirSlot = {
   ids-slot: Int,
   ids-gcd: Int,
   ids-const: Int,
-  ids-weights: List (Int, Citation),
+  ids-weights: list/List (Int, Citation),
 
 }
 data IDirBucket = {
-  idb-dir: List (Int, Int),
+  idb-dir: list/List (Int, Int),
   idb-pos: Option IDirSlot,
   idb-neg: Option IDirSlot,
 
@@ -884,21 +888,21 @@ data IRowSet = {
   irs-count: Nat,
   irs-next-id: Int,
   irs-rows: PMap IFmRow,
-  irs-dirs: PMap (List IDirBucket),
+  irs-dirs: PMap (list/List IDirBucket),
 
 }
 irs-empty: IRowSet
 irs-empty = IRowSet 0 0 pm-empty pm-empty
 
 data IDirBounds = {
-  ib-map: PMap (List (List (Int, Int), Option Int, Option Int)),
+  ib-map: PMap (list/List (list/List (Int, Int), Option Int, Option Int)),
   ib-units: PMap (Option Int, Option Int),
 
 }
 ib-empty: IDirBounds
 ib-empty = IDirBounds pm-empty pm-empty
 
-ib-update-bucket: List (Int, Int) -> Bool -> Int -> List (List (Int, Int), Option Int, Option Int) -> List (List (Int, Int), Option Int, Option Int)
+ib-update-bucket: list/List (Int, Int) -> Bool -> Int -> list/List (list/List (Int, Int), Option Int, Option Int) -> list/List (list/List (Int, Int), Option Int, Option Int)
 ib-update-bucket dir neg floored xs = case xs of
   [] -> if neg then [(dir, Some (0 - floored), None)] else [(dir, None, Some floored)]
   (d, lo, hi) : rest ->
@@ -923,7 +927,7 @@ ib-update-unit-slot neg floored cur =
     let nhi = case hi of Some old -> Some (if floored <= old then floored else old); None -> Some floored in
     (lo, nhi)
 
-ib-record: List (Int, Int) -> Bool -> Int -> Int -> IDirBounds -> IDirBounds
+ib-record: list/List (Int, Int) -> Bool -> Int -> Int -> IDirBounds -> IDirBounds
 ib-record dir neg g constant bounds =
   if g <= 0 then bounds
   else
@@ -943,12 +947,12 @@ data IInsertRes
   | IInsertOverflow: IInsertRes
   | IInsertDone: IRowSet -> IDirBounds -> IInsertRes
 
-irs-find-dir: List (Int, Int) -> List IDirBucket -> Option IDirBucket
+irs-find-dir: list/List (Int, Int) -> list/List IDirBucket -> Option IDirBucket
 irs-find-dir dir xs = case xs of
   [] -> None
   b : rest -> if dir == (b.idb-dir) then Some b else irs-find-dir dir rest
 
-irs-replace-dir: List (Int, Int) -> IDirBucket -> List IDirBucket -> List IDirBucket
+irs-replace-dir: list/List (Int, Int) -> IDirBucket -> list/List IDirBucket -> list/List IDirBucket
 irs-replace-dir dir new-b xs = case xs of
   [] -> [new-b]
   b : rest -> if dir == (b.idb-dir) then new-b : rest else b : (irs-replace-dir dir new-b rest)
@@ -1006,7 +1010,7 @@ irs-insert track-omega limit rs bounds row = case row.ifr-terms of
                     in IInsertDone rs1 bounds1
                   else IInsertDone rs bounds1)
 
-irs-subsumes-cut: List (Int, Int) -> Bool -> Int -> IRowSet -> Bool
+irs-subsumes-cut: list/List (Int, Int) -> Bool -> Int -> IRowSet -> Bool
 irs-subsumes-cut dir neg cut-c rs =
   case pm-lookup-u64 (idir-hash dir) (rs.irs-dirs) of
     None -> False
@@ -1018,7 +1022,7 @@ irs-subsumes-cut dir neg cut-c rs =
           Some (IDirSlot _ g2 c2 _) -> c2 <= cut-c * g2
           None -> False
 
-iintern-rows: Bool -> Nat -> List SearchRow -> PVarTab -> IRowSet -> IDirBounds -> (PVarTab, IInsertRes)
+iintern-rows: Bool -> Nat -> list/List SearchRow -> PVarTab -> IRowSet -> IDirBounds -> (PVarTab, IInsertRes)
 iintern-rows track-omega limit rows vt rs bounds = case rows of
   [] -> (vt, IInsertDone rs bounds)
   (SearchRow (Row terms constant) weights) : rest ->
@@ -1029,7 +1033,7 @@ iintern-rows track-omega limit rows vt rs bounds = case rows of
       IInsertOverflow -> (vt1, IInsertOverflow)
       IInsertDone rs1 b1 -> iintern-rows track-omega limit rest vt1 rs1 b1
 
-icount-row-terms: List (Int, Int) -> PMap (Int, Int, Int, Int) -> PMap (Int, Int, Int, Int)
+icount-row-terms: list/List (Int, Int) -> PMap (Int, Int, Int, Int) -> PMap (Int, Int, Int, Int)
 icount-row-terms terms stats = case terms of
   [] -> stats
   (v, a) : rest ->
@@ -1038,12 +1042,12 @@ icount-row-terms terms stats = case terms of
                else let na = 0 - a in (pc, nc + 1, mp, if na > mn then na else mn) in
     icount-row-terms rest (pm-set v next stats)
 
-icount-stats: List IFmRow -> PMap (Int, Int, Int, Int) -> PMap (Int, Int, Int, Int)
+icount-stats: list/List IFmRow -> PMap (Int, Int, Int, Int) -> PMap (Int, Int, Int, Int)
 icount-stats rows stats = case rows of
   [] -> stats
   r : rest -> icount-stats rest (icount-row-terms (r.ifr-terms) stats)
 
-icollect-pures: Int -> Int -> PMap (Int, Int, Int, Int) -> PBitSet -> List Int -> Bool -> (PBitSet, List Int, Bool)
+icollect-pures: Int -> Int -> PMap (Int, Int, Int, Int) -> PBitSet -> list/List Int -> Bool -> (PBitSet, list/List Int, Bool)
 icollect-pures v num-vars stats pbits phigh any-pure =
   if v >= num-vars then (pbits, phigh, any-pure)
   else
@@ -1053,12 +1057,12 @@ icollect-pures v num-vars stats pbits phigh any-pure =
       icollect-pures (v + 1) num-vars stats (pbs-set v pbits) (if v >= 256 then v : phigh else phigh) True
     else icollect-pures (v + 1) num-vars stats pbits phigh any-pure
 
-iterms-mention-any: List (Int, Int) -> List Int -> Bool
+iterms-mention-any: list/List (Int, Int) -> list/List Int -> Bool
 iterms-mention-any terms high = case terms of
   [] -> False
   (v, _) : rest -> elem v high || iterms-mention-any rest high
 
-idrop-pure-rows: PBitSet -> List Int -> List IFmRow -> List IFmRow
+idrop-pure-rows: PBitSet -> list/List Int -> list/List IFmRow -> list/List IFmRow
 idrop-pure-rows pbits phigh rows = case rows of
   [] -> []
   r : rest ->
@@ -1067,7 +1071,7 @@ idrop-pure-rows pbits phigh rows = case rows of
     if drop-it then idrop-pure-rows pbits phigh rest
     else r : (idrop-pure-rows pbits phigh rest)
 
-ieliminate-pure: Nat -> Int -> List IFmRow -> (List IFmRow, PMap (Int, Int, Int, Int))
+ieliminate-pure: Nat -> Int -> list/List IFmRow -> (list/List IFmRow, PMap (Int, Int, Int, Int))
 ieliminate-pure rounds num-vars rows =
   let stats = icount-stats rows pm-empty in
   if rounds == 0 then (rows, stats)
@@ -1093,7 +1097,7 @@ ipick-best-var-loop track-omega v num-vars stats units best =
       ipick-best-var-loop track-omega (v + 1) num-vars stats units next-best
     other -> ipick-best-var-loop track-omega (v + 1) num-vars stats units best
 
-iterm-coeff: Int -> List (Int, Int) -> Int
+iterm-coeff: Int -> list/List (Int, Int) -> Int
 iterm-coeff v terms = case terms of
   [] -> 0
   (u, a) : rest ->
@@ -1101,7 +1105,7 @@ iterm-coeff v terms = case terms of
     else if u == v then a
     else 0
 
-arith-terms-from-ids: PMap Arithmetic -> List (Int, Int) -> List (Arithmetic, Int)
+arith-terms-from-ids: PMap Arithmetic -> list/List (Int, Int) -> list/List (Arithmetic, Int)
 arith-terms-from-ids by-id terms = case terms of
   [] -> []
   (v, a) : rest ->
@@ -1110,10 +1114,10 @@ arith-terms-from-ids by-id terms = case terms of
 
 data IOElimRes
   | IOElimFound: Certificate -> IOElimRes
-  | IOElimOverflow: IDirBounds -> List OmegaCut -> IOElimRes
-  | IOElimDone: IRowSet -> IDirBounds -> List OmegaCut -> Nat -> PMap (List (List (Int, Int), Bool, Int)) -> IOElimRes
+  | IOElimOverflow: IDirBounds -> list/List OmegaCut -> IOElimRes
+  | IOElimDone: IRowSet -> IDirBounds -> list/List OmegaCut -> Nat -> PMap (list/List (list/List (Int, Int), Bool, Int)) -> IOElimRes
 
-ipartition-and-seed: Bool -> Nat -> Int -> List IFmRow -> IRowSet -> IDirBounds -> List (Int, IFmRow) -> List (Int, IFmRow) -> Option Certificate -> Bool -> (List (Int, IFmRow), List (Int, IFmRow), IRowSet, IDirBounds, Option Certificate, Bool)
+ipartition-and-seed: Bool -> Nat -> Int -> list/List IFmRow -> IRowSet -> IDirBounds -> list/List (Int, IFmRow) -> list/List (Int, IFmRow) -> Option Certificate -> Bool -> (list/List (Int, IFmRow), list/List (Int, IFmRow), IRowSet, IDirBounds, Option Certificate, Bool)
 ipartition-and-seed track-omega limit key rows rs bounds pos neg found overflow = case rows of
   [] -> (pos, neg, rs, bounds, found, overflow)
   r : rest ->
@@ -1128,7 +1132,7 @@ ipartition-and-seed track-omega limit key rows rs bounds pos neg found overflow 
       IInsertOverflow -> (pos, neg, rs, bounds, None, True)
       IInsertDone rs1 b1 -> ipartition-and-seed track-omega limit key rest rs1 b1 pos neg None False
 
-ieliminate-one: Bool -> Nat -> PVarTab -> IRowSet -> Int -> IFmRow -> List (Int, IFmRow) -> IRowSet -> IDirBounds -> List OmegaCut -> Nat -> PMap (List (List (Int, Int), Bool, Int)) -> IOElimRes
+ieliminate-one: Bool -> Nat -> PVarTab -> IRowSet -> Int -> IFmRow -> list/List (Int, IFmRow) -> IRowSet -> IDirBounds -> list/List OmegaCut -> Nat -> PMap (list/List (list/List (Int, Int), Bool, Int)) -> IOElimRes
 ieliminate-one track-omega limit vt init-rs ap p neg rs bounds cuts cut-count cut-seen = case neg of
   [] -> IOElimDone rs bounds cuts cut-count cut-seen
   (an, n) : rest ->
@@ -1142,7 +1146,7 @@ ieliminate-one track-omega limit vt init-rs ap p neg rs bounds cuts cut-count cu
                   (_, first-a) : _ ->
                     let g = iterms-gcd (combined.ifr-terms)
                         c = combined.ifr-const
-                    in if g > 1 && int-rem c g /= 0 then
+                    in if g > 1 && rem c g /= 0 then
                       let neg-flag = first-a < 0 in
                       let dir = iscale-idir g neg-flag (combined.ifr-terms) in
                       let cut-c = floor-div c g in
@@ -1160,7 +1164,7 @@ ieliminate-one track-omega limit vt init-rs ap p neg rs bounds cuts cut-count cu
           IInsertOverflow -> IOElimOverflow bounds cuts1
           IInsertDone rs1 b1 -> ieliminate-one track-omega limit vt init-rs ap p rest rs1 b1 cuts1 count1 seen1
 
-ieliminate-pairs: Bool -> Nat -> PVarTab -> IRowSet -> List (Int, IFmRow) -> List (Int, IFmRow) -> IRowSet -> IDirBounds -> List OmegaCut -> Nat -> PMap (List (List (Int, Int), Bool, Int)) -> IOElimRes
+ieliminate-pairs: Bool -> Nat -> PVarTab -> IRowSet -> list/List (Int, IFmRow) -> list/List (Int, IFmRow) -> IRowSet -> IDirBounds -> list/List OmegaCut -> Nat -> PMap (list/List (list/List (Int, Int), Bool, Int)) -> IOElimRes
 ieliminate-pairs track-omega limit vt init-rs pos neg rs bounds cuts cut-count cut-seen = case pos of
   [] -> IOElimDone rs bounds cuts cut-count cut-seen
   (ap, p) : rest -> case ieliminate-one track-omega limit vt init-rs ap p neg rs bounds cuts cut-count cut-seen of
@@ -1169,12 +1173,12 @@ ieliminate-pairs track-omega limit vt init-rs pos neg rs bounds cuts cut-count c
     IOElimDone rs1 b1 cuts1 count1 seen1 ->
       ieliminate-pairs track-omega limit vt init-rs rest neg rs1 b1 cuts1 count1 seen1
 
-idir-term-count: List (Int, Int) -> Nat
+idir-term-count: list/List (Int, Int) -> Nat
 idir-term-count terms = case terms of
   [] -> 0
   _ : rest -> 1 + idir-term-count rest
 
-ibest-split-bucket: List (List (Int, Int), Option Int, Option Int) -> Option (Int, Nat, List (Int, Int), Int, Int) -> Option (Int, Nat, List (Int, Int), Int, Int)
+ibest-split-bucket: list/List (list/List (Int, Int), Option Int, Option Int) -> Option (Int, Nat, list/List (Int, Int), Int, Int) -> Option (Int, Nat, list/List (Int, Int), Int, Int)
 ibest-split-bucket xs best = case xs of
   [] -> best
   (dir, lo-opt, hi-opt) : rest -> case (lo-opt, hi-opt) of
@@ -1189,14 +1193,14 @@ ibest-split-bucket xs best = case xs of
     other -> ibest-split-bucket rest best
 
 -- Traverse in pm-values order. Equal bounds keep the first candidate.
-ibest-split-buckets: PMap (List (List (Int, Int), Option Int, Option Int)) -> Option (Int, Nat, List (Int, Int), Int, Int) -> Option (Int, Nat, List (Int, Int), Int, Int)
+ibest-split-buckets: PMap (list/List (list/List (Int, Int), Option Int, Option Int)) -> Option (Int, Nat, list/List (Int, Int), Int, Int) -> Option (Int, Nat, list/List (Int, Int), Int, Int)
 ibest-split-buckets buckets best = case buckets of
   PMEmpty -> best
   PMLeaf _ bucket -> ibest-split-bucket bucket best
   PMNode c0 c1 c2 c3 ->
     ibest-split-buckets c3 (ibest-split-buckets c2 (ibest-split-buckets c1 (ibest-split-buckets c0 best)))
 
-iomega-fm-finish: PVarTab -> IDirBounds -> List OmegaCut -> OmegaFmResult
+iomega-fm-finish: PVarTab -> IDirBounds -> list/List OmegaCut -> OmegaFmResult
 iomega-fm-finish vt bounds cuts = case cuts of
   _ : _ -> OmegaCuts (reverse cuts)
   [] ->
@@ -1204,7 +1208,7 @@ iomega-fm-finish vt bounds cuts = case cuts of
       Some (_, _, dir, lo, hi) -> OmegaFeasible (Some (arith-terms-from-ids (vt.pvt-by-id) dir, lo, hi))
       None -> OmegaFeasible None
 
-irun-fm-loop: Bool -> Nat -> Nat -> PVarTab -> IRowSet -> List IFmRow -> IDirBounds -> List OmegaCut -> Nat -> PMap (List (List (Int, Int), Bool, Int)) -> OmegaFmResult
+irun-fm-loop: Bool -> Nat -> Nat -> PVarTab -> IRowSet -> list/List IFmRow -> IDirBounds -> list/List OmegaCut -> Nat -> PMap (list/List (list/List (Int, Int), Bool, Int)) -> OmegaFmResult
 irun-fm-loop track-omega fuel limit vt init-rs rows bounds cuts cut-count cut-seen = case rows of
   [] -> iomega-fm-finish vt bounds cuts
   _ : _ ->
@@ -1225,12 +1229,12 @@ irun-fm-loop track-omega fuel limit vt init-rs rows bounds cuts cut-count cut-se
                 let next-rows = pm-values (next-rs.irs-rows) [] in
                 irun-fm-loop track-omega (fuel - 1) limit vt init-rs next-rows b1 cuts1 count1 seen1
 
-find-contradiction: List SearchRow -> Option Certificate
+find-contradiction: list/List SearchRow -> Option Certificate
 find-contradiction rows = case rows of
   [] -> None
   (SearchRow row weights) : rest -> if contradiction row then Some (Farkas (normalize-weights weights)) else find-contradiction rest
 
-irun-fm: Bool -> Nat -> Nat -> List SearchRow -> OmegaFmResult
+irun-fm: Bool -> Nat -> Nat -> list/List SearchRow -> OmegaFmResult
 irun-fm track-omega fuel limit rows = case find-contradiction rows of
   Some cert -> OmegaRefuted cert
   None -> case iintern-rows track-omega 100000 rows pvt-empty irs-empty ib-empty of
@@ -1240,18 +1244,18 @@ irun-fm track-omega fuel limit rows = case find-contradiction rows of
       let init-rows = pm-values (init-rs.irs-rows) [] in
       irun-fm-loop track-omega fuel limit vt init-rs init-rows init-bounds [] 0 pm-empty
 
-fourier: Nat -> Nat -> List SearchRow -> Option Certificate
+fourier: Nat -> Nat -> list/List SearchRow -> Option Certificate
 fourier fuel limit rows = case irun-fm False fuel limit rows of
   OmegaRefuted cert -> Some cert
   other -> None
 
 -- References are rebuilt for each split context. Alternative indices
 -- cannot accidentally retain the depths from a sibling branch.
-reference-conjuncts: Citation -> Proposition -> List (Citation, Proposition) -> List (Citation, Proposition)
+reference-conjuncts: Citation -> Proposition -> list/List (Citation, Proposition) -> list/List (Citation, Proposition)
 reference-conjuncts reference p rest = case p of
   PBoth a b -> reference-leaves reference (conjuncts p) rest
   other -> (reference, p) : rest
-reference-leaves: Citation -> List Proposition -> List (Citation, Proposition) -> List (Citation, Proposition)
+reference-leaves: Citation -> list/List Proposition -> list/List (Citation, Proposition) -> list/List (Citation, Proposition)
 reference-leaves reference ps tail = case ps of
   [] -> tail
   p : rest -> (reference, p) : reference-leaves (next-citation reference) rest tail
@@ -1261,18 +1265,18 @@ next-citation reference = case reference of
   NegatedGoal c -> NegatedGoal (c + 1)
   Alternative depth c -> Alternative depth (c + 1)
   Derived id -> Derived (id + 1)
-hypothesis-references: Nat -> List Proposition -> List (Citation, Proposition) -> List (Citation, Proposition)
+hypothesis-references: Nat -> list/List Proposition -> list/List (Citation, Proposition) -> list/List (Citation, Proposition)
 hypothesis-references index hs tail = case hs of
   [] -> tail
   h : rest -> reference-conjuncts (Hypothesis index 0) (normal True h) (hypothesis-references (index + 1) rest tail)
-alternative-references: Nat -> List Proposition -> List (Citation, Proposition)
+alternative-references: Nat -> list/List Proposition -> list/List (Citation, Proposition)
 alternative-references depth ps = case ps of
   [] -> []
   p : rest -> reference-conjuncts (Alternative depth 0) (normal True p) (alternative-references (depth + 1) rest)
-all-references: List Proposition -> Proposition -> List Proposition -> List (Citation, Proposition)
+all-references: list/List Proposition -> Proposition -> list/List Proposition -> list/List (Citation, Proposition)
 all-references hypotheses goal alternatives = hypothesis-references 0 hypotheses
   (reference-conjuncts (NegatedGoal 0) (normal False goal) (alternative-references 0 alternatives))
-rows-from: List (Citation, Proposition) -> List SearchRow
+rows-from: list/List (Citation, Proposition) -> list/List SearchRow
 rows-from references = case references of
   [] -> []
   (reference, p) : rest -> case atom-row p of
@@ -1281,9 +1285,9 @@ rows-from references = case references of
 -- Use a matching lexical fact before unrelated rows consume the bounded
 -- elimination budget. The small refutation retains the original citation;
 -- check-proof still reconstructs it against the complete actual context.
-assumed-refutation: List (Citation, Proposition) -> Proposition -> Option Certificate
+assumed-refutation: list/List (Citation, Proposition) -> Proposition -> Option Certificate
 assumed-refutation references goal = assumed-normal-refutation references (normal True goal) goal
-assumed-normal-refutation: List (Citation, Proposition) -> Proposition -> Proposition -> Option Certificate
+assumed-normal-refutation: list/List (Citation, Proposition) -> Proposition -> Proposition -> Option Certificate
 assumed-normal-refutation references wanted goal = case references of
   [] -> None
   (reference, claim) : rest -> if bound-implies claim wanted then
@@ -1294,9 +1298,9 @@ assumed-normal-refutation references wanted goal = case references of
       None -> assumed-normal-refutation rest wanted goal)
     else assumed-normal-refutation rest wanted goal
 
-add-atom: String -> List String -> List String
+add-atom: String -> list/List String -> list/List String
 add-atom x xs = if elem x xs then xs else x : xs
-arithmetic-atoms: Arithmetic -> List String -> List String
+arithmetic-atoms: Arithmetic -> list/List String -> list/List String
 arithmetic-atoms a acc = case a of
   AVariable name -> add-atom name acc
   APlus x y -> arithmetic-atoms y (arithmetic-atoms x acc)
@@ -1305,16 +1309,16 @@ arithmetic-atoms a acc = case a of
   ACall name args -> arithmetic-atoms args (add-atom name acc)
   AArgument x rest -> arithmetic-atoms rest (arithmetic-atoms x acc)
   other -> acc
-proposition-atoms: Proposition -> List String -> List String
+proposition-atoms: Proposition -> list/List String -> list/List String
 proposition-atoms p acc = case p of
   PCompare _ a b -> arithmetic-atoms b (arithmetic-atoms a acc)
   PBoth a b -> proposition-atoms b (proposition-atoms a acc)
   PEither a b -> proposition-atoms b (proposition-atoms a acc)
   PNegate a -> proposition-atoms a acc
   other -> acc
-proposition-mentions-any: List String -> Proposition -> Bool
+proposition-mentions-any: list/List String -> Proposition -> Bool
 proposition-mentions-any atoms p = any (\x -> elem x atoms) (proposition-atoms p [])
-expand-atoms-once: List (Citation, Proposition) -> List String -> List String
+expand-atoms-once: list/List (Citation, Proposition) -> list/List String -> list/List String
 expand-atoms-once references atoms = case references of
   [] -> atoms
   (_, p) : rest -> case p of
@@ -1322,10 +1326,10 @@ expand-atoms-once references atoms = case references of
       let next = if proposition-mentions-any atoms p then proposition-atoms p atoms else atoms in
       expand-atoms-once rest next
     other -> expand-atoms-once rest atoms
-relevant-atoms: List (Citation, Proposition) -> Proposition -> List String
+relevant-atoms: list/List (Citation, Proposition) -> Proposition -> list/List String
 relevant-atoms references goal =
   expand-atoms-once references (expand-atoms-once references (proposition-atoms goal []))
-find-matching-split: List String -> List (Citation, Proposition) -> List Proposition -> Option (Citation, Proposition, Proposition)
+find-matching-split: list/List String -> list/List (Citation, Proposition) -> list/List Proposition -> Option (Citation, Proposition, Proposition)
 find-matching-split atoms references seen = case references of
   [] -> None
   (reference, PEither a b) : rest ->
@@ -1333,18 +1337,18 @@ find-matching-split atoms references seen = case references of
       Some (reference, a, b)
     else find-matching-split atoms rest seen
   pair : rest -> find-matching-split atoms rest seen
-find-relevant-split: List String -> List (Citation, Proposition) -> List Proposition -> Option (Citation, Proposition, Proposition)
+find-relevant-split: list/List String -> list/List (Citation, Proposition) -> list/List Proposition -> Option (Citation, Proposition, Proposition)
 find-relevant-split atoms references seen = case find-goal-split references seen of
   Some found -> Some found
   None -> case find-matching-split atoms references seen of
     Some found -> Some found
     None -> find-split references seen
-find-split: List (Citation, Proposition) -> List Proposition -> Option (Citation, Proposition, Proposition)
+find-split: list/List (Citation, Proposition) -> list/List Proposition -> Option (Citation, Proposition, Proposition)
 find-split references seen = case references of
   [] -> None
   (reference, PEither a b) : rest -> if any (\q -> proposition-equal (PEither a b) q) seen then find-split rest seen else Some (reference, a, b)
   pair : rest -> find-split rest seen
-refute: Nat -> List Proposition -> Proposition -> List Proposition -> List Proposition -> Option Certificate
+refute: Nat -> list/List Proposition -> Proposition -> list/List Proposition -> list/List Proposition -> Option Certificate
 refute fuel hypotheses goal alternatives seen = let references = all-references hypotheses goal alternatives in
   case fourier 64 256 (rows-from references) of
     Some certificate -> Some certificate
@@ -1356,7 +1360,7 @@ refute fuel hypotheses goal alternatives seen = let references = all-references 
             Some right -> Some (Split reference left right)
             None -> None
           None -> None
-search-normal: List Proposition -> Proposition -> Option Proof
+search-normal: list/List Proposition -> Proposition -> Option Proof
 search-normal hypotheses goal = case goal of
   PTruth -> Some Trivial
   PBoth a b -> case search-normal hypotheses a of
@@ -1366,9 +1370,9 @@ search-normal hypotheses goal = case goal of
     Some certificate -> Some (Refutation certificate)
     None -> case refute 8 hypotheses goal [] [] of Some certificate -> Some (Refutation certificate); None -> None
 
-search: List Proposition -> Proposition -> Option Proof
+search: list/List Proposition -> Proposition -> Option Proof
 search hypotheses goal = search-normal hypotheses (normal True goal)
-prove: List Proposition -> Proposition -> Option Proof
+prove: list/List Proposition -> Proposition -> Option Proof
 prove hypotheses goal = if not (all valid-proposition hypotheses && valid-proposition goal) then None else case search hypotheses goal of
   Some evidence -> if check-normal-proof hypotheses goal evidence then Some evidence else None
   None -> None
@@ -1377,30 +1381,30 @@ prove hypotheses goal = if not (all valid-proposition hypotheses && valid-propos
 -- with Chvatal-Gomory / GCD cuts (`GcdCut`) and bounded integer case
 -- splitting (`IntSplit`). Every candidate proof is independently re-checked
 -- by check-normal-proof before returning.
-omega-fm: Nat -> Nat -> List SearchRow -> OmegaFmResult
+omega-fm: Nat -> Nat -> list/List SearchRow -> OmegaFmResult
 omega-fm fuel limit rows = irun-fm True fuel limit rows
 
 data TightenResult
-  | TightenContradiction: Certificate -> List (List (Int, Citation), Int) -> TightenResult
-  | TightenDone: Nat -> List SearchRow -> List SearchRow -> List (List (Int, Citation), Int) -> TightenResult
+  | TightenContradiction: Certificate -> list/List (list/List (Int, Citation), Int) -> TightenResult
+  | TightenDone: Nat -> list/List SearchRow -> list/List SearchRow -> list/List (list/List (Int, Citation), Int) -> TightenResult
 
 term-to-arithmetic: Arithmetic -> Int -> Arithmetic
 term-to-arithmetic key coeff =
   if coeff == 1 then key
   else if coeff == -1 then AMinus (AInteger 0) key
   else ATimes (AInteger coeff) key
-dir-to-arithmetic: List (Arithmetic, Int) -> Arithmetic
+dir-to-arithmetic: list/List (Arithmetic, Int) -> Arithmetic
 dir-to-arithmetic terms = case terms of
   [] -> AInteger 0
   [(k, a)] -> term-to-arithmetic k a
   (k, a) : rest -> APlus (term-to-arithmetic k a) (dir-to-arithmetic rest)
 
-wrap-cuts: List (List (Int, Citation), Int) -> Certificate -> Certificate
+wrap-cuts: list/List (list/List (Int, Citation), Int) -> Certificate -> Certificate
 wrap-cuts cuts cert = case cuts of
   [] -> cert
   (ws, d) : rest -> wrap-cuts rest (GcdCut ws d cert)
 
-tighten-rows-acc: Nat -> List SearchRow -> List SearchRow -> List SearchRow -> List (List (Int, Citation), Int) -> TightenResult
+tighten-rows-acc: Nat -> list/List SearchRow -> list/List SearchRow -> list/List SearchRow -> list/List (list/List (Int, Citation), Int) -> TightenResult
 tighten-rows-acc next-id remaining kept-rows derived-acc pending = case remaining of
   [] -> TightenDone next-id (reverse kept-rows) derived-acc pending
   row : rest -> case canonicalize-search-row row of
@@ -1409,32 +1413,32 @@ tighten-rows-acc next-id remaining kept-rows derived-acc pending = case remainin
         else tighten-rows-acc next-id rest kept-rows derived-acc pending
       _ : _ ->
         let g = terms-gcd terms in
-        if g > 1 && int-rem constant g /= 0 then
+        if g > 1 && rem constant g /= 0 then
           let cut-r = Row (div-terms g terms) (floor-div constant g)
               cut-sr = SearchRow cut-r [(1, Derived next-id)]
           in tighten-rows-acc (next-id + 1) rest (cut-sr : kept-rows) (cut-sr : derived-acc) ((normalize-weights weights, g) : pending)
         else tighten-rows-acc next-id rest ((SearchRow (Row terms constant) weights) : kept-rows) derived-acc pending
 
-commit-fm-cuts: Nat -> List OmegaCut -> List SearchRow -> List SearchRow -> List (List (Int, Citation), Int) -> (Nat, List SearchRow, List SearchRow, List (List (Int, Citation), Int))
+commit-fm-cuts: Nat -> list/List OmegaCut -> list/List SearchRow -> list/List SearchRow -> list/List (list/List (Int, Citation), Int) -> (Nat, list/List SearchRow, list/List SearchRow, list/List (list/List (Int, Citation), Int))
 commit-fm-cuts next-id cuts rows derived-rows pending = case cuts of
   [] -> (next-id, rows, derived-rows, pending)
   (OmegaCut ws d r) : rest ->
     let sr = SearchRow r [(1, Derived next-id)] in
     commit-fm-cuts (next-id + 1) rest (sr : rows) (sr : derived-rows) ((ws, d) : pending)
 
-find-goal-split: List (Citation, Proposition) -> List Proposition -> Option (Citation, Proposition, Proposition)
+find-goal-split: list/List (Citation, Proposition) -> list/List Proposition -> Option (Citation, Proposition, Proposition)
 find-goal-split references seen = case references of
   [] -> None
   (NegatedGoal c, PEither a b) : rest ->
     if any (\q -> proposition-equal (PEither a b) q) seen then find-goal-split rest seen else Some (NegatedGoal c, a, b)
   _ : rest -> find-goal-split rest seen
 
-omega-find-split: List (Citation, Proposition) -> List Proposition -> Option (Citation, Proposition, Proposition)
+omega-find-split: list/List (Citation, Proposition) -> list/List Proposition -> Option (Citation, Proposition, Proposition)
 omega-find-split references seen = case find-goal-split references seen of
   Some found -> Some found
   None -> find-split references seen
 
-omega-cut-loop: Nat -> Nat -> Nat -> List Proposition -> Proposition -> List Proposition -> List Proposition -> List (Citation, Proposition) -> List SearchRow -> List SearchRow -> Nat -> List (List (Int, Citation), Int) -> Option Certificate
+omega-cut-loop: Nat -> Nat -> Nat -> list/List Proposition -> Proposition -> list/List Proposition -> list/List Proposition -> list/List (Citation, Proposition) -> list/List SearchRow -> list/List SearchRow -> Nat -> list/List (list/List (Int, Citation), Int) -> Option Certificate
 omega-cut-loop cut-fuel prop-fuel int-fuel hypotheses goal alternatives seen references cur-rows derived-rows derived-len pending =
   case tighten-rows-acc derived-len cur-rows [] derived-rows pending of
     TightenContradiction cert p1 -> Some (wrap-cuts p1 cert)
@@ -1450,7 +1454,7 @@ omega-cut-loop cut-fuel prop-fuel int-fuel hypotheses goal alternatives seen ref
         OmegaFeasible best-split ->
           omega-branch prop-fuel int-fuel hypotheses goal alternatives seen references rows1 derived1 d1 p1 best-split
 
-omega-branch: Nat -> Nat -> List Proposition -> Proposition -> List Proposition -> List Proposition -> List (Citation, Proposition) -> List SearchRow -> List SearchRow -> Nat -> List (List (Int, Citation), Int) -> Option (List (Arithmetic, Int), Int, Int) -> Option Certificate
+omega-branch: Nat -> Nat -> list/List Proposition -> Proposition -> list/List Proposition -> list/List Proposition -> list/List (Citation, Proposition) -> list/List SearchRow -> list/List SearchRow -> Nat -> list/List (list/List (Int, Citation), Int) -> Option (list/List (Arithmetic, Int), Int, Int) -> Option Certificate
 omega-branch prop-fuel int-fuel hypotheses goal alternatives seen references cur-rows derived-rows derived-len pending best-split =
   if prop-fuel > 0 then
     (case find-relevant-split (relevant-atoms references goal) references seen of
@@ -1465,7 +1469,7 @@ omega-branch prop-fuel int-fuel hypotheses goal alternatives seen references cur
       None -> omega-int-branch prop-fuel int-fuel hypotheses goal alternatives seen references cur-rows derived-rows derived-len pending best-split)
   else omega-int-branch prop-fuel int-fuel hypotheses goal alternatives seen references cur-rows derived-rows derived-len pending best-split
 
-omega-int-branch: Nat -> Nat -> List Proposition -> Proposition -> List Proposition -> List Proposition -> List (Citation, Proposition) -> List SearchRow -> List SearchRow -> Nat -> List (List (Int, Citation), Int) -> Option (List (Arithmetic, Int), Int, Int) -> Option Certificate
+omega-int-branch: Nat -> Nat -> list/List Proposition -> Proposition -> list/List Proposition -> list/List Proposition -> list/List (Citation, Proposition) -> list/List SearchRow -> list/List SearchRow -> Nat -> list/List (list/List (Int, Citation), Int) -> Option (list/List (Arithmetic, Int), Int, Int) -> Option Certificate
 omega-int-branch prop-fuel int-fuel hypotheses goal alternatives seen references cur-rows derived-rows derived-len pending best-split =
   if int-fuel == 0 then None else case best-split of
     None -> None
@@ -1481,13 +1485,13 @@ omega-int-branch prop-fuel int-fuel hypotheses goal alternatives seen references
             None -> None
         None -> None
 
-omega-refute: Nat -> Nat -> List Proposition -> Proposition -> List Proposition -> List Proposition -> List SearchRow -> Nat -> Option Certificate
+omega-refute: Nat -> Nat -> list/List Proposition -> Proposition -> list/List Proposition -> list/List Proposition -> list/List SearchRow -> Nat -> Option Certificate
 omega-refute prop-fuel int-fuel hypotheses goal alternatives seen derived-rows derived-len =
   let references = all-references hypotheses goal alternatives
       base-rows = rows-from references <> derived-rows
   in omega-cut-loop 12 prop-fuel int-fuel hypotheses goal alternatives seen references base-rows derived-rows derived-len []
 
-search-omega-normal: List Proposition -> Proposition -> Option Proof
+search-omega-normal: list/List Proposition -> Proposition -> Option Proof
 search-omega-normal hypotheses goal = case goal of
   PTruth -> Some Trivial
   PBoth a b -> case search-omega-normal hypotheses a of
@@ -1499,10 +1503,10 @@ search-omega-normal hypotheses goal = case goal of
       Some certificate -> Some (Refutation certificate)
       None -> None
 
-search-omega: List Proposition -> Proposition -> Option Proof
+search-omega: list/List Proposition -> Proposition -> Option Proof
 search-omega hypotheses goal = search-omega-normal hypotheses (normal True goal)
 
-prove-omega: List Proposition -> Proposition -> Option Proof
+prove-omega: list/List Proposition -> Proposition -> Option Proof
 prove-omega hypotheses goal = if not (all valid-proposition hypotheses && valid-proposition goal) then None else case search-omega hypotheses goal of
   Some evidence -> if check-normal-proof hypotheses goal evidence then Some evidence else None
   None -> None

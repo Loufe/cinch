@@ -111,15 +111,16 @@
 -- system's vocabulary, and the `STM` label marks code that runs
 -- transactions. The class instances for `STM` live here with the type.
 
+import data/list as list
 import data/machine
-import data/option
+import data/option hiding (map)
 import category/functor
 import category/applicative
 import category/monad
 import category/alternative
 
-export STM, StmSequencing, atomically, atomically-or-cancel, retry, or-else, check
-export stm-pure, stm-bind, stm-map, stm-then
+export STM, Sequencing, atomically, atomically-or-cancel, retry, or-else, check
+export stm-pure, stm-bind, map, stm-then
 export tvar-new, tvar-read, tvar-write, tvar-modify, tvar-swap, tvar-state
 export tvar-new-io, tvar-read-io
 
@@ -380,7 +381,7 @@ data Staged
 -- wrote, and the filter of the written variables (`addr-bit`), which
 -- lets a read skip the search of the writes when its bit is clear.
 data Tx
-  | MkTx: I64 -> List Seen -> List Staged -> I64 -> Tx
+  | MkTx: I64 -> list/List Seen -> list/List Staged -> I64 -> Tx
 
 -- What running a transaction against an attempt produced.
 data Step a
@@ -402,38 +403,38 @@ run-stm: forall a. STM a -> Tx -> [STM] Step a
 run-stm (MkSTM f) tx = f tx
 
 -- The staged cell for the variable at `addr`, if the attempt wrote it.
-find-staged: I64 -> List Staged -> Option (TVar Erased)
+find-staged: I64 -> list/List Staged -> Option (TVar Erased)
 find-staged addr staged = case staged of
-  Nil -> None
-  Cons e rest -> case e of
+  list/Nil -> None
+  list/Cons e rest -> case e of
     MkStaged dest box -> if cell-addr dest == addr then Some box else find-staged addr rest
 
 -- `staged` with the entry for the variable at `addr` replaced, or the
 -- entry added when there was none. The replaced staging cell is
 -- released here, and with it the value that write had staged.
-put-staged: I64 -> TVar Erased -> TVar Erased -> List Staged -> List Staged
+put-staged: I64 -> TVar Erased -> TVar Erased -> list/List Staged -> list/List Staged
 put-staged addr dest box staged = case staged of
-  Nil -> Cons (MkStaged dest box) Nil
-  Cons e rest -> case e of
+  list/Nil -> list/Cons (MkStaged dest box) list/Nil
+  list/Cons e rest -> case e of
     MkStaged t b ->
-      if cell-addr t == addr then Cons (MkStaged dest box) rest
-      else Cons e (put-staged addr dest box rest)
+      if cell-addr t == addr then list/Cons (MkStaged dest box) rest
+      else list/Cons e (put-staged addr dest box rest)
 
 -- Whether every variable the attempt read is still at the version it
 -- was read at and no commit holds it. A pin does not count: a pinned
 -- value is being copied, not replaced.
-seen-current: List Seen -> [STM] Bool
+seen-current: list/List Seen -> [STM] Bool
 seen-current seen = case seen of
-  Nil -> True
-  Cons e rest -> case e of
+  list/Nil -> True
+  list/Cons e rest -> case e of
     MkSeen c v -> if word-unpinned (lock-of c) == v then seen-current rest else False
 
 -- The same during this attempt's own commit, when the variables it
 -- both read and wrote carry its write lock.
-seen-current-locked: List Seen -> List Staged -> I64 -> [STM] Bool
+seen-current-locked: list/List Seen -> list/List Staged -> I64 -> [STM] Bool
 seen-current-locked seen staged filter = case seen of
-  Nil -> True
-  Cons e rest -> case e of
+  list/Nil -> True
+  list/Cons e rest -> case e of
     MkSeen c v -> do
       lk <- lock-of c
       let w = word-unpinned lk
@@ -444,7 +445,7 @@ seen-current-locked seen staged filter = case seen of
             (if owns (cell-addr c) staged filter then seen-current-locked rest staged filter else False)
           else False
 
-owns: I64 -> List Staged -> I64 -> Bool
+owns: I64 -> list/List Staged -> I64 -> Bool
 owns addr staged filter =
   if bit-and-i64 filter (addr-bit addr) == 0 then False
   else case find-staged addr staged of
@@ -469,7 +470,7 @@ staged-value tv box = do
 -- tx-clock abandons the attempt, which runs again from a fresh snapshot.
 -- `fuel` bounds the one absorption of a newer version, so the walk is a
 -- single step of bounded work rather than a spin on a holder.
-read-shared: forall a. TVar a -> I64 -> List Seen -> List Staged -> I64 -> Nat -> [STM] Step a
+read-shared: forall a. TVar a -> I64 -> list/List Seen -> list/List Staged -> I64 -> Nat -> [STM] Step a
 read-shared tv tx-clock seen staged filter fuel = do
   w1 <- lock-of tv
   case bit-and-i64 w1 1 == 1 of
@@ -497,7 +498,7 @@ read-shared tv tx-clock seen staged filter fuel = do
             -- change around the load.
             lk2 <- lock-of tv
             case word-unpinned lk2 == word-unpinned w1 of
-              True -> Done (cell-open tv x) (MkTx tx-clock (Cons (MkSeen (cell-cast tv) (word-version w1)) seen) staged filter)
+              True -> Done (cell-open tv x) (MkTx tx-clock (list/Cons (MkSeen (cell-cast tv) (word-version w1)) seen) staged filter)
               False -> Stale
           False -> do
             pinned <- if bit-and-i64 w1 2 == 0 then cas-lock tv w1 (bit-or-i64 w1 2) else False
@@ -508,7 +509,7 @@ read-shared tv tx-clock seen staged filter fuel = do
                 v2 <- value-of tv
                 y <- rt-keep v2
                 _ <- set-lock tv w1
-                Done (cell-open tv y) (MkTx tx-clock (Cons (MkSeen (cell-cast tv) (word-version w1)) seen) staged filter)
+                Done (cell-open tv y) (MkTx tx-clock (list/Cons (MkSeen (cell-cast tv) (word-version w1)) seen) staged filter)
               False ->
                 -- Another reader holds the pin. A commit cannot replace the value
                 -- while it does, so this attempt runs again rather than wait.
@@ -536,7 +537,7 @@ write-var tv x tx = case tx of
     let box = cell-cast (cell-new x) in
     let dest = cell-cast tv in
     if bit-and-i64 filter bit == 0 then
-      Done () (MkTx tx-clock seen (Cons (MkStaged dest box) staged) (bit-or-i64 filter bit))
+      Done () (MkTx tx-clock seen (list/Cons (MkStaged dest box) staged) (bit-or-i64 filter bit))
     else
       Done () (MkTx tx-clock seen (put-staged addr dest box staged) filter)
 
@@ -561,11 +562,11 @@ write-var tv x tx = case tx of
 -- therefore cannot drop or release a partially published transaction:
 -- the walk stops only on a pass that marked nothing, which is the
 -- fixpoint the rule requires, never on fuel running out.
-publish-all: List Staged -> [STM] I64
+publish-all: list/List Staged -> [STM] I64
 publish-all staged = publish-until-settled staged (staged-count staged + 1)
 
 #[decreases(fuel)]
-publish-until-settled: List Staged -> Nat -> [STM] I64
+publish-until-settled: list/List Staged -> Nat -> [STM] I64
 publish-until-settled staged fuel =
   if fuel == 0 then 0
   else if publish-pass staged 0 == 0 then 0
@@ -573,15 +574,15 @@ publish-until-settled staged fuel =
 
 -- How many variables a commit writes: one publish pass, plus the one
 -- repeat a value it marked can force.
-staged-count: List Staged -> Nat
+staged-count: list/List Staged -> Nat
 staged-count staged = case staged of
-  Nil -> 0
-  Cons _ rest -> 1 + staged-count rest
+  list/Nil -> 0
+  list/Cons _ rest -> 1 + staged-count rest
 
-publish-pass: List Staged -> I64 -> [STM] I64
+publish-pass: list/List Staged -> I64 -> [STM] I64
 publish-pass staged marked = case staged of
-  Nil -> marked
-  Cons e rest -> case e of
+  list/Nil -> marked
+  list/Cons e rest -> case e of
     MkStaged dest box -> do
       m <- cell-hold dest (cell-hold box (rt-publish (cell-addr dest) (cell-addr box)))
       publish-pass rest (wrapping-add-i64 marked m)
@@ -598,47 +599,47 @@ lock-cell c = do
 -- Lock every written variable, counting how many are held, or release
 -- the ones taken and report failure. Nothing waits on a lock while
 -- holding another, so two commits cannot deadlock.
-lock-all: List Staged -> List Staged -> I64 -> [STM] Bool
+lock-all: list/List Staged -> list/List Staged -> I64 -> [STM] Bool
 lock-all all rest held = case rest of
-  Nil -> True
-  Cons e more -> case e of
+  list/Nil -> True
+  list/Cons e more -> case e of
     MkStaged dest _ ->
       if lock-cell dest then lock-all all more (wrapping-add-i64 held 1)
       else (case unlock-first all held of
               _ -> False)
 
 -- Release the first `n` write locks of `staged`, versions unchanged.
-unlock-first: List Staged -> I64 -> [STM] I64
+unlock-first: list/List Staged -> I64 -> [STM] I64
 unlock-first staged n = if n == 0 then 0 else case staged of
-  Nil -> 0
-  Cons e rest -> case e of
+  list/Nil -> 0
+  list/Cons e rest -> case e of
     MkStaged dest _ ->
       case set-lock dest (word-version (lock-of dest)) of
         _ -> unlock-first rest (wrapping-sub-i64 n 1)
 
-unlock-all: List Staged -> [STM] I64
+unlock-all: list/List Staged -> [STM] I64
 unlock-all staged = case staged of
-  Nil -> 0
-  Cons e rest -> case e of
+  list/Nil -> 0
+  list/Cons e rest -> case e of
     MkStaged dest _ ->
       case set-lock dest (word-version (lock-of dest)) of
         _ -> unlock-all rest
 
 -- Exchange each staged value with its variable's. The old values now
 -- sit in the staging cells and are released with the log.
-install-all: List Staged -> [STM] I64
+install-all: list/List Staged -> [STM] I64
 install-all staged = case staged of
-  Nil -> 0
-  Cons e rest -> case e of
+  list/Nil -> 0
+  list/Cons e rest -> case e of
     MkStaged dest box ->
       case cell-hold dest (cell-hold box (value-swap (cell-addr dest) (cell-addr box))) of
         _ -> install-all rest
 
 -- Release every write lock at the commit's version.
-release-all: List Staged -> I64 -> [STM] I64
+release-all: list/List Staged -> I64 -> [STM] I64
 release-all staged version = case staged of
-  Nil -> 0
-  Cons e rest -> case e of
+  list/Nil -> 0
+  list/Cons e rest -> case e of
     MkStaged dest _ ->
       case set-lock dest version of
         _ -> release-all rest version
@@ -656,8 +657,8 @@ commit tx = case tx of
   MkTx tx-clock seen staged filter -> case staged of
     -- Every read belonged to one tx-clock and nothing was written:
     -- the attempt already happened at that instant.
-    Nil -> True
-    Cons _ _ -> do
+    list/Nil -> True
+    list/Cons _ _ -> do
       _ <- publish-all staged
       locked <- lock-all staged staged 0
       case locked of
@@ -701,17 +702,17 @@ backoff tries =
     _ -> if tries < 4 then 0 else rt-yield 0
 
 -- The filter of the variables an attempt read.
-seen-filter: List Seen -> I64 -> I64
+seen-filter: list/List Seen -> I64 -> I64
 seen-filter seen acc = case seen of
-  Nil -> acc
-  Cons e rest -> case e of
+  list/Nil -> acc
+  list/Cons e rest -> case e of
     MkSeen c _ -> seen-filter rest (bit-or-i64 acc (addr-bit (cell-addr c)))
 
 -- Wait until a variable in `seen` may have changed: True when the wait
 -- ended because the running task was asked to cancel instead (only
 -- when `cancellable` is 1). The order is the runtime's wait protocol:
 -- register, then look again, then sleep.
-await-change: List Seen -> I64 -> [STM] Bool
+await-change: list/List Seen -> I64 -> [STM] Bool
 await-change seen cancellable =
   case rt-wait-begin (seen-filter seen 0) of
     _ ->
@@ -722,7 +723,7 @@ await-change seen cancellable =
 #[diverges]
 attempt: forall a. (Nonempty a) => STM a -> I64 -> [STM] a
 attempt m tries =
-  case run-stm m (MkTx (clock-now) Nil Nil 0) of
+  case run-stm m (MkTx (clock-now) list/Nil list/Nil 0) of
     Done x tx ->
       if commit tx then x
       else (case backoff tries of
@@ -743,7 +744,7 @@ atomically m = attempt m 0
 #[diverges]
 attempt-or-cancel: forall r a. STM a -> I64 -> [STM, Cancel r] Option a
 attempt-or-cancel m tries =
-  case run-stm m (MkTx (clock-now) Nil Nil 0) of
+  case run-stm m (MkTx (clock-now) list/Nil list/Nil 0) of
     Done x tx ->
       if commit tx then Some x
       else (case backoff tries of
@@ -781,8 +782,8 @@ stm-bind m k = MkSTM (\tx -> case run-stm m tx of
   Blocked tx1 -> Blocked tx1
   Stale -> Stale)
 
-stm-map: forall a b. (a -> b) -> STM a -> STM b
-stm-map f m = MkSTM (\tx -> case run-stm m tx of
+map: forall a b. (a -> b) -> STM a -> STM b
+map f m = MkSTM (\tx -> case run-stm m tx of
   Done x tx1 -> Done (f x) tx1
   Blocked tx1 -> Blocked tx1
   Stale -> Stale)
@@ -832,12 +833,12 @@ tvar-modify tv f = stm-bind (tvar-read tv) (\x -> tvar-write tv (f x))
 
 -- Store `x` and answer the value it replaced.
 tvar-swap: forall a. TVar a -> a -> STM a
-tvar-swap tv x = stm-bind (tvar-read tv) (\old -> stm-map (\_ -> old) (tvar-write tv x))
+tvar-swap tv x = stm-bind (tvar-read tv) (\old -> map (\_ -> old) (tvar-write tv x))
 
 -- Apply a state transition: `f` answers a result and the next value.
 tvar-state: forall a b. TVar a -> (a -> (b, a)) -> STM b
 tvar-state tv f = stm-bind (tvar-read tv) (\x -> case f x of
-  (out, next) -> stm-map (\_ -> out) (tvar-write tv next))
+  (out, next) -> map (\_ -> out) (tvar-write tv next))
 
 -- A new variable, made outside any transaction.
 tvar-new-io: forall a. a -> [STM] TVar a
@@ -860,13 +861,13 @@ tvar-read-io tv = atomically (tvar-read tv)
 -- ---------------------------------------------------------------------
 
 instance Functor_STM: Functor STM
-  map f m = stm-map f m
-  (<$>) f m = stm-map f m
+  map f m = map f m
+  (<$>) f m = map f m
 
 instance Applicative_STM: Applicative STM
   pure x = stm-pure x
-  (<*>) mf mx = stm-bind mf (\f -> stm-map f mx)
-  lift-a2 f mx my = stm-bind mx (\x -> stm-map (\y -> f x y) my)
+  (<*>) mf mx = stm-bind mf (\f -> map f mx)
+  lift-a2 f mx my = stm-bind mx (\x -> map (\y -> f x y) my)
 
 instance Monad_STM: Monad STM
   (>>=) m k = stm-bind m k
@@ -894,10 +895,10 @@ instance Alternative_STM: Alternative STM
 -- used any number of times: a `%1` value cannot cross a `<-`.
 -- ---------------------------------------------------------------------
 
-signature StmSequencing
+signature Sequencing
   pure: forall a. a -> STM a
   bind: forall a b. STM a -> (a -> STM b) -> STM b
 
-instance SeqStm: StmSequencing
+instance SeqStm: Sequencing
   pure x = stm-pure x
   bind m k = stm-bind m k

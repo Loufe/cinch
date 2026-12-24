@@ -2,16 +2,16 @@
 
 import data/bool
 import data/machine
-import data/nat
-import kafka/errors
+import data/nat hiding (rem)
+import kafka/errors (Error, code-requires-metadata-refresh, is-retriable, is-fatal, is-fenced)
 
-export RetryDecision, RetryImmediate, RetryWithBackoff, RetryRefreshMetadata, FailFatal
+export RetryDecision, Immediate, WithBackoff, RefreshMetadata, FailFatal
 export classify-error, compute-backoff-ms, compute-backoff-nat, classify-policy-code
 
 data RetryDecision
-  | RetryImmediate: RetryDecision
-  | RetryWithBackoff: I64 -> RetryDecision
-  | RetryRefreshMetadata: I64 -> RetryDecision
+  | Immediate: RetryDecision
+  | WithBackoff: I64 -> RetryDecision
+  | RefreshMetadata: I64 -> RetryDecision
   | FailFatal: RetryDecision
 
 -- | Dependent-typed overflow-free capped exponential backoff over `Nat`:
@@ -83,12 +83,12 @@ proof classify-stale-meta-refreshes:
   Eq (classify-policy-code 0 0 1 is-ret attempt max-retries) 2
 classify-stale-meta-refreshes is-ret attempt max-retries h = by bv_decide
 
-classify-error: KafkaError -> I64 -> I64 -> I32 -> I32 -> RetryDecision
+classify-error: Error -> I64 -> I64 -> I32 -> I32 -> RetryDecision
 classify-error err base-ms max-ms attempt max-retries =
   let att-u = if lt-i32 attempt 0 then (0: U32) else wrapping-i32-to-u32 attempt in
   let max-u = if lt-i32 max-retries 0 then (0: U32) else wrapping-i32-to-u32 max-retries in
   let b2u = (\b -> if b then (1: U8) else 0) in
-  let pol = classify-policy-code (b2u (is-fatal err)) (b2u (is-fenced err)) (b2u (error-code-requires-metadata-refresh err.error-code)) (b2u (is-retriable err)) att-u max-u in
-  if eq-u8 pol 2 then RetryRefreshMetadata (compute-backoff-ms base-ms max-ms attempt)
-  else if eq-u8 pol 1 then RetryWithBackoff (compute-backoff-ms base-ms max-ms attempt)
+  let pol = classify-policy-code (b2u (is-fatal err)) (b2u (is-fenced err)) (b2u (code-requires-metadata-refresh err.error-code)) (b2u (is-retriable err)) att-u max-u in
+  if eq-u8 pol 2 then RefreshMetadata (compute-backoff-ms base-ms max-ms attempt)
+  else if eq-u8 pol 1 then WithBackoff (compute-backoff-ms base-ms max-ms attempt)
   else FailFatal

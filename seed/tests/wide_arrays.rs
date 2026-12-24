@@ -48,8 +48,8 @@ fn wide_arrays_tensors_and_vector_copies_preserve_full_payloads() {
 fn columnar_zip_refuses_direct_wide_tuple_fields_by_name() {
     for count in [0, 1] {
         for wide_left in [false, true] {
-            let wide = format!("columnar-column (array-replicate {count} max-bound-u128)");
-            let ordinary = format!("columnar-column (array-replicate {count} True)");
+            let wide = format!("columnar/column (array/replicate {count} max-bound-u128)");
+            let ordinary = format!("columnar/column (array/replicate {count} True)");
             let (left, right) = if wide_left { (&wide, &ordinary) } else { (&ordinary, &wide) };
             let source = common::cinch_corpus::fill(&common::cinch_corpus::source("wide_arrays", "columnar_zip_refuses_direct_wide_tuple_fields_by_name"), &[("left", &(left).to_string()), ("right", &(right).to_string()), ("count", &(count).to_string())]);
             let dir = common::project("wide_columnar_refusal", &[

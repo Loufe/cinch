@@ -1,6 +1,6 @@
 # Standard library architecture
 
-Cinch's standard library lives under `packages/stdlib/` (331 `.cinch` modules across `Algebra`, `Category`, `Crypto`, `Data`, `Effect`, `Function`, `Image`, `Prim`, `Relation`, and `Text`). Checked API documentation is generated from compiled `.cinchif` interfaces into [`library/`](../library/00-index.md) and published with Hoogle-style type search at `/packages/stdlib/`.
+Cinch's standard library lives under `packages/stdlib/` (537 `.cinch` modules, listed in `package.toml`). Checked API documentation is generated from checked interfaces into [`library/`](../library/00-index.md) and published with Hoogle-style type search at `/packages/stdlib/`.
 
 ---
 
@@ -42,12 +42,12 @@ Cinch provides two first-class pure copy-on-write (COW) sequence types alongside
   - Best for persistent snapshots, double-ended queues, structural sharing, and $O(\log_{32} n)$ concat/split.
 
 ### Immutable arrays, tensors, and columnar tables
-- **`Data.Array` / `Data.Array.Packed`:** native contiguous arrays backed by runtime array blocks, supporting bounds-checked indexing, COW `array-set` ($O(1)$ unique, $O(n)$ shared), hole-based `array-update-at` (`Data.Array.Edit`), binary search (`Data.Array.Search`), and range edits.
+- **`Data.Array` / `Data.Array.Packed`:** native contiguous arrays backed by runtime array blocks, supporting bounds-checked indexing, COW `array/set` ($O(1)$ unique, $O(n)$ shared), hole-based `edit/update-at` (`Data.Array.Edit`), binary search (`Data.Array.Search`), and range edits.
 - **`Data.Tensor` / `Data.Array.Compute`:** multi-dimensional tensors and zero-copy shape-indexed views (`View1`, `View2`, `View3`) powering parallel CPU and Metal GPU pipelines (see [`effects-and-concurrency.md`](effects-and-concurrency.md)).
 - **`Data.Columnar`:** structure-of-arrays (SoA) columnar storage for cache-friendly bulk processing.
 
 ### Scoped mutable containers (`Data.Mutable.*`) and Rank-2 `run-mut`
-Mutable data structures are built over a small trusted region-scoped slot core (`Data.Mutable.Var`, `Data.Mutable.Array`) so mutation is lexically scoped, cannot escape its region, and respects reference-counting mark-on-publish invariants. `Data.Mutable.run-mut :: forall a. (forall (r :: Region). Unit ->{Mut r} a) -> a` encapsulates local `{Mut r}` mutation into a pure value in $O(1)$ without leaking region handles, and `Data.Mutable.Bytes` (`bytes-with-mut`) / `Data.ArrayList` (`arraylist-with-mut`) expose zero-copy COW thaw/freeze on top of `run-mut`:
+Mutable data structures are built over a small trusted region-scoped slot core (`Data.Mutable.Var`, `Data.Mutable.Array`) so mutation is lexically scoped, cannot escape its region, and respects reference-counting mark-on-publish invariants. `Data.Mutable.run-mut :: forall a. (forall (r :: Region). Unit ->{Mut r} a) -> a` encapsulates local `{Mut r}` mutation into a pure value in $O(1)$ without leaking region handles, and `Data.Mutable.Bytes` (`bytes/with-mut`) / `Data.ArrayList` (`arraylist-with-mut`) expose zero-copy COW thaw/freeze on top of `run-mut`:
 - Sequence & buffer structures: `Data.Mutable.Vec`, `Data.Mutable.Bytes`, `Data.Mutable.Deque`, `Data.Mutable.Ring`, `Data.Mutable.LinkedList`, `Data.Mutable.BitSet`.
 - Associative & priority structures: `Data.Mutable.Map`, `Data.Mutable.HashTable`, `Data.Mutable.HashSet`, `Data.Mutable.IndexMap`, `Data.Mutable.BTree`, `Data.Mutable.BTreeSet`, `Data.Mutable.Heap`, `Data.Mutable.HeapView`, `Data.Mutable.LruCache`, `Data.Mutable.UnionFind`.
 

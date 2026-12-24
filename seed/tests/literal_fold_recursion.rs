@@ -8,7 +8,7 @@
 //! and the re-check reached the same fold, so the checker recursed until
 //! the stack overflowed. The checker now tracks the definitions on its own
 //! stack and refuses to compile one of them on demand. The fold sees a
-//! failed evaluation and keeps the runtime `from-list` call, as it does
+//! failed evaluation and keeps the runtime `from-list/list` call, as it does
 //! for any literal it cannot evaluate.
 //!
 //! The cases are the minimal reduction (a terminating self call), a call

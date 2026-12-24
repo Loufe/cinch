@@ -20,30 +20,30 @@ import data/bool
 import data/nat
 import data/option
 
-export AeronPhase, AeronActive, AeronClosed
-export AeronState (..), aeron-init, aeron-safety-ok
-export aeron-publish, aeron-drop-and-nak, aeron-retransmit-nak
-export aeron-deliver, aeron-status-msg, aeron-close, aeron-terminal
-export AbsLogPhase, AbsLogOpen, AbsLogClosed
+export Phase, Active, Closed
+export State (..), init, safety-ok
+export publish, drop-and-nak, retransmit-nak
+export deliver, status-msg, close, terminal
+export AbsLogPhase, LogOpen, LogClosed
 export AbsLogState (..), abs-log-append, abs-log-consume, abs-log-close, abs-log-terminal
-export aeron-view, aeron-measure
+export view, measure
 
 -- =========================================================================
 -- 1. Concrete 3-partition Aeron transport state (term-len = 2, max-pos = 6)
 -- =========================================================================
 
-data AeronPhase
-  | AeronActive: AeronPhase
-  | AeronClosed: AeronPhase
+data Phase
+  | Active: Phase
+  | Closed: Phase
 
-aeron-phase-eq: AeronPhase -> AeronPhase -> Bool
+aeron-phase-eq: Phase -> Phase -> Bool
 aeron-phase-eq a b = case (a, b) of
-  (AeronActive, AeronActive) -> True
-  (AeronClosed, AeronClosed) -> True
+  (Active, Active) -> True
+  (Closed, Closed) -> True
   _ -> False
 
-data AeronState = {
-  phase: AeronPhase,
+data State = {
+  phase: Phase,
   pub-pos: Nat,             -- Total frames published (0..6; term-len = 2 -> 3 terms)
   sub-pos: Nat,             -- Total frames delivered to subscriber (0..pub-pos)
   sender-limit: Nat,        -- Receiver flow-control limit (sub-pos .. sub-pos + 2, capped at 6)
@@ -53,9 +53,9 @@ data AeronState = {
   dirty-overwrite: Bool,    -- Ghost monitor: True iff rotation overwrites an unconsumed partition
 
 }
-aeron-init: AeronState
-aeron-init = AeronState {
-  phase = AeronActive,
+init: State
+init = State {
+  phase = Active,
   pub-pos = 0,
   sub-pos = 0,
   sender-limit = 2,
@@ -71,17 +71,17 @@ aeron-init = AeronState {
 
 -- | Publisher writes next 32B-aligned frame within receiver flow-control limit.
 -- Rotates into the next 3-partition term every 2 frames; refuses if `pub-pos >= sender-limit`.
-aeron-publish: AeronState -> Option AeronState
-aeron-publish s = case s.phase of
-  AeronActive ->
+publish: State -> Option State
+publish s = case s.phase of
+  Active ->
     if s.pub-pos < s.sender-limit && s.pub-pos < 6 then
       let npub = s.pub-pos + 1 in
-      let nterm = nat-div npub 2 in
-      let npart = nat-rem nterm 3 in
-      let sub-term = nat-div s.sub-pos 2 in
+      let nterm = div npub 2 in
+      let npart = rem nterm 3 in
+      let sub-term = div s.sub-pos 2 in
       let overwrite = (nterm > sub-term + 2) in
-      Some (AeronState {
-        phase = AeronActive,
+      Some (State {
+        phase = Active,
         pub-pos = npub,
         sub-pos = s.sub-pos,
         sender-limit = s.sender-limit,
@@ -91,15 +91,15 @@ aeron-publish s = case s.phase of
         dirty-overwrite = s.dirty-overwrite || overwrite
       })
     else None
-  AeronClosed -> None
+  Closed -> None
 
 -- | UDP loss detected by subscriber gap detector -> emits Aeron NAK frame.
-aeron-drop-and-nak: AeronState -> Option AeronState
-aeron-drop-and-nak s = case s.phase of
-  AeronActive ->
+drop-and-nak: State -> Option State
+drop-and-nak s = case s.phase of
+  Active ->
     if s.sub-pos < s.pub-pos && not s.nak-pending then
-      Some (AeronState {
-        phase = AeronActive,
+      Some (State {
+        phase = Active,
         pub-pos = s.pub-pos,
         sub-pos = s.sub-pos,
         sender-limit = s.sender-limit,
@@ -109,15 +109,15 @@ aeron-drop-and-nak s = case s.phase of
         dirty-overwrite = s.dirty-overwrite
       })
     else None
-  AeronClosed -> None
+  Closed -> None
 
 -- | Publisher services NAK from its retained 3-partition term buffer and delivers frame.
-aeron-retransmit-nak: AeronState -> Option AeronState
-aeron-retransmit-nak s = case s.phase of
-  AeronActive ->
+retransmit-nak: State -> Option State
+retransmit-nak s = case s.phase of
+  Active ->
     if s.nak-pending && s.sub-pos < s.pub-pos then
-      Some (AeronState {
-        phase = AeronActive,
+      Some (State {
+        phase = Active,
         pub-pos = s.pub-pos,
         sub-pos = s.sub-pos + 1,
         sender-limit = s.sender-limit,
@@ -127,15 +127,15 @@ aeron-retransmit-nak s = case s.phase of
         dirty-overwrite = s.dirty-overwrite
       })
     else None
-  AeronClosed -> None
+  Closed -> None
 
 -- | In-order subscriber delivery of the next frame (when no NAK gap is outstanding).
-aeron-deliver: AeronState -> Option AeronState
-aeron-deliver s = case s.phase of
-  AeronActive ->
+deliver: State -> Option State
+deliver s = case s.phase of
+  Active ->
     if not s.nak-pending && s.sub-pos < s.pub-pos then
-      Some (AeronState {
-        phase = AeronActive,
+      Some (State {
+        phase = Active,
         pub-pos = s.pub-pos,
         sub-pos = s.sub-pos + 1,
         sender-limit = s.sender-limit,
@@ -145,16 +145,16 @@ aeron-deliver s = case s.phase of
         dirty-overwrite = s.dirty-overwrite
       })
     else None
-  AeronClosed -> None
+  Closed -> None
 
 -- | Subscriber emits Status Message (SM) advancing `sender-limit` up to `min(sub-pos + 2, 6)`.
-aeron-status-msg: AeronState -> Option AeronState
-aeron-status-msg s = case s.phase of
-  AeronActive ->
+status-msg: State -> Option State
+status-msg s = case s.phase of
+  Active ->
     let next-limit = if s.sub-pos + 2 <= 6 then s.sub-pos + 2 else 6 in
     if s.sender-limit < next-limit then
-      Some (AeronState {
-        phase = AeronActive,
+      Some (State {
+        phase = Active,
         pub-pos = s.pub-pos,
         sub-pos = s.sub-pos,
         sender-limit = next-limit,
@@ -164,15 +164,15 @@ aeron-status-msg s = case s.phase of
         dirty-overwrite = s.dirty-overwrite
       })
     else None
-  AeronClosed -> None
+  Closed -> None
 
 -- | Graceful session close once all published frames have been delivered.
-aeron-close: AeronState -> Option AeronState
-aeron-close s = case s.phase of
-  AeronActive ->
+close: State -> Option State
+close s = case s.phase of
+  Active ->
     if s.sub-pos == s.pub-pos && not s.nak-pending then
-      Some (AeronState {
-        phase = AeronClosed,
+      Some (State {
+        phase = Closed,
         pub-pos = s.pub-pos,
         sub-pos = s.sub-pos,
         sender-limit = s.sender-limit,
@@ -182,27 +182,27 @@ aeron-close s = case s.phase of
         dirty-overwrite = s.dirty-overwrite
       })
     else None
-  AeronClosed -> None
+  Closed -> None
 
 -- | Absorbing terminal self-loop for `AeronClosed`.
-aeron-terminal: AeronState -> Option AeronState
-aeron-terminal s = case s.phase of
-  AeronClosed -> Some s
-  AeronActive -> None
+terminal: State -> Option State
+terminal s = case s.phase of
+  Closed -> Some s
+  Active -> None
 
 -- =========================================================================
 -- 3. Safety Invariant
 -- =========================================================================
 
-aeron-safety-ok: AeronState -> Bool
-aeron-safety-ok s =
+safety-ok: State -> Bool
+safety-ok s =
   s.sub-pos <= s.pub-pos
     && s.pub-pos <= s.sender-limit
     && s.sender-limit <= 6
     && s.sender-limit <= s.sub-pos + 2
-    && s.active-term == nat-div s.pub-pos 2
+    && s.active-term == div s.pub-pos 2
     && s.active-part < 3
-    && s.active-part == nat-rem s.active-term 3
+    && s.active-part == rem s.active-term 3
     && not s.dirty-overwrite
 
 -- =========================================================================
@@ -210,8 +210,8 @@ aeron-safety-ok s =
 -- =========================================================================
 
 data AbsLogPhase
-  | AbsLogOpen: AbsLogPhase
-  | AbsLogClosed: AbsLogPhase
+  | LogOpen: AbsLogPhase
+  | LogClosed: AbsLogPhase
 
 data AbsLogState = {
   log-phase: AbsLogPhase,
@@ -221,52 +221,52 @@ data AbsLogState = {
 }
 abs-log-append: AbsLogState -> Option AbsLogState
 abs-log-append s = case s.log-phase of
-  AbsLogOpen ->
+  LogOpen ->
     if s.log-pub < 6 && s.log-pub < s.log-sub + 2 then
-      Some (AbsLogState { log-phase = AbsLogOpen, log-pub = s.log-pub + 1, log-sub = s.log-sub })
+      Some (AbsLogState { log-phase = LogOpen, log-pub = s.log-pub + 1, log-sub = s.log-sub })
     else None
-  AbsLogClosed -> None
+  LogClosed -> None
 
 abs-log-consume: AbsLogState -> Option AbsLogState
 abs-log-consume s = case s.log-phase of
-  AbsLogOpen ->
+  LogOpen ->
     if s.log-sub < s.log-pub then
-      Some (AbsLogState { log-phase = AbsLogOpen, log-pub = s.log-pub, log-sub = s.log-sub + 1 })
+      Some (AbsLogState { log-phase = LogOpen, log-pub = s.log-pub, log-sub = s.log-sub + 1 })
     else None
-  AbsLogClosed -> None
+  LogClosed -> None
 
 abs-log-close: AbsLogState -> Option AbsLogState
 abs-log-close s = case s.log-phase of
-  AbsLogOpen ->
+  LogOpen ->
     if s.log-sub == s.log-pub then
-      Some (AbsLogState { log-phase = AbsLogClosed, log-pub = s.log-pub, log-sub = s.log-sub })
+      Some (AbsLogState { log-phase = LogClosed, log-pub = s.log-pub, log-sub = s.log-sub })
     else None
-  AbsLogClosed -> None
+  LogClosed -> None
 
 abs-log-terminal: AbsLogState -> Option AbsLogState
 abs-log-terminal s = case s.log-phase of
-  AbsLogClosed -> Some s
-  AbsLogOpen -> None
+  LogClosed -> Some s
+  LogOpen -> None
 
 machine AbstractReliableLog
   state = AbsLogState
-  init = AbsLogState { log-phase = AbsLogOpen, log-pub = 0, log-sub = 0 }
+  init = AbsLogState { log-phase = LogOpen, log-pub = 0, log-sub = 0 }
   actions = [abs-log-append, abs-log-consume, abs-log-close, abs-log-terminal]
   max_states = 256
 
 #[refines(AbstractReliableLog)]
-#[measure(aeron-measure)]
-aeron-view: AeronState -> AbsLogState
-aeron-view s = AbsLogState {
-  log-phase = (case s.phase of AeronActive -> AbsLogOpen; AeronClosed -> AbsLogClosed),
+#[measure(measure)]
+view: State -> AbsLogState
+view s = AbsLogState {
+  log-phase = (case s.phase of Active -> LogOpen; Closed -> LogClosed),
   log-pub = s.pub-pos,
   log-sub = s.sub-pos
 }
 
 -- | Strictly decreases on every concrete-only stuttering step (`aeron-drop-and-nak`
 -- sets `nak-pending = True`, `aeron-status-msg` increases `sender-limit` toward 6).
-aeron-measure: AeronState -> Nat
-aeron-measure s =
+measure: State -> Nat
+measure s =
   let rem-limit = saturating-sub 6 s.sender-limit in
   let nak-rank = if s.nak-pending then 0 else 1 in
   rem-limit * 2 + nak-rank
@@ -276,24 +276,24 @@ aeron-measure s =
 -- =========================================================================
 
 machine AeronTransportMachine
-  state = AeronState
-  init = aeron-init
-  actions = [aeron-publish, aeron-drop-and-nak, aeron-retransmit-nak, aeron-deliver, aeron-status-msg, aeron-close, aeron-terminal]
-  fair = [aeron-deliver, aeron-retransmit-nak]
+  state = State
+  init = init
+  actions = [publish, drop-and-nak, retransmit-nak, deliver, status-msg, close, terminal]
+  fair = [deliver, retransmit-nak]
   max_states = 4096
 
 #[invariant(AeronTransportMachine)]
-aeronFlowAndPartitionSafety: AeronState -> Bool
-aeronFlowAndPartitionSafety = (\s -> aeron-safety-ok s)
+aeronFlowAndPartitionSafety: State -> Bool
+aeronFlowAndPartitionSafety = (\s -> safety-ok s)
 -- | `stable (P)`: once `P` holds it survives every fair step.
 #[stable(AeronTransportMachine)]
-aeronClosedAbsorbing: AeronState -> Bool
-aeronClosedAbsorbing = (\s -> not (aeron-phase-eq s.phase AeronClosed) || aeron-phase-eq s.phase AeronClosed)
+aeronClosedAbsorbing: State -> Bool
+aeronClosedAbsorbing = (\s -> not (aeron-phase-eq s.phase Closed) || aeron-phase-eq s.phase Closed)
 -- | `deadlock_free (True)`: every reachable state has an enabled action.
 #[deadlock-free(AeronTransportMachine)]
-aeronDeadlockFree: AeronState -> Bool
+aeronDeadlockFree: State -> Bool
 aeronDeadlockFree = (\s -> True)
 -- | `leads_to (P) ~> (Q)`: from every `P` state a fair execution reaches `Q`.
 #[liveness(AeronTransportMachine, to = (\s -> s.sub-pos == s.pub-pos))]
-aeronDeliveryLiveness: AeronState -> Bool
-aeronDeliveryLiveness = (\s -> aeron-phase-eq s.phase AeronActive && s.sub-pos < s.pub-pos)
+aeronDeliveryLiveness: State -> Bool
+aeronDeliveryLiveness = (\s -> aeron-phase-eq s.phase Active && s.sub-pos < s.pub-pos)

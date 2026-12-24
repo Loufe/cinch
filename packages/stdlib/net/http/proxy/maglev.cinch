@@ -28,26 +28,26 @@ import engine/types
 import prim/atomic
 
 -- Constants & hash primitives
-export maglev-default-size, maglev-size4099, maglev-size257
-export maglev-empty-slot, maglev-max-backends
-export maglev-hash1, maglev-hash2, maglev-hash-key
+export default-size, size4099, size257
+export empty-slot, max-backends
+export hash1, hash2, hash-key
 
 -- Flat DMA-backed Maglev lookup table
-export MaglevTable (..), maglev-table-empty, maglev-table-valid
-export maglev-table-new, maglev-table-destroy
-export maglev-table-size, maglev-table-max-backends, maglev-table-populated
-export maglev-table-backend-count, maglev-table-epoch
-export maglev-set-backend, maglev-remove-backend, maglev-clear-backends
-export maglev-backend-set-health, maglev-backend-is-healthy, maglev-set-health-mask-u64
-export maglev-rebuild
-export maglev-lookup, maglev-lookup-healthy, maglev-lookup-with-mask
+export Table (..), table-empty, table-valid
+export table-new, table-destroy
+export table-size, table-max-backends, table-populated
+export table-backend-count, table-epoch
+export set-backend, remove-backend, clear-backends
+export backend-set-health, backend-is-healthy, set-health-mask-u64
+export rebuild
+export lookup, lookup-healthy, lookup-with-mask
 
 -- Lock-free double-buffered epoch-swapped router
-export MaglevEpochRouter (..), maglev-router-empty, maglev-router-valid
-export maglev-router-new, maglev-router-destroy
-export maglev-router-active-table, maglev-router-standby-table
-export maglev-router-swap, maglev-router-epoch
-export maglev-router-lookup, maglev-router-lookup-healthy
+export EpochRouter (..), router-empty, router-valid
+export router-new, router-destroy
+export router-active-table, router-standby-table
+export router-swap, router-epoch
+export router-lookup, router-lookup-healthy
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] boolean, alignment, and DMA U16 helpers
@@ -118,34 +118,34 @@ store-u16-le p v = do
 
 -- | Default Google Maglev prime table size `M = 65537`.
 #[no-alloc]
-maglev-default-size: U32
-maglev-default-size = 65537
+default-size: U32
+default-size = 65537
 
 -- | Medium prime table size `M = 4099`.
 #[no-alloc]
-maglev-size4099: U32
-maglev-size4099 = 4099
+size4099: U32
+size4099 = 4099
 
 -- | Compact prime table size `M = 257` (for fast unit/DST checks).
 #[no-alloc]
-maglev-size257: U32
-maglev-size257 = 257
+size257: U32
+size257 = 257
 
 -- | Sentinel `U16` slot indicating an unpopulated or unavailable backend.
 #[no-alloc]
-maglev-empty-slot: U16
-maglev-empty-slot = 65535
+empty-slot: U16
+empty-slot = 65535
 
 -- | Upper limit on configured backends per Maglev table.
 #[no-alloc]
-maglev-max-backends: U32
-maglev-max-backends = 4096
+max-backends: U32
+max-backends = 4096
 
 -- | Independent 64-bit avalanche hash #1 (SplitMix64 finalizer).
 #[inline(always)]
 #[no-alloc]
-maglev-hash1: U64 -> U64
-maglev-hash1 k =
+hash1: U64 -> U64
+hash1 k =
   let z0 = wrapping-add-u64 k 0x9E3779B97F4A7C15 in
   let z1 = wrapping-mul-u64 (bit-xor-u64 z0 (wrapping-shr-u64 z0 30)) 0xBF58476D1CE4E5B9 in
   let z2 = wrapping-mul-u64 (bit-xor-u64 z1 (wrapping-shr-u64 z1 27)) 0x94D049BB133111EB in
@@ -154,8 +154,8 @@ maglev-hash1 k =
 -- | Independent 64-bit avalanche hash #2 (distinct MurmurHash3 / Moremur constants).
 #[inline(always)]
 #[no-alloc]
-maglev-hash2: U64 -> U64
-maglev-hash2 k =
+hash2: U64 -> U64
+hash2 k =
   let z0 = bit-xor-u64 (wrapping-add-u64 k 0x517CC1B727220A95) 0xD6E8FEB86659FD93 in
   let z1 = wrapping-mul-u64 (bit-xor-u64 z0 (wrapping-shr-u64 z0 33)) 0xFF51AFD7ED558CCD in
   let z2 = wrapping-mul-u64 (bit-xor-u64 z1 (wrapping-shr-u64 z1 33)) 0xC4CEB9FE1A85EC53 in
@@ -164,8 +164,8 @@ maglev-hash2 k =
 -- | Convenience 64-bit request key mixer for callers with sequential IDs.
 #[inline(always)]
 #[no-alloc]
-maglev-hash-key: U64 -> U64
-maglev-hash-key k = maglev-hash1 (bit-xor-u64 k 0xA0761D6478BD642F)
+hash-key: U64 -> U64
+hash-key k = hash1 (bit-xor-u64 k 0xA0761D6478BD642F)
 
 -- =========================================================================
 -- 2. DMA Slab Layout & `MaglevTable` Handle
@@ -240,52 +240,52 @@ backend-desc-stride = 32
 
 -- | 24-byte `#[repr(C, value)]` POD handle to a DMA-backed Maglev table.
 #[repr(C, value)]
-data MaglevTable = {
-  mt-base: U64,
-  mt-slab-bytes: U64,
-  mt-table-size: U32,
-  mt-max-backends: U32,
+data Table = {
+  base: U64,
+  slab-bytes: U64,
+  table-size: U32,
+  max-backends: U32,
 
 }
 #[inline(always)]
 #[no-alloc]
-maglev-table-empty: Unit -> MaglevTable
-maglev-table-empty _ = MaglevTable 0 0 0 0
+table-empty: Unit -> Table
+table-empty _ = Table 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-maglev-table-valid: MaglevTable -> Bool
-maglev-table-valid t = both (ne-u64 t.mt-base 0) (ge-u32 t.mt-table-size 3)
+table-valid: Table -> Bool
+table-valid t = both (ne-u64 t.base 0) (ge-u32 t.table-size 3)
 
 #[inline(always)]
 #[no-alloc]
-maglev-table-size: MaglevTable -> U32
-maglev-table-size t = t.mt-table-size
+table-size: Table -> U32
+table-size t = t.table-size
 
 #[inline(always)]
 #[no-alloc]
-maglev-table-max-backends: MaglevTable -> U32
-maglev-table-max-backends t = t.mt-max-backends
+table-max-backends: Table -> U32
+table-max-backends t = t.max-backends
 
 #[inline(always)]
 #[no-alloc]
-maglev-table-populated: MaglevTable -> [MVar] U32
-maglev-table-populated t =
-  if maglev-table-valid t then raw-load-u32 (addr-at t.mt-base hdr-off-populated)
+table-populated: Table -> [MVar] U32
+table-populated t =
+  if table-valid t then raw-load-u32 (addr-at t.base hdr-off-populated)
   else 0
 
 #[inline(always)]
 #[no-alloc]
-maglev-table-backend-count: MaglevTable -> [MVar] U32
-maglev-table-backend-count t =
-  if maglev-table-valid t then raw-load-u32 (addr-at t.mt-base hdr-off-active-count)
+table-backend-count: Table -> [MVar] U32
+table-backend-count t =
+  if table-valid t then raw-load-u32 (addr-at t.base hdr-off-active-count)
   else 0
 
 #[inline(always)]
 #[no-alloc]
-maglev-table-epoch: MaglevTable -> [MVar] U64
-maglev-table-epoch t =
-  if maglev-table-valid t then raw-load-u64 (addr-at t.mt-base hdr-off-epoch)
+table-epoch: Table -> [MVar] U64
+table-epoch t =
+  if table-valid t then raw-load-u64 (addr-at t.base hdr-off-epoch)
   else 0
 
 #[no-alloc]
@@ -293,7 +293,7 @@ fill-empty-table-loop: I64 -> U32 -> U32 -> [MVar] Unit
 fill-empty-table-loop tbl-addr i m =
   if ge-u32 i m then ()
   else do
-    _0 <- store-u16-le (wrapping-add-i64 tbl-addr (wrapping-shl-i64 (u32-to-i64 i) 1)) maglev-empty-slot
+    _0 <- store-u16-le (wrapping-add-i64 tbl-addr (wrapping-shl-i64 (u32-to-i64 i) 1)) empty-slot
     fill-empty-table-loop tbl-addr (wrapping-add-u32 i 1) m
 
 #[no-alloc]
@@ -307,11 +307,11 @@ init-health-words h-addr i words =
 -- | Allocate a new DMA-backed Maglev lookup table of prime size `table-size`
 -- (pass `0` for default `65537`; must be `>= 3` and odd/prime) supporting up
 -- to `max-backends` backends (`1..4096`).
-maglev-table-new: U32 -> U32 -> [IO, MVar] MaglevTable
-maglev-table-new table-size max-backends =
-  let m = if eq-u32 table-size 0 then maglev-default-size else table-size in
-  let cap = if eq-u32 max-backends 0 then 64 else max-backends in
-  if lt-u32 m 3 || gt-u32 cap maglev-max-backends then maglev-table-empty ()
+table-new: U32 -> U32 -> [IO, MVar] Table
+table-new table-size requested =
+  let m = if eq-u32 table-size 0 then default-size else table-size in
+  let cap = if eq-u32 requested 0 then 64 else requested in
+  if lt-u32 m 3 || gt-u32 cap max-backends then table-empty ()
   else do
     let h-words = div-u32 (wrapping-add-u32 cap 63) 64
     let health-off = (64: U64)
@@ -322,7 +322,7 @@ maglev-table-new table-size max-backends =
     let table-bytes = wrapping-shl-u64 (u32-to-u64 m) 1
     let total-bytes = align-up-u64 (wrapping-add-u64 table-off table-bytes) 4096
     base <- engine-dma-alloc total-bytes 4096
-    if eq-u64 base 0 then maglev-table-empty ()
+    if eq-u64 base 0 then table-empty ()
       else do
         _0 <- raw-store-u32 (addr-at base hdr-off-active-count) 0
         _1 <- raw-store-u32 (addr-at base hdr-off-populated) 0
@@ -335,13 +335,13 @@ maglev-table-new table-size max-backends =
         _8 <- raw-store-u64 (addr-at base hdr-off-slab-bytes) total-bytes
         _9 <- init-health-words (addr-at base health-off) 0 h-words
         _10 <- fill-empty-table-loop (addr-at base table-off) 0 m
-        MaglevTable base total-bytes m cap
+        Table base total-bytes m cap
 
 -- | Unmap the DMA slab backing `tbl`.
-maglev-table-destroy: MaglevTable -> [IO] IoError
-maglev-table-destroy tbl =
-  if eq-u64 tbl.mt-base 0 then IoOk
-  else engine-dma-free tbl.mt-base tbl.mt-slab-bytes
+table-destroy: Table -> [IO] IoError
+table-destroy tbl =
+  if eq-u64 tbl.base 0 then IoOk
+  else engine-dma-free tbl.base tbl.slab-bytes
 
 -- =========================================================================
 -- 3. Backend Registration, Health Bitmap & Exact Maglev Rebuild (#[no-alloc])
@@ -349,20 +349,20 @@ maglev-table-destroy tbl =
 
 #[inline(always)]
 #[no-alloc]
-backend-desc-addr: MaglevTable -> U32 -> [MVar] I64
+backend-desc-addr: Table -> U32 -> [MVar] I64
 backend-desc-addr t idx = do
-  boff <- raw-load-u64 (addr-at t.mt-base hdr-off-backends-off)
-  addr-at t.mt-base (wrapping-add-u64 boff (wrapping-mul-u64 (u32-to-u64 idx) backend-desc-stride))
+  boff <- raw-load-u64 (addr-at t.base hdr-off-backends-off)
+  addr-at t.base (wrapping-add-u64 boff (wrapping-mul-u64 (u32-to-u64 idx) backend-desc-stride))
 
 -- | Configure backend slot `id` (`0..max-backends-1`) with stable 64-bit
 -- identity `key`, relative `weight` (`0` treated as `1`), and `active` flag.
 -- Call `maglev-rebuild` after batch edits to recompute the lookup table.
 #[no-alloc]
-maglev-set-backend: MaglevTable -> U16 -> U64 -> U32 -> Bool -> [MVar] Bool
-maglev-set-backend t id key weight active =
+set-backend: Table -> U16 -> U64 -> U32 -> Bool -> [MVar] Bool
+set-backend t id key weight active =
   let idx = u16-to-u32 id in
-  if not-b (maglev-table-valid t) then b-false
-  else if ge-u32 idx t.mt-max-backends then b-false
+  if not-b (table-valid t) then b-false
+  else if ge-u32 idx t.max-backends then b-false
   else do
     p <- backend-desc-addr t idx
     prev-act <- raw-load-u32 (wrapping-add-i64 p 12)
@@ -371,7 +371,7 @@ maglev-set-backend t id key weight active =
     _0 <- raw-store-u64 p key
     _1 <- raw-store-u32 (wrapping-add-i64 p 8) w
     _2 <- raw-store-u32 (wrapping-add-i64 p 12) next-act
-    let cnt-addr = addr-at t.mt-base hdr-off-active-count
+    let cnt-addr = addr-at t.base hdr-off-active-count
     cnt <- raw-load-u32 cnt-addr
     _3 <- (
       if both (eq-u32 prev-act 0) (eq-u32 next-act 1) then
@@ -383,18 +383,18 @@ maglev-set-backend t id key weight active =
 
 -- | Remove backend `id` from active participation (call `maglev-rebuild` to apply).
 #[no-alloc]
-maglev-remove-backend: MaglevTable -> U16 -> [MVar] Bool
-maglev-remove-backend t id =
+remove-backend: Table -> U16 -> [MVar] Bool
+remove-backend t id =
   let idx = u16-to-u32 id in
-  if not-b (maglev-table-valid t) then b-false
-  else if ge-u32 idx t.mt-max-backends then b-false
+  if not-b (table-valid t) then b-false
+  else if ge-u32 idx t.max-backends then b-false
   else do
     p <- backend-desc-addr t idx
     prev-act <- raw-load-u32 (wrapping-add-i64 p 12)
     _0 <- raw-store-u32 (wrapping-add-i64 p 12) 0
     _1 <- (
       if ne-u32 prev-act 0 then
-        let cnt-addr = addr-at t.mt-base hdr-off-active-count in
+        let cnt-addr = addr-at t.base hdr-off-active-count in
         raw-store-u32 cnt-addr (saturating-sub-u32 (raw-load-u32 cnt-addr) 1)
       else ())
     b-true
@@ -410,28 +410,28 @@ clear-backends-loop b-base i cap =
 
 -- | Clear all configured backends from `t` (zero heap allocation).
 #[no-alloc]
-maglev-clear-backends: MaglevTable -> [MVar] Unit
-maglev-clear-backends t =
-  if not-b (maglev-table-valid t) then ()
+clear-backends: Table -> [MVar] Unit
+clear-backends t =
+  if not-b (table-valid t) then ()
   else do
-    boff <- raw-load-u64 (addr-at t.mt-base hdr-off-backends-off)
-    _0 <- clear-backends-loop (addr-at t.mt-base boff) 0 t.mt-max-backends
-    _1 <- raw-store-u32 (addr-at t.mt-base hdr-off-active-count) 0
-    _2 <- raw-store-u32 (addr-at t.mt-base hdr-off-populated) 0
+    boff <- raw-load-u64 (addr-at t.base hdr-off-backends-off)
+    _0 <- clear-backends-loop (addr-at t.base boff) 0 t.max-backends
+    _1 <- raw-store-u32 (addr-at t.base hdr-off-active-count) 0
+    _2 <- raw-store-u32 (addr-at t.base hdr-off-populated) 0
     ()
 
 -- | Set backend `id`'s health bit (`True` = healthy, `False` = unhealthy).
 #[no-alloc]
-maglev-backend-set-health: MaglevTable -> U16 -> Bool -> [MVar] Unit
-maglev-backend-set-health t id healthy =
+backend-set-health: Table -> U16 -> Bool -> [MVar] Unit
+backend-set-health t id healthy =
   let idx = u16-to-u32 id in
-  if not-b (maglev-table-valid t) then ()
-  else if ge-u32 idx t.mt-max-backends then ()
+  if not-b (table-valid t) then ()
+  else if ge-u32 idx t.max-backends then ()
   else do
-    hoff <- raw-load-u64 (addr-at t.mt-base hdr-off-health-off)
+    hoff <- raw-load-u64 (addr-at t.base hdr-off-health-off)
     let word-idx = wrapping-shr-u32 idx 6
     let bit-idx = bit-and-u32 idx 63
-    let waddr = addr-at t.mt-base (wrapping-add-u64 hoff (wrapping-shl-u64 (u32-to-u64 word-idx) 3))
+    let waddr = addr-at t.base (wrapping-add-u64 hoff (wrapping-shl-u64 (u32-to-u64 word-idx) 3))
     let bit = wrapping-shl-u64 1 bit-idx
     cur <- raw-load-u64 waddr
     let next = if healthy then bit-or-u64 cur bit else bit-and-u64 cur (bit-not-u64 bit)
@@ -440,28 +440,28 @@ maglev-backend-set-health t id healthy =
 -- | Query whether backend `id` is currently marked healthy in the bitmap.
 #[inline(always)]
 #[no-alloc]
-maglev-backend-is-healthy: MaglevTable -> U16 -> [MVar] Bool
-maglev-backend-is-healthy t id =
+backend-is-healthy: Table -> U16 -> [MVar] Bool
+backend-is-healthy t id =
   let idx = u16-to-u32 id in
-  if not-b (maglev-table-valid t) then b-false
-  else if ge-u32 idx t.mt-max-backends then b-false
+  if not-b (table-valid t) then b-false
+  else if ge-u32 idx t.max-backends then b-false
   else do
-    hoff <- raw-load-u64 (addr-at t.mt-base hdr-off-health-off)
+    hoff <- raw-load-u64 (addr-at t.base hdr-off-health-off)
     let word-idx = wrapping-shr-u32 idx 6
     let bit-idx = bit-and-u32 idx 63
-    let waddr = addr-at t.mt-base (wrapping-add-u64 hoff (wrapping-shl-u64 (u32-to-u64 word-idx) 3))
+    let waddr = addr-at t.base (wrapping-add-u64 hoff (wrapping-shl-u64 (u32-to-u64 word-idx) 3))
     w <- raw-load-u64 waddr
     ne-u64 (bit-and-u64 w (wrapping-shl-u64 1 bit-idx)) 0
 
 -- | Bulk-update the first 64 backends' health bits from a single `U64` mask.
 #[inline(always)]
 #[no-alloc]
-maglev-set-health-mask-u64: MaglevTable -> U64 -> [MVar] Unit
-maglev-set-health-mask-u64 t mask =
-  if not-b (maglev-table-valid t) then ()
+set-health-mask-u64: Table -> U64 -> [MVar] Unit
+set-health-mask-u64 t mask =
+  if not-b (table-valid t) then ()
   else do
-    hoff <- raw-load-u64 (addr-at t.mt-base hdr-off-health-off)
-    raw-store-u64 (addr-at t.mt-base hoff) mask
+    hoff <- raw-load-u64 (addr-at t.base hdr-off-health-off)
+    raw-store-u64 (addr-at t.base hoff) mask
 
 -- Initialize `(cur = offset, skip)` for every active backend before greedy fill.
 #[no-alloc]
@@ -477,8 +477,8 @@ prep-permutations-loop b-base i cap m active-seen =
         key <- raw-load-u64 p
         let m64 = u32-to-u64 m
         let m1-u64 = u32-to-u64 (wrapping-sub-u32 m 1)
-        let off = wrapping-u64-to-u32 (safe-rem-u64 (maglev-hash1 key) m64)
-        let sk = wrapping-add-u32 (wrapping-u64-to-u32 (safe-rem-u64 (maglev-hash2 key) m1-u64)) 1
+        let off = wrapping-u64-to-u32 (safe-rem-u64 (hash1 key) m64)
+        let sk = wrapping-add-u32 (wrapping-u64-to-u32 (safe-rem-u64 (hash2 key) m1-u64)) 1
         _0 <- raw-store-u32 (wrapping-add-i64 p 16) off
         _1 <- raw-store-u32 (wrapping-add-i64 p 20) sk
         prep-permutations-loop b-base (wrapping-add-u32 i 1) cap m (wrapping-add-u32 active-seen 1)
@@ -497,7 +497,7 @@ step-mod-m cur skip m =
 find-empty-slot: I64 -> U32 -> U32 -> U32 -> [MVar] U32
 find-empty-slot tbl-addr cur skip m = do
   entry <- load-u16-le (wrapping-add-i64 tbl-addr (wrapping-shl-i64 (u32-to-i64 cur) 1))
-  if eq-u16 entry maglev-empty-slot then cur
+  if eq-u16 entry empty-slot then cur
     else find-empty-slot tbl-addr (step-mod-m cur skip m) skip m
 
 -- Place `rem-weight` slots for backend `idx` (stops early if `filled == m`).
@@ -544,24 +544,24 @@ rebuild-until-full tbl-addr b-base cap m filled =
 -- permutation round-robin greedy fill. Zero heap allocations.
 -- Returns the number of populated slots (`M` if at least 1 active backend, else `0`).
 #[no-alloc]
-maglev-rebuild: MaglevTable -> [MVar] U32
-maglev-rebuild t =
-  if not-b (maglev-table-valid t) then 0
+rebuild: Table -> [MVar] U32
+rebuild t =
+  if not-b (table-valid t) then 0
   else do
-    let m = t.mt-table-size
-    let cap = t.mt-max-backends
-    toff <- raw-load-u64 (addr-at t.mt-base hdr-off-table-off)
-    boff <- raw-load-u64 (addr-at t.mt-base hdr-off-backends-off)
-    let tbl-addr = addr-at t.mt-base toff
-    let b-base = addr-at t.mt-base boff
+    let m = t.table-size
+    let cap = t.max-backends
+    toff <- raw-load-u64 (addr-at t.base hdr-off-table-off)
+    boff <- raw-load-u64 (addr-at t.base hdr-off-backends-off)
+    let tbl-addr = addr-at t.base toff
+    let b-base = addr-at t.base boff
     _0 <- fill-empty-table-loop tbl-addr 0 m
     active <- prep-permutations-loop b-base 0 cap m 0
-    _1 <- raw-store-u32 (addr-at t.mt-base hdr-off-active-count) active
+    _1 <- raw-store-u32 (addr-at t.base hdr-off-active-count) active
     filled <- (
       if eq-u32 active 0 then 0
       else rebuild-until-full tbl-addr b-base cap m 0)
-    _2 <- raw-store-u32 (addr-at t.mt-base hdr-off-populated) filled
-    let ep-addr = addr-at t.mt-base hdr-off-epoch
+    _2 <- raw-store-u32 (addr-at t.base hdr-off-populated) filled
+    let ep-addr = addr-at t.base hdr-off-epoch
     _3 <- raw-store-u64 ep-addr (wrapping-add-u64 (raw-load-u64 ep-addr) 1)
     filled
 
@@ -573,59 +573,59 @@ maglev-rebuild t =
 -- to backend ID `0..max-backends-1` (or `maglev-empty-slot` if table empty).
 #[inline(always)]
 #[no-alloc]
-maglev-lookup: MaglevTable -> U64 -> [MVar] U16
-maglev-lookup t key-hash =
-  if not-b (maglev-table-valid t) then maglev-empty-slot
+lookup: Table -> U64 -> [MVar] U16
+lookup t key-hash =
+  if not-b (table-valid t) then empty-slot
   else do
-    toff <- raw-load-u64 (addr-at t.mt-base hdr-off-table-off)
-    let slot = wrapping-u64-to-u32 (safe-rem-u64 key-hash (u32-to-u64 t.mt-table-size))
-    load-u16-le (addr-at t.mt-base (wrapping-add-u64 toff (wrapping-shl-u64 (u32-to-u64 slot) 1)))
+    toff <- raw-load-u64 (addr-at t.base hdr-off-table-off)
+    let slot = wrapping-u64-to-u32 (safe-rem-u64 key-hash (u32-to-u64 t.table-size))
+    load-u16-le (addr-at t.base (wrapping-add-u64 toff (wrapping-shl-u64 (u32-to-u64 slot) 1)))
 
 -- Deterministic probe loop skipping unhealthy backends in the lookup table.
 #[no-alloc]
-probe-healthy-loop: MaglevTable -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U16
+probe-healthy-loop: Table -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U16
 probe-healthy-loop t tbl-addr cur step m rem-probes =
-  if eq-u32 rem-probes 0 then maglev-empty-slot
+  if eq-u32 rem-probes 0 then empty-slot
   else do
     cand <- load-u16-le (wrapping-add-i64 tbl-addr (wrapping-shl-i64 (u32-to-i64 cur) 1))
-    if both (ne-u16 cand maglev-empty-slot) (maglev-backend-is-healthy t cand) then cand
+    if both (ne-u16 cand empty-slot) (backend-is-healthy t cand) then cand
       else probe-healthy-loop t tbl-addr (step-mod-m cur step m) step m (wrapping-sub-u32 rem-probes 1)
 
 -- Fallback linear scan over configured active+healthy backends if bounded probes miss.
 #[no-alloc]
-scan-healthy-backend: MaglevTable -> I64 -> U32 -> U32 -> U32 -> [MVar] U16
+scan-healthy-backend: Table -> I64 -> U32 -> U32 -> U32 -> [MVar] U16
 scan-healthy-backend t b-base start i cap =
-  if ge-u32 i cap then maglev-empty-slot
+  if ge-u32 i cap then empty-slot
   else do
     let idx0 = wrapping-add-u32 start i
     let idx = if ge-u32 idx0 cap then wrapping-sub-u32 idx0 cap else idx0
     let p = wrapping-add-i64 b-base (wrapping-mul-i64 (u32-to-i64 idx) 32)
     act <- raw-load-u32 (wrapping-add-i64 p 12)
     let id16 = wrapping-u32-to-u16 idx
-    if both (ne-u32 act 0) (maglev-backend-is-healthy t id16) then id16
+    if both (ne-u32 act 0) (backend-is-healthy t id16) then id16
       else scan-healthy-backend t b-base start (wrapping-add-u32 i 1) cap
 
 -- | O(1) fast-path Maglev lookup with deterministic skip-unhealthy fallback
 -- probing against the table's internal health bitmap. Zero heap allocations.
 #[no-alloc]
-maglev-lookup-healthy: MaglevTable -> U64 -> [MVar] U16
-maglev-lookup-healthy t key-hash =
-  if not-b (maglev-table-valid t) then maglev-empty-slot
+lookup-healthy: Table -> U64 -> [MVar] U16
+lookup-healthy t key-hash =
+  if not-b (table-valid t) then empty-slot
   else do
-    let m = t.mt-table-size
-    toff <- raw-load-u64 (addr-at t.mt-base hdr-off-table-off)
-    let tbl-addr = addr-at t.mt-base toff
+    let m = t.table-size
+    toff <- raw-load-u64 (addr-at t.base hdr-off-table-off)
+    let tbl-addr = addr-at t.base toff
     let slot = wrapping-u64-to-u32 (safe-rem-u64 key-hash (u32-to-u64 m))
     primary <- load-u16-le (wrapping-add-i64 tbl-addr (wrapping-shl-i64 (u32-to-i64 slot) 1))
-    if both (ne-u16 primary maglev-empty-slot) (maglev-backend-is-healthy t primary) then primary
+    if both (ne-u16 primary empty-slot) (backend-is-healthy t primary) then primary
       else do
-        let step = wrapping-add-u32 (wrapping-u64-to-u32 (safe-rem-u64 (maglev-hash2 key-hash) (u32-to-u64 (wrapping-sub-u32 m 1)))) 1
+        let step = wrapping-add-u32 (wrapping-u64-to-u32 (safe-rem-u64 (hash2 key-hash) (u32-to-u64 (wrapping-sub-u32 m 1)))) 1
         probed <- probe-healthy-loop t tbl-addr (step-mod-m slot step m) step m 64
-        if ne-u16 probed maglev-empty-slot then probed
+        if ne-u16 probed empty-slot then probed
           else do
-            boff <- raw-load-u64 (addr-at t.mt-base hdr-off-backends-off)
-            let start = wrapping-u64-to-u32 (safe-rem-u64 key-hash (u32-to-u64 t.mt-max-backends))
-            scan-healthy-backend t (addr-at t.mt-base boff) start 0 t.mt-max-backends
+            boff <- raw-load-u64 (addr-at t.base hdr-off-backends-off)
+            let start = wrapping-u64-to-u32 (safe-rem-u64 key-hash (u32-to-u64 t.max-backends))
+            scan-healthy-backend t (addr-at t.base boff) start 0 t.max-backends
 
 #[inline(always)]
 #[no-alloc]
@@ -637,29 +637,29 @@ mask64-healthy mask id =
 #[no-alloc]
 probe-mask-loop: I64 -> U64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U16
 probe-mask-loop tbl-addr mask cur step m rem-probes =
-  if eq-u32 rem-probes 0 then maglev-empty-slot
+  if eq-u32 rem-probes 0 then empty-slot
   else do
     cand <- load-u16-le (wrapping-add-i64 tbl-addr (wrapping-shl-i64 (u32-to-i64 cur) 1))
-    if both (ne-u16 cand maglev-empty-slot) (mask64-healthy mask cand) then cand
+    if both (ne-u16 cand empty-slot) (mask64-healthy mask cand) then cand
       else probe-mask-loop tbl-addr mask (step-mod-m cur step m) step m (wrapping-sub-u32 rem-probes 1)
 
 -- | Maglev lookup using an explicit 64-bit `health-mask` (bit `i` = 1 means
 -- backend `i` is healthy). Zero heap allocations.
 #[no-alloc]
-maglev-lookup-with-mask: MaglevTable -> U64 -> U64 -> [MVar] U16
-maglev-lookup-with-mask t key-hash health-mask =
-  if either (not-b (maglev-table-valid t)) (eq-u64 health-mask 0) then maglev-empty-slot
+lookup-with-mask: Table -> U64 -> U64 -> [MVar] U16
+lookup-with-mask t key-hash health-mask =
+  if either (not-b (table-valid t)) (eq-u64 health-mask 0) then empty-slot
   else do
-    let m = t.mt-table-size
-    toff <- raw-load-u64 (addr-at t.mt-base hdr-off-table-off)
-    let tbl-addr = addr-at t.mt-base toff
+    let m = t.table-size
+    toff <- raw-load-u64 (addr-at t.base hdr-off-table-off)
+    let tbl-addr = addr-at t.base toff
     let slot = wrapping-u64-to-u32 (safe-rem-u64 key-hash (u32-to-u64 m))
     primary <- load-u16-le (wrapping-add-i64 tbl-addr (wrapping-shl-i64 (u32-to-i64 slot) 1))
-    if both (ne-u16 primary maglev-empty-slot) (mask64-healthy health-mask primary) then primary
+    if both (ne-u16 primary empty-slot) (mask64-healthy health-mask primary) then primary
       else do
-        let step = wrapping-add-u32 (wrapping-u64-to-u32 (safe-rem-u64 (maglev-hash2 key-hash) (u32-to-u64 (wrapping-sub-u32 m 1)))) 1
+        let step = wrapping-add-u32 (wrapping-u64-to-u32 (safe-rem-u64 (hash2 key-hash) (u32-to-u64 (wrapping-sub-u32 m 1)))) 1
         probed <- probe-mask-loop tbl-addr health-mask (step-mod-m slot step m) step m 64
-        if ne-u16 probed maglev-empty-slot then probed
+        if ne-u16 probed empty-slot then probed
           else wrapping-u32-to-u16 (trailing-zeros-u64 health-mask)
 
 -- =========================================================================
@@ -685,7 +685,7 @@ rtr-off-active-idx = 128
 
 -- | Double-buffered lock-free Maglev router (`#[repr(C, value)]` POD).
 #[repr(C, value)]
-data MaglevEpochRouter = {
+data EpochRouter = {
   mr-ctrl-base: U64,
   mr-t0-base: U64,
   mr-t1-base: U64,
@@ -696,41 +696,41 @@ data MaglevEpochRouter = {
 }
 #[inline(always)]
 #[no-alloc]
-maglev-router-empty: Unit -> MaglevEpochRouter
-maglev-router-empty _ = MaglevEpochRouter 0 0 0 0 0 0
+router-empty: Unit -> EpochRouter
+router-empty _ = EpochRouter 0 0 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-maglev-router-valid: MaglevEpochRouter -> Bool
-maglev-router-valid r =
+router-valid: EpochRouter -> Bool
+router-valid r =
   both (ne-u64 r.mr-ctrl-base 0) (both (ne-u64 r.mr-t0-base 0) (ne-u64 r.mr-t1-base 0))
 
 -- | Allocate a double-buffered lock-free `MaglevEpochRouter` with two
 -- identical DMA-backed `MaglevTable` buffers (`table-size`, `max-backends`).
-maglev-router-new: U32 -> U32 -> [IO, MVar] MaglevEpochRouter
-maglev-router-new table-size max-backends = do
+router-new: U32 -> U32 -> [IO, MVar] EpochRouter
+router-new table-size max-backends = do
   ctrl <- engine-dma-alloc 4096 4096
-  if eq-u64 ctrl 0 then maglev-router-empty ()
+  if eq-u64 ctrl 0 then router-empty ()
     else do
-      t0 <- maglev-table-new table-size max-backends
-      if not (maglev-table-valid t0) then do
+      t0 <- table-new table-size max-backends
+      if not (table-valid t0) then do
           _ <- engine-dma-free ctrl 4096
-          maglev-router-empty ()
+          router-empty ()
         else do
-          t1 <- maglev-table-new table-size max-backends
-          if not (maglev-table-valid t1) then do
-              _0 <- maglev-table-destroy t0
+          t1 <- table-new table-size max-backends
+          if not (table-valid t1) then do
+              _0 <- table-destroy t0
               _1 <- engine-dma-free ctrl 4096
-              maglev-router-empty ()
+              router-empty ()
             else do
-              _0 <- atomic-store-release-i64 (addr-at ctrl rtr-off-active-ptr) (wrapping-u64-to-i64 t0.mt-base)
-              _1 <- atomic-store-release-i64 (addr-at ctrl rtr-off-epoch) 1
-              _2 <- atomic-store-release-i64 (addr-at ctrl rtr-off-active-idx) 0
-              MaglevEpochRouter ctrl t0.mt-base t1.mt-base t0.mt-slab-bytes t0.mt-table-size t0.mt-max-backends
+              _0 <- store-release-i64 (addr-at ctrl rtr-off-active-ptr) (wrapping-u64-to-i64 t0.base)
+              _1 <- store-release-i64 (addr-at ctrl rtr-off-epoch) 1
+              _2 <- store-release-i64 (addr-at ctrl rtr-off-active-idx) 0
+              EpochRouter ctrl t0.base t1.base t0.slab-bytes t0.table-size t0.max-backends
 
 -- | Unmap control slab and both double-buffered Maglev tables.
-maglev-router-destroy: MaglevEpochRouter -> [IO] Unit
-maglev-router-destroy r =
+router-destroy: EpochRouter -> [IO] Unit
+router-destroy r =
   if eq-u64 r.mr-ctrl-base 0 then ()
   else do
     _0 <- if ne-u64 r.mr-t0-base 0 then engine-dma-free r.mr-t0-base r.mr-slab-bytes else IoOk
@@ -741,60 +741,60 @@ maglev-router-destroy r =
 -- | Lock-free acquire-load of the currently active `MaglevTable`.
 #[inline(always)]
 #[no-alloc]
-maglev-router-active-table: MaglevEpochRouter -> [MVar] MaglevTable
-maglev-router-active-table r =
-  if not-b (maglev-router-valid r) then maglev-table-empty ()
+router-active-table: EpochRouter -> [MVar] Table
+router-active-table r =
+  if not-b (router-valid r) then table-empty ()
   else do
-    active-base <- wrapping-i64-to-u64 (atomic-load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-active-ptr))
-    MaglevTable active-base r.mr-slab-bytes r.mr-table-size r.mr-max-backends
+    active-base <- wrapping-i64-to-u64 (load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-active-ptr))
+    Table active-base r.mr-slab-bytes r.mr-table-size r.mr-max-backends
 
 -- | Return the inactive standby `MaglevTable` so the control plane can
 -- reconfigure backends and call `maglev-rebuild` with zero reader contention.
 #[inline(always)]
 #[no-alloc]
-maglev-router-standby-table: MaglevEpochRouter -> [MVar] MaglevTable
-maglev-router-standby-table r =
-  if not-b (maglev-router-valid r) then maglev-table-empty ()
+router-standby-table: EpochRouter -> [MVar] Table
+router-standby-table r =
+  if not-b (router-valid r) then table-empty ()
   else do
-    idx <- atomic-load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-active-idx)
+    idx <- load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-active-idx)
     let standby-base = if eq-i64 idx 0 then r.mr-t1-base else r.mr-t0-base
-    MaglevTable standby-base r.mr-slab-bytes r.mr-table-size r.mr-max-backends
+    Table standby-base r.mr-slab-bytes r.mr-table-size r.mr-max-backends
 
 -- | Atomically publish the standby table as the new active table using
 -- `release` ordering and increment the router epoch. Returns the new epoch.
 #[no-alloc]
-maglev-router-swap: MaglevEpochRouter -> [MVar] U64
-maglev-router-swap r =
-  if not-b (maglev-router-valid r) then 0
+router-swap: EpochRouter -> [MVar] U64
+router-swap r =
+  if not-b (router-valid r) then 0
   else do
-    cur-idx <- atomic-load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-active-idx)
+    cur-idx <- load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-active-idx)
     let next-idx = if eq-i64 cur-idx 0 then (1: I64) else 0
     let next-base = if eq-i64 next-idx 0 then r.mr-t0-base else r.mr-t1-base
-    _0 <- atomic-store-release-i64 (addr-at r.mr-ctrl-base rtr-off-active-ptr) (wrapping-u64-to-i64 next-base)
-    _1 <- atomic-store-release-i64 (addr-at r.mr-ctrl-base rtr-off-active-idx) next-idx
-    prev-ep <- wrapping-i64-to-u64 (atomic-load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-epoch))
+    _0 <- store-release-i64 (addr-at r.mr-ctrl-base rtr-off-active-ptr) (wrapping-u64-to-i64 next-base)
+    _1 <- store-release-i64 (addr-at r.mr-ctrl-base rtr-off-active-idx) next-idx
+    prev-ep <- wrapping-i64-to-u64 (load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-epoch))
     let next-ep = wrapping-add-u64 prev-ep 1
-    _2 <- atomic-store-release-i64 (addr-at r.mr-ctrl-base rtr-off-epoch) (wrapping-u64-to-i64 next-ep)
+    _2 <- store-release-i64 (addr-at r.mr-ctrl-base rtr-off-epoch) (wrapping-u64-to-i64 next-ep)
     next-ep
 
 -- | Read the current router reload epoch with acquire ordering.
 #[inline(always)]
 #[no-alloc]
-maglev-router-epoch: MaglevEpochRouter -> [MVar] U64
-maglev-router-epoch r =
-  if not-b (maglev-router-valid r) then 0
-  else wrapping-i64-to-u64 (atomic-load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-epoch))
+router-epoch: EpochRouter -> [MVar] U64
+router-epoch r =
+  if not-b (router-valid r) then 0
+  else wrapping-i64-to-u64 (load-acquire-i64 (addr-at r.mr-ctrl-base rtr-off-epoch))
 
 -- | Lock-free O(1) `#[no-alloc]` lookup against the atomically acquired active table.
 #[inline(always)]
 #[no-alloc]
-maglev-router-lookup: MaglevEpochRouter -> U64 -> [MVar] U16
-maglev-router-lookup r key-hash =
-  maglev-lookup (maglev-router-active-table r) key-hash
+router-lookup: EpochRouter -> U64 -> [MVar] U16
+router-lookup r key-hash =
+  lookup (router-active-table r) key-hash
 
 -- | Lock-free O(1) `#[no-alloc]` healthy lookup against the active table.
 #[inline(always)]
 #[no-alloc]
-maglev-router-lookup-healthy: MaglevEpochRouter -> U64 -> [MVar] U16
-maglev-router-lookup-healthy r key-hash =
-  maglev-lookup-healthy (maglev-router-active-table r) key-hash
+router-lookup-healthy: EpochRouter -> U64 -> [MVar] U16
+router-lookup-healthy r key-hash =
+  lookup-healthy (router-active-table r) key-hash

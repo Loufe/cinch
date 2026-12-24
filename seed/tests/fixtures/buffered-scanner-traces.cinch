@@ -1,7 +1,13 @@
 -- | Independent split/scanner observations preserve malformed bytes and absent versus empty tokens.
-import effect/scanner
-import effect/scanner/split
-import effect/buffered/core
+import effect/scanner/split as split
+import effect/scanner as scanner
+import data/nat as nat
+import data/string as string
+import effect/scanner (Scanner, scanner, buffer-size, split)
+import effect/scanner/split hiding (NoProgress, SourceError, CustomError)
+import effect/buffered/core (
+  End, InvalidWriteCount, ReadEvent, WriteEvent, TransferEvent, BufferSource, buffer-source,
+  buffer-source-with-transfer, buffer-write-accepted)
 import effect/buffered/internal/cell as Cell
 import effect/io
 import data/bool
@@ -9,15 +15,15 @@ import data/bytes
 import data/int
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/show
 
 -- | Compare arbitrary bytes without applying a text conversion.
 same: Bytes -> Bytes -> Bool
-same first second = eq-i64 (bytes-compare first second) 0
+same first second = eq-i64 (compare first second) 0
 
 -- | Decode one generator-owned lowercase hexadecimal digit.
 hex-digit: Nat -> Nat
@@ -25,31 +31,31 @@ hex-digit value = if value >= 97 then value - 87 else if value >= 48 then value 
 
 -- | Fill exact byte pairs from an ASCII hexadecimal fixture, with both intervals checked.
 unhex-from: Bytes -> Bytes -> Nat -> Unit
-unhex-from input output at = if at < bytes-len output && at * 2 + 1 < bytes-len input then
-  let high = hex-digit (bytes-get input (at * 2)) in let low = hex-digit (bytes-get input (at * 2 + 1)) in
+unhex-from input output at = if at < len output && at * 2 + 1 < len input then
+  let high = hex-digit (get input (at * 2)) in let low = hex-digit (get input (at * 2 + 1)) in
   let value = high * 16 + low in
-  if value <= 255 then let written = bytes-set output at value in unhex-from input output (at + 1) else ()
+  if value <= 255 then let written = set output at value in unhex-from input output (at + 1) else ()
   else ()
 
 -- | Reconstruct an arbitrary byte fixture without a deeply nested numeric constructor list.
 unhex: String -> Bytes
-unhex text = let input = string-to-bytes text in let output = bytes-new (u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat-to-i64 (bytes-len input)))) / 2) in
+unhex text = let input = to-bytes text in let output = new (u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat/to-i64 (len input)))) / 2) in
   let written = unhex-from input output 0 in output
 
 -- | Copy one checked raw source interval into a fresh event.
 part: Bytes -> Nat -> Nat -> Bytes
-part input at count = if at + count <= bytes-len input then
-  let output = bytes-new count in let copied = bytes-copy-range output input 0 at count in output
-  else bytes-new 0
+part input at count = if at + count <= len input then
+  let output = new count in let copied = copy-range output input 0 at count in output
+  else new 0
 
 -- | Convert an unsigned 64-bit word to its exact mathematical natural number.
 u64-to-nat-exact: U64 -> Nat
 u64-to-nat-exact w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then nat/from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    nat/add (nat/mul hi 4294967296) lo
 
 -- | Preserve actual source request widths in initialized private I/O storage.
 source: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> Bool -> BufferSource
@@ -60,43 +66,43 @@ source input at chunk together empties calls logging fast = let plain = buffer-s
 source-read: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> Bool -> U64 -> [IO] (ReadEvent, BufferSource)
 source-read input at chunk together empties calls logging fast wanted =
   let wanted-nat = u64-to-nat-exact wanted in
-  let logged = if logging then Cell/cell-write calls (Cons (nat-to-int wanted-nat) (Cell/cell-read calls)) else () in
-  if empties > 0 then (ReadEvent 0 (bytes-new 0) None, source input at chunk together (empties - 1) calls logging fast)
-  else if wanted-nat == 0 then (ReadEvent 0 (bytes-new 0) None, source input at chunk together 0 calls logging fast)
-  else if at < bytes-len input then
-    let remaining = bytes-len input - at in let limited = if remaining < wanted-nat then remaining else wanted-nat in
+  let logged = if logging then Cell/write calls (Cons (to-int wanted-nat) (Cell/read calls)) else () in
+  if empties > 0 then (ReadEvent 0 (new 0) None, source input at chunk together (empties - 1) calls logging fast)
+  else if wanted-nat == 0 then (ReadEvent 0 (new 0) None, source input at chunk together 0 calls logging fast)
+  else if at < len input then
+    let remaining = len input - at in let limited = if remaining < wanted-nat then remaining else wanted-nat in
     let count = if chunk > 0 && chunk < limited then chunk else limited in
-    let status = if together && at + count == bytes-len input then Some BufferEnd else None in
+    let status = if together && at + count == len input then Some End else None in
     let output = part input at count in
-    (ReadEvent (bytes-len-i64 output) output status, source input (at + count) chunk together 0 calls logging fast)
-  else (ReadEvent 0 (bytes-new 0) (Some BufferEnd), source input at chunk together 0 calls logging fast)
+    (ReadEvent (len-i64 output) output status, source input (at + count) chunk together 0 calls logging fast)
+  else (ReadEvent 0 (new 0) (Some End), source input at chunk together 0 calls logging fast)
 
 -- | Expose a direct source transfer whose request log remains distinguishable from ordinary reads.
 source-transfer: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> (Bytes -> [IO] WriteEvent) -> [IO] (TransferEvent, BufferSource)
 source-transfer input at chunk together empties calls logging write =
-  let logged = if logging then Cell/cell-write calls (Cons (-1) (Cell/cell-read calls)) else () in
-  let remaining = if at <= bytes-len input then bytes-len input - at else 0 in
+  let logged = if logging then Cell/write calls (Cons (-1) (Cell/read calls)) else () in
+  let remaining = if at <= len input then len input - at else 0 in
   let payload = part input at remaining in
-  let rem-u64 = wrapping-i64-to-u64 (bytes-len-i64 payload) in
+  let rem-u64 = wrapping-i64-to-u64 (len-i64 payload) in
   case write payload of
     event -> case buffer-write-accepted rem-u64 event of
       Err failure -> (TransferEvent 0 (Some failure), source input at chunk together empties calls logging True)
       Ok accepted -> case event of
         WriteEvent actual status -> case checked-u64-to-i64 accepted of
           Some acc-i -> if 0 <= acc-i then
-            (TransferEvent acc-i status, source input (at + nat-from-i64 acc-i) chunk together empties calls logging True)
-            else (TransferEvent 0 (Some (BufferInvalidWriteCount rem-u64 actual)), source input at chunk together empties calls logging True)
-          None -> (TransferEvent 0 (Some (BufferInvalidWriteCount rem-u64 actual)), source input at chunk together empties calls logging True)
+            (TransferEvent acc-i status, source input (at + nat/from-i64 acc-i) chunk together empties calls logging True)
+            else (TransferEvent 0 (Some (InvalidWriteCount rem-u64 actual)), source input at chunk together empties calls logging True)
+          None -> (TransferEvent 0 (Some (InvalidWriteCount rem-u64 actual)), source input at chunk together empties calls logging True)
 
 -- | Produce an independently configured invalid source count without inventing initialized payload bytes.
 fault-source: forall r. (io: Io r) => Int -> Cell/IoCell r (List Int) -> BufferSource
 fault-source fault calls = buffer-source (\wanted -> let wanted-nat = u64-to-nat-exact wanted in
-  let logged = Cell/cell-write calls (Cons (nat-to-int wanted-nat) (Cell/cell-read calls)) in
+  let logged = Cell/write calls (Cons (to-int wanted-nat) (Cell/read calls)) in
   let actual = if fault < 0 then (-1) else
         case checked-u64-to-i64 wanted of
           Some w-i -> if lt-i64 w-i 9223372036854775807 then wrapping-add-i64 w-i 1 else max-bound-i64
           None -> max-bound-i64 in
-  (ReadEvent actual (bytes-new 0) None, fault-source fault calls))
+  (ReadEvent actual (new 0) None, fault-source fault calls))
 
 -- | Compare complete callback histories rather than only the final byte result.
 same-calls: List Int -> List Int -> Bool
@@ -109,7 +115,7 @@ same-calls first second = case first of
 
 -- | Normalize every failure to exit1 after printing its full independent observation index.
 report-failure: forall r. (io: Io r) => Int -> [IO] Int
-report-failure index = let printed = ioWrite (string-to-bytes (string-concat (int-to-string index) "\n")) in 1
+report-failure index = let printed = ioWrite (to-bytes (string/concat (int-to-string index) "\n")) in 1
 
 -- | Keep byte reconstruction opaque to compile-time evaluation so public splitter calls execute at runtime.
 prim runtime-size: U32 -> U32
@@ -122,13 +128,13 @@ prim runtime-size: U32 -> U32
 error-code: Option ScanError -> Nat
 error-code error = case error of
   None -> 0
-  Some ScanTooLong -> 1
-  Some (ScanNegativeAdvance count) -> 2
-  Some (ScanAdvanceTooFar count available) -> 3
-  Some (ScanBadReadCount wanted actual supplied) -> 4
-  Some ScanNoProgress -> 5
-  Some (ScanEmptyTokens count) -> 6
-  Some (ScanEmptyTokensAfter count prior) -> 6
+  Some TooLong -> 1
+  Some (NegativeAdvance count) -> 2
+  Some (AdvanceTooFar count available) -> 3
+  Some (BadReadCount wanted actual supplied) -> 4
+  Some split/NoProgress -> 5
+  Some (EmptyTokens count) -> 6
+  Some (EmptyTokensAfter count prior) -> 6
   other -> 99
 
 -- | Compare optional tokens, preserving Some empty independently of None.
@@ -144,10 +150,10 @@ splitter kind = if kind == 0 then scan-split scan-bytes
   else if kind == 2 then scan-split scan-runes
   else if kind == 3 then scan-split scan-words
   else if kind == 4 then scan-split (\input terminal -> ScanStep (-1) None None)
-  else if kind == 5 then scan-split (\input terminal -> ScanStep (nat-to-int (bytes-len input + 1)) None None)
-  else if kind == 6 then scan-split (\input terminal -> ScanStep 0 None (Some ScanFinalToken))
-  else if kind == 7 then scan-split (\input terminal -> ScanStep 0 (Some (bytes-new 0)) (Some ScanFinalToken))
-  else scan-split (\input terminal -> ScanStep 0 (Some (bytes-new 0)) None)
+  else if kind == 5 then scan-split (\input terminal -> ScanStep (to-int (len input + 1)) None None)
+  else if kind == 6 then scan-split (\input terminal -> ScanStep 0 None (Some FinalToken))
+  else if kind == 7 then scan-split (\input terminal -> ScanStep 0 (Some (new 0)) (Some FinalToken))
+  else scan-split (\input terminal -> ScanStep 0 (Some (new 0)) None)
 
 -- | One scanner observation may repeat, keeping a long nonprogress sequence shallow in the source AST.
 data ScanCheck
@@ -160,21 +166,21 @@ scan-checks current rows index = case rows of
   Nil -> 0
   Cons row rest -> case row of
     ScanCheck repeated more token error valid-text -> if repeated > 0 then
-      case scanner-next current of
-        (actual, next) -> let text-valid = case scanner-text next of None -> False; Some text -> True in
-          if actual == more && same-token (scanner-token next) token && error-code (scanner-error next) == error && text-valid == valid-text then
+      case scanner/next current of
+        (actual, next) -> let text-valid = case scanner/text next of None -> False; Some text -> True in
+          if actual == more && same-token (scanner/token next) token && error-code (scanner/error next) == error && text-valid == valid-text then
             if repeated > 1 then scan-checks next (Cons (ScanCheck (repeated - 1) more token error valid-text) rest) (index + 1)
             else scan-checks next rest (index + 1)
-          else nat-to-int index
+          else to-int index
       else scan-checks current rest index
 
 -- | Independent full scanner trace 0 with explicit terminal-empty-token refusal adaptation.
 batchcase0: forall r. (io: Io r) => [IO] Int
-batchcase0 unit = let calls = Cell/cell-new Nil in
+batchcase0 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 998
-    Ok buffered -> case scanner-split buffered (splitter 0) of
+    Ok buffered -> case split buffered (splitter 0) of
       Err failure -> 999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -182,11 +188,11 @@ batchcase0 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 1 with explicit terminal-empty-token refusal adaptation.
 batchcase1: forall r. (io: Io r) => [IO] Int
-batchcase1 unit = let calls = Cell/cell-new Nil in
+batchcase1 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 True 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 1998
-    Ok buffered -> case scanner-split buffered (splitter 0) of
+    Ok buffered -> case split buffered (splitter 0) of
       Err failure -> 1999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -194,11 +200,11 @@ batchcase1 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 12 with explicit terminal-empty-token refusal adaptation.
 batchcase2: forall r. (io: Io r) => [IO] Int
-batchcase2 unit = let calls = Cell/cell-new Nil in
+batchcase2 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 12998
-    Ok buffered -> case scanner-split buffered (splitter 1) of
+    Ok buffered -> case split buffered (splitter 1) of
       Err failure -> 12999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -206,11 +212,11 @@ batchcase2 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 13 with explicit terminal-empty-token refusal adaptation.
 batchcase3: forall r. (io: Io r) => [IO] Int
-batchcase3 unit = let calls = Cell/cell-new Nil in
+batchcase3 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 True 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 13998
-    Ok buffered -> case scanner-split buffered (splitter 1) of
+    Ok buffered -> case split buffered (splitter 1) of
       Err failure -> 13999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -218,11 +224,11 @@ batchcase3 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 24 with explicit terminal-empty-token refusal adaptation.
 batchcase4: forall r. (io: Io r) => [IO] Int
-batchcase4 unit = let calls = Cell/cell-new Nil in
+batchcase4 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 24998
-    Ok buffered -> case scanner-split buffered (splitter 2) of
+    Ok buffered -> case split buffered (splitter 2) of
       Err failure -> 24999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -230,11 +236,11 @@ batchcase4 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 25 with explicit terminal-empty-token refusal adaptation.
 batchcase5: forall r. (io: Io r) => [IO] Int
-batchcase5 unit = let calls = Cell/cell-new Nil in
+batchcase5 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 True 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 25998
-    Ok buffered -> case scanner-split buffered (splitter 2) of
+    Ok buffered -> case split buffered (splitter 2) of
       Err failure -> 25999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -242,11 +248,11 @@ batchcase5 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 36 with explicit terminal-empty-token refusal adaptation.
 batchcase6: forall r. (io: Io r) => [IO] Int
-batchcase6 unit = let calls = Cell/cell-new Nil in
+batchcase6 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 36998
-    Ok buffered -> case scanner-split buffered (splitter 3) of
+    Ok buffered -> case split buffered (splitter 3) of
       Err failure -> 36999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -254,11 +260,11 @@ batchcase6 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 37 with explicit terminal-empty-token refusal adaptation.
 batchcase7: forall r. (io: Io r) => [IO] Int
-batchcase7 unit = let calls = Cell/cell-new Nil in
+batchcase7 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 True 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 37998
-    Ok buffered -> case scanner-split buffered (splitter 3) of
+    Ok buffered -> case split buffered (splitter 3) of
       Err failure -> 37999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -266,11 +272,11 @@ batchcase7 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 48 with explicit terminal-empty-token refusal adaptation.
 batchcase8: forall r. (io: Io r) => [IO] Int
-batchcase8 unit = let calls = Cell/cell-new Nil in
+batchcase8 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 48998
-    Ok buffered -> case scanner-split buffered (splitter 4) of
+    Ok buffered -> case split buffered (splitter 4) of
       Err failure -> 48999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 2 True)
@@ -278,11 +284,11 @@ batchcase8 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 60 with explicit terminal-empty-token refusal adaptation.
 batchcase9: forall r. (io: Io r) => [IO] Int
-batchcase9 unit = let calls = Cell/cell-new Nil in
+batchcase9 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 60998
-    Ok buffered -> case scanner-split buffered (splitter 5) of
+    Ok buffered -> case split buffered (splitter 5) of
       Err failure -> 60999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 3 True)
@@ -290,11 +296,11 @@ batchcase9 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 72 with explicit terminal-empty-token refusal adaptation.
 batchcase10: forall r. (io: Io r) => [IO] Int
-batchcase10 unit = let calls = Cell/cell-new Nil in
+batchcase10 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 72998
-    Ok buffered -> case scanner-split buffered (splitter 6) of
+    Ok buffered -> case split buffered (splitter 6) of
       Err failure -> 72999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 False None 0 True)
@@ -302,11 +308,11 @@ batchcase10 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 84 with explicit terminal-empty-token refusal adaptation.
 batchcase11: forall r. (io: Io r) => [IO] Int
-batchcase11 unit = let calls = Cell/cell-new Nil in
+batchcase11 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 84998
-    Ok buffered -> case scanner-split buffered (splitter 7) of
+    Ok buffered -> case split buffered (splitter 7) of
       Err failure -> 84999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 True (Some (unhex "")) 0 True),
@@ -315,11 +321,11 @@ batchcase11 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 96 with explicit terminal-empty-token refusal adaptation.
 batchcase12: forall r. (io: Io r) => [IO] Int
-batchcase12 unit = let calls = Cell/cell-new Nil in
+batchcase12 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 False 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 96998
-    Ok buffered -> case scanner-split buffered (splitter 8) of
+    Ok buffered -> case split buffered (splitter 8) of
       Err failure -> 96999
       Ok configured -> scan-checks configured [
         (ScanCheck 100 True (Some (unhex "")) 0 True),
@@ -328,11 +334,11 @@ batchcase12 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 97 with explicit terminal-empty-token refusal adaptation.
 batchcase13: forall r. (io: Io r) => [IO] Int
-batchcase13 unit = let calls = Cell/cell-new Nil in
+batchcase13 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "") 0 1 True 0 calls False False) in
-  case scanner-buffer-size raw 2 32 of
+  case buffer-size raw 2 32 of
     Err failure -> 97998
-    Ok buffered -> case scanner-split buffered (splitter 8) of
+    Ok buffered -> case split buffered (splitter 8) of
       Err failure -> 97999
       Ok configured -> scan-checks configured [
         (ScanCheck 100 True (Some (unhex "")) 0 True),
@@ -341,11 +347,11 @@ batchcase13 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 108 with explicit terminal-empty-token refusal adaptation.
 batchcase14: forall r. (io: Io r) => [IO] Int
-batchcase14 unit = let calls = Cell/cell-new Nil in
+batchcase14 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "787878787878787878787878787878") 0 4096 False 0 calls False False) in
-  case scanner-buffer-size raw 0 65536 of
+  case buffer-size raw 0 65536 of
     Err failure -> 108998
-    Ok buffered -> case scanner-split buffered (splitter 1) of
+    Ok buffered -> case split buffered (splitter 1) of
       Err failure -> 108999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 True (Some (unhex "787878787878787878787878787878")) 0 True),
@@ -354,11 +360,11 @@ batchcase14 unit = let calls = Cell/cell-new Nil in
 
 -- | Independent full scanner trace 109 with explicit terminal-empty-token refusal adaptation.
 batchcase15: forall r. (io: Io r) => [IO] Int
-batchcase15 unit = let calls = Cell/cell-new Nil in
+batchcase15 unit = let calls = Cell/new Nil in
   let raw = scanner (source (unhex "787878787878787878787878787878") 0 4096 True 0 calls False False) in
-  case scanner-buffer-size raw 0 65536 of
+  case buffer-size raw 0 65536 of
     Err failure -> 109998
-    Ok buffered -> case scanner-split buffered (splitter 1) of
+    Ok buffered -> case split buffered (splitter 1) of
       Err failure -> 109999
       Ok configured -> scan-checks configured [
         (ScanCheck 1 True (Some (unhex "787878787878787878787878787878")) 0 True),

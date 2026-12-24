@@ -64,6 +64,8 @@ Because `handle ... with Ask` discharges `Ask`, `handled` has type `Int` with an
 
 <!-- cinch:run exit=0 stdout="42 7\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 
@@ -76,13 +78,13 @@ once = handle ask * 2 with Ask
   ask resume k -> 7
 
 line: Int -> Int -> String
-line a b = string-concat-all [int-to-string a, " ", int-to-string b, "\n"]
+line a b = string/concat-all [int-to-string a, " ", int-to-string b, "\n"]
 
 main: [IO r] Int
 main = do
   let resumed = twice
       skipped = once
-  written <- ioWrite (string-to-bytes (line resumed skipped))
+  written <- ioWrite (string/to-bytes (line resumed skipped))
   0
 ```
 
@@ -114,13 +116,15 @@ Handler clauses can perform outer effects such as `IO r`:
 
 <!-- cinch:run exit=41 stdout="served\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 
 main: [IO r] Int
 main = handle ask with Ask
   ask resume k -> do
-    wrote <- ioWrite (string-to-bytes "served\n")
+    wrote <- ioWrite (string/to-bytes "served\n")
     k 41
 ```
 
@@ -172,7 +176,7 @@ main: Int
 main = 0
 ```
 
-When a function combines `Result` and `Option` steps, convert explicitly (with `option-to-result` from `data/result`) or use `<-?` on compatible steps. Generic container code uses type classes from `category/*` instead of `do`.
+When a function combines `Result` and `Option` steps, convert explicitly (with `result/from-option` from `data/result`) or use `<-?` on compatible steps. Generic container code uses type classes from `category/*` instead of `do`.
 
 # Cross-call handlers and `effect/throw`
 

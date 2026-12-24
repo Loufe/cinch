@@ -1,6 +1,9 @@
 -- | cinch/meta/tables: snapshot JSON decoding, reflection table population,
 -- and table/builtin row record synthesis.
 
+import data/hash-map as hash-map
+import text/lex as lex
+import cinch/ast as ast
 import cinch/soa/index (u64-to-nat-clamped)
 import algebra/semigroup ((<>))
 import cinch/ast (DClass, DData, DFun, DGeneratedGroup, DInstance, DMeta, DOpaque, DOpenData, DRecord, DSig, DTypeFamily, DWrapperLayout, Decl, Expr, ELitStr, FactRow, MetaAttr, MetaDecl, MetaFact, MetaSnapshot, MetaTable, Module, Program, TypeExpr, TypeParam, TApp, TArg, TArgsEnd, TAttrField, TEvidenceField, TForall, TFun, TFunEff, TInfix, TList, TMultishotOp, TName, TNegate, TProj, TQuantifier, TRefined, TRow, TSigma, TTuple, TUnpackField, TUsageArrow, TUsing, TVia, decls-of, module-decls, type-args-of)
@@ -14,16 +17,16 @@ import cinch/type/syntax (UApp, UCon, UType)
 import cinch/export-type (export-global)
 import data/bool (not)
 import data/bytes
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/int
 import data/list (List, Nil, Cons, map, reverse, concat-map, foldl, any, filter, filter-map, zip, zip-with, elem, init, is-empty, all)
-import data/nat (nat-from-int, nat-to-int)
-import data/option (Option, None, Some, from-option)
+import data/nat (from-int, to-int)
+import data/option (Option, None, Some, from)
 import data/string (pack, unpack)
-import text/lex (span-col, span-line)
+import text/lex (span-col)
 import text/lex/token (Span)
 import text/parse (Parsed)
-import text/scan (string-contains, string-drop, string-ends-with, string-index-of, string-join, string-split-on, string-starts-with, string-strip, string-take)
+import text/scan (string-contains, string-drop, string-ends-with, string-index-of, join, string-split-on, string-starts-with, string-strip, string-take)
 
 export SnapshotSpec (..), is-derive-req-stub
 export reflect-generated-instances, collect-class-mods, head-ctor-symbol, resolve-derive-sig, sig-symbol-of-head
@@ -61,15 +64,15 @@ collect-snapshot-paths prog = map (\s -> s.snap-path) (collect-snapshot-specs pr
 
 -- | Index declared `meta table` schemas by both short name and qualified name.
 collect-table-schemas: Program -> HashMap String (List (String, TypeExpr))
-collect-table-schemas prog = foldl (\acc m -> collect-schema-decls ((m: Module).name) (module-decls m) acc) hash-map-empty (prog.modules)
+collect-table-schemas prog = foldl (\acc m -> collect-schema-decls ((m: Module).name) (module-decls m) acc) empty (prog.modules)
 
 #[diverges]
 collect-schema-decls: String -> List Decl -> HashMap String (List (String, TypeExpr)) -> HashMap String (List (String, TypeExpr))
 collect-schema-decls mname ds acc = case ds of
   [] -> acc
   DMeta _ (MetaTable _ name fields) : rest ->
-    let acc1 = hash-map-insert name fields acc
-        acc2 = hash-map-insert (mname <> "/" <> name) fields acc1
+    let acc1 = hash-map/insert name fields acc
+        acc2 = hash-map/insert (mname <> "/" <> name) fields acc1
     in collect-schema-decls mname rest acc2
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
     collect-schema-decls mname (decls-of inner <> rest) acc
@@ -104,7 +107,7 @@ insert-one-snapshot:
 insert-one-snapshot schemas loaded snap store errs =
   let p = snap.snap-path in
   if p == "" then (store, errs)
-  else case hash-map-lookup p loaded of
+  else case hash-map/lookup p loaded of
     None ->
       let err = Diagnostic "bootstrap.meta" (snap.snap-span) ("missing snapshot file: " <> p) in
       (store, err : errs)
@@ -188,11 +191,11 @@ lookup-json-field-flex: String -> Json -> Option Json
 lookup-json-field-flex name obj = case lookup-json-field name obj of
   Some v -> Some v
   None ->
-    let snake = string-join "_" (string-split-on "-" name) in
+    let snake = join "_" (string-split-on "-" name) in
     case lookup-json-field snake obj of
       Some v -> Some v
       None ->
-        let kebab = string-join "-" (string-split-on "_" name) in
+        let kebab = join "-" (string-split-on "_" name) in
         lookup-json-field kebab obj
 
 json-obj-to-row:
@@ -203,9 +206,9 @@ json-obj-to-row:
   List (String, MetaVal)
 json-obj-to-row schemas tbl mname item =
   let key = normalize-table-name tbl in
-  let schema-opt = case hash-map-lookup key schemas of
+  let schema-opt = case hash-map/lookup key schemas of
         Some s -> Some s
-        None -> hash-map-lookup (last-slash-seg key) schemas in
+        None -> hash-map/lookup (last-slash-seg key) schemas in
   case schema-opt of
     Some cols -> build-schema-row cols mname item []
     None -> ("snapshot_module", MVModulePath mname) : generic-json-fields item []
@@ -251,7 +254,7 @@ coerce-json-val ty j = case ty of
     else if n == "Symbol" then case j of JStr s -> MVSymbol s; _ -> MVSymbol ""
     else if n == "Bool" then case j of JBool b -> MVBool b; _ -> MVBool False
     else if n == "Int" then case j of JNum i -> MVInt i; _ -> MVInt 0
-    else if n == "Nat" then case j of JNum i -> MVNat (if i >= 0 then nat-from-int i else 0); _ -> MVNat 0
+    else if n == "Nat" then case j of JNum i -> MVNat (if i >= 0 then from-int i else 0); _ -> MVNat 0
     else if n == "String" then case j of JStr s -> MVString s; _ -> MVString ""
     else generic-json-val j
   TApp _ head args -> coerce-tapp-val head args j
@@ -299,11 +302,11 @@ default-col-val ty = case ty of
 -- | Populate built-in `meta/*` reflection tables from the parsed `Program`.
 populate-reflection-tables: Program -> MetaTableStore -> MetaTableStore
 populate-reflection-tables prog store =
-  let class-map = collect-class-mods (prog.modules) hash-map-empty
-      family-map = collect-family-mods (prog.modules) hash-map-empty
+  let class-map = collect-class-mods (prog.modules) empty
+      family-map = collect-family-mods (prog.modules) empty
       type-owners = collect-type-owners (prog.modules) default-prelude-type-owners
-      attr-schemas = collect-attr-schemas (prog.modules) hash-map-empty
-      data-map = collect-data-mods (prog.modules) hash-map-empty
+      attr-schemas = collect-attr-schemas (prog.modules) empty
+      data-map = collect-data-mods (prog.modules) empty
       derive-reqs = collect-derive-req-mods (prog.modules) []
       s1 = populate-mods attr-schemas class-map type-owners (prog.modules) store
       s2 = populate-derive-needs class-map family-map data-map derive-reqs s1
@@ -319,7 +322,7 @@ collect-attr-schema-decls ds acc = case ds of
   [] -> acc
   DMeta _ (MetaAttr _ aname ps _ _) : rest ->
     let pnames = map (\(TypeParam _ pname _ _) -> pname) ps in
-    collect-attr-schema-decls rest (hash-map-insert aname pnames acc)
+    collect-attr-schema-decls rest (hash-map/insert aname pnames acc)
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
     collect-attr-schema-decls (decls-of inner <> rest) acc
   _ : rest -> collect-attr-schema-decls rest acc
@@ -331,7 +334,7 @@ collect-class-mods ms acc0 = foldl (\acc m -> collect-class-decls ((m: Module).n
 collect-class-decls: String -> List Decl -> HashMap String String -> HashMap String String
 collect-class-decls mname ds acc = case ds of
   [] -> acc
-  DClass _ cname _ _ : rest -> collect-class-decls mname rest (hash-map-insert cname (mname <> "/" <> cname) acc)
+  DClass _ cname _ _ : rest -> collect-class-decls mname rest (hash-map/insert cname (mname <> "/" <> cname) acc)
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
     collect-class-decls mname (decls-of inner <> rest) acc
   _ : rest -> collect-class-decls mname rest acc
@@ -344,8 +347,8 @@ collect-family-decls: String -> List Decl -> HashMap String Bool -> HashMap Stri
 collect-family-decls mname ds acc = case ds of
   [] -> acc
   DTypeFamily _ fname _ _ _ _ : rest ->
-    let acc1 = hash-map-insert fname True acc in
-    collect-family-decls mname rest (hash-map-insert (mname <> "/" <> fname) True acc1)
+    let acc1 = hash-map/insert fname True acc in
+    collect-family-decls mname rest (hash-map/insert (mname <> "/" <> fname) True acc1)
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
     collect-family-decls mname (decls-of inner <> rest) acc
   _ : rest -> collect-family-decls mname rest acc
@@ -367,12 +370,11 @@ default-prelude-type-owners =
     , ("AttrArg", "data/reflect.AttrArg")
     , ("Map", "data/map.Map")
     , ("Set", "data/set.Set")
-    , ("JsonValue", "text/json/types.JsonValue")
     ]
-    hash-map-empty
+    empty
 
 fold-owner-pairs: List (String, String) -> HashMap String String -> HashMap String String
-fold-owner-pairs xs acc0 = foldl (\acc (k, v) -> hash-map-insert k v acc) acc0 xs
+fold-owner-pairs xs acc0 = foldl (\acc (k, v) -> hash-map/insert k v acc) acc0 xs
 
 collect-type-owners: List Module -> HashMap String String -> HashMap String String
 collect-type-owners ms acc0 = foldl (\acc m -> collect-mod-type-owners ((m: Module).name) (module-decls m) acc) acc0 ms
@@ -381,11 +383,11 @@ collect-type-owners ms acc0 = foldl (\acc m -> collect-mod-type-owners ((m: Modu
 collect-mod-type-owners: String -> List Decl -> HashMap String String -> HashMap String String
 collect-mod-type-owners mname ds acc = case ds of
   [] -> acc
-  DData _ n _ _ : rest -> collect-mod-type-owners mname rest (hash-map-insert n (mname <> "." <> n) acc)
-  DRecord _ n _ _ : rest -> collect-mod-type-owners mname rest (hash-map-insert n (mname <> "." <> n) acc)
-  DOpenData _ n _ _ _ : rest -> collect-mod-type-owners mname rest (hash-map-insert n (mname <> "." <> n) acc)
-  DOpaque _ n _ _ : rest -> collect-mod-type-owners mname rest (hash-map-insert n (mname <> "." <> n) acc)
-  DTypeFamily _ n _ _ _ _ : rest -> collect-mod-type-owners mname rest (hash-map-insert n (mname <> "." <> n) acc)
+  DData _ n _ _ : rest -> collect-mod-type-owners mname rest (hash-map/insert n (mname <> "." <> n) acc)
+  DRecord _ n _ _ : rest -> collect-mod-type-owners mname rest (hash-map/insert n (mname <> "." <> n) acc)
+  DOpenData _ n _ _ _ : rest -> collect-mod-type-owners mname rest (hash-map/insert n (mname <> "." <> n) acc)
+  DOpaque _ n _ _ : rest -> collect-mod-type-owners mname rest (hash-map/insert n (mname <> "." <> n) acc)
+  DTypeFamily _ n _ _ _ _ : rest -> collect-mod-type-owners mname rest (hash-map/insert n (mname <> "." <> n) acc)
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
     collect-mod-type-owners mname (decls-of inner <> rest) acc
   _ : rest -> collect-mod-type-owners mname rest acc
@@ -415,11 +417,11 @@ collect-data-decls mname ds acc = case ds of
   DData _ tname ps ctors : rest ->
     let pnames = map (\(TypeParam _ pname _ _) -> pname) ps
         ftys = collect-ctors-field-types ctors
-    in collect-data-decls mname rest (hash-map-insert (mname <> "/" <> tname) (pnames, ftys) acc)
+    in collect-data-decls mname rest (hash-map/insert (mname <> "/" <> tname) (pnames, ftys) acc)
   DRecord _ tname ps fields : rest ->
     let pnames = map (\(TypeParam _ pname _ _) -> pname) ps
         ftys = collect-record-field-base-tys fields
-    in collect-data-decls mname rest (hash-map-insert (mname <> "/" <> tname) (pnames, ftys) acc)
+    in collect-data-decls mname rest (hash-map/insert (mname <> "/" <> tname) (pnames, ftys) acc)
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
     collect-data-decls mname (decls-of inner <> rest) acc
   _ : rest -> collect-data-decls mname rest acc
@@ -441,14 +443,14 @@ ctor-arg-types-from-ty ty = case ty of
 render-applied-type: String -> List String -> String
 render-applied-type tname pnames = case pnames of
   [] -> tname
-  _ -> tname <> " " <> string-join " " pnames
+  _ -> tname <> " " <> join " " pnames
 
 #[diverges]
 render-qualified-type-atom: HashMap String String -> List String -> TypeExpr -> String
 render-qualified-type-atom owners pnames ty = case ty of
   TName _ n ->
     if elem n pnames then n
-    else case hash-map-lookup n owners of
+    else case hash-map/lookup n owners of
       Some q -> q
       None -> n
   _ -> "(" <> render-qualified-type-expr owners pnames ty <> ")"
@@ -458,7 +460,7 @@ render-qualified-type-expr: HashMap String String -> List String -> TypeExpr -> 
 render-qualified-type-expr owners pnames ty = case ty of
   TName _ n ->
     if elem n pnames then n
-    else case hash-map-lookup n owners of
+    else case hash-map/lookup n owners of
       Some q -> q
       None -> n
   TApp _ h args ->
@@ -466,8 +468,8 @@ render-qualified-type-expr owners pnames ty = case ty of
         rargs = map (render-qualified-type-atom owners pnames) (type-args-of args)
     in case rargs of
       [] -> rh
-      _ -> rh <> " " <> string-join " " rargs
-  TTuple _ args -> "(" <> string-join ", " (map (render-qualified-type-expr owners pnames) (type-args-of args)) <> ")"
+      _ -> rh <> " " <> join " " rargs
+  TTuple _ args -> "(" <> join ", " (map (render-qualified-type-expr owners pnames) (type-args-of args)) <> ")"
   TList _ x -> "[" <> render-qualified-type-expr owners pnames x <> "]"
   TFun _ a b -> render-qualified-type-atom owners pnames a <> " -> " <> render-qualified-type-expr owners pnames b
   TFunEff _ a _ b -> render-qualified-type-atom owners pnames a <> " -> " <> render-qualified-type-expr owners pnames b
@@ -524,9 +526,9 @@ any-type-mentions-param shadowed pname tys = any (type-mentions-param shadowed p
 is-family-app: String -> HashMap String Bool -> TypeExpr -> Bool
 is-family-app mname family-map ty = case ty of
   TApp _ head _ -> case type-head-text head of
-    Some hn -> case hash-map-lookup hn family-map of
+    Some hn -> case hash-map/lookup hn family-map of
       Some True -> True
-      _ -> case hash-map-lookup (mname <> "/" <> hn) family-map of
+      _ -> case hash-map/lookup (mname <> "/" <> hn) family-map of
         Some True -> True
         _ -> False
     None -> False
@@ -550,7 +552,7 @@ type-mentions-param-outside-family mname family-map data-map visited pname ty =
               let full-h = if contains-slash hn then hn else mname <> "/" <> hn in
               if elem full-h visited then
                 any-outside-family mname family-map data-map visited pname arg-list
-              else case hash-map-lookup full-h data-map of
+              else case hash-map/lookup full-h data-map of
                 Some (inner-ps, inner-ftys) ->
                   any-outside-family-for-args mname family-map data-map (full-h : visited) pname inner-ps inner-ftys arg-list
                 None -> any-outside-family mname family-map data-map visited pname arg-list
@@ -618,7 +620,7 @@ populate-derive-needs class-map family-map data-map reqs store = case reqs of
   (mname, tname, cls) : rest ->
     let tgt-sym = mname <> "/" <> tname in
     let sig-sym = resolve-derive-sig mname cls class-map in
-    let s1 = case hash-map-lookup tgt-sym data-map of
+    let s1 = case hash-map/lookup tgt-sym data-map of
           Some (pnames, ftys) ->
             let s-pn = insert-param-needs-filtered mname family-map data-map sig-sym tgt-sym pnames ftys 0 store
                 subjects = collect-direct-context-subjects mname family-map pnames ftys []
@@ -694,7 +696,7 @@ visit-container-for-subjects mname family-map data-map pnames ty acc =
       let acc1 = case type-head-text head of
             Some hn ->
               let full-h = if contains-slash hn then hn else mname <> "/" <> hn in
-              case hash-map-lookup full-h data-map of
+              case hash-map/lookup full-h data-map of
                 Some (inner-ps, inner-ftys) ->
                   let inner-subjs = collect-direct-context-subjects mname family-map inner-ps inner-ftys []
                       subst-pairs = zip-str-type inner-ps arg-list
@@ -721,7 +723,7 @@ subst-subject-text pairs txt = case pairs of
 replace-word-in-text: String -> String -> String -> String
 replace-word-in-text k v txt =
   if k == v then txt
-  else string-join " " (map (\tok -> if tok == k then v else tok) (string-split-on " " txt))
+  else join " " (map (\tok -> if tok == k then v else tok) (string-split-on " " txt))
 
 insert-context-needs: String -> String -> List String -> MetaTableStore -> MetaTableStore
 insert-context-needs sig-sym tgt-sym subjects store =
@@ -734,8 +736,8 @@ resolve-derive-sig mname cls class-map =
   case string-index-of "/" cls of
     Some _ -> cls
     None -> case string-index-of "." cls of
-      Some _ -> string-join "/" (string-split-on "." cls)
-      None -> case hash-map-lookup cls class-map of
+      Some _ -> join "/" (string-split-on "." cls)
+      None -> case hash-map/lookup cls class-map of
         Some sym -> sym
         None ->
           if cls == "Generic" then "data/generic/Generic"
@@ -749,7 +751,7 @@ resolve-derive-sig mname cls class-map =
           else mname <> "/" <> cls
 
 span-to-mv: Span -> MetaVal
-span-to-mv sp = MVSpan (u64-to-nat-clamped (span-line sp)) (u64-to-nat-clamped (span-col sp))
+span-to-mv sp = MVSpan (u64-to-nat-clamped (lex/span-line sp)) (u64-to-nat-clamped (span-col sp))
 
 -- Attribute argument & payload parsing (`Attr { name, args }` / `AttrArg`).
 char-is-digit: Char -> Bool
@@ -783,7 +785,7 @@ unquote-attr-chars cs esc acc = case cs of
     else unquote-attr-chars rest False (c : acc)
 
 drop-last-char-list: List Char -> List Char
-drop-last-char-list cs = from-option [] (init cs)
+drop-last-char-list cs = from [] (init cs)
 
 drop-first-and-last: String -> String
 drop-first-and-last s = case unpack s of
@@ -842,16 +844,16 @@ parse-attr-value raw =
   if string-starts-with "\"" s && string-ends-with "\"" s then MVCon "AttrString" [MVString (unquote-attr-str s)]
   else if s == "true" then MVCon "AttrBool" [MVBool True]
   else if s == "false" then MVCon "AttrBool" [MVBool False]
-  else if all-chars-digits (unpack s) then MVCon "AttrInt" [MVInt (nat-to-int (parse-attr-nat (unpack s) 0))]
-  else MVCon "AttrText" [MVString s]
+  else if all-chars-digits (unpack s) then MVCon "AttrInt" [MVInt (to-int (parse-attr-nat (unpack s) 0))]
+  else MVCon "Text" [MVString s]
 
 parse-attr-arg: String -> MetaVal
 parse-attr-arg item = case find-top-eq (unpack item) 0 False False [] of
-  Some (k, v) -> MVCon "AttrKeyed" [MVString k, parse-attr-value v]
+  Some (k, v) -> MVCon "Keyed" [MVString k, parse-attr-value v]
   None ->
     if string-starts-with "\"" item && string-ends-with "\"" item then
       MVCon "AttrString" [MVString (unquote-attr-str item)]
-    else MVCon "AttrFlag" [MVString (string-strip item)]
+    else MVCon "Flag" [MVString (string-strip item)]
 
 split-parens-name-body: List Char -> List Char -> Option (String, String)
 split-parens-name-body cs acc = case cs of
@@ -901,18 +903,18 @@ unwrap-attr-arg-val: MetaVal -> MetaVal
 unwrap-attr-arg-val v = case v of
   MVCon c [inner] ->
     let seg = last-slash-seg c in
-    if seg == "AttrString" || seg == "AttrBool" || seg == "AttrInt" || seg == "AttrText" || seg == "AttrFlag" then inner
+    if seg == "AttrString" || seg == "AttrBool" || seg == "AttrInt" || seg == "Text" || seg == "Flag" then inner
     else v
   _ -> v
 
 collect-attr-keyed: List MetaVal -> List (String, MetaVal)
 collect-attr-keyed args = filter-map (\v -> case v of
-  MVCon c [MVString k, inner] | last-slash-seg c == "AttrKeyed" -> Some (k, unwrap-attr-arg-val inner)
+  MVCon c [MVString k, inner] | last-slash-seg c == "Keyed" -> Some (k, unwrap-attr-arg-val inner)
   _ -> None) args
 
 collect-attr-positional: List MetaVal -> List MetaVal
 collect-attr-positional args = filter-map (\v -> case v of
-  MVCon c [MVString _, _] | last-slash-seg c == "AttrKeyed" -> None
+  MVCon c [MVString _, _] | last-slash-seg c == "Keyed" -> None
   _ -> Some (unwrap-attr-arg-val v)) args
 
 has-keyed-param: String -> List (String, MetaVal) -> Bool
@@ -923,7 +925,7 @@ filter-unkeyed-params ps keyed = filter (\p -> not (has-keyed-param p keyed)) ps
 
 bind-attr-param-fields: HashMap String (List String) -> String -> List MetaVal -> List (String, MetaVal)
 bind-attr-param-fields attr-schemas aname aargs =
-  let pnames = case hash-map-lookup aname attr-schemas of Some ps -> ps; None -> [] in
+  let pnames = case hash-map/lookup aname attr-schemas of Some ps -> ps; None -> [] in
   let keyed = collect-attr-keyed aargs
       pos-params = filter-unkeyed-params pnames keyed
       pos-vals = collect-attr-positional aargs
@@ -935,30 +937,30 @@ collect-type-attrs-map mname ds acc = case ds of
   [] -> acc
   DWrapperLayout sp tname repr _ : rest ->
     let parts = map string-strip (string-split-on "," repr) in
-    let items = map (\x -> MVCon "AttrFlag" [MVString x]) parts in
-    let prev = case hash-map-lookup tname acc of Some xs -> xs; None -> [] in
+    let items = map (\x -> MVCon "Flag" [MVString x]) parts in
+    let prev = case hash-map/lookup tname acc of Some xs -> xs; None -> [] in
     let extra = if elem "transparent" parts then [(sp, "repr-transparent", [])] else [] in
-    collect-type-attrs-map mname rest (hash-map-insert tname (prev <> [(sp, "repr", items)] <> extra) acc)
+    collect-type-attrs-map mname rest (hash-map/insert tname (prev <> [(sp, "repr", items)] <> extra) acc)
   DGeneratedGroup sp owner payload inner : rest ->
     if owner == "__cinch_attr__" then
       let (tname, aname, aargs) = case string-split-on ":" payload of
             t : a : rparts ->
-              let raw = string-join ":" rparts in
+              let raw = join ":" rparts in
               let (_, parsed-args) = parse-attr-spec (if string-starts-with (a <> "(") raw || raw == a then raw else a <> "(" <> raw <> ")") in
               (t, a, parsed-args)
             _ -> ("", "", []) in
       if tname == "" || aname == "" then collect-type-attrs-map mname rest acc
       else
-        let prev = case hash-map-lookup tname acc of Some xs -> xs; None -> [] in
-        collect-type-attrs-map mname rest (hash-map-insert tname (prev <> [(sp, aname, aargs)]) acc)
+        let prev = case hash-map/lookup tname acc of Some xs -> xs; None -> [] in
+        collect-type-attrs-map mname rest (hash-map/insert tname (prev <> [(sp, aname, aargs)]) acc)
     else if owner == "__cinch_meta_attr__" then
       let (aname, aargs) = parse-attr-spec payload in
       let next-acc =
             if aname == "" then acc
             else case first-meta-attr-target (decls-of inner) of
               Some tname ->
-                let prev = case hash-map-lookup tname acc of Some xs -> xs; None -> [] in
-                hash-map-insert tname (prev <> [(sp, aname, aargs)]) acc
+                let prev = case hash-map/lookup tname acc of Some xs -> xs; None -> [] in
+                hash-map/insert tname (prev <> [(sp, aname, aargs)]) acc
               None -> acc in
       collect-type-attrs-map mname (decls-of inner <> rest) next-acc
     else if is-derive-req-stub owner then
@@ -1005,7 +1007,7 @@ populate-mods attr-schemas class-map type-owners ms store = case ms of
   m : rest ->
     let mname = m.name in
     let ds = module-decls m in
-    let tattrs = collect-type-attrs-map mname ds hash-map-empty in
+    let tattrs = collect-type-attrs-map mname ds empty in
     let mattrs = collect-mod-attrs ds in
     let mattr-mvs = map (\(_, an, aa) -> attr-record-mv an aa) mattrs in
     let mod-row =
@@ -1023,7 +1025,7 @@ populate-mods attr-schemas class-map type-owners ms store = case ms of
 
 normalize-ctor-name: String -> String -> String
 normalize-ctor-name mname n =
-  if string-contains "." n then string-join "/" (string-split-on "." n)
+  if string-contains "." n then join "/" (string-split-on "." n)
   else if contains-slash n then n
   else mname <> "/" <> n
 
@@ -1087,7 +1089,7 @@ reflect-generated-instances: List Module -> List (String, List Decl) -> MetaTabl
 reflect-generated-instances ms groups store = case groups of
   [] -> store
   _ ->
-    let classes = collect-class-mods ms hash-map-empty
+    let classes = collect-class-mods ms empty
         owners = collect-type-owners ms default-prelude-type-owners
     in foldl (\acc (home, ds) -> foldl (\st d -> reflect-instance False classes owners home d st) acc ds) store groups
 
@@ -1135,7 +1137,7 @@ populate-mod-decls attr-schemas class-map type-owners tattrs mname ds store = ca
               let sym = mname <> "/" <> tname in
               let pnames = map (\(TypeParam _ pname _ _) -> pname) ps in
               let applied = render-applied-type (mname <> "." <> tname) pnames in
-              let raw-attrs = case hash-map-lookup tname tattrs of Some xs -> xs; None -> [] in
+              let raw-attrs = case hash-map/lookup tname tattrs of Some xs -> xs; None -> [] in
               let attr-mvs = map (\(_, an, aa) -> attr-record-mv an aa) raw-attrs in
               let trow =
                     [ ("module", MVModulePath mname)
@@ -1154,7 +1156,7 @@ populate-mod-decls attr-schemas class-map type-owners tattrs mname ds store = ca
               let sym = mname <> "/" <> tname in
               let pnames = map (\(TypeParam _ pname _ _) -> pname) ps in
               let applied = render-applied-type (mname <> "." <> tname) pnames in
-              let raw-attrs = case hash-map-lookup tname tattrs of Some xs -> xs; None -> [] in
+              let raw-attrs = case hash-map/lookup tname tattrs of Some xs -> xs; None -> [] in
               let attr-mvs = map (\(_, an, aa) -> attr-record-mv an aa) raw-attrs in
               let trow =
                     [ ("module", MVModulePath mname)
@@ -1202,7 +1204,7 @@ populate-mod-decls attr-schemas class-map type-owners tattrs mname ds store = ca
             DOpaque sp tname ps _ ->
               let sym = mname <> "/" <> tname in
               let pnames = map (\(TypeParam _ pname _ _) -> pname) ps in
-              let raw-attrs = case hash-map-lookup tname tattrs of Some xs -> xs; None -> [] in
+              let raw-attrs = case hash-map/lookup tname tattrs of Some xs -> xs; None -> [] in
               let attr-mvs = map (\(_, an, aa) -> attr-record-mv an aa) raw-attrs in
               let trow =
                     [ ("module", MVModulePath mname)
@@ -1217,13 +1219,13 @@ populate-mod-decls attr-schemas class-map type-owners tattrs mname ds store = ca
             DInstance _ _ _ _ _ _ -> reflect-instance True class-map type-owners mname d store
             DSig sp fname _ ->
               let sym = mname <> "/" <> fname in
-              let raw-attrs = case hash-map-lookup fname tattrs of Some xs -> xs; None -> [] in
+              let raw-attrs = case hash-map/lookup fname tattrs of Some xs -> xs; None -> [] in
               let attr-mvs = map (\(_, an, aa) -> attr-record-mv an aa) raw-attrs
                   s1 = table-insert-row "meta/functions" [("module", MVModulePath mname), ("name", MVString fname), ("symbol", MVSymbol sym), ("attrs", MVList attr-mvs), ("span", span-to-mv sp)] store
               in insert-type-attr-rows attr-schemas mname sym raw-attrs s1
             DFun sp fname _ ->
               let sym = mname <> "/" <> fname in
-              let raw-attrs = case hash-map-lookup fname tattrs of Some xs -> xs; None -> [] in
+              let raw-attrs = case hash-map/lookup fname tattrs of Some xs -> xs; None -> [] in
               let attr-mvs = map (\(_, an, aa) -> attr-record-mv an aa) raw-attrs
                   s1 = table-insert-row "meta/functions" [("module", MVModulePath mname), ("name", MVString fname), ("symbol", MVSymbol sym), ("attrs", MVList attr-mvs), ("span", span-to-mv sp)] store
               in insert-type-attr-rows attr-schemas mname sym raw-attrs s1
@@ -1311,7 +1313,7 @@ collect-table-record-texts: List Decl -> List String
 collect-table-record-texts ds = case ds of
   [] -> []
   DMeta _ (MetaTable _ name fields) : rest ->
-    let body = string-join ",\n" (map (\(k, ty) -> "  " <> k <> ": " <> render-type-expr ty) fields) in
+    let body = join ",\n" (map (\(k, ty) -> "  " <> k <> ": " <> render-type-expr ty) fields) in
     ("data " <> name <> " = {\n" <> body <> "\n}\n") : collect-table-record-texts rest
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
     collect-table-record-texts (decls-of inner <> rest)
@@ -1331,7 +1333,7 @@ has-decl-named target ds = case ds of
 -- checked terms, including nested dictionaries passed to a winning clause.
 audit-symbol: String -> MetaVal
 audit-symbol name = case export-global name of
-  Ok global -> MVSymbol (string-join "/" (string-split-on "." global))
+  Ok global -> MVSymbol (join "/" (string-split-on "." global))
   Err _ -> MVSymbol name
 
 audit-owner: UType -> Option String
@@ -1350,7 +1352,7 @@ audit-evidence caller store ev = case ev of
         (header : label : rest, Some owner) -> case string-split-on "_" header of
           digits : _ -> table-insert-row "meta/resolved-instances"
             [ ("caller", audit-symbol caller), ("signature", audit-symbol owner)
-            , ("clause", MVString (string-join "__clause__" (label : rest)))
+            , ("clause", MVString (join "__clause__" (label : rest)))
             , ("rank", MVNat (parse-attr-nat (unpack digits) 0)) ] nested
           [] -> nested
         _ -> nested
@@ -1380,7 +1382,7 @@ populate-resolved-instances defs store = foldl audit-definition store defs
 builtin-compiler-row-decls: Module -> Option String
 builtin-compiler-row-decls m =
   if m.name /= "meta/compiler" || has-decl-named "CompilerDiagnostic" (module-decls m) then None
-  else Some (string-join "\n"
+  else Some (join "\n"
     [ "export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep (..), CompilerTypeDecl (..), CompilerInstanceDecl (..), CompilerValueDecl (..), CompilerOpenVariant (..), CompilerDeriveRequest (..), CompilerDiagnostic (..), CompilerHideSymbol (..), CompilerAllowLint (..), CompilerDenyLint (..), CompilerTest (..), CompilerArtifact (..), CompilerWrapFn (..), CompilerWrapOrder (..), MetaTypes (..), MetaFields (..), MetaCtors (..), MetaSourceInstances (..), MetaModules (..), MetaFunctions (..), MetaInstances (..), MetaResolvedInstances (..), MetaSyntaxIslands (..)"
     , "data TypeDeclAst | TypeDeclAst: String -> TypeDeclAst"
     , "data InstanceDeclAst | InstanceDeclAst: String -> InstanceDeclAst"

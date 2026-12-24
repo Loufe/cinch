@@ -1,50 +1,54 @@
 
+import engine/reactor/darwin as darwin
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
-import engine/reactor/darwin
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/reactor/darwin (
+  Reactor, ipv4-loopback, destroy, arm-read, arm-write, poll, tcp-listen-reuseport,
+  tcp-accept-nonblock, tcp-connect-nonblock, close-fd, recv-dma, send-dma)
 import engine/timer
 import engine/types
-import net/http/types
+import net/http/types (method-code-get)
 import net/http/static
 import prim/atomic
 
 copy-str-to-dma: String -> I64 -> [MVar] U32
 copy-str-to-dma s dst =
-  let b = string-to-bytes s in
-  let n = bytes-len b in
+  let b = to-bytes s in
+  let n = bytes/len b in
   let _ = copy-bytes-loop b 0 dst n in
-  wrapping-i64-to-u32 (nat-to-i64 n)
+  wrapping-i64-to-u32 (to-i64 n)
 
 copy-bytes-loop: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-loop b i dst n =
   if i >= n then ()
-  else if i < bytes-len b then
-    let _ = raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i) in
+  else if i < bytes/len b then
+    let _ = raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i) in
     copy-bytes-loop b (i + 1) dst n
   else ()
 
-accept-wait: DarwinReactor -> Fd -> I64 -> U32 -> [IO, MVar] Fd
+accept-wait: Reactor -> Fd -> I64 -> U32 -> [IO, MVar] Fd
 accept-wait rx lfd cqe-buf budget =
   if eq-u32 budget 0 then fd-invalid ()
   else
-    case darwin-tcp-accept-nonblock lfd of
+    case tcp-accept-nonblock lfd of
       Ok cfd -> cfd
       Err IoAgain ->
-        let _ = darwin-reactor-poll rx 100000000 cqe-buf 16 in
+        let _ = poll rx 100000000 cqe-buf 16 in
         accept-wait rx lfd cqe-buf (wrapping-sub-u32 budget 1)
       Err _ -> fd-invalid ()
 
 -- Drive headers (`darwin-send-dma`) + zero-copy body (`static-send-file-darwin`
 -- -> `darwin-sendfile-fd`) concurrently with non-blocking client `darwin-recv-dma`
 -- over live macOS loopback until `hdr-len + body-len` bytes are received.
-serve-and-recv: DarwinReactor -> Fd -> Fd -> I64 -> U32 -> StaticResponsePlan -> I64 -> I64 -> U32 -> U64 -> U64 -> U32 -> [IO, MVar] I32
+serve-and-recv: Reactor -> Fd -> Fd -> I64 -> U32 -> ResponsePlan -> I64 -> I64 -> U32 -> U64 -> U64 -> U32 -> [IO, MVar] I32
 serve-and-recv rx srv cli hdr-buf hdr-len plan rx-buf cqe-buf hdr-sent body-sent recvd budget =
-  let total = wrapping-add-u64 (u32-to-u64 hdr-len) plan.srp-body-len in
+  let total = wrapping-add-u64 (u32-to-u64 hdr-len) plan.body-len in
   if ge-u64 recvd total then 0
   else if eq-u32 budget 0 then -60
   else
@@ -52,24 +56,24 @@ serve-and-recv rx srv cli hdr-buf hdr-len plan rx-buf cqe-buf hdr-sent body-sent
     let next-hs = (
       if lt-u32 hdr-sent hdr-len then
         let hrem = wrapping-sub-u32 hdr-len hdr-sent in
-        let nw = darwin-send-dma srv (wrapping-add-i64 hdr-buf (u32-to-i64 hdr-sent)) hrem in
+        let nw = send-dma srv (wrapping-add-i64 hdr-buf (u32-to-i64 hdr-sent)) hrem in
         if gt-i32 nw 0 then wrapping-add-u32 hdr-sent (wrapping-i32-to-u32 nw) else hdr-sent
       else hdr-sent) in
     -- Step 2: once headers are sent, stream body via `darwin-sendfile-fd`
     let next-bs = (
-      if ge-u32 next-hs hdr-len && lt-u64 body-sent plan.srp-body-len then
-        let sf = static-send-file-darwin srv plan body-sent in
+      if ge-u32 next-hs hdr-len && lt-u64 body-sent plan.body-len then
+        let sf = send-file-darwin srv plan body-sent in
         if gt-i64 sf 0 then wrapping-add-u64 body-sent (wrapping-i64-to-u64 sf) else body-sent
       else body-sent) in
     -- Step 3: drain client socket into `rx-buf`
     let rx-rem-u64 = wrapping-sub-u64 total recvd in
     let rx-want = if gt-u64 rx-rem-u64 65536 then (65536: U32) else wrapping-u64-to-u32 rx-rem-u64 in
-    let nr = darwin-recv-dma cli (wrapping-add-i64 rx-buf (wrapping-u64-to-i64 recvd)) rx-want in
+    let nr = recv-dma cli (wrapping-add-i64 rx-buf (wrapping-u64-to-i64 recvd)) rx-want in
     let next-recvd = (
       if gt-i32 nr 0 then wrapping-add-u64 recvd (u32-to-u64 (wrapping-i32-to-u32 nr)) else recvd) in
     if ge-u64 next-recvd total then 0
     else
-      let _p = darwin-reactor-poll rx 50000000 cqe-buf 16 in
+      let _p = poll rx 50000000 cqe-buf 16 in
       serve-and-recv rx srv cli hdr-buf hdr-len plan rx-buf cqe-buf next-hs next-bs next-recvd (wrapping-sub-u32 budget 1)
 
 -- Verify every byte of `[addr, addr + len)` matches `((file_off + i) * 73 + 19) & 0xFF`.
@@ -92,15 +96,15 @@ dma-eq-bytes a b i n =
 -- 25,000-iteration steady-state cache-hit lookup + plan + DMA header formatting hot loop.
 -- MUST execute with 0 heap allocations and 0 atomic RC operations!
 #[no-alloc]
-hot-loop25000: StaticFileCache -> CoarseClockCache -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] U32
+hot-loop25000: FileCache -> CoarseClockCache -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] U32
 hot-loop25000 cache clk req-addr req-len cc-addr cc-len hdr-buf i limit =
   if ge-u32 i limit then limit
   else
-    let view = static-cache-get-hit-dma cache req-addr req-len 0 2000000000 in
-    if ne-u8 view.sfv-status static-lookup-ok then 0
+    let view = cache-get-hit-dma cache req-addr req-len 0 2000000000 in
+    if ne-u8 view.status lookup-ok then 0
     else
-      let plan = static-plan-response-dma method-code-get view 0 0 0 0 in
-      let n = static-format-headers-dma hdr-buf 0 4096 plan clk (eq-u32 0 0) cc-addr cc-len in
+      let plan = plan-response-dma method-code-get view 0 0 0 0 in
+      let n = format-headers-dma hdr-buf 0 4096 plan clk (eq-u32 0 0) cc-addr cc-len in
       if gt-u32 n 4096 then 0
       else hot-loop25000 cache clk req-addr req-len cc-addr cc-len hdr-buf (wrapping-add-u32 i 1) limit
 
@@ -126,100 +130,100 @@ main =
         let rx-buf = wrapping-add-i64 slab 32768 in
         let cc-len = copy-str-to-dma "public, max-age=60" cc-buf in
         let req-len = copy-str-to-dma "/payload.bin" req-buf in
-        let root-b = string-to-bytes "__ROOT_DIR__" in
-        let idx-b = string-to-bytes "index.html" in
-        case static-cache-new root-b idx-b 16 60000000000 of
+        let root-b = to-bytes "__ROOT_DIR__" in
+        let idx-b = to-bytes "index.html" in
+        case cache-new root-b idx-b 16 60000000000 of
           None ->
             let _f = engine-dma-free dma 327680 in
             let _dc = coarse-clock-destroy clk in 3
           Some cache ->
-            case darwin-reactor-new 128 of
+            case darwin/new 128 of
               Err _ ->
-                let _d = static-cache-destroy cache in
+                let _d = cache-destroy cache in
                 let _f = engine-dma-free dma 327680 in
                 let _dc = coarse-clock-destroy clk in 4
               Ok rx ->
-                case darwin-tcp-listen-reuseport 0 16 of
+                case tcp-listen-reuseport 0 16 of
                   Err _ ->
-                    let _dr = darwin-reactor-destroy rx in
-                    let _d = static-cache-destroy cache in
+                    let _dr = destroy rx in
+                    let _d = cache-destroy cache in
                     let _f = engine-dma-free dma 327680 in
                     let _dc = coarse-clock-destroy clk in 5
                   Ok (lfd, port) ->
-                    let _al = darwin-reactor-arm-read rx lfd (io-token-pack op-code-accept 1 1) in
-                    case darwin-tcp-connect-nonblock ipv4-loopback port of
+                    let _al = arm-read rx lfd (io-token-pack op-code-accept 1 1) in
+                    case tcp-connect-nonblock ipv4-loopback port of
                       Err _ ->
-                        let _cl = darwin-close-fd lfd in
-                        let _dr = darwin-reactor-destroy rx in
-                        let _d = static-cache-destroy cache in
+                        let _cl = close-fd lfd in
+                        let _dr = destroy rx in
+                        let _d = cache-destroy cache in
                         let _f = engine-dma-free dma 327680 in
                         let _dc = coarse-clock-destroy clk in 6
                       Ok cli ->
-                        let _p0 = darwin-reactor-poll rx 500000000 cqe-buf 16 in
+                        let _p0 = poll rx 500000000 cqe-buf 16 in
                         let srv = accept-wait rx lfd cqe-buf 64 in
                         if not (fd-is-valid srv) then
-                          let _c1 = darwin-close-fd cli in
-                          let _c2 = darwin-close-fd lfd in
-                          let _dr = darwin-reactor-destroy rx in
-                          let _d = static-cache-destroy cache in
+                          let _c1 = close-fd cli in
+                          let _c2 = close-fd lfd in
+                          let _dr = destroy rx in
+                          let _d = cache-destroy cache in
                           let _f = engine-dma-free dma 327680 in
                           let _dc = coarse-clock-destroy clk in 7
                         else
-                          let _a1 = darwin-reactor-arm-read rx cli (io-token-pack op-code-recv 1 2) in
-                          let _a2 = darwin-reactor-arm-write rx srv (io-token-pack op-code-send 1 3) in
-                          let _p1 = darwin-reactor-poll rx 0 cqe-buf 16 in
+                          let _a1 = arm-read rx cli (io-token-pack op-code-recv 1 2) in
+                          let _a2 = arm-write rx srv (io-token-pack op-code-send 1 3) in
+                          let _p1 = poll rx 0 cqe-buf 16 in
 
                           -- === Transfer 1: Full 256 KiB GET via darwin-sendfile-fd ===
-                          let view1 = static-cache-lookup-dma cache req-buf req-len 0 1000000000 in
-                          let plan1 = static-plan-response-dma method-code-get view1 0 0 0 0 in
-                          let hlen1 = static-format-headers-dma hdr-buf 0 4096 plan1 clk True cc-buf cc-len in
+                          let view1 = cache-lookup-dma cache req-buf req-len 0 1000000000 in
+                          let plan1 = plan-response-dma method-code-get view1 0 0 0 0 in
+                          let hlen1 = format-headers-dma hdr-buf 0 4096 plan1 clk True cc-buf cc-len in
                           let rc1 = serve-and-recv rx srv cli hdr-buf hlen1 plan1 rx-buf cqe-buf 0 0 0 512 in
                           let ok200 = (
                             eq-i32 rc1 0
-                              && eq-u16 plan1.srp-http-status 200
-                              && eq-u64 plan1.srp-body-len 262144
+                              && eq-u16 plan1.http-status 200
+                              && eq-u64 plan1.body-len 262144
                               && dma-eq-bytes rx-buf hdr-buf 0 hlen1
                               && verify-payload (wrapping-add-i64 rx-buf (u32-to-i64 hlen1)) 0 0 262144) in
 
                           -- === Transfer 2: 206 Partial Content (64 KiB slice bytes=65536-131071) ===
-                          let view2 = static-cache-lookup-dma cache req-buf req-len 0 1500000000 in
+                          let view2 = cache-lookup-dma cache req-buf req-len 0 1500000000 in
                           let rng-len = copy-str-to-dma "bytes=65536-131071" rng-buf in
-                          let plan2 = static-plan-response-dma method-code-get view2 0 0 rng-buf rng-len in
-                          let hlen2 = static-format-headers-dma hdr-buf 0 4096 plan2 clk True cc-buf cc-len in
+                          let plan2 = plan-response-dma method-code-get view2 0 0 rng-buf rng-len in
+                          let hlen2 = format-headers-dma hdr-buf 0 4096 plan2 clk True cc-buf cc-len in
                           let rc2 = serve-and-recv rx srv cli hdr-buf hlen2 plan2 rx-buf cqe-buf 0 0 0 512 in
                           let ok206 = (
                             eq-i32 rc2 0
-                              && eq-u8 view2.sfv-cache-hit 1
-                              && eq-u16 plan2.srp-http-status 206
-                              && eq-u64 plan2.srp-body-off 65536
-                              && eq-u64 plan2.srp-body-len 65536
+                              && eq-u8 view2.cache-hit 1
+                              && eq-u16 plan2.http-status 206
+                              && eq-u64 plan2.body-off 65536
+                              && eq-u64 plan2.body-len 65536
                               && dma-eq-bytes rx-buf hdr-buf 0 hlen2
                               && verify-payload (wrapping-add-i64 rx-buf (u32-to-i64 hlen2)) 65536 0 65536) in
 
                           -- === Transfer 3: 304 Not Modified conditional hit ===
-                          let plan3 = static-plan-response-dma method-code-get view2 view2.sfv-etag-addr (u8-to-u32 view2.sfv-etag-len) 0 0 in
-                          let hlen3 = static-format-headers-dma hdr-buf 0 4096 plan3 clk False cc-buf cc-len in
+                          let plan3 = plan-response-dma method-code-get view2 view2.etag-addr (u8-to-u32 view2.etag-len) 0 0 in
+                          let hlen3 = format-headers-dma hdr-buf 0 4096 plan3 clk False cc-buf cc-len in
                           let rc3 = serve-and-recv rx srv cli hdr-buf hlen3 plan3 rx-buf cqe-buf 0 0 0 128 in
                           let ok304 = (
                             eq-i32 rc3 0
-                              && eq-u16 plan3.srp-http-status 304
-                              && eq-u8 plan3.srp-send-body 0
-                              && eq-u64 plan3.srp-body-len 0
+                              && eq-u16 plan3.http-status 304
+                              && eq-u8 plan3.send-body 0
+                              && eq-u64 plan3.body-len 0
                               && dma-eq-bytes rx-buf hdr-buf 0 hlen3) in
 
-                          let _c1 = darwin-close-fd srv in
-                          let _c2 = darwin-close-fd cli in
-                          let _c3 = darwin-close-fd lfd in
-                          let _dr = darwin-reactor-destroy rx in
+                          let _c1 = close-fd srv in
+                          let _c2 = close-fd cli in
+                          let _c3 = close-fd lfd in
+                          let _dr = destroy rx in
 
                           -- === Part 4: 25,000-iteration steady-state cache-hit header-format hot loop ===
                           let _rst = engine-thread-counters-reset () in
                           let done = hot-loop25000 cache clk req-buf req-len cc-buf cc-len hdr-buf 0 25000 in
                           let allocs = engine-thread-alloc-count () in
                           let atomic-rcs = engine-thread-atomic-rc-count () in
-                          let total-hits = static-cache-hits cache in
+                          let total-hits = cache-hits cache in
 
-                          let _dc2 = static-cache-destroy cache in
+                          let _dc2 = cache-destroy cache in
                           let _f = engine-dma-free dma 327680 in
                           let _dclk = coarse-clock-destroy clk in
                           if not ok200 then 10

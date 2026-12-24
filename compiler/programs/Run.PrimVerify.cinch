@@ -19,6 +19,7 @@
 --      (never forging `.cinchif` `prim_proofs`).
 --   6. `off` mode skips provers and records `cinch-verify-off@1` honestly as `assumed`.
 
+import data/string as string
 import cinch/nominal (GlobalSymbol)
 import algebra/semigroup
 import cinch/ast (Program)
@@ -49,23 +50,23 @@ import data/bool
 import data/list
 import data/option (Option, None, Some)
 import data/result (Result, Ok, Err)
-import data/string (string-compare, string-concat-all, string-from-bytes, string-to-bytes)
+import data/string (compare, concat-all, from-bytes, to-bytes)
 import text/parse (Parsed, Failed)
 import text/scan (string-contains)
 import text/lex/token (Span)
 
 same: String -> String -> Bool
-same a b = string-compare a b == 0
+same a b = compare a b == 0
 
 json-text: Json -> String
-json-text j = case string-from-bytes (canonical-bytes j) of
+json-text j = case from-bytes (canonical-bytes j) of
   Some s -> s
   None -> ""
 
 -- Run the full self-hosted frontend: parse -> target-view -> resolve -> check.
 self-check: String -> String -> Result String (CheckedProgram, Bytes)
 self-check mode src-str =
-  let src = string-to-bytes src-str in
+  let src = to-bytes src-str in
   let profile = profile-with-prim-verify mode host-profile in
   let tuning = tuning-with-target-profile profile (tuning-with-prim-verify mode default-tuning) in
   case parse-program "test.cinch" src of
@@ -120,13 +121,13 @@ ops-prelude: String
 ops-prelude = "module Ops where\n  export wrapping-add-u32\n  prim wrapping-add-u32 :: U32 -> U32 -> U32 where\n    llvm {\n      %r = add i32 %0, %1\n      ret i32 %r\n    }\n"
 
 src-twice-add: String
-src-twice-add = string-concat-all [ops-prelude, "module Main where\n  import Ops\n  spec twice-spec :: U32 -> U32\n  twice-spec x = wrapping-add-u32 x x\n  prim twice :: U32 -> U32 spec twice-spec where\n    llvm {\n      %s = add i32 %0, %0\n      ret i32 %s\n    } justify verify\n  main :: Int\n  main = 0\n"]
+src-twice-add = concat-all [ops-prelude, "module Main where\n  import Ops\n  spec twice-spec :: U32 -> U32\n  twice-spec x = wrapping-add-u32 x x\n  prim twice :: U32 -> U32 spec twice-spec where\n    llvm {\n      %s = add i32 %0, %0\n      ret i32 %s\n    } justify verify\n  main :: Int\n  main = 0\n"]
 
 src-twice-shl: String
-src-twice-shl = string-concat-all [ops-prelude, "module Main where\n  import Ops\n  spec twice-spec :: U32 -> U32\n  twice-spec x = wrapping-add-u32 x x\n  prim twice :: U32 -> U32 spec twice-spec where\n    llvm {\n      %s = shl i32 %0, 1\n      ret i32 %s\n    } justify verify\n  main :: Int\n  main = 0\n"]
+src-twice-shl = concat-all [ops-prelude, "module Main where\n  import Ops\n  spec twice-spec :: U32 -> U32\n  twice-spec x = wrapping-add-u32 x x\n  prim twice :: U32 -> U32 spec twice-spec where\n    llvm {\n      %s = shl i32 %0, 1\n      ret i32 %s\n    } justify verify\n  main :: Int\n  main = 0\n"]
 
 src-twice-broken: String
-src-twice-broken = string-concat-all [ops-prelude, "module Main where\n  import Ops\n  spec twice-spec :: U32 -> U32\n  twice-spec x = wrapping-add-u32 x x\n  prim twice :: U32 -> U32 spec twice-spec where\n    llvm {\n      %s = add i32 %0, 1\n      ret i32 %s\n    } justify verify\n  main :: Int\n  main = 0\n"]
+src-twice-broken = concat-all [ops-prelude, "module Main where\n  import Ops\n  spec twice-spec :: U32 -> U32\n  twice-spec x = wrapping-add-u32 x x\n  prim twice :: U32 -> U32 spec twice-spec where\n    llvm {\n      %s = add i32 %0, 1\n      ret i32 %s\n    } justify verify\n  main :: Int\n  main = 0\n"]
 
 src-jpl-compiled: String
 src-jpl-compiled = "#[profile(\"jpl\")]\nmodule Main where\n  spec id-spec :: U32 -> U32\n  id-spec x = x\n  prim id-u32 :: U32 -> U32 spec id-spec where\n    llvm {\n      ret i32 %0\n    } justify verify-compiled-lrat\n  main :: Int\n  main = 0\n"
@@ -140,18 +141,18 @@ src-float-prim = "module Main where\n  prim add-f64-local :: F64 -> F64 -> F64 w
 test-verified-and-invariance: Result String Unit
 test-verified-and-invariance =
   case self-iface-and-prims "default" src-twice-add of
-    Err e -> Err (string-concat-all ["twice-add failed: ", e])
+    Err e -> Err (concat-all ["twice-add failed: ", e])
     Ok (h1, iface1, prims1) ->
       case self-iface-and-prims "default" src-twice-shl of
-        Err e -> Err (string-concat-all ["twice-shl failed: ", e])
+        Err e -> Err (concat-all ["twice-shl failed: ", e])
         Ok (h2, iface2, prims2) ->
-          if not (same h1 h2) then Err (string-concat-all ["iface_hash mismatch: ", h1, " vs ", h2, "\n", iface1, "\n", iface2])
-          else if not (string-contains "\"tier\":\"verified\"" prims1) then Err (string-concat-all ["missing tier verified: ", prims1])
-          else if not (string-contains "\"checker_id\":\"cinch-kernel-lrat@1\"" prims1) then Err (string-concat-all ["missing kernel checker: ", prims1])
-          else if not (string-contains "\"evidence_format\":\"lrat/v1\"" prims1) then Err (string-concat-all ["missing lrat/v1: ", prims1])
-          else if not (string-contains "\"prim_proofs\":" iface1) then Err (string-concat-all ["missing prim_proofs: ", iface1])
-          else if not (string-contains "\"tier\":\"kernel-cert\"" iface1) then Err (string-concat-all ["missing kernel-cert: ", iface1])
-          else if not (string-contains "\"primitives\":[]" iface1) then Err (string-concat-all ["non-empty primitives assumptions: ", iface1])
+          if not (same h1 h2) then Err (concat-all ["iface_hash mismatch: ", h1, " vs ", h2, "\n", iface1, "\n", iface2])
+          else if not (string-contains "\"tier\":\"verified\"" prims1) then Err (concat-all ["missing tier verified: ", prims1])
+          else if not (string-contains "\"checker_id\":\"cinch-kernel-lrat@1\"" prims1) then Err (concat-all ["missing kernel checker: ", prims1])
+          else if not (string-contains "\"evidence_format\":\"lrat/v1\"" prims1) then Err (concat-all ["missing lrat/v1: ", prims1])
+          else if not (string-contains "\"prim_proofs\":" iface1) then Err (concat-all ["missing prim_proofs: ", iface1])
+          else if not (string-contains "\"tier\":\"kernel-cert\"" iface1) then Err (concat-all ["missing kernel-cert: ", iface1])
+          else if not (string-contains "\"primitives\":[]" iface1) then Err (concat-all ["non-empty primitives assumptions: ", iface1])
           else Ok ()
 
 test-broken-refused-default-and-lax: Result String Unit
@@ -159,11 +160,11 @@ test-broken-refused-default-and-lax =
   case self-check "default" src-twice-broken of
     Ok ok -> Err "broken prim unexpectedly passed in default mode"
     Err msg1 ->
-      if not (string-contains "failed formal verification" msg1) then Err (string-concat-all ["wrong default error: ", msg1])
+      if not (string-contains "failed formal verification" msg1) then Err (concat-all ["wrong default error: ", msg1])
       else case self-check "lax" src-twice-broken of
         Ok ok -> Err "broken prim unexpectedly passed in lax mode"
         Err msg2 ->
-          if not (string-contains "failed formal verification" msg2) then Err (string-concat-all ["wrong lax error: ", msg2])
+          if not (string-contains "failed formal verification" msg2) then Err (concat-all ["wrong lax error: ", msg2])
           else Ok ()
 
 test-jpl-policy: Result String Unit
@@ -171,42 +172,42 @@ test-jpl-policy =
   case self-check "default" src-jpl-compiled of
     Ok ok -> Err "jpl compiled-lrat unexpectedly passed in default mode"
     Err msg1 ->
-      if not (string-contains "rejected by policy" msg1) then Err (string-concat-all ["wrong jpl policy error: ", msg1])
+      if not (string-contains "rejected by policy" msg1) then Err (concat-all ["wrong jpl policy error: ", msg1])
       else case self-check "default" src-jpl-kernel of
-        Err msg2 -> Err (string-concat-all ["jpl kernel-lrat failed: ", msg2])
+        Err msg2 -> Err (concat-all ["jpl kernel-lrat failed: ", msg2])
         Ok ok -> case self-iface-and-prims "lax" src-jpl-compiled of
-          Err msg3 -> Err (string-concat-all ["jpl compiled-lrat lax failed: ", msg3])
+          Err msg3 -> Err (concat-all ["jpl compiled-lrat lax failed: ", msg3])
           Ok (h, iface, prims) ->
             if string-contains "\"tier\":\"verified\"" prims && string-contains "\"tier\":\"compiled-cert\"" prims then Ok ()
-            else Err (string-concat-all ["unexpected jpl lax prims: ", prims])
+            else Err (concat-all ["unexpected jpl lax prims: ", prims])
 
 test-lax-float-downgrade: Result String Unit
 test-lax-float-downgrade =
   case self-check "default" src-float-prim of
     Ok ok -> Err "float prim unexpectedly passed in default mode"
     Err msg1 ->
-      if not (string-contains "verification failed" msg1) then Err (string-concat-all ["wrong float default error: ", msg1])
+      if not (string-contains "verification failed" msg1) then Err (concat-all ["wrong float default error: ", msg1])
       else case self-iface-and-prims "lax" src-float-prim of
-        Err msg2 -> Err (string-concat-all ["float lax failed: ", msg2])
+        Err msg2 -> Err (concat-all ["float lax failed: ", msg2])
         Ok (h, iface, prims) ->
           if string-contains "\"tier\":\"assumed\"" prims
             && string-contains "cinch-lax-bypass@1" prims
             && not (string-contains "\"prim_proofs\":" iface)
             && string-contains "prim:Main.add-f64-local#" iface then Ok ()
-          else Err (string-concat-all ["unexpected float lax output: ", prims, "\n", iface])
+          else Err (concat-all ["unexpected float lax output: ", prims, "\n", iface])
 
 test-off-mode: Result String Unit
 test-off-mode =
   case self-iface-and-prims "off" src-twice-broken of
-    Err msg -> Err (string-concat-all ["off mode failed: ", msg])
+    Err msg -> Err (concat-all ["off mode failed: ", msg])
     Ok (h, iface, prims) ->
       if string-contains "\"tier\":\"assumed\"" prims
         && string-contains "cinch-verify-off@1" prims
         && not (string-contains "\"prim_proofs\":" iface) then Ok ()
-      else Err (string-concat-all ["unexpected off mode output: ", prims, "\n", iface])
+      else Err (concat-all ["unexpected off mode output: ", prims, "\n", iface])
 
 src-u128-index: String
-src-u128-index = string-concat-all [
+src-u128-index = concat-all [
   "module Main where\n",
   "  prim raw-div-u128 :: U128 -> refined (r /= 0) U128 -> U128 where\n",
   "    llvm {\n",
@@ -224,7 +225,7 @@ src-u128-index = string-concat-all [
 ]
 
 src-u128-index-bad: String
-src-u128-index-bad = string-concat-all [
+src-u128-index-bad = concat-all [
   "module Main where\n",
   "  prim raw-div-u128 :: U128 -> refined (r /= 0) U128 -> U128 where\n",
   "    llvm {\n",
@@ -242,17 +243,17 @@ src-u128-index-bad = string-concat-all [
 test-u128-numeric-index: Result String Unit
 test-u128-numeric-index =
   case self-iface-and-prims "default" src-u128-index of
-    Err msg -> Err (string-concat-all ["U128 numeric index + 128-bit prim verify failed: ", msg])
+    Err msg -> Err (concat-all ["U128 numeric index + 128-bit prim verify failed: ", msg])
     Ok (h, iface, prims) ->
       if not (string-contains "\"tier\":\"kernel-cert\"" prims && string-contains "\"prim_proofs\":" iface) then
-        Err (string-concat-all ["U128 prim missing kernel-cert receipt: ", prims])
+        Err (concat-all ["U128 prim missing kernel-cert receipt: ", prims])
       else case self-check "default" src-u128-index-bad of
         Ok ok -> Err "unguarded U128 divisor unexpectedly passed"
         Err msg2 -> Ok ()
 
 -- 8. Signed I128 division with I128::MIN dependent refinement.
 src-i128-sdiv: String
-src-i128-sdiv = string-concat-all [
+src-i128-sdiv = concat-all [
   "module Main where\n",
   "  prim raw-sdiv-i128 :: (a :: I128) -> refined (r /= 0 && Not (a == -170141183460469231731687303715884105728 && r == -1)) I128 -> I128 where\n",
   "    llvm {\n",
@@ -266,14 +267,14 @@ src-i128-sdiv = string-concat-all [
 test-i128-sdiv: Result String Unit
 test-i128-sdiv =
   case self-iface-and-prims "default" src-i128-sdiv of
-    Err msg -> Err (string-concat-all ["I128 sdiv verify failed: ", msg])
+    Err msg -> Err (concat-all ["I128 sdiv verify failed: ", msg])
     Ok (h, iface, prims) ->
       if string-contains "\"tier\":\"kernel-cert\"" prims && string-contains "\"prim_proofs\":" iface then Ok ()
-      else Err (string-concat-all ["I128 sdiv missing kernel-cert: ", prims])
+      else Err (concat-all ["I128 sdiv missing kernel-cert: ", prims])
 
 -- 9. SIMD vector primitives (<16 x i8>, insertelement, shufflevector, bitcast, icmp, sext).
 src-simd: String
-src-simd = string-concat-all [
+src-simd = concat-all [
   "module Main where\n",
   "  prim simd-splat :: U8 -> U128 where\n",
   "    llvm {\n",
@@ -297,14 +298,14 @@ src-simd = string-concat-all [
 test-simd: Result String Unit
 test-simd =
   case self-iface-and-prims "default" src-simd of
-    Err msg -> Err (string-concat-all ["SIMD prim verify failed: ", msg])
+    Err msg -> Err (concat-all ["SIMD prim verify failed: ", msg])
     Ok (h, iface, prims) ->
       if string-contains "\"tier\":\"kernel-cert\"" prims then Ok ()
-      else Err (string-concat-all ["SIMD prim missing kernel-cert: ", prims])
+      else Err (concat-all ["SIMD prim missing kernel-cert: ", prims])
 
 -- 10. Acyclic multi-block CFG (br i1, br label, phi) + cycle rejection.
 src-cfg-good: String
-src-cfg-good = string-concat-all [
+src-cfg-good = concat-all [
   "module Main where\n",
   "  prim safe-div-cfg :: U32 -> U32 -> U32 where\n",
   "    llvm {\n",
@@ -325,7 +326,7 @@ src-cfg-good = string-concat-all [
 ]
 
 src-cfg-cycle: String
-src-cfg-cycle = string-concat-all [
+src-cfg-cycle = concat-all [
   "module Main where\n",
   "  prim bad-loop :: U32 -> U32 where\n",
   "    llvm {\n",
@@ -340,7 +341,7 @@ src-cfg-cycle = string-concat-all [
 test-acyclic-cfg: Result String Unit
 test-acyclic-cfg =
   case self-iface-and-prims "default" src-cfg-good of
-    Err msg -> Err (string-concat-all ["acyclic CFG failed: ", msg])
+    Err msg -> Err (concat-all ["acyclic CFG failed: ", msg])
     Ok (h, iface, prims) ->
       if not (string-contains "\"tier\":\"kernel-cert\"" prims) then Err "acyclic CFG missing kernel-cert"
       else case self-check "default" src-cfg-cycle of
@@ -349,7 +350,7 @@ test-acyclic-cfg =
 
 -- 11. Cross-target equivalence across multi-body llvm prims.
 src-cross-good: String
-src-cross-good = string-concat-all [
+src-cross-good = concat-all [
   "module Main where\n",
   "  prim dbl :: U32 -> U32 where\n",
   "    llvm {\n",
@@ -365,7 +366,7 @@ src-cross-good = string-concat-all [
 ]
 
 src-cross-bad: String
-src-cross-bad = string-concat-all [
+src-cross-bad = concat-all [
   "module Main where\n",
   "  prim dbl :: U32 -> U32 where\n",
   "    llvm {\n",
@@ -383,12 +384,12 @@ src-cross-bad = string-concat-all [
 test-cross-target: Result String Unit
 test-cross-target =
   case self-check "default" src-cross-good of
-    Err msg -> Err (string-concat-all ["cross-target good failed: ", msg])
+    Err msg -> Err (concat-all ["cross-target good failed: ", msg])
     Ok ok -> case self-check "default" src-cross-bad of
       Ok ok2 -> Err "divergent cross-target prim unexpectedly passed"
       Err msg2 ->
         if string-contains "cross-target equivalence" msg2 then Ok ()
-        else Err (string-concat-all ["wrong cross-target error: ", msg2])
+        else Err (concat-all ["wrong cross-target error: ", msg2])
 
 -- 12. Alethe proof checker seam + cached Alethe replay for FP arithmetic under strict/JPL replay-only mode.
 test-alethe: Result String Unit
@@ -405,8 +406,8 @@ test-alethe =
       let fp-frag = "%r = fadd double %0, %1\nret double %r\n" in
       case verify-prim-body "add-f64" False "lax" "verify" fp-frag [fp-p0, fp-p1] fp-p0 Nil None None Nil "well-defined" False of
         OutcomeAssumed (Cons r1 (Cons r2 Nil)) ->
-          let good-entry = string-concat "ALETHE_V1\n" good in
-          let bad-entry = string-concat "ALETHE_V1\n" bad-hole in
+          let good-entry = string/concat "ALETHE_V1\n" good in
+          let bad-entry = string/concat "ALETHE_V1\n" bad-hole in
           let cache-ok = [(r1.goal-hash, good-entry), (r2.goal-hash, good-entry)] in
           let cache-bad = [(r1.goal-hash, bad-entry), (r2.goal-hash, good-entry)] in
           (case (verify-prim-body-cached "add-f64" True "strict" "verify" cache-ok True fp-frag [fp-p0, fp-p1] fp-p0 Nil Nil None None Nil "well-defined" False,
@@ -422,7 +423,7 @@ test-alethe =
 
 -- 13. Verified `rewrite ... justify verify`.
 src-rewrite-good: String
-src-rewrite-good = string-concat-all [
+src-rewrite-good = concat-all [
   ops-prelude,
   "module Main where\n",
   "  import Ops\n",
@@ -440,7 +441,7 @@ src-rewrite-good = string-concat-all [
 ]
 
 src-rewrite-bad: String
-src-rewrite-bad = string-concat-all [
+src-rewrite-bad = concat-all [
   ops-prelude,
   "module Main where\n",
   "  import Ops\n",
@@ -455,17 +456,17 @@ src-rewrite-bad = string-concat-all [
 test-verified-rewrite: Result String Unit
 test-verified-rewrite =
   case self-check "default" src-rewrite-good of
-    Err msg -> Err (string-concat-all ["good verified rewrite failed: ", msg])
+    Err msg -> Err (concat-all ["good verified rewrite failed: ", msg])
     Ok ok -> case self-check "default" src-rewrite-bad of
       Ok ok2 -> Err "bogus verified rewrite unexpectedly passed"
       Err msg2 ->
         if string-contains "failed formal verification" msg2 then Ok ()
-        else Err (string-concat-all ["wrong bogus rewrite error: ", msg2])
+        else Err (concat-all ["wrong bogus rewrite error: ", msg2])
 
 -- 14. Replay-only mode fails closed when cache is missing.
 test-replay-only: Result String Unit
 test-replay-only =
-  let src = string-to-bytes src-twice-add in
+  let src = to-bytes src-twice-add in
   let tuning = tuning-with-replay-only True default-tuning in
   case parse-program "test.cinch" src of
     Parsed prog Nil -> case target-view-program host-profile prog of
@@ -474,7 +475,7 @@ test-replay-only =
           Ok ok -> Err "replay-only unexpectedly succeeded with empty cache"
           Err errs ->
             if string-contains "replay-only" (render-diagnostics errs) then Ok ()
-            else Err (string-concat-all ["wrong replay-only error: ", render-diagnostics errs])
+            else Err (concat-all ["wrong replay-only error: ", render-diagnostics errs])
         other -> Err "resolve failed in replay-only test"
       Err e -> Err e
     other -> Err "parse failed in replay-only test"
@@ -508,7 +509,7 @@ test-tv =
 -- 17. Target-arch pointer/word-size parameterization (32-bit wasm32 vs 64-bit host).
 self-check-profile: TargetProfile -> String -> String -> Result String (CheckedProgram, Bytes)
 self-check-profile base-profile mode src-str =
-  let src = string-to-bytes src-str in
+  let src = to-bytes src-str in
   let profile = profile-with-prim-verify mode base-profile in
   let tuning = tuning-with-target-profile profile (tuning-with-prim-verify mode default-tuning) in
   case parse-program "test.cinch" src of
@@ -523,7 +524,7 @@ self-check-profile base-profile mode src-str =
           Ok checked -> Ok (checked, src)
 
 src-wasm32-ptrs: String
-src-wasm32-ptrs = string-concat-all [
+src-wasm32-ptrs = concat-all [
   "module Main where\n",
   "  foreign import ccall \"c_touch\" c-touch :: forall r . RawPtr U8 -> Usize ->{IO r} Usize\n",
   "  prim bit-xor-usize :: Usize -> Usize -> Usize where\n",
@@ -540,7 +541,7 @@ src-wasm32-ptrs = string-concat-all [
 ]
 
 src-host64-foreign: String
-src-host64-foreign = string-concat-all [
+src-host64-foreign = concat-all [
   "module Main where\n",
   "  foreign import ccall \"c_touch\" c-touch :: forall r . RawPtr U8 -> Usize ->{IO r} Usize\n",
   "  main :: Int\n",
@@ -553,10 +554,10 @@ test-target-pointer-word-size =
   case (audit-memory-atomic-contract-for 32 "ptr32" False ptr-load-four, audit-memory-atomic-contract-for 64 "ptr64" False ptr-load-four) of
     (Nil, Cons v64 rest) ->
       (case profile-of-triple "wasm32-unknown-unknown" of
-        Err emsg -> Err (string-concat-all ["wasm32-unknown-unknown target profile missing: ", emsg])
+        Err emsg -> Err (concat-all ["wasm32-unknown-unknown target profile missing: ", emsg])
         Ok wasm-prof ->
           case self-check-profile wasm-prof "default" src-wasm32-ptrs of
-            Err msg -> Err (string-concat-all ["wasm32 pointer/Usize check failed: ", msg])
+            Err msg -> Err (concat-all ["wasm32 pointer/Usize check failed: ", msg])
             Ok (checked32, src32) ->
               case export-interfaces-aliased checked32 Nil src32 of
                 Err msg -> Err msg
@@ -565,16 +566,16 @@ test-target-pointer-word-size =
                   Some doc32 ->
                     let txt32 = json-text doc32 in
                     if not (string-contains "\"align\":4" txt32 && string-contains "\"width\":4" txt32) then
-                      Err (string-concat-all ["wasm32 foreign ABI did not record 4-byte ptr/Usize: ", txt32])
+                      Err (concat-all ["wasm32 foreign ABI did not record 4-byte ptr/Usize: ", txt32])
                     else if string-contains "\"width\":8" txt32 then
-                      Err (string-concat-all ["wasm32 foreign ABI leaked 8-byte width: ", txt32])
+                      Err (concat-all ["wasm32 foreign ABI leaked 8-byte width: ", txt32])
                     else
                       -- Same 32-bit `i32` Usize prim MUST fail on 64-bit host!
                       (case self-check-profile host-profile "default" src-wasm32-ptrs of
                         Ok ok -> Err "32-bit i32 Usize prim unexpectedly passed on 64-bit host"
                         Err expected-err ->
                           (case self-check-profile host-profile "default" src-host64-foreign of
-                            Err msg64 -> Err (string-concat-all ["64-bit foreign check failed: ", msg64])
+                            Err msg64 -> Err (concat-all ["64-bit foreign check failed: ", msg64])
                             Ok (checked64, src64) ->
                               case export-interfaces-aliased checked64 Nil src64 of
                                 Err msg -> Err msg
@@ -583,13 +584,13 @@ test-target-pointer-word-size =
                                   Some doc64 ->
                                     let txt64 = json-text doc64 in
                                     if string-contains "\"align\":8" txt64 && string-contains "\"width\":8" txt64 then Ok ()
-                                    else Err (string-concat-all ["64-bit foreign ABI did not record 8-byte ptr/Usize: ", txt64]))))
+                                    else Err (concat-all ["64-bit foreign ABI did not record 8-byte ptr/Usize: ", txt64]))))
     other -> Err "32-bit vs 64-bit ptr atomic alignment audit failed"
 
 -- 18. Self-hosted #[repr(C)], #[repr(packed)], #[repr(align(16))] struct layouts on 32-bit vs 64-bit targets.
 test-repr-c-layouts: Result String Unit
 test-repr-c-layouts =
-  let src-layouts = string-concat-all [
+  let src-layouts = concat-all [
         "module Main where\n",
         "  #[repr(C)]\n",
         "  record Mixed where\n",
@@ -611,7 +612,7 @@ test-repr-c-layouts =
     Err msg -> Err msg
     Ok wasm-prof ->
       case self-check-profile wasm-prof "default" src-layouts of
-        Err msg32 -> Err (string-concat-all ["wasm32 repr(C) check failed: ", msg32])
+        Err msg32 -> Err (concat-all ["wasm32 repr(C) check failed: ", msg32])
         Ok (checked32, src32) ->
           case export-interfaces-aliased checked32 Nil src32 of
             Err msg -> Err msg
@@ -624,10 +625,10 @@ test-repr-c-layouts =
                      && string-contains "\"name\":\"ptr-idx\",\"offset\":4,\"size\":4" txt32
                      && string-contains "\"repr\":\"packed\",\"size\":5" txt32
                      && string-contains "\"repr\":\"C, align(16)\",\"size\":16" txt32) then
-                  Err (string-concat-all ["wasm32 repr(C) layout mismatch: ", txt32])
+                  Err (concat-all ["wasm32 repr(C) layout mismatch: ", txt32])
                 else
                   (case self-check-profile host-profile "default" src-layouts of
-                    Err msg64 -> Err (string-concat-all ["host64 repr(C) check failed: ", msg64])
+                    Err msg64 -> Err (concat-all ["host64 repr(C) check failed: ", msg64])
                     Ok (checked64, src64) ->
                       case export-interfaces-aliased checked64 Nil src64 of
                         Err msg -> Err msg
@@ -640,12 +641,12 @@ test-repr-c-layouts =
                               && string-contains "\"name\":\"ptr-idx\",\"offset\":8,\"size\":8" txt64
                               && string-contains "\"repr\":\"packed\",\"size\":9" txt64
                               && string-contains "\"repr\":\"C, align(16)\",\"size\":16" txt64 then Ok ()
-                            else Err (string-concat-all ["host64 repr(C) layout mismatch: ", txt64]))
+                            else Err (concat-all ["host64 repr(C) layout mismatch: ", txt64]))
 
 -- 19. Self-hosted Core -> LLVM translation validation (`verify-codegen` engine) + tamper detection.
 test-verify-codegen-tv: Result String Unit
 test-verify-codegen-tv =
-  let src-tv = string-concat-all [
+  let src-tv = concat-all [
         "module Main where\n",
         "  prim wrapping-add-u32 :: U32 -> U32 -> U32 where\n",
         "    llvm {\n",
@@ -664,7 +665,7 @@ test-verify-codegen-tv =
         "  main :: Int\n",
         "  main = 0\n"
       ] in
-  let good-ir = string-concat-all [
+  let good-ir = concat-all [
         "define i64 @\"cinch.typed.m.Main.dbl\"(i64 %arg0) {\n",
         "entry:\n",
         "  %v1 = call i64 @\"\\4D\\61\\69\\6E\\2E\\77\\72\\61\\70\\70\\69\\6E\\67\\2D\\61\\64\\64\\2D\\75\\33\\32\"(i64 %arg0, i64 %arg0)\n",
@@ -679,7 +680,7 @@ test-verify-codegen-tv =
         "  ret i64 %r\n",
         "}\n"
       ] in
-  let bad-ir = string-concat-all [
+  let bad-ir = concat-all [
         "define i64 @\"cinch.typed.m.Main.dbl\"(i64 %arg0) {\n",
         "entry:\n",
         "  %a = trunc i64 %arg0 to i32\n",
@@ -689,23 +690,23 @@ test-verify-codegen-tv =
         "}\n"
       ] in
   case self-check-profile host-profile "default" src-tv of
-    Err msg -> Err (string-concat-all ["verify-codegen TV check failed: ", msg])
+    Err msg -> Err (concat-all ["verify-codegen TV check failed: ", msg])
     Ok (checked, raw) ->
       let defs = elaboration-core (checked.elaboration) in
       let rep-ok = validate-program-codegen-for-word-bits 64 "Main." (elaboration-data (checked.elaboration)) defs good-ir in
       let txt-ok = render-tv-reports rep-ok in
       if not (string-contains "[VERIFIED] Main.dbl" txt-ok && string-contains "[VERIFIED] Main.mix" txt-ok && tv-reports-disproved rep-ok == 0) then
-        Err (string-concat-all ["expected Main.dbl & Main.mix VERIFIED, got:\n", txt-ok])
+        Err (concat-all ["expected Main.dbl & Main.mix VERIFIED, got:\n", txt-ok])
       else
         let rep-bad = validate-program-codegen-for-word-bits 64 "Main." (elaboration-data (checked.elaboration)) defs bad-ir in
         let txt-bad = render-tv-reports rep-bad in
         if string-contains "[DISPROVED] Main.dbl" txt-bad && tv-reports-disproved rep-bad > 0 then Ok ()
-        else Err (string-concat-all ["expected tampered Main.dbl DISPROVED, got:\n", txt-bad])
+        else Err (concat-all ["expected tampered Main.dbl DISPROVED, got:\n", txt-bad])
 
 -- 20. Float refinements (NotNaN, Finite, float InRange), Finite => NotNaN, and LRAT-verified IEEE-754 prims.
 test-float-refinements-and-ieee754: Result String Unit
 test-float-refinements-and-ieee754 =
-  let src-ok = string-concat-all [
+  let src-ok = concat-all [
         "module Main where\n",
         "  type InRange (lo :: Int) (hi :: Int) a = refine (x :: a) with lo <= x && x <= hi\n",
         "  prim abs-finite-f64 :: (x :: refined (Finite x) F64) -> refined (Finite r) F64 where\n",
@@ -734,7 +735,7 @@ test-float-refinements-and-ieee754 =
         "  main :: Int\n",
         "  main = 0\n"
       ] in
-  let src-bad = string-concat-all [
+  let src-bad = concat-all [
         "module Main where\n",
         "  prim bogus-neg :: F32 -> refined (NotNaN r) F32 where\n",
         "    llvm {\n",
@@ -745,17 +746,17 @@ test-float-refinements-and-ieee754 =
         "  main = 0\n"
       ] in
   case self-check-profile host-profile "default" src-ok of
-    Err msg -> Err (string-concat-all ["float refinements + IEEE-754 LRAT check failed: ", msg])
+    Err msg -> Err (concat-all ["float refinements + IEEE-754 LRAT check failed: ", msg])
     Ok (checked, raw) ->
       case self-check-profile host-profile "default" src-bad of
         Ok _ -> Err "bogus float NotNaN postcondition must be disproved"
         Err msg ->
           if string-contains "failed formal verification" msg then Ok ()
-          else Err (string-concat-all ["expected formal verification counterexample for bogus float prim, got: ", msg])
+          else Err (concat-all ["expected formal verification counterexample for bogus float prim, got: ", msg])
 
 -- 21. AIG structural hashing + balanced adder-tree ctpop + 1-UIP CDCL bitvector identities.
 src-aig-cdcl: String
-src-aig-cdcl = string-concat-all [
+src-aig-cdcl = concat-all [
   "module Main where\n",
   "  spec cancel-spec :: U32 -> U32 -> U32\n",
   "  cancel-spec x y = x\n",
@@ -787,10 +788,10 @@ src-aig-cdcl = string-concat-all [
 test-aig-cdcl-identities: Result String Unit
 test-aig-cdcl-identities =
   case self-iface-and-prims "default" src-aig-cdcl of
-    Err msg -> Err (string-concat-all ["AIG/1-UIP CDCL bitvector identities failed: ", msg])
+    Err msg -> Err (concat-all ["AIG/1-UIP CDCL bitvector identities failed: ", msg])
     Ok (h, iface, prims) ->
       if string-contains "\"tier\":\"kernel-cert\"" prims && string-contains "\"prim_proofs\":" iface then Ok ()
-      else Err (string-concat-all ["AIG/1-UIP CDCL identities missing kernel-cert/prim_proofs: ", prims, "\n", iface])
+      else Err (concat-all ["AIG/1-UIP CDCL identities missing kernel-cert/prim_proofs: ", prims, "\n", iface])
 -- 22. Extended verify-codegen: #[repr(C)] struct + FixedArray memory TV, OOB rejection, and Perceus RC safety.
 test-extended-tv-and-rc: Result String Unit
 test-extended-tv-and-rc =
@@ -803,7 +804,7 @@ test-extended-tv-and-rc =
   let rc-df = "define i64 @\"Main.bad-df\"(i64 %p0) {\nentry:\n  call void @cinch.rc.drop.obj(i64 %p0)\n  call void @cinch.rc.drop.obj(i64 %p0)\n  ret i64 0\n}\n" in
   let rc-uaf = "define i64 @\"Main.bad-uaf\"(i64 %p0) {\nentry:\n  call void @cinch.rc.drop.obj(i64 %p0)\n  %x = call i64 @\"Main.use\"(i64 %p0)\n  ret i64 %x\n}\n" in
   let rc-leak = "define i64 @\"Main.bad-leak\"(i64 %p0) {\nentry:\n  call void @cinch.rc.dup.obj(i64 %p0)\n  call void @cinch.rc.drop.obj(i64 %p0)\n  ret i64 0\n}\n" in
-  let src-loop = string-concat-all [
+  let src-loop = concat-all [
         "module Main where\n",
         "  prim wrapping-add-u64 :: U64 -> U64 -> U64 where\n",
         "    llvm {\n      %r = add i64 %0, %1\n      ret i64 %r\n    } justify verify\n",
@@ -818,17 +819,17 @@ test-extended-tv-and-rc =
         "  main :: Int\n",
         "  main = 0\n"
       ] in
-  let loop-ir-ok = string-concat-all [
+  let loop-ir-ok = concat-all [
         "define i64 @\"cinch.typed.m.Main.helper\"(i64 %p0) {\nentry:\n  %r = add i64 %p0, 1\n  ret i64 %r\n}\n",
         "define i64 @\"cinch.typed.m.Main.caller\"(i64 %p0) {\nentry:\n  %a = call i64 @\"cinch.typed.m.Main.helper\"(i64 %p0)\n  %b = call i64 @\"cinch.typed.m.Main.helper\"(i64 %p0)\n  %r = add i64 %a, %b\n  ret i64 %r\n}\n",
         "define i64 @\"cinch.typed.m.Main.sumdown\"(i64 %p0, i64 %p1) {\nentry:\n  %sn = alloca i64, align 8\n  store i64 %p0, ptr %sn, align 8\n  %sa = alloca i64, align 8\n  store i64 %p1, ptr %sa, align 8\n  br label %tail.h\ntail.h:\n  %n = load i64, ptr %sn, align 8\n  %a = load i64, ptr %sa, align 8\n  %z = icmp eq i64 %n, 0\n  br i1 %z, label %done, label %step\ndone:\n  ret i64 %a\nstep:\n  %n1 = sub i64 %n, 1\n  %a1 = add i64 %a, %n\n  store i64 %n1, ptr %sn, align 8\n  store i64 %a1, ptr %sa, align 8\n  br label %tail.h\n}\n"
       ] in
-  let loop-ir-bad = string-concat-all [
+  let loop-ir-bad = concat-all [
         "define i64 @\"cinch.typed.m.Main.sumdown\"(i64 %p0, i64 %p1) {\nentry:\n  %sn = alloca i64, align 8\n  store i64 %p0, ptr %sn, align 8\n  %sa = alloca i64, align 8\n  store i64 %p1, ptr %sa, align 8\n  br label %tail.h\ntail.h:\n  %n = load i64, ptr %sn, align 8\n  %a = load i64, ptr %sa, align 8\n  %z = icmp eq i64 %n, 0\n  br i1 %z, label %done, label %step\ndone:\n  ret i64 %a\nstep:\n  %n1 = sub i64 %n, 2\n  %a1 = add i64 %a, %n\n  store i64 %n1, ptr %sn, align 8\n  store i64 %a1, ptr %sa, align 8\n  br label %tail.h\n}\n"
       ] in
   case (validate-llvm-memory-equiv "struct_vs_array" struct-ir array-ir [p0, p1] p0, validate-llvm-memory-equiv "oob" struct-ir oob-ir [p0, p1] p0) of
     (OutcomeVerified _, OutcomeDisproved oob-msg) ->
-      if not (string-contains "out-of-bounds" oob-msg) then Err (string-concat "wrong OOB message: " oob-msg)
+      if not (string-contains "out-of-bounds" oob-msg) then Err (string/concat "wrong OOB message: " oob-msg)
       else case (validate-fn-rc-safety "Main.good-rc" rc-good, validate-fn-rc-safety "Main.bad-df" rc-df, validate-fn-rc-safety "Main.bad-uaf" rc-uaf, validate-fn-rc-safety "Main.bad-leak" rc-leak) of
         (Some r-ok, Some r-df, Some r-uaf, Some r-lk) ->
           if not (same r-ok.status "verified"
@@ -837,15 +838,15 @@ test-extended-tv-and-rc =
             && same r-lk.status "disproved")
             then Err "RC safety statuses mismatched"
           else case self-check-profile host-profile "default" src-loop of
-            Err e -> Err (string-concat "extended TV source failed: " e)
+            Err e -> Err (string/concat "extended TV source failed: " e)
             Ok (checked, _) ->
               let defs = elaboration-core (checked.elaboration) in
               let reps-ok = validate-program-codegen-for-word-bits 64 "Main." (elaboration-data (checked.elaboration)) defs loop-ir-ok in
               let txt-ok = render-tv-reports reps-ok in
               let reps-bad = validate-program-codegen-for-word-bits 64 "Main." (elaboration-data (checked.elaboration)) defs loop-ir-bad in
-              if tv-reports-disproved reps-ok > 0 then Err (string-concat "extended TV unexpectedly disproved: " txt-ok)
-              else if not (string-contains "[VERIFIED] Main.caller" txt-ok) then Err (string-concat "interproc caller not verified: " txt-ok)
-              else if not (string-contains "[VERIFIED] Main.sumdown" txt-ok) then Err (string-concat "tail-loop sumdown not verified: " txt-ok)
+              if tv-reports-disproved reps-ok > 0 then Err (string/concat "extended TV unexpectedly disproved: " txt-ok)
+              else if not (string-contains "[VERIFIED] Main.caller" txt-ok) then Err (string/concat "interproc caller not verified: " txt-ok)
+              else if not (string-contains "[VERIFIED] Main.sumdown" txt-ok) then Err (string/concat "tail-loop sumdown not verified: " txt-ok)
               else if tv-reports-disproved reps-bad == 0 then Err "tampered tail-loop was not disproved"
               else Ok ()
         other -> Err "RC safety returned None unexpectedly"
@@ -919,10 +920,10 @@ test-simd-shuffle-crc32c-and-v2-contracts =
 
 shared-dag-rounds: Nat -> String -> String
 shared-dag-rounds rounds previous =
-  if rounds == 0 then string-concat-all ["ret i32 ", previous, "\n"]
+  if rounds == 0 then concat-all ["ret i32 ", previous, "\n"]
   else
-    let next = string-concat-all ["%dag", nat-to-string rounds] in
-    string-concat-all [next, " = add i32 ", previous, ", ", previous, "\n",
+    let next = concat-all ["%dag", nat-to-string rounds] in
+    concat-all [next, " = add i32 ", previous, ", ", previous, "\n",
       shared-dag-rounds (rounds - 1) next]
 
 receipt-cache: List TrustReceipt -> List (String, String)
@@ -935,8 +936,8 @@ test-shared-dag-hash-and-replay =
   let p = PrimParamSpec { name = "x", type-name = "U32", width = 32, signed = False, fp = False, bool = False } in
   let result = PrimParamSpec { name = "r", type-name = "U32", width = 32, signed = False, fp = False, bool = False } in
   let body = shared-dag-rounds 12 "%0" in
-  let unused = string-concat-all ["%unused = xor i32 %0, 19\n", body] in
-  let changed = string-concat-all [shared-dag-rounds 11 "%0"] in
+  let unused = concat-all ["%unused = xor i32 %0, 19\n", body] in
+  let changed = concat-all [shared-dag-rounds 11 "%0"] in
   let post = UCompare ">=" (UBound 0 "r" (KValue (UCon "U32" KType))) (UIndex (UCon "U32" KType) (IInteger 0)) in
   let verify = \fragment -> verify-prim-body "shared-dag" True "strict" "verify" fragment [p] result Nil (Some post) None Nil "unsigned result" False in
   case (verify body, verify unused, verify changed) of
@@ -991,21 +992,21 @@ test-indirect-pod-alias =
           (CLet sp u64 4 "_" (mono unit) store aliased)] in
   let reader-header = "define i64 @\"cinch.typed.m.Main.pod-read\"(ptr readonly align 8 dereferenceable(32) %incoming) {\nentry:\n%loaded = load i64, ptr %incoming, align 8\n%zero = icmp eq i64 %loaded, 0\nbr i1 %zero, label %zero.ret, label %other.ret\nzero.ret:\n" in
   let reader-end = "other.ret:\nret i64 %loaded\narbitrary.absent:\nunreachable\n}\n" in
-  let reader-good = string-concat-all [reader-header, "ret i64 0\n", reader-end] in
-  let reader-bad = string-concat-all [reader-header, "unreachable\n", reader-end] in
+  let reader-good = concat-all [reader-header, "ret i64 0\n", reader-end] in
+  let reader-bad = concat-all [reader-header, "unreachable\n", reader-end] in
   let header = "define i64 @\"cinch.typed.m.Main.pod-alias\"(ptr readonly align 8 dereferenceable(32) %p, i64 %addr, i64 %value) {\nentry:\n" in
   let load = "%saved = call i64 @\"cinch.typed.m.Main.pod-read\"(ptr %p)\n" in
   let write = "%dst = inttoptr i64 %addr to ptr\nstore i64 %value, ptr %dst, align 1\n" in
-  let good = string-concat-all [reader-good, header, load, write, "ret i64 %saved\n}\n"] in
-  let bad = string-concat-all [reader-good, header, write, load, "ret i64 %saved\n}\n"] in
-  let ub = string-concat-all [reader-bad, header, load, write, "ret i64 %saved\n}\n"] in
+  let good = concat-all [reader-good, header, load, write, "ret i64 %saved\n}\n"] in
+  let bad = concat-all [reader-good, header, write, load, "ret i64 %saved\n}\n"] in
+  let ub = concat-all [reader-bad, header, load, write, "ret i64 %saved\n}\n"] in
   let clean = validate-program-codegen-for-word-bits 64 "Main.pod-alias" [layout] [reader, definition] good in
   let mutant = validate-program-codegen-for-word-bits 64 "Main.pod-alias" [layout] [reader, definition] bad in
   let invalid = validate-program-codegen-for-word-bits 64 "Main.pod-alias" [layout] [reader, definition] ub in
   case (clean, mutant, invalid) of
     (Cons a Nil, Cons b Nil, Cons c Nil) ->
       if same a.status "verified" && same b.status "disproved" && same c.status "disproved" then Ok ()
-      else Err (string-concat-all ["indirect POD alias/CFG: ", render-tv-reports clean, render-tv-reports mutant, render-tv-reports invalid])
+      else Err (concat-all ["indirect POD alias/CFG: ", render-tv-reports clean, render-tv-reports mutant, render-tv-reports invalid])
     other -> Err "indirect POD alias regression returned the wrong report set"
 
 run-all: Result String Unit
@@ -1064,8 +1065,8 @@ run-all =
 
 run-io: [IO] Int
 run-io u = case run-all of
-  Ok done -> case ioWrite (string-to-bytes "Run.PrimVerify: all 26 self-hosted verification tests PASSED\n") of _ -> 0
-  Err msg -> case ioWrite (string-to-bytes (string-concat-all ["Run.PrimVerify FAILED: ", msg, "\n"])) of _ -> 1
+  Ok done -> case ioWrite (to-bytes "Run.PrimVerify: all 26 self-hosted verification tests PASSED\n") of _ -> 0
+  Err msg -> case ioWrite (to-bytes (concat-all ["Run.PrimVerify FAILED: ", msg, "\n"])) of _ -> 1
 
 main: [IO] Int
 main u = run-io u

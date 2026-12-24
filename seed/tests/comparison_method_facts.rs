@@ -41,7 +41,7 @@ fn check_with_family(mut family: cinch::driver::PreludeSources, module: &str, or
 }
 
 const NAT: &str = include_str!("../../packages/stdlib/data/nat.cinch");
-const LESS: &str = "(<) x y = lt-i64 (nat-cmp x y) 0";
+const LESS: &str = "(<) x y = lt-i64 (nat/cmp x y) 0";
 fn nat_client_src() -> &'static str { common::cinch_corpus::source("comparison_method_facts", "nat_client") }
 
 fn reject(result: cinch::Result<Program>) {
@@ -69,7 +69,7 @@ fn changing_the_selected_nat_order_cannot_prove_a_false_result() {
 #[test]
 fn int_equality_requires_its_selected_body_too() {
     let original = include_str!("../../packages/stdlib/data/int.cinch");
-    let equality = "(==) x y = eq-i64 (int-cmp x y) 0";
+    let equality = "(==) x y = eq-i64 (int/cmp x y) 0";
     let source = common::cinch_corpus::source("comparison_method_facts", "int_equality_requires_its_selected_body_too");
     check_with_method("Data.Int", original, equality, equality, source).unwrap();
     reject(check_with_method("Data.Int", original, equality, "(==) x y = True", source));
@@ -87,14 +87,14 @@ fn machine_comparisons_retain_their_exact_carrier() {
 #[test]
 fn checked_aliases_lets_and_operand_orientation_preserve_real_semantics() {
     for body in [
-        "(<) x y = let c = nat-cmp x y in lt-i64 c 0",
-        "(<) x y = gt-i64 0 (nat-cmp x y)",
-        "(<) x y = not (ge-i64 (nat-cmp x y) 0)",
+        "(<) x y = let c = nat/cmp x y in lt-i64 c 0",
+        "(<) x y = gt-i64 0 (nat/cmp x y)",
+        "(<) x y = not (ge-i64 (nat/cmp x y) 0)",
         common::cinch_corpus::source("comparison_method_facts", "checked_aliases_lets_and_operand_orientation_preserve_real_semantics"),
     ] {
         check_with_method("Data.Nat", NAT, LESS, body, nat_client_src()).unwrap_or_else(|e| panic!("{body}: {e}"));
     }
-    reject(check_with_method("Data.Nat", NAT, LESS, "(<) x y = lt-i64 (nat-cmp y x) 0", nat_client_src()));
+    reject(check_with_method("Data.Nat", NAT, LESS, "(<) x y = lt-i64 (nat/cmp y x) 0", nat_client_src()));
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn ordinary_lexical_dispatch_requires_no_numeric_certificate() {
 #[test]
 fn an_arbitrary_selected_method_can_still_drive_an_ordinary_runtime_branch() {
     let original = include_str!("../../packages/stdlib/data/char.cinch");
-    let less = "(<) x y = lt-char x y";
+    let less = "(<) x y = char/lt x y";
     let source = common::cinch_corpus::source("comparison_method_facts", "an_arbitrary_selected_method_can_still_drive_an_ordinary_runtime_branch");
     assert_eq!(run(check_with_method("Data.Char", original, less, less, source).unwrap()), 42);
     assert_eq!(run(check_with_method("Data.Char", original, less, "(<) x y = True", source).unwrap()), 0);
@@ -129,14 +129,14 @@ fn a_cited_forward_comparison_is_verified_after_its_body_arrives() {
     // subtraction cites the false arm of Nat equality to prove n >= 1.
     // A different actual later comparison must not retain the earlier
     // proposed equality equation, even if later ordinary branches typecheck.
-    let equality = "(==) x y = eq-i64 (nat-cmp x y) 0";
-    let result = check_with_method("Data.Nat", NAT, equality, "(==) x y = ge-i64 (nat-cmp x y) 0", common::cinch_corpus::source("comparison_method_facts", "a_cited_forward_comparison_is_verified_after_its_body_arrives"));
+    let equality = "(==) x y = eq-i64 (nat/cmp x y) 0";
+    let result = check_with_method("Data.Nat", NAT, equality, "(==) x y = ge-i64 (nat/cmp x y) 0", common::cinch_corpus::source("comparison_method_facts", "a_cited_forward_comparison_is_verified_after_its_body_arrives"));
     let error = result.expect_err("a forward declaration cannot be a final numeric axiom").to_string();
     assert!(error.contains("actual selected implementation") && error.contains("Data.Nat.Eq_Nat"), "{error}");
 }
 
-const ADD: &str = "(+) x y = nat-add x y";
-const ALTERED_ADD: &str = "(+) x y = if lt-i64 (nat-cmp x 100) 0 then nat-add x y else x";
+const ADD: &str = "(+) x y = nat/add x y";
+const ALTERED_ADD: &str = "(+) x y = if lt-i64 (nat/cmp x 100) 0 then nat/add x y else x";
 
 #[test]
 fn runtime_arithmetic_operands_require_the_actual_selected_equation() {
@@ -192,8 +192,8 @@ fn named_helpers_do_not_unfold_runtime_operators_as_mathematical_axioms() {
 #[test]
 fn contextual_integer_literals_retain_the_actual_runtime_carrier() {
     let original = include_str!("../../packages/stdlib/data/int.cinch");
-    let addition = "(+) x y = int-add x y";
-    let changed = "(+) x y = if lt-i64 (int-cmp x 100) 0 then int-add x y else x";
+    let addition = "(+) x y = int/add x y";
+    let changed = "(+) x y = if lt-i64 (int/cmp x 100) 0 then int/add x y else x";
     let source = common::cinch_corpus::source("comparison_method_facts", "contextual_integer_literals_retain_the_actual_runtime_carrier");
     assert_eq!(run(check_isolated("Data.Int", original, addition, addition, source).unwrap()), 0);
     reject(check_isolated("Data.Int", original, addition, changed, source));

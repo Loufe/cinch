@@ -132,7 +132,7 @@ fn targets(line: &str) -> impl Iterator<Item = &str> {
 fn closed_callbacks_lower_to_direct_loops() {
     let (exit, output, ir) = run_project_with_ir(source()).unwrap();
     assert_eq!((exit, output.as_str()), (0, "xyxxxyxx"));
-    check_loops(&ir, "fold-steps", &[0, 1], None);
+    check_loops(&ir, "steps", &[0, 1], None);
 }
 
 fn definitions(ir: &str) -> BTreeMap<&str, &str> {
@@ -450,7 +450,7 @@ fn effectful_pull_preserves_order_and_stops_without_reading_ahead() {
     assert_eq!(exit, 0);
     // Each read prints r. The fifth item halts before the consumer writes.
     assert_eq!(output, "rxryrxrxr".repeat(2));
-    check_loops(&ir, "fold-pull", &[2], None);
+    check_loops(&ir, "pull", &[2], None);
 }
 
 #[test]
@@ -514,7 +514,7 @@ fn pipeline() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline");
     let (exit, output, ir) = run_specialized(source).unwrap();
     assert_eq!(exit, 0, "{output}");
-    check_loops(&ir, "fold-pull", &[0], Some(3));
+    check_loops(&ir, "pull", &[0], Some(3));
     require_direct_comparisons(
         &ir,
         &["fold$2dpull", ".manual"],
@@ -569,7 +569,7 @@ fn pipeline_io() {
     let (exit, output, ir) = run_specialized(source).unwrap();
     assert_eq!(exit, 0, "{output}");
     assert_eq!(output, "rmfcrmfcrmfrmfc".repeat(2));
-    check_loops(&ir, "fold-pull", &[4], Some(3));
+    check_loops(&ir, "pull", &[4], Some(3));
     require_direct_comparisons(
         &ir,
         &["fold$2dpull", ".manual"],
@@ -592,7 +592,7 @@ fn pipeline_mixed() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline_mixed");
     let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, "cccc"));
-    check_loops(&ir, "fold-steps", &[1], Some(3));
+    check_loops(&ir, "steps", &[1], Some(3));
 }
 
 #[test]
@@ -600,7 +600,7 @@ fn buffered() {
     let source = common::cinch_corpus::source("fold_loops", "buffered");
     let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, "rrrwrrrwrrwrrrwrrrwrrw"));
-    check_loops(&ir, "fold-pull", &[3], Some(5));
+    check_loops(&ir, "pull", &[3], Some(5));
 }
 
 #[test]
@@ -608,7 +608,7 @@ fn buffered_pure() {
     let source = common::cinch_corpus::source("fold_loops", "buffered_pure");
     let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
-    check_loops(&ir, "fold-steps", &[0], Some(5));
+    check_loops(&ir, "steps", &[0], Some(5));
 }
 
 #[test]
@@ -709,7 +709,7 @@ fn operation_exit_leaves_the_success_cycle_free_of_handler_work() {
     let (exit, output, ir) = run_specialized(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
     if common::external_frontend::configured().unwrap().is_none() {
-        for driver in ["fold-pull", ".manual"] {
+        for driver in ["pull", ".manual"] {
             let body = driver_body(&ir, driver);
             assert!(direct_callbacks(body), "unresolved callback in {driver}");
             let cycle = cycle_paths(body, true).expect("no ordinary path back to the header");
@@ -839,11 +839,11 @@ fn incremental_cancellation_skips_flush() {
 fn incremental_pairs() {
     let (exit, output, ir) = run_fixture("pairs");
     assert_eq!((exit, output), (0, "rfrfwrrfrfwrfrew".repeat(2)));
-    check_loops(&ir, "fold-pull", &[5], Some(3));
+    check_loops(&ir, "pull", &[5], Some(3));
     let driver = if ir.contains("fold$2dpull") {
         "fold$2dpull"
     } else {
-        "fold-pull"
+        "pull"
     };
     require_direct_comparisons(
         &ir,
@@ -856,11 +856,11 @@ fn incremental_pairs() {
 fn transducers_and_pull_match_one_manual_loop() {
     let (exit, output, ir) = run_fixture("directions");
     assert_eq!((exit, output), (0, "rmfcrmfcrmfrmfc".repeat(3)));
-    check_against_manual(&ir, "fold-pull", &[4, 4], Some(2), 2);
+    check_against_manual(&ir, "pull", &[4, 4], Some(2), 2);
     let defs = definitions(&ir);
     let roots: Vec<_> = entry_calls(&defs)
         .into_iter()
-        .filter(|n| n.contains("fold-pull") || n.contains("fold$2dpull") || n.contains(".manual"))
+        .filter(|n| n.contains("pull") || n.contains("fold$2dpull") || n.contains(".manual"))
         .collect();
     assert_eq!(roots.len(), 3);
     require_direct_comparisons(&ir, &roots, &[("eq", 0, 1), ("ne", 6, 1), ("eq", 5, 1)]);
@@ -1048,7 +1048,7 @@ fn guarded_constructor_under_separate_compilation() {
         check_operation_cycles(&ir, &["fold$2dpull"]);
         return;
     }
-    let body = driver_body(&ir, "fold-pull");
+    let body = driver_body(&ir, "pull");
     let cycle = cycle_paths(body, true).expect("no ordinary path back to the header");
     for call in cycle_calls(&cycle) {
         for forbidden in [".next-item", ".Yield", ".checked", ".More", ".Halt", "alloc", "apply"] {

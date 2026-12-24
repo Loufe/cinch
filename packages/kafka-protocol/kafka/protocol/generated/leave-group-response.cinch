@@ -2,23 +2,24 @@
 -- API key: 13 | Valid versions: 0-5 | Flexible versions: 4+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (
+  KafkaString, mk-kafka-string, null-kafka-string, KafkaArray, empty-kafka-array)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-i16-be, put-i32-be, run-put-with, get-i16-be, get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
-export MemberResponse (..), default-member-response, put-member-response, get-member-response, LeaveGroupResponse (..), default-leave-group-response
-export put-leave-group-response, get-leave-group-response, encode-leave-group-response, decode-leave-group-response, leave-group-response-meta, leave-group-response-min-version
-export leave-group-response-max-version
+export MemberResponse (..), default-member-response, put-member-response, get-member-response, LeaveGroupResponse (..), default
+export put, get, encode, decode, leave-group-response-meta, min-version
+export max-version
 
 data MemberResponse = {
   member-id: KafkaString,
@@ -36,7 +37,7 @@ put-member-response ver bb0 msg =
   let bb3 = if ge-i16 ver 3 then put-i16-be bb2 msg.error-code else bb2 in
   if ge-i16 ver 4 then put-empty-tagged-fields bb3 else bb3
 
-get-member-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (MemberResponse, I64)
+get-member-response: I16 -> Bytes -> I64 -> I64 -> Result Error (MemberResponse, I64)
 get-member-response ver buf p0 end =
   case (if ge-i16 ver 3 then get-versioned-string ver 4 buf p0 end else Ok (mk-kafka-string "", p0)) of
     Err e -> Err e
@@ -58,18 +59,18 @@ data LeaveGroupResponse = {
   members: KafkaArray MemberResponse,
 
 }
-default-leave-group-response: LeaveGroupResponse
-default-leave-group-response = LeaveGroupResponse { throttle-time-ms = 0, error-code = 0, members = empty-kafka-array }
+default: LeaveGroupResponse
+default = LeaveGroupResponse { throttle-time-ms = 0, error-code = 0, members = empty-kafka-array }
 
-put-leave-group-response: I16 -> BytesBuilder %1 -> LeaveGroupResponse -> BytesBuilder
-put-leave-group-response ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> LeaveGroupResponse -> BytesBuilder
+put ver bb0 msg =
   let bb1 = if ge-i16 ver 1 then put-i32-be bb0 msg.throttle-time-ms else bb0 in
   let bb2 = put-i16-be bb1 msg.error-code in
   let bb3 = if ge-i16 ver 3 then (put-versioned-array ver 4 (put-member-response ver)) bb2 msg.members else bb2 in
   if ge-i16 ver 4 then put-empty-tagged-fields bb3 else bb3
 
-get-leave-group-response: I16 -> Bytes -> I64 -> I64 -> Result WireError (LeaveGroupResponse, I64)
-get-leave-group-response ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (LeaveGroupResponse, I64)
+get ver buf p0 end =
   case (if ge-i16 ver 1 then get-i32-be buf p0 end else Ok (0, p0)) of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -84,32 +85,32 @@ get-leave-group-response ver buf p0 end =
                 Ok p-tags ->
                   Ok (LeaveGroupResponse { throttle-time-ms = v0, error-code = v1, members = v2 }, p-tags)
 
-leave-group-response-min-version: I16
-leave-group-response-min-version = 0
+min-version: I16
+min-version = 0
 
-leave-group-response-max-version: I16
-leave-group-response-max-version = 5
+max-version: I16
+max-version = 5
 
-leave-group-response-meta: MessageMeta
-leave-group-response-meta = MessageMeta { api-key = 13, min-version = 0, max-version = 5, flexible-version = Some 4 }
+leave-group-response-meta: Meta
+leave-group-response-meta = Meta { api-key = 13, min-version = 0, max-version = 5, flexible-version = Some 4 }
 
-encode-leave-group-response: I16 -> LeaveGroupResponse -> Result WireError Bytes
-encode-leave-group-response ver msg =
+encode: I16 -> LeaveGroupResponse -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 0 && le-i16 ver 5 then
-    Ok (run-wire-put-with (put-leave-group-response ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "LeaveGroupResponse" ver)
+    Err (UnsupportedVersion "LeaveGroupResponse" ver)
 
-decode-leave-group-response: I16 -> Bytes -> Result WireError LeaveGroupResponse
-decode-leave-group-response ver buf =
+decode: I16 -> Bytes -> Result Error LeaveGroupResponse
+decode ver buf =
   if ge-i16 ver 0 && le-i16 ver 5 then
-    run-wire-get (get-leave-group-response ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "LeaveGroupResponse" ver)
+    Err (UnsupportedVersion "LeaveGroupResponse" ver)
 
-instance KafkaMessage_LeaveGroupResponse: KafkaMessage LeaveGroupResponse
+instance KafkaMessage_LeaveGroupResponse: Message LeaveGroupResponse
   message-meta _ = leave-group-response-meta
 
 instance WireCodec_LeaveGroupResponse: WireCodec LeaveGroupResponse
-  wire-encode ver msg = encode-leave-group-response ver msg
-  wire-decode ver buf = decode-leave-group-response ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

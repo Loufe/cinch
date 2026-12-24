@@ -6,26 +6,27 @@
 -- and copy pending tails into private storage. Retaining a state or reader branches
 -- the computation; buffers returned or accepted are never aliased by a state.
 
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
+import data/bytes hiding (set, len)
 import prim/wide (Avx2, Avx512F, Avx512Vl, ArmSha3, ArmSme2, ArmSmeFa64)
-import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/machine hiding (BigEndian, LittleEndian)
+import data/nat hiding (add)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, sb-finish, join, length)
 import text/binary
 
-export sha3-sum224, sha3-sum256, sha3-sum384, sha3-sum512, shake128-sum, shake256-sum
+export sum224, sum256, sum384, sum512, shake128-sum, shake256-sum
 export shake128-x2-sum, shake256-x2-sum, shake128-x4-sum, shake256-x4-sum
 export shake128-x4-batch, shake256-x4-batch, shake128-x8-batch, shake256-x8-batch
-export Sha3State, sha3-state224, sha3-state256, sha3-state384, sha3-state512
+export State, state224, state256, state384, state512
 export shake128-state, shake256-state, cshake128-state, cshake256-state
-export sha3-state-update, sha3-state-reset, sha3-state-size, sha3-state-block-size
-export sha3-state-sum, sha3-state-append, sha3-state-save, sha3-state-append-save, sha3-state-load
+export state-update, state-reset, state-size, state-block-size
+export state-sum, state-append, state-save, state-append-save, state-load
 export ShakeReader, shake-read, shake-reader-read
-export Sha3StateError, InvalidSha3StateIdentifier, InvalidSha3StateSize, InvalidSha3StateTail, sha3-state-error-message
+export StateError, InvalidSha3StateIdentifier, InvalidSha3StateSize, InvalidSha3StateTail, state-error-message
 
 
 
@@ -38,9 +39,9 @@ data KeccakLanes
 -- | An absorbing sponge: variant code, lanes to restore on reset, copied pending bytes and current lanes.
 -- Codes 1-4 are SHA3-224/256/384/512, 5-6 SHAKE128/256 and 7-8 cSHAKE128/256.
 -- Pending bytes are always fewer than one rate-sized block.
-data Sha3State
+data State
   -- | Private fields in the order variant, initial lanes, pending bytes, lanes.
-  | Sponge: U8 -> KeccakLanes -> Bytes -> KeccakLanes -> Sha3State
+  | Sponge: U8 -> KeccakLanes -> Bytes -> KeccakLanes -> State
 
 -- | A squeezing sponge for extendable output: variant code, bytes already read from the current block, lanes.
 data ShakeReader
@@ -74,67 +75,67 @@ domain: U8 -> InRange 4 31 Nat
 domain variant = if le-u8 variant 4 then 6 else if le-u8 variant 6 then 31 else 4
 
 -- | Start an unparameterized variant from all-zero lanes.
-fresh: U8 -> Sha3State
-fresh variant = Sponge variant zero-lanes (bytes-new 0) zero-lanes
+fresh: U8 -> State
+fresh variant = Sponge variant zero-lanes (new 0) zero-lanes
 
 -- | Initial SHA3-224 state.
-sha3-state224: Sha3State
-sha3-state224 = fresh 1
+state224: State
+state224 = fresh 1
 
 -- | Initial SHA3-256 state.
-sha3-state256: Sha3State
-sha3-state256 = fresh 2
+state256: State
+state256 = fresh 2
 
 -- | Initial SHA3-384 state.
-sha3-state384: Sha3State
-sha3-state384 = fresh 3
+state384: State
+state384 = fresh 3
 
 -- | Initial SHA3-512 state.
-sha3-state512: Sha3State
-sha3-state512 = fresh 4
+state512: State
+state512 = fresh 4
 
 -- | Initial SHAKE128 state, with 128-bit security and a 168-byte rate.
-shake128-state: Sha3State
+shake128-state: State
 shake128-state = fresh 5
 
 -- | Initial SHAKE256 state, with 256-bit security and a 136-byte rate.
-shake256-state: Sha3State
+shake256-state: State
 shake256-state = fresh 6
 
 -- | cSHAKE128 with a function name and customization string. With both empty it is exactly SHAKE128.
-cshake128-state: Bytes -> Bytes -> Sha3State
+cshake128-state: Bytes -> Bytes -> State
 cshake128-state name custom = customized 5 7 name custom
 
 -- | cSHAKE256 with a function name and customization string. With both empty it is exactly SHAKE256.
-cshake256-state: Bytes -> Bytes -> Sha3State
+cshake256-state: Bytes -> Bytes -> State
 cshake256-state name custom = customized 6 8 name custom
 
 -- | Absorb bytepad(encode-string(name) || encode-string(custom), rate) and record it as the reset point.
-customized: U8 -> U8 -> Bytes -> Bytes -> Sha3State
+customized: U8 -> U8 -> Bytes -> Bytes -> State
 customized plain variant name custom =
-  if bytes-len name == 0 && bytes-len custom == 0 then fresh plain
+  if bytes/len name == 0 && bytes/len custom == 0 then fresh plain
   else
     let
       width = rate variant
       prefix = join (left-encode width) (join (encode-string name) (encode-string custom))
-      padded = join prefix (bytes-new (nat-rem (width - nat-rem (bytes-len prefix) width) width))
-    in case sha3-state-update (fresh variant) padded of
+      padded = join prefix (new (rem (width - rem (bytes/len prefix) width) width))
+    in case state-update (fresh variant) padded of
       Sponge v initial pending lanes -> Sponge variant lanes pending lanes
 
 -- | Prefix a byte string with its bit length as a left-encoded integer.
 encode-string: Bytes -> Bytes
-encode-string input = join (left-encode (bytes-len input * 8)) input
+encode-string input = join (left-encode (bytes/len input * 8)) input
 
 -- | Encode a natural number as its minimal big-endian byte count followed by those bytes (at least one).
 left-encode: Nat -> Bytes
 left-encode value =
   let digits = big-endian value in
-  join (bytes-from-u8s [wrapping-i64-to-u8 (nat-to-i64 (bytes-len digits))]) digits
+  join (from-u8s [wrapping-i64-to-u8 (to-i64 (bytes/len digits))]) digits
 
 -- | Minimal big-endian bytes of a natural number, with zero encoded as one zero byte.
 big-endian: Nat -> Bytes
-big-endian value = if value < 256 then bytes-from-u8s [wrapping-i64-to-u8 (nat-to-i64 value)]
-  else join (big-endian (nat-div value 256)) (bytes-from-u8s [wrapping-i64-to-u8 (nat-to-i64 (nat-rem value 256))])
+big-endian value = if value < 256 then from-u8s [wrapping-i64-to-u8 (to-i64 value)]
+  else join (big-endian (div value 256)) (from-u8s [wrapping-i64-to-u8 (to-i64 (rem value 256))])
 
 -- | Pack rate and domain-separation byte into a single U64 parameter `(rate << 8) | dom`.
 pack-rate-dom: U64 -> U64 -> U64
@@ -238,11 +239,11 @@ prim keccak-sponge-eight-hw: I64 -> I64 -> I64 -> I64 -> U64 -> U32
 
 -- | Length of a Bytes buffer as U64.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Allocate Bytes from a signed length, returning empty on negative sizes.
 alloc-bytes-i64: I64 -> Bytes
-alloc-bytes-i64 n = if 0 <= n then bytes-new (nat-from-i64 n) else bytes-new 0
+alloc-bytes-i64 n = if 0 <= n then new (from-i64 n) else new 0
 
 -- | Allocate Bytes from an unsigned U64 length, clamping values >= 2^63 to i64::MAX so heap checks catch OOM instead of wrapping.
 alloc-bytes-u64: U64 -> Bytes
@@ -259,7 +260,7 @@ mul-u64-clamped a b = case checked-mul-u64 a b of
 -- | Convert a bounded U64 offset/length (< 2^63) to Nat for Stage 0 Bytes primitives.
 u64-to-nat: U64 -> Nat
 u64-to-nat n = case checked-u64-to-i64 n of
-  Some ni -> (case checked-nat-from-i64 ni of Some v -> v; None -> 0)
+  Some ni -> (case checked-from-i64 ni of Some v -> v; None -> 0)
   None -> 0
 
 -- | Copy a U64 slice between buffers when both bounds fit.
@@ -269,10 +270,10 @@ copy-slice-u64 dst src di si cnt =
     (Some dii, Some sii, Some ci) ->
       if 0 <= dii && 0 <= sii && 0 <= ci then
         let
-          din = nat-from-i64 dii
-          sin = nat-from-i64 sii
-          cn = nat-from-i64 ci
-        in if din + cn <= bytes-len dst && sin + cn <= bytes-len src then bytes-copy-range dst src din sin cn else ()
+          din = from-i64 dii
+          sin = from-i64 sii
+          cn = from-i64 ci
+        in if din + cn <= bytes/len dst && sin + cn <= bytes/len src then copy-range dst src din sin cn else ()
       else ()
     _ -> ()
 
@@ -286,8 +287,8 @@ part-u64 input start count =
           out = alloc-bytes-i64 ci
           _ = copy-slice-u64 out input 0 start count
         in out
-      else bytes-new 0
-    _ -> bytes-new 0
+      else new 0
+    _ -> new 0
 
 -- | Run one-shot Keccak sponge via the stack-resident hardware kernel, falling back to pure Cinch.
 sponge-one-fast: U8 -> Bytes -> U64 -> U64 -> U64 -> Bytes
@@ -296,10 +297,10 @@ sponge-one-fast variant input out-len rate-b dom-b =
     out = alloc-bytes-u64 out-len
     rate-dom = pack-rate-dom rate-b dom-b
     ok = case checked-u64-to-i64 out-len of
-      Some out-i -> keccak-sponge-one-hw (bytes-data input) (bytes-len-i64 input) (bytes-data out) out-i rate-dom
+      Some out-i -> keccak-sponge-one-hw (bytes-data input) (len-i64 input) (bytes-data out) out-i rate-dom
       None -> 0
-  in if eq-u32 ok 1 && ge-i64 (bytes-len-i64 input) 0 then out
-  else case shake-read (sha3-state-update (fresh variant) input) out-len of (res, reader) -> res
+  in if eq-u32 ok 1 && ge-i64 (len-i64 input) 0 then out
+  else case shake-read (state-update (fresh variant) input) out-len of (res, reader) -> res
 
 -- | Run 2-way parallel Keccak sponge on concatenated equal-length inputs (2 * in-len -> 2 * out-len).
 sponge-two-batch: U8 -> Bytes -> U64 -> U64 -> U64 -> U64 -> Bytes
@@ -311,7 +312,7 @@ sponge-two-batch variant packed in-len out-len rate-b dom-b =
       (Some in2, Some in-i, Some out-i) ->
         if eq-u64 (bytes-len-u64 packed) in2 then keccak-sponge-two-hw (bytes-data packed) in-i (bytes-data out) out-i rate-dom else 0
       _ -> 0
-  in if eq-u32 ok 1 && ge-i64 (bytes-len-i64 packed) 0 then out
+  in if eq-u32 ok 1 && ge-i64 (len-i64 packed) 0 then out
   else
     let
       d0 = sponge-one-fast variant (part-u64 packed 0 in-len) out-len rate-b dom-b
@@ -330,7 +331,7 @@ sponge-four-batch variant packed in-len out-len rate-b dom-b =
       (Some in4, Some in-i, Some out-i) ->
         if eq-u64 (bytes-len-u64 packed) in4 then keccak-sponge-four-hw (bytes-data packed) in-i (bytes-data out) out-i rate-dom else 0
       _ -> 0
-  in if eq-u32 ok 1 && ge-i64 (bytes-len-i64 packed) 0 then out
+  in if eq-u32 ok 1 && ge-i64 (len-i64 packed) 0 then out
   else
     let
       in2 = mul-u64-clamped in-len 2
@@ -351,7 +352,7 @@ sponge-eight-batch variant packed in-len out-len rate-b dom-b =
       (Some in8, Some in-i, Some out-i) ->
         if eq-u64 (bytes-len-u64 packed) in8 then keccak-sponge-eight-hw (bytes-data packed) in-i (bytes-data out) out-i rate-dom else 0
       _ -> 0
-  in if eq-u32 ok 1 && ge-i64 (bytes-len-i64 packed) 0 then out
+  in if eq-u32 ok 1 && ge-i64 (len-i64 packed) 0 then out
   else
     let
       in4 = mul-u64-clamped in-len 4
@@ -431,20 +432,20 @@ shake256-x8-batch: Bytes -> U64 -> U64 -> Bytes
 shake256-x8-batch packed in-len count = sponge-eight-batch 6 packed in-len count 136 31
 
 -- | Compute a fresh 28-byte SHA3-224 digest.
-sha3-sum224: Bytes -> Bytes
-sha3-sum224 input = sponge-one-fast 1 input 28 144 6
+sum224: Bytes -> Bytes
+sum224 input = sponge-one-fast 1 input 28 144 6
 
 -- | Compute a fresh 32-byte SHA3-256 digest.
-sha3-sum256: Bytes -> Bytes
-sha3-sum256 input = sponge-one-fast 2 input 32 136 6
+sum256: Bytes -> Bytes
+sum256 input = sponge-one-fast 2 input 32 136 6
 
 -- | Compute a fresh 48-byte SHA3-384 digest.
-sha3-sum384: Bytes -> Bytes
-sha3-sum384 input = sponge-one-fast 3 input 48 104 6
+sum384: Bytes -> Bytes
+sum384 input = sponge-one-fast 3 input 48 104 6
 
 -- | Compute a fresh 64-byte SHA3-512 digest.
-sha3-sum512: Bytes -> Bytes
-sha3-sum512 input = sponge-one-fast 4 input 64 72 6
+sum512: Bytes -> Bytes
+sum512 input = sponge-one-fast 4 input 64 72 6
 
 -- | Read exactly the requested number of SHAKE128 output bytes for a complete input.
 shake128-sum: Bytes -> U64 -> Bytes
@@ -456,101 +457,101 @@ shake256-sum input count = sponge-one-fast 6 input count 136 31
 
 -- | Absorb a complete chunk without mutating any previous state or retaining the input buffer.
 -- Empty chunks preserve the supplied state.
-sha3-state-update: Sha3State -> Bytes -> Sha3State
-sha3-state-update state input = if bytes-len input == 0 then state else case state of
+state-update: State -> Bytes -> State
+state-update state input = if bytes/len input == 0 then state else case state of
   Sponge variant initial pending lanes ->
     let
       width = rate variant
-      have = bytes-len pending
+      have = bytes/len pending
     in if have == 0 then absorb-from variant initial lanes input 0
     else if have < width then
       let needed = width - have in
-      if bytes-len input < needed then Sponge variant initial (join pending input) lanes
+      if bytes/len input < needed then Sponge variant initial (join pending input) lanes
       else
         let
-          block = bytes-new width
-          first = bytes-copy-range block pending 0 0 have
-          last = bytes-copy-range block input have 0 needed
-          next = absorb-blocks (nat-to-i64 width) lanes block 0
+          block = new width
+          first = copy-range block pending 0 0 have
+          last = copy-range block input have 0 needed
+          next = absorb-blocks (to-i64 width) lanes block 0
         in absorb-from variant initial next input needed
     else state
 
 -- | Absorb every complete suffix block and retain only a fresh final partial block.
-absorb-from: U8 -> KeccakLanes -> KeccakLanes -> Bytes -> Nat -> Sha3State
+absorb-from: U8 -> KeccakLanes -> KeccakLanes -> Bytes -> Nat -> State
 absorb-from variant initial lanes input start =
-  if start <= bytes-len input then
+  if start <= bytes/len input then
     let
       width = rate variant
-      remaining = bytes-len input - start
-      next = absorb-blocks (nat-to-i64 width) lanes input (nat-to-i64 start)
-      tail = nat-rem remaining width
-    in if tail <= bytes-len input then Sponge variant initial (part input (bytes-len input - tail) tail) next
-    else Sponge variant initial (bytes-new 0) next
-  else Sponge variant initial (bytes-new 0) lanes
+      remaining = bytes/len input - start
+      next = absorb-blocks (to-i64 width) lanes input (to-i64 start)
+      tail = rem remaining width
+    in if tail <= bytes/len input then Sponge variant initial (part input (bytes/len input - tail) tail) next
+    else Sponge variant initial (new 0) next
+  else Sponge variant initial (new 0) lanes
 
 -- | Copy an exact interval into fresh storage without retaining a mutable source alias.
 part: Bytes -> Nat -> Nat -> Bytes
-part input start count = if start + count <= bytes-len input then
+part input start count = if start + count <= bytes/len input then
   let
-    out = bytes-new count
-    copied = bytes-copy-range out input 0 start count
+    out = new count
+    copied = copy-range out input 0 start count
   in out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two intervals in fresh storage, preserving both inputs.
 join: Bytes -> Bytes -> Bytes
 join first last =
   let
-    n1 = bytes-len-i64 first
-    n2 = bytes-len-i64 last
+    n1 = len-i64 first
+    n2 = len-i64 last
     total = case checked-add-i64 n1 n2 of
       Some t -> t
       None -> 9223372036854775807
-    out = if 0 <= total then bytes-new (nat-from-i64 total) else bytes-new 0
-    n = nat-from-i64 n1
-    m = nat-from-i64 n2
-    a = if n <= bytes-len out && n <= bytes-len first then bytes-copy-range out first 0 0 n else ()
-    b = if n + m <= bytes-len out && m <= bytes-len last then bytes-copy-range out last n 0 m else ()
+    out = if 0 <= total then new (from-i64 total) else new 0
+    n = from-i64 n1
+    m = from-i64 n2
+    a = if n <= bytes/len out && n <= bytes/len first then copy-range out first 0 0 n else ()
+    b = if n + m <= bytes/len out && m <= bytes/len last then copy-range out last n 0 m else ()
   in out
 
 -- | Return to the variant's initial lanes, keeping any cSHAKE customization; the supplied state is unchanged.
-sha3-state-reset: Sha3State -> Sha3State
-sha3-state-reset state = case state of Sponge variant initial pending lanes -> Sponge variant initial (bytes-new 0) initial
+state-reset: State -> State
+state-reset state = case state of Sponge variant initial pending lanes -> Sponge variant initial (new 0) initial
 
 -- | Digest size of a fixed variant, or the default output length (32 or 64) of an extendable one.
-sha3-state-size: Sha3State -> U64
-sha3-state-size state = case state of Sponge variant initial pending lanes -> digest-size variant
+state-size: State -> U64
+state-size state = case state of Sponge variant initial pending lanes -> digest-size variant
 
 -- | Rate in bytes: the block size absorbed per permutation.
-sha3-state-block-size: Sha3State -> U64
-sha3-state-block-size state = case state of Sponge variant initial pending lanes -> rate-u64 variant
+state-block-size: State -> U64
+state-block-size state = case state of Sponge variant initial pending lanes -> rate-u64 variant
 
 -- | Pad the pending bytes with the domain suffix and final bit, then absorb the last block.
 finish: U8 -> Bytes -> KeccakLanes -> KeccakLanes
 finish variant pending lanes =
   let
     width = rate variant
-    n = bytes-len pending
+    n = bytes/len pending
   in if n < width then
     let
-      block = bytes-new width
-      copied = bytes-copy-range block pending 0 0 n
-      mark = bytes-set block n (domain variant)
-      last = bytes-get block (width - 1)
-      close = bytes-set block (width - 1) (u8-to-nat (wrapping-i64-to-u8 (nat-to-i64 last) | 128))
-    in absorb-blocks (nat-to-i64 width) lanes block 0
+      block = new width
+      copied = copy-range block pending 0 0 n
+      mark = bytes/set block n (domain variant)
+      last = get block (width - 1)
+      close = bytes/set block (width - 1) (u8-to-nat (wrapping-i64-to-u8 (to-i64 last) | 128))
+    in absorb-blocks (to-i64 width) lanes block 0
   else lanes
 
 -- | Store one little-endian 64-bit lane if a complete eight-byte interval fits.
 put-lane: Bytes -> Nat -> U64 -> Unit
-put-lane out pos word = if pos + 8 <= bytes-len out then bytes-store-le64 out pos word else ()
+put-lane out pos word = if pos + 8 <= bytes/len out then store-le64 out pos word else ()
 
 -- | Write the rate prefix of the lanes as little-endian bytes into fresh storage (no list allocation).
 render-block: Nat -> KeccakLanes -> Bytes
 render-block width lanes = case lanes of
   Lanes l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11 l12 l13 l14 l15 l16 l17 l18 l19 l20 l21 l22 l23 l24 ->
     let
-      out = bytes-new width
+      out = new width
       w0 = put-lane out 0 l0
       w1 = put-lane out 8 l1
       w2 = put-lane out 16 l2
@@ -575,16 +576,16 @@ render-block width lanes = case lanes of
     in out
 
 -- | Return the fixed-size digest, or the default-length output of an extendable variant, without changing the state.
-sha3-state-sum: Sha3State -> Bytes
-sha3-state-sum state = case shake-read state (sha3-state-size state) of (out, reader) -> out
+state-sum: State -> Bytes
+state-sum state = case shake-read state (state-size state) of (out, reader) -> out
 
 -- | Append the digest to a copied prefix, preserving the state and caller buffer.
-sha3-state-append: Bytes -> Sha3State -> Bytes
-sha3-state-append prefix state = join prefix (sha3-state-sum state)
+state-append: Bytes -> State -> Bytes
+state-append prefix state = join prefix (state-sum state)
 
 -- | Finalize a copy of the sponge and read its first output bytes; the reader continues the stream.
 -- Fixed-size variants may be read past their digest size, which yields their underlying sponge output.
-shake-read: Sha3State -> U64 -> (Bytes, ShakeReader)
+shake-read: State -> U64 -> (Bytes, ShakeReader)
 shake-read state count = case state of
   Sponge variant initial pending lanes -> shake-reader-read (Squeeze variant 0 (finish variant pending lanes)) count
 
@@ -615,7 +616,7 @@ squeeze-into out pos reader = case reader of
           take-nat = u64-to-nat take-u64
           off-nat = u64-to-nat offset
           pos-nat = u64-to-nat pos
-          copied = if off-nat + take-nat <= bytes-len block && pos-nat + take-nat <= bytes-len out then bytes-copy-range out block pos-nat off-nat take-nat else ()
+          copied = if off-nat + take-nat <= bytes/len block && pos-nat + take-nat <= bytes/len out then copy-range out block pos-nat off-nat take-nat else ()
         in squeeze-into out (wrapping-add-u64 pos take-u64) (Squeeze variant (wrapping-add-u64 offset take-u64) lanes)
       else squeeze-into out pos (Squeeze variant 0 (keccak-permute lanes))
     else reader
@@ -653,15 +654,15 @@ put-all out pos lanes = case lanes of
 
 -- | Return 573 checkpoint bytes: ASCII kec, the variant byte, initial lanes, current lanes,
 -- the pending length byte and the pending bytes zero-padded to the largest rate (168).
-sha3-state-save: Sha3State -> Bytes
-sha3-state-save state = case state of
+state-save: State -> Bytes
+state-save state = case state of
   Sponge variant initial pending lanes ->
     let
-      out = bytes-new 573
-      h0 = bytes-set out 0 107
-      h1 = bytes-set out 1 101
-      h2 = bytes-set out 2 99
-      h3 = bytes-set-u8 out 3 (variant-byte variant)
+      out = new 573
+      h0 = bytes/set out 0 107
+      h1 = bytes/set out 1 101
+      h2 = bytes/set out 2 99
+      h3 = set-u8 out 3 (variant-byte variant)
       a = put-all out 4 initial
       b = put-all out 204 lanes
       n = put-pending out pending
@@ -670,8 +671,8 @@ sha3-state-save state = case state of
 -- | Store the pending length byte and the pending bytes when they fit below the largest rate.
 put-pending: Bytes -> Bytes -> Unit
 put-pending out pending =
-  if bytes-len pending < 168 && 405 + bytes-len pending <= bytes-len out then
-    let c = bytes-set-u8 out 404 (wrapping-i64-to-u8 (bytes-len-i64 pending)) in bytes-copy-range out pending 405 0 (bytes-len pending)
+  if bytes/len pending < 168 && 405 + bytes/len pending <= bytes/len out then
+    let c = set-u8 out 404 (wrapping-i64-to-u8 (len-i64 pending)) in copy-range out pending 405 0 (bytes/len pending)
   else ()
 
 -- | Normalize a variant code to its identifier byte.
@@ -679,28 +680,28 @@ variant-byte: U8 -> U8
 variant-byte variant = if le-u8 variant 1 then 1 else if ge-u8 variant 8 then 8 else variant
 
 -- | Append the complete checkpoint to a copied prefix without mutating either input.
-sha3-state-append-save: Bytes -> Sha3State -> Bytes
-sha3-state-append-save prefix state = join prefix (sha3-state-save state)
+state-append-save: Bytes -> State -> Bytes
+state-append-save prefix state = join prefix (state-save state)
 
 -- | A checkpoint's identifier, exact byte length or pending length is invalid.
-data Sha3StateError
+data StateError
   -- | The four-byte kec/variant identifier is absent or differs from the template's variant.
-  | InvalidSha3StateIdentifier: Sha3StateError
+  | InvalidSha3StateIdentifier: StateError
   -- | Expected complete checkpoint length and actual input length, in that order.
-  | InvalidSha3StateSize: U64 -> U64 -> Sha3StateError
+  | InvalidSha3StateSize: U64 -> U64 -> StateError
   -- | The recorded pending length is not below the variant's rate.
-  | InvalidSha3StateTail: U64 -> Sha3StateError
+  | InvalidSha3StateTail: U64 -> StateError
 
 -- | Render identifier, size and pending-length errors.
-sha3-state-error-message: Sha3StateError -> String
-sha3-state-error-message error = case error of
+state-error-message: StateError -> String
+state-error-message error = case error of
   InvalidSha3StateIdentifier -> "SHA-3 state identifier is invalid"
-  InvalidSha3StateSize expected actual -> string-concat "SHA-3 state requires " (string-concat (string-from-u64 expected) (string-concat " bytes; received " (string-from-u64 actual)))
-  InvalidSha3StateTail length -> string-concat "SHA-3 state pending length is invalid: " (string-from-u64 length)
+  InvalidSha3StateSize expected actual -> concat "SHA-3 state requires " (concat (from-u64 expected) (concat " bytes; received " (from-u64 actual)))
+  InvalidSha3StateTail length -> concat "SHA-3 state pending length is invalid: " (from-u64 length)
 
 -- | Read one little-endian lane after checking its complete interval.
 read-lane: Bytes -> Nat -> U64
-read-lane input pos = if pos + 8 <= bytes-len input then bytes-load-le64 input pos else 0
+read-lane input pos = if pos + 8 <= bytes/len input then load-le64 input pos else 0
 
 -- | Read twenty-five consecutive lanes.
 read-lanes: Bytes -> Nat -> KeccakLanes
@@ -713,15 +714,15 @@ read-lanes input p =
 
 -- | Restore a checkpoint for the template's variant, copying only live pending bytes.
 -- Identifier checks precede the exact-size check, which precedes the pending-length check.
-sha3-state-load: Sha3State -> Bytes -> Result Sha3StateError Sha3State
-sha3-state-load template input = case template of
+state-load: State -> Bytes -> Result StateError State
+state-load template input = case template of
   Sponge variant old-initial old-pending old-lanes ->
-    let len = bytes-len-i64 input in
+    let len = len-i64 input in
     if 4 <= len then
-      if eq-u8 (bytes-get-u8-at input 0) 107 && eq-u8 (bytes-get-u8-at input 1) 101 && eq-u8 (bytes-get-u8-at input 2) 99 && eq-u8 (bytes-get-u8-at input 3) variant then
+      if eq-u8 (get-u8-at input 0) 107 && eq-u8 (get-u8-at input 1) 101 && eq-u8 (get-u8-at input 2) 99 && eq-u8 (get-u8-at input 3) variant then
         if eq-i64 len 573 && 404 < len then
           let
-            n-u8 = bytes-get-u8-at input 404
+            n-u8 = get-u8-at input 404
             n-u64 = u8-to-u64 n-u8
             n-nat = u8-to-nat n-u8
           in if lt-u64 n-u64 (rate-u64 variant) then Ok (Sponge variant (read-lanes input 4) (part input 405 n-nat) (read-lanes input 204))
@@ -733,9 +734,9 @@ sha3-state-load template input = case template of
 -- | Load one little-endian 64-bit lane word from a checked buffer offset.
 load-lane: Bytes -> I64 -> U64
 load-lane input offset =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 0 <= offset && 8 <= n then
-    if nat-from-i64 offset <= nat-from-i64 n - 8 then bytes-load-le64-at input offset
+    if from-i64 offset <= from-i64 n - 8 then load-le64-at input offset
     else 0
   else 0
 
@@ -745,7 +746,7 @@ xor5 a b c d e = a ^ b ^ c ^ d ^ e
 
 -- | Keccak chi step for one output lane: b0 xor (not b1 and b2).
 chi-lane: U64 -> U64 -> U64 -> U64
-chi-lane b0 b1 b2 = b0 ^ ((bit-not b1) & b2)
+chi-lane b0 b1 b2 = b0 ^ ((not b1) & b2)
 
 -- | FIPS 202 Keccak-f[1600] iota round constants RC[0..23], lowered to a constant lookup table.
 keccak-rc: U32 -> U64
@@ -778,7 +779,7 @@ keccak-rc r = case r of
 
 -- | Empty buffer placeholder passed when permuting without further block absorption.
 empty-bytes: Bytes
-empty-bytes = bytes-new 0
+empty-bytes = new 0
 
 -- | Apply the twenty-four-round Keccak-f[1600] permutation to twenty-five lanes.
 keccak-permute: KeccakLanes -> KeccakLanes
@@ -788,7 +789,7 @@ keccak-permute lanes = keccak-rounds 0 lanes
 absorb-blocks: I64 -> KeccakLanes -> Bytes -> I64 -> KeccakLanes
 absorb-blocks width lanes input offset =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   if le-i64 width 0 || lt-i64 offset 0 || lt-i64 len width || gt-i64 offset (len - width) then lanes
   else absorb-blocks width (keccak-permute (xor-block width lanes input offset)) input (offset + width)
 

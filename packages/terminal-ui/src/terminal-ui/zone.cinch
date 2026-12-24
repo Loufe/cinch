@@ -11,39 +11,40 @@
 --      `zone-scan view-str` to strip the markers and extract the exact
 --      bounding `Rect` of every marked zone into a `ZoneManager`.
 
+import data/bytes as bytes
 import algebra/arithmetic
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/list
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
 import terminal-ui/ansi
 import terminal-ui/event
-import terminal-ui/layout
+import terminal-ui/layout (Rect, rect-new)
 import terminal-ui/width
 
-export Zone (..), ZoneManager (..)
-export zone-new, zone-clear, zone-register, zone-get, zone-list
-export zone-in-bounds, zone-in-mouse, zone-hit, zone-hit-mouse, zone-hit-id
-export zone-mark, zone-scan
+export Zone (..), Manager (..)
+export new, clear, register, get, list
+export in-bounds, in-mouse, hit, hit-mouse, hit-id
+export mark, scan
 
 data Zone = {
   zone-id: String,
   zone-rect: Rect,
 
 }
-data ZoneManager = {
-  zm-zones: List Zone,
+data Manager = {
+  zones: List Zone,
 
 }
-zone-new: ZoneManager
-zone-new = ZoneManager { zm-zones = Nil }
+new: Manager
+new = Manager { zones = Nil }
 
-zone-clear: ZoneManager -> ZoneManager
-zone-clear _zm = zone-new
+clear: Manager -> Manager
+clear _zm = new
 
 filter-out-id: String -> List Zone -> List Zone
 filter-out-id zid zs = case zs of
@@ -54,52 +55,52 @@ filter-out-id zid zs = case zs of
 
 -- | Register (or update) a named clickable bounding box. Later registrations
 -- take z-order priority in `zone-hit`.
-zone-register: String -> Rect -> ZoneManager -> ZoneManager
-zone-register zid rect zm =
+register: String -> Rect -> Manager -> Manager
+register zid rect zm =
   let z = Zone { zone-id = zid, zone-rect = rect } in
-  ZoneManager { zm-zones = Cons z (filter-out-id zid zm.zm-zones) }
+  Manager { zones = Cons z (filter-out-id zid zm.zones) }
 
 find-zone: String -> List Zone -> Option Zone
 find-zone zid zs = case zs of
   Nil -> None
   Cons z rest -> if z.zone-id == zid then Some z else find-zone zid rest
 
-zone-get: String -> ZoneManager -> Option Zone
-zone-get zid zm = find-zone zid zm.zm-zones
+get: String -> Manager -> Option Zone
+get zid zm = find-zone zid zm.zones
 
-zone-list: ZoneManager -> List Zone
-zone-list zm = zm.zm-zones
+list: Manager -> List Zone
+list zm = zm.zones
 
 -- | Test whether cell coordinate `(px, py)` lies inside `z`.
-zone-in-bounds: Zone -> Nat -> Nat -> Bool
-zone-in-bounds z px py =
+in-bounds: Zone -> Nat -> Nat -> Bool
+in-bounds z px py =
   let r = z.zone-rect in
   r.width > 0 && r.height > 0
   && px >= r.x && px < r.x + r.width
   && py >= r.y && py < r.y + r.height
 
 -- | Test whether `MouseEvent` occurred inside `z`.
-zone-in-mouse: Zone -> MouseEvent -> Bool
-zone-in-mouse z me = zone-in-bounds z me.me-x me.me-y
+in-mouse: Zone -> MouseEvent -> Bool
+in-mouse z me = in-bounds z me.x me.y
 
 hit-loop: Nat -> Nat -> List Zone -> Option String
 hit-loop px py zs = case zs of
   Nil -> None
-  Cons z rest -> if zone-in-bounds z px py then Some z.zone-id else hit-loop px py rest
+  Cons z rest -> if in-bounds z px py then Some z.zone-id else hit-loop px py rest
 
 -- | Return the top-most zone ID containing cell `(px, py)`, if any.
-zone-hit: Nat -> Nat -> ZoneManager -> Option String
-zone-hit px py zm = hit-loop px py zm.zm-zones
+hit: Nat -> Nat -> Manager -> Option String
+hit px py zm = hit-loop px py zm.zones
 
 -- | Return the top-most zone ID under `MouseEvent`, if any.
-zone-hit-mouse: MouseEvent -> ZoneManager -> Option String
-zone-hit-mouse me zm = zone-hit me.me-x me.me-y zm
+hit-mouse: MouseEvent -> Manager -> Option String
+hit-mouse me zm = hit me.x me.y zm
 
 -- | Check whether `MouseEvent` hits a specific zone ID.
-zone-hit-id: String -> MouseEvent -> ZoneManager -> Bool
-zone-hit-id zid me zm = case zone-get zid zm of
+hit-id: String -> MouseEvent -> Manager -> Bool
+hit-id zid me zm = case get zid zm of
   None -> False
-  Some z -> zone-in-mouse z me
+  Some z -> in-mouse z me
 
 -- ------------------------------------------------------------------
 -- Inline Lipgloss marker tagging & O(N) single-pass scanner
@@ -108,9 +109,9 @@ zone-hit-id zid me zm = case zone-get zid zm of
 -- | Wrap `content` with invisible zero-width OSC 8888 start/end zone markers.
 -- Call `zone-scan` on the final composed view string to extract bounding boxes
 -- and strip the markers before writing to the terminal.
-zone-mark: String -> String -> String
-zone-mark zid content =
-  string-concat-all [osc, "8888;+", zid, bel, content, osc, "8888;-", zid, bel]
+mark: String -> String -> String
+mark zid content =
+  concat-all [osc, "8888;+", zid, bel, content, osc, "8888;-", zid, bel]
 
 -- Active open zone start coordinates `(id, start-x, start-y)`.
 data OpenZone = {
@@ -120,7 +121,7 @@ data OpenZone = {
 
 }
 z-byte-at: Bytes -> Nat -> Nat
-z-byte-at bs idx = if idx < bytes-len bs then bytes-get bs idx else 0
+z-byte-at bs idx = if idx < bytes/len bs then bytes/get bs idx else 0
 
 -- Check if bytes at `i` begin `\x1b]8888;` (7 bytes: 27, 93, 56, 56, 56, 56, 59).
 is-zone-osc: Bytes -> Nat -> Nat -> Bool
@@ -142,12 +143,12 @@ find-bel-pos bs i len =
 
 bytes-sub-str: Bytes -> Nat -> Nat -> String
 bytes-sub-str bs lo hi =
-  if lo >= hi || hi > bytes-len bs then ""
+  if lo >= hi || hi > bytes/len bs then ""
   else
     let n = hi - lo in
-    let out = bytes-new n in
-    let _c = bytes-copy-range out bs 0 lo n in
-    case string-from-bytes out of
+    let out = bytes/new n in
+    let _c = copy-range out bs 0 lo n in
+    case from-bytes out of
       Some s -> s
       None -> ""
 
@@ -191,20 +192,20 @@ skip-st-z bs i len =
     else skip-st-z bs (i + 1) len
 
 -- Record a finished zone box from `(ox, oy)` to `(col, row)`.
-finish-zone: OpenZone -> Nat -> Nat -> ZoneManager -> ZoneManager
+finish-zone: OpenZone -> Nat -> Nat -> Manager -> Manager
 finish-zone oz end-col end-row zm =
   let x0 = if oz.oz-x <= end-col then oz.oz-x else end-col in
   let y0 = if oz.oz-y <= end-row then oz.oz-y else end-row in
   let w = if end-col > x0 then end-col - x0 else 1 in
   let h = (if end-row >= y0 then end-row - y0 else 0) + 1 in
-  zone-register oz.oz-id (rect-new x0 y0 w h) zm
+  register oz.oz-id (rect-new x0 y0 w h) zm
 
 #[diverges]
-scan-loop: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> List OpenZone -> ZoneManager -> List String -> (String, ZoneManager)
+scan-loop: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> List OpenZone -> Manager -> List String -> (String, Manager)
 scan-loop bs seg-start i len col row open zm chunks =
   if i >= len then
     let final-chunks = if seg-start < len then Cons (bytes-sub-str bs seg-start len) chunks else chunks in
-    (string-concat-all (reverse final-chunks), zm)
+    (concat-all (reverse final-chunks), zm)
   else
     let b = z-byte-at bs i in
     if b == 27 then
@@ -245,7 +246,7 @@ scan-loop bs seg-start i len col row open zm chunks =
 
 -- | Scan a composed Lipgloss string for `zone-mark` regions, returning
 -- `(cleaned-string, populated-zone-manager)`. Runs in a single O(N) byte pass.
-zone-scan: String -> (String, ZoneManager)
-zone-scan s =
-  let bs = string-to-bytes s in
-  scan-loop bs 0 0 (bytes-len bs) 0 0 Nil zone-new Nil
+scan: String -> (String, Manager)
+scan s =
+  let bs = to-bytes s in
+  scan-loop bs 0 0 (bytes/len bs) 0 0 Nil new Nil

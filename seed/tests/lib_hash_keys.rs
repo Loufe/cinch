@@ -17,7 +17,7 @@
 //   string keys    the same story over 16 names, including 'lambda',
 //                  'lambda1', 'lambda2' (a three-way shared prefix), a
 //                  digest collision built from the bytes above through
-//                  `string-from-bytes` and a declared key type with a
+//                  `string/from-bytes` and a declared key type with a
 //                  constant `Hash`, absence, in-place replacement, and
 //                  delete; and the string digest agrees with the digest
 //                  of its own UTF-8 bytes, so the two instances agree by
@@ -83,7 +83,7 @@ fn bytes_keys_src() -> &'static str {
 
 /// The same story over string keys: a 16-name table (with a three-way
 /// shared prefix), the digest collision built through
-/// `string-from-bytes`, absence, replacement, delete, and agreement with
+/// `string/from-bytes`, absence, replacement, delete, and agreement with
 /// the digest of the name's own UTF-8 bytes.
 fn string_keys_src() -> &'static str {
     common::cinch_corpus::source("lib_hash_keys", "string_keys")

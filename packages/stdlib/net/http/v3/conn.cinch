@@ -25,64 +25,85 @@
 --   * End-to-end client/server H3-over-QUIC driver (`h3-conn-drive-quic`)
 --     exchanging real protected QUIC packets between client and server.
 
+import net/http/v3/frame as frame
+import net/http/qpack/codec as codec
+import net/quic/conn as conn
+import net/quic/stream as stream
 import data/bool
 import data/core
 import data/machine
 import data/option
 import engine/types
-import net/http/types
+import net/http/types (
+  method-code-get, method-code-head, method-code-post, method-code-put, method-code-delete,
+  method-code-connect, method-code-options, hdr-status, hdr-priority)
 import net/http/priority
 import net/http/qpack/static-table
-import net/http/qpack/codec
-import net/http/v3/frame
-import net/quic/types
+import net/http/qpack/codec (
+  ok, huff-never, DynamicTable, pair-load, process-encoder-stream, decode-decoder-inst,
+  apply-decoder-inst, encode-indexed-static, encode-literal-name-ref-static, encode-section-zero-hol,
+  decode-section-zero-hol, decode-section)
+import net/http/v3/frame (
+  frame-data, frame-headers, frame-cancel-push, frame-settings, frame-push-promise, frame-goaway,
+  frame-max-push-id, frame-priority-update-req, frame-priority-update-push, uni-control, uni-push,
+  uni-qpack-encoder, uni-qpack-decoder, uni-write-type-raw, uni-read-type-raw,
+  err-stream-creation-error, err-closed-critical-stream, err-frame-unexpected, err-excessive-load,
+  err-id-error, err-missing-settings, err-request-rejected, err-qpack-decompression-failed,
+  err-qpack-encoder-stream-error, err-qpack-decoder-stream-error, fdec-need-more, fdec-error, Settings,
+  settings-default, DgramDecoded, frame-decode-header-raw, frame-encode-raw, settings-encode-raw,
+  settings-decode-raw, frame-encode-goaway-raw, frame-decode-goaway-raw,
+  frame-decode-single-varint-raw, frame-encode-priority-update-raw, frame-decode-priority-update-raw,
+  dgram-encode-raw, dgram-decode-raw)
+import net/quic/types (StreamId, stream-id-is-client, stream-id-is-server, stream-id-is-uni)
 import net/quic/varint
-import net/quic/stream
-import net/quic/conn
+import net/quic/stream (Table, stream-find-slot, stream-id-at, stream-recv-fin-reached)
+import net/quic/conn (
+  is-valid, step-crypto, needs-crypto-step, on-datagram, poll-tx, open-stream, stream-find,
+  stream-write, stream-read, is-established, streams)
 import prim/atomic
 
 -- Roles, connection states & feed status codes
-export h3-role-client, h3-role-server
-export h3-state-init, h3-state-open, h3-state-goaway, h3-state-error, h3-state-closed
-export h3-feed-ok, h3-feed-need-more, h3-feed-headers-ready, h3-feed-data-ready
-export h3-feed-settings-ready, h3-feed-goaway, h3-feed-priority-update, h3-feed-error
-export h3-req-idle, h3-req-headers-rcvd, h3-req-body-rcvd, h3-req-resp-queued, h3-req-closed
-export h3-sid-unset, h3-slot-none
+export role-client, role-server
+export state-init, state-open, state-goaway, state-error, state-closed
+export feed-ok, feed-need-more, feed-headers-ready, feed-data-ready
+export feed-settings-ready, feed-goaway, feed-priority-update, feed-error
+export req-idle, req-headers-rcvd, req-body-rcvd, req-resp-queued, req-closed
+export sid-unset, slot-none
 
 -- Handles & POD result structs
-export H3Conn (..), H3FeedResult (..), H3FlushResult (..)
-export h3-conn-valid, h3-conn-new, h3-conn-new-with-qpack, h3-conn-destroy
-export h3-feed-result-ok
+export Conn (..), FeedResult (..), FlushResult (..)
+export valid, new, new-with-qpack, destroy
+export feed-result-ok
 
 -- Telemetry & accessors (#[no-alloc])
-export h3-conn-role, h3-conn-state, h3-conn-last-error
-export h3-conn-peer-settings-seen, h3-conn-peer-settings, h3-conn-local-settings
-export h3-conn-peer-ctrl-count, h3-conn-peer-qenc-count, h3-conn-peer-qdec-count
-export h3-conn-local-ctrl-sid, h3-conn-local-qenc-sid, h3-conn-local-qdec-sid
-export h3-conn-peer-ctrl-sid, h3-conn-peer-qenc-sid, h3-conn-peer-qdec-sid
-export h3-conn-goaway-sent, h3-conn-goaway-recv, h3-conn-local-goaway-id, h3-conn-peer-goaway-id
-export h3-conn-active-req-count, h3-conn-total-req-opened, h3-conn-total-req-closed
-export h3-conn-decoded-hdrs-addr, h3-conn-decoded-text-addr
-export h3-conn-decoded-hdr-count, h3-conn-decoded-text-len
-export h3-conn-last-data-addr, h3-conn-last-data-len, h3-conn-last-req-sid
-export h3-conn-dgram-sent-count, h3-conn-dgram-recv-count
-export h3-conn-qpack-table, h3-conn-priority-sched
-export h3-conn-req-priority, h3-conn-req-data-total, h3-conn-req-fin-rcvd, h3-conn-req-status
+export role, state, last-error
+export peer-settings-seen, peer-settings, local-settings
+export peer-ctrl-count, peer-qenc-count, peer-qdec-count
+export local-ctrl-sid, local-qenc-sid, local-qdec-sid
+export peer-ctrl-sid, peer-qenc-sid, peer-qdec-sid
+export goaway-sent, goaway-recv, local-goaway-id, peer-goaway-id
+export active-req-count, total-req-opened, total-req-closed
+export decoded-hdrs-addr, decoded-text-addr
+export decoded-hdr-count, decoded-text-len
+export last-data-addr, last-data-len, last-req-sid
+export dgram-sent-count, dgram-recv-count
+export qpack-table, priority-sched
+export req-priority, req-data-total, req-fin-rcvd, req-status
 
 -- Direct framing & stream feed APIs (#[no-alloc])
-export h3-conn-write-initial-control-stream
-export h3-conn-feed-uni, h3-conn-feed-request
-export h3-encode-headers-frame-zero-hol, h3-encode-request-raw, h3-encode-response-raw
-export h3-conn-queue-response, h3-conn-flush-priority-dma
-export h3-conn-set-req-priority
+export write-initial-control-stream
+export feed-uni, feed-request
+export encode-headers-frame-zero-hol, encode-request-raw, encode-response-raw
+export queue-response, flush-priority-dma
+export set-req-priority
 
 -- QUIC-layered HTTP/3 transport operations (#[no-alloc] + end-to-end driver)
-export h3-conn-init-quic-streams, h3-conn-poll-quic
-export h3-conn-send-request-quic, h3-conn-send-response-quic
-export h3-conn-flush-priority-quic
-export h3-conn-send-goaway-quic, h3-conn-send-priority-update-quic
-export h3-conn-send-datagram, h3-conn-recv-datagram
-export h3-conn-drive-quic
+export init-quic-streams, poll-quic
+export send-request-quic, send-response-quic
+export flush-priority-quic
+export send-goaway-quic, send-priority-update-quic
+export send-datagram, recv-datagram
+export drive-quic
 
 -- =========================================================================
 -- 0. Constants, Slab Layout & #[no-alloc] Helpers
@@ -120,75 +141,75 @@ load-u16-raw addr = do
   hi <- u8-to-u16 (raw-load-u8 (wrapping-add-i64 addr 1))
   bit-or-u16 lo (wrapping-shl-u16 hi 8)
 
-#[inline(always)] #[no-alloc] h3-sid-unset: U64
-h3-sid-unset = 18446744073709551615
+#[inline(always)] #[no-alloc] sid-unset: U64
+sid-unset = 18446744073709551615
 
-#[inline(always)] #[no-alloc] h3-slot-none: U32
-h3-slot-none = 4294967295
+#[inline(always)] #[no-alloc] slot-none: U32
+slot-none = 4294967295
 
 -- Roles
-#[inline(always)] #[no-alloc] h3-role-client: U8
-h3-role-client = 0
+#[inline(always)] #[no-alloc] role-client: U8
+role-client = 0
 
-#[inline(always)] #[no-alloc] h3-role-server: U8
-h3-role-server = 1
+#[inline(always)] #[no-alloc] role-server: U8
+role-server = 1
 
 -- Connection states
-#[inline(always)] #[no-alloc] h3-state-init: U8
-h3-state-init = 0
+#[inline(always)] #[no-alloc] state-init: U8
+state-init = 0
 
-#[inline(always)] #[no-alloc] h3-state-open: U8
-h3-state-open = 1
+#[inline(always)] #[no-alloc] state-open: U8
+state-open = 1
 
-#[inline(always)] #[no-alloc] h3-state-goaway: U8
-h3-state-goaway = 2
+#[inline(always)] #[no-alloc] state-goaway: U8
+state-goaway = 2
 
-#[inline(always)] #[no-alloc] h3-state-error: U8
-h3-state-error = 3
+#[inline(always)] #[no-alloc] state-error: U8
+state-error = 3
 
-#[inline(always)] #[no-alloc] h3-state-closed: U8
-h3-state-closed = 4
+#[inline(always)] #[no-alloc] state-closed: U8
+state-closed = 4
 
 -- Feed status codes
-#[inline(always)] #[no-alloc] h3-feed-ok: U32
-h3-feed-ok = 0
+#[inline(always)] #[no-alloc] feed-ok: U32
+feed-ok = 0
 
-#[inline(always)] #[no-alloc] h3-feed-need-more: U32
-h3-feed-need-more = 1
+#[inline(always)] #[no-alloc] feed-need-more: U32
+feed-need-more = 1
 
-#[inline(always)] #[no-alloc] h3-feed-headers-ready: U32
-h3-feed-headers-ready = 2
+#[inline(always)] #[no-alloc] feed-headers-ready: U32
+feed-headers-ready = 2
 
-#[inline(always)] #[no-alloc] h3-feed-data-ready: U32
-h3-feed-data-ready = 3
+#[inline(always)] #[no-alloc] feed-data-ready: U32
+feed-data-ready = 3
 
-#[inline(always)] #[no-alloc] h3-feed-settings-ready: U32
-h3-feed-settings-ready = 4
+#[inline(always)] #[no-alloc] feed-settings-ready: U32
+feed-settings-ready = 4
 
-#[inline(always)] #[no-alloc] h3-feed-goaway: U32
-h3-feed-goaway = 5
+#[inline(always)] #[no-alloc] feed-goaway: U32
+feed-goaway = 5
 
-#[inline(always)] #[no-alloc] h3-feed-priority-update: U32
-h3-feed-priority-update = 6
+#[inline(always)] #[no-alloc] feed-priority-update: U32
+feed-priority-update = 6
 
-#[inline(always)] #[no-alloc] h3-feed-error: U32
-h3-feed-error = 7
+#[inline(always)] #[no-alloc] feed-error: U32
+feed-error = 7
 
 -- Request stream states
-#[inline(always)] #[no-alloc] h3-req-idle: U8
-h3-req-idle = 0
+#[inline(always)] #[no-alloc] req-idle: U8
+req-idle = 0
 
-#[inline(always)] #[no-alloc] h3-req-headers-rcvd: U8
-h3-req-headers-rcvd = 1
+#[inline(always)] #[no-alloc] req-headers-rcvd: U8
+req-headers-rcvd = 1
 
-#[inline(always)] #[no-alloc] h3-req-body-rcvd: U8
-h3-req-body-rcvd = 2
+#[inline(always)] #[no-alloc] req-body-rcvd: U8
+req-body-rcvd = 2
 
-#[inline(always)] #[no-alloc] h3-req-resp-queued: U8
-h3-req-resp-queued = 3
+#[inline(always)] #[no-alloc] req-resp-queued: U8
+req-resp-queued = 3
 
-#[inline(always)] #[no-alloc] h3-req-closed: U8
-h3-req-closed = 4
+#[inline(always)] #[no-alloc] req-closed: U8
+req-closed = 4
 
 -- DMA slab geometry (128 KiB)
 #[inline(always)] #[no-alloc] h3c-slab-size: U64
@@ -397,16 +418,16 @@ shift-left-bytes buf i consumed rem =
 
 -- | Handle to an HTTP/3 connection engine (allocated once in `h3-conn-new`;
 -- all steady-state operations run `#[no-alloc]` with zero atomic RC).
-data H3Conn = {
+data Conn = {
   h3c-base: U64,
-  h3c-sched: PriorityScheduler,
-  h3c-qpack: QpackDynamicTable,
+  h3c-sched: Scheduler,
+  h3c-qpack: DynamicTable,
 
 }
 -- | 32-byte POD feed result returned by `h3-conn-feed-uni`,
 -- `h3-conn-feed-request`, and `h3-conn-poll-quic`.
 #[repr(C, value)]
-data H3FeedResult = {
+data FeedResult = {
   h3fr-stream-id: U64,
   h3fr-error: U64,
   h3fr-status: U32,
@@ -417,7 +438,7 @@ data H3FeedResult = {
 }
 -- | 24-byte POD result returned by `h3-conn-flush-priority-dma`.
 #[repr(C, value)]
-data H3FlushResult = {
+data FlushResult = {
   h3fl-stream-id: U64,
   h3fl-written: U32,
   h3fl-body-sent: U32,
@@ -429,13 +450,13 @@ data H3FlushResult = {
 }
 #[inline(always)]
 #[no-alloc]
-h3-feed-result-ok: U64 -> U32 -> H3FeedResult
-h3-feed-result-ok sid consumed = H3FeedResult sid h3-err-no-error h3-feed-ok consumed 0 0
+feed-result-ok: U64 -> U32 -> FeedResult
+feed-result-ok sid consumed = FeedResult sid frame/err-no-error feed-ok consumed 0 0
 
 #[inline(always)]
 #[no-alloc]
-h3-conn-valid: H3Conn -> Bool
-h3-conn-valid c = ne-u64 c.h3c-base 0
+valid: Conn -> Bool
+valid c = ne-u64 c.h3c-base 0
 
 -- =========================================================================
 -- 2. Lifecycle (`h3-conn-new`, `h3-conn-new-with-qpack`, `h3-conn-destroy`)
@@ -444,8 +465,8 @@ h3-conn-valid c = ne-u64 c.h3c-base 0
 -- | Allocate and initialize an HTTP/3 connection (`role`: `h3-role-client` or
 -- `h3-role-server`) with configurable local `QPACK_MAX_TABLE_CAPACITY` (`0` =
 -- zero-HOL default; `> 0` = bounded dynamic QPACK interop).
-h3-conn-new-with-qpack: U8 -> U64 -> [IO, MVar] Option H3Conn
-h3-conn-new-with-qpack role qpack-max-cap = do
+new-with-qpack: U8 -> U64 -> [IO, MVar] Option Conn
+new-with-qpack role qpack-max-cap = do
   base <- engine-dma-alloc h3c-slab-size 4096
   if eq-u64 base 0 then None
     else
@@ -454,29 +475,29 @@ h3-conn-new-with-qpack role qpack-max-cap = do
           engine-dma-free base h3c-slab-size
           None
         Some sched ->
-          case qpack-table-new qpack-max-cap of
+          case codec/table-new qpack-max-cap of
             None -> do
               prio-sched-destroy sched
               engine-dma-free base h3c-slab-size
               None
             Some qtbl -> do
-              let def = h3-settings-default ()
+              let def = settings-default ()
               raw-store-u8 (addr-at base off-role) (if ne-u8 role 0 then 1 else 0)
-              raw-store-u8 (addr-at base off-state) h3-state-init
-              raw-store-u64 (addr-at base off-last-err) h3-err-no-error
-              raw-store-u64 (addr-at base off-lctrl-sid) h3-sid-unset
-              raw-store-u64 (addr-at base off-lqenc-sid) h3-sid-unset
-              raw-store-u64 (addr-at base off-lqdec-sid) h3-sid-unset
-              raw-store-u64 (addr-at base off-pctrl-sid) h3-sid-unset
-              raw-store-u64 (addr-at base off-pqenc-sid) h3-sid-unset
-              raw-store-u64 (addr-at base off-pqdec-sid) h3-sid-unset
-              raw-store-u32 (addr-at base off-lctrl-qslot) h3-slot-none
-              raw-store-u32 (addr-at base off-lqenc-qslot) h3-slot-none
-              raw-store-u32 (addr-at base off-lqdec-qslot) h3-slot-none
-              raw-store-u64 (addr-at base off-pgoaway-id) h3-sid-unset
-              raw-store-u64 (addr-at base off-lgoaway-id) h3-sid-unset
-              raw-store-u64 (addr-at base off-max-preq-sid) h3-sid-unset
-              raw-store-u64 (addr-at base off-last-req-sid) h3-sid-unset
+              raw-store-u8 (addr-at base off-state) state-init
+              raw-store-u64 (addr-at base off-last-err) frame/err-no-error
+              raw-store-u64 (addr-at base off-lctrl-sid) sid-unset
+              raw-store-u64 (addr-at base off-lqenc-sid) sid-unset
+              raw-store-u64 (addr-at base off-lqdec-sid) sid-unset
+              raw-store-u64 (addr-at base off-pctrl-sid) sid-unset
+              raw-store-u64 (addr-at base off-pqenc-sid) sid-unset
+              raw-store-u64 (addr-at base off-pqdec-sid) sid-unset
+              raw-store-u32 (addr-at base off-lctrl-qslot) slot-none
+              raw-store-u32 (addr-at base off-lqenc-qslot) slot-none
+              raw-store-u32 (addr-at base off-lqdec-qslot) slot-none
+              raw-store-u64 (addr-at base off-pgoaway-id) sid-unset
+              raw-store-u64 (addr-at base off-lgoaway-id) sid-unset
+              raw-store-u64 (addr-at base off-max-preq-sid) sid-unset
+              raw-store-u64 (addr-at base off-last-req-sid) sid-unset
               -- Local settings (zero-HOL default when qpack-max-cap == 0)
               raw-store-u64 (addr-at base off-lqpack-cap) qpack-max-cap
               raw-store-u64 (addr-at base off-lmax-fs) def.h3s-max-field-section-size
@@ -489,18 +510,18 @@ h3-conn-new-with-qpack role qpack-max-cap = do
               raw-store-u64 (addr-at base off-pqpack-blk) 0
               raw-store-u8 (addr-at base off-peer-en-conn) 0
               raw-store-u8 (addr-at base off-peer-h3-dg) 0
-              Some (H3Conn base sched qtbl)
+              Some (Conn base sched qtbl)
 
 -- | Allocate and initialize a zero-HOL (`QPACK_MAX_TABLE_CAPACITY = 0`)
 -- HTTP/3 connection engine.
-h3-conn-new: U8 -> [IO, MVar] Option H3Conn
-h3-conn-new role = h3-conn-new-with-qpack role 0
+new: U8 -> [IO, MVar] Option Conn
+new role = new-with-qpack role 0
 
 -- | Destroy an `H3Conn`, freeing its DMA slab, `PriorityScheduler`, and QPACK table.
-h3-conn-destroy: H3Conn -> [IO, MVar] Unit
-h3-conn-destroy conn = do
+destroy: Conn -> [IO, MVar] Unit
+destroy conn = do
   prio-sched-destroy conn.h3c-sched
-  qpack-table-destroy conn.h3c-qpack
+  codec/table-destroy conn.h3c-qpack
   if eq-u64 conn.h3c-base 0 then ()
     else do
       engine-dma-free conn.h3c-base h3c-slab-size
@@ -510,22 +531,22 @@ h3-conn-destroy conn = do
 -- 3. Accessors & Telemetry (#[no-alloc])
 -- =========================================================================
 
-#[inline(always)] #[no-alloc] h3-conn-role: H3Conn -> [MVar] U8
-h3-conn-role c = raw-load-u8 (addr-at c.h3c-base off-role)
+#[inline(always)] #[no-alloc] role: Conn -> [MVar] U8
+role c = raw-load-u8 (addr-at c.h3c-base off-role)
 
-#[inline(always)] #[no-alloc] h3-conn-state: H3Conn -> [MVar] U8
-h3-conn-state c = raw-load-u8 (addr-at c.h3c-base off-state)
+#[inline(always)] #[no-alloc] state: Conn -> [MVar] U8
+state c = raw-load-u8 (addr-at c.h3c-base off-state)
 
-#[inline(always)] #[no-alloc] h3-conn-last-error: H3Conn -> [MVar] U64
-h3-conn-last-error c = raw-load-u64 (addr-at c.h3c-base off-last-err)
+#[inline(always)] #[no-alloc] last-error: Conn -> [MVar] U64
+last-error c = raw-load-u64 (addr-at c.h3c-base off-last-err)
 
-#[inline(always)] #[no-alloc] h3-conn-peer-settings-seen: H3Conn -> [MVar] Bool
-h3-conn-peer-settings-seen c = ne-u8 (raw-load-u8 (addr-at c.h3c-base off-peer-settings-seen)) 0
+#[inline(always)] #[no-alloc] peer-settings-seen: Conn -> [MVar] Bool
+peer-settings-seen c = ne-u8 (raw-load-u8 (addr-at c.h3c-base off-peer-settings-seen)) 0
 
-#[inline(always)] #[no-alloc] h3-conn-local-settings: H3Conn -> [MVar] H3Settings
-h3-conn-local-settings c =
+#[inline(always)] #[no-alloc] local-settings: Conn -> [MVar] Settings
+local-settings c =
   let b = c.h3c-base in
-  H3Settings
+  Settings
     (raw-load-u64 (addr-at b off-lqpack-cap))
     (raw-load-u64 (addr-at b off-lmax-fs))
     (raw-load-u64 (addr-at b off-lqpack-blk))
@@ -533,10 +554,10 @@ h3-conn-local-settings c =
     (raw-load-u8 (addr-at b off-local-h3-dg))
     0 0
 
-#[inline(always)] #[no-alloc] h3-conn-peer-settings: H3Conn -> [MVar] H3Settings
-h3-conn-peer-settings c =
+#[inline(always)] #[no-alloc] peer-settings: Conn -> [MVar] Settings
+peer-settings c =
   let b = c.h3c-base in
-  H3Settings
+  Settings
     (raw-load-u64 (addr-at b off-pqpack-cap))
     (raw-load-u64 (addr-at b off-pmax-fs))
     (raw-load-u64 (addr-at b off-pqpack-blk))
@@ -544,86 +565,86 @@ h3-conn-peer-settings c =
     (raw-load-u8 (addr-at b off-peer-h3-dg))
     0 0
 
-#[inline(always)] #[no-alloc] h3-conn-peer-ctrl-count: H3Conn -> [MVar] U8
-h3-conn-peer-ctrl-count c = raw-load-u8 (addr-at c.h3c-base off-peer-ctrl-cnt)
+#[inline(always)] #[no-alloc] peer-ctrl-count: Conn -> [MVar] U8
+peer-ctrl-count c = raw-load-u8 (addr-at c.h3c-base off-peer-ctrl-cnt)
 
-#[inline(always)] #[no-alloc] h3-conn-peer-qenc-count: H3Conn -> [MVar] U8
-h3-conn-peer-qenc-count c = raw-load-u8 (addr-at c.h3c-base off-peer-qenc-cnt)
+#[inline(always)] #[no-alloc] peer-qenc-count: Conn -> [MVar] U8
+peer-qenc-count c = raw-load-u8 (addr-at c.h3c-base off-peer-qenc-cnt)
 
-#[inline(always)] #[no-alloc] h3-conn-peer-qdec-count: H3Conn -> [MVar] U8
-h3-conn-peer-qdec-count c = raw-load-u8 (addr-at c.h3c-base off-peer-qdec-cnt)
+#[inline(always)] #[no-alloc] peer-qdec-count: Conn -> [MVar] U8
+peer-qdec-count c = raw-load-u8 (addr-at c.h3c-base off-peer-qdec-cnt)
 
-#[inline(always)] #[no-alloc] h3-conn-local-ctrl-sid: H3Conn -> [MVar] U64
-h3-conn-local-ctrl-sid c = raw-load-u64 (addr-at c.h3c-base off-lctrl-sid)
+#[inline(always)] #[no-alloc] local-ctrl-sid: Conn -> [MVar] U64
+local-ctrl-sid c = raw-load-u64 (addr-at c.h3c-base off-lctrl-sid)
 
-#[inline(always)] #[no-alloc] h3-conn-local-qenc-sid: H3Conn -> [MVar] U64
-h3-conn-local-qenc-sid c = raw-load-u64 (addr-at c.h3c-base off-lqenc-sid)
+#[inline(always)] #[no-alloc] local-qenc-sid: Conn -> [MVar] U64
+local-qenc-sid c = raw-load-u64 (addr-at c.h3c-base off-lqenc-sid)
 
-#[inline(always)] #[no-alloc] h3-conn-local-qdec-sid: H3Conn -> [MVar] U64
-h3-conn-local-qdec-sid c = raw-load-u64 (addr-at c.h3c-base off-lqdec-sid)
+#[inline(always)] #[no-alloc] local-qdec-sid: Conn -> [MVar] U64
+local-qdec-sid c = raw-load-u64 (addr-at c.h3c-base off-lqdec-sid)
 
-#[inline(always)] #[no-alloc] h3-conn-peer-ctrl-sid: H3Conn -> [MVar] U64
-h3-conn-peer-ctrl-sid c = raw-load-u64 (addr-at c.h3c-base off-pctrl-sid)
+#[inline(always)] #[no-alloc] peer-ctrl-sid: Conn -> [MVar] U64
+peer-ctrl-sid c = raw-load-u64 (addr-at c.h3c-base off-pctrl-sid)
 
-#[inline(always)] #[no-alloc] h3-conn-peer-qenc-sid: H3Conn -> [MVar] U64
-h3-conn-peer-qenc-sid c = raw-load-u64 (addr-at c.h3c-base off-pqenc-sid)
+#[inline(always)] #[no-alloc] peer-qenc-sid: Conn -> [MVar] U64
+peer-qenc-sid c = raw-load-u64 (addr-at c.h3c-base off-pqenc-sid)
 
-#[inline(always)] #[no-alloc] h3-conn-peer-qdec-sid: H3Conn -> [MVar] U64
-h3-conn-peer-qdec-sid c = raw-load-u64 (addr-at c.h3c-base off-pqdec-sid)
+#[inline(always)] #[no-alloc] peer-qdec-sid: Conn -> [MVar] U64
+peer-qdec-sid c = raw-load-u64 (addr-at c.h3c-base off-pqdec-sid)
 
-#[inline(always)] #[no-alloc] h3-conn-goaway-sent: H3Conn -> [MVar] Bool
-h3-conn-goaway-sent c = ne-u8 (raw-load-u8 (addr-at c.h3c-base off-goaway-sent)) 0
+#[inline(always)] #[no-alloc] goaway-sent: Conn -> [MVar] Bool
+goaway-sent c = ne-u8 (raw-load-u8 (addr-at c.h3c-base off-goaway-sent)) 0
 
-#[inline(always)] #[no-alloc] h3-conn-goaway-recv: H3Conn -> [MVar] Bool
-h3-conn-goaway-recv c = ne-u8 (raw-load-u8 (addr-at c.h3c-base off-goaway-recv)) 0
+#[inline(always)] #[no-alloc] goaway-recv: Conn -> [MVar] Bool
+goaway-recv c = ne-u8 (raw-load-u8 (addr-at c.h3c-base off-goaway-recv)) 0
 
-#[inline(always)] #[no-alloc] h3-conn-local-goaway-id: H3Conn -> [MVar] U64
-h3-conn-local-goaway-id c = raw-load-u64 (addr-at c.h3c-base off-lgoaway-id)
+#[inline(always)] #[no-alloc] local-goaway-id: Conn -> [MVar] U64
+local-goaway-id c = raw-load-u64 (addr-at c.h3c-base off-lgoaway-id)
 
-#[inline(always)] #[no-alloc] h3-conn-peer-goaway-id: H3Conn -> [MVar] U64
-h3-conn-peer-goaway-id c = raw-load-u64 (addr-at c.h3c-base off-pgoaway-id)
+#[inline(always)] #[no-alloc] peer-goaway-id: Conn -> [MVar] U64
+peer-goaway-id c = raw-load-u64 (addr-at c.h3c-base off-pgoaway-id)
 
-#[inline(always)] #[no-alloc] h3-conn-active-req-count: H3Conn -> [MVar] U32
-h3-conn-active-req-count c = raw-load-u32 (addr-at c.h3c-base off-active-req)
+#[inline(always)] #[no-alloc] active-req-count: Conn -> [MVar] U32
+active-req-count c = raw-load-u32 (addr-at c.h3c-base off-active-req)
 
-#[inline(always)] #[no-alloc] h3-conn-total-req-opened: H3Conn -> [MVar] U64
-h3-conn-total-req-opened c = raw-load-u64 (addr-at c.h3c-base off-tot-req-open)
+#[inline(always)] #[no-alloc] total-req-opened: Conn -> [MVar] U64
+total-req-opened c = raw-load-u64 (addr-at c.h3c-base off-tot-req-open)
 
-#[inline(always)] #[no-alloc] h3-conn-total-req-closed: H3Conn -> [MVar] U64
-h3-conn-total-req-closed c = raw-load-u64 (addr-at c.h3c-base off-tot-req-close)
+#[inline(always)] #[no-alloc] total-req-closed: Conn -> [MVar] U64
+total-req-closed c = raw-load-u64 (addr-at c.h3c-base off-tot-req-close)
 
-#[inline(always)] #[no-alloc] h3-conn-decoded-hdrs-addr: H3Conn -> I64
-h3-conn-decoded-hdrs-addr c = addr-at c.h3c-base off-dec-hdrs
+#[inline(always)] #[no-alloc] decoded-hdrs-addr: Conn -> I64
+decoded-hdrs-addr c = addr-at c.h3c-base off-dec-hdrs
 
-#[inline(always)] #[no-alloc] h3-conn-decoded-text-addr: H3Conn -> I64
-h3-conn-decoded-text-addr c = addr-at c.h3c-base off-dec-text
+#[inline(always)] #[no-alloc] decoded-text-addr: Conn -> I64
+decoded-text-addr c = addr-at c.h3c-base off-dec-text
 
-#[inline(always)] #[no-alloc] h3-conn-decoded-hdr-count: H3Conn -> [MVar] U32
-h3-conn-decoded-hdr-count c = raw-load-u32 (addr-at c.h3c-base off-dec-hcnt)
+#[inline(always)] #[no-alloc] decoded-hdr-count: Conn -> [MVar] U32
+decoded-hdr-count c = raw-load-u32 (addr-at c.h3c-base off-dec-hcnt)
 
-#[inline(always)] #[no-alloc] h3-conn-decoded-text-len: H3Conn -> [MVar] U32
-h3-conn-decoded-text-len c = raw-load-u32 (addr-at c.h3c-base off-dec-tlen)
+#[inline(always)] #[no-alloc] decoded-text-len: Conn -> [MVar] U32
+decoded-text-len c = raw-load-u32 (addr-at c.h3c-base off-dec-tlen)
 
-#[inline(always)] #[no-alloc] h3-conn-last-data-addr: H3Conn -> I64
-h3-conn-last-data-addr c = addr-at c.h3c-base off-last-data
+#[inline(always)] #[no-alloc] last-data-addr: Conn -> I64
+last-data-addr c = addr-at c.h3c-base off-last-data
 
-#[inline(always)] #[no-alloc] h3-conn-last-data-len: H3Conn -> [MVar] U32
-h3-conn-last-data-len c = raw-load-u32 (addr-at c.h3c-base off-last-dlen)
+#[inline(always)] #[no-alloc] last-data-len: Conn -> [MVar] U32
+last-data-len c = raw-load-u32 (addr-at c.h3c-base off-last-dlen)
 
-#[inline(always)] #[no-alloc] h3-conn-last-req-sid: H3Conn -> [MVar] U64
-h3-conn-last-req-sid c = raw-load-u64 (addr-at c.h3c-base off-last-req-sid)
+#[inline(always)] #[no-alloc] last-req-sid: Conn -> [MVar] U64
+last-req-sid c = raw-load-u64 (addr-at c.h3c-base off-last-req-sid)
 
-#[inline(always)] #[no-alloc] h3-conn-dgram-sent-count: H3Conn -> [MVar] U64
-h3-conn-dgram-sent-count c = raw-load-u64 (addr-at c.h3c-base off-dg-tx-cnt)
+#[inline(always)] #[no-alloc] dgram-sent-count: Conn -> [MVar] U64
+dgram-sent-count c = raw-load-u64 (addr-at c.h3c-base off-dg-tx-cnt)
 
-#[inline(always)] #[no-alloc] h3-conn-dgram-recv-count: H3Conn -> [MVar] U64
-h3-conn-dgram-recv-count c = raw-load-u64 (addr-at c.h3c-base off-dg-rx-cnt)
+#[inline(always)] #[no-alloc] dgram-recv-count: Conn -> [MVar] U64
+dgram-recv-count c = raw-load-u64 (addr-at c.h3c-base off-dg-rx-cnt)
 
-#[inline(always)] #[no-alloc] h3-conn-qpack-table: H3Conn -> QpackDynamicTable
-h3-conn-qpack-table c = c.h3c-qpack
+#[inline(always)] #[no-alloc] qpack-table: Conn -> DynamicTable
+qpack-table c = c.h3c-qpack
 
-#[inline(always)] #[no-alloc] h3-conn-priority-sched: H3Conn -> PriorityScheduler
-h3-conn-priority-sched c = c.h3c-sched
+#[inline(always)] #[no-alloc] priority-sched: Conn -> Scheduler
+priority-sched c = c.h3c-sched
 
 -- =========================================================================
 -- 4. Internal Uni & Request Stream Tables (#[no-alloc])
@@ -638,17 +659,17 @@ req-base base i = wrapping-add-u64 (wrapping-add-u64 base off-req-tbl) (wrapping
 #[inline(always)] #[no-alloc] req-rx-addr: U64 -> U32 -> I64
 req-rx-addr base i = addr-at base (wrapping-add-u64 off-req-rx-bufs (wrapping-shl-u64 (u32-to-u64 i) 11))
 
-#[inline(always)] #[no-alloc] fail-conn: U64 -> U64 -> U64 -> [MVar] H3FeedResult
+#[inline(always)] #[no-alloc] fail-conn: U64 -> U64 -> U64 -> [MVar] FeedResult
 fail-conn base sid err = do
-  raw-store-u8 (addr-at base off-state) h3-state-error
+  raw-store-u8 (addr-at base off-state) state-error
   raw-store-u64 (addr-at base off-last-err) err
-  H3FeedResult sid err h3-feed-error 0 0 0
+  FeedResult sid err feed-error 0 0 0
 
 #[no-alloc]
 #[diverges]
 find-uni-slot-loop: U64 -> U32 -> U64 -> [MVar] U32
 find-uni-slot-loop base i sid =
-  if ge-u32 i h3c-max-uni then h3-slot-none
+  if ge-u32 i h3c-max-uni then slot-none
   else
     let ub = uni-base base i in
     if both (ne-u8 (raw-load-u8 (addr-at ub u-off-used)) 0) (eq-u64 (raw-load-u64 (addr-at ub u-off-sid)) sid) then i
@@ -658,12 +679,12 @@ find-uni-slot-loop base i sid =
 #[diverges]
 alloc-uni-slot-loop: U64 -> U32 -> U64 -> [MVar] U32
 alloc-uni-slot-loop base i sid =
-  if ge-u32 i h3c-max-uni then h3-slot-none
+  if ge-u32 i h3c-max-uni then slot-none
   else
     let ub = uni-base base i in
     if eq-u8 (raw-load-u8 (addr-at ub u-off-used)) 0 then do
       raw-store-u64 (addr-at ub u-off-sid) sid
-      raw-store-u64 (addr-at ub u-off-type) h3-sid-unset
+      raw-store-u64 (addr-at ub u-off-type) sid-unset
       raw-store-u8 (addr-at ub u-off-used) 1
       raw-store-u8 (addr-at ub u-off-known) 0
       raw-store-u8 (addr-at ub u-off-closed) 0
@@ -675,7 +696,7 @@ alloc-uni-slot-loop base i sid =
 #[diverges]
 find-req-slot-loop: U64 -> U32 -> U64 -> [MVar] U32
 find-req-slot-loop base i sid =
-  if ge-u32 i h3c-max-req then h3-slot-none
+  if ge-u32 i h3c-max-req then slot-none
   else
     let rb = req-base base i in
     if both (ne-u8 (raw-load-u8 (addr-at rb r-off-used)) 0) (eq-u64 (raw-load-u64 (addr-at rb r-off-sid)) sid) then i
@@ -685,14 +706,14 @@ find-req-slot-loop base i sid =
 #[diverges]
 alloc-req-slot-loop: U64 -> U32 -> U64 -> U32 -> [MVar] U32
 alloc-req-slot-loop base i sid qslot =
-  if ge-u32 i h3c-max-req then h3-slot-none
+  if ge-u32 i h3c-max-req then slot-none
   else
     let rb = req-base base i in
     if eq-u8 (raw-load-u8 (addr-at rb r-off-used)) 0 then do
       raw-store-u64 (addr-at rb r-off-sid) sid
       raw-store-u32 (addr-at rb r-off-qslot) qslot
       raw-store-u8 (addr-at rb r-off-used) 1
-      raw-store-u8 (addr-at rb r-off-state) h3-req-idle
+      raw-store-u8 (addr-at rb r-off-state) req-idle
       raw-store-u8 (addr-at rb r-off-hdrs-seen) 0
       raw-store-u8 (addr-at rb r-off-fin-rcvd) 0
       raw-store-u8 (addr-at rb r-off-urg) 3
@@ -713,7 +734,7 @@ alloc-req-slot-loop base i sid qslot =
     else alloc-req-slot-loop base (wrapping-add-u32 i 1) sid qslot
 
 #[no-alloc]
-close-req-slot: H3Conn -> U32 -> [MVar] Unit
+close-req-slot: Conn -> U32 -> [MVar] Unit
 close-req-slot conn slot =
   let base = conn.h3c-base in
   if ge-u32 slot h3c-max-req then ()
@@ -723,7 +744,7 @@ close-req-slot conn slot =
     else do
       prio-sched-remove conn.h3c-sched slot
       raw-store-u8 (addr-at rb r-off-used) 0
-      raw-store-u8 (addr-at rb r-off-state) h3-req-closed
+      raw-store-u8 (addr-at rb r-off-state) req-closed
       act <- raw-load-u32 (addr-at base off-active-req)
       if gt-u32 act 0 then raw-store-u32 (addr-at base off-active-req) (wrapping-sub-u32 act 1) else ()
       tot <- raw-load-u64 (addr-at base off-tot-req-close)
@@ -731,46 +752,46 @@ close-req-slot conn slot =
 
 -- Request slot inspection helpers
 #[no-alloc]
-h3-conn-req-priority: H3Conn -> U64 -> [MVar] StreamPriority
-h3-conn-req-priority conn sid = do
+req-priority: Conn -> U64 -> [MVar] StreamPriority
+req-priority conn sid = do
   slot <- find-req-slot-loop conn.h3c-base 0 sid
-  if eq-u32 slot h3-slot-none then stream-priority-default ()
+  if eq-u32 slot slot-none then stream-priority-default ()
     else
       let rb = req-base conn.h3c-base slot in
       StreamPriority (raw-load-u8 (addr-at rb r-off-urg)) (raw-load-u8 (addr-at rb r-off-inc)) 0
 
 #[no-alloc]
-h3-conn-set-req-priority: H3Conn -> U64 -> StreamPriority -> [MVar] Bool
-h3-conn-set-req-priority conn sid prio = do
+set-req-priority: Conn -> U64 -> StreamPriority -> [MVar] Bool
+set-req-priority conn sid prio = do
   let base = conn.h3c-base
   slot <- find-req-slot-loop base 0 sid
-  if eq-u32 slot h3-slot-none then b-false
+  if eq-u32 slot slot-none then b-false
     else do
       let rb = req-base base slot
-      raw-store-u8 (addr-at rb r-off-urg) prio.prio-urgency
-      raw-store-u8 (addr-at rb r-off-inc) prio.prio-incremental
+      raw-store-u8 (addr-at rb r-off-urg) prio.urgency
+      raw-store-u8 (addr-at rb r-off-inc) prio.incremental
       prio-sched-reprioritize conn.h3c-sched slot prio
       b-true
 
 #[no-alloc]
-h3-conn-req-data-total: H3Conn -> U64 -> [MVar] U32
-h3-conn-req-data-total conn sid = do
+req-data-total: Conn -> U64 -> [MVar] U32
+req-data-total conn sid = do
   slot <- find-req-slot-loop conn.h3c-base 0 sid
-  if eq-u32 slot h3-slot-none then 0
+  if eq-u32 slot slot-none then 0
     else raw-load-u32 (addr-at (req-base conn.h3c-base slot) r-off-data-tot)
 
 #[no-alloc]
-h3-conn-req-fin-rcvd: H3Conn -> U64 -> [MVar] Bool
-h3-conn-req-fin-rcvd conn sid = do
+req-fin-rcvd: Conn -> U64 -> [MVar] Bool
+req-fin-rcvd conn sid = do
   slot <- find-req-slot-loop conn.h3c-base 0 sid
-  if eq-u32 slot h3-slot-none then b-false
+  if eq-u32 slot slot-none then b-false
     else ne-u8 (raw-load-u8 (addr-at (req-base conn.h3c-base slot) r-off-fin-rcvd)) 0
 
 #[no-alloc]
-h3-conn-req-status: H3Conn -> U64 -> [MVar] U16
-h3-conn-req-status conn sid = do
+req-status: Conn -> U64 -> [MVar] U16
+req-status conn sid = do
   slot <- find-req-slot-loop conn.h3c-base 0 sid
-  if eq-u32 slot h3-slot-none then 0
+  if eq-u32 slot slot-none then 0
     else load-u16-raw (addr-at (req-base conn.h3c-base slot) r-off-rx-status)
 
 -- =========================================================================
@@ -780,35 +801,35 @@ h3-conn-req-status conn sid = do
 -- | Write the local Control unidirectional stream preface (`type = 0x00` +
 -- initial `SETTINGS` frame) into `out-addr[off..cap)`. Returns bytes written.
 #[no-alloc]
-h3-conn-write-initial-control-stream: H3Conn -> I64 -> U32 -> U32 -> [MVar] U32
-h3-conn-write-initial-control-stream conn out-addr off cap = do
-  w0 <- h3-uni-write-type-raw out-addr off cap h3-uni-control
+write-initial-control-stream: Conn -> I64 -> U32 -> U32 -> [MVar] U32
+write-initial-control-stream conn out-addr off cap = do
+  w0 <- uni-write-type-raw out-addr off cap uni-control
   if eq-u32 w0 0 then 0
     else do
-      settings <- h3-conn-local-settings conn
-      w1 <- h3-settings-encode-raw out-addr (wrapping-add-u32 off w0) cap settings
+      settings <- local-settings conn
+      w1 <- settings-encode-raw out-addr (wrapping-add-u32 off w0) cap settings
       if eq-u32 w1 0 then 0
         else wrapping-add-u32 w0 w1
 
 -- Process frames on the peer Control stream (`off-ctrl-rx[0..len)`).
 #[no-alloc]
 #[diverges]
-process-control-frames: H3Conn -> U64 -> U32 -> U32 -> U32 -> [MVar] H3FeedResult
+process-control-frames: Conn -> U64 -> U32 -> U32 -> U32 -> [MVar] FeedResult
 process-control-frames conn sid pos len best-status =
   let base = conn.h3c-base in
   let cbuf = addr-at base off-ctrl-rx in
   if ge-u32 pos len then do
     raw-store-u32 (addr-at base off-ctrl-rx-len) 0
-    H3FeedResult sid h3-err-no-error best-status pos 0 0
+    FeedResult sid frame/err-no-error best-status pos 0 0
   else do
-    hdr <- h3-frame-decode-header-raw cbuf pos len
-    if eq-u8 hdr.h3f-status h3-fdec-error then
+    hdr <- frame-decode-header-raw cbuf pos len
+    if eq-u8 hdr.h3f-status fdec-error then
         fail-conn base sid hdr.h3f-error
-      else if eq-u8 hdr.h3f-status h3-fdec-need-more then do
+      else if eq-u8 hdr.h3f-status fdec-need-more then do
         let rem = wrapping-sub-u32 len pos
         if gt-u32 pos 0 then shift-left-bytes cbuf 0 pos rem else ()
         raw-store-u32 (addr-at base off-ctrl-rx-len) rem
-        H3FeedResult sid h3-err-no-error (if eq-u32 best-status h3-feed-ok then h3-feed-need-more else best-status) pos 0 0
+        FeedResult sid frame/err-no-error (if eq-u32 best-status feed-ok then feed-need-more else best-status) pos 0 0
       else
         let pay-off = wrapping-add-u32 pos hdr.h3f-hdr-len in
         let avail = saturating-sub-u32 len pay-off in
@@ -816,7 +837,7 @@ process-control-frames conn sid pos len best-status =
           let rem = wrapping-sub-u32 len pos
           if gt-u32 pos 0 then shift-left-bytes cbuf 0 pos rem else ()
           raw-store-u32 (addr-at base off-ctrl-rx-len) rem
-          H3FeedResult sid h3-err-no-error (if eq-u32 best-status h3-feed-ok then h3-feed-need-more else best-status) pos 0 0
+          FeedResult sid frame/err-no-error (if eq-u32 best-status feed-ok then feed-need-more else best-status) pos 0 0
         else do
           let
             plen = wrapping-u64-to-u32 hdr.h3f-payload-len
@@ -824,13 +845,13 @@ process-control-frames conn sid pos len best-status =
             ft = hdr.h3f-type
           seen-set <- ne-u8 (raw-load-u8 (addr-at base off-peer-settings-seen)) 0
           -- RFC 9114 §6.2.1: first frame on Control stream MUST be SETTINGS!
-          if both (b-not seen-set) (ne-u64 ft h3-frame-settings) then
-              fail-conn base sid h3-err-missing-settings
-            else if eq-u64 ft h3-frame-settings then
+          if both (b-not seen-set) (ne-u64 ft frame-settings) then
+              fail-conn base sid err-missing-settings
+            else if eq-u64 ft frame-settings then
               if seen-set then
-                fail-conn base sid h3-err-frame-unexpected
+                fail-conn base sid err-frame-unexpected
               else do
-                sr <- h3-settings-decode-raw cbuf pay-off plen
+                sr <- settings-decode-raw cbuf pay-off plen
                 if eq-u8 sr.h3sd-ok 0 then
                     fail-conn base sid sr.h3sd-error
                   else do
@@ -842,54 +863,54 @@ process-control-frames conn sid pos len best-status =
                     raw-store-u8 (addr-at base off-peer-h3-dg) ps.h3s-h3-datagram
                     raw-store-u8 (addr-at base off-peer-settings-seen) 1
                     cur-st <- raw-load-u8 (addr-at base off-state)
-                    if eq-u8 cur-st h3-state-init then raw-store-u8 (addr-at base off-state) h3-state-open else ()
-                    process-control-frames conn sid next-pos len h3-feed-settings-ready
-            else if either (eq-u64 ft h3-frame-data) (either (eq-u64 ft h3-frame-headers) (eq-u64 ft h3-frame-push-promise)) then
+                    if eq-u8 cur-st state-init then raw-store-u8 (addr-at base off-state) state-open else ()
+                    process-control-frames conn sid next-pos len feed-settings-ready
+            else if either (eq-u64 ft frame-data) (either (eq-u64 ft frame-headers) (eq-u64 ft frame-push-promise)) then
               -- RFC 9114 §7.2: DATA, HEADERS, PUSH_PROMISE forbidden on Control stream!
-              fail-conn base sid h3-err-frame-unexpected
-            else if eq-u64 ft h3-frame-goaway then do
-              gr <- h3-frame-decode-goaway-raw cbuf pay-off plen
+              fail-conn base sid err-frame-unexpected
+            else if eq-u64 ft frame-goaway then do
+              gr <- frame-decode-goaway-raw cbuf pay-off plen
               if eq-u8 gr.h3vf-ok 0 then
                   fail-conn base sid gr.h3vf-error
                 else do
                   role <- raw-load-u8 (addr-at base off-role)
                   -- Client receiving server GOAWAY: ID must be client-initiated bidi (id % 4 == 0)
-                  if both (eq-u8 role h3-role-client) (ne-u64 (bit-and-u64 gr.h3vf-val 3) 0) then
-                      fail-conn base sid h3-err-id-error
+                  if both (eq-u8 role role-client) (ne-u64 (bit-and-u64 gr.h3vf-val 3) 0) then
+                      fail-conn base sid err-id-error
                     else do
                       prev-seen <- ne-u8 (raw-load-u8 (addr-at base off-goaway-recv)) 0
                       prev-id <- raw-load-u64 (addr-at base off-pgoaway-id)
                       if both prev-seen (gt-u64 gr.h3vf-val prev-id) then
-                          fail-conn base sid h3-err-id-error
+                          fail-conn base sid err-id-error
                         else do
                           raw-store-u8 (addr-at base off-goaway-recv) 1
                           raw-store-u64 (addr-at base off-pgoaway-id) gr.h3vf-val
                           st <- raw-load-u8 (addr-at base off-state)
-                          if lt-u8 st h3-state-goaway then raw-store-u8 (addr-at base off-state) h3-state-goaway else ()
-                          process-control-frames conn sid next-pos len h3-feed-goaway
-            else if eq-u64 ft h3-frame-priority-update-req then do
+                          if lt-u8 st state-goaway then raw-store-u8 (addr-at base off-state) state-goaway else ()
+                          process-control-frames conn sid next-pos len feed-goaway
+            else if eq-u64 ft frame-priority-update-req then do
               role <- raw-load-u8 (addr-at base off-role)
-              if eq-u8 role h3-role-client then
-                  fail-conn base sid h3-err-frame-unexpected
+              if eq-u8 role role-client then
+                  fail-conn base sid err-frame-unexpected
                 else do
-                  pr <- h3-frame-decode-priority-update-raw cbuf pay-off plen
+                  pr <- frame-decode-priority-update-raw cbuf pay-off plen
                   if eq-u8 pr.h3pu-ok 0 then
                       fail-conn base sid pr.h3pu-error
                     else if ne-u64 (bit-and-u64 pr.h3pu-element-id 3) 0 then
-                      fail-conn base sid h3-err-id-error
+                      fail-conn base sid err-id-error
                     else do
-                      prio <- parse-priority-header-dma (wrapping-add-i64 cbuf (u32-to-i64 pr.h3pu-val-off)) pr.h3pu-val-len
+                      prio <- parse-header-dma (wrapping-add-i64 cbuf (u32-to-i64 pr.h3pu-val-off)) pr.h3pu-val-len
                       rslot <- find-req-slot-loop base 0 pr.h3pu-element-id
-                      (if ne-u32 rslot h3-slot-none then do
+                      (if ne-u32 rslot slot-none then do
                           let rb = req-base base rslot
-                          raw-store-u8 (addr-at rb r-off-urg) prio.prio-urgency
-                          raw-store-u8 (addr-at rb r-off-inc) prio.prio-incremental
+                          raw-store-u8 (addr-at rb r-off-urg) prio.urgency
+                          raw-store-u8 (addr-at rb r-off-inc) prio.incremental
                           prio-sched-reprioritize conn.h3c-sched rslot prio
                           ()
                         else ())
-                      process-control-frames conn sid next-pos len h3-feed-priority-update
-            else if either (eq-u64 ft h3-frame-cancel-push) (eq-u64 ft h3-frame-max-push-id) then do
-              vr <- h3-frame-decode-single-varint-raw cbuf pay-off plen
+                      process-control-frames conn sid next-pos len feed-priority-update
+            else if either (eq-u64 ft frame-cancel-push) (eq-u64 ft frame-max-push-id) then do
+              vr <- frame-decode-single-varint-raw cbuf pay-off plen
               if eq-u8 vr.h3vf-ok 0 then
                   fail-conn base sid vr.h3vf-error
                 else
@@ -901,20 +922,20 @@ process-control-frames conn sid pos len best-status =
 -- Process QPACK Decoder stream instructions loop.
 #[no-alloc]
 #[diverges]
-process-qpack-dec-loop: H3Conn -> U64 -> I64 -> U32 -> U32 -> [MVar] H3FeedResult
+process-qpack-dec-loop: Conn -> U64 -> I64 -> U32 -> U32 -> [MVar] FeedResult
 process-qpack-dec-loop conn sid buf pos len =
   let base = conn.h3c-base in
-  if ge-u32 pos len then h3-feed-result-ok sid pos
+  if ge-u32 pos len then feed-result-ok sid pos
   else do
-    inst <- qpack-decode-decoder-inst buf pos len
-    if ne-u8 inst.qdi-err qpack-ok then
-        fail-conn base sid h3-err-qpack-decoder-stream-error
+    inst <- decode-decoder-inst buf pos len
+    if ne-u8 inst.err ok then
+        fail-conn base sid err-qpack-decoder-stream-error
       else do
-        err <- qpack-apply-decoder-inst conn.h3c-qpack inst
-        if ne-u8 err qpack-ok then
-            fail-conn base sid h3-err-qpack-decoder-stream-error
+        err <- apply-decoder-inst conn.h3c-qpack inst
+        if ne-u8 err ok then
+            fail-conn base sid err-qpack-decoder-stream-error
           else
-            process-qpack-dec-loop conn sid buf inst.qdi-next len
+            process-qpack-dec-loop conn sid buf inst.next len
 
 -- | Feed bytes (and optional `is-fin != 0`) from a peer unidirectional stream `sid`
 -- into `conn` (`#[no-alloc]`). Enforces single Control/QPACK Encoder/QPACK Decoder
@@ -922,17 +943,17 @@ process-qpack-dec-loop conn sid buf pos len =
 -- forbidden HTTP/2 frame/setting rejection, GREASE skipping, `GOAWAY`, and `PRIORITY_UPDATE`.
 #[no-alloc]
 #[diverges]
-h3-conn-feed-uni: H3Conn -> U64 -> I64 -> U32 -> U8 -> [MVar] H3FeedResult
-h3-conn-feed-uni conn sid data-addr data-len is-fin =
+feed-uni: Conn -> U64 -> I64 -> U32 -> U8 -> [MVar] FeedResult
+feed-uni conn sid data-addr data-len is-fin =
   let base = conn.h3c-base in
-  if eq-u64 base 0 then H3FeedResult sid h3-err-internal-error h3-feed-error 0 0 0
-  else if eq-u8 (raw-load-u8 (addr-at base off-state)) h3-state-error then
-    H3FeedResult sid (raw-load-u64 (addr-at base off-last-err)) h3-feed-error 0 0 0
+  if eq-u64 base 0 then FeedResult sid frame/err-internal-error feed-error 0 0 0
+  else if eq-u8 (raw-load-u8 (addr-at base off-state)) state-error then
+    FeedResult sid (raw-load-u64 (addr-at base off-last-err)) feed-error 0 0 0
   else do
     existing <- find-uni-slot-loop base 0 sid
-    uslot <- if ne-u32 existing h3-slot-none then existing else alloc-uni-slot-loop base 0 sid
-    if eq-u32 uslot h3-slot-none then
-        fail-conn base sid h3-err-stream-creation-error
+    uslot <- if ne-u32 existing slot-none then existing else alloc-uni-slot-loop base 0 sid
+    if eq-u32 uslot slot-none then
+        fail-conn base sid err-stream-creation-error
       else do
         let ub = uni-base base uslot
         known <- ne-u8 (raw-load-u8 (addr-at ub u-off-known)) 0
@@ -940,12 +961,12 @@ h3-conn-feed-uni conn sid data-addr data-len is-fin =
             if eq-u32 data-len 0 then
               if ne-u8 is-fin 0 then do
                 raw-store-u8 (addr-at ub u-off-closed) 1
-                h3-feed-result-ok sid 0
-              else H3FeedResult sid h3-err-no-error h3-feed-need-more 0 0 0
+                feed-result-ok sid 0
+              else FeedResult sid frame/err-no-error feed-need-more 0 0 0
             else do
-              td <- h3-uni-read-type-raw data-addr 0 data-len
+              td <- uni-read-type-raw data-addr 0 data-len
               if eq-u8 td.ok 0 then
-                  H3FeedResult sid h3-err-no-error h3-feed-need-more 0 0 0
+                  FeedResult sid frame/err-no-error feed-need-more 0 0 0
                 else do
                   let stype = td.val
                   raw-store-u64 (addr-at ub u-off-type) stype
@@ -953,88 +974,88 @@ h3-conn-feed-uni conn sid data-addr data-len is-fin =
                   let
                     rest-addr = wrapping-add-i64 data-addr (u32-to-i64 td.consumed)
                     rest-len = wrapping-sub-u32 data-len td.consumed
-                  if eq-u64 stype h3-uni-control then do
+                  if eq-u64 stype uni-control then do
                       cnt <- raw-load-u8 (addr-at base off-peer-ctrl-cnt)
                       if ge-u8 cnt 1 then
-                          fail-conn base sid h3-err-stream-creation-error
+                          fail-conn base sid err-stream-creation-error
                         else do
                           raw-store-u8 (addr-at base off-peer-ctrl-cnt) 1
                           raw-store-u64 (addr-at base off-pctrl-sid) sid
                           raw-store-u8 (addr-at ub u-off-crit) 1
                           if ne-u8 is-fin 0 then do
                               raw-store-u8 (addr-at ub u-off-closed) 1
-                              fail-conn base sid h3-err-closed-critical-stream
+                              fail-conn base sid err-closed-critical-stream
                             else if gt-u32 rest-len 0 then
-                              h3-conn-feed-uni conn sid rest-addr rest-len 0
-                            else h3-feed-result-ok sid td.consumed
-                    else if eq-u64 stype h3-uni-qpack-encoder then do
+                              feed-uni conn sid rest-addr rest-len 0
+                            else feed-result-ok sid td.consumed
+                    else if eq-u64 stype uni-qpack-encoder then do
                       cnt <- raw-load-u8 (addr-at base off-peer-qenc-cnt)
                       if ge-u8 cnt 1 then
-                          fail-conn base sid h3-err-stream-creation-error
+                          fail-conn base sid err-stream-creation-error
                         else do
                           raw-store-u8 (addr-at base off-peer-qenc-cnt) 1
                           raw-store-u64 (addr-at base off-pqenc-sid) sid
                           raw-store-u8 (addr-at ub u-off-crit) 1
                           if ne-u8 is-fin 0 then do
                               raw-store-u8 (addr-at ub u-off-closed) 1
-                              fail-conn base sid h3-err-closed-critical-stream
+                              fail-conn base sid err-closed-critical-stream
                             else if gt-u32 rest-len 0 then
-                              h3-conn-feed-uni conn sid rest-addr rest-len 0
-                            else h3-feed-result-ok sid td.consumed
-                    else if eq-u64 stype h3-uni-qpack-decoder then do
+                              feed-uni conn sid rest-addr rest-len 0
+                            else feed-result-ok sid td.consumed
+                    else if eq-u64 stype uni-qpack-decoder then do
                       cnt <- raw-load-u8 (addr-at base off-peer-qdec-cnt)
                       if ge-u8 cnt 1 then
-                          fail-conn base sid h3-err-stream-creation-error
+                          fail-conn base sid err-stream-creation-error
                         else do
                           raw-store-u8 (addr-at base off-peer-qdec-cnt) 1
                           raw-store-u64 (addr-at base off-pqdec-sid) sid
                           raw-store-u8 (addr-at ub u-off-crit) 1
                           if ne-u8 is-fin 0 then do
                               raw-store-u8 (addr-at ub u-off-closed) 1
-                              fail-conn base sid h3-err-closed-critical-stream
+                              fail-conn base sid err-closed-critical-stream
                             else if gt-u32 rest-len 0 then
-                              h3-conn-feed-uni conn sid rest-addr rest-len 0
-                            else h3-feed-result-ok sid td.consumed
-                    else if eq-u64 stype h3-uni-push then
-                      if eq-u8 (raw-load-u8 (addr-at base off-role)) h3-role-server then
-                        fail-conn base sid h3-err-stream-creation-error
+                              feed-uni conn sid rest-addr rest-len 0
+                            else feed-result-ok sid td.consumed
+                    else if eq-u64 stype uni-push then
+                      if eq-u8 (raw-load-u8 (addr-at base off-role)) role-server then
+                        fail-conn base sid err-stream-creation-error
                       else do
                         if ne-u8 is-fin 0 then raw-store-u8 (addr-at ub u-off-closed) 1 else ()
-                        h3-feed-result-ok sid data-len
+                        feed-result-ok sid data-len
                     else do
                       -- Unknown / GREASE unidirectional stream type: ignore safely
                       if ne-u8 is-fin 0 then raw-store-u8 (addr-at ub u-off-closed) 1 else ()
-                      h3-feed-result-ok sid data-len
+                      feed-result-ok sid data-len
           else do
             -- Stream type already known! Check critical-stream closure FIRST.
             is-crit <- ne-u8 (raw-load-u8 (addr-at ub u-off-crit)) 0
             if both is-crit (ne-u8 is-fin 0) then do
                 raw-store-u8 (addr-at ub u-off-closed) 1
-                fail-conn base sid h3-err-closed-critical-stream
+                fail-conn base sid err-closed-critical-stream
               else do
                 stype <- raw-load-u64 (addr-at ub u-off-type)
-                if eq-u64 stype h3-uni-control then do
+                if eq-u64 stype uni-control then do
                     cur <- raw-load-u32 (addr-at base off-ctrl-rx-len)
                     if gt-u32 data-len (saturating-sub-u32 4096 cur) then
-                        fail-conn base sid h3-err-excessive-load
+                        fail-conn base sid err-excessive-load
                       else do
                         let cbuf = addr-at base off-ctrl-rx
                         if gt-u32 data-len 0 then dma-copy (wrapping-add-i64 cbuf (u32-to-i64 cur)) data-addr data-len else ()
                         let tot = wrapping-add-u32 cur data-len
-                        process-control-frames conn sid 0 tot h3-feed-ok
-                  else if eq-u64 stype h3-uni-qpack-encoder then
-                    if eq-u32 data-len 0 then h3-feed-result-ok sid 0
+                        process-control-frames conn sid 0 tot feed-ok
+                  else if eq-u64 stype uni-qpack-encoder then
+                    if eq-u32 data-len 0 then feed-result-ok sid 0
                     else do
-                      r <- qpack-process-encoder-stream conn.h3c-qpack data-addr 0 data-len
-                      if ne-u8 r.qe-err qpack-ok then
-                          fail-conn base sid h3-err-qpack-encoder-stream-error
-                        else h3-feed-result-ok sid data-len
-                  else if eq-u64 stype h3-uni-qpack-decoder then
-                    if eq-u32 data-len 0 then h3-feed-result-ok sid 0
+                      r <- process-encoder-stream conn.h3c-qpack data-addr 0 data-len
+                      if ne-u8 r.qe-err ok then
+                          fail-conn base sid err-qpack-encoder-stream-error
+                        else feed-result-ok sid data-len
+                  else if eq-u64 stype uni-qpack-decoder then
+                    if eq-u32 data-len 0 then feed-result-ok sid 0
                     else process-qpack-dec-loop conn sid data-addr 0 data-len
                   else do
                     if ne-u8 is-fin 0 then raw-store-u8 (addr-at ub u-off-closed) 1 else ()
-                    h3-feed-result-ok sid data-len
+                    feed-result-ok sid data-len
 
 -- =========================================================================
 -- 6. Request Bidirectional Stream Frame Decoder & QPACK Integration (#[no-alloc])
@@ -1059,7 +1080,7 @@ parse-status-ascii addr len =
 -- Inspect decoded headers on request slot `rslot` for `Priority` (RFC 9218) and `:status`.
 #[no-alloc]
 #[diverges]
-scan-decoded-headers: H3Conn -> U32 -> U32 -> U32 -> [MVar] Unit
+scan-decoded-headers: Conn -> U32 -> U32 -> U32 -> [MVar] Unit
 scan-decoded-headers conn rslot i count =
   if ge-u32 i count then ()
   else do
@@ -1067,15 +1088,15 @@ scan-decoded-headers conn rslot i count =
       base = conn.h3c-base
       pairs = addr-at base off-dec-hdrs
       text = addr-at base off-dec-text
-    hp <- qpack-pair-load pairs i
+    hp <- pair-load pairs i
     let rb = req-base base rslot
-    (if eq-u8 hp.hp-known hdr-priority then do
-        prio <- parse-priority-header-dma (wrapping-add-i64 text (u32-to-i64 hp.hp-val-off)) hp.hp-val-len
-        raw-store-u8 (addr-at rb r-off-urg) prio.prio-urgency
-        raw-store-u8 (addr-at rb r-off-inc) prio.prio-incremental
+    (if eq-u8 hp.known hdr-priority then do
+        prio <- parse-header-dma (wrapping-add-i64 text (u32-to-i64 hp.val-off)) hp.val-len
+        raw-store-u8 (addr-at rb r-off-urg) prio.urgency
+        raw-store-u8 (addr-at rb r-off-inc) prio.incremental
         ()
-      else if eq-u8 hp.hp-known hdr-status then do
-        code <- parse-status-ascii (wrapping-add-i64 text (u32-to-i64 hp.hp-val-off)) hp.hp-val-len
+      else if eq-u8 hp.known hdr-status then do
+        code <- parse-status-ascii (wrapping-add-i64 text (u32-to-i64 hp.val-off)) hp.val-len
         store-u16-raw (addr-at rb r-off-rx-status) code
       else ())
     scan-decoded-headers conn rslot (wrapping-add-u32 i 1) count
@@ -1085,33 +1106,33 @@ scan-decoded-headers conn rslot i count =
 #[no-alloc]
 is-ctrl-only-frame: U64 -> Bool
 is-ctrl-only-frame ft =
-  if eq-u64 ft h3-frame-settings then b-true
-  else if eq-u64 ft h3-frame-goaway then b-true
-  else if eq-u64 ft h3-frame-cancel-push then b-true
-  else if eq-u64 ft h3-frame-max-push-id then b-true
-  else if eq-u64 ft h3-frame-priority-update-req then b-true
-  else eq-u64 ft h3-frame-priority-update-push
+  if eq-u64 ft frame-settings then b-true
+  else if eq-u64 ft frame-goaway then b-true
+  else if eq-u64 ft frame-cancel-push then b-true
+  else if eq-u64 ft frame-max-push-id then b-true
+  else if eq-u64 ft frame-priority-update-req then b-true
+  else eq-u64 ft frame-priority-update-push
 
 -- Process buffered HTTP/3 frames on request stream `rslot`.
 #[no-alloc]
 #[diverges]
-process-req-frames: H3Conn -> U32 -> U64 -> U32 -> U32 -> U32 -> U32 -> [MVar] H3FeedResult
+process-req-frames: Conn -> U32 -> U64 -> U32 -> U32 -> U32 -> U32 -> [MVar] FeedResult
 process-req-frames conn rslot sid pos len best-status best-aux =
   let base = conn.h3c-base in
   let rbuf = req-rx-addr base rslot in
   let rb = req-base base rslot in
   if ge-u32 pos len then do
     raw-store-u32 (addr-at rb r-off-rx-len) 0
-    H3FeedResult sid h3-err-no-error best-status pos best-aux 0
+    FeedResult sid frame/err-no-error best-status pos best-aux 0
   else do
-    hdr <- h3-frame-decode-header-raw rbuf pos len
-    if eq-u8 hdr.h3f-status h3-fdec-error then
+    hdr <- frame-decode-header-raw rbuf pos len
+    if eq-u8 hdr.h3f-status fdec-error then
         fail-conn base sid hdr.h3f-error
-      else if eq-u8 hdr.h3f-status h3-fdec-need-more then do
+      else if eq-u8 hdr.h3f-status fdec-need-more then do
         let rem = wrapping-sub-u32 len pos
         if gt-u32 pos 0 then shift-left-bytes rbuf 0 pos rem else ()
         raw-store-u32 (addr-at rb r-off-rx-len) rem
-        H3FeedResult sid h3-err-no-error (if eq-u32 best-status h3-feed-ok then h3-feed-need-more else best-status) pos best-aux 0
+        FeedResult sid frame/err-no-error (if eq-u32 best-status feed-ok then feed-need-more else best-status) pos best-aux 0
       else
         let pay-off = wrapping-add-u32 pos hdr.h3f-hdr-len in
         let avail = saturating-sub-u32 len pay-off in
@@ -1119,33 +1140,33 @@ process-req-frames conn rslot sid pos len best-status best-aux =
           let rem = wrapping-sub-u32 len pos
           if gt-u32 pos 0 then shift-left-bytes rbuf 0 pos rem else ()
           raw-store-u32 (addr-at rb r-off-rx-len) rem
-          H3FeedResult sid h3-err-no-error (if eq-u32 best-status h3-feed-ok then h3-feed-need-more else best-status) pos best-aux 0
+          FeedResult sid frame/err-no-error (if eq-u32 best-status feed-ok then feed-need-more else best-status) pos best-aux 0
         else
           let plen = wrapping-u64-to-u32 hdr.h3f-payload-len in
           let next-pos = wrapping-add-u32 pay-off plen in
           let ft = hdr.h3f-type in
           if is-ctrl-only-frame ft then
-            fail-conn base sid h3-err-frame-unexpected
-          else if eq-u64 ft h3-frame-headers then do
+            fail-conn base sid err-frame-unexpected
+          else if eq-u64 ft frame-headers then do
             let pay-addr = wrapping-add-i64 rbuf (u32-to-i64 pay-off)
             qcap <- raw-load-u64 (addr-at base off-lqpack-cap)
             dec <- (if eq-u64 qcap 0 then
-                qpack-decode-section-zero-hol pay-addr plen (addr-at base off-dec-text) 8192 (addr-at base off-dec-hdrs) 128
+                decode-section-zero-hol pay-addr plen (addr-at base off-dec-text) 8192 (addr-at base off-dec-hdrs) 128
               else
-                qpack-decode-section conn.h3c-qpack pay-addr plen (addr-at base off-dec-text) 8192 (addr-at base off-dec-hdrs) 128)
-            if ne-u8 dec.qd-err qpack-ok then
-                fail-conn base sid h3-err-qpack-decompression-failed
+                decode-section conn.h3c-qpack pay-addr plen (addr-at base off-dec-text) 8192 (addr-at base off-dec-hdrs) 128)
+            if ne-u8 dec.qd-err ok then
+                fail-conn base sid err-qpack-decompression-failed
               else do
                 raw-store-u32 (addr-at base off-dec-hcnt) dec.qd-header-count
                 raw-store-u32 (addr-at base off-dec-tlen) dec.qd-text-written
                 raw-store-u64 (addr-at base off-last-req-sid) sid
                 raw-store-u8 (addr-at rb r-off-hdrs-seen) 1
-                raw-store-u8 (addr-at rb r-off-state) h3-req-headers-rcvd
+                raw-store-u8 (addr-at rb r-off-state) req-headers-rcvd
                 scan-decoded-headers conn rslot 0 dec.qd-header-count
-                process-req-frames conn rslot sid next-pos len h3-feed-headers-ready dec.qd-header-count
-          else if eq-u64 ft h3-frame-data then
+                process-req-frames conn rslot sid next-pos len feed-headers-ready dec.qd-header-count
+          else if eq-u64 ft frame-data then
             if eq-u8 (raw-load-u8 (addr-at rb r-off-hdrs-seen)) 0 then
-              fail-conn base sid h3-err-frame-unexpected
+              fail-conn base sid err-frame-unexpected
             else do
               let
                 pay-addr = wrapping-add-i64 rbuf (u32-to-i64 pay-off)
@@ -1155,10 +1176,10 @@ process-req-frames conn rslot sid pos len best-status best-aux =
               raw-store-u64 (addr-at base off-last-req-sid) sid
               prev-tot <- raw-load-u32 (addr-at rb r-off-data-tot)
               raw-store-u32 (addr-at rb r-off-data-tot) (wrapping-add-u32 prev-tot plen)
-              raw-store-u8 (addr-at rb r-off-state) h3-req-body-rcvd
+              raw-store-u8 (addr-at rb r-off-state) req-body-rcvd
               let
-                next-st = if eq-u32 best-status h3-feed-headers-ready then h3-feed-headers-ready else h3-feed-data-ready
-                next-aux = if eq-u32 best-status h3-feed-headers-ready then best-aux else plen
+                next-st = if eq-u32 best-status feed-headers-ready then feed-headers-ready else feed-data-ready
+                next-aux = if eq-u32 best-status feed-headers-ready then best-aux else plen
               process-req-frames conn rslot sid next-pos len next-st next-aux
           else
             -- Unknown / GREASE frame type on request stream: skip payload cleanly!
@@ -1168,40 +1189,40 @@ process-req-frames conn rslot sid pos len best-status best-aux =
 -- `sid` into `conn` (`#[no-alloc]`). Enforces `GOAWAY` stream rejection,
 -- forbidden control-frame rejection on request streams, QPACK decoding, and `DATA` spans.
 #[no-alloc]
-h3-conn-feed-request: H3Conn -> U64 -> I64 -> U32 -> U8 -> [MVar] H3FeedResult
-h3-conn-feed-request conn sid data-addr data-len is-fin =
+feed-request: Conn -> U64 -> I64 -> U32 -> U8 -> [MVar] FeedResult
+feed-request conn sid data-addr data-len is-fin =
   let base = conn.h3c-base in
-  if eq-u64 base 0 then H3FeedResult sid h3-err-internal-error h3-feed-error 0 0 0
-  else if eq-u8 (raw-load-u8 (addr-at base off-state)) h3-state-error then
-    H3FeedResult sid (raw-load-u64 (addr-at base off-last-err)) h3-feed-error 0 0 0
+  if eq-u64 base 0 then FeedResult sid frame/err-internal-error feed-error 0 0 0
+  else if eq-u8 (raw-load-u8 (addr-at base off-state)) state-error then
+    FeedResult sid (raw-load-u64 (addr-at base off-last-err)) feed-error 0 0 0
   else if ne-u64 (bit-and-u64 sid 2) 0 then
-    fail-conn base sid h3-err-stream-creation-error
+    fail-conn base sid err-stream-creation-error
   else do
     existing <- find-req-slot-loop base 0 sid
     role <- raw-load-u8 (addr-at base off-role)
-    rejected-by-goaway <- both (eq-u32 existing h3-slot-none) (both (eq-u8 role h3-role-server) (both (ne-u8 (raw-load-u8 (addr-at base off-goaway-sent)) 0) (ge-u64 sid (raw-load-u64 (addr-at base off-lgoaway-id)))))
+    rejected-by-goaway <- both (eq-u32 existing slot-none) (both (eq-u8 role role-server) (both (ne-u8 (raw-load-u8 (addr-at base off-goaway-sent)) 0) (ge-u64 sid (raw-load-u64 (addr-at base off-lgoaway-id)))))
     if rejected-by-goaway then
-        H3FeedResult sid h3-err-request-rejected h3-feed-error 0 0 0
+        FeedResult sid err-request-rejected feed-error 0 0 0
       else do
-        rslot <- if ne-u32 existing h3-slot-none then existing else alloc-req-slot-loop base 0 sid h3-slot-none
-        if eq-u32 rslot h3-slot-none then
-            fail-conn base sid h3-err-excessive-load
+        rslot <- if ne-u32 existing slot-none then existing else alloc-req-slot-loop base 0 sid slot-none
+        if eq-u32 rslot slot-none then
+            fail-conn base sid err-excessive-load
           else do
-            (if both (eq-u32 existing h3-slot-none) (eq-u8 role h3-role-server) then do
+            (if both (eq-u32 existing slot-none) (eq-u8 role role-server) then do
                 prev <- raw-load-u64 (addr-at base off-max-preq-sid)
-                if either (eq-u64 prev h3-sid-unset) (gt-u64 sid prev) then
+                if either (eq-u64 prev sid-unset) (gt-u64 sid prev) then
                     raw-store-u64 (addr-at base off-max-preq-sid) sid
                   else ()
               else ())
             let rb = req-base base rslot
             cur <- raw-load-u32 (addr-at rb r-off-rx-len)
             if gt-u32 data-len (saturating-sub-u32 req-rx-cap cur) then
-                fail-conn base sid h3-err-excessive-load
+                fail-conn base sid err-excessive-load
               else do
                 let rbuf = req-rx-addr base rslot
                 if gt-u32 data-len 0 then dma-copy (wrapping-add-i64 rbuf (u32-to-i64 cur)) data-addr data-len else ()
                 let tot = wrapping-add-u32 cur data-len
-                res <- process-req-frames conn rslot sid 0 tot h3-feed-ok 0
+                res <- process-req-frames conn rslot sid 0 tot feed-ok 0
                 if ne-u8 is-fin 0 then raw-store-u8 (addr-at rb r-off-fin-rcvd) 1 else ()
                 res
 
@@ -1244,47 +1265,47 @@ qpack-method-static-idx m =
 -- QPACK zero-HOL (`0x00 0x00` prefix) into `out-addr[off..cap)`.
 -- Returns total frame bytes written, or `0` on error.
 #[no-alloc]
-h3-encode-headers-frame-zero-hol: I64 -> U32 -> I64 -> U8 -> I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] U32
-h3-encode-headers-frame-zero-hol pairs-addr hcount src-base huff-mode out-addr off cap scratch scratch-cap = do
-  enc <- qpack-encode-section-zero-hol pairs-addr hcount src-base huff-mode scratch scratch-cap
-  if ne-u8 enc.qe-err qpack-ok then 0
-    else h3-frame-encode-raw out-addr off cap h3-frame-headers scratch enc.qe-written
+encode-headers-frame-zero-hol: I64 -> U32 -> I64 -> U8 -> I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] U32
+encode-headers-frame-zero-hol pairs-addr hcount src-base huff-mode out-addr off cap scratch scratch-cap = do
+  enc <- encode-section-zero-hol pairs-addr hcount src-base huff-mode scratch scratch-cap
+  if ne-u8 enc.qe-err ok then 0
+    else frame-encode-raw out-addr off cap frame-headers scratch enc.qe-written
 
 -- | Encode a complete zero-HOL HTTP/3 request (`HEADERS` + optional `DATA`)
 -- with `:method`, `:scheme https`, `:path`, `:authority` directly into
 -- `out-addr[off..cap)` using `scratch[0..scratch-cap)`. Returns bytes written.
 #[no-alloc]
-h3-encode-request-raw: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] U32
-h3-encode-request-raw out-addr off cap method-code path-addr path-len auth-addr auth-len body-addr body-len scratch scratch-cap =
+encode-request-raw: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] U32
+encode-request-raw out-addr off cap method-code path-addr path-len auth-addr auth-len body-addr body-len scratch scratch-cap =
   if lt-u32 scratch-cap 32 then 0
   else do
     -- Field Section Prefix: 0x00 0x00 (zero-HOL)
     raw-store-u8 scratch 0
     raw-store-u8 (wrapping-add-i64 scratch 1) 0
-    r1 <- qpack-encode-indexed-static scratch 2 scratch-cap (qpack-method-static-idx method-code)
-    if ne-u8 r1.qe-err qpack-ok then 0
+    r1 <- encode-indexed-static scratch 2 scratch-cap (qpack-method-static-idx method-code)
+    if ne-u8 r1.qe-err ok then 0
       else do
         -- :scheme https (static index 23)
-        r2 <- qpack-encode-indexed-static scratch r1.qe-written scratch-cap 23
-        if ne-u8 r2.qe-err qpack-ok then 0
+        r2 <- encode-indexed-static scratch r1.qe-written scratch-cap 23
+        if ne-u8 r2.qe-err ok then 0
           else do
             -- :path (static index 1 if "/" else literal name ref 1)
             is-root <- both (eq-u32 path-len 1) (eq-u8 (raw-load-u8 path-addr) 47)
-            r3 <- (if is-root then qpack-encode-indexed-static scratch r2.qe-written scratch-cap 1
-              else qpack-encode-literal-name-ref-static scratch r2.qe-written scratch-cap 0 1 qpack-huff-never path-addr path-len)
-            if ne-u8 r3.qe-err qpack-ok then 0
+            r3 <- (if is-root then encode-indexed-static scratch r2.qe-written scratch-cap 1
+              else encode-literal-name-ref-static scratch r2.qe-written scratch-cap 0 1 huff-never path-addr path-len)
+            if ne-u8 r3.qe-err ok then 0
               else do
                 -- :authority (static index 0)
                 r4 <- (if gt-u32 auth-len 0 then
-                    qpack-encode-literal-name-ref-static scratch r3.qe-written scratch-cap 0 0 qpack-huff-never auth-addr auth-len
+                    encode-literal-name-ref-static scratch r3.qe-written scratch-cap 0 0 huff-never auth-addr auth-len
                   else r3)
-                if ne-u8 r4.qe-err qpack-ok then 0
+                if ne-u8 r4.qe-err ok then 0
                   else do
-                    hw <- h3-frame-encode-raw out-addr off cap h3-frame-headers scratch r4.qe-written
+                    hw <- frame-encode-raw out-addr off cap frame-headers scratch r4.qe-written
                     if eq-u32 hw 0 then 0
                       else if eq-u32 body-len 0 then hw
                       else do
-                        dw <- h3-frame-encode-raw out-addr (wrapping-add-u32 off hw) cap h3-frame-data body-addr body-len
+                        dw <- frame-encode-raw out-addr (wrapping-add-u32 off hw) cap frame-data body-addr body-len
                         if eq-u32 dw 0 then 0
                           else wrapping-add-u32 hw dw
 
@@ -1298,7 +1319,7 @@ encode-resp-headers-raw out-addr off cap status-code scratch scratch-cap =
     raw-store-u8 (wrapping-add-i64 scratch 1) 0
     let sidx = qpack-status-static-idx status-code
     r1 <- (if ne-u8 sidx 255 then
-        qpack-encode-indexed-static scratch 2 scratch-cap sidx
+        encode-indexed-static scratch 2 scratch-cap sidx
       else do
         -- Format 3-digit ASCII status into scratch+12..14, then encode literal ref static 24
         let
@@ -1309,20 +1330,20 @@ encode-resp-headers-raw out-addr off cap status-code scratch scratch-cap =
         raw-store-u8 sa d0
         raw-store-u8 (wrapping-add-i64 sa 1) d1
         raw-store-u8 (wrapping-add-i64 sa 2) d2
-        qpack-encode-literal-name-ref-static scratch 2 12 0 24 qpack-huff-never sa 3)
-    if ne-u8 r1.qe-err qpack-ok then 0
-      else h3-frame-encode-raw out-addr off cap h3-frame-headers scratch r1.qe-written
+        encode-literal-name-ref-static scratch 2 12 0 24 huff-never sa 3)
+    if ne-u8 r1.qe-err ok then 0
+      else frame-encode-raw out-addr off cap frame-headers scratch r1.qe-written
 
 -- | Encode a complete zero-HOL HTTP/3 response (`HEADERS` + optional `DATA`)
 -- directly into `out-addr[off..cap)` using `scratch[0..scratch-cap)`.
 #[no-alloc]
-h3-encode-response-raw: I64 -> U32 -> U32 -> U16 -> I64 -> U32 -> I64 -> U32 -> [MVar] U32
-h3-encode-response-raw out-addr off cap status-code body-addr body-len scratch scratch-cap = do
+encode-response-raw: I64 -> U32 -> U32 -> U16 -> I64 -> U32 -> I64 -> U32 -> [MVar] U32
+encode-response-raw out-addr off cap status-code body-addr body-len scratch scratch-cap = do
   hw <- encode-resp-headers-raw out-addr off cap status-code scratch scratch-cap
   if eq-u32 hw 0 then 0
     else if eq-u32 body-len 0 then hw
     else do
-      dw <- h3-frame-encode-raw out-addr (wrapping-add-u32 off hw) cap h3-frame-data body-addr body-len
+      dw <- frame-encode-raw out-addr (wrapping-add-u32 off hw) cap frame-data body-addr body-len
       if eq-u32 dw 0 then 0
         else wrapping-add-u32 hw dw
 
@@ -1333,11 +1354,11 @@ h3-encode-response-raw out-addr off cap status-code body-addr body-len scratch s
 -- | Queue a response `(status-code, body-addr, body-len)` on stream `sid`
 -- and enqueue it into `PriorityScheduler` at the stream's RFC 9218 priority.
 #[no-alloc]
-h3-conn-queue-response: H3Conn -> U64 -> U16 -> I64 -> U32 -> [MVar] Bool
-h3-conn-queue-response conn sid status-code body-addr body-len = do
+queue-response: Conn -> U64 -> U16 -> I64 -> U32 -> [MVar] Bool
+queue-response conn sid status-code body-addr body-len = do
   let base = conn.h3c-base
   rslot <- find-req-slot-loop base 0 sid
-  if eq-u32 rslot h3-slot-none then b-false
+  if eq-u32 rslot slot-none then b-false
     else do
       let rb = req-base base rslot
       store-u16-raw (addr-at rb r-off-resp-status) status-code
@@ -1345,7 +1366,7 @@ h3-conn-queue-response conn sid status-code body-addr body-len = do
       raw-store-i64 (addr-at rb r-off-resp-body-addr) body-addr
       raw-store-u32 (addr-at rb r-off-resp-body-len) body-len
       raw-store-u32 (addr-at rb r-off-resp-body-sent) 0
-      raw-store-u8 (addr-at rb r-off-state) h3-req-resp-queued
+      raw-store-u8 (addr-at rb r-off-state) req-resp-queued
       prio <- StreamPriority (raw-load-u8 (addr-at rb r-off-urg)) (raw-load-u8 (addr-at rb r-off-inc)) 0
       prio-sched-enqueue conn.h3c-sched rslot prio
       b-true
@@ -1353,12 +1374,12 @@ h3-conn-queue-response conn sid status-code body-addr body-len = do
 -- | Flush one priority-scheduled quantum (`<= max-data-bytes` of body) directly
 -- into `out-addr[off..cap)` (`#[no-alloc]`). Removes and closes stream when complete.
 #[no-alloc]
-h3-conn-flush-priority-dma: H3Conn -> U32 -> I64 -> U32 -> U32 -> [MVar] H3FlushResult
-h3-conn-flush-priority-dma conn quantum out-addr off cap = do
+flush-priority-dma: Conn -> U32 -> I64 -> U32 -> U32 -> [MVar] FlushResult
+flush-priority-dma conn quantum out-addr off cap = do
   let base = conn.h3c-base
   rslot <- prio-sched-next conn.h3c-sched
   if eq-u32 rslot prio-slot-none then
-      H3FlushResult h3-sid-unset 0 0 0 0 0 0
+      FlushResult sid-unset 0 0 0 0 0 0
     else do
       let rb = req-base base rslot
       sid <- raw-load-u64 (addr-at rb r-off-sid)
@@ -1376,13 +1397,13 @@ h3-conn-flush-priority-dma conn quantum out-addr off cap = do
         take = min-u32 rem quantum
       dw <- (if gt-u32 take 0 then do
           baddr <- wrapping-add-i64 (raw-load-i64 (addr-at rb r-off-resp-body-addr)) (u32-to-i64 bsent)
-          h3-frame-encode-raw out-addr (wrapping-add-u32 off hw) cap h3-frame-data baddr take
+          frame-encode-raw out-addr (wrapping-add-u32 off hw) cap frame-data baddr take
         else 0)
       let new-sent = if gt-u32 dw 0 then wrapping-add-u32 bsent take else bsent
       raw-store-u32 (addr-at rb r-off-resp-body-sent) new-sent
       let is-done = ge-u32 new-sent blen
       if is-done then close-req-slot conn rslot else ()
-      H3FlushResult sid (wrapping-add-u32 hw dw) (if gt-u32 dw 0 then take else 0) (if is-done then 1 else 0) 1 0 0
+      FlushResult sid (wrapping-add-u32 hw dw) (if gt-u32 dw 0 then take else 0) (if is-done then 1 else 0) 1 0 0
 
 -- =========================================================================
 -- 9. QUIC-Layered HTTP/3 Transport Operations (#[no-alloc])
@@ -1392,22 +1413,22 @@ h3-conn-flush-priority-dma conn quantum out-addr off cap = do
 -- (`0x03`) unidirectional streams on `qconn` and write the initial `SETTINGS`
 -- frame on the Control stream (idempotent, `#[no-alloc]`).
 #[no-alloc]
-h3-conn-init-quic-streams: H3Conn -> QuicConn -> [MVar] Bool
-h3-conn-init-quic-streams conn qconn =
+init-quic-streams: Conn -> conn/Conn -> [MVar] Bool
+init-quic-streams conn qconn =
   let base = conn.h3c-base in
-  if either (eq-u64 base 0) (b-not (quic-conn-is-valid qconn)) then b-false
+  if either (eq-u64 base 0) (b-not (is-valid qconn)) then b-false
   else if ne-u8 (raw-load-u8 (addr-at base off-local-uni-init)) 0 then b-true
   else do
-    stbl <- quic-conn-streams qconn
-    cslot <- quic-conn-open-stream qconn 1
-    eslot <- quic-conn-open-stream qconn 1
-    dslot <- quic-conn-open-stream qconn 1
-    if either (eq-u32 cslot stream-slot-none) (either (eq-u32 eslot stream-slot-none) (eq-u32 dslot stream-slot-none)) then
+    stbl <- streams qconn
+    cslot <- open-stream qconn 1
+    eslot <- open-stream qconn 1
+    dslot <- open-stream qconn 1
+    if either (eq-u32 cslot stream/slot-none) (either (eq-u32 eslot stream/slot-none) (eq-u32 dslot stream/slot-none)) then
         b-false
       else do
-        csid <- (quic-stream-id-at stbl cslot).stream-id-raw
-        esid <- (quic-stream-id-at stbl eslot).stream-id-raw
-        dsid <- (quic-stream-id-at stbl dslot).stream-id-raw
+        csid <- (stream-id-at stbl cslot).stream-id-raw
+        esid <- (stream-id-at stbl eslot).stream-id-raw
+        dsid <- (stream-id-at stbl dslot).stream-id-raw
         raw-store-u64 (addr-at base off-lctrl-sid) csid
         raw-store-u64 (addr-at base off-lqenc-sid) esid
         raw-store-u64 (addr-at base off-lqdec-sid) dsid
@@ -1415,38 +1436,38 @@ h3-conn-init-quic-streams conn qconn =
         raw-store-u32 (addr-at base off-lqenc-qslot) eslot
         raw-store-u32 (addr-at base off-lqdec-qslot) dslot
         let tx = addr-at base off-tx-scratch
-        cw <- h3-conn-write-initial-control-stream conn tx 0 256
-        quic-conn-stream-write qconn cslot tx cw 0
-        ew <- h3-uni-write-type-raw tx 0 16 h3-uni-qpack-encoder
-        quic-conn-stream-write qconn eslot tx ew 0
-        dw <- h3-uni-write-type-raw tx 0 16 h3-uni-qpack-decoder
-        quic-conn-stream-write qconn dslot tx dw 0
+        cw <- write-initial-control-stream conn tx 0 256
+        stream-write qconn cslot tx cw 0
+        ew <- uni-write-type-raw tx 0 16 uni-qpack-encoder
+        stream-write qconn eslot tx ew 0
+        dw <- uni-write-type-raw tx 0 16 uni-qpack-decoder
+        stream-write qconn dslot tx dw 0
         raw-store-u8 (addr-at base off-local-uni-init) 1
         cur-st <- raw-load-u8 (addr-at base off-state)
-        if eq-u8 cur-st h3-state-init then raw-store-u8 (addr-at base off-state) h3-state-open else ()
+        if eq-u8 cur-st state-init then raw-store-u8 (addr-at base off-state) state-open else ()
         b-true
 
 -- | Open a new client request bidi stream on `qconn` and write `HEADERS` (+ optional `DATA`)
 -- with FIN (`#[no-alloc]`). Returns the QUIC stream ID, or `h3-sid-unset` on failure.
 #[no-alloc]
-h3-conn-send-request-quic: H3Conn -> QuicConn -> U8 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] U64
-h3-conn-send-request-quic conn qconn method-code path-addr path-len auth-addr auth-len body-addr body-len =
+send-request-quic: Conn -> conn/Conn -> U8 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] U64
+send-request-quic conn qconn method-code path-addr path-len auth-addr auth-len body-addr body-len =
   let base = conn.h3c-base in
-  if either (eq-u64 base 0) (ne-u8 (raw-load-u8 (addr-at base off-role)) h3-role-client) then h3-sid-unset
-  else if ne-u8 (raw-load-u8 (addr-at base off-goaway-recv)) 0 then h3-sid-unset
+  if either (eq-u64 base 0) (ne-u8 (raw-load-u8 (addr-at base off-role)) role-client) then sid-unset
+  else if ne-u8 (raw-load-u8 (addr-at base off-goaway-recv)) 0 then sid-unset
   else do
-    qslot <- quic-conn-open-stream qconn 0
-    if eq-u32 qslot stream-slot-none then h3-sid-unset
+    qslot <- open-stream qconn 0
+    if eq-u32 qslot stream/slot-none then sid-unset
       else do
-        stbl <- quic-conn-streams qconn
-        sid <- (quic-stream-id-at stbl qslot).stream-id-raw
+        stbl <- streams qconn
+        sid <- (stream-id-at stbl qslot).stream-id-raw
         let tx = addr-at base off-tx-scratch
         let qpack-tmp = wrapping-add-i64 tx 4096
-        n <- h3-encode-request-raw tx 0 4096 method-code path-addr path-len auth-addr auth-len body-addr body-len qpack-tmp 2048
-        if eq-u32 n 0 then h3-sid-unset
+        n <- encode-request-raw tx 0 4096 method-code path-addr path-len auth-addr auth-len body-addr body-len qpack-tmp 2048
+        if eq-u32 n 0 then sid-unset
           else do
-            wr <- quic-conn-stream-write qconn qslot tx n 1
-            if ne-u32 wr n then h3-sid-unset
+            wr <- stream-write qconn qslot tx n 1
+            if ne-u32 wr n then sid-unset
               else do
                 alloc-req-slot-loop base 0 sid qslot
                 sid
@@ -1454,40 +1475,40 @@ h3-conn-send-request-quic conn qconn method-code path-addr path-len auth-addr au
 -- | Write an HTTP/3 response (`HEADERS` + optional `DATA`) with FIN on bidi stream `sid`
 -- over `qconn` (`#[no-alloc]`).
 #[no-alloc]
-h3-conn-send-response-quic: H3Conn -> QuicConn -> U64 -> U16 -> I64 -> U32 -> [MVar] Bool
-h3-conn-send-response-quic conn qconn sid status-code body-addr body-len = do
+send-response-quic: Conn -> conn/Conn -> U64 -> U16 -> I64 -> U32 -> [MVar] Bool
+send-response-quic conn qconn sid status-code body-addr body-len = do
   let base = conn.h3c-base
-  qslot <- quic-conn-stream-find qconn (StreamId sid)
-  if eq-u32 qslot stream-slot-none then b-false
+  qslot <- stream-find qconn (StreamId sid)
+  if eq-u32 qslot stream/slot-none then b-false
     else do
       let
         tx = addr-at base off-tx-scratch
         qpack-tmp = wrapping-add-i64 tx 4096
-      n <- h3-encode-response-raw tx 0 4096 status-code body-addr body-len qpack-tmp 2048
+      n <- encode-response-raw tx 0 4096 status-code body-addr body-len qpack-tmp 2048
       if eq-u32 n 0 then b-false
         else do
-          wr <- quic-conn-stream-write qconn qslot tx n 1
+          wr <- stream-write qconn qslot tx n 1
           if ne-u32 wr n then b-false
             else do
               rslot <- find-req-slot-loop base 0 sid
-              if ne-u32 rslot h3-slot-none then close-req-slot conn rslot else ()
+              if ne-u32 rslot slot-none then close-req-slot conn rslot else ()
               b-true
 
 -- | Flush one priority-scheduled response quantum onto `qconn` (`#[no-alloc]`).
 -- Returns the `stream-id` serviced, or `h3-sid-unset` when no queued responses remain.
 #[no-alloc]
-h3-conn-flush-priority-quic: H3Conn -> QuicConn -> U32 -> [MVar] U64
-h3-conn-flush-priority-quic conn qconn quantum = do
+flush-priority-quic: Conn -> conn/Conn -> U32 -> [MVar] U64
+flush-priority-quic conn qconn quantum = do
   let
     base = conn.h3c-base
     tx = addr-at base off-tx-scratch
     out = wrapping-add-i64 tx 128
-  fl <- h3-conn-flush-priority-dma conn quantum out 0 4096
-  if eq-u8 fl.h3fl-ok 0 then h3-sid-unset
+  fl <- flush-priority-dma conn quantum out 0 4096
+  if eq-u8 fl.h3fl-ok 0 then sid-unset
     else do
-      qslot <- quic-conn-stream-find qconn (StreamId fl.h3fl-stream-id)
-      (if ne-u32 qslot stream-slot-none then do
-          quic-conn-stream-write qconn qslot out fl.h3fl-written fl.h3fl-done
+      qslot <- stream-find qconn (StreamId fl.h3fl-stream-id)
+      (if ne-u32 qslot stream/slot-none then do
+          stream-write qconn qslot out fl.h3fl-written fl.h3fl-done
           ()
         else ())
       fl.h3fl-stream-id
@@ -1495,49 +1516,49 @@ h3-conn-flush-priority-quic conn qconn quantum = do
 -- | Transmit a `GOAWAY(id)` frame on the local Control stream (without FIN)
 -- and transition the connection into graceful drain (`h3-state-goaway`, `#[no-alloc]`).
 #[no-alloc]
-h3-conn-send-goaway-quic: H3Conn -> QuicConn -> U64 -> [MVar] Bool
-h3-conn-send-goaway-quic conn qconn goaway-id = do
+send-goaway-quic: Conn -> conn/Conn -> U64 -> [MVar] Bool
+send-goaway-quic conn qconn goaway-id = do
   let base = conn.h3c-base
   cslot <- raw-load-u32 (addr-at base off-lctrl-qslot)
-  if eq-u32 cslot h3-slot-none then b-false
+  if eq-u32 cslot slot-none then b-false
     else do
       let tx = addr-at base off-tx-scratch
-      n <- h3-frame-encode-goaway-raw tx 0 64 goaway-id
+      n <- frame-encode-goaway-raw tx 0 64 goaway-id
       if eq-u32 n 0 then b-false
         else do
-          wr <- quic-conn-stream-write qconn cslot tx n 0
+          wr <- stream-write qconn cslot tx n 0
           if ne-u32 wr n then b-false
             else do
               raw-store-u8 (addr-at base off-goaway-sent) 1
               raw-store-u64 (addr-at base off-lgoaway-id) goaway-id
               st <- raw-load-u8 (addr-at base off-state)
-              if lt-u8 st h3-state-goaway then raw-store-u8 (addr-at base off-state) h3-state-goaway else ()
+              if lt-u8 st state-goaway then raw-store-u8 (addr-at base off-state) state-goaway else ()
               b-true
 
 -- | Transmit an RFC 9218 `PRIORITY_UPDATE` frame on the local Control stream (`#[no-alloc]`).
 #[no-alloc]
-h3-conn-send-priority-update-quic: H3Conn -> QuicConn -> U64 -> I64 -> U32 -> [MVar] Bool
-h3-conn-send-priority-update-quic conn qconn element-id val-addr val-len = do
+send-priority-update-quic: Conn -> conn/Conn -> U64 -> I64 -> U32 -> [MVar] Bool
+send-priority-update-quic conn qconn element-id val-addr val-len = do
   let base = conn.h3c-base
   cslot <- raw-load-u32 (addr-at base off-lctrl-qslot)
-  if eq-u32 cslot h3-slot-none then b-false
+  if eq-u32 cslot slot-none then b-false
     else do
       let tx = addr-at base off-tx-scratch
-      n <- h3-frame-encode-priority-update-raw tx 0 256 element-id val-addr val-len
+      n <- frame-encode-priority-update-raw tx 0 256 element-id val-addr val-len
       if eq-u32 n 0 then b-false
-        else eq-u32 (quic-conn-stream-write qconn cslot tx n 0) n
+        else eq-u32 (stream-write qconn cslot tx n 0) n
 
 -- | Send an RFC 9297 HTTP/3 Datagram associated with client bidi `stream-id`
 -- over `qconn`'s RFC 9221 `DATAGRAM` channel (`#[no-alloc]`).
 #[no-alloc]
-h3-conn-send-datagram: H3Conn -> QuicConn -> U64 -> I64 -> U32 -> [MVar] Bool
-h3-conn-send-datagram conn qconn stream-id pay-addr pay-len = do
+send-datagram: Conn -> conn/Conn -> U64 -> I64 -> U32 -> [MVar] Bool
+send-datagram conn qconn stream-id pay-addr pay-len = do
   let
     base = conn.h3c-base
     tx = addr-at base off-tx-scratch
-  n <- h3-dgram-encode-raw tx 0 1200 stream-id pay-addr pay-len
+  n <- dgram-encode-raw tx 0 1200 stream-id pay-addr pay-len
   if eq-u32 n 0 then b-false
-    else if quic-conn-send-datagram qconn tx n then do
+    else if conn/send-datagram qconn tx n then do
       cnt <- raw-load-u64 (addr-at base off-dg-tx-cnt)
       raw-store-u64 (addr-at base off-dg-tx-cnt) (wrapping-add-u64 cnt 1)
       b-true
@@ -1547,116 +1568,116 @@ h3-conn-send-datagram conn qconn stream-id pay-addr pay-len = do
 -- quarter-stream-id varint prefix and copying payload into `out-addr[0..out-cap)`
 -- (`#[no-alloc]`).
 #[no-alloc]
-h3-conn-recv-datagram: H3Conn -> QuicConn -> I64 -> U32 -> [MVar] H3DgramDecoded
-h3-conn-recv-datagram conn qconn out-addr out-cap = do
+recv-datagram: Conn -> conn/Conn -> I64 -> U32 -> [MVar] DgramDecoded
+recv-datagram conn qconn out-addr out-cap = do
   let
     base = conn.h3c-base
     rx = addr-at base off-rx-scratch
-  raw-len <- quic-conn-recv-datagram qconn rx 1200
+  raw-len <- conn/recv-datagram qconn rx 1200
   if eq-u32 raw-len 0 then
-      H3DgramDecoded 0 0 h3-err-no-error 0 0 0 0 0 0
+      DgramDecoded 0 0 frame/err-no-error 0 0 0 0 0 0
     else do
-      d <- h3-dgram-decode-raw rx 0 raw-len
+      d <- dgram-decode-raw rx 0 raw-len
       if eq-u8 d.h3dg-ok 0 then d
         else do
           let take = min-u32 d.h3dg-payload-len out-cap
           if gt-u32 take 0 then dma-copy out-addr (wrapping-add-i64 rx (u32-to-i64 d.h3dg-payload-off)) take else ()
           cnt <- raw-load-u64 (addr-at base off-dg-rx-cnt)
           raw-store-u64 (addr-at base off-dg-rx-cnt) (wrapping-add-u64 cnt 1)
-          H3DgramDecoded d.h3dg-stream-id d.h3dg-quarter-id h3-err-no-error 0 take 1 0 0 0
+          DgramDecoded d.h3dg-stream-id d.h3dg-quarter-id frame/err-no-error 0 take 1 0 0 0
 
 -- Scan QUIC stream slots `0..15` and feed any newly readable bytes / FINs into `H3Conn`.
 #[no-alloc]
 #[diverges]
-poll-quic-slots-loop: H3Conn -> QuicConn -> QuicStreamTable -> U32 -> H3FeedResult -> [MVar] H3FeedResult
+poll-quic-slots-loop: Conn -> conn/Conn -> Table -> U32 -> FeedResult -> [MVar] FeedResult
 poll-quic-slots-loop conn qconn stbl slot best =
   if ge-u32 slot 16 then best
-  else if eq-u32 best.h3fr-status h3-feed-error then best
+  else if eq-u32 best.h3fr-status feed-error then best
   else do
     let base = conn.h3c-base
-    sid-rec <- quic-stream-id-at stbl slot
-    if ne-u32 (quic-stream-find-slot stbl sid-rec) slot then
+    sid-rec <- stream-id-at stbl slot
+    if ne-u32 (stream-find-slot stbl sid-rec) slot then
         poll-quic-slots-loop conn qconn stbl (wrapping-add-u32 slot 1) best
       else do
         let
           sid = sid-rec.stream-id-raw
           is-uni = stream-id-is-uni sid-rec
         role <- raw-load-u8 (addr-at base off-role)
-        let is-remote-uni = if eq-u8 role h3-role-server then stream-id-is-client sid-rec else stream-id-is-server sid-rec
-        readable <- quic-stream-readable-bytes stbl slot
-        fin-already <- quic-stream-recv-fin-reached stbl slot
+        let is-remote-uni = if eq-u8 role role-server then stream-id-is-client sid-rec else stream-id-is-server sid-rec
+        readable <- stream/stream-readable-bytes stbl slot
+        fin-already <- stream-recv-fin-reached stbl slot
         if is-uni then
             if b-not is-remote-uni then
               poll-quic-slots-loop conn qconn stbl (wrapping-add-u32 slot 1) best
             else do
               uslot <- find-uni-slot-loop base 0 sid
-              already-closed <- if ne-u32 uslot h3-slot-none then ne-u8 (raw-load-u8 (addr-at (uni-base base uslot) u-off-closed)) 0 else b-false
+              already-closed <- if ne-u32 uslot slot-none then ne-u8 (raw-load-u8 (addr-at (uni-base base uslot) u-off-closed)) 0 else b-false
               if either (gt-u64 readable 0) (both fin-already (b-not already-closed)) then do
                   let rx = addr-at base off-rx-scratch
-                  got <- if gt-u64 readable 0 then quic-conn-stream-read qconn slot rx 2048 else 0
-                  fin-now <- if quic-stream-recv-fin-reached stbl slot then (1: U8) else 0
-                  res <- h3-conn-feed-uni conn sid rx got fin-now
-                  let next-best = if ne-u32 res.h3fr-status h3-feed-ok then res else best
+                  got <- if gt-u64 readable 0 then stream-read qconn slot rx 2048 else 0
+                  fin-now <- if stream-recv-fin-reached stbl slot then (1: U8) else 0
+                  res <- feed-uni conn sid rx got fin-now
+                  let next-best = if ne-u32 res.h3fr-status feed-ok then res else best
                   poll-quic-slots-loop conn qconn stbl (wrapping-add-u32 slot 1) next-best
                 else poll-quic-slots-loop conn qconn stbl (wrapping-add-u32 slot 1) best
           else do
             -- Bidirectional request stream
             rslot <- find-req-slot-loop base 0 sid
-            already-fin <- if ne-u32 rslot h3-slot-none then ne-u8 (raw-load-u8 (addr-at (req-base base rslot) r-off-fin-rcvd)) 0 else b-false
+            already-fin <- if ne-u32 rslot slot-none then ne-u8 (raw-load-u8 (addr-at (req-base base rslot) r-off-fin-rcvd)) 0 else b-false
             if either (gt-u64 readable 0) (both fin-already (b-not already-fin)) then do
                 let rx = addr-at base off-rx-scratch
-                got <- if gt-u64 readable 0 then quic-conn-stream-read qconn slot rx 2048 else 0
-                fin-now <- if quic-stream-recv-fin-reached stbl slot then (1: U8) else 0
-                res <- h3-conn-feed-request conn sid rx got fin-now
-                let next-best = if either (eq-u32 res.h3fr-status h3-feed-error) (either (eq-u32 res.h3fr-status h3-feed-headers-ready) (eq-u32 res.h3fr-status h3-feed-data-ready)) then res else best
+                got <- if gt-u64 readable 0 then stream-read qconn slot rx 2048 else 0
+                fin-now <- if stream-recv-fin-reached stbl slot then (1: U8) else 0
+                res <- feed-request conn sid rx got fin-now
+                let next-best = if either (eq-u32 res.h3fr-status feed-error) (either (eq-u32 res.h3fr-status feed-headers-ready) (eq-u32 res.h3fr-status feed-data-ready)) then res else best
                 poll-quic-slots-loop conn qconn stbl (wrapping-add-u32 slot 1) next-best
               else poll-quic-slots-loop conn qconn stbl (wrapping-add-u32 slot 1) best
 
 -- | Poll all active QUIC streams on `qconn` and feed any incoming HTTP/3
 -- unidirectional/bidirectional frames into `conn` (`#[no-alloc]`).
 #[no-alloc]
-h3-conn-poll-quic: H3Conn -> QuicConn -> [MVar] H3FeedResult
-h3-conn-poll-quic conn qconn =
+poll-quic: Conn -> conn/Conn -> [MVar] FeedResult
+poll-quic conn qconn =
   let base = conn.h3c-base in
-  if either (eq-u64 base 0) (b-not (quic-conn-is-valid qconn)) then
-    H3FeedResult 0 h3-err-internal-error h3-feed-error 0 0 0
+  if either (eq-u64 base 0) (b-not (is-valid qconn)) then
+    FeedResult 0 frame/err-internal-error feed-error 0 0 0
   else do
-    if quic-conn-is-established qconn then h3-conn-init-quic-streams conn qconn else b-false
-    poll-quic-slots-loop conn qconn (quic-conn-streams qconn) 0 (h3-feed-result-ok 0 0)
+    if is-established qconn then init-quic-streams conn qconn else b-false
+    poll-quic-slots-loop conn qconn (streams qconn) 0 (feed-result-ok 0 0)
 
 -- =========================================================================
 -- 10. End-to-End Client/Server H3-over-QUIC Packet Driver (`h3-conn-drive-quic`)
 -- =========================================================================
 
 #[diverges]
-pump-quic-one-dir: QuicConn -> QuicConn -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U32
+pump-quic-one-dir: conn/Conn -> conn/Conn -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U32
 pump-quic-one-dir src dst src-addr pkt-buf now-ns lim =
   if eq-u32 lim 0 then 0
   else do
-    if quic-conn-needs-crypto-step src then do { quic-conn-step-crypto src now-ns; () } else ()
-    p <- quic-conn-poll-tx src pkt-buf 2048 now-ns
+    if needs-crypto-step src then do { step-crypto src now-ns; () } else ()
+    p <- poll-tx src pkt-buf 2048 now-ns
     if eq-u8 p.tx-ok 0 then 0
       else do
         let t-rx = wrapping-add-u64 now-ns 500000
-        quic-conn-on-datagram dst pkt-buf p.tx-len src-addr t-rx
-        if quic-conn-needs-crypto-step dst then do { quic-conn-step-crypto dst t-rx; () } else ()
+        on-datagram dst pkt-buf p.tx-len src-addr t-rx
+        if needs-crypto-step dst then do { step-crypto dst t-rx; () } else ()
         wrapping-add-u32 1 (pump-quic-one-dir src dst src-addr pkt-buf (wrapping-add-u64 now-ns 100000) (wrapping-sub-u32 lim 1))
 
 -- | Drive real encrypted QUIC UDP packet exchange + HTTP/3 stream polling
 -- between client (`cli-h3`, `cli-q`) and server (`srv-h3`, `srv-q`) for up
 -- to `rounds` bidirectional flights. Returns updated monotonic timestamp `now-ns`.
 #[diverges]
-h3-conn-drive-quic: H3Conn -> QuicConn -> H3Conn -> QuicConn -> U64 -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U64
-h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf now-ns rounds =
+drive-quic: Conn -> conn/Conn -> Conn -> conn/Conn -> U64 -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U64
+drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf now-ns rounds =
   if eq-u32 rounds 0 then now-ns
   else do
-    if quic-conn-is-established cli-q then h3-conn-init-quic-streams cli-h3 cli-q else False
-    if quic-conn-is-established srv-q then h3-conn-init-quic-streams srv-h3 srv-q else False
+    if is-established cli-q then init-quic-streams cli-h3 cli-q else False
+    if is-established srv-q then init-quic-streams srv-h3 srv-q else False
     n1 <- pump-quic-one-dir cli-q srv-q cli-addr pkt-buf now-ns 8
-    if quic-conn-is-established srv-q then do { h3-conn-poll-quic srv-h3 srv-q; () } else ()
+    if is-established srv-q then do { poll-quic srv-h3 srv-q; () } else ()
     let t1 = wrapping-add-u64 now-ns 3000000
     n2 <- pump-quic-one-dir srv-q cli-q srv-addr pkt-buf t1 8
-    if quic-conn-is-established cli-q then do { h3-conn-poll-quic cli-h3 cli-q; () } else ()
+    if is-established cli-q then do { poll-quic cli-h3 cli-q; () } else ()
     let t2 = wrapping-add-u64 t1 3000000
-    if eq-u32 n1 0 && eq-u32 n2 0 && quic-conn-is-established cli-q && quic-conn-is-established srv-q then t2
-      else h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t2 (wrapping-sub-u32 rounds 1)
+    if eq-u32 n1 0 && eq-u32 n2 0 && is-established cli-q && is-established srv-q then t2
+      else drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t2 (wrapping-sub-u32 rounds 1)

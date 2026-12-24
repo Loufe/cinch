@@ -16,11 +16,11 @@ import data/core
 import data/machine
 import prim/atomic
 
-export quic-varint-max
-export VarintDecoded (..), varint-decoded-err, varint-decoded-ok
-export quic-varint-len
-export quic-varint-encode-raw, quic-varint-decode-raw
-export quic-varint-encode2b, quic-varint-encode4b, quic-varint-encode8b
+export varint-max
+export Decoded (..), decoded-err, decoded-ok
+export varint-len
+export varint-encode-raw, varint-decode-raw
+export varint-encode2b, varint-encode4b, varint-encode8b
 
 -- =========================================================================
 -- 1. Constants & Unboxed Result Type
@@ -29,12 +29,12 @@ export quic-varint-encode2b, quic-varint-encode4b, quic-varint-encode8b
 -- | Maximum representable QUIC variable-length integer (`2^62 - 1`).
 #[inline(always)]
 #[no-alloc]
-quic-varint-max: U64
-quic-varint-max = 4611686018427387903
+varint-max: U64
+varint-max = 4611686018427387903
 
 -- | 16-byte `#[repr(C, value)]` POD decode result (zero heap allocation).
 #[repr(C, value)]
-data VarintDecoded = {
+data Decoded = {
   val: U64,
   consumed: U32,
   ok: U8,
@@ -44,22 +44,22 @@ data VarintDecoded = {
 }
 -- | Native compile-time ABI verification of the 16-byte `#[repr(C, value)]` decode result.
 proof quic-varint-decoded-abi:
-  Eq (SizeOf VarintDecoded) 16
-  && Eq (AlignOf VarintDecoded) 8
-  && Eq (OffsetOf VarintDecoded val) 0
-  && Eq (OffsetOf VarintDecoded consumed) 8
-  && Eq (OffsetOf VarintDecoded ok) 12
+  Eq (SizeOf Decoded) 16
+  && Eq (AlignOf Decoded) 8
+  && Eq (OffsetOf Decoded val) 0
+  && Eq (OffsetOf Decoded consumed) 8
+  && Eq (OffsetOf Decoded ok) 12
 quic-varint-decoded-abi = by decide
 
 #[inline(always)]
 #[no-alloc]
-varint-decoded-err: Unit -> VarintDecoded
-varint-decoded-err _ = VarintDecoded 0 0 0 0 0
+decoded-err: Unit -> Decoded
+decoded-err _ = Decoded 0 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-varint-decoded-ok: VarintDecoded -> Bool
-varint-decoded-ok d = ne-u8 d.ok 0
+decoded-ok: Decoded -> Bool
+decoded-ok d = ne-u8 d.ok 0
 
 -- =========================================================================
 -- 2. Encoded Length & Encoders (`#[no-alloc]`)
@@ -69,12 +69,12 @@ varint-decoded-ok d = ne-u8 d.ok 0
 -- or `0` if `v > 0x3FFFFFFFFFFFFFFF`.
 #[inline(always)]
 #[no-alloc]
-quic-varint-len: U64 -> U32
-quic-varint-len v =
+varint-len: U64 -> U32
+varint-len v =
   if lt-u64 v 64 then 1
   else if lt-u64 v 16384 then 2
   else if lt-u64 v 1073741824 then 4
-  else if le-u64 v quic-varint-max then 8
+  else if le-u64 v varint-max then 8
   else 0
 
 -- | Internal pure `#[no-alloc]` boolean combinators for LRAT-verified functional laws.
@@ -96,19 +96,19 @@ varint-bool-not a = if a then eq-u32 0 1 else eq-u32 0 0
 -- | Universally proved over all 2^64 U64 inputs via LRAT KernelCert directly
 -- against `quic-varint-len`: every output is strictly in {0, 1, 2, 4, 8}.
 #[rewrite]
-proof quic-varint-len-valid-width: (v: U64) -> varint-bool-or (eq-u32 (quic-varint-len v) 0) (varint-bool-or (eq-u32 (quic-varint-len v) 1) (varint-bool-or (eq-u32 (quic-varint-len v) 2) (varint-bool-or (eq-u32 (quic-varint-len v) 4) (eq-u32 (quic-varint-len v) 8)))) == True
+proof quic-varint-len-valid-width: (v: U64) -> varint-bool-or (eq-u32 (varint-len v) 0) (varint-bool-or (eq-u32 (varint-len v) 1) (varint-bool-or (eq-u32 (varint-len v) 2) (varint-bool-or (eq-u32 (varint-len v) 4) (eq-u32 (varint-len v) 8)))) == True
 quic-varint-len-valid-width v = by bv_decide
 
 -- | Universally proved via LRAT KernelCert: every RFC 9000 §16 representable
 -- value (`v <= quic-varint-max`) yields a non-zero encoded byte length.
 #[rewrite]
-proof quic-varint-len-representable-nonzero: (v: U64) -> varint-bool-and (le-u64 v quic-varint-max) (eq-u32 (quic-varint-len v) 0) == False
+proof quic-varint-len-representable-nonzero: (v: U64) -> varint-bool-and (le-u64 v varint-max) (eq-u32 (varint-len v) 0) == False
 quic-varint-len-representable-nonzero v = by bv_decide
 
 -- | Universally proved via LRAT KernelCert: every overflowing value
 -- (`v > quic-varint-max`) is strictly rejected with length `0`.
 #[rewrite]
-proof quic-varint-len-overflow-zero: (v: U64) -> varint-bool-and (gt-u64 v quic-varint-max) (varint-bool-not (eq-u32 (quic-varint-len v) 0)) == False
+proof quic-varint-len-overflow-zero: (v: U64) -> varint-bool-and (gt-u64 v varint-max) (varint-bool-not (eq-u32 (varint-len v) 0)) == False
 quic-varint-len-overflow-zero v = by bv_decide
 
 -- =========================================================================
@@ -170,7 +170,7 @@ quic-varint-pack8b v = swap-bytes-u64 (bit-or-u64 0xc000000000000000 v)
 #[inline(always)]
 #[no-alloc]
 quic-varint-unpack8b: U64 -> U64
-quic-varint-unpack8b wire = bit-and-u64 (swap-bytes-u64 wire) quic-varint-max
+quic-varint-unpack8b wire = bit-and-u64 (swap-bytes-u64 wire) varint-max
 
 -- Universally proved via `by bv_decide` (LRAT KernelCert) directly against the live
 -- RFC 9000 §16 1-byte, 2-byte, 4-byte, and 8-byte wire pack/unpack functions:
@@ -194,7 +194,7 @@ proof quic-varint-roundtrip4b:
 quic-varint-roundtrip4b v h = by bv_decide
 
 proof quic-varint-roundtrip8b:
-  (v: U64) -> (h: Eq (le-u64 v quic-varint-max) True) ->
+  (v: U64) -> (h: Eq (le-u64 v varint-max) True) ->
   Eq (quic-varint-unpack8b (quic-varint-pack8b v)) v
   && Eq (quic-varint-prefix-width (wrapping-u64-to-u8 (quic-varint-pack8b v))) 8
 quic-varint-roundtrip8b v h = by bv_decide
@@ -204,8 +204,8 @@ quic-varint-roundtrip8b v h = by bv_decide
 -- overflow or insufficient capacity (`cap - off < 2`).
 #[inline(always)]
 #[no-alloc]
-quic-varint-encode2b: I64 -> U32 -> U32 -> U64 -> [MVar] U32
-quic-varint-encode2b buf-addr off cap v =
+varint-encode2b: I64 -> U32 -> U32 -> U64 -> [MVar] U32
+varint-encode2b buf-addr off cap v =
   if ge-u64 v 16384 then 0
   else if gt-u32 off cap then 0
   else if lt-u32 (wrapping-sub-u32 cap off) 2 then 0
@@ -220,8 +220,8 @@ quic-varint-encode2b buf-addr off cap v =
 -- overflow or insufficient capacity (`cap - off < 4`).
 #[inline(always)]
 #[no-alloc]
-quic-varint-encode4b: I64 -> U32 -> U32 -> U64 -> [MVar] U32
-quic-varint-encode4b buf-addr off cap v =
+varint-encode4b: I64 -> U32 -> U32 -> U64 -> [MVar] U32
+varint-encode4b buf-addr off cap v =
   if ge-u64 v 1073741824 then 0
   else if gt-u32 off cap then 0
   else if lt-u32 (wrapping-sub-u32 cap off) 4 then 0
@@ -235,9 +235,9 @@ quic-varint-encode4b buf-addr off cap v =
 -- overflow or insufficient capacity (`cap - off < 8`).
 #[inline(always)]
 #[no-alloc]
-quic-varint-encode8b: I64 -> U32 -> U32 -> U64 -> [MVar] U32
-quic-varint-encode8b buf-addr off cap v =
-  if gt-u64 v quic-varint-max then 0
+varint-encode8b: I64 -> U32 -> U32 -> U64 -> [MVar] U32
+varint-encode8b buf-addr off cap v =
+  if gt-u64 v varint-max then 0
   else if gt-u32 off cap then 0
   else if lt-u32 (wrapping-sub-u32 cap off) 8 then 0
   else do
@@ -249,8 +249,8 @@ quic-varint-encode8b buf-addr off cap v =
 -- buffer capacity `cap`. Returns bytes written (`1`, `2`, `4`, or `8`), or
 -- `0` on overflow (`v > 2^62 - 1`) or insufficient buffer space.
 #[no-alloc]
-quic-varint-encode-raw: I64 -> U32 -> U32 -> U64 -> [MVar] U32
-quic-varint-encode-raw buf-addr off cap v =
+varint-encode-raw: I64 -> U32 -> U32 -> U64 -> [MVar] U32
+varint-encode-raw buf-addr off cap v =
   if gt-u32 off cap then 0
   else
     let rem = wrapping-sub-u32 cap off in
@@ -271,7 +271,7 @@ quic-varint-encode-raw buf-addr off cap v =
       else do
         _ <- raw-store-u32 p (quic-varint-pack4b v)
         4
-    else if le-u64 v quic-varint-max then
+    else if le-u64 v varint-max then
       if lt-u32 rem 8 then 0
       else do
         _ <- raw-store-u64 p (quic-varint-pack8b v)
@@ -287,27 +287,27 @@ quic-varint-encode-raw buf-addr off cap v =
 -- (e.g. `0x4025` -> `37`). Returns `VarintDecoded` with `ok == 0` on
 -- truncation or out-of-bounds offset.
 #[no-alloc]
-quic-varint-decode-raw: I64 -> U32 -> U32 -> [MVar] VarintDecoded
-quic-varint-decode-raw buf-addr off len =
-  if ge-u32 off len then varint-decoded-err ()
+varint-decode-raw: I64 -> U32 -> U32 -> [MVar] Decoded
+varint-decode-raw buf-addr off len =
+  if ge-u32 off len then decoded-err ()
   else do
     let rem = wrapping-sub-u32 len off
     let p = wrapping-add-i64 buf-addr (u32-to-i64 off)
     first <- raw-load-u8 p
     let width = quic-varint-prefix-width first
     case eq-u32 width 1 of
-      True -> VarintDecoded (quic-varint-unpack1b first) 1 1 0 0
+      True -> Decoded (quic-varint-unpack1b first) 1 1 0 0
       False ->
         if eq-u32 width 2 then
-          if lt-u32 rem 2 then varint-decoded-err ()
+          if lt-u32 rem 2 then decoded-err ()
           else do
             b1 <- raw-load-u8 (wrapping-add-i64 p 1)
-            VarintDecoded (quic-varint-unpack2b first b1) 2 1 0 0
+            Decoded (quic-varint-unpack2b first b1) 2 1 0 0
         else if eq-u32 width 4 then
-          if lt-u32 rem 4 then varint-decoded-err ()
+          if lt-u32 rem 4 then decoded-err ()
           else
-            VarintDecoded (quic-varint-unpack4b (raw-load-u32 p)) 4 1 0 0
+            Decoded (quic-varint-unpack4b (raw-load-u32 p)) 4 1 0 0
         else
-          if lt-u32 rem 8 then varint-decoded-err ()
+          if lt-u32 rem 8 then decoded-err ()
           else
-            VarintDecoded (quic-varint-unpack8b (raw-load-u64 p)) 8 1 0 0
+            Decoded (quic-varint-unpack8b (raw-load-u64 p)) 8 1 0 0

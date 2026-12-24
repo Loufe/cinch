@@ -9,14 +9,15 @@
 -- implements `pgvector`'s native binary wire protocol (`dim: U16, unused: U16 = 0, [F32; dim]`)
 -- plus typed 3-valued-`Nullity` SQL distance operators and functions.
 
+import data/array as array
 import algebra/arithmetic ((+))
 import category/functor ((<$>))
-import data/array
+import data/array (length)
 import data/bool
-import data/bytes-builder (BytesBuilder, bb-push-u16-be, bb-push-u32-be)
+import data/bytes-builder (BytesBuilder, push-u16-be, push-u32-be)
 import data/list (List, Nil, (:), reverse)
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/option hiding (or-else)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (
@@ -25,7 +26,7 @@ import data/sql/dialect (
 )
 import effect/sql/backend (
   WireFormat, BinaryFormat, WireCell,
-  DecodeError, MalformedPayload, SqlCodec
+  DecodeError, MalformedPayload, Codec
 )
 import postgres/types (Postgres, view-u16-be, view-u32-be)
 import relation/eq (Eq, (==), (/=))
@@ -46,11 +47,11 @@ make-vector cs = Vector { coords = cs }
 
 -- | Construct a `Vector` from a `List F32`.
 vector-from-list: List F32 -> Vector
-vector-from-list xs = Vector { coords = array-from-list xs }
+vector-from-list xs = Vector { coords = array/from-list xs }
 
 -- | O(1) dimensionality of `v` (`pgvector` supports up to `16000` dimensions).
 vector-dim: Vector -> U16
-vector-dim v = wrapping-i64-to-u16 (case checked-nat-to-i64 (array-length v.coords) of { Some i -> i; None -> 0 })
+vector-dim v = wrapping-i64-to-u16 (case checked-to-i64 (length v.coords) of { Some i -> i; None -> 0 })
 
 -- | Pointwise IEEE-754 bit equality via `Functor Array` + `Eq (Array U32)`.
 instance Eq Vector
@@ -60,7 +61,7 @@ instance Eq Vector
 -- | Read `rem` IEEE-754 big-endian `F32` elements from `cell` starting at byte `off`.
 read-vec-f32s: WireCell -> I64 -> U16 -> U64 -> List F32 -> Result DecodeError (Array F32)
 read-vec-f32s cell off rem col rev-acc =
-  if rem == 0 then Ok (array-from-list (reverse rev-acc))
+  if rem == 0 then Ok (array/from-list (reverse rev-acc))
   else
     case view-u32-be cell.view off of
       None -> Err (MalformedPayload col "truncated pgvector float32 coordinate")
@@ -68,14 +69,14 @@ read-vec-f32s cell off rem col rev-acc =
         read-vec-f32s cell (wrapping-add-i64 off 4) (wrapping-sub-u16 rem 1) col (f32-from-bits bits : rev-acc)
 
 -- | Native binary `SqlCodec Postgres Vector` (`vector_send` / `vector_recv`: `u16 dim, u16 unused=0, [f32_be; dim]`).
-instance SqlCodec Postgres Vector
+instance Codec Postgres Vector
   codec-type-ident _ _ = ExtensionType "vector" "vector"
   codec-wire-format _ _ = BinaryFormat
   codec-encode _ v bb =
     let
-      bb1 = bb-push-u16-be bb (vector-dim v)
-      bb2 = bb-push-u16-be bb1 0
-    in array-foldl (\acc x -> bb-push-u32-be acc (f32-bits x)) bb2 v.coords
+      bb1 = push-u16-be bb (vector-dim v)
+      bb2 = push-u16-be bb1 0
+    in array/foldl (\acc x -> push-u32-be acc (f32-bits x)) bb2 v.coords
   codec-decode _ col cell =
     if cell.view.len < 4 then Err (MalformedPayload col "pgvector binary header < 4 bytes")
     else

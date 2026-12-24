@@ -95,7 +95,7 @@ fn checked_machine_comparisons_export_but_machine_arithmetic_stays_opaque() {
     // addition is checked independently by the consumer and execution below.
     assert!(a.exports.values.iter().find(|v| v.name == "mathematical-machine-predicate").unwrap().resolved.is_some());
     assert!(a.exports.values.iter().find(|v| v.name == "mathematical-character-predicate").unwrap().resolved.is_some());
-    for (module, name) in [("data/nat", "nat-to-i64"), ("data/nat", "nat-from-i64"), ("data/int", "int-to-i64")] {
+    for (module, name) in [("data/nat", "to-i64"), ("data/nat", "from-i64"), ("data/int", "to-i64")] {
         let iface = read(module);
         let value = iface.exports.values.iter().find(|v| v.name == name).unwrap().resolved.as_ref().expect(name);
         assert!(value.scheme.contains(" => ") && value.scheme.contains("cinch-result ==") && value.scheme.contains("I64"), "{module}.{name}: {}", value.scheme);
@@ -149,7 +149,7 @@ fn compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers() {
         ("primitive named refinement result", "safe: (0 <= mask) => (value: I64) -> (mask: I64) -> { out: I64 | 0 <= out && out <= mask }\n  safe value mask = masked-value value mask", 0),
         ("primitive input refinement required", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_14"), 4),
         ("mathematical machine predicate is portable", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_6"), 0),
-        ("bounded mathematical increment narrows exactly", "safe: (n < 9223372036854775807) => (n: Nat) -> { out: I64 | out == n + 1 }\n  safe n = narrow (nat-add n 1)", 0),
+        ("bounded mathematical increment narrows exactly", "safe: (n < 9223372036854775807) => (n: Nat) -> { out: I64 | out == n + 1 }\n  safe n = narrow (nat/add n 1)", 0),
         ("wrapping increment has no exact mathematical result", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_7"), 4),
         ("wrapping boundary cannot acquire an impossible exact result", "bad: { out: I64 | out == 9223372036854775808 }\n  bad = wrapping-increment 9223372036854775807", 4),
     ] {

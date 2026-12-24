@@ -17,6 +17,12 @@
 -- argument words. --rc-debug emits the program's count operations as calls
 -- to the runtime's checked out-of-line entries.
 
+import data/path as path
+import effect/fs as fs
+import text/args as args
+import effect/process as process
+import data/core as core
+import data/bool as bool
 import algebra/semigroup
 import cinch/document (Json, JObj, JStr, parse-json)
 import cinch/epoch (compiler-epoch)
@@ -44,14 +50,16 @@ import cinch/cxx/cli (run-cxx-cli-with-runner)
 import cinch/doc/cli (run-doc-cli-with-runner)
 import cinch/pkg/cli (run-pkg-cli)
 import cinch/repl/cli (run-repl-cli)
+import cinch/refactor/cli (run-codemod-cli, run-refactor-cli)
 import cinch/target (TargetProfile, configured-profile, configure-platform, host-profile, profile-of-triple, profile-with-prim-verify, profile-with-jpl, profile-with-proof-cache, profile-with-replay-only, profile-with-deny-todo, valid-prim-verify-mode)
 import data/list (reverse)
-import data/path (Path, path-from-string, path-join)
-import data/string (string-from-bytes, string-length, string-slice)
-import effect/env (env-lookup)
-import effect/fs (fs-list, fs-read, fs-write, fs-metadata)
-import effect/process (process-run, command)
-import text/args (ArgSpec, FlagSpec, ValueSpec, OptVal, opt-name, opt-value, args-options, args-values, parse-args)
+import data/path (Path, from-string)
+import data/string as string
+import data/string (from-bytes, slice)
+import effect/env as env
+import effect/fs (read, write, metadata)
+import effect/process (command)
+import text/args (ArgSpec, FlagSpec, ValueSpec, OptVal, opt-name, opt-value, options, parse)
 import text/parse (Parsed, Failed)
 import text/scan (string-starts-with, string-ends-with, string-drop, string-split-on, string-strip)
 
@@ -72,8 +80,8 @@ data CliOptions = {
   object-config: Option String,
   platform: RequestedPlatform,
   portable: Bool,
-  required: List String,
-  features: Option (List String),
+  required: core/List String,
+  features: Option (core/List String),
   strategy: Option CompileStrategy,
   workers: Option Nat,
   rc-debug: Bool,
@@ -109,7 +117,7 @@ default-cli-options = CliOptions
   , deny-todo = False
   }
 
-pipeline-specs: List ArgSpec
+pipeline-specs: core/List ArgSpec
 pipeline-specs =
   [ FlagSpec "check"
   , FlagSpec "check-types"
@@ -185,34 +193,34 @@ json-str-field wanted doc = case doc of
   JObj k v rest -> if k == wanted then (case v of JStr s -> Some s; _ -> None) else json-str-field wanted rest
   _ -> None
 
-load-proof-cache-files: Path -> List String -> List (String, String) -> [IO] List (String, String)
+load-proof-cache-files: Path -> core/List String -> core/List (String, String) -> [IO] core/List (String, String)
 load-proof-cache-files dir names acc = case names of
   [] -> acc
   nm : rest ->
-    if string-ends-with ".lrat_v1.json" nm && string-length nm > 13 then
-      let key = string-slice nm 0 (string-length nm - 13) in
-      case fs-read (path-join dir (path-from-string nm)) of
+    if string-ends-with ".lrat_v1.json" nm && string/length nm > 13 then
+      let key = slice nm 0 (string/length nm - 13) in
+      case read (path/join dir (from-string nm)) of
         Ok bs -> case parse-json nm bs of
           Parsed doc [] -> case json-str-field "payload" doc of
             Some payload -> load-proof-cache-files dir rest ((key, payload) : acc)
             None -> load-proof-cache-files dir rest ((key, "<corrupt-proof-cache>") : acc)
           _ -> load-proof-cache-files dir rest ((key, "<corrupt-proof-cache>") : acc)
         Err _ -> load-proof-cache-files dir rest acc
-    else if string-ends-with ".lrat" nm && string-length nm > 5 then
-      let key = string-slice nm 0 (string-length nm - 5) in
-      case fs-read (path-join dir (path-from-string nm)) of
-        Ok bs -> case string-from-bytes bs of
+    else if string-ends-with ".lrat" nm && string/length nm > 5 then
+      let key = slice nm 0 (string/length nm - 5) in
+      case read (path/join dir (from-string nm)) of
+        Ok bs -> case from-bytes bs of
           Some txt -> load-proof-cache-files dir rest ((key, txt) : acc)
           None -> load-proof-cache-files dir rest acc
         Err _ -> load-proof-cache-files dir rest acc
     else load-proof-cache-files dir rest acc
 
-preload-proof-cache: Option String -> [IO] List (String, String)
+preload-proof-cache: Option String -> [IO] core/List (String, String)
 preload-proof-cache dir-opt = case dir-opt of
   None -> []
   Some dir-str ->
-    let dir = path-from-string dir-str in
-    case fs-list dir of
+    let dir = from-string dir-str in
+    case fs/list dir of
       Ok names -> load-proof-cache-files dir names []
       Err _ -> []
 
@@ -221,29 +229,31 @@ preload-proof-cache dir-opt = case dir-opt of
 -- 7-argument `--check-platform` tuple before delegating all remaining
 -- flags to `Text.Args.parse-args`.
 data Subcommand
-  | SubNone: List String -> Subcommand
-  | SubLink: Bool -> List String -> Subcommand
-  | SubTest: List String -> Subcommand
-  | SubBench: List String -> Subcommand
-  | SubVerifyCodegen: List String -> Subcommand
-  | SubMutate: List String -> Subcommand
-  | SubLsp: List String -> Subcommand
-  | SubProofState: List String -> Subcommand
-  | SubModel: List String -> Subcommand
-  | SubStage4: List String -> Subcommand
-  | SubVerifyPrims: List String -> Subcommand
-  | SubCore: List String -> Subcommand
-  | SubFix: List String -> Subcommand
-  | SubMeta: List String -> Subcommand
-  | SubServeDaemon: List String -> Subcommand
-  | SubWatch: List String -> Subcommand
-  | SubHotpatch: List String -> Subcommand
-  | SubCxx: List String -> Subcommand
-  | SubDoc: List String -> Subcommand
-  | SubPkg: List String -> Subcommand
-  | SubRepl: List String -> Subcommand
+  | SubNone: core/List String -> Subcommand
+  | SubLink: Bool -> core/List String -> Subcommand
+  | SubTest: core/List String -> Subcommand
+  | SubBench: core/List String -> Subcommand
+  | SubVerifyCodegen: core/List String -> Subcommand
+  | SubMutate: core/List String -> Subcommand
+  | SubLsp: core/List String -> Subcommand
+  | SubProofState: core/List String -> Subcommand
+  | SubModel: core/List String -> Subcommand
+  | SubStage4: core/List String -> Subcommand
+  | SubVerifyPrims: core/List String -> Subcommand
+  | SubCore: core/List String -> Subcommand
+  | SubFix: core/List String -> Subcommand
+  | SubMeta: core/List String -> Subcommand
+  | SubServeDaemon: core/List String -> Subcommand
+  | SubWatch: core/List String -> Subcommand
+  | SubHotpatch: core/List String -> Subcommand
+  | SubCxx: core/List String -> Subcommand
+  | SubDoc: core/List String -> Subcommand
+  | SubPkg: core/List String -> Subcommand
+  | SubRepl: core/List String -> Subcommand
+  | SubCodemod: core/List String -> Subcommand
+  | SubRefactor: core/List String -> Subcommand
 
-has-fast-flag: List String -> Bool
+has-fast-flag: core/List String -> Bool
 has-fast-flag ws = case ws of
   [] -> False
   w : rest ->
@@ -251,7 +261,7 @@ has-fast-flag ws = case ws of
     else if w == "--fast" then True
     else has-fast-flag rest
 
-strip-fast-flag: List String -> List String
+strip-fast-flag: core/List String -> core/List String
 strip-fast-flag ws = case ws of
   [] -> []
   w : rest ->
@@ -259,7 +269,7 @@ strip-fast-flag ws = case ws of
     else if w == "--fast" then strip-fast-flag rest
     else w : strip-fast-flag rest
 
-split-cli: List String -> List String -> Option TargetProfile -> Option (List String, Option TargetProfile, Subcommand)
+split-cli: core/List String -> core/List String -> Option TargetProfile -> Option (core/List String, Option TargetProfile, Subcommand)
 split-cli ws acc check-plat = case ws of
   [] -> case acc of
     [] -> None
@@ -313,6 +323,8 @@ split-cli ws acc check-plat = case ws of
     "doc" -> Some (reverse acc, check-plat, SubDoc rest)
     "pkg" -> Some (reverse acc, check-plat, SubPkg rest)
     "repl" -> Some (reverse acc, check-plat, SubRepl rest)
+    "codemod" -> Some (reverse acc, check-plat, SubCodemod rest)
+    "refactor" -> Some (reverse acc, check-plat, SubRefactor rest)
     "--prim-verify" -> take-value w rest acc check-plat
     "--proof-cache" -> take-value w rest acc check-plat
     "--compile-profile" -> take-value w rest acc check-plat
@@ -328,12 +340,12 @@ split-cli ws acc check-plat = case ws of
         split-cli rest ((string-drop 14 w) : "--prim-verify" : acc) check-plat
       else if string-starts-with "--proof-cache=" w then
         split-cli rest ((string-drop 14 w) : "--proof-cache" : acc) check-plat
-      else if string-length w > 2 && string-slice w 0 2 == "--" then
+      else if string/length w > 2 && slice w 0 2 == "--" then
         split-cli rest (w : acc) check-plat
       else
         Some (reverse acc, check-plat, SubNone ws)
 
-take-value: String -> List String -> List String -> Option TargetProfile -> Option (List String, Option TargetProfile, Subcommand)
+take-value: String -> core/List String -> core/List String -> Option TargetProfile -> Option (core/List String, Option TargetProfile, Subcommand)
 take-value flag rest acc check-plat = case rest of
   v : more -> split-cli more (v : flag : acc) check-plat
   [] -> None
@@ -383,7 +395,7 @@ apply-option opt opts = case opt-name opt of
       , workers = opts.workers, rc-debug = True, reclaim = opts.reclaim, inlining = opts.inlining
       , prim-verify = opts.prim-verify, jpl = opts.jpl, proof-cache = opts.proof-cache, replay-only = opts.replay-only, deny-todo = opts.deny-todo })
   "no-reclaim" ->
-    if not opts.reclaim then None
+    if bool/not opts.reclaim then None
     else Some (CliOptions
       { roots = opts.roots, mode = opts.mode, mode-selected = opts.mode-selected, manifest = opts.manifest
       , object-config = opts.object-config, platform = opts.platform, portable = opts.portable
@@ -522,20 +534,20 @@ apply-option opt opts = case opt-name opt of
     _ -> None
   _ -> None
 
-apply-options: List OptVal -> CliOptions -> Option CliOptions
+apply-options: core/List OptVal -> CliOptions -> Option CliOptions
 apply-options list opts = case list of
   [] -> Some opts
   o : rest -> case apply-option o opts of
     Some next -> apply-options rest next
     None -> None
 
-has-lss-stats-flag: List String -> Bool
+has-lss-stats-flag: core/List String -> Bool
 has-lss-stats-flag ws = case ws of
   [] -> False
   "--lss-stats" : _ -> True
   w : rest -> if w == "--" then False else has-lss-stats-flag rest
 
-strip-lss-stats-flag: List String -> List String
+strip-lss-stats-flag: core/List String -> core/List String
 strip-lss-stats-flag ws = case ws of
   [] -> []
   w : rest ->
@@ -545,7 +557,7 @@ strip-lss-stats-flag ws = case ws of
 
 bad-args-with: String -> [IO] Int
 bad-args-with msg = do
-  _ <- ioWrite (string-to-bytes msg)
+  _ <- ioWrite (to-bytes msg)
   pipeline-bad-args
 
 bad-args-msg: String
@@ -553,7 +565,7 @@ bad-args-msg = "cinch: invalid arguments (run 'cinch --help' for usage)\n"
 
 short-epoch: String
 short-epoch =
-  if string-length compiler-epoch > 12 then string-slice compiler-epoch 0 12 else compiler-epoch
+  if string/length compiler-epoch > 12 then slice compiler-epoch 0 12 else compiler-epoch
 
 cli-version-text: String
 cli-version-text = "cinch " <> short-epoch <> " (" <> host-profile.triple <> ")\n"
@@ -586,6 +598,8 @@ cli-help-text =
   <> "  test [OPTIONS...] ...                  Run built-in test runner ('cinch test --help')\n"
   <> "  bench [OPTIONS...] ...                 Run built-in benchmark runner ('cinch bench --help')\n"
   <> "  repl [OPTIONS...]                      Start interactive terminal UI REPL\n"
+  <> "  codemod [RULES] [OPTIONS...]           Rewrite sources through exact edit rules\n"
+  <> "  refactor rename ...                    Rename one library declaration and its uses\n"
   <> "  pkg <command> [OPTIONS...]             Manage packages, lockfiles, licenses, and SBOMs\n"
   <> "  doc [OPTIONS...] <file.cinch>          Generate API documentation and run doctests\n"
   <> "  cxx <command> [OPTIONS...]             Generate verified C++ FFI bridges\n"
@@ -626,47 +640,47 @@ cli-help-text =
 mutate-usage-text: String
 mutate-usage-text = "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] [--runtime PATH] [--clang PATH] <file.cinch>\n"
 
-run-words: List String -> [IO] Int
+run-words: core/List String -> [IO] Int
 run-words raw-ws = case raw-ws of
   [] -> bad-args-with cli-usage-text
   ["--help"] -> do
-    _ <- ioWrite (string-to-bytes cli-help-text)
+    _ <- ioWrite (to-bytes cli-help-text)
     0
   ["-h"] -> do
-    _ <- ioWrite (string-to-bytes cli-help-text)
+    _ <- ioWrite (to-bytes cli-help-text)
     0
   ["help"] -> do
-    _ <- ioWrite (string-to-bytes cli-help-text)
+    _ <- ioWrite (to-bytes cli-help-text)
     0
   ["help", "test"] -> do
-    _ <- ioWrite (string-to-bytes test-help-text)
+    _ <- ioWrite (to-bytes test-help-text)
     0
   ["help", "bench"] -> do
-    _ <- ioWrite (string-to-bytes bench-help-text)
+    _ <- ioWrite (to-bytes bench-help-text)
     0
   ["help", "mutate"] -> do
-    _ <- ioWrite (string-to-bytes mutate-usage-text)
+    _ <- ioWrite (to-bytes mutate-usage-text)
     0
   ["help", _] -> do
-    _ <- ioWrite (string-to-bytes cli-help-text)
+    _ <- ioWrite (to-bytes cli-help-text)
     0
   ["--version"] -> do
-    _ <- ioWrite (string-to-bytes cli-version-text)
+    _ <- ioWrite (to-bytes cli-version-text)
     0
   ["-V"] -> do
-    _ <- ioWrite (string-to-bytes cli-version-text)
+    _ <- ioWrite (to-bytes cli-version-text)
     0
   ["version"] -> do
-    _ <- ioWrite (string-to-bytes cli-version-text)
+    _ <- ioWrite (to-bytes cli-version-text)
     0
   _ ->
     let print-lss-stats = has-lss-stats-flag raw-ws in
     let ws = strip-lss-stats-flag raw-ws in
     case split-cli ws [] None of
     None -> bad-args-with bad-args-msg
-    Some (flag-words, check-plat, sub) -> case parse-args pipeline-specs flag-words of
+    Some (flag-words, check-plat, sub) -> case parse pipeline-specs flag-words of
       Err _ -> bad-args-with bad-args-msg
-      Ok parsed -> case args-values parsed of
+      Ok parsed -> case args/values parsed of
         _ : _ -> bad-args-with bad-args-msg
         [] ->
           let init = case check-plat of
@@ -677,7 +691,7 @@ run-words raw-ws = case raw-ws of
                   , required = [], features = None, strategy = None, workers = None
                   , rc-debug = False, reclaim = True, inlining = False
                   , prim-verify = "default", jpl = False, proof-cache = None, replay-only = False, deny-todo = False } in
-          case apply-options (args-options parsed) init of
+          case apply-options (options parsed) init of
             None -> bad-args-with bad-args-msg
             Some opts ->
               let wanted = resolve-platform opts in
@@ -718,7 +732,7 @@ run-words raw-ws = case raw-ws of
                     res <- run-stage4-cli rest
                     case res of
                       (ok, out) -> do
-                        _ <- if out /= "" then ioWrite (string-to-bytes out) else ()
+                        _ <- if out /= "" then ioWrite (to-bytes out) else ()
                         if ok then 0 else 1
                   SubVerifyPrims rest ->
                     run-verify-prims-cli rest
@@ -727,7 +741,7 @@ run-words raw-ws = case raw-ws of
                           let core-wanted = case target-opt of
                                 Some t -> profile-of-triple t
                                 None -> wanted
-                          in compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim core-wanted (EmitCoreAt stage) src (path-from-string out) (path-from-string out) (path-from-string out)
+                          in compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim core-wanted (EmitCoreAt stage) src (from-string out) (from-string out) (from-string out)
                     in run-core-cli emit-hook rest
                   SubFix rest ->
                     run-fix-cli rest
@@ -735,19 +749,19 @@ run-words raw-ws = case raw-ws of
                     run-meta-cli rest
                   SubServeDaemon rest ->
                     let check-hook = \src ->
-                          let diag-p = path-from-string (src <> ".diagnostics")
+                          let diag-p = from-string (src <> ".diagnostics")
                           in case opts.manifest of
                             Some m -> compile-manifest-profile-mode-tuned tuning opts.inlining opts.reclaim wanted CheckOnly m src diag-p diag-p diag-p
                             None -> compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim wanted CheckOnly src diag-p diag-p diag-p
                     in run-serve-daemon-cli check-hook rest
                   SubWatch rest ->
                     let action = \kind src ->
-                          let diag-p = path-from-string (src <> ".diagnostics")
+                          let diag-p = from-string (src <> ".diagnostics")
                               mode = case kind of
                                 "build" -> CompileOnly
                                 "run" -> CompileAndRun
                                 _ -> CheckOnly
-                          in compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim wanted mode src diag-p (path-from-string (src <> ".out")) diag-p
+                          in compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim wanted mode src diag-p (from-string (src <> ".out")) diag-p
                     in run-watch-cli action rest
                   SubHotpatch rest -> run-hotpatch-sub tuning opts wanted rest
                   SubCxx rest -> run-cxx-sub tuning opts wanted rest
@@ -756,13 +770,15 @@ run-words raw-ws = case raw-ws of
                     run-pkg-cli rest
                   SubRepl rest ->
                     run-repl-cli rest
+                  SubCodemod rest -> run-codemod-cli rest
+                  SubRefactor rest -> run-refactor-cli rest
                   SubNone words -> case (opts.roots, opts.mode, opts.rc-debug, opts.reclaim, opts.manifest, opts.object-config, words) of
                     (None, _, _, _, _, _, _) ->
                       run-selected tuning opts.mode opts.manifest opts.object-config wanted opts.rc-debug opts.reclaim opts.inlining print-lss-stats words
                     (Some path, ObjectOnly, False, True, Some contracts, Some provider, [source, ir, object, abi]) ->
                       case wanted of
-                        Err message -> report-target-refusal (path-from-string ir) message
-                        Ok profile -> compile-requested-library-object-tuned tuning opts.inlining profile path contracts provider source (path-from-string ir) (path-from-string object) (path-from-string abi)
+                        Err message -> report-target-refusal (from-string ir) message
+                        Ok profile -> compile-requested-library-object-tuned tuning opts.inlining profile path contracts provider source (from-string ir) (from-string object) (from-string abi)
                     _ -> bad-args-with bad-args-msg
 
 test-help-text: String
@@ -797,14 +813,14 @@ test-help-text =
   <> "  --partition count:i/n|hash:i/n  Deterministic CI sharding (1 <= i <= n)\n"
   <> "  --clang PATH                  Path to clang executable\n"
 
-has-help-flag: List String -> Bool
+has-help-flag: core/List String -> Bool
 has-help-flag ws = case ws of
   [] -> False
   "--help" : _ -> True
   "-h" : _ -> True
   _ : rest -> has-help-flag rest
 
-parse-verify-codegen-args: List String -> Option String -> Option String -> Option Nat -> Option String -> Option String -> Result String (Option String, Option String, Option Nat, Option String, Option String)
+parse-verify-codegen-args: core/List String -> Option String -> Option String -> Option Nat -> Option String -> Option String -> Result String (Option String, Option String, Option Nat, Option String, Option String)
 parse-verify-codegen-args ws file-opt target-opt wb-opt module-opt llvm-opt = case ws of
   [] -> case (file-opt, module-opt) of
     (None, None) -> Err "usage: cinch verify-codegen [<file.cinch>] [--module=<Module>] [--llvm=emitted.ll] [--target=<triple>|--word-size=32|64]"
@@ -826,11 +842,11 @@ parse-verify-codegen-args ws file-opt target-opt wb-opt module-opt llvm-opt = ca
       _ -> Err "cinch verify-codegen: unsupported --word-size (expected 32 or 64)")
     else if string-starts-with "--module=" w then
       let name = string-drop 9 w in
-      if string-length name == 0 then Err "cinch verify-codegen: --module requires a name"
+      if string/length name == 0 then Err "cinch verify-codegen: --module requires a name"
       else parse-verify-codegen-args rest file-opt target-opt wb-opt (Some name) llvm-opt
     else if string-starts-with "--llvm=" w then
       let path = string-drop 7 w in
-      if string-length path == 0 then Err "cinch verify-codegen: --llvm requires a path"
+      if string/length path == 0 then Err "cinch verify-codegen: --llvm requires a path"
       else parse-verify-codegen-args rest file-opt target-opt wb-opt module-opt (Some path)
     else if string-starts-with "-" w then Err ("cinch verify-codegen: unknown option `" <> w <> "`")
     else case file-opt of
@@ -842,11 +858,11 @@ profile-with-word-size bits profile = case profile of
   TargetProfile name triple os arch libc old endian portable required features pv jpl pc ro dt ->
     TargetProfile name triple os arch libc bits endian portable required features pv jpl pc ro dt
 
-verify-codegen-words: CompileTuning -> Result String TargetProfile -> Option String -> Option String -> List String -> [IO] Int
+verify-codegen-words: CompileTuning -> Result String TargetProfile -> Option String -> Option String -> core/List String -> [IO] Int
 verify-codegen-words tuning wanted manifest object-config words =
   case parse-verify-codegen-args words None None None None None of
     Err msg -> do
-      _ <- ioWrite (string-to-bytes (msg <> "\n"))
+      _ <- ioWrite (to-bytes (msg <> "\n"))
       2
     Ok (source-opt, target-override, wb-override, module-opt, llvm-opt) ->
       let base-res = case target-override of
@@ -855,7 +871,7 @@ verify-codegen-words tuning wanted manifest object-config words =
       let module-name = case module-opt of Some m -> m; None -> "Main" in
       case base-res of
         Err msg -> do
-          _ <- ioWrite (string-to-bytes ("cinch verify-codegen: " <> msg <> "\n"))
+          _ <- ioWrite (to-bytes ("cinch verify-codegen: " <> msg <> "\n"))
           2
         Ok base-profile ->
           let profile = case wb-override of
@@ -866,30 +882,30 @@ verify-codegen-words tuning wanted manifest object-config words =
               verify-codegen-source-tuned tuning profile manifest object-config module-name llvm-opt source
             None ->
               let tmp-file = "/tmp/cinch-verify-codegen-" <> module-name <> ".cinch"
-                  tmp-path = path-from-string tmp-file
+                  tmp-path = from-string tmp-file
               in do
-                _ <- case fs-write tmp-path (string-to-bytes ("import " <> module-name <> "\n")) of _ -> ()
+                _ <- case write tmp-path (to-bytes ("import " <> module-name <> "\n")) of _ -> ()
                 code <- verify-codegen-source-tuned tuning profile manifest object-config module-name llvm-opt tmp-file
-                _ <- case process-run (command (path-from-string "rm") ["-f", tmp-file]) of _ -> ()
+                _ <- case process/run (command (from-string "rm") ["-f", tmp-file]) of _ -> ()
                 code
 
 data MutateCliOpts
-  | MkMutateCliOpts: Bool -> Bool -> Option String -> List String -> Bool -> Option String -> Option String -> Option String -> MutateCliOpts
+  | MkMutateCliOpts: Bool -> Bool -> Option String -> core/List String -> Bool -> Option String -> Option String -> Option String -> MutateCliOpts
   -- mode-verify, mode-tests, fn-filter, cli-mutators, json-out, runtime-opt, clang-opt, file-opt
 
-split-cli-mutators: List String -> Result String (List String)
+split-cli-mutators: core/List String -> Result String (core/List String)
 split-cli-mutators items = case items of
   [] -> Ok []
   raw : rest ->
     let p = string-strip raw in
-    if string-length p == 0 then split-cli-mutators rest
+    if string/length p == 0 then split-cli-mutators rest
     else if string-starts-with "\"" p || string-ends-with "\"" p then
       Err ("cinch mutate: invalid mutator identifier `" <> p <> "` (use language-level identifiers, not strings)")
     else case split-cli-mutators rest of
       Err msg -> Err msg
       Ok more -> Ok (p : more)
 
-parse-mutate-cli-args: List String -> MutateCliOpts -> Result String MutateCliOpts
+parse-mutate-cli-args: core/List String -> MutateCliOpts -> Result String MutateCliOpts
 parse-mutate-cli-args ws acc = case (ws, acc) of
   ([], _) -> Ok acc
   (w : rest, MkMutateCliOpts mv mt fn ms js rt cl fp) ->
@@ -921,26 +937,26 @@ parse-mutate-cli-args ws acc = case (ws, acc) of
     else
       parse-mutate-cli-args rest (MkMutateCliOpts mv mt fn ms js rt cl (Some w))
 
-mutate-words: CompileTuning -> Result String TargetProfile -> Option String -> Option String -> List String -> [IO] Int
+mutate-words: CompileTuning -> Result String TargetProfile -> Option String -> Option String -> core/List String -> [IO] Int
 mutate-words tuning wanted manifest object-config words =
   if has-help-flag words then do
-    _ <- ioWrite (string-to-bytes "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] [--runtime PATH] [--clang PATH] <file.cinch>\n")
+    _ <- ioWrite (to-bytes "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] [--runtime PATH] [--clang PATH] <file.cinch>\n")
     0
   else case parse-mutate-cli-args words (MkMutateCliOpts False False None [] False None None None) of
     Err msg -> do
-      _ <- ioWrite (string-to-bytes (msg <> "\n"))
+      _ <- ioWrite (to-bytes (msg <> "\n"))
       2
     Ok (MkMutateCliOpts mv mt fn ms js rt cl fp) -> case fp of
       None -> do
-        _ <- ioWrite (string-to-bytes "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] <file.cinch>\n")
+        _ <- ioWrite (to-bytes "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] <file.cinch>\n")
         2
       Some source -> case wanted of
         Err msg -> do
-          _ <- ioWrite (string-to-bytes ("cinch mutate: " <> msg <> "\n"))
+          _ <- ioWrite (to-bytes ("cinch mutate: " <> msg <> "\n"))
           2
         Ok profile ->
-          let run-verify = if not mv && not mt then True else mv in
-          let run-tests = if not mv && not mt then True else mt in
+          let run-verify = if bool/not mv && bool/not mt then True else mv in
+          let run-tests = if bool/not mv && bool/not mt then True else mt in
           mutate-source-tuned tuning profile manifest object-config run-verify run-tests fn ms js rt cl source
 
 bench-help-text: String
@@ -975,21 +991,21 @@ bench-help-text =
   <> "  --color auto|always|never         Enable or disable ANSI colors\n"
   <> "  --clang PATH                      Path to clang executable\n"
 
-bench-words: CompileTuning -> Bool -> Bool -> Bool -> Result String TargetProfile -> Option String -> Option String -> List String -> [IO] Int
+bench-words: CompileTuning -> Bool -> Bool -> Bool -> Result String TargetProfile -> Option String -> Option String -> core/List String -> [IO] Int
 bench-words tuning inlining debug reclaim wanted manifest object-config words =
   if has-help-flag words then
     do
-      _ <- ioWrite (string-to-bytes bench-help-text)
+      _ <- ioWrite (to-bytes bench-help-text)
       0
   else case parse-bench-cli-args words of
     Err msg -> do
-      _ <- ioWrite (string-to-bytes ("cinch bench: " <> msg <> "\n"))
+      _ <- ioWrite (to-bytes ("cinch bench: " <> msg <> "\n"))
       pipeline-bad-args
     Ok (cfg, runtime, prefix, source) -> case wanted of
-      Err message -> report-target-refusal (path-from-string prefix) message
+      Err message -> report-target-refusal (from-string prefix) message
       Ok profile ->
         if profile.triple /= host-profile.triple then
-          report-target-refusal (path-from-string prefix) "cinch bench requires a host target"
+          report-target-refusal (from-string prefix) "cinch bench requires a host target"
         else case (manifest, object-config) of
           (Some contracts, Some provider) ->
             bench-source-with-object-tuned tuning cfg inlining debug reclaim profile contracts provider runtime prefix source
@@ -997,21 +1013,21 @@ bench-words tuning inlining debug reclaim wanted manifest object-config words =
             bench-source-standalone-tuned tuning cfg inlining debug reclaim profile manifest-opt runtime prefix source
           (None, Some _) -> pipeline-bad-args
 
-test-words: CompileTuning -> Bool -> Bool -> Bool -> Result String TargetProfile -> Option String -> Option String -> List String -> [IO] Int
+test-words: CompileTuning -> Bool -> Bool -> Bool -> Result String TargetProfile -> Option String -> Option String -> core/List String -> [IO] Int
 test-words tuning inlining debug reclaim wanted manifest object-config words =
   if has-help-flag words then
     do
-      _ <- ioWrite (string-to-bytes test-help-text)
+      _ <- ioWrite (to-bytes test-help-text)
       0
   else case parse-test-cli-args tuning.workers words of
     Err msg -> do
-      _ <- ioWrite (string-to-bytes ("cinch test: " <> msg <> "\n"))
+      _ <- ioWrite (to-bytes ("cinch test: " <> msg <> "\n"))
       pipeline-bad-args
     Ok (cfg, runtime, prefix, source) -> case wanted of
-      Err message -> report-target-refusal (path-from-string prefix) message
+      Err message -> report-target-refusal (from-string prefix) message
       Ok profile ->
         if profile.triple /= host-profile.triple then
-          report-target-refusal (path-from-string prefix) "cinch test requires a host target"
+          report-target-refusal (from-string prefix) "cinch test requires a host target"
         else case (manifest, object-config) of
           (Some contracts, Some provider) ->
             test-source-with-object-tuned tuning cfg inlining debug reclaim profile contracts provider runtime prefix source
@@ -1019,27 +1035,27 @@ test-words tuning inlining debug reclaim wanted manifest object-config words =
             test-source-standalone-tuned tuning cfg inlining debug reclaim profile manifest-opt runtime prefix source
           (None, Some _) -> pipeline-bad-args
 
-link-words: CompileTuning -> Bool -> Bool -> Bool -> Bool -> Result String TargetProfile -> String -> String -> List String -> [IO] Int
+link-words: CompileTuning -> Bool -> Bool -> Bool -> Bool -> Result String TargetProfile -> String -> String -> core/List String -> [IO] Int
 link-words tuning run inlining debug reclaim profile contracts provider words = case words of
   "--clang" : clang : paths | clang /= "" ->
     link-paths tuning run inlining debug reclaim profile contracts provider clang paths
   "--clang" : _ -> pipeline-bad-args
   _ -> link-paths tuning run inlining debug reclaim profile contracts provider "clang" words
 
-link-paths: CompileTuning -> Bool -> Bool -> Bool -> Bool -> Result String TargetProfile -> String -> String -> String -> List String -> [IO] Int
+link-paths: CompileTuning -> Bool -> Bool -> Bool -> Bool -> Result String TargetProfile -> String -> String -> String -> core/List String -> [IO] Int
 link-paths tuning run inlining debug reclaim wanted contracts provider clang paths = case paths of
   runtime : prefix : source : words -> case (run, words) of
     (False, _ : _) -> pipeline-bad-args
     _ -> case wanted of
-      Err message -> report-target-refusal (path-from-string prefix) message
+      Err message -> report-target-refusal (from-string prefix) message
       Ok profile ->
         if profile.triple == host-profile.triple then
           link-source-with-object-tuned tuning inlining debug reclaim profile contracts provider runtime prefix source clang (if run then Some (program-words words) else None)
         else
-          report-target-refusal (path-from-string prefix) (if run then "a foreign target cannot run on this host" else "native build requires a host target")
+          report-target-refusal (from-string prefix) (if run then "a foreign target cannot run on this host" else "native build requires a host target")
   _ -> pipeline-bad-args
 
-program-words: List String -> List String
+program-words: core/List String -> core/List String
 program-words words = case words of
   [] -> []
   "--" : rest -> rest
@@ -1048,13 +1064,13 @@ program-words words = case words of
 -- Debug counting changes only the typed runtime emission. Checking emits
 -- no count operations, so it ignores the flag; a mode that emits code
 -- without a runtime object refuses it.
-run-selected: CompileTuning -> PipelineMode -> Option String -> Option String -> Result String TargetProfile -> Bool -> Bool -> Bool -> Bool -> List String -> [IO] Int
+run-selected: CompileTuning -> PipelineMode -> Option String -> Option String -> Result String TargetProfile -> Bool -> Bool -> Bool -> Bool -> core/List String -> [IO] Int
 run-selected tuning mode manifest object-config wanted debug reclaim inlining lss-stats ws = case mode of
   ObjectOnly -> case (debug, reclaim, manifest, object-config, ws) of
     (False, True, Some contracts, Some provider, [source, ir, object, abi]) ->
       case wanted of
-        Err message -> report-target-refusal (path-from-string ir) message
-        Ok profile -> compile-source-library-object-at-tuned tuning inlining profile contracts provider source (path-from-string ir) (path-from-string object) (path-from-string abi)
+        Err message -> report-target-refusal (from-string ir) message
+        Ok profile -> compile-source-library-object-at-tuned tuning inlining profile contracts provider source (from-string ir) (from-string object) (from-string abi)
     _ -> bad-args-with bad-args-msg
   ServeObject -> case (debug, reclaim, manifest, object-config, ws) of
     (False, True, Some contracts, Some provider, []) ->
@@ -1100,14 +1116,14 @@ run-source: CompileTuning -> PipelineMode -> Option String -> Option String -> R
 run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source ir exe report = case object-config of
   Some configuration -> case (mode, manifest) of
     (IrOnly, Some file) ->
-      if lss-stats then compile-object-lss-stats-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
-      else compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
-    (ServeIr, Some file) -> compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
-    (ServeStream, Some file) -> compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
+      if lss-stats then compile-object-lss-stats-tuned tuning inlining debug reclaim wanted mode file configuration source (from-string ir)
+      else compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (from-string ir)
+    (ServeIr, Some file) -> compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (from-string ir)
+    (ServeStream, Some file) -> compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (from-string ir)
     (EmitOnly, Some file) ->
-      if lss-stats then compile-object-lss-stats-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
-      else compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
-    (EmitWithInterfaces, Some file) -> compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
+      if lss-stats then compile-object-lss-stats-tuned tuning inlining debug reclaim wanted mode file configuration source (from-string ir)
+      else compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (from-string ir)
+    (EmitWithInterfaces, Some file) -> compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (from-string ir)
     _ -> bad-args-with bad-args-msg
   None -> case mode of
     ServeIr -> bad-args-with bad-args-msg
@@ -1115,9 +1131,9 @@ run-source tuning mode manifest object-config wanted debug reclaim inlining lss-
     _ -> if debug && emits-code mode then bad-args-with bad-args-msg else case manifest of
       None ->
         if lss-stats && (mode == IrOnly || mode == EmitOnly) then
-          compile-source-lss-stats-tuned tuning inlining reclaim wanted source (path-from-string ir)
-        else compile-source-profile-mode-tuned tuning inlining reclaim wanted mode source (path-from-string ir) (path-from-string exe) (path-from-string report)
-      Some file -> compile-manifest-profile-mode-tuned tuning inlining reclaim wanted mode file source (path-from-string ir) (path-from-string exe) (path-from-string report)
+          compile-source-lss-stats-tuned tuning inlining reclaim wanted source (from-string ir)
+        else compile-source-profile-mode-tuned tuning inlining reclaim wanted mode source (from-string ir) (from-string exe) (from-string report)
+      Some file -> compile-manifest-profile-mode-tuned tuning inlining reclaim wanted mode file source (from-string ir) (from-string exe) (from-string report)
 
 emits-code: PipelineMode -> Bool
 emits-code mode = case mode of
@@ -1129,18 +1145,18 @@ emits-code mode = case mode of
   InterfacesOnly -> False
   _ -> True
 
-first-existing-path: List String -> [IO] Option String
+first-existing-path: core/List String -> [IO] Option String
 first-existing-path paths = case paths of
   [] -> None
-  p : rest -> case fs-metadata (path-from-string p) of
+  p : rest -> case metadata (from-string p) of
     Ok _ -> Some p
     Err _ -> first-existing-path rest
 
 resolve-default-base: Option String -> Option String -> [IO] (Option String, Option String)
 resolve-default-base explicit-m explicit-o = do
-  env-m <- env-lookup "CINCH_INTERFACES"
-  env-test-m <- env-lookup "CINCH_TEST_INTERFACES"
-  env-o <- env-lookup "CINCH_OBJECTS"
+  env-m <- env/lookup "CINCH_INTERFACES"
+  env-test-m <- env/lookup "CINCH_TEST_INTERFACES"
+  env-o <- env/lookup "CINCH_OBJECTS"
   let m-opt = case explicit-m of
         Some m -> Some m
         None -> case env-m of
@@ -1163,7 +1179,7 @@ resolve-default-base explicit-m explicit-o = do
 
 emit-hotpatch-ir: CompileTuning -> CliOptions -> Result String TargetProfile -> (Option String, Option String) -> String -> String -> [IO] Int
 emit-hotpatch-ir tuning opts wanted default-inputs src ir-out =
-  let ir-p = path-from-string ir-out
+  let ir-p = from-string ir-out
   in case default-inputs of
     (Some m, Some o) -> emit-hotpatch-project-ir tuning opts wanted m o src ir-p
     (Some m, None) ->
@@ -1173,8 +1189,8 @@ emit-hotpatch-ir tuning opts wanted default-inputs src ir-out =
 
 emit-hotpatch-project-ir: CompileTuning -> CliOptions -> Result String TargetProfile -> String -> String -> String -> Path -> [IO] Int
 emit-hotpatch-project-ir tuning opts wanted m o src ir-p = do
-  env-b <- env-lookup "CINCH_BASE"
-  env-s <- env-lookup "CINCH_STDLIB"
+  env-b <- env/lookup "CINCH_BASE"
+  env-s <- env/lookup "CINCH_STDLIB"
   let r0 = ["packages/stdlib", "../packages/stdlib"]
   let r1 = case env-s of
         Ok (Some d) | d /= "" -> d : r0
@@ -1184,18 +1200,18 @@ emit-hotpatch-project-ir tuning opts wanted m o src ir-p = do
         _ -> r1
   compile-project-object-ir-tuned tuning opts.inlining opts.reclaim wanted m o base-roots src ir-p
 
-run-hotpatch-sub: CompileTuning -> CliOptions -> Result String TargetProfile -> List String -> [IO] Int
+run-hotpatch-sub: CompileTuning -> CliOptions -> Result String TargetProfile -> core/List String -> [IO] Int
 run-hotpatch-sub tuning opts wanted rest = do
   default-inputs <- resolve-default-base opts.manifest opts.object-config
   run-hotpatch-cli (emit-hotpatch-ir tuning opts wanted default-inputs) rest
 
 emit-cxx-project-ir: CompileTuning -> CliOptions -> Result String TargetProfile -> (Option String, Option String) -> String -> String -> String -> [IO] Int
 emit-cxx-project-ir tuning opts wanted default-inputs out-dir src ir-out =
-  let ir-p = path-from-string ir-out
+  let ir-p = from-string ir-out
   in case default-inputs of
     (Some m, Some o) -> do
-      env-b <- env-lookup "CINCH_BASE"
-      env-s <- env-lookup "CINCH_STDLIB"
+      env-b <- env/lookup "CINCH_BASE"
+      env-s <- env/lookup "CINCH_STDLIB"
       let r0 = [out-dir, "packages/stdlib", "../packages/stdlib"]
       let r1 = case env-s of
             Ok (Some d) | d /= "" -> d : r0
@@ -1209,16 +1225,16 @@ emit-cxx-project-ir tuning opts wanted default-inputs out-dir src ir-out =
     (None, _) ->
       compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim wanted IrOnly src ir-p ir-p ir-p
 
-run-cxx-sub: CompileTuning -> CliOptions -> Result String TargetProfile -> List String -> [IO] Int
+run-cxx-sub: CompileTuning -> CliOptions -> Result String TargetProfile -> core/List String -> [IO] Int
 run-cxx-sub tuning opts wanted rest = do
   default-inputs <- resolve-default-base opts.manifest opts.object-config
   run-cxx-cli-with-runner (emit-cxx-project-ir tuning opts wanted default-inputs) rest
 
-run-doc-sub: CompileTuning -> CliOptions -> Result String TargetProfile -> List String -> [IO] Int
+run-doc-sub: CompileTuning -> CliOptions -> Result String TargetProfile -> core/List String -> [IO] Int
 run-doc-sub tuning opts wanted rest = do
   default-inputs <- resolve-default-base opts.manifest opts.object-config
   let check-doctest = \tmp ->
-        let dp = path-from-string (tmp <> ".diagnostics")
+        let dp = from-string (tmp <> ".diagnostics")
         in case default-inputs of
           (Some m, _) -> compile-manifest-profile-mode-tuned tuning opts.inlining opts.reclaim wanted CheckOnly m tmp dp dp dp
           (None, _) -> compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim wanted CheckOnly tmp dp dp dp
@@ -1231,5 +1247,5 @@ run-cli: [IO] Int
 run-cli = case read-argv of
   Ok words -> run-words words
   Err d -> do
-    _ <- ioWrite (string-to-bytes (render-diagnostic d))
+    _ <- ioWrite (to-bytes (render-diagnostic d))
     pipeline-bad-args

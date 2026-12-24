@@ -44,44 +44,46 @@
 -- Module scheme (design/base-library.md): `Effect.*` is the effect
 -- system's vocabulary.
 
+import data/bytes as bytes
+import prim/sys as sys
 import algebra/arithmetic
-import data/bytes
+import data/bytes hiding (len)
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/path
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/path (Path, to-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/dispose (Dispose)
 import effect/throw (Throw)
-import prim/sys
+import prim/sys hiding (NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError)
 import relation/eq
 import relation/ord
 
-export FsError (..)
+export Error (..)
 export FileKind (..)
 export FileMeta (..), file-meta-kind, file-meta-size
-export fs-read, fs-write, fs-list, fs-metadata, fs-rename
-export FsEffect, FsFile (..), fs-open-file!, fs-read-file!, fs-write-file!, fs-close-file!, with-fs-file!
+export read, write, list, metadata, rename
+export FsEffect, File (..), open-file!, read-file!, write-file!, close-file!, with-fs-file!
 
 
 -- What went wrong, named (the `std::io::ErrorKind` vocabulary the
 -- runtime maps its codes from).
-data FsError
-  | NotFound: FsError
-  | PermissionDenied: FsError
-  | AlreadyExists: FsError
-  | NotADirectory: FsError
-  | IsADirectory: FsError
-  | InvalidName: FsError
-  | IoError: FsError
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | AlreadyExists: Error
+  | NotADirectory: Error
+  | IsADirectory: Error
+  | InvalidName: Error
+  | IoError: Error
 
 -- What a path names.
 data FileKind
-  | FileIsFile: FileKind
-  | FileIsDirectory: FileKind
-  | FileIsOther: FileKind
+  | IsFile: FileKind
+  | IsDirectory: FileKind
+  | IsOther: FileKind
 
 -- A file's metadata: its kind and its size in bytes.
 data FileMeta
@@ -118,9 +120,9 @@ buf-from-bytes: Bytes -> [IO] I64
 buf-from-bytes b = buf-fill (buf-new) b 0
 
 buf-fill: I64 -> Bytes -> Nat -> [IO] I64
-buf-fill h b i = case i < bytes-len b of
+buf-fill h b i = case i < bytes/len b of
   False -> h
-  True -> case buf-push h (nat-to-i64 (bytes-get b i)) of
+  True -> case buf-push h (to-i64 (get b i)) of
     _ -> buf-fill h b (i + 1)
 
 -- A word buffer's contents as a fresh `Bytes` value, or `None` when
@@ -131,26 +133,26 @@ buf-to-bytes: I64 -> [IO] Option Bytes
 buf-to-bytes h = do
   n <- buf-len h
   case 0 <= n of
-    True -> buf-copy (bytes-new (nat-from-i64 n)) h 0
+    True -> buf-copy (new (from-i64 n)) h 0
     False -> None
 
 -- Each byte read back is `0..=255` or a negated error code.
 buf-copy: Bytes -> I64 -> Nat -> [IO] Option Bytes
-buf-copy b h i = case i < bytes-len b of
+buf-copy b h i = case i < bytes/len b of
   False -> Some b
   True -> do
-    v <- buf-get h (nat-to-i64 i)
+    v <- buf-get h (to-i64 i)
     case 0 <= v && v <= 255 of
-      True -> case bytes-set b i (nat-from-i64 v) of
+      True -> case set b i (from-i64 v) of
         _ -> buf-copy b h (i + 1)
       False -> None
 
 -- A path's bytes as a fresh word buffer.
 path-buf: Path -> [IO] I64
-path-buf p = buf-from-bytes (string-to-bytes (path-to-string p))
+path-buf p = buf-from-bytes (to-bytes (to-string p))
 
 -- The negated error code as the named vocabulary.
-fs-error-code: I64 -> FsError
+fs-error-code: I64 -> Error
 fs-error-code c = case c of
   -1 -> NotFound
   -2 -> PermissionDenied
@@ -163,15 +165,15 @@ fs-error-code c = case c of
 -- The syscall layer's vocabulary as this home's. The constructors are
 -- the same in the Darwin and the Linux module, so the import above is
 -- the only line that changes with the platform.
-fs-error-of-sys: SysError -> FsError
+fs-error-of-sys: sys/Error -> Error
 fs-error-of-sys e = case e of
-  SysNotFound -> NotFound
-  SysPermissionDenied -> PermissionDenied
-  SysAlreadyExists -> AlreadyExists
-  SysNotADirectory -> NotADirectory
-  SysIsADirectory -> IsADirectory
-  SysInvalidName -> InvalidName
-  SysIoError -> IoError
+  sys/NotFound -> NotFound
+  sys/PermissionDenied -> PermissionDenied
+  sys/AlreadyExists -> AlreadyExists
+  sys/NotADirectory -> NotADirectory
+  sys/IsADirectory -> IsADirectory
+  sys/InvalidName -> InvalidName
+  sys/IoError -> IoError
 
 -- The whole file at `p`, or the named error (missing paths report
 -- `NotFound`).
@@ -182,16 +184,16 @@ fs-error-of-sys e = case e of
 -- while it is being read is read to that length; a file that shrank is
 -- read a second time at its new length, so the answer is exactly what
 -- the kernel produced either way.
-fs-read: Path -> [IO] Result FsError Bytes
-fs-read p =
-  case sys-open-read (path-to-string p) of
+read: Path -> [IO] Result Error Bytes
+read p =
+  case open-read (to-string p) of
     Err e -> Err (fs-error-of-sys e)
     Ok fd -> case file-bytes fd of
-      r -> case sys-close fd of
+      r -> case close fd of
         _ -> r
 
-file-bytes: I64 -> [IO] Result FsError Bytes
-file-bytes fd = case sys-lseek fd 0 sys-seek-end of
+file-bytes: I64 -> [IO] Result Error Bytes
+file-bytes fd = case lseek fd 0 seek-end of
   Err e -> Err (fs-error-of-sys e)
   Ok size -> case bytes-of size of
     None -> Err IoError
@@ -213,12 +215,12 @@ file-bytes fd = case sys-lseek fd 0 sys-seek-end of
 -- is a descriptor answer this home reports as `IoError`).
 bytes-of: I64 -> Option Bytes
 bytes-of n = case 0 <= n of
-  True -> Some (bytes-new (nat-from-i64 n))
+  True -> Some (new (from-i64 n))
   False -> None
 
 -- Back to the start of the file.
-rewind: I64 -> [IO] Result FsError Unit
-rewind fd = case sys-lseek fd 0 sys-seek-set of
+rewind: I64 -> [IO] Result Error Unit
+rewind fd = case lseek fd 0 seek-set of
   Err e -> Err (fs-error-of-sys e)
   Ok _ -> Ok ()
 
@@ -226,12 +228,12 @@ rewind fd = case sys-lseek fd 0 sys-seek-set of
 -- Termination rests on `read` returning at most the requested count,
 -- which is the kernel's contract, not a checked fact here.
 #[diverges]
-read-fill: I64 -> Bytes -> I64 -> [IO] Result FsError I64
+read-fill: I64 -> Bytes -> I64 -> [IO] Result Error I64
 read-fill fd buf i =
-  let len = nat-to-i64 (bytes-len buf) in
+  let len = to-i64 (bytes/len buf) in
   case i < len of
     False -> Ok i
-    True -> case sys-read fd buf i (wrapping-sub-i64 len i) of
+    True -> case sys/read fd buf i (wrapping-sub-i64 len i) of
       Err e -> Err (fs-error-of-sys e)
       Ok 0 -> Ok i
       Ok n -> read-fill fd buf (wrapping-add-i64 i n)
@@ -240,34 +242,34 @@ read-fill fd buf i =
 -- atomic replacement is `fs-rename`). The calls are `Prim.Sys`'s:
 -- `creat` (the fixed argument form of the creating open), a write loop
 -- (a write may be short), then close.
-fs-write: Path -> Bytes -> [IO] Result FsError Unit
-fs-write p content =
-  case sys-create (path-to-string p) of
+write: Path -> Bytes -> [IO] Result Error Unit
+write p content =
+  case create (to-string p) of
     Err e -> Err (fs-error-of-sys e)
     Ok fd -> case write-fill fd content 0 of
-      r -> case sys-close fd of
+      r -> case close fd of
         _ -> r
 
 #[diverges]
-write-fill: I64 -> Bytes -> I64 -> [IO] Result FsError Unit
+write-fill: I64 -> Bytes -> I64 -> [IO] Result Error Unit
 write-fill fd buf i =
-  let len = nat-to-i64 (bytes-len buf) in
+  let len = to-i64 (bytes/len buf) in
   case i < len of
     False -> Ok ()
-    True -> case sys-write fd buf i (wrapping-sub-i64 len i) of
+    True -> case sys/write fd buf i (wrapping-sub-i64 len i) of
       Err e -> Err (fs-error-of-sys e)
       Ok 0 -> Err IoError
       Ok n -> write-fill fd buf (wrapping-add-i64 i n)
 
 -- Atomically rename `from` to `to` (POSIX `rename`: the target sees
 -- the whole old or the whole new content, never a partial).
-fs-rename: Path -> Path -> [IO] Result FsError Unit
-fs-rename src dst = do
-  let source = path-to-string src
-  let target = path-to-string dst
+rename: Path -> Path -> [IO] Result Error Unit
+rename src dst = do
+  let source = to-string src
+  let target = to-string dst
   case contains-nul source || contains-nul target of
     True -> Err InvalidName
-    False -> case sys-rename source target of
+    False -> case sys/rename source target of
       Err e -> Err (fs-error-of-sys e)
       Ok done -> Ok done
 
@@ -275,12 +277,12 @@ fs-rename src dst = do
 -- truncated path can rename or replace another file.
 contains-nul: String -> Bool
 contains-nul name =
-  let bytes = string-to-bytes name in
-  0 <= bytes-find-byte-from bytes 0 (bytes-len-i64 bytes) 0
+  let bytes = to-bytes name in
+  0 <= find-byte-from bytes 0 (len-i64 bytes) 0
 
 -- The kind and size of what `p` names.
-fs-metadata: Path -> [IO] Result FsError FileMeta
-fs-metadata p = do
+metadata: Path -> [IO] Result Error FileMeta
+metadata p = do
   ph <- path-buf p
   case raw-fs-meta-kind ph of
     k -> case fs-kind k of
@@ -297,16 +299,16 @@ fs-metadata p = do
 
 fs-kind: I64 -> Option FileKind
 fs-kind k = case k of
-  0 -> Some FileIsFile
-  1 -> Some FileIsDirectory
-  2 -> Some FileIsOther
+  0 -> Some IsFile
+  1 -> Some IsDirectory
+  2 -> Some IsOther
   _ -> None
 
 -- The names in the directory `p`, sorted ascending (the OS listing
 -- order is not specified; the sorted listing is this home's
 -- observable order).
-fs-list: Path -> [IO] Result FsError (List String)
-fs-list p = do
+list: Path -> [IO] Result Error (List String)
+list p = do
   ph <- path-buf p
   case raw-fs-dir-open ph of
     dh -> case gt-i64 dh 0 of
@@ -316,13 +318,13 @@ fs-list p = do
         _ -> Err (fs-error-code dh)
 
 #[diverges]
-dir-names: I64 -> I64 -> List String -> [IO] Result FsError (List String)
+dir-names: I64 -> I64 -> List String -> [IO] Result Error (List String)
 dir-names dh out acc = case raw-fs-dir-next dh out of
   1 -> case buf-to-bytes out of
     None -> case raw-fs-dir-close dh of
       _ -> case buf-free out of
         _ -> Err IoError
-    Some bs -> case string-from-bytes bs of
+    Some bs -> case from-bytes bs of
       Some s -> dir-names dh out (insert-name s acc)
       None -> case raw-fs-dir-close dh of
         _ -> case buf-free out of
@@ -347,26 +349,26 @@ insert-name x xs = case xs of
 -- =========================================================================
 
 -- | A linear open-handle owned by the `Fs` effect.
-data %1 FsFile
-  | MkFsFile: I64 -> FsFile
+data %1 File
+  | MkFsFile: I64 -> File
 
 #[direct]
 effect FsEffect
-  fs-open-file!: Path -> [FsEffect, Throw FsError] FsFile
-  fs-read-file!: Mut FsFile -> [FsEffect, Throw FsError] Bytes
-  fs-write-file!: Mut FsFile -> Bytes -> [FsEffect, Throw FsError] Unit
-  fs-close-file!: FsFile %1 -> [FsEffect] Unit
+  open-file!: Path -> [FsEffect, Throw Error] File
+  read-file!: Mut File -> [FsEffect, Throw Error] Bytes
+  write-file!: Mut File -> Bytes -> [FsEffect, Throw Error] Unit
+  close-file!: File %1 -> [FsEffect] Unit
 
 with-fs-file!:
   forall a.
-  [FsEffect, Throw FsError] FsFile ->
-  (forall (s: Region). Mut s FsFile -> [FsEffect, Throw FsError] a) ->
-  [FsEffect, Throw FsError] a
+  [FsEffect, Throw Error] File ->
+  (forall (s: Region). Mut s File -> [FsEffect, Throw Error] a) ->
+  [FsEffect, Throw Error] a
 with-fs-file! acquire body = do
-  using f <- acquire with (\h -> fs-close-file! h)
+  using f <- acquire with (\h -> close-file! h)
   result <- body f
-  fs-close-file! f
+  close-file! f
   pure result
 
-instance Dispose_FsFile: Dispose FsFile [FsEffect]
-  dispose h = fs-close-file! h
+instance Dispose_FsFile: Dispose File [FsEffect]
+  dispose h = close-file! h

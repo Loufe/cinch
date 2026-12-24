@@ -8,38 +8,40 @@
 -- kept as given. Dot encoding stuffs leading dots and normalizes line endings
 -- to CRLF, and dot decoding reverses it up to the terminating dot line.
 
+import data/string as string
+import data/bool as bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/list
 import data/machine
 import data/nat
-import data/result
-import data/string
+import data/result hiding (map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import data/wide
 
 export MimeHeader, mime-header, header-add, header-set, header-get, header-values, header-delete, header-keys, header-entries
 export canonical-header-key, trim-bytes
-export TextProtoError, UnexpectedEnd, MalformedHeader, MalformedCode, UnexpectedCode, text-proto-error-message
+export Error, UnexpectedEnd, MalformedHeader, MalformedCode, UnexpectedCode, error-message
 export read-line, read-continued-line, read-mime-header, read-code-line, read-response, read-dot-bytes, dot-encode, render-header
 
 -- | A malformed or truncated protocol element; offsets locate the offending line.
-data TextProtoError
+data Error
   -- | The input ended before a complete element at this offset.
-  | UnexpectedEnd: Nat -> TextProtoError
+  | UnexpectedEnd: Nat -> Error
   -- | A header line at this offset is not a valid "Key: value" line or begins with whitespace.
-  | MalformedHeader: Nat -> TextProtoError
+  | MalformedHeader: Nat -> Error
   -- | A status line at this offset does not begin with a three-digit code.
-  | MalformedCode: Nat -> TextProtoError
+  | MalformedCode: Nat -> Error
   -- | The status code (second) does not have the expected leading digits (first).
-  | UnexpectedCode: Nat -> Nat -> TextProtoError
+  | UnexpectedCode: Nat -> Nat -> Error
 
 -- | Render a text protocol error.
-text-proto-error-message: TextProtoError -> String
-text-proto-error-message error = case error of
-  UnexpectedEnd at -> string-concat "unexpected end of input at offset " (nat-to-string at)
-  MalformedHeader at -> string-concat "malformed MIME header line at offset " (nat-to-string at)
-  MalformedCode at -> string-concat "malformed status line at offset " (nat-to-string at)
-  UnexpectedCode expected actual -> string-concat "unexpected status code " (string-concat (nat-to-string actual) (string-concat "; expected " (nat-to-string expected)))
+error-message: Error -> String
+error-message error = case error of
+  UnexpectedEnd at -> string/concat "unexpected end of input at offset " (nat-to-string at)
+  MalformedHeader at -> string/concat "malformed MIME header line at offset " (nat-to-string at)
+  MalformedCode at -> string/concat "malformed status line at offset " (nat-to-string at)
+  UnexpectedCode expected actual -> string/concat "unexpected status code " (string/concat (nat-to-string actual) (string/concat "; expected " (nat-to-string expected)))
 
 -- | Header fields in first-insertion order of their canonical keys, each with its values in order.
 data MimeHeader
@@ -107,18 +109,18 @@ header-entries header = case header of Header fields -> fields
 
 -- | Byte-wise equality.
 same: Bytes -> Bytes -> Bool
-same a b = bytes-content-eq a b
+same a b = content-eq a b
 
 -- | Copy an interval.
 slice: Bytes -> Nat -> Nat -> Bytes
 slice input start stop =
-  if start <= stop && stop <= bytes-len input then
-    let out = bytes-new (stop - start) in let copied = bytes-copy-range out input 0 start (stop - start) in out
-  else bytes-new 0
+  if start <= stop && stop <= len input then
+    let out = new (stop - start) in let copied = copy-range out input 0 start (stop - start) in out
+  else new 0
 
 -- | A byte or zero past the end.
 at: Bytes -> Nat -> Nat
-at input i = if i < bytes-len input then bytes-get input i else 0
+at input i = if i < len input then get input i else 0
 
 -- | SWAR ASCII lowercase of eight bytes: add 32 to every byte in 'A'..'Z' without crossing lanes.
 lower8: U64 -> U64
@@ -158,13 +160,13 @@ header-token-invalid-lanes v =
 -- | Whether a byte is a token character allowed in header names.
 token-byte: Nat -> Bool
 token-byte b =
-  b > 32 && b < 127 && not (b == 34 || b == 40 || b == 41 || b == 44 || b == 47 || b == 58 || b == 59 || b == 60
+  b > 32 && b < 127 && bool/not (b == 34 || b == 40 || b == 41 || b == 44 || b == 47 || b == 58 || b == 59 || b == 60
     || b == 61 || b == 62 || b == 63 || b == 64 || b == 91 || b == 92 || b == 93 || b == 123 || b == 125)
 
 -- | Whether a machine byte is a token character allowed in header names.
 token-u8: U8 -> Bool
 token-u8 b =
-  gt-u8 b 32 && lt-u8 b 127 && not (ge-u8 b 58 && le-u8 b 64) && not (ge-u8 b 91 && le-u8 b 93) &&
+  gt-u8 b 32 && lt-u8 b 127 && bool/not (ge-u8 b 58 && le-u8 b 64) && bool/not (ge-u8 b 91 && le-u8 b 93) &&
   ne-u8 b 34 && ne-u8 b 40 && ne-u8 b 41 && ne-u8 b 44 && ne-u8 b 47 && ne-u8 b 123 && ne-u8 b 125
 
 -- | Canonical form of a header name: "content-TYPE" becomes "Content-Type". A name containing a byte
@@ -172,22 +174,22 @@ token-u8 b =
 canonical-header-key: Bytes -> Bytes
 canonical-header-key key =
   if all-token-at key 0 then
-    let out = bytes-new (bytes-len key) in
+    let out = new (len key) in
     let lowered = lower-into-at out key 0 in
     let raised = raise-words-at out 0 True in out
-  else slice key 0 (bytes-len key)
+  else slice key 0 (len key)
 
 -- | Check sixteen bytes at a time with portable SIMD, then finish the scalar tail.
 all-token-at: Bytes -> I64 -> Bool
 all-token-at key i =
-  let n = bytes-len-i64 key in
+  let n = len-i64 key in
   if 16 <= n && 0 <= i && i <= wrapping-sub-i64 n 16 then
-    let nn = nat-from-i64 n in
+    let nn = from-i64 n in
     if 16 <= nn then
       let lim = nn - 16 in
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= lim then
-        let mask = simd-u8x16-movemask (header-token-invalid-lanes (bytes-load-u128-at key i)) in
+        let mask = simd-u8x16-movemask (header-token-invalid-lanes (load-u128-at key i)) in
         if eq-u32 mask 0 then all-token-at key (wrapping-add-i64 i 16) else False
       else all-token-tail key i
     else all-token-tail key i
@@ -196,22 +198,22 @@ all-token-at key i =
 -- | Check remaining header-name bytes one byte at a time.
 all-token-tail: Bytes -> I64 -> Bool
 all-token-tail key i =
-  if 0 <= i && i < bytes-len-i64 key then
-    if token-u8 (bytes-get-u8-at key i) then all-token-tail key (wrapping-add-i64 i 1) else False
+  if 0 <= i && i < len-i64 key then
+    if token-u8 (get-u8-at key i) then all-token-tail key (wrapping-add-i64 i 1) else False
   else True
 
 -- | Lowercase into the output sixteen bytes at a time with SIMD, then eight bytes with SWAR, then bytewise.
 lower-into-at: Bytes -> Bytes -> I64 -> Unit
 lower-into-at out key i =
-  let kn = bytes-len-i64 key in
-  let on = bytes-len-i64 out in
+  let kn = len-i64 key in
+  let on = len-i64 out in
   if 16 <= kn && 16 <= on && 0 <= i && i <= wrapping-sub-i64 kn 16 && i <= wrapping-sub-i64 on 16 then
-    let knn = nat-from-i64 kn in
-    let onn = nat-from-i64 on in
+    let knn = from-i64 kn in
+    let onn = from-i64 on in
     if 16 <= knn && 16 <= onn then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= knn - 16 && ni <= onn - 16 then
-        let w = bytes-store-u128-at out i (lower16 (bytes-load-u128-at key i)) in
+        let w = store-u128-at out i (lower16 (load-u128-at key i)) in
         lower-into-at out key (wrapping-add-i64 i 16)
       else lower-into-swar out key i
     else lower-into-swar out key i
@@ -220,15 +222,15 @@ lower-into-at out key i =
 -- | Lowercase eight bytes with pure SWAR when at least eight bytes remain, then finish bytewise.
 lower-into-swar: Bytes -> Bytes -> I64 -> Unit
 lower-into-swar out key i =
-  let kn = bytes-len-i64 key in
-  let on = bytes-len-i64 out in
+  let kn = len-i64 key in
+  let on = len-i64 out in
   if 8 <= kn && 8 <= on && 0 <= i && i <= wrapping-sub-i64 kn 8 && i <= wrapping-sub-i64 on 8 then
-    let knn = nat-from-i64 kn in
-    let onn = nat-from-i64 on in
+    let knn = from-i64 kn in
+    let onn = from-i64 on in
     if 8 <= knn && 8 <= onn then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= knn - 8 && ni <= onn - 8 then
-        let w = bytes-store-le64-at out i (lower8 (bytes-load-le64-at key i)) in
+        let w = store-le64-at out i (lower8 (load-le64-at key i)) in
         lower-into-tail out key (wrapping-add-i64 i 8)
       else lower-into-tail out key i
     else lower-into-tail out key i
@@ -237,18 +239,18 @@ lower-into-swar out key i =
 -- | Lowercase remaining tail bytes one byte at a time.
 lower-into-tail: Bytes -> Bytes -> I64 -> Unit
 lower-into-tail out key i =
-  if 0 <= i && i < bytes-len-i64 key && i < bytes-len-i64 out then
-    let b = bytes-get-u8-at key i in
-    let w = bytes-set-u8-at out i (if ge-u8 b 65 && le-u8 b 90 then wrapping-add-u8 b 32 else b) in
+  if 0 <= i && i < len-i64 key && i < len-i64 out then
+    let b = get-u8-at key i in
+    let w = set-u8-at out i (if ge-u8 b 65 && le-u8 b 90 then wrapping-add-u8 b 32 else b) in
     lower-into-tail out key (wrapping-add-i64 i 1)
   else ()
 
 -- | Uppercase the first byte and every byte after a hyphen.
 raise-words-at: Bytes -> I64 -> Bool -> Unit
 raise-words-at out i start =
-  if 0 <= i && i < bytes-len-i64 out then
-    let b = bytes-get-u8-at out i in
-    let w = if start && ge-u8 b 97 && le-u8 b 122 then bytes-set-u8-at out i (wrapping-sub-u8 b 32) else () in
+  if 0 <= i && i < len-i64 out then
+    let b = get-u8-at out i in
+    let w = if start && ge-u8 b 97 && le-u8 b 122 then set-u8-at out i (wrapping-sub-u8 b 32) else () in
     raise-words-at out (wrapping-add-i64 i 1) (eq-u8 b 45)
   else ()
 
@@ -256,11 +258,11 @@ raise-words-at out i start =
 trim-blanks: Bytes -> Bytes
 trim-blanks input =
   let start = skip-blank input 0 in
-  slice input start (back-blank input (bytes-len input) start)
+  slice input start (back-blank input (len input) start)
 
 -- | First offset that is not a space or tab.
 skip-blank: Bytes -> Nat -> Nat
-skip-blank input i = if i < bytes-len input && (bytes-get input i == 32 || bytes-get input i == 9) then skip-blank input (i + 1) else i
+skip-blank input i = if i < len input && (get input i == 32 || get input i == 9) then skip-blank input (i + 1) else i
 
 -- | End after the last byte that is not a space or tab, not before start.
 #[diverges]
@@ -275,11 +277,11 @@ minus a b = if b <= a then a - b else 0
 trim-bytes: Bytes -> Bytes
 trim-bytes input =
   let start = skip-space input 0 in
-  slice input start (back-space input (bytes-len input) start)
+  slice input start (back-space input (len input) start)
 
 -- | First non-whitespace offset.
 skip-space: Bytes -> Nat -> Nat
-skip-space input i = if i < bytes-len input && space (bytes-get input i) then skip-space input (i + 1) else i
+skip-space input i = if i < len input && space (get input i) then skip-space input (i + 1) else i
 
 -- | End after the last non-whitespace byte, not before start.
 back-space: Bytes -> Nat -> Nat -> Nat
@@ -291,70 +293,70 @@ space b = b == 32 || b == 9 || b == 13 || b == 10
 
 -- | Offset of the next LF at or after a position.
 find-lf: Bytes -> Nat -> Option Nat
-find-lf input i = if i < bytes-len input then (if bytes-get input i == 10 then Some i else find-lf input (i + 1)) else None
+find-lf input i = if i < len input then (if get input i == 10 then Some i else find-lf input (i + 1)) else None
 
 -- | Read one line without its line ending (LF or CRLF); returns the line and the offset after the LF.
-read-line: Bytes -> Nat -> Result TextProtoError (Bytes, Nat)
+read-line: Bytes -> Nat -> Result Error (Bytes, Nat)
 read-line input start = case find-lf input start of
   None -> Err (UnexpectedEnd start)
   Some lf -> let end = if lf > start && at input (minus lf 1) == 13 then minus lf 1 else lf in Ok (slice input start end, lf + 1)
 
 -- | Read a line and any continuation lines (beginning with space or tab), joined by single spaces,
 -- with surrounding whitespace removed.
-read-continued-line: Bytes -> Nat -> Result TextProtoError (Bytes, Nat)
+read-continued-line: Bytes -> Nat -> Result Error (Bytes, Nat)
 read-continued-line input start = case read-line input start of
   Err error -> Err error
   Ok (line, next) -> continue-line input (Cons (trim-blanks line) Nil) next
 
 -- | Absorb continuation lines.
 #[diverges]
-continue-line: Bytes -> List Bytes -> Nat -> Result TextProtoError (Bytes, Nat)
+continue-line: Bytes -> List Bytes -> Nat -> Result Error (Bytes, Nat)
 continue-line input parts at-offset =
-  if at-offset < bytes-len input && (at input at-offset == 32 || at input at-offset == 9) then
+  if at-offset < len input && (at input at-offset == 32 || at input at-offset == 9) then
     case read-line input at-offset of
       Err error -> Err error
       Ok (line, next) -> continue-line input (Cons (trim-blanks line) parts) next
-  else Ok (bytes-join (reverse parts) (bytes-from-u8s [32]), at-offset)
+  else Ok (build/join (reverse parts) (from-u8s [32]), at-offset)
 
 -- | Read header lines up to and including the blank line that ends them.
-read-mime-header: Bytes -> Nat -> Result TextProtoError (MimeHeader, Nat)
+read-mime-header: Bytes -> Nat -> Result Error (MimeHeader, Nat)
 read-mime-header input start =
-  if start < bytes-len input && (at input start == 32 || at input start == 9) then Err (MalformedHeader start)
+  if start < len input && (at input start == 32 || at input start == 9) then Err (MalformedHeader start)
   else header-lines input start mime-header
 
 -- | Accumulate fields until a blank line.
 #[diverges]
-header-lines: Bytes -> Nat -> MimeHeader -> Result TextProtoError (MimeHeader, Nat)
+header-lines: Bytes -> Nat -> MimeHeader -> Result Error (MimeHeader, Nat)
 header-lines input start header = case read-continued-line input start of
   Err error -> Err error
   Ok (line, next) ->
-    if bytes-len line == 0 then Ok (header, next)
+    if len line == 0 then Ok (header, next)
     else case find-colon line 0 of
       None -> Err (MalformedHeader start)
       Some colon ->
         let key = slice line 0 colon in
-        let value = trim-blanks (slice line (colon + 1) (bytes-len line)) in
-        if bytes-len key == 0 || not (key-bytes key 0) || not (value-bytes value 0) then Err (MalformedHeader start)
+        let value = trim-blanks (slice line (colon + 1) (len line)) in
+        if len key == 0 || bool/not (key-bytes key 0) || bool/not (value-bytes value 0) then Err (MalformedHeader start)
         else header-lines input next (header-add header key value)
 
 -- | Whether every byte of a header-line key is a token byte or a space; keys with spaces are accepted
 -- as given (and left uncanonicalized), and any other byte makes the line malformed.
 key-bytes: Bytes -> Nat -> Bool
-key-bytes key i = if i < bytes-len key then (token-byte (bytes-get key i) || bytes-get key i == 32) && key-bytes key (i + 1) else True
+key-bytes key i = if i < len key then (token-byte (get key i) || get key i == 32) && key-bytes key (i + 1) else True
 
 -- | Whether a header value has no control bytes other than tab.
 value-bytes: Bytes -> Nat -> Bool
-value-bytes value i = if i < bytes-len value then (let b = bytes-get value i in (b >= 32 && not (b == 127) || b == 9) && value-bytes value (i + 1)) else True
+value-bytes value i = if i < len value then (let b = get value i in (b >= 32 && bool/not (b == 127) || b == 9) && value-bytes value (i + 1)) else True
 
 -- | Offset of the first colon.
 find-colon: Bytes -> Nat -> Option Nat
-find-colon line i = if i < bytes-len line then (if bytes-get line i == 58 then Some i else find-colon line (i + 1)) else None
+find-colon line i = if i < len line then (if get line i == 58 then Some i else find-colon line (i + 1)) else None
 
 -- | The code of a status line of at least four bytes whose fourth byte is a space or hyphen, if its
 -- first three bytes are digits forming a code of at least 100.
 code-of: Bytes -> Option Nat
 code-of line =
-  if bytes-len line >= 4 && (at line 3 == 32 || at line 3 == 45) && digit (at line 0) && digit (at line 1) && digit (at line 2) then
+  if len line >= 4 && (at line 3 == 32 || at line 3 == 45) && digit (at line 0) && digit (at line 1) && digit (at line 2) then
     let code = (minus (at line 0) 48) * 100 + (minus (at line 1) 48) * 10 + minus (at line 2) 48 in
     if code >= 100 then Some code else None
   else None
@@ -367,48 +369,48 @@ digit b = b >= 48 && b <= 57
 code-matches: Nat -> Nat -> Bool
 code-matches expected code =
   if expected == 0 then True
-  else if expected < 10 then nat-div code 100 == expected
-  else if expected < 100 then nat-div code 10 == expected
+  else if expected < 10 then div code 100 == expected
+  else if expected < 100 then div code 10 == expected
   else code == expected
 
 -- | Read a single status line "ddd message" and check its code against an expected prefix (0 accepts any);
 -- a continuation line "ddd-message" is malformed here. Returns the code, message and next offset.
-read-code-line: Bytes -> Nat -> Nat -> Result TextProtoError (Nat, Bytes, Nat)
+read-code-line: Bytes -> Nat -> Nat -> Result Error (Nat, Bytes, Nat)
 read-code-line input start expected = case read-line input start of
   Err error -> Err error
   Ok (line, next) -> case code-of line of
     None -> Err (MalformedCode start)
     Some code ->
       if at line 3 == 45 then Err (MalformedCode start)
-      else if not (code-matches expected code) then Err (UnexpectedCode expected code)
-      else Ok (code, slice line 4 (bytes-len line), next)
+      else if bool/not (code-matches expected code) then Err (UnexpectedCode expected code)
+      else Ok (code, slice line 4 (len line), next)
 
 -- | Read a possibly multi-line response: lines "ddd-text" continue it, and a line "ddd text" with the same
 -- code ends it; other lines inside are kept verbatim. Message lines are joined with LF.
-read-response: Bytes -> Nat -> Nat -> Result TextProtoError (Nat, Bytes, Nat)
+read-response: Bytes -> Nat -> Nat -> Result Error (Nat, Bytes, Nat)
 read-response input start expected = case read-line input start of
   Err error -> Err error
   Ok (line, next) -> case code-of line of
     None -> Err (MalformedCode start)
     Some code ->
-      if at line 3 == 45 then response-lines input next code (Cons (slice line 4 (bytes-len line)) Nil) expected
-      else finish-response code (Cons (slice line 4 (bytes-len line)) Nil) next expected
+      if at line 3 == 45 then response-lines input next code (Cons (slice line 4 (len line)) Nil) expected
+      else finish-response code (Cons (slice line 4 (len line)) Nil) next expected
 
 -- | Continue a multi-line response until its final line.
 #[diverges]
-response-lines: Bytes -> Nat -> Nat -> List Bytes -> Nat -> Result TextProtoError (Nat, Bytes, Nat)
+response-lines: Bytes -> Nat -> Nat -> List Bytes -> Nat -> Result Error (Nat, Bytes, Nat)
 response-lines input start code parts expected = case read-line input start of
   Err error -> Err error
   Ok (line, next) -> case code-of line of
-    Some c -> if c == code then (if at line 3 == 32 then finish-response code (Cons (slice line 4 (bytes-len line)) parts) next expected
-        else response-lines input next code (Cons (slice line 4 (bytes-len line)) parts) expected)
+    Some c -> if c == code then (if at line 3 == 32 then finish-response code (Cons (slice line 4 (len line)) parts) next expected
+        else response-lines input next code (Cons (slice line 4 (len line)) parts) expected)
       else response-lines input next code (Cons line parts) expected
     None -> response-lines input next code (Cons line parts) expected
 
 -- | Join message lines and check the code.
-finish-response: Nat -> List Bytes -> Nat -> Nat -> Result TextProtoError (Nat, Bytes, Nat)
+finish-response: Nat -> List Bytes -> Nat -> Nat -> Result Error (Nat, Bytes, Nat)
 finish-response code parts next expected =
-  if code-matches expected code then Ok (code, bytes-join (reverse parts) (bytes-from-u8s [10]), next)
+  if code-matches expected code then Ok (code, build/join (reverse parts) (from-u8s [10]), next)
   else Err (UnexpectedCode expected code)
 
 -- | The dot decoder's state between bytes.
@@ -426,16 +428,16 @@ data DotReadState
 
 -- | Decode a dot-encoded body up to the terminating ".\r\n" or ".\n": a leading dot is removed from each
 -- line, CRLF becomes LF, and a CR not followed by LF is kept. Returns the body and the offset after the terminator.
-read-dot-bytes: Bytes -> Nat -> Result TextProtoError (Bytes, Nat)
+read-dot-bytes: Bytes -> Nat -> Result Error (Bytes, Nat)
 read-dot-bytes input start = dot-read input start ReadLineStart Nil
 
 -- | Run the decoder one byte at a time; emitted bytes accumulate most recent first.
 #[diverges]
-dot-read: Bytes -> Nat -> DotReadState -> List Nat -> Result TextProtoError (Bytes, Nat)
+dot-read: Bytes -> Nat -> DotReadState -> List Nat -> Result Error (Bytes, Nat)
 dot-read input i state out =
-  if i >= bytes-len input then Err (UnexpectedEnd i)
+  if i >= len input then Err (UnexpectedEnd i)
   else
-    let c = bytes-get input i in
+    let c = get input i in
     case state of
       ReadLineStart -> if c == 46 then dot-read input (i + 1) ReadDot out else data-byte input i c out
       ReadDot -> if c == 13 then dot-read input (i + 1) ReadDotCR out else if c == 10 then Ok (pack out, i + 1) else data-byte input i c out
@@ -444,7 +446,7 @@ dot-read input i state out =
       ReadData -> data-byte input i c out
 
 -- | Handle a byte in the data state: hold a CR, end a line at LF, or emit.
-data-byte: Bytes -> Nat -> Nat -> List Nat -> Result TextProtoError (Bytes, Nat)
+data-byte: Bytes -> Nat -> Nat -> List Nat -> Result Error (Bytes, Nat)
 data-byte input i c out =
   if c == 13 then dot-read input (i + 1) ReadCR out
   else if c == 10 then dot-read input (i + 1) ReadLineStart (Cons 10 out)
@@ -452,13 +454,13 @@ data-byte input i c out =
 
 -- | Bytes from a reversed list.
 pack: List Nat -> Bytes
-pack out = let items = reverse out in let b = bytes-new (list-length items) in let filled = fill b 0 items in b
+pack out = let items = reverse out in let b = new (length-nat items) in let filled = fill b 0 items in b
 
 -- | Store list bytes in order.
 fill: Bytes -> Nat -> List Nat -> Unit
 fill b i items = case items of
   Nil -> ()
-  Cons x rest -> let w = if i < bytes-len b && x < 256 then bytes-set b i x else () in fill b (i + 1) rest
+  Cons x rest -> let w = if i < len b && x < 256 then set b i x else () in fill b (i + 1) rest
 
 -- | The dot encoder's state between bytes.
 data DotWriteState
@@ -480,9 +482,9 @@ dot-encode body = pack (dot-close (dot-write body 0 WriteBegin Nil))
 #[diverges]
 dot-write: Bytes -> Nat -> DotWriteState -> List Nat -> (DotWriteState, List Nat)
 dot-write body i state out =
-  if i >= bytes-len body then (state, out)
+  if i >= len body then (state, out)
   else
-    let c = bytes-get body i in
+    let c = get body i in
     case state of
       WriteCR -> dot-write body (i + 1) (if c == 10 then WriteLineStart else WriteData) (Cons c out)
       WriteData -> write-data body i c out
@@ -505,7 +507,7 @@ dot-close result = case result of
 
 -- | Render header fields as "Key: value\r\n" lines in order, followed by the blank line.
 render-header: MimeHeader -> Bytes
-render-header header = case header of Header fields -> bytes-concat (reverse (Cons (bytes-from-u8s [13, 10]) (render-fields fields Nil)))
+render-header header = case header of Header fields -> build/concat (reverse (Cons (from-u8s [13, 10]) (render-fields fields Nil)))
 
 -- | Render each field's values.
 render-fields: List (Bytes, List Bytes) -> List Bytes -> List Bytes
@@ -517,4 +519,4 @@ render-fields fields out = case fields of
 render-values: Bytes -> List Bytes -> List Bytes -> List Bytes
 render-values key values out = case values of
   Nil -> out
-  Cons value rest -> render-values key rest (Cons (bytes-from-u8s [13, 10]) (Cons value (Cons (bytes-from-u8s [58, 32]) (Cons key out))))
+  Cons value rest -> render-values key rest (Cons (from-u8s [13, 10]) (Cons value (Cons (from-u8s [58, 32]) (Cons key out))))

@@ -130,17 +130,17 @@ def main() -> None:
             source = work / 'Text.Multipart.cinch'
             contents = source.read_text()
             replacements = [
-                ('  escape-end input at =', '\n  -- | Copy ordinary disposition runs', """  escape-end input at = if at < bytes-len input then
-    let byte = bytes-get input at in
+                ('  escape-end input at =', '\n  -- | Copy ordinary disposition runs', """  escape-end input at = if at < bytes/len input then
+    let byte = bytes/get input at in
     if byte == 13 || byte == 10 || byte == 34 || byte == 92 then at else escape-end input (at + 1)
     else at
 """),
-                ('  find-byte input at needle =', '\n  -- | Return the first target byte', """  find-byte input at needle = if at < bytes-len input then
-    if bytes-get input at == u8-to-nat needle then at else find-byte input (at + 1) needle
+                ('  find-byte input at needle =', '\n  -- | Return the first target byte', """  find-byte input at needle = if at < bytes/len input then
+    if bytes/get input at == u8-to-nat needle then at else find-byte input (at + 1) needle
     else at
 """),
-                ('  prefix-at input at prefix index =', '\n  -- | Test a complete raw prefix', """  prefix-at input at prefix index = if index < bytes-len prefix then
-    if at + index < bytes-len input then bytes-get input (at + index) == bytes-get prefix index && prefix-at input at prefix (index + 1) else False
+                ('  prefix-at input at prefix index =', '\n  -- | Test a complete raw prefix', """  prefix-at input at prefix index = if index < bytes/len prefix then
+    if at + index < bytes/len input then bytes/get input (at + index) == bytes/get prefix index && prefix-at input at prefix (index + 1) else False
     else True
 """)]
             for begin, end, replacement in replacements:

@@ -6,28 +6,29 @@
 -- completely before matching, including patterns whose first term fails.
 -- Complete scans use portable 16-byte SIMD lanes with bounded loads and exact tails.
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/char
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 
-export path-clean, path-base, path-dir, path-ext, path-is-absolute, path-join, path-split
-export PathPatternError, InvalidPathPattern, path-pattern-error-message
-export PathPattern, path-pattern, path-pattern-match, path-match
+export clean, base, dir, ext, is-absolute, join, split
+export PatternError, InvalidPathPattern, pattern-error-message
+export Pattern, pattern, pattern-match, match
 
 -- | Length of a Bytes buffer as U64.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Allocate Bytes from a signed length, returning empty on negative sizes.
 alloc-bytes-i64: I64 -> Bytes
-alloc-bytes-i64 n = if 0 <= n then bytes-new (nat-from-i64 n) else bytes-new 0
+alloc-bytes-i64 n = if 0 <= n then new (from-i64 n) else new 0
 
 -- | Allocate Bytes from a U64 length, clamping values >= 2^63 to i64::MAX so heap checks catch OOM instead of wrapping.
 alloc-bytes-u64: U64 -> Bytes
@@ -44,7 +45,7 @@ add-bounded-u64 a b = case checked-add-u64 a b of
 -- | Convert a bounded U64 offset/length (< 2^63) to Nat for Stage 0 Bytes primitives.
 u64-to-nat: U64 -> Nat
 u64-to-nat n = case checked-u64-to-i64 n of
-  Some ni -> (case checked-nat-from-i64 ni of Some v -> v; None -> 0)
+  Some ni -> (case checked-from-i64 ni of Some v -> v; None -> 0)
   None -> 0
 
 -- | Copy a U64 slice between buffers when both bounds fit.
@@ -54,23 +55,23 @@ copy-slice-u64 dst src di si cnt =
     (Some dii, Some sii, Some ci) ->
       if 0 <= dii && 0 <= sii && 0 <= ci then
         let
-          din = nat-from-i64 dii
-          sin = nat-from-i64 sii
-          cn = nat-from-i64 ci
-        in if din + cn <= bytes-len dst && sin + cn <= bytes-len src then bytes-copy-range dst src din sin cn else ()
+          din = from-i64 dii
+          sin = from-i64 sii
+          cn = from-i64 ci
+        in if din + cn <= bytes/len dst && sin + cn <= bytes/len src then copy-range dst src din sin cn else ()
       else ()
     _ -> ()
 
 -- | Read a byte at a U64 offset, returning 0 if out of range.
 byte-at-u64: Bytes -> U64 -> U8
 byte-at-u64 b at = case checked-u64-to-i64 at of
-  Some i -> if 0 <= i && i < bytes-len-i64 b then bytes-get-u8-at b i else 0
+  Some i -> if 0 <= i && i < len-i64 b then get-u8-at b i else 0
   None -> 0
 
 -- | Write a byte at a U64 offset when in range.
 set-byte-u64: Bytes -> U64 -> U8 -> Unit
 set-byte-u64 b at v = case checked-u64-to-i64 at of
-  Some i -> if 0 <= i && i < bytes-len-i64 b then bytes-set-u8-at b i v else ()
+  Some i -> if 0 <= i && i < len-i64 b then set-u8-at b i v else ()
   None -> ()
 
 -- | Copy an exact byte interval, preserving UTF-8 whenever its boundaries separate path components.
@@ -81,13 +82,13 @@ interval input start end = if le-u64 start end && le-u64 end (bytes-len-u64 inpu
     out = alloc-bytes-u64 count
     _ = copy-slice-u64 out input 0 start count
   in out
-  else bytes-new 0
+  else new 0
 
 -- | Convert an already checked UTF-8 path interval to independent immutable text.
 text-interval: Bytes -> U64 -> U64 -> String
-text-interval input start end = case string-from-bytes (interval input start end) of
+text-interval input start end = case from-bytes (interval input start end) of
   Some text -> text
-  None -> empty-string
+  None -> empty
 
 -- | Convert a checked physical-buffer result to a U64 offset outside the machine loop.
 path-index: I64 -> U64
@@ -103,8 +104,8 @@ meta-mask16 chunk =
 -- | Finish a forward scan tail using exact bounded one-byte reads.
 forward-tail: Bytes -> I64 -> I64 -> U8 -> I64
 forward-tail input at end mode =
-  if 0 <= at && at < end && at < bytes-len-i64 input then
-    let byte = bytes-get-u8-at input at in
+  if 0 <= at && at < end && at < len-i64 input then
+    let byte = get-u8-at input at in
     let stop = if eq-u8 mode 0 then eq-u8 byte 47 else if eq-u8 mode 1 then not (eq-u8 byte 47) else eq-u8 byte 42 || eq-u8 byte 63 || eq-u8 byte 91 || eq-u8 byte 92 in
     if stop then at else forward-tail input (wrapping-add-i64 at 1) end mode
   else end
@@ -113,15 +114,15 @@ forward-tail input at end mode =
 #[diverges]
 seek-forward: Bytes -> I64 -> I64 -> I64
 seek-forward input at end =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   let limit = if le-i64 end n then end else n in
   if 16 <= limit && 0 <= at then
-    let nl = nat-from-i64 limit in
-    let nb = nat-from-i64 n in
+    let nl = from-i64 limit in
+    let nb = from-i64 n in
     if 16 <= nl && nl <= nb then
-      let ni = nat-from-i64 at in
+      let ni = from-i64 at in
       if ni <= nl - 16 then
-        let mask = simd-u8x16-movemask (simd-u8x16-cmpeq (bytes-load-u128 input ni) (simd-u8x16-splat 47)) in
+        let mask = simd-u8x16-movemask (simd-u8x16-cmpeq (load-u128 input ni) (simd-u8x16-splat 47)) in
         if ne-u32 mask 0 then wrapping-add-i64 at (u32-to-i64 (trailing-zeros-u32 mask))
         else seek-forward input (wrapping-add-i64 at 16) limit
       else forward-tail input at limit 0
@@ -132,15 +133,15 @@ seek-forward input at end =
 #[diverges]
 skip-forward: Bytes -> I64 -> I64 -> I64
 skip-forward input at end =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   let limit = if le-i64 end n then end else n in
   if 16 <= limit && 0 <= at then
-    let nl = nat-from-i64 limit in
-    let nb = nat-from-i64 n in
+    let nl = from-i64 limit in
+    let nb = from-i64 n in
     if 16 <= nl && nl <= nb then
-      let ni = nat-from-i64 at in
+      let ni = from-i64 at in
       if ni <= nl - 16 then
-        let mask = bit-xor-u32 (simd-u8x16-movemask (simd-u8x16-cmpeq (bytes-load-u128 input ni) (simd-u8x16-splat 47))) 65535 in
+        let mask = bit-xor-u32 (simd-u8x16-movemask (simd-u8x16-cmpeq (load-u128 input ni) (simd-u8x16-splat 47))) 65535 in
         if ne-u32 mask 0 then wrapping-add-i64 at (u32-to-i64 (trailing-zeros-u32 mask))
         else skip-forward input (wrapping-add-i64 at 16) limit
       else forward-tail input at limit 1
@@ -151,15 +152,15 @@ skip-forward input at end =
 #[diverges]
 meta-forward: Bytes -> I64 -> I64 -> I64
 meta-forward input at end =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   let limit = if le-i64 end n then end else n in
   if 16 <= limit && 0 <= at then
-    let nl = nat-from-i64 limit in
-    let nb = nat-from-i64 n in
+    let nl = from-i64 limit in
+    let nb = from-i64 n in
     if 16 <= nl && nl <= nb then
-      let ni = nat-from-i64 at in
+      let ni = from-i64 at in
       if ni <= nl - 16 then
-        let mask = meta-mask16 (bytes-load-u128 input ni) in
+        let mask = meta-mask16 (load-u128 input ni) in
         if ne-u32 mask 0 then wrapping-add-i64 at (u32-to-i64 (trailing-zeros-u32 mask))
         else meta-forward input (wrapping-add-i64 at 16) limit
       else forward-tail input at limit 2
@@ -169,10 +170,10 @@ meta-forward input at end =
 -- | Finish a backwards matching block or short prefix without reading before its start.
 backward-tail: Bytes -> I64 -> I64 -> U8 -> I64
 backward-tail input end original mode =
-  if 0 < end && end <= bytes-len-i64 input then
+  if 0 < end && end <= len-i64 input then
     let previous = wrapping-sub-i64 end 1 in
-    if 0 <= previous && previous < bytes-len-i64 input then
-      let byte = bytes-get-u8-at input previous in
+    if 0 <= previous && previous < len-i64 input then
+      let byte = get-u8-at input previous in
       if eq-u8 mode 0 then
         if eq-u8 byte 47 then backward-tail input previous original mode else end
       else if eq-u8 mode 1 then
@@ -187,14 +188,14 @@ backward-tail input end original mode =
 #[diverges]
 trim-backward: Bytes -> I64 -> I64
 trim-backward input end =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   let limit = if le-i64 end n then end else n in
   if 16 <= limit then
-    let nl = nat-from-i64 limit in
-    let nb = nat-from-i64 n in
+    let nl = from-i64 limit in
+    let nb = from-i64 n in
     if 16 <= nl && nl <= nb then
       let off = nl - 16 in
-      let chunk = bytes-load-u128 input off in
+      let chunk = load-u128 input off in
       let mask = bit-xor-u32 (simd-u8x16-movemask (simd-u8x16-cmpeq chunk (simd-u8x16-splat 47))) 65535 in
       if eq-u32 mask 0 then trim-backward input (wrapping-sub-i64 limit 16)
       else wrapping-add-i64 (wrapping-sub-i64 limit 16) (u32-to-i64 (wrapping-sub-u32 32 (leading-zeros-u32 mask)))
@@ -205,14 +206,14 @@ trim-backward input end =
 #[diverges]
 seek-backward: Bytes -> I64 -> I64
 seek-backward input end =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   let limit = if le-i64 end n then end else n in
   if 16 <= limit then
-    let nl = nat-from-i64 limit in
-    let nb = nat-from-i64 n in
+    let nl = from-i64 limit in
+    let nb = from-i64 n in
     if 16 <= nl && nl <= nb then
       let off = nl - 16 in
-      let chunk = bytes-load-u128 input off in
+      let chunk = load-u128 input off in
       let mask = simd-u8x16-movemask (simd-u8x16-cmpeq chunk (simd-u8x16-splat 47)) in
       if eq-u32 mask 0 then seek-backward input (wrapping-sub-i64 limit 16)
       else wrapping-add-i64 (wrapping-sub-i64 limit 16) (u32-to-i64 (wrapping-sub-u32 32 (leading-zeros-u32 mask)))
@@ -223,14 +224,14 @@ seek-backward input end =
 #[diverges]
 extension-backward: Bytes -> I64 -> I64 -> I64
 extension-backward input end original =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   let limit = if le-i64 end n then end else n in
   if 16 <= limit then
-    let nl = nat-from-i64 limit in
-    let nb = nat-from-i64 n in
+    let nl = from-i64 limit in
+    let nb = from-i64 n in
     if 16 <= nl && nl <= nb then
       let off = nl - 16 in
-      let chunk = bytes-load-u128 input off in
+      let chunk = load-u128 input off in
       let both = bit-or-u128 (simd-u8x16-cmpeq chunk (simd-u8x16-splat 47)) (simd-u8x16-cmpeq chunk (simd-u8x16-splat 46)) in
       if eq-u32 (simd-u8x16-movemask both) 0 then extension-backward input (wrapping-sub-i64 limit 16) original
       else backward-tail input limit original 2
@@ -240,7 +241,7 @@ extension-backward input end original =
 -- | Find the next slash in the checked backing interval.
 next-slash: Bytes -> U64 -> U64
 next-slash input i =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   case checked-u64-to-i64 i of
     Some ii -> if 0 <= ii && le-i64 ii len then path-index (seek-forward input ii len) else wrapping-i64-to-u64 len
     None -> wrapping-i64-to-u64 len
@@ -248,7 +249,7 @@ next-slash input i =
 -- | Skip repeated separators in complete sixteen-byte blocks and then an exact scalar fringe.
 skip-slashes: Bytes -> U64 -> U64
 skip-slashes input i =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   case checked-u64-to-i64 i of
     Some ii -> if 0 <= ii && le-i64 ii len then path-index (skip-forward input ii len) else wrapping-i64-to-u64 len
     None -> wrapping-i64-to-u64 len
@@ -257,58 +258,58 @@ skip-slashes input i =
 trim-slashes: Bytes -> U64 -> U64
 trim-slashes input end =
   case checked-u64-to-i64 end of
-    Some ei -> if 0 <= ei && le-i64 ei (bytes-len-i64 input) then path-index (trim-backward input ei) else 0
+    Some ei -> if 0 <= ei && le-i64 ei (len-i64 input) then path-index (trim-backward input ei) else 0
     None -> 0
 
 -- | Find the byte immediately after the last slash in a complete prefix, or zero.
 after-last-slash: Bytes -> U64 -> U64
 after-last-slash input end =
   case checked-u64-to-i64 end of
-    Some ei -> if 0 <= ei && le-i64 ei (bytes-len-i64 input) then path-index (seek-backward input ei) else 0
+    Some ei -> if 0 <= ei && le-i64 ei (len-i64 input) then path-index (seek-backward input ei) else 0
     None -> 0
 
 -- | Whether a path starts with /; no normalization or filesystem lookup is performed.
-path-is-absolute: String -> Bool
-path-is-absolute path = case string-char-at path 0 of Some char -> eq-u32 (char-to-u32 char) 47; None -> False
+is-absolute: String -> Bool
+is-absolute path = case char-at path 0 of Some char -> eq-u32 (to-u32 char) 47; None -> False
 
 -- | Return the final nonempty component, / for slash-only paths, and . for empty input.
-path-base: String -> String
-path-base path =
+base: String -> String
+base path =
   let
-    input = string-to-bytes path
+    input = to-bytes path
     n = bytes-len-u64 input
     end = trim-slashes input n
   in if eq-u64 end 0 then (if eq-u64 n 0 then "." else "/")
   else text-interval input (after-last-slash input end) end
 
 -- | Split immediately after the final slash, preserving repeated and trailing separators.
-path-split: String -> (String, String)
-path-split path =
-  let input = string-to-bytes path in let n = bytes-len-u64 input in
+split: String -> (String, String)
+split path =
+  let input = to-bytes path in let n = bytes-len-u64 input in
   let at = after-last-slash input n in (text-interval input 0 at, text-interval input at n)
 
 -- | Return the cleaned directory portion, using . when no directory is present.
-path-dir: String -> String
-path-dir path =
-  let input = string-to-bytes path in clean-bytes (interval input 0 (after-last-slash input (bytes-len-u64 input)))
+dir: String -> String
+dir path =
+  let input = to-bytes path in clean-bytes (interval input 0 (after-last-slash input (bytes-len-u64 input)))
 
 -- | Find the final dot in the last component, stopping at a slash.
 extension-start: Bytes -> U64 -> U64
 extension-start input end =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   case checked-u64-to-i64 end of
     Some ei -> if 0 <= ei && le-i64 ei len then path-index (extension-backward input ei ei) else wrapping-i64-to-u64 len
     None -> wrapping-i64-to-u64 len
 
 -- | Return the final dot and following bytes of the last component, or empty text.
 -- Leading dots count as extensions; a path ending in / has no extension.
-path-ext: String -> String
-path-ext path = let input = string-to-bytes path in let n = bytes-len-u64 input in text-interval input (extension-start input n) n
+ext: String -> String
+ext path = let input = to-bytes path in let n = bytes-len-u64 input in text-interval input (extension-start input n) n
 
 -- | Lexically collapse separators and dot components; an empty result becomes .
 -- Rooted parent components stop at /; leading relative parent components are retained.
-path-clean: String -> String
-path-clean path = clean-bytes (string-to-bytes path)
+clean: String -> String
+clean path = clean-bytes (to-bytes path)
 
 -- | Clean an owned input byte buffer into one private output stack of at most its length.
 clean-bytes: Bytes -> String
@@ -369,7 +370,7 @@ join-size: List String -> U64 -> Bool -> U64
 join-size elements total seen = case elements of
   Nil -> total
   Cons first rest ->
-    let flen = wrapping-i64-to-u64 (string-byte-length-i64 first) in
+    let flen = wrapping-i64-to-u64 (byte-length-i64 first) in
     if eq-u64 flen 0 then join-size rest total seen
     else
       let with-sep = if seen then add-bounded-u64 flen 1 else flen in
@@ -380,10 +381,10 @@ join-into: List String -> Bytes -> U64 -> Bool -> Unit
 join-into elements out at seen = case elements of
   Nil -> ()
   Cons first rest ->
-    if eq-i64 (string-byte-length-i64 first) 0 then join-into rest out at seen
+    if eq-i64 (byte-length-i64 first) 0 then join-into rest out at seen
     else
       let
-        source = string-to-bytes first
+        source = to-bytes first
         slen = bytes-len-u64 source
         oi = if seen then wrapping-add-u64 at 1 else at
       in if le-u64 (add-bounded-u64 oi slen) (bytes-len-u64 out) then
@@ -395,20 +396,20 @@ join-into elements out at seen = case elements of
 
 -- | Join nonempty path elements with / and clean the result; all-empty input returns empty text.
 -- Later absolute-looking elements do not discard preceding elements.
-path-join: List String -> String
-path-join elements =
+join: List String -> String
+join elements =
   let n = join-size elements 0 False in
-  if eq-u64 n 0 then empty-string else
+  if eq-u64 n 0 then empty else
     let out = alloc-bytes-u64 n in let copied = join-into elements out 0 False in clean-bytes out
 
 -- | A shell pattern contains an incomplete escape or malformed Unicode range class.
-data PathPatternError
+data PatternError
   -- | The complete pattern cannot be interpreted by the shell-pattern grammar.
-  | InvalidPathPattern: PathPatternError
+  | InvalidPathPattern: PatternError
 
 -- | Render the stable malformed-pattern diagnostic.
-path-pattern-error-message: PathPatternError -> String
-path-pattern-error-message error = "syntax error in pattern"
+pattern-error-message: PatternError -> String
+pattern-error-message error = "syntax error in pattern"
 
 -- | One private compiled matching term; literal byte runs preserve exact UTF-8 wire values.
 data PathTerm
@@ -422,25 +423,25 @@ data PathTerm
   | GlobClass: Bool -> List (U32, U32) -> PathTerm
 
 -- | An immutable, fully checked shell pattern reusable across independent path names.
-data PathPattern
+data Pattern
   -- | Private complete list of compiled terms and owned literal buffers.
-  | CompiledPattern: List PathTerm -> PathPattern
+  | CompiledPattern: List PathTerm -> Pattern
 
 -- | Find the next metacharacter with a machine-counter SIMD loop.
 literal-end: Bytes -> U64 -> U64
 literal-end pattern at =
-  let len = bytes-len-i64 pattern in
+  let len = len-i64 pattern in
   case checked-u64-to-i64 at of
     Some ai -> if 0 <= ai && le-i64 ai len then path-index (meta-forward pattern ai len) else wrapping-i64-to-u64 len
     None -> wrapping-i64-to-u64 len
 
 -- | Parse a complete pattern, rejecting malformed suffixes even when an earlier term cannot match.
-path-pattern: String -> Result PathPatternError PathPattern
-path-pattern pattern = parse-pattern (string-to-bytes pattern) 0 Nil
+pattern: String -> Result PatternError Pattern
+pattern pattern = parse-pattern (to-bytes pattern) 0 Nil
 
 -- | Build matching terms without exposing mutable pattern or lookup storage.
 #[diverges]
-parse-pattern: Bytes -> U64 -> List PathTerm -> Result PathPatternError PathPattern
+parse-pattern: Bytes -> U64 -> List PathTerm -> Result PatternError Pattern
 parse-pattern pattern at reversed =
   let plen = bytes-len-u64 pattern in
   if lt-u64 at plen then
@@ -463,10 +464,10 @@ parse-pattern pattern at reversed =
 
 -- | Convert a bounded UTF-8 byte width (1..4) to U64.
 width-to-u64: Nat -> U64
-width-to-u64 w = if w <= 4 then wrapping-i64-to-u64 (nat-to-i64 w) else 1
+width-to-u64 w = if w <= 4 then wrapping-i64-to-u64 (to-i64 w) else 1
 
 -- | Parse one optionally escaped class scalar, requiring a following range delimiter.
-class-scalar: Bytes -> U64 -> Result PathPatternError (U32, U64)
+class-scalar: Bytes -> U64 -> Result PatternError (U32, U64)
 class-scalar pattern at =
   let plen = bytes-len-u64 pattern in
   if lt-u64 at plen then
@@ -478,7 +479,7 @@ class-scalar pattern at =
         Some pair -> case pair of
           (char, width) ->
             let next = wrapping-add-u64 start (width-to-u64 width) in
-            if lt-u64 next plen then Ok (char-to-u32 char, next) else Err InvalidPathPattern
+            if lt-u64 next plen then Ok (to-u32 char, next) else Err InvalidPathPattern
   else Err InvalidPathPattern
 
 -- | Check if a list is non-empty.
@@ -489,7 +490,7 @@ non-empty-ranges xs = case xs of
 
 -- | Parse a nonempty range union through its closing bracket; descending ranges remain empty ranges.
 #[diverges]
-parse-class: Bytes -> U64 -> List (U32, U32) -> Result PathPatternError (U64, List (U32, U32))
+parse-class: Bytes -> U64 -> List (U32, U32) -> Result PatternError (U64, List (U32, U32))
 parse-class pattern at reversed =
   let plen = bytes-len-u64 pattern in
   if lt-u64 at plen then
@@ -507,7 +508,7 @@ parse-class pattern at reversed =
 -- | Decode a scalar at an arbitrary byte position; a skipped UTF-8 continuation is one replacement scalar.
 match-scalar: Bytes -> U64 -> (U32, U64)
 match-scalar name at = case utf8-at name (u64-to-nat at) of
-  Some pair -> case pair of (char, width) -> (char-to-u32 char, width-to-u64 width)
+  Some pair -> case pair of (char, width) -> (to-u32 char, width-to-u64 width)
   None -> (65533, 1)
 
 -- | Match one Unicode scalar against an immutable union of inclusive ranges.
@@ -520,15 +521,15 @@ in-ranges char ranges = case ranges of
 equal-literal: Bytes -> Bytes -> I64 -> I64 -> I64 -> Bool
 equal-literal left right li ri remaining =
   if 16 <= remaining && 0 <= li && 0 <= ri then
-    let ln = bytes-len-i64 left in
-    let rn = bytes-len-i64 right in
+    let ln = len-i64 left in
+    let rn = len-i64 right in
     if 16 <= ln && 16 <= rn then
-      let nln = nat-from-i64 ln in
-      let nrn = nat-from-i64 rn in
-      let nli = nat-from-i64 li in
-      let nri = nat-from-i64 ri in
+      let nln = from-i64 ln in
+      let nrn = from-i64 rn in
+      let nli = from-i64 li in
+      let nri = from-i64 ri in
       if 16 <= nln && 16 <= nrn && nli <= nln - 16 && nri <= nrn - 16 then
-        if eq-u128 (bytes-load-u128 left nli) (bytes-load-u128 right nri) then
+        if eq-u128 (load-u128 left nli) (load-u128 right nri) then
           equal-literal left right (wrapping-add-i64 li 16) (wrapping-add-i64 ri 16) (wrapping-sub-i64 remaining 16)
         else False
       else False
@@ -539,8 +540,8 @@ equal-literal left right li ri remaining =
 equal-literal-tail: Bytes -> Bytes -> I64 -> I64 -> I64 -> Bool
 equal-literal-tail left right li ri remaining =
   if 0 < remaining then
-    if 0 <= li && li < bytes-len-i64 left && 0 <= ri && ri < bytes-len-i64 right then
-      if eq-u8 (bytes-get-u8-at left li) (bytes-get-u8-at right ri) then
+    if 0 <= li && li < len-i64 left && 0 <= ri && ri < len-i64 right then
+      if eq-u8 (get-u8-at left li) (get-u8-at right ri) then
         equal-literal-tail left right (wrapping-add-i64 li 1) (wrapping-add-i64 ri 1) (wrapping-sub-i64 remaining 1)
       else False
     else False
@@ -552,7 +553,7 @@ literal-matches literal name at =
   case (checked-u64-to-i64 at, checked-add-u64 at (bytes-len-u64 literal)) of
     (Some ai, Some end-u) ->
       if le-u64 end-u (bytes-len-u64 name) then
-        equal-literal literal name 0 ai (bytes-len-i64 literal)
+        equal-literal literal name 0 ai (len-i64 literal)
       else False
     _ -> False
 
@@ -619,11 +620,11 @@ match-terms terms name at = case drop-stars terms False of
 
 -- | Match a reusable checked pattern against an entire path name.
 -- Pattern state and path text remain immutable across repeated calls.
-path-pattern-match: PathPattern -> String -> Bool
-path-pattern-match pattern name = case pattern of CompiledPattern terms -> match-terms terms (string-to-bytes name) 0
+pattern-match: Pattern -> String -> Bool
+pattern-match pattern name = case pattern of CompiledPattern terms -> match-terms terms (to-bytes name) 0
 
 -- | Check and match a shell pattern against the entire UTF-8 path name.
-path-match: String -> String -> Result PathPatternError Bool
-path-match pattern name = case path-pattern pattern of
+match: String -> String -> Result PatternError Bool
+match source name = case pattern source of
   Err error -> Err error
-  Ok compiled -> Ok (path-pattern-match compiled name)
+  Ok compiled -> Ok (pattern-match compiled name)

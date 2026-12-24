@@ -113,7 +113,7 @@ fn ws_partition(claim: &str, extra: Option<&str>) -> (String, Vec<String>) {
                 let callee = if split { "wire-ws-header-part-claim" } else { claim };
                 let call_extra = if split { format!(" {part}") } else { extra_arg.clone() };
                 source.push_str(&format!(
-                    "  {name} :: WsParserState -> I64 -> U32 -> U32 -> Bool -> U8 -> U32 -> U64{extra_type} ->{{MVar}} Bool\n  {name} ps base off cap fin opcode key plen{extra_arg} =\n    if ({guard}) then {callee} ps base off cap fin opcode {mask} key plen{call_extra} else True\n"
+                    "  {name} :: frame/ParserState -> I64 -> U32 -> U32 -> Bool -> U8 -> U32 -> U64{extra_type} ->{{MVar}} Bool\n  {name} ps base off cap fin opcode key plen{extra_arg} =\n    if ({guard}) then {callee} ps base off cap fin opcode {mask} key plen{call_extra} else True\n"
                 ));
                 names.push(name);
             }
@@ -245,9 +245,9 @@ fn wire_actual_codec_proofs_reject_well_typed_body_mutants() {
     // Prove each original before its first mutant, even when this test is run
     // alone. A parse/type/lowering error is never accepted as a counterexample.
     let cases = [
-        ("quic-invalid-result", &quic, "varint-decoded-err _ = VarintDecoded 0 0 0 0 0", "varint-decoded-err _ = VarintDecoded 0 0 1 0 0", quic_trace_src(), "wire-quic-empty-claim"),
-        ("quic-truncation-bound", &quic, "if lt-u32 rem 4 then varint-decoded-err ()", "if lt-u32 rem 3 then varint-decoded-err ()", quic_trace_src(), "wire-quic-truncated-claim"),
-        ("ws-truncation-status", &ws, "if lt-u32 avail 2 then header-err ws-parse-need-more 0", "if lt-u32 avail 2 then header-err ws-parse-err-protocol 0", ws_trace.as_str(), "wire-ws-truncated-claim-short-unmasked"),
+        ("quic-invalid-result", &quic, "decoded-err _ = Decoded 0 0 0 0 0", "decoded-err _ = Decoded 0 0 1 0 0", quic_trace_src(), "wire-quic-empty-claim"),
+        ("quic-truncation-bound", &quic, "if lt-u32 rem 4 then decoded-err ()", "if lt-u32 rem 3 then decoded-err ()", quic_trace_src(), "wire-quic-truncated-claim"),
+        ("ws-truncation-status", &ws, "if lt-u32 avail 2 then header-err parse-need-more 0", "if lt-u32 avail 2 then header-err parse-err-protocol 0", ws_trace.as_str(), "wire-ws-truncated-claim-short-unmasked"),
         ("quic-one-tag", &quic, "quic-varint-pack1b v = wrapping-u64-to-u8 v", "quic-varint-pack1b v = bit-or-u8 0x40 (wrapping-u64-to-u8 v)", quic_trace_src(), "wire-quic-raw-claim"),
         ("quic-two-tag", &quic, "quic-varint-pack2b-b0 v = bit-or-u8 0x40", "quic-varint-pack2b-b0 v = bit-or-u8 0x80", quic_trace_src(), "wire-quic-fixed2b-claim"),
         ("quic-eight-tag", &quic, "quic-varint-pack8b v = swap-bytes-u64 (bit-or-u64 0xc000000000000000 v)", "quic-varint-pack8b v = swap-bytes-u64 (bit-or-u64 0x8000000000000000 v)", quic_trace_src(), "wire-quic-fixed8b-claim"),

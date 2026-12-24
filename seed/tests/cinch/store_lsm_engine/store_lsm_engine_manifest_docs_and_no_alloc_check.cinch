@@ -1,18 +1,20 @@
 
+import store/lsm/engine as engine
+import data/int as int
 import data/bool
 import data/machine
 import data/option
 import engine/types
 import prim/atomic
-import store/lsm/bloom
+import store/lsm/bloom as bloom
 import store/lsm/buffer-pool
 import store/lsm/mem-table
 import store/lsm/compaction
-import store/lsm/engine
+import store/lsm/engine (status-found, Engine, config-default, new, active-memtable, get-cached-raw)
 
 -- Compile-time #[no-alloc] audit across MemTable, Compaction, and Engine hot paths.
 #[no-alloc]
-audit-lsm-no-alloc: LsmMemTable -> LsmEngine -> I64 -> I64 -> I64 -> [MVar] U32
+audit-lsm-no-alloc: Table -> Engine -> I64 -> I64 -> I64 -> [MVar] U32
 audit-lsm-no-alloc mt eng kbuf vbuf obuf = do
   _k0 <- raw-store-u64 kbuf 0x303030305F79656B
   _v0 <- raw-store-u64 vbuf 0x1122334455667788
@@ -57,10 +59,10 @@ audit-lsm-no-alloc mt eng kbuf vbuf obuf = do
   ok-fz <- if memtable-is-frozen mt then eq-u32 r4 mt-err-frozen
     else eq-u32 0 1
   -- Engine #[no-alloc] cached lookup fast path
-  act <- lsm-active-memtable eng
+  act <- active-memtable eng
   _ins <- memtable-put-raw act kbuf 8 vbuf 8 7
-  glk <- lsm-get-cached-raw eng kbuf 8 obuf 64
-  ok-eng <- if eq-u32 glk.lg-status lsm-status-found then
+  glk <- get-cached-raw eng kbuf 8 obuf 64
+  ok-eng <- if eq-u32 glk.lg-status status-found then
       if eq-u32 glk.lg-val-len 8 then eq-u64 (raw-load-u64 obuf) 0xAABBCCDDEEFF0011
       else eq-u32 0 1
     else eq-u32 0 1
@@ -80,8 +82,8 @@ main = do
   dma <- engine-dma-alloc 4096 4096
   if not (memtable-is-valid mt) || eq-u64 dma 0 then 99
     else do
-      cfg <- lsm-config-default ()
-      case lsm-engine-new (fd-of 0) (fd-of 1) cfg of
+      cfg <- config-default ()
+      case new (fd-of 0) (fd-of 1) cfg of
         None -> do
           _0 <- memtable-destroy mt
           _1 <- engine-dma-free dma 4096
@@ -94,10 +96,10 @@ main = do
           rc <- audit-lsm-no-alloc mt eng kbuf vbuf obuf
           allocs <- engine-thread-alloc-count
           atomic-rcs <- engine-thread-atomic-rc-count
-          _d0 <- lsm-engine-destroy eng
+          _d0 <- engine/destroy eng
           _d1 <- memtable-destroy mt
           _d2 <- engine-dma-free dma 4096
-          if ne-u32 rc 0 then int-from-i64 (u32-to-i64 rc)
+          if ne-u32 rc 0 then int/from-i64 (u32-to-i64 rc)
             else if ne-u64 allocs 0 then 20
             else if ne-u64 atomic-rcs 0 then 21
             else 0

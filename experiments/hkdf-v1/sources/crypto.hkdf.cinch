@@ -6,10 +6,10 @@ import data/bytes
 import data/bytes/word
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
-import text/digest
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
+import text/digest (Digest, Sha256, Sha512, Sha1, Md5, bytes, hmac-sha256)
 
 export HkdfSize, HkdfHash, HkdfDescriptorError, HkdfBlockWidthOutOfRange, HkdfDigestWidthOutOfRange
 export HkdfError, HkdfLengthTooLarge, HkdfBufferTooLarge, HkdfDigestLengthMismatch, HkdfHashFailure, HkdfPolicyFailure, HkdfCounterLimit
@@ -91,10 +91,10 @@ hkdf-hash-output-size shape = case shape of HashShape block size -> size
 -- | Adapt every existing digest selector with its actual block and output widths.
 hkdf-digest-hash: Digest -> HkdfHash
 hkdf-digest-hash digest = case digest of
-  DigestSha256 -> HashShape 64 (OutputSize 32)
-  DigestSha512 -> HashShape 128 (OutputSize 64)
-  DigestSha1 -> HashShape 64 (OutputSize 20)
-  DigestMd5 -> HashShape 64 (OutputSize 16)
+  Sha256 -> HashShape 64 (OutputSize 32)
+  Sha512 -> HashShape 128 (OutputSize 64)
+  Sha1 -> HashShape 64 (OutputSize 20)
+  Md5 -> HashShape 64 (OutputSize 16)
 
 -- | Observe the exact output width of an existing digest selector.
 hkdf-digest-size: Digest -> HkdfSize
@@ -102,33 +102,33 @@ hkdf-digest-size digest = hkdf-hash-output-size (hkdf-digest-hash digest)
 
 -- | Copy complete input contents into a fresh owner before any caller callback can retain them.
 copy-bytes: Bytes -> Bytes
-copy-bytes input = let out = bytes-new (bytes-len input) in
-  let copied = bytes-copy-range out input 0 0 (bytes-len input) in out
+copy-bytes input = let out = new (len input) in
+  let copied = copy-range out input 0 0 (len input) in out
 
 -- | Materialize an absent salt as output-width zero bytes; preserve a supplied empty salt distinctly.
 snapshot-salt: HkdfSize -> Option Bytes -> Bytes
 snapshot-salt size salt = case salt of
-  None -> bytes-new (hkdf-size-value size)
+  None -> new (hkdf-size-value size)
   Some input -> copy-bytes input
 
 -- | Copy only the source prefix fitting the destination, including zero-width pads.
 copy-prefix: Bytes -> Bytes -> Unit
-copy-prefix out input = if bytes-len input <= bytes-len out then bytes-copy-range out input 0 0 (bytes-len input)
-  else bytes-copy-range out input 0 0 (bytes-len out)
+copy-prefix out input = if len input <= len out then copy-range out input 0 0 (len input)
+  else copy-range out input 0 0 (len out)
 
 -- | Form both HMAC pads with checked eight-byte word accesses and bytewise scalar fringes.
 fill-pads: Bytes -> Bytes -> Bytes -> Nat -> Unit
 fill-pads key inner outer position =
-  if position < bytes-len key && position < bytes-len inner && position < bytes-len outer then
-    if position + 8 <= bytes-len key && position + 8 <= bytes-len inner && position + 8 <= bytes-len outer then
-      let word = bytes-read-le64 key position in
-      let first = bytes-write-le64 inner position (pad-inner-word word) in
-      let second = bytes-write-le64 outer position (pad-outer-word word) in
+  if position < len key && position < len inner && position < len outer then
+    if position + 8 <= len key && position + 8 <= len inner && position + 8 <= len outer then
+      let word = read-le64 key position in
+      let first = write-le64 inner position (pad-inner-word word) in
+      let second = write-le64 outer position (pad-outer-word word) in
       fill-pads key inner outer (position + 8)
     else
-      let byte = wrapping-i64-to-u8 (nat-to-i64 (bytes-get key position)) in
-      let first = bytes-set inner position (u8-to-nat (bit-xor-u8 byte 54)) in
-      let second = bytes-set outer position (u8-to-nat (bit-xor-u8 byte 92)) in
+      let byte = wrapping-i64-to-u8 (to-i64 (get key position)) in
+      let first = set inner position (u8-to-nat (bit-xor-u8 byte 54)) in
+      let second = set outer position (u8-to-nat (bit-xor-u8 byte 92)) in
       fill-pads key inner outer (position + 1)
   else ()
 
@@ -148,17 +148,17 @@ prim pad-outer-word: U64 -> U64
 
 -- | Join two complete byte strings with one fresh buffer and checked bulk copies.
 join: forall e. Bytes -> Bytes -> Result (HkdfError e) Bytes
-join first second = let size = bytes-len first + bytes-len second in
+join first second = let size = len first + len second in
   if size <= 9223372036854775807 then
-    let out = bytes-new size in
-    let left = bytes-copy-range out first 0 0 (bytes-len first) in
-    let right = bytes-copy-range out second (bytes-len first) 0 (bytes-len second) in Ok out
+    let out = new size in
+    let left = copy-range out first 0 0 (len first) in
+    let right = copy-range out second (len first) 0 (len second) in Ok out
   else Err (HkdfBufferTooLarge size)
 
 -- | Validate a provider result before snapshotting it away from retained or reused aliases.
 checked-result: forall e. HkdfSize -> Bytes -> Result (HkdfError e) Bytes
-checked-result size value = if bytes-len value == hkdf-size-value size then Ok (copy-bytes value)
-  else Err (HkdfDigestLengthMismatch (hkdf-size-value size) (bytes-len value))
+checked-result size value = if len value == hkdf-size-value size then Ok (copy-bytes value)
+  else Err (HkdfDigestLengthMismatch (hkdf-size-value size) (len value))
 
 -- | Preserve digest effects and provider errors while isolating the exact returned digest bytes.
 checked-digest: forall e (fx: Row). HkdfSize -> (Bytes -> [..fx] Result e Bytes) -> Bytes -> [..fx] Result (HkdfError e) Bytes
@@ -180,16 +180,16 @@ hash-mac size digest inner outer message = case join inner message of
 use-key: forall e (fx: Row). HkdfHash -> (Bytes -> [..fx] Result e Bytes) -> Bytes -> ((Bytes -> [..fx] Result (HkdfError e) Bytes) -> [..fx] Result (HkdfError e) Bytes) -> [..fx] Result (HkdfError e) Bytes
 use-key shape digest key use =
   let block = hkdf-hash-block-size shape in
-  let normalized = bytes-new block in
+  let normalized = new block in
   let copied = copy-prefix normalized key in
-  let inner = bytes-new block in
-  let outer = bytes-new block in
+  let inner = new block in
+  let outer = new block in
   let padded = fill-pads normalized inner outer 0 in
   use (\message -> hash-mac (hkdf-hash-output-size shape) digest inner outer message)
 
 -- | Normalize long HMAC keys before exposing the prepared computation to its scoped continuation.
 prepare-hash: forall e (fx: Row). HkdfHash -> (Bytes -> [..fx] Result e Bytes) -> Bytes -> ((Bytes -> [..fx] Result (HkdfError e) Bytes) -> [..fx] Result (HkdfError e) Bytes) -> [..fx] Result (HkdfError e) Bytes
-prepare-hash shape digest key use = if bytes-len key > hkdf-hash-block-size shape then
+prepare-hash shape digest key use = if len key > hkdf-hash-block-size shape then
   case checked-digest (hkdf-hash-output-size shape) digest (copy-bytes key) of
     Err error -> Err error
     Ok normalized -> use-key shape digest normalized use
@@ -223,27 +223,27 @@ length-check size requested = let limit = hkdf-size-value size * 255 in
 
 -- | Construct one expansion message with exactly previous-block, context and counter bytes.
 block-message: forall e. Bytes -> Bytes -> InRange 0 255 Nat -> Result (HkdfError e) Bytes
-block-message previous info counter = let prefix = bytes-len previous + bytes-len info in
+block-message previous info counter = let prefix = len previous + len info in
   let size = prefix + 1 in
   if size <= 9223372036854775807 then
-    let out = bytes-new size in
-    let copied = bytes-copy-range out previous 0 0 (bytes-len previous) in
-    let context = bytes-copy-range out info (bytes-len previous) 0 (bytes-len info) in
-    let last = bytes-set out prefix counter in Ok out
+    let out = new size in
+    let copied = copy-range out previous 0 0 (len previous) in
+    let context = copy-range out info (len previous) 0 (len info) in
+    let last = set out prefix counter in Ok out
   else Err (HkdfBufferTooLarge size)
 
 -- | Copy one full or partial derived block into an independently owned bounded output prefix.
-write-block: (position <= bytes-len out) => (out: Bytes) -> (position: Nat) -> Bytes -> Nat
-write-block out position block = let remaining = bytes-len out - position in
-  if bytes-len block <= remaining then
-    let copied = bytes-copy-range out block position 0 (bytes-len block) in position + bytes-len block
+write-block: (position <= len out) => (out: Bytes) -> (position: Nat) -> Bytes -> Nat
+write-block out position block = let remaining = len out - position in
+  if len block <= remaining then
+    let copied = copy-range out block position 0 (len block) in position + len block
   else
-    let copied = bytes-copy-range out block position 0 remaining in bytes-len out
+    let copied = copy-range out block position 0 remaining in len out
 
 -- | Expand with a one-based counter and immutable previous digest; only the final result buffer is mutated.
 fill-output: forall e (fx: Row). (Bytes -> [..fx] Result (HkdfError e) Bytes) -> Bytes -> Bytes -> Bytes -> Nat -> Nat -> [..fx] Result (HkdfError e) Bytes
 fill-output mac info previous out position counter =
-  if position < bytes-len out then
+  if position < len out then
     if counter >= 1 && counter <= 255 then
       case block-message previous info counter of
         Err error -> Err error
@@ -255,7 +255,7 @@ fill-output mac info previous out position counter =
 
 -- | Allocate one final output buffer after validation, preserving zero-length output as a successful empty value.
 expand-output: forall e (fx: Row). Bytes -> Nat -> (Bytes -> [..fx] Result (HkdfError e) Bytes) -> [..fx] Result (HkdfError e) Bytes
-expand-output info requested mac = fill-output mac info (bytes-new 0) (bytes-new requested) 0 1
+expand-output info requested mac = fill-output mac info (new 0) (new requested) 0 1
 
 -- | Extract from complete snapshots with caller policy checked before any hash invocation.
 extract-core: forall e (fx: Row). HkdfSize -> (Bytes -> ((Bytes -> [..fx] Result (HkdfError e) Bytes) -> [..fx] Result (HkdfError e) Bytes) -> [..fx] Result (HkdfError e) Bytes) -> (HkdfOperation -> Bytes -> [..fx] Result e Unit) -> Bytes -> Option Bytes -> [..fx] Result (HkdfError e) Bytes
@@ -341,7 +341,7 @@ hkdf-key-hmac-with-policy size mac policy secret salt info requested = key-core 
 
 -- | Adapt an existing pure digest without changing its bytes or introducing new runtime primitives.
 native-digest: forall e. Digest -> Bytes -> Result e Bytes
-native-digest digest input = Ok (digest-bytes digest input)
+native-digest digest input = Ok (bytes digest input)
 
 -- | Adapt the existing dedicated HMAC-SHA256 runtime primitive with its exact fresh output.
 native-hmac256: forall e. Bytes -> Bytes -> Result e Bytes
@@ -350,25 +350,25 @@ native-hmac256 key message = Ok (hmac-sha256 key message)
 -- | Extract with any existing digest selector; SHA256 uses the existing dedicated HMAC primitive.
 hkdf-extract: forall e. Digest -> Bytes -> Option Bytes -> Result (HkdfError e) Bytes
 hkdf-extract digest secret salt = case digest of
-  DigestSha256 -> hkdf-extract-hmac (OutputSize 32) native-hmac256 secret salt
+  Sha256 -> hkdf-extract-hmac (OutputSize 32) native-hmac256 secret salt
   _ -> hkdf-extract-with (hkdf-digest-hash digest) (native-digest digest) secret salt
 
 -- | Expand with an existing digest selector and exact raw context octets.
 hkdf-expand: forall e. Digest -> Bytes -> Bytes -> Nat -> Result (HkdfError e) Bytes
 hkdf-expand digest key info requested = case digest of
-  DigestSha256 -> hkdf-expand-hmac (OutputSize 32) native-hmac256 key info requested
+  Sha256 -> hkdf-expand-hmac (OutputSize 32) native-hmac256 key info requested
   _ -> hkdf-expand-with (hkdf-digest-hash digest) (native-digest digest) key info requested
 
 -- | Derive with an existing digest selector, preserving an absent versus explicitly empty salt.
 hkdf-key: forall e. Digest -> Bytes -> Option Bytes -> Bytes -> Nat -> Result (HkdfError e) Bytes
 hkdf-key digest secret salt info requested = case digest of
-  DigestSha256 -> hkdf-key-hmac (OutputSize 32) native-hmac256 secret salt info requested
+  Sha256 -> hkdf-key-hmac (OutputSize 32) native-hmac256 secret salt info requested
   _ -> hkdf-key-with (hkdf-digest-hash digest) (native-digest digest) secret salt info requested
 
 -- | Encode textual context as UTF8 explicitly; raw context operations accept every byte string.
 hkdf-expand-text: forall e. Digest -> Bytes -> String -> Nat -> Result (HkdfError e) Bytes
-hkdf-expand-text digest key info requested = hkdf-expand digest key (string-to-bytes info) requested
+hkdf-expand-text digest key info requested = hkdf-expand digest key (to-bytes info) requested
 
 -- | Derive with explicitly UTF8-encoded textual context and an independent optional salt.
 hkdf-key-text: forall e. Digest -> Bytes -> Option Bytes -> String -> Nat -> Result (HkdfError e) Bytes
-hkdf-key-text digest secret salt info requested = hkdf-key digest secret salt (string-to-bytes info) requested
+hkdf-key-text digest secret salt info requested = hkdf-key digest secret salt (to-bytes info) requested

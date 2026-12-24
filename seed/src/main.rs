@@ -309,17 +309,6 @@ fn main() {
                     }
                 }
             }
-            "--interface-optimisations" => {
-                i += 1;
-                match rest.get(i) {
-                    Some(path) => opts.interface_optimisations = Some(PathBuf::from(path)),
-                    None => {
-                        eprintln!("cinch: --interface-optimisations needs a manifest path");
-                        exit(2);
-                    }
-                }
-            }
-            "--emit-interface-optimisations" => opts.emit_interface_optimisations = true,
             "--no-reclaim" => opts.no_reclaim = true,
             "--no-query-cache" => opts.no_query_cache = true,
             "--no-runtime-dispatch" => opts.no_runtime_dispatch = true,

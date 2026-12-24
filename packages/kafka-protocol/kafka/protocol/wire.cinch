@@ -5,91 +5,95 @@
 -- `Result WireError` diagnostics. All fixed-width integers use big-endian
 -- (network byte order) as specified by the Apache Kafka protocol.
 
+import data/string as string
+import data/bytes as bytes
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8, len)
+import data/bytes-builder (
+  BytesBuilder, with-capacity, push-u8, push-u16-be, push-u32-be, push-u64-be, push-bytes,
+  push-bytes-slice, finish)
 import data/core
 import data/machine
 import data/nat
 import data/result
-import data/string
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export WireError, WireUnexpectedEof, WireVarintOverflow, WireInvalidUtf8
-export WireInvalidLength, WireUnsupportedVersion, WireInvalidData
-export wire-error-message
+export Error, UnexpectedEof, VarintOverflow, InvalidUtf8
+export InvalidLength, UnsupportedVersion, InvalidData
+export error-message
 export put-u8, put-bool, put-i8, put-i16-be, put-i32-be, put-i64-be
 export put-u16-be, put-u32-be, put-u64-be, put-f64-be
 export put-uvarint, put-varint, put-uvarlong, put-varlong
 export put-raw-bytes, put-raw-slice
-export run-wire-put, run-wire-put-cap, run-wire-put-with
+export run-put, run-put-cap, run-put-with
 export get-u8, get-bool, get-i8, get-i16-be, get-i32-be, get-i64-be
 export get-u16-be, get-u32-be, get-u64-be, get-f64-be
 export get-uvarint, get-varint, get-uvarlong, get-varlong
 export get-raw-bytes
-export run-wire-get, run-wire-get-range
+export run-get, run-get-range
 
 -- ---------------------------------------------------------------------------
 -- Wire errors
 -- ---------------------------------------------------------------------------
 
-data WireError
-  | WireUnexpectedEof: String -> WireError
-  | WireVarintOverflow: String -> WireError
-  | WireInvalidUtf8: String -> WireError
-  | WireInvalidLength: String -> WireError
-  | WireUnsupportedVersion: String -> I16 -> WireError
-  | WireInvalidData: String -> WireError
+data Error
+  | UnexpectedEof: String -> Error
+  | VarintOverflow: String -> Error
+  | InvalidUtf8: String -> Error
+  | InvalidLength: String -> Error
+  | UnsupportedVersion: String -> I16 -> Error
+  | InvalidData: String -> Error
 
-wire-error-message: WireError -> String
-wire-error-message err = case err of
-  WireUnexpectedEof msg -> string-concat "wire unexpected EOF: " msg
-  WireVarintOverflow msg -> string-concat "wire varint overflow: " msg
-  WireInvalidUtf8 msg -> string-concat "wire invalid UTF-8: " msg
-  WireInvalidLength msg -> string-concat "wire invalid length: " msg
-  WireUnsupportedVersion msg ver ->
-    string-concat (string-concat "wire unsupported version " (string-from-i64 (i16-to-i64 ver)))
-      (string-concat " for " msg)
-  WireInvalidData msg -> string-concat "wire invalid data: " msg
+error-message: Error -> String
+error-message err = case err of
+  UnexpectedEof msg -> concat "wire unexpected EOF: " msg
+  VarintOverflow msg -> concat "wire varint overflow: " msg
+  InvalidUtf8 msg -> concat "wire invalid UTF-8: " msg
+  InvalidLength msg -> concat "wire invalid length: " msg
+  UnsupportedVersion msg ver ->
+    concat (concat "wire unsupported version " (string/from-i64 (i16-to-i64 ver)))
+      (concat " for " msg)
+  InvalidData msg -> concat "wire invalid data: " msg
 
 -- ---------------------------------------------------------------------------
 -- Linear BytesBuilder writers
 -- ---------------------------------------------------------------------------
 
 put-u8: BytesBuilder %1 -> U8 -> BytesBuilder
-put-u8 bb v = bb-push-u8 bb v
+put-u8 bb v = push-u8 bb v
 
 put-bool: BytesBuilder %1 -> Bool -> BytesBuilder
-put-bool bb v = bb-push-u8 bb (if v then 1 else 0)
+put-bool bb v = push-u8 bb (if v then 1 else 0)
 
 put-i8: BytesBuilder %1 -> I8 -> BytesBuilder
-put-i8 bb v = bb-push-u8 bb (wrapping-i8-to-u8 v)
+put-i8 bb v = push-u8 bb (wrapping-i8-to-u8 v)
 
 put-i16-be: BytesBuilder %1 -> I16 -> BytesBuilder
-put-i16-be bb v = bb-push-u16-be bb (wrapping-i16-to-u16 v)
+put-i16-be bb v = push-u16-be bb (wrapping-i16-to-u16 v)
 
 put-u16-be: BytesBuilder %1 -> U16 -> BytesBuilder
-put-u16-be bb v = bb-push-u16-be bb v
+put-u16-be bb v = push-u16-be bb v
 
 put-i32-be: BytesBuilder %1 -> I32 -> BytesBuilder
-put-i32-be bb v = bb-push-u32-be bb (wrapping-i32-to-u32 v)
+put-i32-be bb v = push-u32-be bb (wrapping-i32-to-u32 v)
 
 put-u32-be: BytesBuilder %1 -> U32 -> BytesBuilder
-put-u32-be bb v = bb-push-u32-be bb v
+put-u32-be bb v = push-u32-be bb v
 
 put-i64-be: BytesBuilder %1 -> I64 -> BytesBuilder
-put-i64-be bb v = bb-push-u64-be bb (wrapping-i64-to-u64 v)
+put-i64-be bb v = push-u64-be bb (wrapping-i64-to-u64 v)
 
 put-u64-be: BytesBuilder %1 -> U64 -> BytesBuilder
-put-u64-be bb v = bb-push-u64-be bb v
+put-u64-be bb v = push-u64-be bb v
 
 put-f64-be: BytesBuilder %1 -> F64 -> BytesBuilder
-put-f64-be bb v = bb-push-u64-be bb (f64-bits v)
+put-f64-be bb v = push-u64-be bb (f64-bits v)
 
 put-raw-bytes: BytesBuilder %1 -> Bytes -> BytesBuilder
-put-raw-bytes bb bs = bb-push-bytes bb bs
+put-raw-bytes bb bs = push-bytes bb bs
 
 put-raw-slice: BytesBuilder %1 -> Bytes -> I64 -> I64 -> BytesBuilder
-put-raw-slice bb bs off len = bb-push-bytes-slice bb bs off len
+put-raw-slice bb bs off len = push-bytes-slice bb bs off len
 
 -- | Unsigned 32-bit LEB128 varint (1 to 5 bytes).
 put-uvarint: BytesBuilder %1 -> U32 -> BytesBuilder
@@ -102,10 +106,10 @@ put-uvarint bb v = put-uvarint-bytes bb v 4
 put-uvarint-bytes: BytesBuilder %1 -> U32 -> Nat -> BytesBuilder
 put-uvarint-bytes bb v left =
   if left == 0 || lt-u32 v 128 then
-    bb-push-u8 bb (wrapping-u32-to-u8 v)
+    push-u8 bb (wrapping-u32-to-u8 v)
   else
     let low = bit-or-u8 (wrapping-u32-to-u8 (bit-and-u32 v 127)) 128 in
-    let bb1 = bb-push-u8 bb low in
+    let bb1 = push-u8 bb low in
     put-uvarint-bytes bb1 (wrapping-shr-u32 v 7) (left - 1)
 
 -- | Signed 32-bit ZigZag varint.
@@ -127,10 +131,10 @@ put-uvarlong bb v = put-uvarlong-bytes bb v 9
 put-uvarlong-bytes: BytesBuilder %1 -> U64 -> Nat -> BytesBuilder
 put-uvarlong-bytes bb v left =
   if left == 0 || lt-u64 v 128 then
-    bb-push-u8 bb (wrapping-u64-to-u8 v)
+    push-u8 bb (wrapping-u64-to-u8 v)
   else
     let low = bit-or-u8 (wrapping-u64-to-u8 (bit-and-u64 v 127)) 128 in
-    let bb1 = bb-push-u8 bb low in
+    let bb1 = push-u8 bb low in
     put-uvarlong-bytes bb1 (wrapping-shr-u64 v 7) (left - 1)
 
 -- | Signed 64-bit ZigZag varlong.
@@ -141,119 +145,119 @@ put-varlong bb v =
   let zz = bit-xor-u64 (wrapping-shl-u64 u 1) sign in
   put-uvarlong bb zz
 
-run-wire-put: (BytesBuilder %1 -> BytesBuilder) -> Bytes
-run-wire-put f = bb-finish (f (bb-with-capacity 128))
+run-put: (BytesBuilder %1 -> BytesBuilder) -> Bytes
+run-put f = finish (f (with-capacity 128))
 
-run-wire-put-cap: I64 -> (BytesBuilder %1 -> BytesBuilder) -> Bytes
-run-wire-put-cap cap f = bb-finish (f (bb-with-capacity cap))
+run-put-cap: I64 -> (BytesBuilder %1 -> BytesBuilder) -> Bytes
+run-put-cap cap f = finish (f (with-capacity cap))
 
-run-wire-put-with: forall a. (BytesBuilder %1 -> a -> BytesBuilder) -> a -> Bytes
-run-wire-put-with f x = bb-finish (f (bb-with-capacity 64) x)
+run-put-with: forall a. (BytesBuilder %1 -> a -> BytesBuilder) -> a -> Bytes
+run-put-with f x = finish (f (with-capacity 64) x)
 
 -- ---------------------------------------------------------------------------
 -- Bounds-checked cursor readers
 -- ---------------------------------------------------------------------------
 
-get-u8: Bytes -> I64 -> I64 -> Result WireError (U8, I64)
+get-u8: Bytes -> I64 -> I64 -> Result Error (U8, I64)
 get-u8 buf pos end =
-  if 0 <= pos && pos < end && end <= bytes-len-i64 buf then
-    Ok (bytes-get-u8-at buf pos, wrapping-add-i64 pos 1)
+  if 0 <= pos && pos < end && end <= len-i64 buf then
+    Ok (get-u8-at buf pos, wrapping-add-i64 pos 1)
   else
-    Err (WireUnexpectedEof "u8")
+    Err (UnexpectedEof "u8")
 
-get-bool: Bytes -> I64 -> I64 -> Result WireError (Bool, I64)
+get-bool: Bytes -> I64 -> I64 -> Result Error (Bool, I64)
 get-bool buf pos end = case get-u8 buf pos end of
   Err e -> Err e
   Ok (b, next) -> Ok (ne-u8 b 0, next)
 
-get-i8: Bytes -> I64 -> I64 -> Result WireError (I8, I64)
+get-i8: Bytes -> I64 -> I64 -> Result Error (I8, I64)
 get-i8 buf pos end = case get-u8 buf pos end of
   Err e -> Err e
   Ok (b, next) -> Ok (wrapping-u8-to-i8 b, next)
 
-get-u16-be: Bytes -> I64 -> I64 -> Result WireError (U16, I64)
+get-u16-be: Bytes -> I64 -> I64 -> Result Error (U16, I64)
 get-u16-be buf pos end =
-  if 0 <= pos && 0 <= end && end <= bytes-len-i64 buf then
+  if 0 <= pos && 0 <= end && end <= len-i64 buf then
     let p1 = wrapping-add-i64 pos 1 in
     if pos < end && 0 <= p1 && p1 < end then
-      let b0 = u8-to-u16 (bytes-get-u8-at buf pos) in
-      let b1 = u8-to-u16 (bytes-get-u8-at buf p1) in
+      let b0 = u8-to-u16 (get-u8-at buf pos) in
+      let b1 = u8-to-u16 (get-u8-at buf p1) in
       let val = bit-or-u16 (wrapping-shl-u16 b0 8) b1 in
       Ok (val, wrapping-add-i64 pos 2)
     else
-      Err (WireUnexpectedEof "u16")
+      Err (UnexpectedEof "u16")
   else
-    Err (WireUnexpectedEof "u16")
+    Err (UnexpectedEof "u16")
 
-get-i16-be: Bytes -> I64 -> I64 -> Result WireError (I16, I64)
+get-i16-be: Bytes -> I64 -> I64 -> Result Error (I16, I64)
 get-i16-be buf pos end = case get-u16-be buf pos end of
   Err e -> Err e
   Ok (u, next) -> Ok (wrapping-u16-to-i16 u, next)
 
-get-u32-be: Bytes -> I64 -> I64 -> Result WireError (U32, I64)
+get-u32-be: Bytes -> I64 -> I64 -> Result Error (U32, I64)
 get-u32-be buf pos end =
   if 0 <= pos && 0 <= end then
-    let npos = nat-from-i64 pos in
-    let nend = nat-from-i64 end in
-    if npos + 4 <= nend && nend <= bytes-len buf then
-      let le = bytes-load-le32 buf npos in
+    let npos = from-i64 pos in
+    let nend = from-i64 end in
+    if npos + 4 <= nend && nend <= bytes/len buf then
+      let le = load-le32 buf npos in
       Ok (swap-bytes-u32 le, wrapping-add-i64 pos 4)
     else
-      Err (WireUnexpectedEof "u32")
+      Err (UnexpectedEof "u32")
   else
-    Err (WireUnexpectedEof "u32")
+    Err (UnexpectedEof "u32")
 
-get-i32-be: Bytes -> I64 -> I64 -> Result WireError (I32, I64)
+get-i32-be: Bytes -> I64 -> I64 -> Result Error (I32, I64)
 get-i32-be buf pos end = case get-u32-be buf pos end of
   Err e -> Err e
   Ok (u, next) -> Ok (wrapping-u32-to-i32 u, next)
 
-get-u64-be: Bytes -> I64 -> I64 -> Result WireError (U64, I64)
+get-u64-be: Bytes -> I64 -> I64 -> Result Error (U64, I64)
 get-u64-be buf pos end =
   if 0 <= pos && 0 <= end then
-    let npos = nat-from-i64 pos in
-    let nend = nat-from-i64 end in
-    if npos + 8 <= nend && nend <= bytes-len buf then
-      let le = bytes-load-le64 buf npos in
+    let npos = from-i64 pos in
+    let nend = from-i64 end in
+    if npos + 8 <= nend && nend <= bytes/len buf then
+      let le = load-le64 buf npos in
       Ok (swap-bytes-u64 le, wrapping-add-i64 pos 8)
     else
-      Err (WireUnexpectedEof "u64")
+      Err (UnexpectedEof "u64")
   else
-    Err (WireUnexpectedEof "u64")
+    Err (UnexpectedEof "u64")
 
-get-i64-be: Bytes -> I64 -> I64 -> Result WireError (I64, I64)
+get-i64-be: Bytes -> I64 -> I64 -> Result Error (I64, I64)
 get-i64-be buf pos end = case get-u64-be buf pos end of
   Err e -> Err e
   Ok (u, next) -> Ok (wrapping-u64-to-i64 u, next)
 
-get-f64-be: Bytes -> I64 -> I64 -> Result WireError (F64, I64)
+get-f64-be: Bytes -> I64 -> I64 -> Result Error (F64, I64)
 get-f64-be buf pos end = case get-u64-be buf pos end of
   Err e -> Err e
   Ok (u, next) -> Ok (f64-from-bits u, next)
 
-get-uvarint-loop: Bytes -> I64 -> I64 -> U32 -> U32 -> Result WireError (U32, I64)
+get-uvarint-loop: Bytes -> I64 -> I64 -> U32 -> U32 -> Result Error (U32, I64)
 get-uvarint-loop buf pos end shift acc =
-  if 0 <= pos && pos < end && end <= bytes-len-i64 buf then
-    let b = bytes-get-u8-at buf pos in
+  if 0 <= pos && pos < end && end <= len-i64 buf then
+    let b = get-u8-at buf pos in
     let next-pos = wrapping-add-i64 pos 1 in
     if eq-u32 shift 28 && gt-u8 b 15 then
-      Err (WireVarintOverflow "uvarint exceeds 32 bits")
+      Err (VarintOverflow "uvarint exceeds 32 bits")
     else
       let chunk = u8-to-u32 (bit-and-u8 b 127) in
       let next-acc = bit-or-u32 acc (wrapping-shl-u32 chunk shift) in
       if lt-u8 b 128 then
         Ok (next-acc, next-pos)
       else if ge-u32 shift 28 then
-        Err (WireVarintOverflow "uvarint exceeds 5 bytes")
+        Err (VarintOverflow "uvarint exceeds 5 bytes")
       else
         get-uvarint-loop buf next-pos end (wrapping-add-u32 shift 7) next-acc
   else
-    Err (WireUnexpectedEof "uvarint")
+    Err (UnexpectedEof "uvarint")
 
-get-uvarint: Bytes -> I64 -> I64 -> Result WireError (U32, I64)
+get-uvarint: Bytes -> I64 -> I64 -> Result Error (U32, I64)
 get-uvarint buf pos end = get-uvarint-loop buf pos end 0 0
 
-get-varint: Bytes -> I64 -> I64 -> Result WireError (I32, I64)
+get-varint: Bytes -> I64 -> I64 -> Result Error (I32, I64)
 get-varint buf pos end = case get-uvarint buf pos end of
   Err e -> Err e
   Ok (u, next) ->
@@ -261,29 +265,29 @@ get-varint buf pos end = case get-uvarint buf pos end of
     let mask = wrapping-neg-u32 (bit-and-u32 u 1) in
     Ok (wrapping-u32-to-i32 (bit-xor-u32 half mask), next)
 
-get-uvarlong-loop: Bytes -> I64 -> I64 -> U32 -> U64 -> Result WireError (U64, I64)
+get-uvarlong-loop: Bytes -> I64 -> I64 -> U32 -> U64 -> Result Error (U64, I64)
 get-uvarlong-loop buf pos end shift acc =
-  if 0 <= pos && pos < end && end <= bytes-len-i64 buf then
-    let b = bytes-get-u8-at buf pos in
+  if 0 <= pos && pos < end && end <= len-i64 buf then
+    let b = get-u8-at buf pos in
     let next-pos = wrapping-add-i64 pos 1 in
     if eq-u32 shift 63 && gt-u8 b 1 then
-      Err (WireVarintOverflow "uvarlong exceeds 64 bits")
+      Err (VarintOverflow "uvarlong exceeds 64 bits")
     else
       let chunk = u8-to-u64 (bit-and-u8 b 127) in
       let next-acc = bit-or-u64 acc (wrapping-shl-u64 chunk shift) in
       if lt-u8 b 128 then
         Ok (next-acc, next-pos)
       else if ge-u32 shift 63 then
-        Err (WireVarintOverflow "uvarlong exceeds 10 bytes")
+        Err (VarintOverflow "uvarlong exceeds 10 bytes")
       else
         get-uvarlong-loop buf next-pos end (wrapping-add-u32 shift 7) next-acc
   else
-    Err (WireUnexpectedEof "uvarlong")
+    Err (UnexpectedEof "uvarlong")
 
-get-uvarlong: Bytes -> I64 -> I64 -> Result WireError (U64, I64)
+get-uvarlong: Bytes -> I64 -> I64 -> Result Error (U64, I64)
 get-uvarlong buf pos end = get-uvarlong-loop buf pos end 0 0
 
-get-varlong: Bytes -> I64 -> I64 -> Result WireError (I64, I64)
+get-varlong: Bytes -> I64 -> I64 -> Result Error (I64, I64)
 get-varlong buf pos end = case get-uvarlong buf pos end of
   Err e -> Err e
   Ok (u, next) ->
@@ -291,28 +295,28 @@ get-varlong buf pos end = case get-uvarlong buf pos end of
     let mask = wrapping-neg-u64 (bit-and-u64 u 1) in
     Ok (wrapping-u64-to-i64 (bit-xor-u64 half mask), next)
 
-get-raw-bytes: Bytes -> I64 -> I64 -> I64 -> Result WireError (Bytes, I64)
+get-raw-bytes: Bytes -> I64 -> I64 -> I64 -> Result Error (Bytes, I64)
 get-raw-bytes buf pos end len =
   if len < 0 then
-    Err (WireInvalidLength "negative raw bytes length")
+    Err (InvalidLength "negative raw bytes length")
   else if eq-i64 len 0 then
-    Ok (bytes-new 0, pos)
-  else if 0 <= pos && pos <= end && end <= bytes-len-i64 buf && le-i64 len (wrapping-sub-i64 end pos) then
-    let nlen = nat-from-i64 len in
-    let npos = nat-from-i64 pos in
-    let out = bytes-new nlen in
-    if npos + nlen <= bytes-len buf && nlen <= bytes-len out then
-      let _ = bytes-copy-range out buf 0 npos nlen in
+    Ok (new 0, pos)
+  else if 0 <= pos && pos <= end && end <= len-i64 buf && le-i64 len (wrapping-sub-i64 end pos) then
+    let nlen = from-i64 len in
+    let npos = from-i64 pos in
+    let out = new nlen in
+    if npos + nlen <= bytes/len buf && nlen <= bytes/len out then
+      let _ = copy-range out buf 0 npos nlen in
       Ok (out, wrapping-add-i64 pos len)
     else
-      Err (WireUnexpectedEof "raw bytes")
+      Err (UnexpectedEof "raw bytes")
   else
-    Err (WireUnexpectedEof "raw bytes")
+    Err (UnexpectedEof "raw bytes")
 
-run-wire-get-range: forall a. (Bytes -> I64 -> I64 -> Result WireError (a, I64)) -> Bytes -> I64 -> I64 -> Result WireError a
-run-wire-get-range reader buf start end = case reader buf start end of
+run-get-range: forall a. (Bytes -> I64 -> I64 -> Result Error (a, I64)) -> Bytes -> I64 -> I64 -> Result Error a
+run-get-range reader buf start end = case reader buf start end of
   Err e -> Err e
   Ok (v, _) -> Ok v
 
-run-wire-get: forall a. (Bytes -> I64 -> I64 -> Result WireError (a, I64)) -> Bytes -> Result WireError a
-run-wire-get reader buf = run-wire-get-range reader buf 0 (bytes-len-i64 buf)
+run-get: forall a. (Bytes -> I64 -> I64 -> Result Error (a, I64)) -> Bytes -> Result Error a
+run-get reader buf = run-get-range reader buf 0 (len-i64 buf)

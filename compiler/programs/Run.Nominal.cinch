@@ -1,4 +1,6 @@
 -- Type-check real imported contracts in the Cinch frontend.
+import data/list as list
+import data/string as string
 import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/inputs (read-interfaces)
@@ -12,48 +14,48 @@ import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/reduce (core-definition-closed)
 import cinch/type (scheme-requirements)
 import cinch/report (Diagnostic, render-diagnostics)
-import text/parse (ParseOutcome, Parsed, Failed, render-bundle)
-import data/path (path-from-string)
-import effect/fs (fs-write)
+import text/parse (Outcome, Parsed, Failed, render-bundle)
+import data/path (from-string)
+import effect/fs (write)
 
-errors-for: List LoadedInterface -> String -> String
-errors-for interfaces source = case parse-program-with "nominals" (string-to-bytes source) (interface-headers interfaces) of
-  Parsed program Nil -> case resolve-program-with program interfaces of
-    (resolved, Nil) -> let result = elaborate-program "bootstrap.check" resolved in
+errors-for: list/List LoadedInterface -> String -> String
+errors-for interfaces source = case parse-program-with "nominals" (to-bytes source) (interface-headers interfaces) of
+  Parsed program list/Nil -> case resolve-program-with program interfaces of
+    (resolved, list/Nil) -> let result = elaborate-program "bootstrap.check" resolved in
       case result.errors of
-        Nil -> if contains "forward ::" source then
+        list/Nil -> if contains "forward ::" source then
           (if dictionary-core (elaboration-core result) then "" else "qualified call lost dictionary evidence") else ""
         errors -> render-diagnostics errors
     (resolved, errors) -> render-diagnostics errors
   Failed bundle -> render-bundle bundle
   other -> "recoverable parse errors"
-starts: List Char -> List Char -> Bool
-starts needle haystack = case needle of Nil -> True; Cons n ns -> case haystack of Nil -> False; Cons h hs -> char-code n == char-code h && starts ns hs
-contains-chars: List Char -> List Char -> Bool
-contains-chars needle haystack = starts needle haystack || (case haystack of Nil -> False; Cons h hs -> contains-chars needle hs)
+starts: list/List Char -> list/List Char -> Bool
+starts needle haystack = case needle of list/Nil -> True; list/Cons n ns -> case haystack of list/Nil -> False; list/Cons h hs -> code n == code h && starts ns hs
+contains-chars: list/List Char -> list/List Char -> Bool
+contains-chars needle haystack = starts needle haystack || (case haystack of list/Nil -> False; list/Cons h hs -> contains-chars needle hs)
 contains: String -> String -> Bool
 contains needle haystack = contains-chars (unpack needle) (unpack haystack)
-dictionary-core: List CoreDefinition -> Bool
+dictionary-core: list/List CoreDefinition -> Bool
 dictionary-core definitions = case definitions of
-  Nil -> False
-  Cons d rest -> (list-length (scheme-requirements (d.scheme)) == 1 && list-length (d.givens) == 1
+  list/Nil -> False
+  list/Cons d rest -> (length-nat (scheme-requirements (d.scheme)) == 1 && length-nat (d.givens) == 1
     && core-definition-closed d && dictionary-clauses (d.givens) (d.clauses)) || dictionary-core rest
-dictionary-clauses: List CoreGiven -> List CoreClause -> Bool
+dictionary-clauses: list/List CoreGiven -> list/List CoreClause -> Bool
 dictionary-clauses givens clauses = case clauses of
-  Cons (CoreClause s ps body) rest -> dictionary-term givens body || dictionary-clauses givens rest
-  Nil -> False
-dictionary-term: List CoreGiven -> CoreTerm -> Bool
+  list/Cons (CoreClause s ps body) rest -> dictionary-term givens body || dictionary-clauses givens rest
+  list/Nil -> False
+dictionary-term: list/List CoreGiven -> CoreTerm -> Bool
 dictionary-term givens term = case term of
   CMethod s ty name owner slot actuals evidence -> slot == 1 && dictionary-evidence givens evidence
   CQualifiedUse s ty (GlobalSymbol name) role actuals evidence -> dictionary-evidence givens evidence
   CApply s ty fun arg -> dictionary-term givens fun || dictionary-term givens arg
   CLet s ty id name sc rhs body -> dictionary-term givens rhs || dictionary-term givens body
   other -> False
-dictionary-evidence: List CoreGiven -> List CoreEvidence -> Bool
+dictionary-evidence: list/List CoreGiven -> list/List CoreEvidence -> Bool
 dictionary-evidence givens evidence = case (givens, evidence) of
-  (Cons given Nil, Cons (CEGiven s ty symbol) Nil) -> string-compare (given.symbol) symbol == 0
+  (list/Cons given list/Nil, list/Cons (CEGiven s ty symbol) list/Nil) -> string/compare (given.symbol) symbol == 0
   other -> False
-cases: List (String, String)
+cases: list/List (String, String)
 cases =
   [ ("module Main where\n  import Facade (use, Label, Make)\n  main :: Int\n  main = case use Make of Make -> 0\n", "")
   , ("module Main where\n  import Facade (opaque-use)\n  main :: Int\n  main = let hidden-function = opaque-use in 0\n", "")
@@ -92,24 +94,24 @@ cases =
   ]
 -- Evaluate each frontend case once. Reporting and assertions share the
 -- resulting diagnostics instead of repeating parsing and checking.
-evaluate-cases: List LoadedInterface -> List (String, String) -> List (String, String)
+evaluate-cases: list/List LoadedInterface -> list/List (String, String) -> list/List (String, String)
 evaluate-cases interfaces tests = case tests of
-  Nil -> Nil
-  Cons (source, expected) rest -> Cons (errors-for interfaces source, expected) (evaluate-cases interfaces rest)
-check-cases: List (String, String) -> Int -> Int
+  list/Nil -> list/Nil
+  list/Cons (source, expected) rest -> list/Cons (errors-for interfaces source, expected) (evaluate-cases interfaces rest)
+check-cases: list/List (String, String) -> Int -> Int
 check-cases results index = case results of
-  Nil -> 0
-  Cons (errors, expected) rest ->
-    if (if string-length expected == 0 then string-length errors == 0 else contains expected errors) then check-cases rest (index + 1)
+  list/Nil -> 0
+  list/Cons (errors, expected) rest ->
+    if (if string/length expected == 0 then string/length errors == 0 else contains expected errors) then check-cases rest (index + 1)
     else index
-describe: List (String, String) -> Int -> String
+describe: list/List (String, String) -> Int -> String
 describe results index = case results of
-  Nil -> ""
-  Cons (errors, expected) rest -> string-concat-all ["case ", int-to-string index, ": ", errors, "\n", describe rest (index + 1)]
+  list/Nil -> ""
+  list/Cons (errors, expected) rest -> concat-all ["case ", int-to-string index, ": ", errors, "\n", describe rest (index + 1)]
 main: [IO] Int
 main unit = case read-interfaces "interfaces.json" of
-  Err message -> case fs-write (path-from-string "nominal-report.txt") (string-to-bytes message) of Ok _ -> 254; Err error -> 255
+  Err message -> case write (from-string "nominal-report.txt") (to-bytes message) of Ok _ -> 254; Err error -> 255
   Ok interfaces -> let results = evaluate-cases interfaces cases in
-    case fs-write (path-from-string "nominal-report.txt") (string-to-bytes (describe results 1)) of
+    case write (from-string "nominal-report.txt") (to-bytes (describe results 1)) of
       Err error -> 255
       Ok _ -> check-cases results 1

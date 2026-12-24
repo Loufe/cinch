@@ -195,19 +195,19 @@ mod tests {
     fn refined_skips_a_bound_parameter_and_a_measured_name() {
         // `b` and `i` are bound by named parameters and `bytes-len` is
         // applied, so the only name left for the refinement is `r`.
-        let src = "module M where\n\n  string-byte-index-from :: using (i <= bytes-len b) => (b :: Bytes) -> (i :: Nat) -> Nat -> refined (i <= r && r <= bytes-len b) Nat\n";
+        let src = "module M where\n\n  string/byte-index-from :: using (i <= bytes/len b) => (b :: Bytes) -> (i :: Nat) -> Nat -> refined (i <= r && r <= bytes/len b) Nat\n";
         let out = conv(src);
         assert!(
-            out.contains("(b: Bytes) -> (i: Nat) -> Nat -> { r: Nat | i <= r && r <= bytes-len b }"),
+            out.contains("(b: Bytes) -> (i: Nat) -> Nat -> { r: Nat | i <= r && r <= bytes/len b }"),
             "{out}"
         );
     }
 
     #[test]
     fn refined_binds_the_result_name_the_parameters_leave_free() {
-        let src = "module M where\n\n  bytes-new :: (extra :: Nat) -> refined (extra <= bytes-len out) Bytes\n";
+        let src = "module M where\n\n  bytes/new :: (extra :: Nat) -> refined (extra <= bytes/len out) Bytes\n";
         let out = conv(src);
-        assert!(out.contains("(extra: Nat) -> { out: Bytes | extra <= bytes-len out }"), "{out}");
+        assert!(out.contains("(extra: Nat) -> { out: Bytes | extra <= bytes/len out }"), "{out}");
     }
 
     #[test]
@@ -268,8 +268,8 @@ mod tests {
     fn import_paths_and_qualified_references() {
         let src = "module M where\n\n  import Data.Time.DateTime as DT\n  import Data.List\n\n  f :: Int\n  f = DT.time-part (List.map id Nil)\n";
         let out = conv(src);
-        assert!(out.contains("import data/time/date-time as DT"), "{out}");
-        assert!(out.contains("import data/list"), "{out}");
+        assert!(out.contains("import data/bytes as bytes\nimport data/string as string\nimport data/time/date-time as DT"), "{out}");
+        assert!(out.contains("import data/bytes as bytes\nimport data/string as string\nimport data/list"), "{out}");
         assert!(out.contains("DT/time-part (list/map id Nil)"), "{out}");
     }
 
@@ -324,7 +324,7 @@ mod tests {
     fn import_when_clause_is_reported_and_dropped() {
         let src = "module M where\n\n  import Engine.Reactor.Darwin when os darwin\n";
         let (out, rep) = convert_file(src, "packages/stdlib/R.cinch", &map());
-        assert_eq!(out, "\nimport engine/reactor/darwin\n");
+        assert_eq!(out, "\nimport data/bytes as bytes\nimport data/string as string\nimport engine/reactor/darwin\n");
         assert!(rep.iter().any(|r| r.contains("when")), "{rep:?}");
     }
 

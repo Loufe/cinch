@@ -2,38 +2,38 @@
 import data/bool
 import data/bytes
 import data/machine
-import data/nat
-import data/option
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
 import prim/atomic
-import store/kv/engine
-import store/kv/resp
+import store/kv/engine (Shard, shard-new, shard-destroy)
+import store/kv/resp as resp
 import store/kv/server
 
 copy-str-dma: String -> I64 -> [MVar] U32
 copy-str-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = len b
   _ <- copy-bytes-dma b 0 dst n
-  wrapping-i64-to-u32 (nat-to-i64 n)
+  wrapping-i64-to-u32 (to-i64 n)
 
 copy-bytes-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-dma b i dst n =
   if i >= n then ()
-  else if i < bytes-len b then do
-    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i)
+  else if i < len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i)
     copy-bytes-dma b (i + 1) dst n
   else ()
 
 -- Execute 50,000 pipelined (SET + GET) pairs = 100,000 RESP commands end-to-end
 -- through SIMD RESP parse -> KvShard SwissTable + DMA arena -> coalesced RESP encode!
-hot-loop: KvShard -> I64 -> U32 -> I64 -> I64 -> I64 -> U32 -> U64 -> [MVar] U64
+hot-loop: Shard -> I64 -> U32 -> I64 -> I64 -> I64 -> U32 -> U64 -> [MVar] U64
 hot-loop sh rx rx-len tx cmds args rem ok-cmds =
   if eq-u32 rem 0 then ok-cmds
   else do
-    res <- kv-server-handle-conn-dma sh rx rx-len tx 4096 cmds args 2 1000
-    if eq-u32 res.kcr-cmds-handled 2 && eq-u32 res.kcr-tx-written 16 then
+    res <- server-handle-conn-dma sh rx rx-len tx 4096 cmds args 2 1000
+    if eq-u32 res.cmds-handled 2 && eq-u32 res.tx-written 16 then
       hot-loop sh rx rx-len tx cmds args (wrapping-sub-u32 rem 1) (wrapping-add-u64 ok-cmds 2)
       else ok-cmds
 
@@ -50,19 +50,19 @@ main = do
       -- 2-command pipelined batch: SET k001 val01 (+OK\r\n = 5B) + GET k001 ($5\r\nval01\r\n = 11B) = 16B TX
       let wire = "*3\r\n$3\r\nSET\r\n$4\r\nk001\r\n$5\r\nval01\r\n*2\r\n$3\r\nGET\r\n$4\r\nk001\r\n"
       rx-len <- copy-str-dma wire rx
-      case kv-shard-new (core-id 0) 256 65536 64 1000 of
+      case shard-new (core-id 0) 256 65536 64 1000 of
         None -> do
           _f <- engine-dma-free dma 16384
           91
         Some sh -> do
           -- Warm up key once before resetting counters
-          _warm <- kv-server-handle-conn-dma sh rx rx-len tx 4096 cmds args 2 1000
+          _warm <- server-handle-conn-dma sh rx rx-len tx 4096 cmds args 2 1000
           -- Reset thread allocation & atomic RC counters immediately before 100,000-op hot loop!
           _rst <- engine-thread-counters-reset
           handled <- hot-loop sh rx rx-len tx cmds args 50000 0
           allocs <- engine-thread-alloc-count
           atomic-rcs <- engine-thread-atomic-rc-count
-          _ds <- kv-shard-destroy sh
+          _ds <- shard-destroy sh
           _f <- engine-dma-free dma 16384
           if ne-u64 handled 100000 then 1
             else if ne-u64 allocs 0 then 2

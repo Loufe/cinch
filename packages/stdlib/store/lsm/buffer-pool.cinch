@@ -32,10 +32,11 @@
 --     binary-searches restart points in-place, and scans at most 16 entries
 --     using zero-scratch LCP tracking with zero heap allocations.
 
+import engine/simd/crc32c as crc32c
 import data/bool
 import data/core
 import data/machine
-import engine/simd/crc32c
+import engine/simd/crc32c (finish, update-dma)
 import engine/types
 import prim/atomic
 
@@ -44,18 +45,18 @@ import prim/atomic
 -- =========================================================================
 
 export s3fifo-page-size, s3fifo-invalid-idx
-export pool-queue-free, pool-queue-small, pool-queue-main
-export pool-status-hit, pool-status-miss, pool-status-full, pool-status-invalid
+export queue-free, queue-small, queue-main
+export status-hit, status-miss, status-full, status-invalid
 export S3FifoPool (..), PoolPinResult (..)
 export s3fifo-pool-invalid, s3fifo-pool-is-valid, s3fifo-pack-page-key
 export s3fifo-pool-new, s3fifo-pool-destroy
-export pool-pin-hit, pool-pin, pool-unpin, pool-evict-one
-export pool-frame-addr, pool-frame-pin-count, pool-frame-freq, pool-frame-queue
-export pool-contains, pool-ghost-contains
-export pool-capacity, pool-small-cap, pool-main-cap, pool-ghost-cap
-export pool-small-len, pool-main-len, pool-ghost-len, pool-free-count
-export pool-hits, pool-misses, pool-evictions, pool-promotions, pool-ghost-hits
-export pool-reset-stats
+export pin-hit, pin, unpin, evict-one
+export frame-addr, frame-pin-count, frame-freq, frame-queue
+export contains, ghost-contains
+export capacity, small-cap, main-cap, ghost-cap
+export small-len, main-len, ghost-len, free-count
+export hits, misses, evictions, promotions, ghost-hits
+export reset-stats
 
 -- =========================================================================
 -- Exports: Prefix-Compressed SSTable 4 KiB Block Codec
@@ -157,44 +158,44 @@ s3fifo-invalid-idx = 0xFFFFFFFF
 -- | Frame queue state: unused / on free stack (`0`).
 #[inline(always)]
 #[no-alloc]
-pool-queue-free: U8
-pool-queue-free = 0
+queue-free: U8
+queue-free = 0
 
 -- | Frame queue state: resident in S3-FIFO Small queue `S` (`1`).
 #[inline(always)]
 #[no-alloc]
-pool-queue-small: U8
-pool-queue-small = 1
+queue-small: U8
+queue-small = 1
 
 -- | Frame queue state: resident in S3-FIFO Main queue `M` (`2`).
 #[inline(always)]
 #[no-alloc]
-pool-queue-main: U8
-pool-queue-main = 2
+queue-main: U8
+queue-main = 2
 
 -- | Pin status: page found resident in buffer pool (`0`).
 #[inline(always)]
 #[no-alloc]
-pool-status-hit: U32
-pool-status-hit = 0
+status-hit: U32
+status-hit = 0
 
 -- | Pin status: page missed and was assigned a frame (`1`).
 #[inline(always)]
 #[no-alloc]
-pool-status-miss: U32
-pool-status-miss = 1
+status-miss: U32
+status-miss = 1
 
 -- | Pin status: all frames are currently pinned (`pin-count > 0`); cannot evict (`2`).
 #[inline(always)]
 #[no-alloc]
-pool-status-full: U32
-pool-status-full = 2
+status-full: U32
+status-full = 2
 
 -- | Pin status: invalid or destroyed buffer pool handle (`3`).
 #[inline(always)]
 #[no-alloc]
-pool-status-invalid: U32
-pool-status-invalid = 3
+status-invalid: U32
+status-invalid = 3
 
 -- | 16-byte POD handle to an S3-FIFO 4 KiB DMA page buffer pool.
 #[repr(C, value)]
@@ -529,7 +530,7 @@ queue-unlink pool-meta head-off tail-off len-off idx = do
 #[inline(always)]
 #[no-alloc]
 small-push-tail: I64 -> U32 -> [MVar] Unit
-small-push-tail pool-meta idx = queue-push-tail pool-meta 32 36 40 pool-queue-small idx
+small-push-tail pool-meta idx = queue-push-tail pool-meta 32 36 40 queue-small idx
 
 -- | Unlink frame `idx` from Small FIFO queue `S`.
 #[inline(always)]
@@ -541,7 +542,7 @@ small-unlink pool-meta idx = queue-unlink pool-meta 32 36 40 idx
 #[inline(always)]
 #[no-alloc]
 main-push-tail: I64 -> U32 -> [MVar] Unit
-main-push-tail pool-meta idx = queue-push-tail pool-meta 44 48 52 pool-queue-main idx
+main-push-tail pool-meta idx = queue-push-tail pool-meta 44 48 52 queue-main idx
 
 -- | Unlink frame `idx` from Main FIFO queue `M`.
 #[inline(always)]
@@ -854,16 +855,16 @@ frame-data-addr pool idx =
 -- On miss: returns `pool-status-miss` without evicting or mutating queues.
 #[inline(always)]
 #[no-alloc]
-pool-pin-hit: S3FifoPool -> U32 -> U32 -> [MVar] PoolPinResult
-pool-pin-hit pool file-id page-no =
+pin-hit: S3FifoPool -> U32 -> U32 -> [MVar] PoolPinResult
+pin-hit pool file-id page-no =
   if not (s3fifo-pool-is-valid pool) then
-    PoolPinResult pool-status-invalid s3fifo-invalid-idx 0 0 0 0 0
+    PoolPinResult status-invalid s3fifo-invalid-idx 0 0 0 0 0
   else do
     let pool-meta = pool.pool-meta-addr
     let key = s3fifo-pack-page-key file-id page-no
     idx <- ht-lookup (ht-base pool-meta) (pm-load-u32 pool-meta 16) key
     case eq-u32 idx s3fifo-invalid-idx of
-      True -> PoolPinResult pool-status-miss s3fifo-invalid-idx 0 0 0 0 0
+      True -> PoolPinResult status-miss s3fifo-invalid-idx 0 0 0 0 0
       False -> do
         fp <- frame-ptr pool-meta idx
         pins <- raw-load-u32 (wrapping-add-i64 fp 8)
@@ -872,7 +873,7 @@ pool-pin-hit pool file-id page-no =
         _p <- raw-store-u32 (wrapping-add-i64 fp 8) (wrapping-add-u32 pins 1)
         _f <- raw-store-u8 (wrapping-add-i64 fp 12) next-freq
         _h <- pm-inc-u64 pool-meta 64
-        PoolPinResult pool-status-hit idx (frame-data-addr pool idx) 0 0 0 0
+        PoolPinResult status-hit idx (frame-data-addr pool idx) 0 0 0 0
 
 -- | Complete `#[no-alloc]` S3-FIFO pin operation for `(file-id, page-no)`:
 --   * **Hit**: pins frame, saturating-increments `freq` (`0..3`), returns `pool-status-hit`.
@@ -883,10 +884,10 @@ pool-pin-hit pool file-id page-no =
 --     evicted page metadata so `O_DIRECT` callers can flush dirty victims.
 --   * **Full**: returns `pool-status-full` if all resident frames are pinned.
 #[no-alloc]
-pool-pin: S3FifoPool -> U32 -> U32 -> [MVar] PoolPinResult
-pool-pin pool file-id page-no =
+pin: S3FifoPool -> U32 -> U32 -> [MVar] PoolPinResult
+pin pool file-id page-no =
   if not (s3fifo-pool-is-valid pool) then
-    PoolPinResult pool-status-invalid s3fifo-invalid-idx 0 0 0 0 0
+    PoolPinResult status-invalid s3fifo-invalid-idx 0 0 0 0 0
   else do
     let pool-meta = pool.pool-meta-addr
     let key = s3fifo-pack-page-key file-id page-no
@@ -902,7 +903,7 @@ pool-pin pool file-id page-no =
         _p <- raw-store-u32 (wrapping-add-i64 fp 8) (wrapping-add-u32 pins 1)
         _f <- raw-store-u8 (wrapping-add-i64 fp 12) next-freq
         _h <- pm-inc-u64 pool-meta 64
-        PoolPinResult pool-status-hit hit-idx (frame-data-addr pool hit-idx) 0 0 0 0
+        PoolPinResult status-hit hit-idx (frame-data-addr pool hit-idx) 0 0 0 0
       False -> do
         _m <- pm-inc-u64 pool-meta 72
         free-top <- pm-load-u32 pool-meta 24
@@ -925,11 +926,11 @@ pool-pin pool file-id page-no =
                 _pr <- pm-inc-u64 pool-meta 88
                 main-push-tail pool-meta idx
               False -> small-push-tail pool-meta idx
-            PoolPinResult pool-status-miss idx (frame-data-addr pool idx) 0 0 0 0
+            PoolPinResult status-miss idx (frame-data-addr pool idx) 0 0 0 0
           False -> do
             victim <- s3fifo-evict-victim pool-meta
             case eq-u32 victim s3fifo-invalid-idx of
-              True -> PoolPinResult pool-status-full s3fifo-invalid-idx 0 0 0 0 0
+              True -> PoolPinResult status-full s3fifo-invalid-idx 0 0 0 0 0
               False -> do
                 fp <- frame-ptr pool-meta victim
                 ev-key <- raw-load-u64 fp
@@ -950,14 +951,14 @@ pool-pin pool file-id page-no =
                     _pr <- pm-inc-u64 pool-meta 88
                     main-push-tail pool-meta victim
                   False -> small-push-tail pool-meta victim
-                PoolPinResult pool-status-miss victim (frame-data-addr pool victim) 1 ev-dirty ev-file ev-page
+                PoolPinResult status-miss victim (frame-data-addr pool victim) 1 ev-dirty ev-file ev-page
 
 -- | Unpin frame `frame-idx`, optionally marking it dirty (`#[no-alloc]`).
 -- Returns `True` on success, `False` if invalid or already unpinned (`pin-count == 0`).
 #[inline(always)]
 #[no-alloc]
-pool-unpin: S3FifoPool -> U32 -> Bool -> [MVar] Bool
-pool-unpin pool frame-idx mark-dirty =
+unpin: S3FifoPool -> U32 -> Bool -> [MVar] Bool
+unpin pool frame-idx mark-dirty =
   if not (s3fifo-pool-is-valid pool) then na-false
   else do
     let pool-meta = pool.pool-meta-addr
@@ -980,8 +981,8 @@ pool-unpin pool frame-idx mark-dirty =
 -- the free stack (`#[no-alloc]`). Returns the freed frame index, or
 -- `s3fifo-invalid-idx` if no unpinned resident frame exists.
 #[no-alloc]
-pool-evict-one: S3FifoPool -> [MVar] U32
-pool-evict-one pool =
+evict-one: S3FifoPool -> [MVar] U32
+evict-one pool =
   if not (s3fifo-pool-is-valid pool) then s3fifo-invalid-idx
   else do
     let pool-meta = pool.pool-meta-addr
@@ -993,7 +994,7 @@ pool-evict-one pool =
         _0 <- raw-store-u64 fp 0
         _1 <- raw-store-u32 (wrapping-add-i64 fp 8) 0
         _2 <- raw-store-u8 (wrapping-add-i64 fp 12) 0
-        _3 <- raw-store-u8 (wrapping-add-i64 fp 13) pool-queue-free
+        _3 <- raw-store-u8 (wrapping-add-i64 fp 13) queue-free
         _4 <- raw-store-u8 (wrapping-add-i64 fp 14) 0
         _5 <- raw-store-u8 (wrapping-add-i64 fp 15) 0
         top <- pm-load-u32 pool-meta 24
@@ -1004,8 +1005,8 @@ pool-evict-one pool =
 -- | Return the 4 KiB-aligned DMA address of frame `frame-idx` (or `0` if out of bounds).
 #[inline(always)]
 #[no-alloc]
-pool-frame-addr: S3FifoPool -> U32 -> [MVar] I64
-pool-frame-addr pool frame-idx =
+frame-addr: S3FifoPool -> U32 -> [MVar] I64
+frame-addr pool frame-idx =
   if not (s3fifo-pool-is-valid pool) then 0
   else if ge-u32 frame-idx (pm-load-u32 pool.pool-meta-addr 0) then 0
   else frame-data-addr pool frame-idx
@@ -1013,8 +1014,8 @@ pool-frame-addr pool frame-idx =
 -- | Return the current `pin-count` of frame `frame-idx`.
 #[inline(always)]
 #[no-alloc]
-pool-frame-pin-count: S3FifoPool -> U32 -> [MVar] U32
-pool-frame-pin-count pool frame-idx =
+frame-pin-count: S3FifoPool -> U32 -> [MVar] U32
+frame-pin-count pool frame-idx =
   if not (s3fifo-pool-is-valid pool) then 0
   else if ge-u32 frame-idx (pm-load-u32 pool.pool-meta-addr 0) then 0
   else raw-load-u32 (wrapping-add-i64 (frame-ptr pool.pool-meta-addr frame-idx) 8)
@@ -1022,8 +1023,8 @@ pool-frame-pin-count pool frame-idx =
 -- | Return the 2-bit access frequency (`0..3`) of frame `frame-idx`.
 #[inline(always)]
 #[no-alloc]
-pool-frame-freq: S3FifoPool -> U32 -> [MVar] U8
-pool-frame-freq pool frame-idx =
+frame-freq: S3FifoPool -> U32 -> [MVar] U8
+frame-freq pool frame-idx =
   if not (s3fifo-pool-is-valid pool) then 0
   else if ge-u32 frame-idx (pm-load-u32 pool.pool-meta-addr 0) then 0
   else raw-load-u8 (wrapping-add-i64 (frame-ptr pool.pool-meta-addr frame-idx) 12)
@@ -1031,17 +1032,17 @@ pool-frame-freq pool frame-idx =
 -- | Return the queue membership (`pool-queue-free`, `pool-queue-small`, `pool-queue-main`) of frame `frame-idx`.
 #[inline(always)]
 #[no-alloc]
-pool-frame-queue: S3FifoPool -> U32 -> [MVar] U8
-pool-frame-queue pool frame-idx =
-  if not (s3fifo-pool-is-valid pool) then pool-queue-free
-  else if ge-u32 frame-idx (pm-load-u32 pool.pool-meta-addr 0) then pool-queue-free
+frame-queue: S3FifoPool -> U32 -> [MVar] U8
+frame-queue pool frame-idx =
+  if not (s3fifo-pool-is-valid pool) then queue-free
+  else if ge-u32 frame-idx (pm-load-u32 pool.pool-meta-addr 0) then queue-free
   else raw-load-u8 (wrapping-add-i64 (frame-ptr pool.pool-meta-addr frame-idx) 13)
 
 -- | Return `True` iff `(file-id, page-no)` is currently resident in `pool`.
 #[inline(always)]
 #[no-alloc]
-pool-contains: S3FifoPool -> U32 -> U32 -> [MVar] Bool
-pool-contains pool file-id page-no =
+contains: S3FifoPool -> U32 -> U32 -> [MVar] Bool
+contains pool file-id page-no =
   if not (s3fifo-pool-is-valid pool) then na-false
   else
     let pool-meta = pool.pool-meta-addr in
@@ -1051,8 +1052,8 @@ pool-contains pool file-id page-no =
 -- | Return `True` iff `(file-id, page-no)` is currently tracked in Ghost queue `G`.
 #[inline(always)]
 #[no-alloc]
-pool-ghost-contains: S3FifoPool -> U32 -> U32 -> [MVar] Bool
-pool-ghost-contains pool file-id page-no =
+ghost-contains: S3FifoPool -> U32 -> U32 -> [MVar] Bool
+ghost-contains pool file-id page-no =
   if not (s3fifo-pool-is-valid pool) then na-false
   else
     let pool-meta = pool.pool-meta-addr in
@@ -1062,85 +1063,85 @@ pool-ghost-contains pool file-id page-no =
 -- | Total page-frame capacity of `pool`.
 #[inline(always)]
 #[no-alloc]
-pool-capacity: S3FifoPool -> [MVar] U32
-pool-capacity pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 0 else 0
+capacity: S3FifoPool -> [MVar] U32
+capacity pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 0 else 0
 
 -- | Target capacity of Small FIFO queue `S` (~10%).
 #[inline(always)]
 #[no-alloc]
-pool-small-cap: S3FifoPool -> [MVar] U32
-pool-small-cap pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 4 else 0
+small-cap: S3FifoPool -> [MVar] U32
+small-cap pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 4 else 0
 
 -- | Target capacity of Main FIFO queue `M` (~90%).
 #[inline(always)]
 #[no-alloc]
-pool-main-cap: S3FifoPool -> [MVar] U32
-pool-main-cap pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 8 else 0
+main-cap: S3FifoPool -> [MVar] U32
+main-cap pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 8 else 0
 
 -- | Capacity of Ghost FIFO queue `G` (`= main-cap`).
 #[inline(always)]
 #[no-alloc]
-pool-ghost-cap: S3FifoPool -> [MVar] U32
-pool-ghost-cap pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 12 else 0
+ghost-cap: S3FifoPool -> [MVar] U32
+ghost-cap pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 12 else 0
 
 -- | Number of resident frames currently in Small FIFO queue `S`.
 #[inline(always)]
 #[no-alloc]
-pool-small-len: S3FifoPool -> [MVar] U32
-pool-small-len pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 40 else 0
+small-len: S3FifoPool -> [MVar] U32
+small-len pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 40 else 0
 
 -- | Number of resident frames currently in Main FIFO queue `M`.
 #[inline(always)]
 #[no-alloc]
-pool-main-len: S3FifoPool -> [MVar] U32
-pool-main-len pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 52 else 0
+main-len: S3FifoPool -> [MVar] U32
+main-len pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 52 else 0
 
 -- | Number of entries currently in Ghost FIFO ring `G`.
 #[inline(always)]
 #[no-alloc]
-pool-ghost-len: S3FifoPool -> [MVar] U32
-pool-ghost-len pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 60 else 0
+ghost-len: S3FifoPool -> [MVar] U32
+ghost-len pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 60 else 0
 
 -- | Number of unallocated free frames remaining in `pool`.
 #[inline(always)]
 #[no-alloc]
-pool-free-count: S3FifoPool -> [MVar] U32
-pool-free-count pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 24 else 0
+free-count: S3FifoPool -> [MVar] U32
+free-count pool = if s3fifo-pool-is-valid pool then pm-load-u32 pool.pool-meta-addr 24 else 0
 
 -- | Cumulative cache hit counter.
 #[inline(always)]
 #[no-alloc]
-pool-hits: S3FifoPool -> [MVar] U64
-pool-hits pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 64 else 0
+hits: S3FifoPool -> [MVar] U64
+hits pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 64 else 0
 
 -- | Cumulative cache miss counter.
 #[inline(always)]
 #[no-alloc]
-pool-misses: S3FifoPool -> [MVar] U64
-pool-misses pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 72 else 0
+misses: S3FifoPool -> [MVar] U64
+misses pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 72 else 0
 
 -- | Cumulative eviction counter.
 #[inline(always)]
 #[no-alloc]
-pool-evictions: S3FifoPool -> [MVar] U64
-pool-evictions pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 80 else 0
+evictions: S3FifoPool -> [MVar] U64
+evictions pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 80 else 0
 
 -- | Cumulative promotion counter (`S -> M` and `G -> M`).
 #[inline(always)]
 #[no-alloc]
-pool-promotions: S3FifoPool -> [MVar] U64
-pool-promotions pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 88 else 0
+promotions: S3FifoPool -> [MVar] U64
+promotions pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 88 else 0
 
 -- | Cumulative Ghost queue `G` hit promotions directly into `M`.
 #[inline(always)]
 #[no-alloc]
-pool-ghost-hits: S3FifoPool -> [MVar] U64
-pool-ghost-hits pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 96 else 0
+ghost-hits: S3FifoPool -> [MVar] U64
+ghost-hits pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-meta-addr 96 else 0
 
 -- | Reset hit/miss/eviction/promotion/ghost-hit telemetry counters to zero (`#[no-alloc]`).
 #[no-alloc]
-pool-reset-stats: S3FifoPool -> [MVar] Unit
-pool-reset-stats pool =
+reset-stats: S3FifoPool -> [MVar] Unit
+reset-stats pool =
   if not (s3fifo-pool-is-valid pool) then ()
   else do
     let pool-meta = pool.pool-meta-addr
@@ -1588,8 +1589,8 @@ sst-block-builder-finish b =
         let meta-word = bit-or-u32 (bit-and-u32 cnt 65535) (wrapping-shl-u32 (bit-and-u32 pos 65535) 16)
         _f0 <- raw-store-u32 (wrapping-add-i64 blk 4084) nrest
         _f1 <- raw-store-u32 (wrapping-add-i64 blk 4088) meta-word
-        crc-st <- crc32c-update-dma crc32c-init blk 4092
-        let crc = crc32c-finish crc-st
+        crc-st <- update-dma crc32c/init blk 4092
+        let crc = finish crc-st
         _f2 <- raw-store-u32 (wrapping-add-i64 blk 4092) crc
         _fin <- raw-store-u32 (wrapping-add-i64 slab 24) 1
         sst-block-size
@@ -1643,8 +1644,8 @@ sst-block-verify-crc block-addr =
   if eq-i64 block-addr 0 then na-false
   else do
     stored <- raw-load-u32 (wrapping-add-i64 block-addr 4092)
-    crc-st <- crc32c-update-dma crc32c-init block-addr 4092
-    let calc = crc32c-finish crc-st
+    crc-st <- update-dma crc32c/init block-addr 4092
+    let calc = finish crc-st
     eq-u32 stored calc
 
 -- | Validate CRC32C and footer metadata of a 4 KiB SSTable block at `block-addr`,

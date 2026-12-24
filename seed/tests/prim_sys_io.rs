@@ -219,7 +219,7 @@ fn verify_kernel_abi_structs_against_real_headers_and_linux_layouts() {
             .find(|l| l.name == n)
             .unwrap_or_else(|| panic!("missing Darwin layout {n}"))
     };
-    assert_eq!((by_name("DarwinKevent").size, by_name("DarwinKevent").align), (32, 4));
+    assert_eq!((by_name("Kevent").size, by_name("Kevent").align), (32, 4));
     assert_eq!((by_name("Iovec").size, by_name("Iovec").align), (16, 8));
     assert_eq!((by_name("SockAddrIn").size, by_name("SockAddrIn").align), (16, 4));
     assert_eq!((by_name("Timespec").size, by_name("Timespec").align), (16, 8));
@@ -304,7 +304,7 @@ fn verify_kernel_abi_structs_against_real_headers_and_linux_layouts() {
                 .unwrap_or_else(|| panic!("{triple}: missing Linux layout {n}"))
         };
 
-        let sqe = get("IoUringSqe");
+        let sqe = get("UringSqe");
         assert_eq!((sqe.size, sqe.align), (64, 8), "{triple}: IoUringSqe");
         let sqe_off = |f: &str| {
             let af = sqe.fields.iter().find(|x| x.name == f).unwrap();
@@ -325,18 +325,18 @@ fn verify_kernel_abi_structs_against_real_headers_and_linux_layouts() {
         assert_eq!(sqe_off("addr3"), (48, 8));
         assert_eq!(sqe_off("pad2"), (56, 8));
 
-        let cqe = get("IoUringCqe");
+        let cqe = get("UringCqe");
         assert_eq!((cqe.size, cqe.align), (16, 8), "{triple}: IoUringCqe");
         assert_eq!((cqe.fields[0].offset, cqe.fields[0].size), (0, 8));
         assert_eq!((cqe.fields[1].offset, cqe.fields[1].size), (8, 4));
         assert_eq!((cqe.fields[2].offset, cqe.fields[2].size), (12, 4));
 
-        let sq_off = get("IoSqringOffsets");
+        let sq_off = get("SqringOffsets");
         assert_eq!((sq_off.size, sq_off.align), (40, 8));
-        let cq_off = get("IoCqringOffsets");
+        let cq_off = get("CqringOffsets");
         assert_eq!((cq_off.size, cq_off.align), (40, 8));
 
-        let params = get("IoUringParams");
+        let params = get("UringParams");
         assert_eq!((params.size, params.align), (120, 8), "{triple}: IoUringParams");
         let p_sq = params.fields.iter().find(|f| f.name == "sq-off").unwrap();
         let p_cq = params.fields.iter().find(|f| f.name == "cq-off").unwrap();

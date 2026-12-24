@@ -314,7 +314,7 @@ fn body_owners_keep_longest_dot_boundary_prefixes_for_utf8_identities() {
     let names = ["A", "A.B", "A.B.C", "AB", "A.BC", "Unicode.λ", "Unicode.λ.Nested", "Unicode.λNested", "Ö", "Ö.深", "Ö.深.Nested"];
     let interfaces = names.iter().map(|name| {
         let iface = Iface::new(*name, "owner-prefix-fixture");
-        format!("({}, {}, string-to-bytes {})", quote(name), quote(&iface.iface_hash()), quote(&iface.to_json()))
+        format!("({}, {}, string/to-bytes {})", quote(name), quote(&iface.iface_hash()), quote(&iface.to_json()))
     }).collect::<Vec<_>>().join(", ");
     let cases = [
         ("A.B.C.value", "A.B.C"), ("A.B.value", "A.B"), ("AB.value", "AB"),
@@ -326,7 +326,7 @@ fn body_owners_keep_longest_dot_boundary_prefixes_for_utf8_identities() {
         ("Ö.深.Nested.value", "Ö.深.Nested"), ("Ö.深x.value", "Ö"),
     ];
     let checks = cases.iter().map(|(identity, owner)| format!(
-        "same (body-node-owner index (string-concat {} suffix)) {} && same (body-node-owner reversed (string-concat {} suffix)) {}",
+        "same (body-node-owner index (string/concat {} suffix)) {} && same (body-node-owner reversed (string/concat {} suffix)) {}",
         quote(identity), quote(owner), quote(identity), quote(owner),
     )).collect::<Vec<_>>().join(" &&\n          ");
     let program = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_load", "body_owners_keep_longest_dot_boundary_prefixes_for_utf8_identities"), &[("interfaces", &(interfaces).to_string()), ("checks", &(checks).to_string())]);

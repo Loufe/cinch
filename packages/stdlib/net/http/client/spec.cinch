@@ -43,23 +43,23 @@
 --         without infinite silent stuttering.
 
 import data/bool
-import data/nat
+import data/nat hiding (rem)
 import data/option
 
-export ClientPhase, CIdle, CAcquired, CSending, CReadingHead, CReadingBody
+export Phase, CIdle, CAcquired, CSending, CReadingHead, CReadingBody
 export CRedirecting, CRetrying, CCompleted, CFailed, CTimedOut
-export ClientProto, ProtoH1, ProtoH2, ProtoH3
-export RespInput, RespOkKaFixed, RespOkCloseEof, RespSmuggleTeCl
-export RespRedirectSameOrigin, RespRedirectCrossOrigin, RespRedirectDowngrade
-export RespRetryable503, RespTimeout
-export ClientModelState (..), hc-model-init
-export client-phase-rank, client-phase-eq, client-phase-terminal
-export client-proto-rank, client-proto-eq
+export Proto, H1, H2, H3
+export RespInput, OkKaFixed, OkCloseEof, SmuggleTeCl
+export RedirectSameOrigin, RedirectCrossOrigin, RedirectDowngrade
+export Retryable503, Timeout
+export ModelState (..), hc-model-init
+export phase-rank, phase-eq, phase-terminal
+export proto-rank, proto-eq
 export hc-check-poisoned, hc-slot-lease-ok, hc-safety-ok
 export hc-step-start, hc-step-send, hc-step-prewrite-retry
 export hc-step-finish-send, hc-step-recv-head, hc-step-read-body
 export hc-step-reacquire, hc-step-timeout
-export AbsExchangePhase, AbsInit, AbsInFlight, AbsDone, AbsFailed
+export AbsExchangePhase, Init, InFlight, Done, Failed
 export AbsExchangeState (..), abs-exchange-init
 export abs-start, abs-complete, abs-fail
 export hc-view, hc-measure
@@ -68,35 +68,35 @@ export hc-view, hc-measure
 -- 1. Client Phases, Protocol Selection & Adversarial/Honest Response Inputs
 -- =========================================================================
 
-data ClientPhase
-  | CIdle: ClientPhase
-  | CAcquired: ClientPhase
-  | CSending: ClientPhase
-  | CReadingHead: ClientPhase
-  | CReadingBody: ClientPhase
-  | CRedirecting: ClientPhase
-  | CRetrying: ClientPhase
-  | CCompleted: ClientPhase
-  | CFailed: ClientPhase
-  | CTimedOut: ClientPhase
+data Phase
+  | CIdle: Phase
+  | CAcquired: Phase
+  | CSending: Phase
+  | CReadingHead: Phase
+  | CReadingBody: Phase
+  | CRedirecting: Phase
+  | CRetrying: Phase
+  | CCompleted: Phase
+  | CFailed: Phase
+  | CTimedOut: Phase
 
-data ClientProto
-  | ProtoH1: ClientProto
-  | ProtoH2: ClientProto
-  | ProtoH3: ClientProto
+data Proto
+  | H1: Proto
+  | H2: Proto
+  | H3: Proto
 
 data RespInput
-  | RespOkKaFixed: RespInput
-  | RespOkCloseEof: RespInput
-  | RespSmuggleTeCl: RespInput
-  | RespRedirectSameOrigin: RespInput
-  | RespRedirectCrossOrigin: RespInput
-  | RespRedirectDowngrade: RespInput
-  | RespRetryable503: RespInput
-  | RespTimeout: RespInput
+  | OkKaFixed: RespInput
+  | OkCloseEof: RespInput
+  | SmuggleTeCl: RespInput
+  | RedirectSameOrigin: RespInput
+  | RedirectCrossOrigin: RespInput
+  | RedirectDowngrade: RespInput
+  | Retryable503: RespInput
+  | Timeout: RespInput
 
-client-phase-rank: ClientPhase -> Nat
-client-phase-rank ph = case ph of
+phase-rank: Phase -> Nat
+phase-rank ph = case ph of
   CIdle -> 0
   CAcquired -> 1
   CSending -> 2
@@ -108,28 +108,28 @@ client-phase-rank ph = case ph of
   CFailed -> 8
   CTimedOut -> 9
 
-client-phase-eq: ClientPhase -> ClientPhase -> Bool
-client-phase-eq a b = client-phase-rank a == client-phase-rank b
+phase-eq: Phase -> Phase -> Bool
+phase-eq a b = phase-rank a == phase-rank b
 
-client-phase-terminal: ClientPhase -> Bool
-client-phase-terminal ph =
-  client-phase-eq ph CCompleted
-    || client-phase-eq ph CFailed
-    || client-phase-eq ph CTimedOut
+phase-terminal: Phase -> Bool
+phase-terminal ph =
+  phase-eq ph CCompleted
+    || phase-eq ph CFailed
+    || phase-eq ph CTimedOut
 
-client-proto-rank: ClientProto -> Nat
-client-proto-rank pr = case pr of
-  ProtoH1 -> 0
-  ProtoH2 -> 1
-  ProtoH3 -> 2
+proto-rank: Proto -> Nat
+proto-rank pr = case pr of
+  H1 -> 0
+  H2 -> 1
+  H3 -> 2
 
-client-proto-eq: ClientProto -> ClientProto -> Bool
-client-proto-eq a b = client-proto-rank a == client-proto-rank b
+proto-eq: Proto -> Proto -> Bool
+proto-eq a b = proto-rank a == proto-rank b
 
 -- | Concrete HTTP client state tracked by M16 `HttpClientMachine`.
-data ClientModelState = {
-  phase: ClientPhase,
-  proto: ClientProto,
+data ModelState = {
+  phase: Phase,
+  proto: Proto,
   method-idempotent: Bool,       -- True = GET/HEAD/PUT, False = POST
   bytes-sent: Bool,              -- True once request bytes hit the wire on current attempt
   scheme-https: Bool,            -- True = https://, False = http://
@@ -150,10 +150,10 @@ data ClientModelState = {
   terminal-entered: Bool,        -- ghost: True once CCompleted | CFailed | CTimedOut entered
 
 }
-hc-model-init: ClientModelState
-hc-model-init = ClientModelState {
+hc-model-init: ModelState
+hc-model-init = ModelState {
   phase = CIdle,
-  proto = ProtoH1,
+  proto = H1,
   method-idempotent = True,
   bytes-sent = False,
   scheme-https = True,
@@ -188,10 +188,10 @@ hc-check-poisoned prev return-to-pool rem eof smuggle-or-err ka =
 -- | Start a client request from `CIdle` by acquiring a connection pool slot
 -- for any combination of protocol (`H1`/`H2`/`H3`), idempotency (`GET`/`POST`),
 -- scheme (`https`/`http`), and initial credentials (`has-auth`).
-hc-step-start: ClientProto -> Bool -> Bool -> Bool -> ClientModelState -> Option ClientModelState
+hc-step-start: Proto -> Bool -> Bool -> Bool -> ModelState -> Option ModelState
 hc-step-start pr idemp is-https auth s = case s.phase of
   CIdle ->
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CAcquired,
       proto = pr,
       method-idempotent = idemp,
@@ -217,11 +217,11 @@ hc-step-start pr idemp is-https auth s = case s.phase of
 
 -- | Transmit request bytes on the wire (`CAcquired -> CSending`).
 -- Sets `bytes-sent = True` and evaluates the `auth-leaked` ghost monitor.
-hc-step-send: ClientModelState -> Option ClientModelState
+hc-step-send: ModelState -> Option ModelState
 hc-step-send s = case s.phase of
   CAcquired ->
     let leaked = s.auth-leaked || (s.has-auth && s.origin-id /= 0) in
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CSending,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -248,13 +248,13 @@ hc-step-send s = case s.phase of
 -- | Stale-socket / pre-write transport fault in `CAcquired` BEFORE any request
 -- bytes hit the wire (`not s.bytes-sent`): even a non-idempotent POST may safely
 -- close the dead slot and retry once (`retries < 1`).
-hc-step-prewrite-retry: ClientModelState -> Option ClientModelState
+hc-step-prewrite-retry: ModelState -> Option ModelState
 hc-step-prewrite-retry s = case s.phase of
   CAcquired ->
     if not s.bytes-sent && s.retries < 1 then
       let replayed = s.non-idempotent-replayed || (not s.method-idempotent && s.bytes-sent) in
       let poisoned = hc-check-poisoned s.poisoned-reuse False 0 False True False in
-      Some (ClientModelState {
+      Some (ModelState {
         phase = CRetrying,
         proto = s.proto,
         method-idempotent = s.method-idempotent,
@@ -280,10 +280,10 @@ hc-step-prewrite-retry s = case s.phase of
   _ -> None
 
 -- | Complete request transmission and await response headers (`CSending -> CReadingHead`).
-hc-step-finish-send: ClientModelState -> Option ClientModelState
+hc-step-finish-send: ModelState -> Option ModelState
 hc-step-finish-send s = case s.phase of
   CSending ->
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CReadingHead,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -319,12 +319,12 @@ hc-step-finish-send s = case s.phase of
 --   * `RespRetryable503` -> retry ONLY if `(method-idempotent || not bytes-sent) && retries < 1`;
 --     otherwise close slot and enter `CFailed`.
 --   * `RespTimeout` -> close slot and enter `CTimedOut`.
-hc-step-recv-head: RespInput -> ClientModelState -> Option ClientModelState
+hc-step-recv-head: RespInput -> ModelState -> Option ModelState
 hc-step-recv-head inp s = case s.phase of
   CReadingHead ->
     case inp of
-      RespOkKaFixed ->
-        Some (ClientModelState {
+      OkKaFixed ->
+        Some (ModelState {
           phase = CReadingBody,
           proto = s.proto,
           method-idempotent = s.method-idempotent,
@@ -346,8 +346,8 @@ hc-step-recv-head inp s = case s.phase of
           retries = s.retries,
           terminal-entered = s.terminal-entered
         })
-      RespOkCloseEof ->
-        Some (ClientModelState {
+      OkCloseEof ->
+        Some (ModelState {
           phase = CReadingBody,
           proto = s.proto,
           method-idempotent = s.method-idempotent,
@@ -369,9 +369,9 @@ hc-step-recv-head inp s = case s.phase of
           retries = s.retries,
           terminal-entered = s.terminal-entered
         })
-      RespSmuggleTeCl ->
+      SmuggleTeCl ->
         let poisoned = hc-check-poisoned s.poisoned-reuse False 0 False True False in
-        Some (ClientModelState {
+        Some (ModelState {
           phase = CFailed,
           proto = s.proto,
           method-idempotent = s.method-idempotent,
@@ -393,12 +393,12 @@ hc-step-recv-head inp s = case s.phase of
           retries = s.retries,
           terminal-entered = True
         })
-      RespRedirectSameOrigin ->
+      RedirectSameOrigin ->
         let poisoned = hc-check-poisoned s.poisoned-reuse False 0 False False s.keep-alive in
         if s.redirect-hops < 2 then
           let next-https = s.scheme-https in
           let downgraded = s.downgrade-followed || (s.scheme-https && not next-https) in
-          Some (ClientModelState {
+          Some (ModelState {
             phase = CRedirecting,
             proto = s.proto,
             method-idempotent = s.method-idempotent,
@@ -421,7 +421,7 @@ hc-step-recv-head inp s = case s.phase of
             terminal-entered = s.terminal-entered
           })
         else
-          Some (ClientModelState {
+          Some (ModelState {
             phase = CFailed,
             proto = s.proto,
             method-idempotent = s.method-idempotent,
@@ -443,12 +443,12 @@ hc-step-recv-head inp s = case s.phase of
             retries = s.retries,
             terminal-entered = True
           })
-      RespRedirectCrossOrigin ->
+      RedirectCrossOrigin ->
         let poisoned = hc-check-poisoned s.poisoned-reuse False 0 False False s.keep-alive in
         if s.redirect-hops < 2 then
           let next-https = s.scheme-https in
           let downgraded = s.downgrade-followed || (s.scheme-https && not next-https) in
-          Some (ClientModelState {
+          Some (ModelState {
             phase = CRedirecting,
             proto = s.proto,
             method-idempotent = s.method-idempotent,
@@ -471,7 +471,7 @@ hc-step-recv-head inp s = case s.phase of
             terminal-entered = s.terminal-entered
           })
         else
-          Some (ClientModelState {
+          Some (ModelState {
             phase = CFailed,
             proto = s.proto,
             method-idempotent = s.method-idempotent,
@@ -493,10 +493,10 @@ hc-step-recv-head inp s = case s.phase of
             retries = s.retries,
             terminal-entered = True
           })
-      RespRedirectDowngrade ->
+      RedirectDowngrade ->
         -- Reject `https -> http` scheme downgrade (close slot, enter `CFailed`).
         let poisoned = hc-check-poisoned s.poisoned-reuse False 0 False True False in
-        Some (ClientModelState {
+        Some (ModelState {
           phase = CFailed,
           proto = s.proto,
           method-idempotent = s.method-idempotent,
@@ -518,11 +518,11 @@ hc-step-recv-head inp s = case s.phase of
           retries = s.retries,
           terminal-entered = True
         })
-      RespRetryable503 ->
+      Retryable503 ->
         let poisoned = hc-check-poisoned s.poisoned-reuse False 0 False True False in
         if (s.method-idempotent || not s.bytes-sent) && s.retries < 1 then
           let replayed = s.non-idempotent-replayed || (not s.method-idempotent && s.bytes-sent) in
-          Some (ClientModelState {
+          Some (ModelState {
             phase = CRetrying,
             proto = s.proto,
             method-idempotent = s.method-idempotent,
@@ -545,7 +545,7 @@ hc-step-recv-head inp s = case s.phase of
             terminal-entered = s.terminal-entered
           })
         else
-          Some (ClientModelState {
+          Some (ModelState {
             phase = CFailed,
             proto = s.proto,
             method-idempotent = s.method-idempotent,
@@ -567,9 +567,9 @@ hc-step-recv-head inp s = case s.phase of
             retries = s.retries,
             terminal-entered = True
           })
-      RespTimeout ->
+      Timeout ->
         let poisoned = hc-check-poisoned s.poisoned-reuse False 0 False True False in
-        Some (ClientModelState {
+        Some (ModelState {
           phase = CTimedOut,
           proto = s.proto,
           method-idempotent = s.method-idempotent,
@@ -597,12 +597,12 @@ hc-step-recv-head inp s = case s.phase of
 -- When the final byte is read (`body-rem == 1 -> 0`), either returns the clean
 -- keep-alive slot to the pool (`keep-alive && not eof-body && not smuggle-seen`)
 -- or closes it cleanly (close-delimited EOF), then enters `CCompleted`.
-hc-step-read-body: ClientModelState -> Option ClientModelState
+hc-step-read-body: ModelState -> Option ModelState
 hc-step-read-body s = case s.phase of
   CReadingBody ->
     let br = s.body-rem in
     if br > 1 then
-      Some (ClientModelState {
+      Some (ModelState {
         phase = CReadingBody,
         proto = s.proto,
         method-idempotent = s.method-idempotent,
@@ -627,7 +627,7 @@ hc-step-read-body s = case s.phase of
     else if br == 1 then
       let return-to-pool = s.keep-alive && not s.eof-body && not s.smuggle-seen in
       let poisoned = hc-check-poisoned s.poisoned-reuse return-to-pool 0 s.eof-body s.smuggle-seen s.keep-alive in
-      Some (ClientModelState {
+      Some (ModelState {
         phase = CCompleted,
         proto = s.proto,
         method-idempotent = s.method-idempotent,
@@ -653,10 +653,10 @@ hc-step-read-body s = case s.phase of
   _ -> None
 
 -- | Re-acquire a fresh pool slot after entering `CRedirecting` or `CRetrying`.
-hc-step-reacquire: ClientModelState -> Option ClientModelState
+hc-step-reacquire: ModelState -> Option ModelState
 hc-step-reacquire s = case s.phase of
   CRedirecting ->
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CAcquired,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -679,7 +679,7 @@ hc-step-reacquire s = case s.phase of
       terminal-entered = s.terminal-entered
     })
   CRetrying ->
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CAcquired,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -705,11 +705,11 @@ hc-step-reacquire s = case s.phase of
 
 -- | Phase deadline exceeded in any active in-flight phase: unconditionally
 -- closes any held pool slot (never returns to pool) and enters `CTimedOut`.
-hc-step-timeout: ClientModelState -> Option ClientModelState
+hc-step-timeout: ModelState -> Option ModelState
 hc-step-timeout s = case s.phase of
   CAcquired ->
     let poisoned = hc-check-poisoned s.poisoned-reuse False s.body-rem s.eof-body True False in
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CTimedOut,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -733,7 +733,7 @@ hc-step-timeout s = case s.phase of
     })
   CSending ->
     let poisoned = hc-check-poisoned s.poisoned-reuse False s.body-rem s.eof-body True False in
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CTimedOut,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -757,7 +757,7 @@ hc-step-timeout s = case s.phase of
     })
   CReadingBody ->
     let poisoned = hc-check-poisoned s.poisoned-reuse False s.body-rem s.eof-body True False in
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CTimedOut,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -780,7 +780,7 @@ hc-step-timeout s = case s.phase of
       terminal-entered = True
     })
   CRedirecting ->
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CTimedOut,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -803,7 +803,7 @@ hc-step-timeout s = case s.phase of
       terminal-entered = True
     })
   CRetrying ->
-    Some (ClientModelState {
+    Some (ModelState {
       phase = CTimedOut,
       proto = s.proto,
       method-idempotent = s.method-idempotent,
@@ -831,28 +831,28 @@ hc-step-timeout s = case s.phase of
 -- 3. Safety Invariants
 -- =========================================================================
 
-hc-slot-lease-ok: ClientModelState -> Bool
+hc-slot-lease-ok: ModelState -> Bool
 hc-slot-lease-ok s =
   (s.slot-held == (s.pool-active == 1))
     && s.pool-active <= 1
-    && (if client-phase-terminal s.phase
-          || client-phase-eq s.phase CIdle
-          || client-phase-eq s.phase CRedirecting
-          || client-phase-eq s.phase CRetrying
+    && (if phase-terminal s.phase
+          || phase-eq s.phase CIdle
+          || phase-eq s.phase CRedirecting
+          || phase-eq s.phase CRetrying
         then not s.slot-held && s.pool-active == 0 && s.body-rem == 0
         else s.slot-held && s.pool-active == 1)
-    && (not (client-phase-eq s.phase CReadingBody) || (s.body-rem > 0 && s.body-rem <= 2))
-    && (not (client-phase-terminal s.phase) || s.terminal-entered)
-    && (not s.terminal-entered || client-phase-terminal s.phase)
+    && (not (phase-eq s.phase CReadingBody) || (s.body-rem > 0 && s.body-rem <= 2))
+    && (not (phase-terminal s.phase) || s.terminal-entered)
+    && (not s.terminal-entered || phase-terminal s.phase)
 
-hc-safety-ok: ClientModelState -> Bool
+hc-safety-ok: ModelState -> Bool
 hc-safety-ok s =
   not s.auth-leaked
     && not s.downgrade-followed
     && s.redirect-hops <= 2
     && not (s.has-auth && s.origin-id /= 0)
     && not s.poisoned-reuse
-    && not (s.smuggle-seen && client-phase-eq s.phase CCompleted)
+    && not (s.smuggle-seen && phase-eq s.phase CCompleted)
     && not s.non-idempotent-replayed
     && s.retries <= 1
     && hc-slot-lease-ok s
@@ -862,31 +862,31 @@ hc-safety-ok s =
 -- =========================================================================
 
 data AbsExchangePhase
-  | AbsInit: AbsExchangePhase
-  | AbsInFlight: AbsExchangePhase
-  | AbsDone: AbsExchangePhase
-  | AbsFailed: AbsExchangePhase
+  | Init: AbsExchangePhase
+  | InFlight: AbsExchangePhase
+  | Done: AbsExchangePhase
+  | Failed: AbsExchangePhase
 
 data AbsExchangeState = {
   abs-phase: AbsExchangePhase,
 
 }
 abs-exchange-init: AbsExchangeState
-abs-exchange-init = AbsExchangeState { abs-phase = AbsInit }
+abs-exchange-init = AbsExchangeState { abs-phase = Init }
 
 abs-start: AbsExchangeState -> Option AbsExchangeState
 abs-start s = case s.abs-phase of
-  AbsInit -> Some (AbsExchangeState { abs-phase = AbsInFlight })
+  Init -> Some (AbsExchangeState { abs-phase = InFlight })
   _ -> None
 
 abs-complete: AbsExchangeState -> Option AbsExchangeState
 abs-complete s = case s.abs-phase of
-  AbsInFlight -> Some (AbsExchangeState { abs-phase = AbsDone })
+  InFlight -> Some (AbsExchangeState { abs-phase = Done })
   _ -> None
 
 abs-fail: AbsExchangeState -> Option AbsExchangeState
 abs-fail s = case s.abs-phase of
-  AbsInFlight -> Some (AbsExchangeState { abs-phase = AbsFailed })
+  InFlight -> Some (AbsExchangeState { abs-phase = Failed })
   _ -> None
 
 machine AbstractHttpExchange
@@ -899,13 +899,13 @@ machine AbstractHttpExchange
 -- onto the 4-state `AbstractHttpExchange` (`AbsInit -> AbsInFlight -> AbsDone | AbsFailed`).
 #[refines(AbstractHttpExchange)]
 #[measure(hc-measure)]
-hc-view: ClientModelState -> AbsExchangeState
+hc-view: ModelState -> AbsExchangeState
 hc-view s = case s.phase of
-  CIdle -> AbsExchangeState { abs-phase = AbsInit }
-  CCompleted -> AbsExchangeState { abs-phase = AbsDone }
-  CFailed -> AbsExchangeState { abs-phase = AbsFailed }
-  CTimedOut -> AbsExchangeState { abs-phase = AbsFailed }
-  _ -> AbsExchangeState { abs-phase = AbsInFlight }
+  CIdle -> AbsExchangeState { abs-phase = Init }
+  CCompleted -> AbsExchangeState { abs-phase = Done }
+  CFailed -> AbsExchangeState { abs-phase = Failed }
+  CTimedOut -> AbsExchangeState { abs-phase = Failed }
+  _ -> AbsExchangeState { abs-phase = InFlight }
 
 -- | Strictly decreasing stuttering measure over remaining redirect/retry
 -- budget (`(2 - redirect-hops) + (1 - retries)`) and intra-attempt work:
@@ -913,7 +913,7 @@ hc-view s = case s.phase of
 --     -> CReadingHead (4) -> CReadingBody(2) (2) -> CReadingBody(1) (1)`.
 --   * Across redirect or retry: `budget` drops by 1 (`-10`) while intra-attempt
 --     sub-rank increases by at most `+3` (net drop >= 3).
-hc-measure-sub: ClientModelState -> Nat
+hc-measure-sub: ModelState -> Nat
 hc-measure-sub s = case s.phase of
   CRedirecting -> 7
   CRetrying -> 7
@@ -923,7 +923,7 @@ hc-measure-sub s = case s.phase of
   CReadingBody -> s.body-rem
   _ -> 0
 
-hc-measure: ClientModelState -> Nat
+hc-measure: ModelState -> Nat
 hc-measure s =
   let rem-hops = saturating-sub 2 s.redirect-hops in
   let rem-retries = saturating-sub 1 s.retries in
@@ -940,7 +940,7 @@ hc-measure s =
 -- =========================================================================
 
 machine HttpClientMachine
-  state = ClientModelState
+  state = ModelState
   init = hc-model-init
   actions = [
     hc-step-start,
@@ -963,26 +963,26 @@ machine HttpClientMachine
   max_states = 8192
 
 #[invariant(HttpClientMachine)]
-noCredentialLeakOrDowngrade: ClientModelState -> Bool
+noCredentialLeakOrDowngrade: ModelState -> Bool
 noCredentialLeakOrDowngrade = (\s -> not s.auth-leaked && not s.downgrade-followed && s.redirect-hops <= 2 && not (s.has-auth && s.origin-id /= 0))
 #[invariant(HttpClientMachine)]
-noPoisonedPoolReuse: ClientModelState -> Bool
-noPoisonedPoolReuse = (\s -> not s.poisoned-reuse && not (s.smuggle-seen && client-phase-eq s.phase CCompleted))
+noPoisonedPoolReuse: ModelState -> Bool
+noPoisonedPoolReuse = (\s -> not s.poisoned-reuse && not (s.smuggle-seen && phase-eq s.phase CCompleted))
 #[invariant(HttpClientMachine)]
-noNonIdempotentReplay: ClientModelState -> Bool
+noNonIdempotentReplay: ModelState -> Bool
 noNonIdempotentReplay = (\s -> not s.non-idempotent-replayed && s.retries <= 1)
 #[invariant(HttpClientMachine)]
-slotLeaseDiscipline: ClientModelState -> Bool
+slotLeaseDiscipline: ModelState -> Bool
 slotLeaseDiscipline = (\s -> hc-slot-lease-ok s)
 -- | `stable (P)`: once `P` holds it survives every fair step.
 #[stable(HttpClientMachine)]
-terminalAbsorbing: ClientModelState -> Bool
-terminalAbsorbing = (\s -> not s.terminal-entered || (client-phase-terminal s.phase && not s.slot-held && s.pool-active == 0))
+terminalAbsorbing: ModelState -> Bool
+terminalAbsorbing = (\s -> not s.terminal-entered || (phase-terminal s.phase && not s.slot-held && s.pool-active == 0))
 -- | `stable (P)`: once `P` holds it survives every fair step.
 #[stable(HttpClientMachine)]
-eventuallyTerminates: ClientModelState -> Bool
-eventuallyTerminates = (\s -> client-phase-terminal s.phase && not s.slot-held && s.pool-active == 0)
+eventuallyTerminates: ModelState -> Bool
+eventuallyTerminates = (\s -> phase-terminal s.phase && not s.slot-held && s.pool-active == 0)
 -- | `leads_to (P) ~> (Q)`: from every `P` state a fair execution reaches `Q`.
-#[liveness(HttpClientMachine, to = (\s -> client-phase-terminal s.phase && s.pool-active == 0), fair = [hc-step-send, hc-step-finish-send, hc-step-recv-head, hc-step-read-body, hc-step-reacquire])]
-requestEventuallyTerminates: ClientModelState -> Bool
-requestEventuallyTerminates = (\s -> not (client-phase-eq s.phase CIdle))
+#[liveness(HttpClientMachine, to = (\s -> phase-terminal s.phase && s.pool-active == 0), fair = [hc-step-send, hc-step-finish-send, hc-step-recv-head, hc-step-read-body, hc-step-reacquire])]
+requestEventuallyTerminates: ModelState -> Bool
+requestEventuallyTerminates = (\s -> not (phase-eq s.phase CIdle))

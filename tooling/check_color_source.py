@@ -15,12 +15,13 @@ from check_compare import digest
 #: Small public consumer; complete imported module definitions are checked as well.
 MAIN = '''-- | Check a pure color module without emission or execution.
 module Main where
+  import image/color as color
   import Image.Color
   import Data.Machine
 
   -- | Observe exact public straight-alpha expansion in the source checker.
   main :: Int
-  main = case color-rgba (color-nrgba8 255 128 0 127) of
+  main = case color/rgba (color/nrgba8 255 128 0 127) of
     (r, g, b, a) -> if eq-u32 a 32639 then 0 else 1
 '''
 

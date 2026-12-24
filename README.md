@@ -27,12 +27,12 @@ import data/non-zero
 import algebra/arithmetic
 
 ratio: Nat -> Nat -> Option Nat
-ratio n d = case non-zero-nat d of
+ratio n d = case non-zero/nat d of
   None -> None
-  Some divisor -> Some (nat-div n divisor)
+  Some divisor -> Some (nat/div n divisor)
 ```
 
-`nat-div` accepts only a `NonZero Nat` divisor, so `ratio` validates `d` once and passes the evidence along. Proofs and indices are erased before code generation, and the same type system covers dependent types (`Fin n`, `Vec n a`), proof tactics, and built-in `machine` model checking.
+`nat/div` accepts only a `NonZero Nat` divisor, so `ratio` validates `d` once and passes the evidence along. Proofs and indices are erased before code generation, and the same type system covers dependent types (`Fin n`, `Vec n a`), proof tactics, and built-in `machine` model checking.
 
 - **Memory without a garbage collector.** Linear and affine multiplicities (`%1`, `%aff`), region-scoped borrows, and Perceus reference counting manage memory, with stack allocation and typed arenas for predictable allocation.
 - **Effects in every signature.** A row such as `[IO r]` states what a function may do; pure code cannot perform I/O. Handlers and lexical capabilities keep errors, state, and environment access explicit and composable.

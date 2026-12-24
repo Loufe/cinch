@@ -9,10 +9,10 @@ pending.
 
 | Audited declaration | Primary whole-buffer operation | Bounded-view counterpart |
 | --- | --- | --- |
-| Fields | `bytes-fields` | `byte-view-fields` |
-| FieldsFunc | effect-polymorphic `bytes-fields-func` | `byte-view-fields-func` |
-| FieldsSeq | reusable `bytes-fields-sequence` / `bytes-fields-each` | `byte-view-fields-sequence` / `byte-view-fields-each` |
-| FieldsFuncSeq | reusable effect-polymorphic `bytes-fields-func-sequence` / `bytes-fields-func-each` | `byte-view-fields-func-sequence` / `byte-view-fields-func-each` |
+| Fields | `fields/fields` | `fields/view-fields` |
+| FieldsFunc | effect-polymorphic `fields/fields-func` | `fields/view-fields-func` |
+| FieldsSeq | reusable `fields/fields-sequence` / `fields/fields-each` | `fields/view-fields-sequence` / `fields/view-fields-each` |
+| FieldsFuncSeq | reusable effect-polymorphic `fields/fields-func-sequence` / `fields/fields-func-each` | `fields/view-fields-func-sequence` / `fields/view-fields-func-each` |
 
 The opaque `ByteFieldsState` supplies immutable explicit start/next progress;
 there is no hidden mutable cursor. Reusing a state replays its scan against

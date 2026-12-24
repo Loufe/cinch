@@ -3,82 +3,82 @@
 --      `CREATE DOMAIN`, `CREATE TYPE ... AS ENUM / (...) / RANGE`, `CREATE EXTENSION`,
 --      `CREATE VIEW`, `ALTER TABLE`, `DROP TABLE`, including PG18/19 `VIRTUAL`
 --      generated columns, `WITHOUT OVERLAPS` temporal keys, and `[NOT] ENFORCED`
---      constraints) via the zero-FFI `postgres/parser` into a `PgSchemaCatalog`,
+--      constraints) via the zero-FFI `postgres/parser` into a `SchemaCatalog`,
 --      and generates idiomatic Draft-0.3 Cinch HKD table + enum + domain modules.
---   2. Code-First: Diffs desired vs baseline `PgSchemaCatalog` snapshots into
+--   2. Code-First: Diffs desired vs baseline `SchemaCatalog` snapshots into
 --      deterministic forward (`up-sql`) and reversible (`down-sql`) PostgreSQL 19
 --      migration statements.
---   3. Live Introspection: Reads `pg_catalog` over any `PgReadable` `PgConn` into
---      a `PgSchemaCatalog` for online drift verification.
+--   3. Live Introspection: Reads `pg_catalog` over any `PgReadable` `Conn` into
+--      a `SchemaCatalog` for online drift verification.
 
 import algebra/semigroup ((<>))
 import category/applicative ((<*>))
 import category/functor ((<$>))
-import data/array
+import data/array as array
 import data/bool
 import data/bytes
 import data/int
 import data/list
 import data/machine
 import data/nat (saturating-sub)
-import data/option hiding (or-else)
+import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (DoubleQuoteIdent, quote-ident)
-import data/string
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/io
-import effect/sql/backend (BackendError, RowDecoder, decode-col)
-import effect/stm
-import postgres/conn (PgConn, PgReadable, conn-actual-version, conn-query)
+import effect/sql/backend (Error, RowDecoder, decode-col)
+import effect/stm (STM)
+import postgres/conn (Conn, PgReadable, actual-version, query)
 import postgres/parser/ast
 import postgres/parser/lower (parse-sql-with)
-import postgres/parser/tables (PgParserTables, build-parser-tables)
-import postgres/sql (CatalogColumn, CatalogTable, PgSchemaCatalog)
+import postgres/parser/tables (PgParserTables, build-parser)
+import postgres/sql (CatalogColumn, CatalogTable, SchemaCatalog)
 import postgres/types (Postgres)
-import postgres/wire (PgServerError)
+import postgres/wire (ServerError)
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 import text/show (show)
 
-export PgDomainSpec (..), PgEnumSpec (..), PgCompositeSpec (..), PgSchemaBundle (..)
-export catalog-from-ddl-with, catalog-from-ddl
-export pg-type-to-cinch-type, snake-to-kebab, snake-to-pascal
+export DomainSpec (..), EnumSpec (..), CompositeSpec (..), SchemaBundle (..)
+export catalog-from-with, to-catalog
+export type-to-cinch-type, snake-to-kebab, snake-to-pascal
 export emit-cinch-schema-module
-export SchemaDiff (..), diff-schema-catalogs, emit-create-table-ddl
+export SchemaDiff (..), diff-schema-catalogs, emit-create-table
 export introspect-live-catalog, capture-pg-catalog-snapshot
 
 -- =========================================================================
 -- 1. Rich Schema Bundle (Catalog + Domains + Enums + Composites)
 -- =========================================================================
 
-data PgDomainSpec = {
+data DomainSpec = {
   schema-name: String,
   domain-name: String,
   base-sql-type: String,
   not-null: Bool,
 } deriving (Eq)
 
-data PgEnumSpec = {
+data EnumSpec = {
   schema-name: String,
   enum-name: String,
   labels: List String,
 } deriving (Eq)
 
-data PgCompositeSpec = {
+data CompositeSpec = {
   schema-name: String,
-  comp-name: String,
+  name: String,
   fields: List (String, String),
 } deriving (Eq)
 
-data PgSchemaBundle = {
-  catalog: PgSchemaCatalog,
-  domains: List PgDomainSpec,
-  enums: List PgEnumSpec,
-  composites: List PgCompositeSpec,
+data SchemaBundle = {
+  catalog: SchemaCatalog,
+  domains: List DomainSpec,
+  enums: List EnumSpec,
+  composites: List CompositeSpec,
 } deriving (Eq)
 
-empty-schema-bundle: PgSchemaBundle
-empty-schema-bundle = PgSchemaBundle {
-  catalog = PgSchemaCatalog { tables = Nil, extensions = Nil },
+empty-schema-bundle: SchemaBundle
+empty-schema-bundle = SchemaBundle {
+  catalog = SchemaCatalog { tables = Nil, extensions = Nil },
   domains = Nil,
   enums = Nil,
   composites = Nil,
@@ -90,32 +90,32 @@ empty-schema-bundle = PgSchemaBundle {
 
 ascii-lower-bytes: Bytes -> Nat -> List U8 -> List U8
 ascii-lower-bytes bs idx rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       lo = if b >= 65 && b <= 90 then wrapping-add-u8 b 32 else b
     in ascii-lower-bytes bs (idx + 1) (lo : rev-acc)
 
 lower-ascii: String -> String
 lower-ascii s =
-  case string-from-bytes (bytes-from-u8s (reverse (ascii-lower-bytes (string-to-bytes s) 0 Nil))) of
+  case from-bytes (from-u8s (reverse (ascii-lower-bytes (to-bytes s) 0 Nil))) of
     Some out -> out
     None -> s
 
 kebab-loop: Bytes -> Nat -> List U8 -> List U8
 kebab-loop bs idx rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       lo = if b >= 65 && b <= 90 then wrapping-add-u8 b 32 else if b == 95 then 45 else b
     in kebab-loop bs (idx + 1) (lo : rev-acc)
 
 -- | Convert SQL `snake_case` identifier to idiomatic Cinch `kebab-case`.
 snake-to-kebab: String -> String
 snake-to-kebab s =
-  case string-from-bytes (bytes-from-u8s (reverse (kebab-loop (string-to-bytes s) 0 Nil))) of
+  case from-bytes (from-u8s (reverse (kebab-loop (to-bytes s) 0 Nil))) of
     Some out ->
       if out == "type" || out == "data" || out == "meta" || out == "module" || out == "where" || out == "case" || out == "let" || out == "in" || out == "spec" then
         out <> "-col"
@@ -124,9 +124,9 @@ snake-to-kebab s =
 
 pascal-loop: Bytes -> Nat -> Bool -> List U8 -> List U8
 pascal-loop bs idx cap-next rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
-    let b = bytes-get-u8 bs idx in
+    let b = get-u8 bs idx in
     if b == 95 || b == 45 || b == 32 then
       pascal-loop bs (idx + 1) True rev-acc
     else
@@ -140,11 +140,11 @@ pascal-loop bs idx cap-next rev-acc =
 -- | Convert SQL `snake_case` identifier to idiomatic Cinch `PascalCase`.
 snake-to-pascal: String -> String
 snake-to-pascal s =
-  case string-from-bytes (bytes-from-u8s (reverse (pascal-loop (string-to-bytes s) 0 True Nil))) of
+  case from-bytes (from-u8s (reverse (pascal-loop (to-bytes s) 0 True Nil))) of
     Some out -> if out == "" then "Unnamed" else out
     None -> "Unnamed"
 
-type-ref-sql: PgTypeRef -> String
+type-ref-sql: TypeRef -> String
 type-ref-sql tr =
   let base = lower-ascii tr.qual-name.name in
   if tr.array-dims > 0 then base <> "[]"
@@ -153,34 +153,34 @@ type-ref-sql tr =
 
 -- | Map a normalized PostgreSQL type name to its idiomatic Cinch host type spelling.
 #[diverges]
-pg-type-to-cinch-type: List PgDomainSpec -> List PgEnumSpec -> String -> String
-pg-type-to-cinch-type domains enums raw-ty =
+type-to-cinch-type: List DomainSpec -> List EnumSpec -> String -> String
+type-to-cinch-type domains enums raw-ty =
   let t = lower-ascii raw-ty in
   if has-array-brackets t then
     let elem = strip-brackets t in
-    "PgArray " <> wrap-parens-if-app (pg-type-to-cinch-type domains enums elem)
+    "PgArray " <> wrap-parens-if-app (type-to-cinch-type domains enums elem)
   else if t == "bool" || t == "boolean" then "Bool"
   else if t == "int2" || t == "smallint" || t == "smallserial" then "I16"
   else if t == "int4" || t == "int" || t == "integer" || t == "serial" then "I32"
   else if t == "int8" || t == "bigint" || t == "bigserial" then "I64"
   else if t == "float4" || t == "real" then "F32"
   else if t == "float8" || t == "double precision" then "F64"
-  else if t == "numeric" || t == "decimal" then "PgNumeric"
+  else if t == "numeric" || t == "decimal" then "Numeric"
   else if t == "text" || t == "varchar" || t == "character varying" || t == "char" || t == "bpchar" || t == "name" || t == "citext" then "String"
   else if t == "bytea" then "Bytes"
   else if t == "uuid" then "Uuid"
-  else if t == "date" then "PgDate"
-  else if t == "time" || t == "time without time zone" then "PgTime"
-  else if t == "timestamp" || t == "timestamp without time zone" then "PgTimestamp"
-  else if t == "timestamptz" || t == "timestamp with time zone" then "PgTimestamptz"
-  else if t == "interval" then "PgInterval"
-  else if t == "json" then "PgJson"
-  else if t == "jsonb" then "PgJsonb"
-  else if t == "inet" || t == "cidr" then "PgInet"
-  else if t == "int4range" then "PgRange I32"
-  else if t == "int8range" then "PgRange I64"
-  else if t == "daterange" then "PgRange PgDate"
-  else if t == "tstzrange" then "PgRange PgTimestamptz"
+  else if t == "date" then "Date"
+  else if t == "time" || t == "time without time zone" then "Time"
+  else if t == "timestamp" || t == "timestamp without time zone" then "Timestamp"
+  else if t == "timestamptz" || t == "timestamp with time zone" then "Timestamptz"
+  else if t == "interval" then "Interval"
+  else if t == "json" then "Json"
+  else if t == "jsonb" then "Jsonb"
+  else if t == "inet" || t == "cidr" then "Inet"
+  else if t == "int4range" then "Range I32"
+  else if t == "int8range" then "Range I64"
+  else if t == "daterange" then "Range Date"
+  else if t == "tstzrange" then "Range Timestamptz"
   else if t == "vector" then "Vector"
   else if t == "geometry" || t == "geography" then "Geometry"
   else
@@ -192,50 +192,50 @@ pg-type-to-cinch-type domains enums raw-ty =
 
 has-array-brackets: String -> Bool
 has-array-brackets s =
-  let bs = string-to-bytes s in
-  let n = bytes-len bs in
+  let bs = to-bytes s in
+  let n = len bs in
   if n < 2 then False
   else
     let i1 = saturating-sub n 2 in
     let i2 = saturating-sub n 1 in
-    if i1 < bytes-len bs && i2 < bytes-len bs then
-      bytes-get-u8 bs i1 == 91 && bytes-get-u8 bs i2 == 93
+    if i1 < len bs && i2 < len bs then
+      get-u8 bs i1 == 91 && get-u8 bs i2 == 93
     else False
 
 take-n-bytes: Bytes -> Nat -> Nat -> List U8 -> String
 take-n-bytes bs idx lim rev-acc =
-  if idx >= lim || idx >= bytes-len bs then
-    case string-from-bytes (bytes-from-u8s (reverse rev-acc)) of
+  if idx >= lim || idx >= len bs then
+    case from-bytes (from-u8s (reverse rev-acc)) of
       Some s -> s
       None -> ""
-  else take-n-bytes bs (idx + 1) lim (bytes-get-u8 bs idx : rev-acc)
+  else take-n-bytes bs (idx + 1) lim (get-u8 bs idx : rev-acc)
 
 strip-brackets: String -> String
 strip-brackets s =
-  let bs = string-to-bytes s in
-  take-n-bytes bs 0 (saturating-sub (bytes-len bs) 2) Nil
+  let bs = to-bytes s in
+  take-n-bytes bs 0 (saturating-sub (len bs) 2) Nil
 
 has-space-loop: Bytes -> Nat -> Bool
 has-space-loop bs idx =
-  if idx >= bytes-len bs then False
-  else bytes-get-u8 bs idx == 32 || has-space-loop bs (idx + 1)
+  if idx >= len bs then False
+  else get-u8 bs idx == 32 || has-space-loop bs (idx + 1)
 
 wrap-parens-if-app: String -> String
 wrap-parens-if-app s =
-  if has-space-loop (string-to-bytes s) 0 then "(" <> s <> ")" else s
+  if has-space-loop (to-bytes s) 0 then "(" <> s <> ")" else s
 
-find-enum-by-name: List PgEnumSpec -> String -> Option PgEnumSpec
+find-enum-by-name: List EnumSpec -> String -> Option EnumSpec
 find-enum-by-name es wanted = case es of
   Nil -> None
   e : rest -> if lower-ascii e.enum-name == wanted then Some e else find-enum-by-name rest wanted
 
-find-domain-by-name: List PgDomainSpec -> String -> Option PgDomainSpec
+find-domain-by-name: List DomainSpec -> String -> Option DomainSpec
 find-domain-by-name ds wanted = case ds of
   Nil -> None
   d : rest -> if lower-ascii d.domain-name == wanted then Some d else find-domain-by-name rest wanted
 
 -- =========================================================================
--- 3. DB-First: Replay PostgreSQL 19 DDL AST into `PgSchemaBundle`
+-- 3. DB-First: Replay PostgreSQL 19 DDL AST into `SchemaBundle`
 -- =========================================================================
 
 schema-or-public: Option String -> String
@@ -247,7 +247,7 @@ is-serial-type: String -> Bool
 is-serial-type t =
   t == "serial" || t == "bigserial" || t == "smallserial"
 
-inspect-col-constraints: List PgColConstraint -> (Bool, Bool, Bool, Bool, Bool)
+inspect-col-constraints: List ColConstraint -> (Bool, Bool, Bool, Bool, Bool)
 inspect-col-constraints cs = case cs of
   Nil -> (False, False, False, False, False)
   c : rest ->
@@ -257,9 +257,9 @@ inspect-col-constraints cs = case cs of
       ColPrimaryKey -> (True, True, uq, def, virt)
       ColUnique -> (nn, pk, True, def, virt)
       ColDefault _ -> (nn, pk, uq, True, virt)
-      ColGenerated (GenVirtual _) -> (nn, pk, uq, True, True)
-      ColGenerated (GenStored _) -> (nn, pk, uq, True, True)
-      ColGenerated (GenIdentity _) -> (True, pk, uq, True, False)
+      ColGenerated (Virtual _) -> (nn, pk, uq, True, True)
+      ColGenerated (Stored _) -> (nn, pk, uq, True, True)
+      ColGenerated (Identity _) -> (True, pk, uq, True, False)
       _ -> (nn, pk, uq, def, virt)
 
 str-mem: String -> List String -> Bool
@@ -267,7 +267,7 @@ str-mem x xs = case xs of
   Nil -> False
   h : t -> x == h || str-mem x t
 
-extract-table-pks: List PgTableConstraintSpec -> List String
+extract-table-pks: List TableConstraintSpec -> List String
 extract-table-pks cs = case cs of
   Nil -> Nil
   c : rest ->
@@ -275,7 +275,7 @@ extract-table-pks cs = case cs of
       TblPrimaryKey _ cols _ -> (lower-ascii <$> cols) <> extract-table-pks rest
       _ -> extract-table-pks rest
 
-extract-table-uniques: List PgTableConstraintSpec -> List (List String)
+extract-table-uniques: List TableConstraintSpec -> List (List String)
 extract-table-uniques cs = case cs of
   Nil -> Nil
   c : rest ->
@@ -283,7 +283,7 @@ extract-table-uniques cs = case cs of
       TblUnique _ cols _ -> (lower-ascii <$> cols) : extract-table-uniques rest
       _ -> extract-table-uniques rest
 
-lower-create-cols: List String -> List PgColumnSpec -> (List CatalogColumn, List String, List (List String))
+lower-create-cols: List String -> List ColumnSpec -> (List CatalogColumn, List String, List (List String))
 lower-create-cols tbl-pks specs = case specs of
   Nil -> (Nil, Nil, Nil)
   sp : rest ->
@@ -313,14 +313,14 @@ upsert-table new-t ts = case ts of
       new-t : rest
     else t : upsert-table new-t rest
 
-remove-tables-named: List PgQualName -> List CatalogTable -> List CatalogTable
+remove-tables-named: List QualName -> List CatalogTable -> List CatalogTable
 remove-tables-named qns ts = case ts of
   Nil -> Nil
   t : rest ->
     if matches-any-qname t qns then remove-tables-named qns rest
     else t : remove-tables-named qns rest
 
-matches-any-qname: CatalogTable -> List PgQualName -> Bool
+matches-any-qname: CatalogTable -> List QualName -> Bool
 matches-any-qname tbl qns = case qns of
   Nil -> False
   q : rest ->
@@ -329,7 +329,7 @@ matches-any-qname tbl qns = case qns of
       s-ok = case q.schema of { None -> True; Some s -> lower-ascii tbl.schema-name == lower-ascii s }
     in (n-ok && s-ok) || matches-any-qname tbl rest
 
-apply-alter-actions: CatalogTable -> List PgAlterAction -> CatalogTable
+apply-alter-actions: CatalogTable -> List AlterAction -> CatalogTable
 apply-alter-actions tbl acts = case acts of
   Nil -> tbl
   act : rest ->
@@ -374,44 +374,44 @@ set-col-nullability target nn cols = case cols of
     let c1 = if lower-ascii c.name == target then CatalogColumn { ..c, not-null = nn } else c in
     c1 : set-col-nullability target nn rest
 
-alter-matching-table: PgQualName -> List PgAlterAction -> List CatalogTable -> List CatalogTable
+alter-matching-table: QualName -> List AlterAction -> List CatalogTable -> List CatalogTable
 alter-matching-table qn acts ts = case ts of
   Nil -> Nil
   t : rest ->
     if matches-any-qname t [qn] then apply-alter-actions t acts : rest
     else t : alter-matching-table qn acts rest
 
-apply-ddl-stmt: PgSchemaBundle -> PgStmt -> PgSchemaBundle
+apply-ddl-stmt: SchemaBundle -> Stmt -> SchemaBundle
 apply-ddl-stmt b stmt = case stmt of
   StmtCreateExtension ext ->
     let
-      en = lower-ascii ext.ext-name
+      en = lower-ascii ext.name
       exts1 = if str-mem en b.catalog.extensions then b.catalog.extensions else b.catalog.extensions <> [en]
-    in PgSchemaBundle { ..b, catalog = PgSchemaCatalog { ..b.catalog, extensions = exts1 } }
+    in SchemaBundle { ..b, catalog = SchemaCatalog { ..b.catalog, extensions = exts1 } }
   StmtCreateDomain dom ->
-    let d = PgDomainSpec {
+    let d = DomainSpec {
           schema-name = schema-or-public dom.domain.schema,
           domain-name = lower-ascii dom.domain.name,
           base-sql-type = type-ref-sql dom.base-type,
           not-null = dom.not-null,
         } in
-    PgSchemaBundle { ..b, domains = b.domains <> [d] }
+    SchemaBundle { ..b, domains = b.domains <> [d] }
   StmtCreateEnum en ->
-    let e = PgEnumSpec {
+    let e = EnumSpec {
           schema-name = schema-or-public en.enum-type.schema,
           enum-name = lower-ascii en.enum-type.name,
           labels = en.labels,
         } in
-    PgSchemaBundle { ..b, enums = b.enums <> [e] }
+    SchemaBundle { ..b, enums = b.enums <> [e] }
   StmtCreateComposite comp ->
     let
       fs = (\pair -> case pair of (fn, tr) -> (lower-ascii fn, type-ref-sql tr)) <$> comp.attributes
-      c = PgCompositeSpec {
+      c = CompositeSpec {
         schema-name = schema-or-public comp.comp-type.schema,
-        comp-name = lower-ascii comp.comp-type.name,
+        name = lower-ascii comp.comp-type.name,
         fields = fs,
       }
-    in PgSchemaBundle { ..b, composites = b.composites <> [c] }
+    in SchemaBundle { ..b, composites = b.composites <> [c] }
   StmtCreateTable ct ->
     let
       tbl-pks = extract-table-pks ct.constraints
@@ -424,23 +424,23 @@ apply-ddl-stmt b stmt = case stmt of
         primary-key = inline-pks <> tbl-pks,
         unique-keys = inline-uqs <> tbl-uqs,
       }
-    in PgSchemaBundle {
+    in SchemaBundle {
       ..b,
-      catalog = PgSchemaCatalog { ..b.catalog, tables = upsert-table new-tbl b.catalog.tables },
+      catalog = SchemaCatalog { ..b.catalog, tables = upsert-table new-tbl b.catalog.tables },
     }
   StmtAlterTable alt ->
-    PgSchemaBundle {
+    SchemaBundle {
       ..b,
-      catalog = PgSchemaCatalog {
+      catalog = SchemaCatalog {
         ..b.catalog,
         tables = alter-matching-table alt.table alt.actions b.catalog.tables,
       },
     }
   StmtDrop dr ->
     if lower-ascii dr.object-kind == "table" then
-      PgSchemaBundle {
+      SchemaBundle {
         ..b,
-        catalog = PgSchemaCatalog {
+        catalog = SchemaCatalog {
           ..b.catalog,
           tables = remove-tables-named dr.names b.catalog.tables,
         },
@@ -448,27 +448,27 @@ apply-ddl-stmt b stmt = case stmt of
     else b
   _ -> b
 
-apply-ddl-stmts: PgSchemaBundle -> List PgStmt -> PgSchemaBundle
+apply-ddl-stmts: SchemaBundle -> List Stmt -> SchemaBundle
 apply-ddl-stmts b stmts = case stmts of
   Nil -> b
   s : rest -> apply-ddl-stmts (apply-ddl-stmt b s) rest
 
--- | Replay a multi-statement PostgreSQL 19 DDL script into a `PgSchemaBundle` using pre-built `PgParserTables`.
+-- | Replay a multi-statement PostgreSQL 19 DDL script into a `SchemaBundle` using pre-built `PgParserTables`.
 #[diverges]
-catalog-from-ddl-with: PgParserTables -> String -> Result String PgSchemaBundle
-catalog-from-ddl-with tbl ddl-sql =
+catalog-from-with: PgParserTables -> String -> Result String SchemaBundle
+catalog-from-with tbl ddl-sql =
   case parse-sql-with tbl ddl-sql of
     Err pe -> Err ("pg19 DDL parse error: " <> pe.message)
     Ok stmts -> Ok (apply-ddl-stmts empty-schema-bundle stmts)
 
--- | Replay a multi-statement PostgreSQL 19 DDL script into a `PgSchemaBundle`.
+-- | Replay a multi-statement PostgreSQL 19 DDL script into a `SchemaBundle`.
 #[diverges]
-catalog-from-ddl: String -> Result String PgSchemaBundle
-catalog-from-ddl ddl-sql =
-  catalog-from-ddl-with (build-parser-tables ()) ddl-sql
+to-catalog: String -> Result String SchemaBundle
+to-catalog ddl-sql =
+  catalog-from-with (build-parser ()) ddl-sql
 
 -- =========================================================================
--- 4. DB-First Codegen: `PgSchemaBundle` -> Idiomatic Draft-0.3 Cinch Source
+-- 4. DB-First Codegen: `SchemaBundle` -> Idiomatic Draft-0.3 Cinch Source
 -- =========================================================================
 
 emit-enum-ctors: List String -> String
@@ -476,7 +476,7 @@ emit-enum-ctors labels = case labels of
   Nil -> ""
   l : rest -> "  | " <> snake-to-pascal l <> "\n" <> emit-enum-ctors rest
 
-emit-enum-decls: List PgEnumSpec -> String
+emit-enum-decls: List EnumSpec -> String
 emit-enum-decls enums = case enums of
   Nil -> ""
   e : rest ->
@@ -485,13 +485,13 @@ emit-enum-decls enums = case enums of
       <> emit-enum-decls rest
 
 #[diverges]
-emit-domain-decls: List PgDomainSpec -> List PgEnumSpec -> List PgDomainSpec -> String
+emit-domain-decls: List DomainSpec -> List EnumSpec -> List DomainSpec -> String
 emit-domain-decls all-doms enums doms = case doms of
   Nil -> ""
   d : rest ->
     let
       tname = snake-to-pascal d.domain-name
-      base-c = pg-type-to-cinch-type all-doms enums d.base-sql-type
+      base-c = type-to-cinch-type all-doms enums d.base-sql-type
     in "data " <> tname <> " = {\n  value: " <> base-c <> ",\n} deriving (Eq)\n\n"
       <> emit-domain-decls all-doms enums rest
 
@@ -502,7 +502,7 @@ col-write-policy-name c =
   else "RequiredWrite"
 
 #[diverges]
-emit-hkd-fields: List PgDomainSpec -> List PgEnumSpec -> List CatalogColumn -> String
+emit-hkd-fields: List DomainSpec -> List EnumSpec -> List CatalogColumn -> String
 emit-hkd-fields doms enums cols = case cols of
   Nil -> ""
   c : rest ->
@@ -510,12 +510,12 @@ emit-hkd-fields doms enums cols = case cols of
       fname = snake-to-kebab c.name
       null-tag = if c.not-null then "NotNull" else "Null"
       wp = col-write-policy-name c
-      cty = wrap-parens-if-app (pg-type-to-cinch-type doms enums c.sql-type)
+      cty = wrap-parens-if-app (type-to-cinch-type doms enums c.sql-type)
     in "  " <> fname <> ": Col ctx (ColSpec " <> null-tag <> " " <> wp <> " " <> cty <> "),\n"
       <> emit-hkd-fields doms enums rest
 
 #[diverges]
-emit-table-decls: List PgDomainSpec -> List PgEnumSpec -> List CatalogTable -> String
+emit-table-decls: List DomainSpec -> List EnumSpec -> List CatalogTable -> String
 emit-table-decls doms enums ts = case ts of
   Nil -> ""
   t : rest ->
@@ -527,7 +527,7 @@ emit-table-decls doms enums ts = case ts of
 
 -- | Render a complete, self-contained Draft-0.3 Cinch schema module for `bundle`.
 #[diverges]
-emit-cinch-schema-module: PgSchemaBundle -> String
+emit-cinch-schema-module: SchemaBundle -> String
 emit-cinch-schema-module bundle =
   "-- Auto-generated Draft-0.3 Cinch PostgreSQL 19 schema module.\n"
     <> "import data/array\n"
@@ -547,7 +547,7 @@ emit-cinch-schema-module bundle =
     <> emit-table-decls bundle.domains bundle.enums bundle.catalog.tables
 
 -- =========================================================================
--- 5. Code-First Schema Diffing (`PgSchemaCatalog` -> Up/Down PG19 DDL)
+-- 5. Code-First Schema Diffing (`SchemaCatalog` -> Up/Down PG19 DDL)
 -- =========================================================================
 
 data SchemaDiff = {
@@ -576,12 +576,12 @@ join-csv-strs xs = case xs of
   x : rest -> x <> ", " <> join-csv-strs rest
 
 -- | Emit `CREATE TABLE` PostgreSQL 19 DDL for a `CatalogTable`.
-emit-create-table-ddl: CatalogTable -> String
-emit-create-table-ddl tbl =
+emit-create-table: CatalogTable -> String
+emit-create-table tbl =
   let
     col-defs = emit-col-ddl <$> tbl.columns
     pk-def =
-      if list-length tbl.primary-key == 0 then Nil
+      if length-nat tbl.primary-key == 0 then Nil
       else ["PRIMARY KEY (" <> join-csv-strs (pg-q <$> tbl.primary-key) <> ")"]
     uq-defs = (\uk -> "UNIQUE (" <> join-csv-strs (pg-q <$> uk) <> ")") <$> tbl.unique-keys
     items = col-defs <> pk-def <> uq-defs
@@ -662,7 +662,7 @@ diff-desired-tables cur-ts des-ts = case des-ts of
     case find-cat-table cur-ts dt.schema-name dt.table-name of
       None ->
         let
-          u = emit-create-table-ddl dt
+          u = emit-create-table dt
           d = "DROP TABLE " <> qual-tbl-sql dt
         in (u : ru, rd <> [d])
       Some ct ->
@@ -679,12 +679,12 @@ diff-dropped-tables des-ts cur-ts = case cur-ts of
       None ->
         let
           u = "DROP TABLE " <> qual-tbl-sql ct
-          d = emit-create-table-ddl ct
+          d = emit-create-table ct
         in (u : ru, rd <> [d])
 
--- | Diff `current` vs `desired` `PgSchemaCatalog` snapshots into deterministic
+-- | Diff `current` vs `desired` `SchemaCatalog` snapshots into deterministic
 -- forward (`up-sql`) and reversible (`down-sql`) PostgreSQL 19 DDL migrations.
-diff-schema-catalogs: PgSchemaCatalog -> PgSchemaCatalog -> SchemaDiff
+diff-schema-catalogs: SchemaCatalog -> SchemaCatalog -> SchemaDiff
 diff-schema-catalogs current desired =
   let
     (ext-u, ext-d) = diff-extensions current.extensions desired.extensions
@@ -696,7 +696,7 @@ diff-schema-catalogs current desired =
   }
 
 -- =========================================================================
--- 6. Live `pg_catalog` Schema Introspection over `PgConn`
+-- 6. Live `pg_catalog` Schema Introspection over `Conn`
 -- =========================================================================
 
 data RawCatAttrRow = {
@@ -744,8 +744,8 @@ append-col-to-table sch tbl col ts = case ts of
 introspect-live-catalog:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
-  [IO, STM] Result (BackendError PgServerError) PgSchemaCatalog
+  Conn r ver access ->
+  [IO, STM] Result (Error ServerError) SchemaCatalog
 introspect-live-catalog conn =
   let
     attr-sql =
@@ -776,13 +776,13 @@ introspect-live-catalog conn =
         <*> decode-col 5
         <*> decode-col 6: RowDecoder Postgres RawCatAttrRow)
     ext-sql = "SELECT extname::text FROM pg_catalog.pg_extension ORDER BY extname"
-  in case conn-query conn attr-sql Nil attr-dec of
+  in case query conn attr-sql Nil attr-dec of
     Err e -> Err e
     Ok attr-rows ->
-      case conn-query conn ext-sql Nil (decode-col 0) of
+      case query conn ext-sql Nil (decode-col 0) of
         Err e -> Err e
         Ok exts ->
-          Ok (PgSchemaCatalog {
+          Ok (SchemaCatalog {
             tables = group-attr-rows attr-rows Nil,
             extensions = exts,
           })
@@ -794,10 +794,10 @@ introspect-live-catalog conn =
 
 json-esc-bytes: Bytes -> Nat -> List U8 -> List U8
 json-esc-bytes bs idx rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       next-acc =
         if b == 34 then 34 : 92 : rev-acc
         else if b == 92 then 92 : 92 : rev-acc
@@ -811,7 +811,7 @@ json-esc-bytes bs idx rev-acc =
 json-str: String -> String
 json-str s =
   let
-    body = case string-from-bytes (bytes-from-u8s (reverse (json-esc-bytes (string-to-bytes s) 0 Nil))) of
+    body = case from-bytes (from-u8s (reverse (json-esc-bytes (to-bytes s) 0 Nil))) of
       Some out -> out
       None -> ""
   in "\"" <> body <> "\""
@@ -921,8 +921,8 @@ render-snap-con-json r =
 capture-pg-catalog-snapshot:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
-  [IO, STM] Result (BackendError PgServerError) String
+  Conn r ver access ->
+  [IO, STM] Result (Error ServerError) String
 capture-pg-catalog-snapshot conn =
   let
     type-sql =
@@ -981,7 +981,7 @@ capture-pg-catalog-snapshot conn =
         <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3
         <*> decode-col 4 <*> decode-col 5 <*> decode-col 6 <*> decode-col 7
         <*> decode-col 8 <*> decode-col 9 <*> decode-col 10 <*> decode-col 11: RowDecoder Postgres SnapColRow)
-    enf-expr = if conn-actual-version conn >= 190000 then "COALESCE(con.conenforced, true)" else "true"
+    enf-expr = if actual-version conn >= 190000 then "COALESCE(con.conenforced, true)" else "true"
     con-sql =
       "SELECT tc.table_schema::text, tc.table_name::text, tc.constraint_name::text, "
         <> "tc.constraint_type::text, COALESCE(cc.check_clause::text, ''), "
@@ -1000,21 +1000,21 @@ capture-pg-catalog-snapshot conn =
         k-schema = sc, k-table = tb, k-name = nm, k-type = tp, k-check = ck, k-enforced = ef,
       })
         <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3 <*> decode-col 4 <*> decode-col 5: RowDecoder Postgres SnapConRow)
-  in case conn-query conn type-sql Nil type-dec of
+  in case query conn type-sql Nil type-dec of
     Err e -> Err e
     Ok t-rows ->
-      case conn-query conn enum-sql Nil enum-dec of
+      case query conn enum-sql Nil enum-dec of
         Err e -> Err e
         Ok e-rows ->
-          case conn-query conn col-sql Nil col-dec of
+          case query conn col-sql Nil col-dec of
             Err e -> Err e
             Ok c-rows ->
-              case conn-query conn con-sql Nil con-dec of
+              case query conn con-sql Nil con-dec of
                 Err e -> Err e
                 Ok k-rows ->
                   Ok (
                     "{\n"
-                      <> "  \"server_version_num\": " <> show (conn-actual-version conn) <> ",\n"
+                      <> "  \"server_version_num\": " <> show (actual-version conn) <> ",\n"
                       <> "  \"PgTypeFact\": [\n" <> join-json-items (render-snap-type-json <$> t-rows) <> "\n  ],\n"
                       <> "  \"PgEnumFact\": [\n" <> join-json-items (render-snap-enum-json <$> e-rows) <> "\n  ],\n"
                       <> "  \"PgColumnFact\": [\n" <> join-json-items (render-snap-col-json <$> c-rows) <> "\n  ],\n"

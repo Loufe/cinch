@@ -231,9 +231,9 @@ fn sealed_string_scalar_declarations_have_canonical_documentation() {
     let mut ds = Vec::new();
     common::stage3_cli::doc_flatten(&parsed.declarations, &mut ds);
     for name in [
-        "string-length",
-        "string-utf8-first",
-        "string-utf8-last",
+        "length",
+        "utf8-first",
+        "utf8-last",
         "string-last-scalar-from",
         "string-count-add",
         "string-count-wide",
@@ -264,14 +264,14 @@ fn sealed_string_count_kernels_compile_for_wasm_arm_and_big_endian() {
     let start = STRING
         .find("-- | Add bounded private machine counters")
         .unwrap();
-    // The kernels end where the `StringBuilder` section, which needs other
+    // The kernels end where the `Builder` section, which needs other
     // modules, begins.
     let end = start
         + STRING[start..]
-            .find("\ndata StringBuilder")
-            .expect("the StringBuilder section follows the count kernels");
-    let end = STRING[..end].rfind("\n-- ----").expect("the section rule above StringBuilder");
-    let end = STRING[..end].rfind("\n-- ----").expect("the opening section rule above StringBuilder");
+            .find("\ndata Builder")
+            .expect("the Builder section follows the count kernels");
+    let end = STRING[..end].rfind("\n-- ----").expect("the section rule above Builder");
+    let end = STRING[..end].rfind("\n-- ----").expect("the opening section rule above Builder");
     let source=common::cinch_corpus::fill(&common::cinch_corpus::source("lib_string_scalars", "sealed_string_count_kernels_compile_for_wasm_arm_and_big_endian"), &[("_p0", &(&STRING[start..end]).to_string())]);
     let directory = tempfile::tempdir().unwrap();
     for (triple, arch, endian) in [

@@ -1,47 +1,73 @@
 
+import net/http/types as http-types
+import data/bytes as bytes
+import data/string as string
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
-import data/string
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
-import net/http/types
+import net/http/types (
+  Get, Head, Post, Put, Delete, Connect, Options, Patch, Custom, method-code-post, method-to-u8,
+  method-from-u8, method-name, method-eq, Http10, Http11, Http2, Http3, version-code-http11,
+  version-from-u8, version-name, version-eq, Status, status-ok, status-created, status-no-content,
+  status-partial-content, status-moved-permanently, status-not-modified, status-bad-request,
+  status-unauthorized, status-forbidden, status-not-found, status-method-not-allowed,
+  status-payload-too-large, status-too-many-requests, status-internal-error, status-bad-gateway,
+  status-service-unavailable, status-switching-protocols, status-line, known-header-count, hdr-unknown,
+  hdr-authority, hdr-method, hdr-path, hdr-scheme, hdr-status, hdr-accept, hdr-accept-charset,
+  hdr-accept-encoding, hdr-accept-language, hdr-accept-ranges, hdr-access-control-allow-origin,
+  hdr-age, hdr-allow, hdr-authorization, hdr-cache-control, hdr-connection, hdr-content-disposition,
+  hdr-content-encoding, hdr-content-language, hdr-content-length, hdr-content-location,
+  hdr-content-range, hdr-content-type, hdr-cookie, hdr-date, hdr-etag, hdr-expect, hdr-expires,
+  hdr-from, hdr-host, hdr-if-match, hdr-if-modified-since, hdr-if-none-match, hdr-if-range,
+  hdr-if-unmodified-since, hdr-last-modified, hdr-link, hdr-location, hdr-max-forwards, hdr-origin,
+  hdr-priority, hdr-proxy-authenticate, hdr-proxy-authorization, hdr-range, hdr-referer, hdr-refresh,
+  hdr-retry-after, hdr-sec-websocket-accept, hdr-sec-websocket-key, hdr-sec-websocket-version,
+  hdr-server, hdr-set-cookie, hdr-strict-transport-security, hdr-te, hdr-transfer-encoding,
+  hdr-upgrade, hdr-user-agent, hdr-vary, hdr-via, hdr-www-authenticate, hdr-alt-svc, known-header-bit,
+  known-header-hpack-index, known-header-qpack-index, known-header-wire-name, known-header-match-dma,
+  known-header-match-bytes, RequestHead, req-has-header, req-has-flag, req-flag-keep-alive,
+  req-flag-chunked, req-flag-has-cl, req-flag-upgrade, ResponseHeadPending, response-with-writer,
+  response-write-status, response-write-header-known, response-finish-head, response-write-body,
+  response-end, response-finish-closed)
 import prim/atomic
 
 -- Copy Bytes into DMA buffer at `base`.
 copy-bytes-to-dma: Bytes -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma b base i =
-  if i < bytes-len b then
-    let _ = raw-store-u8 (wrapping-add-i64 base (nat-to-i64 i)) (bytes-get-u8 b i) in
+  if i < bytes/len b then
+    let _ = raw-store-u8 (wrapping-add-i64 base (to-i64 i)) (get-u8 b i) in
     copy-bytes-to-dma b base (i + 1)
   else ()
 
 -- Copy DMA [base, base + len) into a fresh Bytes buffer for exact comparison.
 copy-dma-to-bytes-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes-loop base dst i len =
-  if i < len && i < bytes-len dst then
-    let v = raw-load-u8 (wrapping-add-i64 base (nat-to-i64 i)) in
-    let _ = bytes-set-u8 dst i v in
+  if i < len && i < bytes/len dst then
+    let v = raw-load-u8 (wrapping-add-i64 base (to-i64 i)) in
+    let _ = set-u8 dst i v in
     copy-dma-to-bytes-loop base dst (i + 1) len
   else ()
 
 dma-to-string: I64 -> U32 -> [MVar] String
 dma-to-string base len =
   let n = u32-to-nat len in
-  let b = bytes-new n in
+  let b = new n in
   let _ = copy-dma-to-bytes-loop base b 0 n in
-  case string-from-bytes b of
+  case from-bytes b of
     Some s -> s
     None -> ""
 
 -- Transform Bytes ASCII letters: mode 1 = UPPERCASE, mode 2 = alternating MiXeD.
 transform-case: Bytes -> Nat -> U8 -> Unit
 transform-case b i mode =
-  if i < bytes-len b then
-    let c = bytes-get-u8 b i in
+  if i < bytes/len b then
+    let c = get-u8 b i in
     let upper = if ge-u8 c 97 && le-u8 c 122 then wrapping-sub-u8 c 32 else c in
-    let out = if eq-u8 mode 1 then upper else if nat-rem i 2 == 0 then upper else c in
-    let _ = bytes-set-u8 b i out in
+    let out = if eq-u8 mode 1 then upper else if rem i 2 == 0 then upper else c in
+    let _ = set-u8 b i out in
     transform-case b (i + 1) mode
   else ()
 
@@ -202,35 +228,35 @@ check-header-at dma out-dma id seen-mask =
     else if ne-u8 (known-header-qpack-index id) (exp-qpack id) then 0
     else
       let name = known-header-wire-name id in
-      let b-lo = string-to-bytes name in
-      let n = bytes-len b-lo in
-      let n32 = wrapping-i64-to-u32 (nat-to-i64 n) in
+      let b-lo = to-bytes name in
+      let n = bytes/len b-lo in
+      let n32 = wrapping-i64-to-u32 (to-i64 n) in
       -- Prefix padding to test non-zero offset in Bytes!
-      let padded = bytes-new (n + 5) in
-      let _ = bytes-copy-range padded b-lo 3 0 n in
+      let padded = new (n + 5) in
+      let _ = copy-range padded b-lo 3 0 n in
       -- Lowercase match (Bytes + DMA)
       let _ = copy-bytes-to-dma b-lo dma 0 in
       let m-lo-b = known-header-match-bytes padded 3 n in
       let m-lo-d = known-header-match-dma dma n32 in
       -- UPPERCASE match (Bytes + DMA)
-      let b-up = string-to-bytes name in
+      let b-up = to-bytes name in
       let _ = transform-case b-up 0 1 in
       let _ = copy-bytes-to-dma b-up dma 0 in
       let m-up-b = known-header-match-bytes b-up 0 n in
       let m-up-d = known-header-match-dma dma n32 in
       -- MiXeD match (Bytes + DMA)
-      let b-mx = string-to-bytes name in
+      let b-mx = to-bytes name in
       let _ = transform-case b-mx 0 2 in
       let _ = copy-bytes-to-dma b-mx dma 0 in
       let m-mx-b = known-header-match-bytes b-mx 0 n in
       let m-mx-d = known-header-match-dma dma n32 in
       -- Mutate last byte (flip ASCII letter or punctuation) -> MUST NOT match!
-      let b-bad = string-to-bytes name in
+      let b-bad = to-bytes name in
       let _ = (if n > 0 then
         let last = n - 1 in
-        if last < bytes-len b-bad then
-          let old = bytes-get-u8 b-bad last in
-          bytes-set-u8 b-bad last (if eq-u8 old 120 then 121 else 120)
+        if last < bytes/len b-bad then
+          let old = get-u8 b-bad last in
+          set-u8 b-bad last (if eq-u8 old 120 then 121 else 120)
         else ()
         else ()) in
       let _ = copy-bytes-to-dma b-bad dma 0 in
@@ -242,8 +268,8 @@ check-header-at dma out-dma id seen-mask =
       let _ = raw-store-u8 (wrapping-add-i64 val-addr 1) 107 in -- 'k'
       let written = response-with-writer out-dma 256 (write-one-known-hdr id val-addr) in
       let got-wire = dma-to-string out-dma written in
-      let exp-wire = string-concat "HTTP/1.1 200 OK\r\n" (string-concat name ": ok\r\n\r\n") in
-      let wire-ok = eq-i64 (string-compare got-wire exp-wire) 0 in
+      let exp-wire = concat "HTTP/1.1 200 OK\r\n" (concat name ": ok\r\n\r\n") in
+      let wire-ok = eq-i64 (string/compare got-wire exp-wire) 0 in
       if eq-u8 m-lo-b id && eq-u8 m-lo-d id
         && eq-u8 m-up-b id && eq-u8 m-up-d id
         && eq-u8 m-mx-b id && eq-u8 m-mx-d id
@@ -257,14 +283,14 @@ check-header-at dma out-dma id seen-mask =
 check-punctuation-precision: I64 -> [MVar] Bool
 check-punctuation-precision dma =
   -- "content\rtype" (0x0D instead of '-') must return hdr-unknown!
-  let b1 = string-to-bytes "content-type" in
-  let _ = if 7 < bytes-len b1 then bytes-set-u8 b1 7 13 else () in
+  let b1 = to-bytes "content-type" in
+  let _ = if 7 < bytes/len b1 then set-u8 b1 7 13 else () in
   let _ = copy-bytes-to-dma b1 dma 0 in
   let r1-b = known-header-match-bytes b1 0 12 in
   let r1-d = known-header-match-dma dma 12 in
   -- "\x1Apath" (0x1A instead of ':') must return hdr-unknown!
-  let b2 = string-to-bytes ":path" in
-  let _ = if 0 < bytes-len b2 then bytes-set-u8 b2 0 26 else () in
+  let b2 = to-bytes ":path" in
+  let _ = if 0 < bytes/len b2 then set-u8 b2 0 26 else () in
   let _ = copy-bytes-to-dma b2 dma 0 in
   let r2-b = known-header-match-bytes b2 0 5 in
   let r2-d = known-header-match-dma dma 5 in
@@ -279,9 +305,9 @@ check-punctuation-precision dma =
     && eq-u8 r5-d hdr-unknown && eq-u8 r6-d hdr-unknown
 
 -- Verify all 17 HttpStatus constructors, immortal status lines, and DMA ResponseWriter output.
-check-one-status: I64 -> HttpStatus -> U16 -> String -> [MVar] Bool
+check-one-status: I64 -> Status -> U16 -> String -> [MVar] Bool
 check-one-status out-dma st exp-code exp-line =
-  let line = http-status-line st in
+  let line = status-line st in
   let written = response-with-writer out-dma 128 (\w0 ->
     let w1 = response-write-status w0 st in
     let b0 = response-finish-head w1 in
@@ -290,10 +316,10 @@ check-one-status out-dma st exp-code exp-line =
         let _ = response-finish-closed closed in
         total) in
   let got = dma-to-string out-dma written in
-  let exp-full = string-concat exp-line "\r\n" in
+  let exp-full = concat exp-line "\r\n" in
   eq-u16 st.status-code exp-code
-    && eq-i64 (string-compare line exp-line) 0
-    && eq-i64 (string-compare got exp-full) 0
+    && eq-i64 (string/compare line exp-line) 0
+    && eq-i64 (string/compare got exp-full) 0
 
 check-all-statuses: I64 -> [MVar] Bool
 check-all-statuses out-dma =
@@ -318,30 +344,30 @@ check-all-statuses out-dma =
 check-methods-versions-reqhead: I64 -> [MVar] Bool
 check-methods-versions-reqhead out-dma =
   let m-ok = (
-    http-method-eq (http-method-from-u8 0) MethodGet
-      && http-method-eq (http-method-from-u8 1) MethodHead
-      && http-method-eq (http-method-from-u8 2) MethodPost
-      && http-method-eq (http-method-from-u8 3) MethodPut
-      && http-method-eq (http-method-from-u8 4) MethodDelete
-      && http-method-eq (http-method-from-u8 5) MethodConnect
-      && http-method-eq (http-method-from-u8 6) MethodOptions
-      && http-method-eq (http-method-from-u8 7) MethodTrace
-      && http-method-eq (http-method-from-u8 8) MethodPatch
-      && http-method-eq (http-method-from-u8 255) MethodCustom
-      && eq-u8 (http-method-to-u8 MethodPatch) 8
-      && eq-u8 (http-method-to-u8 MethodCustom) 255
-      && eq-i64 (string-compare (http-method-name MethodGet) "GET") 0
-      && eq-i64 (string-compare (http-method-name MethodPost) "POST") 0
-      && eq-i64 (string-compare (http-method-name MethodDelete) "DELETE") 0
-      && eq-i64 (string-compare (http-method-name MethodPatch) "PATCH") 0) in
+    method-eq (method-from-u8 0) Get
+      && method-eq (method-from-u8 1) Head
+      && method-eq (method-from-u8 2) Post
+      && method-eq (method-from-u8 3) Put
+      && method-eq (method-from-u8 4) Delete
+      && method-eq (method-from-u8 5) Connect
+      && method-eq (method-from-u8 6) Options
+      && method-eq (method-from-u8 7) http-types/Trace
+      && method-eq (method-from-u8 8) Patch
+      && method-eq (method-from-u8 255) Custom
+      && eq-u8 (method-to-u8 Patch) 8
+      && eq-u8 (method-to-u8 Custom) 255
+      && eq-i64 (string/compare (method-name Get) "GET") 0
+      && eq-i64 (string/compare (method-name Post) "POST") 0
+      && eq-i64 (string/compare (method-name Delete) "DELETE") 0
+      && eq-i64 (string/compare (method-name Patch) "PATCH") 0) in
   let v-ok = (
-    http-version-eq (http-version-from-u8 0) Http10
-      && http-version-eq (http-version-from-u8 1) Http11
-      && http-version-eq (http-version-from-u8 2) Http2
-      && http-version-eq (http-version-from-u8 3) Http3
-      && eq-i64 (string-compare (http-version-name Http11) "HTTP/1.1") 0
-      && eq-i64 (string-compare (http-version-name Http2) "HTTP/2") 0
-      && eq-i64 (string-compare (http-version-name Http3) "HTTP/3") 0) in
+    version-eq (version-from-u8 0) Http10
+      && version-eq (version-from-u8 1) Http11
+      && version-eq (version-from-u8 2) Http2
+      && version-eq (version-from-u8 3) Http3
+      && eq-i64 (string/compare (version-name Http11) "HTTP/1.1") 0
+      && eq-i64 (string/compare (version-name Http2) "HTTP/2") 0
+      && eq-i64 (string/compare (version-name Http3) "HTTP/3") 0) in
   let mask = bit-or-u64 (known-header-bit hdr-host) (known-header-bit hdr-content-type) in
   let flags = bit-or-u32 req-flag-keep-alive req-flag-has-cl in
   let req = RequestHead method-code-post version-code-http11 2 flags 5 10 16 4 64 128 mask in
@@ -355,10 +381,10 @@ check-methods-versions-reqhead out-dma =
       && not (req-has-flag req req-flag-chunked)
       && not (req-has-flag req req-flag-upgrade)) in
   -- Full HTTP/1.1 response with status + 2 headers + 2 body chunks
-  let val-ct = string-to-bytes "text/plain" in
-  let val-cl = string-to-bytes "11" in
-  let body1 = string-to-bytes "hello " in
-  let body2 = string-to-bytes "world" in
+  let val-ct = to-bytes "text/plain" in
+  let val-cl = to-bytes "11" in
+  let body1 = to-bytes "hello " in
+  let body2 = to-bytes "world" in
   let a-ct = wrapping-add-i64 out-dma 1024 in
   let a-cl = wrapping-add-i64 out-dma 1056 in
   let a-b1 = wrapping-add-i64 out-dma 1088 in
@@ -389,7 +415,7 @@ check-methods-versions-reqhead out-dma =
     case response-end b1 of
       (closed, _) -> response-finish-closed closed) in
   let guard-ok = eq-u8 (raw-load-u8 (wrapping-add-i64 out-dma 10)) 0xAB in
-  m-ok && v-ok && rh-ok && eq-i64 (string-compare got-resp exp-resp) 0 && guard-ok
+  m-ok && v-ok && rh-ok && eq-i64 (string/compare got-resp exp-resp) 0 && guard-ok
 
 main: [IO, MVar] Int
 main =

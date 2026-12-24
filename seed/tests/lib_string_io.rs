@@ -108,7 +108,7 @@ fn read_at_end_of_buffer_is_empty_and_does_not_move_the_cursor() {
 #[test]
 fn rewind_restores_the_initial_state_and_conversions_copy() {
     expect_exit(
-        "string-io-rewind",
+        "rewind",
         common::cinch_corpus::source("lib_string_io", "rewind_restores_the_initial_state_and_conversions_copy"),
         0,
     );
@@ -117,7 +117,7 @@ fn rewind_restores_the_initial_state_and_conversions_copy() {
 #[test]
 fn seek_past_the_end_is_refused_by_name() {
     expect_exit(
-        "string-io-seek",
+        "seek",
         common::cinch_corpus::source("lib_string_io", "seek_past_the_end_is_refused_by_name"),
         0,
     );

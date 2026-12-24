@@ -65,7 +65,7 @@ fn equal_values_agree_as_map_keys_whichever_path_built_them() {
     let src = program(
         common::cinch_corpus::source("small_nats", "equal_values_agree_as_map_keys_whichever_path_built_them"),
     );
-    assert_eq!(run("map-keys", &src), 0);
+    assert_eq!(run("keys", &src), 0);
 }
 
 #[test]
@@ -74,8 +74,8 @@ fn division_by_an_immediate_takes_a_decided_divisor() {
     // zero from well-typed code: a runtime divisor is decided first, and
     // both arms run on immediates (`z` is 0 here).
     for (name, expr) in [
-        ("nat-div", "let d = 5 + z in case decide (NonZero d) of\n      Yes w -> nat-div (10 + z) (NonZero d w) == 2\n      No _ -> False"),
-        ("nat-rem", "let d = 3 + z in case decide (NonZero d) of\n      Yes w -> nat-rem (10 + z) (NonZero d w) == 1\n      No _ -> False"),
+        ("div", "let d = 5 + z in case decide (NonZero d) of\n      Yes w -> nat/div (10 + z) (NonZero d w) == 2\n      No _ -> False"),
+        ("rem", "let d = 3 + z in case decide (NonZero d) of\n      Yes w -> nat/rem (10 + z) (NonZero d w) == 1\n      No _ -> False"),
         ("zero-refused", "case decide (NonZero z) of\n      Yes w -> False\n      No _ -> True"),
     ] {
         let checks = common::cinch_corpus::fill(&common::cinch_corpus::source("small_nats", "division_by_an_immediate_takes_a_decided_divisor"), &[("_n_expr", &(expr).to_string())]);
@@ -99,9 +99,9 @@ fn nat_subtraction_on_immediates_takes_its_evidence_from_a_test() {
 
 #[test]
 fn nat_from_a_possibly_negative_i64_is_refused_and_the_checked_form_answers() {
-    // `nat-from-i64` states `0 <= x`: an argument that may be negative is
+    // `nat/from-i64` states `0 <= x`: an argument that may be negative is
     // a compile error (the runtime's negative check is a compiler-bug
-    // trap), and `checked-nat-from-i64` answers `None` for it.
+    // trap), and `nat/checked-from-i64` answers `None` for it.
     let refused = common::cinch_corpus::source("small_nats", "nat_from_a_possibly_negative_i64_is_refused_and_the_checked_form_answers");
     match check_sources(&program(refused), "<test>") {
         Ok(_) => panic!("a possibly negative argument must be refused"),

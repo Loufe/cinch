@@ -126,7 +126,7 @@ Without `import helper`, `helper/doubled` still works directly while bare `doubl
 
 # The implicit prelude and explicit libraries
 
-Every module sees `prelude` automatically, which is why `Nat`, `List`, `main`, and `string-to-bytes` work without imports. Other standard modules stay explicit so names stay predictable: `category/foldable`, `data/non-zero`, `data/non-empty`, and `text/show` all require an `import` when you use their signatures or constructors.
+Every module sees `prelude` automatically, which is why `Nat`, `List`, `main`, and `string/to-bytes` work without imports. Other standard modules stay explicit so names stay predictable: `category/foldable`, `data/non-zero`, `data/non-empty`, and `text/show` all require an `import` when you use their signatures or constructors.
 
 Standard library modules ship in the toolchain's `cinch/stdlib` package and resolve offline on demand (for example `import data/rational`, `import text/json`, or `import crypto/aes`), checked against their compiled `.cpk` interface archives. Browse all modules in the [stdlib reference](../library/00-index.md).
 

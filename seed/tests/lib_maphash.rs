@@ -101,7 +101,7 @@ fn maphash_matches_reference_contracts() {
     for s in f["string_cases"].as_array().unwrap() {
         let raw = s.as_str().unwrap();
         if raw.contains('\0') {
-            // Represent strings with embedded NUL via hex -> string-from-bytes to avoid string literal escaping ambiguities.
+            // Represent strings with embedded NUL via hex -> string/from-bytes to avoid string literal escaping ambiguities.
             let hex_bytes = raw.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
             rows.push(format!("check-string-hex {:?}", hex_bytes));
         } else {

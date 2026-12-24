@@ -1,25 +1,32 @@
 -- | Effectful XML SAX folds and a scoped producer with a bounded event queue.
 
+import effect/stm as stm
+import data/list as list
+import data/bool as bool
 import data/bytes
 import data/machine (bit-or-u64, gt-i64, lt-i64, max-bound-u64, wrapping-i64-to-u64, wrapping-shl-u64)
 import data/nat
 import data/result
-import data/string
-import effect/stm
-import effect/stm/tbqueue
-import text/xml
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import effect/stm (
+  STM, atomically, atomically-or-cancel, stm-pure, stm-bind, tvar-read, tvar-write, tvar-new-io)
+import effect/stm/tbqueue (TBQueue, new-io, write, read)
+import text/xml (
+  Error, SyntaxError, QualifiedName, SaxAttribute, Declaration, SaxEvent, XmlStartDocument,
+  XmlEndDocument, XmlOpen, XmlClose, XmlCharacters, XmlCdata, XmlSaxComment, XmlInstruction,
+  SaxDecoder, sax-decoder, sax-next)
 
-export xml-stream-fold-io, xml-stream-fold-concurrent, xml-stream-fold-concurrent-io
-export XmlSaxChannel, xml-stream-channel, xml-stream-send, xml-stream-receive
+export stream-fold-io, stream-fold-concurrent, stream-fold-concurrent-io
+export SaxChannel, stream-channel, stream-send, stream-receive
 
 -- | Visit each event with an effectful callback and no intermediate event list.
 #[diverges]
-xml-stream-fold-io: forall a. (a -> XmlSaxEvent -> [IO] a) -> a -> Bytes -> [IO] Result XmlError a
-xml-stream-fold-io step initial input = fold-cursor step initial (xml-sax-decoder input)
+stream-fold-io: forall a. (a -> SaxEvent -> [IO] a) -> a -> Bytes -> [IO] Result Error a
+stream-fold-io step initial input = fold-cursor step initial (sax-decoder input)
 
 #[diverges]
-fold-cursor: forall a. (a -> XmlSaxEvent -> [IO] a) -> a -> XmlSaxDecoder -> [IO] Result XmlError a
-fold-cursor step acc cursor = case xml-sax-next cursor of
+fold-cursor: forall a. (a -> SaxEvent -> [IO] a) -> a -> SaxDecoder -> [IO] Result Error a
+fold-cursor step acc cursor = case sax-next cursor of
   Err error -> Err error
   Ok None -> Ok acc
   Ok (Some (event, next)) -> do
@@ -28,9 +35,9 @@ fold-cursor step acc cursor = case xml-sax-next cursor of
 
 -- Bytes is a mutable buffer. Only immutable payloads cross the queue.
 data SharedEvent
-  | SharedStart: Option XmlDeclaration -> SharedEvent
-  | SharedOpen: XmlQualifiedName -> List XmlSaxAttribute -> SharedEvent
-  | SharedClose: XmlQualifiedName -> SharedEvent
+  | SharedStart: Option Declaration -> SharedEvent
+  | SharedOpen: QualifiedName -> list/List SaxAttribute -> SharedEvent
+  | SharedClose: QualifiedName -> SharedEvent
   | SharedText: String -> SharedEvent
   | SharedCdata: String -> SharedEvent
   | SharedComment: String -> SharedEvent
@@ -39,22 +46,22 @@ data SharedEvent
 
 data QueueEntry
   | SAXItem: SharedEvent -> QueueEntry
-  | SAXFailure: XmlError -> QueueEntry
+  | SAXFailure: Error -> QueueEntry
   | SAXEnd: QueueEntry
 
 -- | A bounded channel used by a single producer and a single consumer.
-data XmlSaxChannel
-  | SaxChannel: TBQueue QueueEntry -> TVar Bool -> XmlSaxChannel
+data SaxChannel
+  | SaxChannel: TBQueue QueueEntry -> TVar Bool -> SaxChannel
 
 -- | Convert an unbounded `Nat` queue capacity to `U64` (saturating above `U64` max)
 -- until `Text.Xml.Stream` migrates in M4.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if lt-i64 i 0 then 0 else wrapping-i64-to-u64 i
   None ->
-    let hi = nat-div n 4294967296 in
-    let lo = nat-rem n 4294967296 in
-    case (checked-nat-to-i64 hi, checked-nat-to-i64 lo) of
+    let hi = div n 4294967296 in
+    let lo = rem n 4294967296 in
+    case (checked-to-i64 hi, checked-to-i64 lo) of
       (Some h, Some l) ->
         if gt-i64 h 4294967295 then max-bound-u64
         else if lt-i64 h 0 then 0
@@ -63,58 +70,58 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
       _ -> max-bound-u64
 
 -- | Allocate an event channel with space for at least one event.
-xml-stream-channel: Nat -> [STM] XmlSaxChannel
-xml-stream-channel capacity =
+stream-channel: Nat -> [STM] SaxChannel
+stream-channel capacity =
   let cap = nat-to-u64-clamped (if capacity == 0 then 1 else capacity) in
-  SaxChannel (tbqueue-new-io cap) (tvar-new-io False)
+  SaxChannel (new-io cap) (tvar-new-io False)
 
 #[diverges]
-send-events: forall r. XmlSaxChannel -> XmlSaxDecoder -> [STM, Cancel r] Result XmlError Unit
-send-events queue cursor = case xml-sax-next cursor of
+send-events: forall r. SaxChannel -> SaxDecoder -> [STM, Cancel r] Result Error Unit
+send-events queue cursor = case sax-next cursor of
   Err error -> send-finish queue (SAXFailure error)
   Ok None -> send-finish queue SAXEnd
   Ok (Some (event, next)) -> case share-event event of
-    None -> send-finish queue (SAXFailure (XmlSyntaxError "invalid UTF-8 in XML event" 1))
+    None -> send-finish queue (SAXFailure (SyntaxError "invalid UTF-8 in XML event" 1))
     Some shared -> do
       queued <- enqueue queue (SAXItem shared)
-      if not queued then Err (XmlSyntaxError "XML stream cancelled" 1) else if pollCancel () then Err (XmlSyntaxError "XML stream cancelled" 1) else send-events queue next
+      if bool/not queued then Err (SyntaxError "XML stream cancelled" 1) else if pollCancel () then Err (SyntaxError "XML stream cancelled" 1) else send-events queue next
 
 -- | Send the events of an immutable XML input, ending with EOF or a parse error.
-xml-stream-send: forall r. XmlSaxChannel -> String -> [STM, Cancel r] Result XmlError Unit
-xml-stream-send channel source =
-  send-events channel (xml-sax-decoder (string-to-bytes source))
+stream-send: forall r. SaxChannel -> String -> [STM, Cancel r] Result Error Unit
+stream-send channel source =
+  send-events channel (sax-decoder (to-bytes source))
 
 -- | Read one event. None is EOF, and a parse error terminates the stream.
 #[diverges]
-xml-stream-receive: forall r. XmlSaxChannel -> [STM, Cancel r] Result XmlError (Option XmlSaxEvent)
-xml-stream-receive (SaxChannel queue _) = do
-  entry <- atomically-or-cancel (tbqueue-read queue)
+stream-receive: forall r. SaxChannel -> [STM, Cancel r] Result Error (Option SaxEvent)
+stream-receive (SaxChannel queue _) = do
+  entry <- atomically-or-cancel (read queue)
   case entry of
-    None -> Err (XmlSyntaxError "XML stream cancelled" 1)
+    None -> Err (SyntaxError "XML stream cancelled" 1)
     Some SAXEnd -> Ok None
     Some (SAXFailure error) -> Err error
     Some (SAXItem event) -> Ok (Some (decode-event event))
 
 -- | Run parsing and folding concurrently, with at most capacity events queued.
 #[diverges]
-xml-stream-fold-concurrent: forall r a. Nat -> (a -> XmlSaxEvent -> a) -> a -> Bytes -> [Async r, IO, Cancel r, STM] Result XmlError a
-xml-stream-fold-concurrent capacity step initial input =
-  xml-stream-fold-concurrent-io capacity step initial input
+stream-fold-concurrent: forall r a. Nat -> (a -> SaxEvent -> a) -> a -> Bytes -> [Async r, IO, Cancel r, STM] Result Error a
+stream-fold-concurrent capacity step initial input =
+  stream-fold-concurrent-io capacity step initial input
 
 -- | Run an effectful callback in the caller while the producer task parses.
 #[diverges]
-xml-stream-fold-concurrent-io: forall r a (effects: Row). Nat -> (a -> XmlSaxEvent -> [..effects] a) -> a -> Bytes -> [Async r, IO, Cancel r, STM, ..effects] Result XmlError a
-xml-stream-fold-concurrent-io capacity step initial input =
-  case string-from-bytes input of
-    None -> Err (XmlSyntaxError "invalid UTF-8 in XML input" 1)
+stream-fold-concurrent-io: forall r a (effects: Row). Nat -> (a -> SaxEvent -> [..effects] a) -> a -> Bytes -> [Async r, IO, Cancel r, STM, ..effects] Result Error a
+stream-fold-concurrent-io capacity step initial input =
+  case from-bytes input of
+    None -> Err (SyntaxError "invalid UTF-8 in XML input" 1)
     Some source -> fold-shared capacity step initial source
 
 #[diverges]
-fold-shared: forall r a (effects: Row). Nat -> (a -> XmlSaxEvent -> [..effects] a) -> a -> String -> [Async r, IO, Cancel r, STM, ..effects] Result XmlError a
+fold-shared: forall r a (effects: Row). Nat -> (a -> SaxEvent -> [..effects] a) -> a -> String -> [Async r, IO, Cancel r, STM, ..effects] Result Error a
 fold-shared capacity step initial input =
   withScope (\scope -> do
-    queue <- xml-stream-channel capacity
-    producer <- spawn scope (xml-stream-send queue input)
+    queue <- stream-channel capacity
+    producer <- spawn scope (stream-send queue input)
     result <- receive-events queue step initial
     close-on-error queue result
     joined <- joinAllOrCancel scope producer
@@ -124,28 +131,28 @@ fold-shared capacity step initial input =
 
 -- | Wake a writer waiting on a full queue if its consumer stops early.
 #[diverges]
-close-on-error: forall a. XmlSaxChannel -> Result XmlError a -> [STM] Unit
+close-on-error: forall a. SaxChannel -> Result Error a -> [STM] Unit
 close-on-error (SaxChannel _ closed) result = case result of
   Ok _ -> ()
   Err _ -> atomically (tvar-write closed True)
 
-send-finish: forall r. XmlSaxChannel -> QueueEntry -> [STM, Cancel r] Result XmlError Unit
+send-finish: forall r. SaxChannel -> QueueEntry -> [STM, Cancel r] Result Error Unit
 send-finish queue item = do
   queued <- enqueue queue item
-  if queued then Ok () else Err (XmlSyntaxError "XML stream cancelled" 1)
+  if queued then Ok () else Err (SyntaxError "XML stream cancelled" 1)
 
-enqueue: forall r. XmlSaxChannel -> QueueEntry -> [STM, Cancel r] Bool
+enqueue: forall r. SaxChannel -> QueueEntry -> [STM, Cancel r] Bool
 enqueue (SaxChannel queue closed) item = do
   queued <- atomically-or-cancel (stm-bind (tvar-read closed) (\stopped ->
-    if stopped then stm-pure False else stm-map (\_ -> True) (tbqueue-write queue item)))
+    if stopped then stm-pure False else stm/map (\_ -> True) (write queue item)))
   case queued of
     Some written -> written
     None -> False
 
 #[diverges]
-receive-events: forall r a (effects: Row). XmlSaxChannel -> (a -> XmlSaxEvent -> [..effects] a) -> a -> [STM, Cancel r, ..effects] Result XmlError a
+receive-events: forall r a (effects: Row). SaxChannel -> (a -> SaxEvent -> [..effects] a) -> a -> [STM, Cancel r, ..effects] Result Error a
 receive-events queue step acc = do
-  entry <- xml-stream-receive queue
+  entry <- stream-receive queue
   case entry of
     Err error -> Err error
     Ok None -> Ok acc
@@ -153,7 +160,7 @@ receive-events queue step acc = do
       updated <- step acc event
       receive-events queue step updated
 
-share-event: XmlSaxEvent -> Option SharedEvent
+share-event: SaxEvent -> Option SharedEvent
 share-event event = case event of
   XmlStartDocument decl -> Some (SharedStart decl)
   XmlOpen name attrs -> Some (SharedOpen name attrs)
@@ -166,17 +173,17 @@ share-event event = case event of
   _ -> None
 
 share-text: (String -> SharedEvent) -> Bytes -> Option SharedEvent
-share-text make bytes = case string-from-bytes bytes of
+share-text make bytes = case from-bytes bytes of
   None -> None
   Some text -> Some (make text)
 
-decode-event: SharedEvent -> XmlSaxEvent
+decode-event: SharedEvent -> SaxEvent
 decode-event event = case event of
   SharedStart decl -> XmlStartDocument decl
   SharedOpen name attrs -> XmlOpen name attrs
   SharedClose name -> XmlClose name
-  SharedText text -> XmlCharacters (string-to-bytes text)
-  SharedCdata text -> XmlCdata (string-to-bytes text)
-  SharedComment text -> XmlSaxComment (string-to-bytes text)
-  SharedPI name text -> XmlInstruction name (string-to-bytes text)
+  SharedText text -> XmlCharacters (to-bytes text)
+  SharedCdata text -> XmlCdata (to-bytes text)
+  SharedComment text -> XmlSaxComment (to-bytes text)
+  SharedPI name text -> XmlInstruction name (to-bytes text)
   SharedEnd -> XmlEndDocument

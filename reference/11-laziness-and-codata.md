@@ -26,8 +26,10 @@ Because the effect row sits on the computation type, deferred effects remain vis
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 expensive: Nat -> Nat
-expensive n = nat-mul n n
+expensive n = nat/mul n n
 
 main: Int
 main =
@@ -41,10 +43,12 @@ An unannotated deferred computation (`[] a`) or `Thunk` defaults to **affine (`%
 
 <!-- cinch:reject contains="at most once" -->
 ```cinch
+import data/nat as nat
+
 main: Int
 main =
-  let t = delay (nat-add 1 1)
-  in nat-to-int (nat-add (force t) (force t))
+  let t = delay (nat/add 1 1)
+  in nat/to-int (nat/add (force t) (force t))
 ```
 
 Annotating a `Thunk` parameter as `%many` allows forcing it multiple times, **re-evaluating the body on every force**. The compiler never turns a repeatable thunk into a cached cell silently, because caching needs an explicit region lifetime. Below, `twice` runs the log increment twice:
@@ -52,14 +56,14 @@ Annotating a `Thunk` parameter as `%many` allows forcing it multiple times, **re
 <!-- cinch:run exit=0 -->
 ```cinch
 twice: Thunk [] Nat %many -> Nat
-twice t = nat-add (force t) (force t)
+twice t = nat/add (force t) (force t)
 
 main: Int
 main =
-  let log = bytes-new 1
-      bump m = bytes-set log 0 (nat-rem (nat-add (bytes-get log 0) m) 256)
-      _v = twice (delay (let _b = bump 1 in nat-add 20 1))
-  in if nat-to-int (bytes-get log 0) == 2 then 0 else 1
+  let log = bytes/new 1
+      bump m = bytes/set log 0 (nat/rem (nat/add (bytes/get log 0) m) 256)
+      _v = twice (delay (let _b = bump 1 in nat/add 20 1))
+  in if nat/to-int (bytes/get log 0) == 2 then 0 else 1
 ```
 
 A `#[diverges]` function can still be wrapped inside a deferred computation without polluting the thunk's effect row:
@@ -83,9 +87,11 @@ A `~name = term` binding inside a `let` or `where` block creates a **memoized ce
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 tally: Nat -> Nat -> Nat -> Nat
-tally a b c = nat-add a (nat-add k k)
-  where ~k = nat-add b c
+tally a b c = nat/add a (nat/add k k)
+  where ~k = nat/add b c
 
 main: Int
 main = if tally 1 2 3 == 11 then 0 else 1
@@ -95,22 +101,27 @@ Referring to `k` directly elaborates to `copyOut (demand k)`: forcing performs `
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+import data/bytes as bytes
+
 main: Int
 main =
-  let log = bytes-new 1
-      bump m = bytes-set log 0 (nat-rem (nat-add (bytes-get log 0) m) 256)
-      ~k = let _b = bump 1 in nat-add 20 1
-      _v = nat-add k k
-  in if nat-to-int (bytes-get log 0) == 1 then 0 else 1
+  let log = bytes/new 1
+      bump m = bytes/set log 0 (nat/rem (nat/add (bytes/get log 0) m) 256)
+      ~k = let _b = bump 1 in nat/add 20 1
+      _v = nat/add k k
+  in if nat/to-int (bytes/get log 0) == 1 then 0 else 1
 ```
 
 You can also invoke `demand` and `copyOut` explicitly:
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 main: Int
 main =
-  let ~v = nat-add 20 1
+  let ~v = nat/add 20 1
   in if copyOut (demand v) == 21 then 0 else 1
 ```
 

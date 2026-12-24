@@ -1173,7 +1173,7 @@ impl Checker {
                 // `map f xs` = `array-to-list (parMapArray f (array-from-list xs))`,
                 // so the runtime never builds list cells (section 4.2).
                 let array_in = Ty::Adt("Array".to_string().into(), vec![elem.clone()]);
-                let from_value = self.prelude_value("data/array", "array-from-list")?;
+                let from_value = self.prelude_value("data/array.from-list")?;
                 let from = self.value_use(&from_value, span, env)?;
                 let (arr, _) = self.apply_known(from, xs, &xs_ty, &array_in, args[1].span())?;
                 let classes = [self.class_of_ty(&out), crate::repr::Class::Raw];
@@ -1182,7 +1182,7 @@ impl Checker {
                     vec![f, arr],
                 );
                 let array_out = Ty::Adt("Array".to_string().into(), vec![out.clone()]);
-                let to_value = self.prelude_value("data/array", "array-to-list")?;
+                let to_value = self.prelude_value("data/array.to-list")?;
                 let to = self.value_use(&to_value, span, env)?;
                 let list_out = Ty::Adt(crate::known::LIST.into(), vec![out.clone()]);
                 self.apply_known(to, mapped, &array_out, &list_out, span)
@@ -1376,7 +1376,8 @@ impl Checker {
     /// A prelude value by its defining module, whether or not the current
     /// module imports that module: the parallel lowering needs the array
     /// conversions, which are the prelude's business, not the caller's.
-    fn prelude_value(&self, module: &str, name: &str) -> Result<ValueInfo> {
+    fn prelude_value(&self, identity: &str) -> Result<ValueInfo> {
+        let (module, name) = crate::known::split_identity(identity);
         if let Ok(v) = self.lookup_value(Some(module), name) {
             return Ok(v);
         }
@@ -1386,7 +1387,7 @@ impl Checker {
             .cloned()
             .ok_or_else(|| {
                 Error::plain(format!(
-                    "the prelude's {module}.{name} is unavailable (the parallel builtins lower through it)"
+                    "the prelude's {identity} is unavailable (the parallel builtins lower through it)"
                 ))
             })
     }
@@ -1439,10 +1440,9 @@ impl Checker {
         expected: Option<&Ty>,
         span: ast::Span,
     ) -> Result<(ECore, Ty)> {
-        let prelude = self.prelude_module.clone();
-        let method = if map { "from-map" } else { "from-list" };
+        let method = if map { "data/from-map.from-map" } else { "data/from-list.from-list" };
         let minfo = self
-            .lookup_value(Some(&prelude), method)
+            .lookup_home_value(method)
             .map_err(|e| Error::at(span, e.message))?;
         let (mcore, mty) = self.value_use(&minfo, span, env)?;
         let mut cores: Vec<ECore> = Vec::new();
@@ -1482,10 +1482,10 @@ impl Checker {
         };
         let list_ty = Ty::Adt(crate::known::LIST.into(), vec![elem.clone()]);
         let nil = self
-            .lookup_value(Some(&prelude), "Nil")
+            .lookup_home_value("data/core.Nil")
             .map_err(|e| Error::at(span, e.message))?;
         let cons = self
-            .lookup_value(Some(&prelude), "Cons")
+            .lookup_home_value("data/core.Cons")
             .map_err(|e| Error::at(span, e.message))?;
         let (mut core, nil_ty) = self.value_use(&nil, span, env)?;
         self.uni
@@ -1549,14 +1549,13 @@ impl Checker {
         expected: Option<&Ty>,
         span: ast::Span,
     ) -> Result<(ECore, Ty)> {
-        let prelude = self.prelude_module.clone();
         let method = if step.is_some() {
-            "enum-from-then-to"
+            "data/enum.from-then-to"
         } else {
-            "enum-from-to"
+            "data/enum.from-to"
         };
         let einfo = self
-            .lookup_value(Some(&prelude), method)
+            .lookup_home_value(method)
             .map_err(|e| Error::at(span, e.message))?;
         let (ecore, ety) = self.value_use(&einfo, span, env)?;
         let a = self.uni.fresh();
@@ -1581,7 +1580,7 @@ impl Checker {
         // The P19 expected-type boundary: `from-list` at the expected
         // type's `FromList c e` instance.
         let minfo = self
-            .lookup_value(Some(&prelude), "from-list")
+            .lookup_home_value("data/from-list.from-list")
             .map_err(|e| Error::at(span, e.message))?;
         let (mcore, mty) = self.value_use(&minfo, span, env)?;
         let result = match expected {
@@ -1715,7 +1714,7 @@ impl Checker {
             }
         }
         let v = self.resolve_var(p, p.span())?;
-        if v.module == "effect/test/mutate" && v.name == "core-value" {
+        if crate::known::is_definition("effect/test/mutate.core-value", &v.module, &v.name) {
             return Err(Error::at(p.span(), "core-value must be applied directly to one closed checked operand"));
         }
         if let ValueKind::Prim(PrimOp::Conc(op @ (ConcOp::Spawn | ConcOp::WithBackground | ConcOp::Timeout | ConcOp::Race))) = v.kind {
@@ -2378,7 +2377,7 @@ impl Checker {
                 "typed holes are not supported in the bootstrap slice",
             )),
             ast::Term::Var(p) if p.name.text == "$take-trace" => {
-                let ty = self.prelude_value("effect/throw", "empty-trace")?.scheme.ty.clone();
+                let ty = self.prelude_value("effect/throw.empty-trace")?.scheme.ty.clone();
                 let op = PrimOp::Ev { op: crate::core::EvOp::TakeTrace, class: Class::Obj };
                 Ok((ECore::App(Box::new(ECore::Prim(op)), vec![ECore::Int(0)]), ty))
             }
@@ -2412,7 +2411,7 @@ impl Checker {
                     let [trace, error] = args.as_slice() else {
                         return Err(Error::at(*span, "malformed partial catch dispatch"));
                     };
-                    let trace_type = self.prelude_value("effect/throw", "empty-trace")?;
+                    let trace_type = self.prelude_value("effect/throw.empty-trace")?;
                     let trace = self.check(env, trace, &trace_type.scheme.ty)?;
                     let (error, error_ty) = self.infer(env, error)?;
                     let op = PrimOp::Ev { op: crate::core::EvOp::RestoreTrace, class: Class::Raw };
@@ -2455,7 +2454,7 @@ impl Checker {
                     }
                     if !p.quals.is_empty() || env.lookup_name(&p.name).is_none() {
                         if let Ok(v) = self.resolve_var(p, p.span()) {
-                            if op_insts.is_empty() && v.module == "effect/test/mutate" && v.name == "core-value" {
+                            if op_insts.is_empty() && crate::known::is_definition("effect/test/mutate.core-value", &v.module, &v.name) {
                                 self.note_pattern_scope_read();
                                 return self.infer_mutation_quote(env, args, span);
                             }
@@ -8029,18 +8028,29 @@ impl Checker {
         if !matches!(value.kind, ValueKind::TopFn | ValueKind::PrimDecl { .. }) {
             return None;
         }
-        match (value.module.as_str(), value.name.as_str(), arity) {
-            ("data/machine", "is-finite-f64" | "is-finite-f32", 1) => Some("is-finite"),
-            ("data/machine", "is-na-nf64" | "is-na-nf32", 1)
-            | ("data/float", "is-nan-f64", 1) => Some("is-nan"),
-            ("data/machine", "feq-f64" | "feq-f32", 2) => Some("feq"),
-            ("data/machine", "fne-f64" | "fne-f32", 2) => Some("fne"),
-            ("data/machine", "flt-f64" | "flt-f32", 2) => Some("flt"),
-            ("data/machine", "fle-f64" | "fle-f32", 2) => Some("fle"),
-            ("data/machine", "fgt-f64" | "fgt-f32", 2) => Some("fgt"),
-            ("data/machine", "fge-f64" | "fge-f32", 2) => Some("fge"),
-            _ => None,
-        }
+        const CONDITIONS: &[(&str, usize, &str)] = &[
+            ("data/machine.is-finite-f64", 1, "is-finite"),
+            ("data/machine.is-finite-f32", 1, "is-finite"),
+            ("data/machine.is-na-nf64", 1, "is-nan"),
+            ("data/machine.is-na-nf32", 1, "is-nan"),
+            ("data/float.is-nan-f64", 1, "is-nan"),
+            ("data/machine.feq-f64", 2, "feq"),
+            ("data/machine.feq-f32", 2, "feq"),
+            ("data/machine.fne-f64", 2, "fne"),
+            ("data/machine.fne-f32", 2, "fne"),
+            ("data/machine.flt-f64", 2, "flt"),
+            ("data/machine.flt-f32", 2, "flt"),
+            ("data/machine.fle-f64", 2, "fle"),
+            ("data/machine.fle-f32", 2, "fle"),
+            ("data/machine.fgt-f64", 2, "fgt"),
+            ("data/machine.fgt-f32", 2, "fgt"),
+            ("data/machine.fge-f64", 2, "fge"),
+            ("data/machine.fge-f32", 2, "fge"),
+        ];
+        CONDITIONS
+            .iter()
+            .find(|(id, args, _)| *args == arity && crate::known::is_definition(id, &value.module, &value.name))
+            .map(|(_, _, condition)| *condition)
     }
 
     /// Elaborate a float classification or comparison condition (`is-finite-f64 x`,
@@ -10499,8 +10509,8 @@ impl Checker {
                             other => Err(Error::at(
                                 term.span(),
                                 crate::diagnostic!(
-                                    "`{}` has type {}, which is not a proposition",
-                                    p.name.text, other
+                                    "`{}` has type {}, which is not a proposition (proof obligation {})",
+                                    p.name.text, other, prop
                                 ),
                             )),
                         };
@@ -15204,6 +15214,21 @@ impl Checker {
         }
     }
 
+    /// The exact index operation a head computes: `add`, `sub` and `mul` of
+    /// `data/nat` and `data/int`, by the definition the head resolves to.
+    fn exact_arithmetic(&self, p: &ast::VarPath) -> Option<IdxOp> {
+        const EXACT: &[(&str, IdxOp)] = &[
+            ("data/nat.add", IdxOp::Add),
+            ("data/int.add", IdxOp::Add),
+            ("data/nat.sub", IdxOp::Sub),
+            ("data/int.sub", IdxOp::Sub),
+            ("data/nat.mul", IdxOp::Mul),
+            ("data/int.mul", IdxOp::Mul),
+        ];
+        let value = self.resolve_call_head(&self.current_module, &p.quals, &p.name)?;
+        EXACT.iter().find(|(id, _)| crate::known::is_definition(id, &value.module, &value.name)).map(|(_, op)| *op)
+    }
+
     #[crate::grows_stack]
     fn reduce_eq_body_ctx(
         &self,
@@ -15296,6 +15321,13 @@ impl Checker {
             }
             ast::Term::App(f, args, _) => {
                 if let ast::Term::Var(p) = &**f {
+                    if args.len() == 2 && !(p.quals.is_empty() && bind.contains_key(&p.name.text)) {
+                        if let Some(op) = self.exact_arithmetic(p) {
+                            let a = self.reduce_eq_body_ctx(&args[0], bind, self_head, allow_exact_arith, fuel - 1)?;
+                            let b = self.reduce_eq_body_ctx(&args[1], bind, self_head, allow_exact_arith, fuel - 1)?;
+                            return Some(ITerm::Bin(op, Box::new(a), Box::new(b)).normalize());
+                        }
+                    }
                     if p.quals.is_empty() && !bind.contains_key(&p.name.text) {
                         if p.name.text == "delay" && args.len() == 1 && self.lookup_value(None, "delay").is_err() {
                             if let ast::Term::Lam(pats, body, _) = &args[0] {
@@ -15308,17 +15340,6 @@ impl Checker {
                         if p.name.text == "force" && args.len() == 1 && self.lookup_value(None, "force").is_err() {
                             let inner = self.reduce_eq_body_ctx(&args[0], bind, self_head, allow_exact_arith, fuel - 1)?;
                             return Some(self.reduce_idx_fuel(&ITerm::Force(Box::new(inner)), fuel - 1));
-                        }
-                        let exact_prim = match p.name.text.as_str() {
-                            "nat-add" | "int-add" => Some(IdxOp::Add),
-                            "nat-sub" | "int-sub" => Some(IdxOp::Sub),
-                            "nat-mul" | "int-mul" => Some(IdxOp::Mul),
-                            _ => None,
-                        };
-                        if let (Some(opc), 2) = (exact_prim, args.len()) {
-                            let a = self.reduce_eq_body_ctx(&args[0], bind, self_head, allow_exact_arith, fuel - 1)?;
-                            let b = self.reduce_eq_body_ctx(&args[1], bind, self_head, allow_exact_arith, fuel - 1)?;
-                            return Some(ITerm::Bin(opc, Box::new(a), Box::new(b)).normalize());
                         }
                         let opc = match p.name.text.as_str() {
                             "+" => Some(IdxOp::Add),
@@ -16932,9 +16953,14 @@ impl Checker {
                         let gid = self.install_length_test(&name, t.span())?;
                         Ok(app_spine(ECore::Global(gid, Vec::new()), vec![ac]))
                     }
+                    // `data/string` defines its own `length`.
+                    Ty::Adt(ref name, _) if name == crate::known::STRING => {
+                        let ast::Term::App(head, _, _) = t else { unreachable!() };
+                        let (head, _) = self.infer(env, head)?;
+                        Ok(app_spine(head, vec![ac]))
+                    }
                     other => Err(Error::at(arg.span(), crate::diagnostic!("length index operand needs Bytes or a list-shaped carrier, got {}", other))),
                 };
-
             }
             if name == "toNat" {
                 let word = self.uni.fresh();
@@ -24273,9 +24299,8 @@ impl Checker {
                 parts.as_slice(),
                 ["Stm"]
                     | ["STM"]
-                    | ["StmSequencing"]
-                    | ["effect", "stm", "StmSequencing"]
-                    | ["Effect", "Stm", "StmSequencing"]
+                    | ["stm", "Sequencing"]
+                    | ["effect", "stm", "Sequencing"]
             ) {
                 return Ok(DoMode::Class(ClassApp {
                     class: crate::known::STM_SEQUENCING.into(),
@@ -25197,20 +25222,20 @@ impl Checker {
     /// vtable, its type, the `resume k` binders per operation slot, and
     /// whether those binders may still be promoted to `%1`.
     #[crate::grows_stack]
-    fn resolved_prelude_value(&self, module: &str, name: &str, span: ast::Span) -> Result<ast::VarPath> {
+    fn resolved_prelude_value(&self, identity: &str, span: ast::Span) -> Result<ast::VarPath> {
         let v = self
-            .prelude_value(module, name)
+            .prelude_value(identity)
             .map_err(|e| Error::at(span, e.message))?;
-        let resolved = ast::Name::new(name, span);
+        let resolved = ast::Name::new(crate::known::split_identity(identity).1, span);
         resolved.record_binding(ast::RefKind::Value, &v.module, &v.name);
         Ok(ast::VarPath { quals: Vec::new(), name: resolved })
     }
 
-    fn resolved_prelude_con(&self, module: &str, name: &str, span: ast::Span) -> Result<ast::ConPath> {
+    fn resolved_prelude_con(&self, identity: &str, span: ast::Span) -> Result<ast::ConPath> {
         let v = self
-            .prelude_value(module, name)
+            .prelude_value(identity)
             .map_err(|e| Error::at(span, e.message))?;
-        let resolved = ast::Name::new(name, span);
+        let resolved = ast::Name::new(crate::known::split_identity(identity).1, span);
         resolved.record_binding(ast::RefKind::Value, &v.module, &v.name);
         Ok(ast::ConPath { segments: vec![resolved] })
     }
@@ -25251,7 +25276,7 @@ impl Checker {
         let name = ast::Name::new("$meta-value", span);
         let mut inner = env.clone();
         self.bind_syntax_local(&mut inner, &name, local, Scheme::mono(ty), None, span)?;
-        let pack = self.resolved_prelude_value("effect/throw", "metadata-segment", span)?;
+        let pack = self.resolved_prelude_value("effect/throw.metadata-segment", span)?;
         let call = ast::Term::App(Box::new(ast::Term::Var(pack)), vec![ast::Term::Var(ast::VarPath {
             quals: Vec::new(), name,
         })], span);
@@ -25275,7 +25300,7 @@ impl Checker {
         if name == "$trace-prompt" {
             return Ok((ECore::Let(marker, Box::new(ev(EvOp::TracePrompt, ECore::Int(0))), Box::new(body)), ty));
         }
-        let cause = self.resolved_prelude_value("effect/throw", "caught-cause", span)?;
+        let cause = self.resolved_prelude_value("effect/throw.caught-cause", span)?;
         let term = ast::Term::App(Box::new(ast::Term::Var(cause)), args[..2].to_vec(), span);
         let (segment, _) = self.infer(env, &term)?;
         let result = self.fresh_local();
@@ -25363,10 +25388,10 @@ impl Checker {
         if groups.is_empty() {
             return Err(Error::at(span, "a try expression needs a catch arm"));
         }
-        let try_result = self.resolved_prelude_value("effect/throw", "try-result", span)?;
-        let throw_path = self.resolved_prelude_value("effect/throw", "throw", span)?;
-        let ok_path = self.resolved_prelude_con("data/core", "Ok", span)?;
-        let err_path = self.resolved_prelude_con("data/core", "Err", span)?;
+        let try_result = self.resolved_prelude_value("effect/throw.try-result", span)?;
+        let throw_path = self.resolved_prelude_value("effect/throw.throw", span)?;
+        let ok_path = self.resolved_prelude_con("data/core.Ok", span)?;
+        let err_path = self.resolved_prelude_con("data/core.Err", span)?;
         let take_trace = ast::VarPath { quals: Vec::new(), name: ast::Name::new("$take-trace", span) };
         let mut nested: Option<ast::Term> = None;
         for (group_ty, _) in groups.iter().rev() {

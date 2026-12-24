@@ -310,7 +310,7 @@ Pass precompiled package objects with `--package-object <path>` on `cinch build`
 cinch: vendor/acme/greet/0.1.0/package.o: object content hash does not match package.abi.json
 ```
 
-<span class="support-tag support-tag--partial">Partial</span> **Linking `prelude`-using projects against `--package-object`.** Admission, hash verification, and module exclusion work today, while linking a `prelude`-using project against an external package object can still leave base-library symbols (such as `data/string/string-concat`) unresolved at link time. Until base-library package linking finishes, compile vendored package sources together with the project via `cinch build` or `cinch run`.
+<span class="support-tag support-tag--partial">Partial</span> **Linking `prelude`-using projects against `--package-object`.** Admission, hash verification, and module exclusion work today, while linking a `prelude`-using project against an external package object can still leave base-library symbols (such as `data/string/concat`) unresolved at link time. Until base-library package linking finishes, compile vendored package sources together with the project via `cinch build` or `cinch run`.
 
 # Incremental compilation
 

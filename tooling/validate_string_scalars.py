@@ -40,7 +40,7 @@ def consumer(expressions:list[str])->str:
     dispatch='False'
     for group in reversed(range(len(groups))):dispatch=f'if group == "{group}" then selected{group} item else '+dispatch
     source+='\n  -- | Select one independent process observation without a deep global branch chain.\n  selected :: String -> String -> Bool\n  selected group item = '+dispatch+'\n'
-    return source+'\n  -- | Run the ordinary corpus together or one independently poisoned assertion.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons group (Cons item Nil)) -> if (if group == "all" then '+(' && '.join(groups) or 'True')+' else selected group item) then 0 else 1\n    other -> 2\n'
+    return source+'\n  -- | Run the ordinary corpus together or one independently poisoned assertion.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons group (Cons item Nil)) -> if (if group == "all" then '+(' && '.join(groups) or 'True')+' else selected group item) then 0 else 1\n    other -> 2\n'
 
 
 def main()->None:

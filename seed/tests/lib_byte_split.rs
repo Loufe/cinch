@@ -23,7 +23,7 @@ fn consumer(checks: &[String], width: usize) -> String {
             dispatch = format!("if index == \"{index}\" then group{index} () else {dispatch}");
         }
         let batch_fn = format!("selected-batch{batch_idx}");
-        source.push_str(&format!("\n  -- | Select bounded independent split batch {batch_idx} of {total_groups}.\n  {batch_fn} :: String -> Bool\n  {batch_fn} index = {dispatch}\n"));
+        source.push_str(&format!("\n-- | Select bounded independent split batch {batch_idx} of {total_groups}.\n{batch_fn}: String -> Bool\n{batch_fn} index = {dispatch}\n"));
         batch_names.push(format!("{batch_fn} index"));
     }
     let combined = batch_names.join(" || ");
@@ -354,14 +354,12 @@ fn split_call_path(ir: &str, start: &str, wanted: &str) -> Option<Vec<String>> {
 /// Complete public split pipelines retain their actual bounded packed and scalar searches in foreign objects.
 #[test]
 fn split_full_public_pipelines_compile_for_wasm_arm_and_big_endian() {
-    let source = [
-        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
-        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
-        include_str!("../../packages/stdlib/data/bytes/view.cinch"),
-        SPLIT,
-        include_str!("fixtures/byte-split-portable.cinch"),
-    ]
-    .join("\n");
+    let modules = [
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("data/bytes/utf8.cinch", include_str!("../../packages/stdlib/data/bytes/utf8.cinch")),
+        ("data/bytes/view.cinch", include_str!("../../packages/stdlib/data/bytes/view.cinch")),
+        ("data/bytes/split.cinch", SPLIT),
+    ];
     // Retain all target IR even when a subsequent graph assertion or object build fails.
     let directory = tempfile::tempdir().unwrap().keep();
     let mut artifacts = Vec::new();
@@ -382,17 +380,7 @@ fn split_full_public_pipelines_compile_for_wasm_arm_and_big_endian() {
             profile.endian = endian.into();
             profile
         });
-        let text = source.clone();
-        let ir = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                let program =
-                    cinch::driver::check_sources_profile(&text, "byte-split-full.cinch", &profile)?;
-                cinch::codegen::emit_for(&profile, &program)
-            })
-            .unwrap()
-            .join()
-            .unwrap()
+        let ir = common::project_ir("lib_byte_split", &modules, include_str!("fixtures/byte-split-portable.cinch"), &profile)
             .unwrap();
         let file = directory.join(format!("{arch}.ll"));
         std::fs::write(&file, &ir).unwrap();
@@ -400,14 +388,14 @@ fn split_full_public_pipelines_compile_for_wasm_arm_and_big_endian() {
     }
     for (triple, endian, file, ir) in artifacts {
         for callee in [
-            "Data.Bytes.Split.split-step",
-            "Data.Bytes.View.index-forward-blocks",
-            "Data.Bytes.View.index-forward-tail",
+            "data/bytes/split.split-step",
+            "data/bytes/view.index-forward-blocks",
+            "data/bytes/view.index-forward-tail",
             "cinch.runtime.bytesLoadU128",
             "cinch.runtime.bytesGetU8At",
-            "Prim.Wide.simd-u8x16-cmpeq.llvm",
-            "Prim.Wide.simd-u8x16-movemask.llvm",
-            "Prim.Machine.trailing-zeros-u32.llvm",
+            "prim/wide.simd-u8x16-cmpeq.llvm",
+            "prim/wide.simd-u8x16-movemask.llvm",
+            "prim/machine.trailing-zeros-u32.llvm",
         ] {
             assert!(
                 split_call_path(&ir, "Main.main", callee).is_some(),
@@ -416,11 +404,11 @@ fn split_full_public_pipelines_compile_for_wasm_arm_and_big_endian() {
             );
         }
         for (start, end) in [
-            ("Data.Bytes.View.index-forward-blocks", "cinch.runtime.bytesLoadU128"),
-            ("Data.Bytes.View.index-forward-blocks", "Prim.Wide.simd-u8x16-cmpeq.llvm"),
-            ("Data.Bytes.View.index-forward-blocks", "Prim.Wide.simd-u8x16-movemask.llvm"),
-            ("Data.Bytes.View.index-forward-blocks", "Prim.Machine.trailing-zeros-u32.llvm"),
-            ("Data.Bytes.View.index-forward-tail", "cinch.runtime.bytesGetU8At"),
+            ("data/bytes/view.index-forward-blocks", "cinch.runtime.bytesLoadU128"),
+            ("data/bytes/view.index-forward-blocks", "prim/wide.simd-u8x16-cmpeq.llvm"),
+            ("data/bytes/view.index-forward-blocks", "prim/wide.simd-u8x16-movemask.llvm"),
+            ("data/bytes/view.index-forward-blocks", "prim/machine.trailing-zeros-u32.llvm"),
+            ("data/bytes/view.index-forward-tail", "cinch.runtime.bytesGetU8At"),
         ] {
             assert!(
                 split_call_path(&ir, start, end).is_some(),
@@ -436,13 +424,13 @@ fn split_full_public_pipelines_compile_for_wasm_arm_and_big_endian() {
         let load8 = split_definition(&ir, "cinch.runtime.bytesGetU8At");
         assert!(load8.contains("load i8") && load8.contains("align 1"));
         assert!(
-            split_definition(&ir, "Prim.Wide.simd-u8x16-cmpeq.llvm").contains("icmp eq <16 x i8>")
+            split_definition(&ir, "prim/wide.simd-u8x16-cmpeq.llvm").contains("icmp eq <16 x i8>")
         );
         assert!(
-            split_definition(&ir, "Prim.Wide.simd-u8x16-movemask.llvm").contains("bitcast <16 x i1>")
+            split_definition(&ir, "prim/wide.simd-u8x16-movemask.llvm").contains("bitcast <16 x i1>")
         );
         assert!(
-            split_definition(&ir, "Prim.Machine.trailing-zeros-u32.llvm").contains("@llvm.cttz.i32")
+            split_definition(&ir, "prim/machine.trailing-zeros-u32.llvm").contains("@llvm.cttz.i32")
         );
         let output = std::process::Command::new(
             std::env::var("CINCH_CLANG").unwrap_or_else(|_| "clang".into()),

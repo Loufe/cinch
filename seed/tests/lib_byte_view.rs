@@ -228,13 +228,11 @@ fn rust_byte_views_o2_preserve_nested_alias_and_compiled_pattern_owners() {
 #[test]
 fn byte_view_kernels_compile_for_wasm_arm_and_big_endian_targets() {
     let directory = tempfile::tempdir().unwrap();
-    let kernels = [
-        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
-        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
-        VIEW,
-        common::cinch_corpus::source("lib_byte_view", "byte_view_kernels_compile_for_wasm_arm_and_big_endian_targets"),
-    ]
-    .join("\n");
+    let modules = [
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("data/bytes/utf8.cinch", include_str!("../../packages/stdlib/data/bytes/utf8.cinch")),
+        ("data/bytes/view.cinch", VIEW),
+    ];
     for (triple, arch, endian) in [
         ("wasm32-unknown-unknown", "wasm32", "little"),
         ("aarch64-unknown-linux-gnu", "aarch64", "little"),
@@ -252,20 +250,7 @@ fn byte_view_kernels_compile_for_wasm_arm_and_big_endian_targets() {
             profile.endian = endian.into();
             profile
         });
-        let source = kernels.clone();
-        let ir = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                let program = cinch::driver::check_sources_profile(
-                    &source,
-                    "byte-view-kernels.cinch",
-                    &profile,
-                )?;
-                cinch::codegen::emit_for(&profile, &program)
-            })
-            .unwrap()
-            .join()
-            .unwrap()
+        let ir = common::project_ir("lib_byte_view", &modules, common::cinch_corpus::source("lib_byte_view", "byte_view_kernels_compile_for_wasm_arm_and_big_endian_targets"), &profile)
             .unwrap();
         assert!(ir.contains("load i128"), "{triple}: missing wide block load");
         assert!(ir.contains("load i64"), "{triple}: missing 64-bit word load");

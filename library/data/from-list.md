@@ -1,0 +1,40 @@
+# data/from-list
+
+The opt-in collection-literal vocabulary used to interpret [elements] at the expected container type.
+
+<div class="doc-mod-bar"><div class="doc-mod-bar-primary"><span class="support-tag support-tag--current">cinch/stdlib</span> <code>import data/from-list</code></div><div class="doc-mod-bar-links"><a href="/packages/stdlib/data/from-list/source/">View source</a><a href="/packages/search/?q=%2Bdata/from-list">Search module</a><a href="/reference-sources/data/from-list.cinch" download="from-list.cinch">Download .cinch</a><a href="/packages/stdlib/">All stdlib modules</a></div></div>
+
+**Dependencies:** [data/core](core.md).
+
+<details class="doc-notes"><summary>Module notes</summary>
+
+Data.FromList: the collection-literal construction class.
+
+`[a, b, c]` desugars to `from-list` at the expected type's
+`FromList c e` instance; unconstrained it defaults to `List`
+(surface grammar local amendments section 10). Instances opt in per
+container and live with their type (Data.List, Data.Bytes,
+Data.Set).
+
+</details>
+
+<details class="doc-synopsis" open><summary>Synopsis (2 declarations)</summary>
+<ul class="doc-synopsis-list"><li><a class="syn-name" href="#c-FromList">FromList</a><code class="syn-sig"><span class="tok-keyword">signature</span> <strong class="doc-decl-name tok-constructor">FromList</strong> <span class="tok-variable">c</span> <span class="tok-variable">e</span></code></li><li class="syn-sub"><a class="syn-name" href="#m-FromList-from-list">from-list</a><code class="syn-sig"><strong class="tok-variable">from-list</strong>: <span class="tok-keyword">forall</span> <span class="tok-variable">c</span> <span class="tok-variable">e</span>. (<span class="tok-variable">dict</span>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/from-list/#c-FromList" title="data/from-list.FromList">FromList</a> <span class="tok-variable">c</span> <span class="tok-variable">e</span>) <span class="tok-operator">=&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/list/#t-List" title="data/core.List">List</a> <span class="tok-variable">e</span> <span class="tok-operator">-&gt;</span> <span class="tok-variable">c</span></code></li></ul>
+</details>
+
+# Signatures
+
+<article class="doc-entry" id="c-FromList">
+<div class="doc-sig-bar"><code class="doc-sig"><span class="tok-keyword">signature</span> <strong class="doc-decl-name tok-constructor">FromList</strong> <span class="tok-variable">c</span> <span class="tok-variable">e</span></code><span class="doc-sig-links"><a href="#c-FromList" title="Permalink">#</a><a href="/packages/stdlib/data/from-list/source/#L18" title="View source at line 18">Source</a></span></div>
+<div class="doc-body">
+
+Collection literals (surface grammar local amendments, section 10):
+`[a, b, c]` desugars to `from-list` at the expected type's `FromList
+c e` instance and `{k => v}` to `from-map` over a `List (k, v)` of
+pairs at the expected type's `FromMap m k v` instance; unconstrained
+they default to `List` and `Map`. Instances opt in per container.
+
+<div class="doc-children"><h4>Methods</h4><ul><li id="m-FromList-from-list"><div class="doc-method-row"><code><strong class="tok-variable">from-list</strong>: <span class="tok-keyword">forall</span> <span class="tok-variable">c</span> <span class="tok-variable">e</span>. (<span class="tok-variable">dict</span>: <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/from-list/#c-FromList" title="data/from-list.FromList">FromList</a> <span class="tok-variable">c</span> <span class="tok-variable">e</span>) <span class="tok-operator">=&gt;</span> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/list/#t-List" title="data/core.List">List</a> <span class="tok-variable">e</span> <span class="tok-operator">-&gt;</span> <span class="tok-variable">c</span></code><span class="doc-sig-links"><a href="#m-FromList-from-list" title="Permalink">#</a><a href="/packages/stdlib/data/from-list/source/#L19">Source</a></span></div></li></ul></div>
+<details class="doc-instances"><summary>Instances (6)</summary><ul><li><code><a class="doc-type-link tok-constructor" href="/packages/stdlib/data/from-list/#c-FromList" title="data/from-list.FromList">FromList</a> (<a class="doc-type-link tok-constructor" href="/packages/stdlib/data/array/" title="Array">Array</a> <span class="tok-variable">a</span>) <span class="tok-variable">a</span></code> <span class="doc-inst-meta">implicit · <a href="/packages/stdlib/data/array/#instances">data/array</a></span></li><li><code><a class="doc-type-link tok-constructor" href="/packages/stdlib/data/from-list/#c-FromList" title="data/from-list.FromList">FromList</a> (<a class="doc-type-link tok-constructor" href="/packages/stdlib/data/array-list/#t-ArrayList" title="data/array-list.ArrayList">ArrayList</a> <span class="tok-variable">a</span>) <span class="tok-variable">a</span></code> <span class="doc-inst-meta">implicit · <a href="/packages/stdlib/data/array-list/#instances">data/array-list</a></span></li><li><code><a class="doc-type-link tok-constructor" href="/packages/stdlib/data/from-list/#c-FromList" title="data/from-list.FromList">FromList</a> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/bytes/" title="Bytes">Bytes</a> <a class="doc-type-link tok-constructor" href="/packages/stdlib/data/machine/" title="U8">U8</a></code> <span class="doc-inst-meta">implicit · <a href="/packages/stdlib/data/bytes/#instances">data/bytes</a></span></li><li><code><a class="doc-type-link tok-constructor" href="/packages/stdlib/data/from-list/#c-FromList" title="data/from-list.FromList">FromList</a> (<a class="doc-type-link tok-constructor" href="/packages/stdlib/data/list/#t-List" title="data/core.List">List</a> <span class="tok-variable">e</span>) <span class="tok-variable">e</span></code> <span class="doc-inst-meta">implicit · <a href="/packages/stdlib/data/list/#instances">data/list</a></span></li><li><code><a class="doc-type-link tok-constructor" href="/packages/stdlib/data/from-list/#c-FromList" title="data/from-list.FromList">FromList</a> (<a class="doc-type-link tok-constructor" href="/packages/stdlib/data/set/#t-Set" title="data/set.Set">Set</a> <span class="tok-variable">a</span>) <span class="tok-variable">a</span></code> <span class="doc-inst-meta">implicit · <a href="/packages/stdlib/data/set/#instances">data/set</a></span></li><li><code><a class="doc-type-link tok-constructor" href="/packages/stdlib/data/from-list/#c-FromList" title="data/from-list.FromList">FromList</a> (<a class="doc-type-link tok-constructor" href="/packages/stdlib/data/vector/#t-Vector" title="data/vector.Vector">Vector</a> <span class="tok-variable">a</span>) <span class="tok-variable">a</span></code> <span class="doc-inst-meta">implicit · <a href="/packages/stdlib/data/vector/#instances">data/vector</a></span></li></ul></details>
+</div>
+</article>

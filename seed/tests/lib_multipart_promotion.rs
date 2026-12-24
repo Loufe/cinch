@@ -360,7 +360,7 @@ fn selected_compiler_executes_isolated_multipart_factories_with_region_metadata(
             1,
         );
     for part in [
-        "multipart-storage",
+        "storage",
         "multipart-managed-storage",
         "multipart-live-effects",
     ] {

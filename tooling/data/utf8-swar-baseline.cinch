@@ -7,6 +7,9 @@
 -- fresh, including empty or already valid input. Complete ASCII blocks use SWAR;
 -- non-ASCII fringes enforce shortest encoding, scalar bounds and exact input loads.
 module Data.Bytes.Utf8 where
+  import data/bytes as bytes
+  import data/char as char
+  import data/nat as nat
   import Data.Bool
   import Data.Bytes
   import Data.Bytes.Word
@@ -71,7 +74,7 @@ module Data.Bytes.Utf8 where
 
   -- | Retain the source owner until strict raw pointer scans complete.
   hold-source :: forall a. Bytes -> a -> a
-  hold-source source value = case bytes-len source of _ -> value
+  hold-source source value = case bytes/len source of _ -> value
 
   -- | Read one proved source byte without reading its neighbors.
   prim load-one :: I64 -> U8 where
@@ -243,17 +246,17 @@ module Data.Bytes.Utf8 where
   -- | Convert one verified packed result into safe scalar-facing observations.
   packed-step :: U32 -> Utf8Step
   packed-step packed = let raw = bit-and-u32 packed 2097151 in
-    let value = case u32-to-char raw of None -> utf8-rune-error; Some scalar -> scalar in
+    let value = case char/from-u32 raw of None -> utf8-rune-error; Some scalar -> scalar in
     let width = word-natural (packed-width packed) in
     DecodedStep value width (if packed-valid packed then Utf8Valid else Utf8Invalid)
 
   -- | Decode at a byte offset; a malformed nonempty suffix always consumes exactly one byte.
   utf8-decode-at :: Bytes -> Nat -> Utf8Step
-  utf8-decode-at source at = if at < bytes-len source then
-    let size = wrapping-i64-to-u64 (nat-to-i64 (bytes-len source)) in
-    let offset = wrapping-i64-to-u64 (nat-to-i64 at) in
+  utf8-decode-at source at = if at < bytes/len source then
+    let size = wrapping-i64-to-u64 (nat/to-i64 (bytes/len source)) in
+    let offset = wrapping-i64-to-u64 (nat/to-i64 at) in
     hold-source source (packed-step (decode-raw (bytes-data source) size offset))
-    else DecodedStep utf8-rune-error 0 (if at == bytes-len source then Utf8End else Utf8OutOfBounds)
+    else DecodedStep utf8-rune-error 0 (if at == bytes/len source then Utf8End else Utf8OutOfBounds)
 
   -- | Decode the first scalar or one malformed byte; an empty buffer has Utf8End status.
   utf8-first :: Bytes -> Utf8Step
@@ -272,16 +275,16 @@ module Data.Bytes.Utf8 where
 
   -- | Decode immediately before a byte offset; malformed endings consume exactly the final byte.
   utf8-last-before :: Bytes -> Nat -> Utf8Step
-  utf8-last-before source end = if end > bytes-len source then DecodedStep utf8-rune-error 0 Utf8OutOfBounds
+  utf8-last-before source end = if end > bytes/len source then DecodedStep utf8-rune-error 0 Utf8OutOfBounds
     else if end == 0 then DecodedStep utf8-rune-error 0 Utf8End
-    else let size = wrapping-i64-to-u64 (nat-to-i64 end) in let base = bytes-data source in
+    else let size = wrapping-i64-to-u64 (nat/to-i64 end) in let base = bytes-data source in
       let start = last-start base (wrapping-sub-u64 size 1) 3 in
       let packed = decode-raw base size start in let width = packed-width packed in
       hold-source source (if packed-valid packed && eq-u64 (wrapping-add-u64 start width) size then packed-step packed else DecodedStep utf8-rune-error 1 Utf8Invalid)
 
   -- | Decode the final scalar or one final malformed byte; empty input has Utf8End status.
   utf8-last :: Bytes -> Utf8Step
-  utf8-last source = utf8-last-before source (bytes-len source)
+  utf8-last source = utf8-last-before source (bytes/len source)
 
   -- | Skip complete ASCII blocks and valid non-ASCII scalars until the first malformed byte or end.
   invalid-from :: I64 -> U64 -> U64 -> U64
@@ -299,7 +302,7 @@ module Data.Bytes.Utf8 where
 
   -- | Locate the first malformed byte, preserving end as None and never copying input.
   utf8-first-invalid :: Bytes -> Option Nat
-  utf8-first-invalid source = let size = wrapping-i64-to-u64 (nat-to-i64 (bytes-len source)) in
+  utf8-first-invalid source = let size = wrapping-i64-to-u64 (nat/to-i64 (bytes/len source)) in
     let at = hold-source source (invalid-from (bytes-data source) size 0) in
     if lt-u64 at size then Some (word-natural at) else None
 
@@ -323,14 +326,14 @@ module Data.Bytes.Utf8 where
 
   -- | Count scalars with exact one-byte progress on all malformed input and SWAR ASCII blocks.
   utf8-count :: Bytes -> Nat
-  utf8-count source = let size = wrapping-i64-to-u64 (nat-to-i64 (bytes-len source)) in
+  utf8-count source = let size = wrapping-i64-to-u64 (nat/to-i64 (bytes/len source)) in
     hold-source source (word-natural (count-from (bytes-data source) size 0 0))
 
   -- | Whether a nonempty prefix already determines a decoding step, valid or malformed.
   -- A potentially valid but incomplete sequence is false; an already invalid prefix is true.
   utf8-full-rune :: Bytes -> Bool
-  utf8-full-rune source = if bytes-len source > 0 then
-    let size = wrapping-i64-to-u64 (nat-to-i64 (bytes-len source)) in
+  utf8-full-rune source = if bytes/len source > 0 then
+    let size = wrapping-i64-to-u64 (nat/to-i64 (bytes/len source)) in
     let packed = hold-source source (decode-raw (bytes-data source) size 0) in
     eq-u32 (bit-and-u32 packed 67108864) 0
     else False
@@ -397,12 +400,12 @@ module Data.Bytes.Utf8 where
   encoded-width packed = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 packed 32))
 
   -- | Fill one fully checked encoding span, preserving all bytes outside it.
-  write-encoded :: using (at + width <= bytes-len out) => (out :: Bytes) -> (at :: Nat) -> (width :: Nat) -> U64 -> Unit
+  write-encoded :: using (at + width <= bytes/len out) => (out :: Bytes) -> (at :: Nat) -> (width :: Nat) -> U64 -> Unit
   write-encoded out at width packed = if width > 0 then
-    let a = bytes-set out at (u8-to-nat (wrapping-u64-to-u8 packed)) in
-    if width > 1 then let b = bytes-set out (at + 1) (u8-to-nat (wrapping-u64-to-u8 (wrapping-shr-u64 packed 8))) in
-      if width > 2 then let c = bytes-set out (at + 2) (u8-to-nat (wrapping-u64-to-u8 (wrapping-shr-u64 packed 16))) in
-        if width > 3 then bytes-set out (at + 3) (u8-to-nat (wrapping-u64-to-u8 (wrapping-shr-u64 packed 24))) else ()
+    let a = bytes/set out at (u8-to-nat (wrapping-u64-to-u8 packed)) in
+    if width > 1 then let b = bytes/set out (at + 1) (u8-to-nat (wrapping-u64-to-u8 (wrapping-shr-u64 packed 8))) in
+      if width > 2 then let c = bytes/set out (at + 2) (u8-to-nat (wrapping-u64-to-u8 (wrapping-shr-u64 packed 16))) in
+        if width > 3 then bytes/set out (at + 3) (u8-to-nat (wrapping-u64-to-u8 (wrapping-shr-u64 packed 24))) else ()
       else ()
     else ()
     else ()
@@ -410,18 +413,18 @@ module Data.Bytes.Utf8 where
   -- | Encode into an existing buffer, returning written width; insufficient capacity or an invalid offset writes nothing.
   utf8-encode-into :: Bytes -> Nat -> I32 -> Option Nat
   utf8-encode-into out at cp = let packed = encode-word cp in let width = encoded-width packed in
-    if at + width <= bytes-len out then let written = write-encoded out at width packed in Some width else None
+    if at + width <= bytes/len out then let written = write-encoded out at width packed in Some width else None
 
   -- | Encode a numeric rune into fresh bytes, replacing invalid scalar inputs with U+FFFD.
   utf8-encode-rune :: I32 -> Bytes
   utf8-encode-rune cp = let packed = encode-word cp in let width = encoded-width packed in
-    let out = bytes-new width in let written = write-encoded out 0 width packed in out
+    let out = bytes/new width in let written = write-encoded out 0 width packed in out
 
   -- | Append one encoded numeric rune to a fresh copy of arbitrary source bytes.
   utf8-append-rune :: Bytes -> I32 -> Bytes
   utf8-append-rune source cp = let packed = encode-word cp in let width = encoded-width packed in
-    let count = bytes-len source in let out = bytes-new (count + width) in
-    let copied = bytes-copy-range out source 0 0 count in
+    let count = bytes/len source in let out = bytes/new (count + width) in
+    let copied = bytes/copy-range out source 0 0 count in
     let written = write-encoded out count width packed in out
 
   -- | Advance across consecutive malformed decoding positions, each consuming one byte.
@@ -444,10 +447,10 @@ module Data.Bytes.Utf8 where
   repair-copy :: Bytes -> Bytes -> Bytes -> I64 -> U64 -> U64 -> Nat -> Bool -> Unit
   repair-copy source replacement out base size at cursor each = let bad = invalid-from base size at in
     let begin = word-natural at in let span = word-natural (wrapping-sub-u64 bad at) in
-    if begin + span <= bytes-len source && cursor + span <= bytes-len out then
-      let copied = bytes-copy-range out source cursor begin span in
-      if lt-u64 bad size then let next = cursor + span in let count = bytes-len replacement in
-        if next + count <= bytes-len out then let replaced = bytes-copy-range out replacement next 0 count in
+    if begin + span <= bytes/len source && cursor + span <= bytes/len out then
+      let copied = bytes/copy-range out source cursor begin span in
+      if lt-u64 bad size then let next = cursor + span in let count = bytes/len replacement in
+        if next + count <= bytes/len out then let replaced = bytes/copy-range out replacement next 0 count in
           let end = if each then wrapping-add-u64 bad 1 else invalid-end base size (wrapping-add-u64 bad 1) in
           repair-copy source replacement out base size end (next + count) each
         else ()
@@ -456,9 +459,9 @@ module Data.Bytes.Utf8 where
 
   -- | Build an unconditionally fresh repair result, preserving replacement/source aliases as read-only inputs.
   repair-with :: Bytes -> Bytes -> Bool -> Bytes
-  repair-with source replacement each = let size = wrapping-i64-to-u64 (nat-to-i64 (bytes-len source)) in
-    let base = bytes-data source in let count = hold-source source (repair-size base size 0 0 (bytes-len replacement) each) in
-    let out = bytes-new count in let copied = repair-copy source replacement out base size 0 0 each in out
+  repair-with source replacement each = let size = wrapping-i64-to-u64 (nat/to-i64 (bytes/len source)) in
+    let base = bytes-data source in let count = hold-source source (repair-size base size 0 0 (bytes/len replacement) each) in
+    let out = bytes/new count in let copied = repair-copy source replacement out base size 0 0 each in out
 
   -- | Replace each maximal run of malformed bytes with one arbitrary byte replacement; output is always fresh.
   utf8-repair :: Bytes -> Bytes -> Bytes

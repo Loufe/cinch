@@ -7,70 +7,77 @@
 -- local time types, a bad daylight flag, an offset out of range,
 -- abbreviation indices and bytes, and leap second records. The
 -- hand-written file and all eight shipped files parse.
+import data/time/zone/tzif as tzif
+import data/time/zone/posix as posix
+import data/time/zone as zone
+import data/path as path
 import algebra/arithmetic
 import data/bytes
 import data/machine
 import data/nat
-import data/option
-import data/path
-import data/result
+import data/option hiding (from-list)
+import data/path (from-string)
+import data/result hiding (from, map)
 import relation/eq
 import relation/ord
-import effect/fs
-import data/time/offset
-import data/time/zone
-import data/time/zone/posix
-import data/time/zone/tzif
+import effect/fs as fs
+import data/time/offset (to-seconds)
+import data/time/zone (
+  offset-info-offset, offset-info-is-dst, offset-info-abbreviation, Zone, transition-count)
+import data/time/zone/posix (Empty, BadName, MissingRule, BadDate, BadTime, Trailing)
+import data/time/zone/tzif (
+  Truncated, BadMagic, UnsupportedVersion, NoLocalTimeTypes, BadDstFlag, AbbreviationOutOfRange,
+  BadAbbreviation, LeapSeconds, MalformedFooter, BadFooter)
 
 -- 0 accepted, else the refusal.
-code: Result TzifError TimeZone -> I64
+code: Result tzif/Error Zone -> I64
 code r = case r of
   Ok _ -> 0
   Err e -> case e of
-    TzifTruncated -> 1
-    TzifBadMagic -> 2
-    TzifUnsupportedVersion -> 3
-    TzifNoLocalTimeTypes -> 4
-    TzifTypeIndexOutOfRange -> 5
-    TzifUnsortedTransitions -> 6
-    TzifBadOffset -> 7
-    TzifBadDstFlag -> 8
-    TzifAbbreviationOutOfRange -> 9
-    TzifBadAbbreviation -> 10
-    TzifLeapSeconds -> 11
-    TzifMalformedFooter -> 12
-    TzifBadFooter _ -> 13
+    Truncated -> 1
+    BadMagic -> 2
+    UnsupportedVersion -> 3
+    NoLocalTimeTypes -> 4
+    tzif/TypeIndexOutOfRange -> 5
+    tzif/UnsortedTransitions -> 6
+    tzif/BadOffset -> 7
+    BadDstFlag -> 8
+    AbbreviationOutOfRange -> 9
+    BadAbbreviation -> 10
+    LeapSeconds -> 11
+    MalformedFooter -> 12
+    BadFooter _ -> 13
 
 parse: Bytes -> I64
-parse b = code (parse-tzif "x" b)
+parse b = code (tzif/parse "x" b)
 
 -- The first `n` bytes, zero-padded when `n` is past the end.
 sized: Bytes -> Nat -> Bytes
 sized b n =
-  let out = bytes-new n in
-  if n <= bytes-len b then
-    let u = bytes-copy-range out b 0 0 n in
+  let out = new n in
+  if n <= len b then
+    let u = copy-range out b 0 0 n in
     out
   else
-    let m = bytes-len b in
-    if m <= bytes-len out then
-      let u = bytes-copy-range out b 0 0 m in
+    let m = len b in
+    if m <= len out then
+      let u = copy-range out b 0 0 m in
       out
     else out
 
 -- A copy with byte `i` replaced.
 poke: Bytes -> Nat -> InRange 0 255 Nat -> Bytes
 poke b i v =
-  let out = sized b (bytes-len b) in
-  if i < bytes-len out then
-    let u = bytes-set out i v in
+  let out = sized b (len b) in
+  if i < len out then
+    let u = set out i v in
     out
   else out
 
 -- 1: empty input, short input, bad magic, truncated header.
 check-header: Bytes -> Int
 check-header ny =
-  if parse (bytes-new 0) == 1
+  if parse (new 0) == 1
      && parse (sized ny 3) == 1
      && parse (sized ny 4) == 1
      && parse (sized ny 43) == 1
@@ -78,15 +85,15 @@ check-header ny =
      && parse (poke ny 0 88) == 2
      && parse (poke (sized ny 4) 3 70) == 2
      && parse (poke (sized ny 44) 2 73) == 2
-     && parse (bytes-new 44) == 2
-     && parse (bytes-new 4000) == 2
+     && parse (new 44) == 2
+     && parse (new 4000) == 2
     then 0 else 1
 
 -- 2: America/New_York (version 2, 3552 bytes: second header at
 -- 1292, second block at 1336, footer at 3528) cut at every stage.
 check-truncated: Bytes -> Int
 check-truncated ny =
-  if bytes-len ny == 3552
+  if len ny == 3552
      && parse ny == 0
      && parse (sized ny 100) == 1
      && parse (sized ny 1291) == 1
@@ -102,29 +109,29 @@ check-truncated ny =
     then 0 else 2
 
 footer-reason: Bytes -> I64
-footer-reason b = case parse-tzif "x" b of
+footer-reason b = case tzif/parse "x" b of
   Ok _ -> 0
   Err e -> case e of
-    TzifBadFooter why -> case why of
-      PosixEmpty -> 1
-      PosixBadName -> 2
-      PosixBadOffset -> 3
-      PosixMissingRule -> 4
-      PosixBadDate -> 5
-      PosixBadTime -> 6
-      PosixTrailing -> 7
-    TzifTruncated -> -1
-    TzifBadMagic -> -1
-    TzifUnsupportedVersion -> -1
-    TzifNoLocalTimeTypes -> -1
-    TzifTypeIndexOutOfRange -> -1
-    TzifUnsortedTransitions -> -1
-    TzifBadOffset -> -1
-    TzifBadDstFlag -> -1
-    TzifAbbreviationOutOfRange -> -1
-    TzifBadAbbreviation -> -1
-    TzifLeapSeconds -> -1
-    TzifMalformedFooter -> -1
+    BadFooter why -> case why of
+      Empty -> 1
+      BadName -> 2
+      posix/BadOffset -> 3
+      MissingRule -> 4
+      BadDate -> 5
+      BadTime -> 6
+      Trailing -> 7
+    Truncated -> -1
+    BadMagic -> -1
+    UnsupportedVersion -> -1
+    NoLocalTimeTypes -> -1
+    tzif/TypeIndexOutOfRange -> -1
+    tzif/UnsortedTransitions -> -1
+    tzif/BadOffset -> -1
+    BadDstFlag -> -1
+    AbbreviationOutOfRange -> -1
+    BadAbbreviation -> -1
+    LeapSeconds -> -1
+    MalformedFooter -> -1
 
 -- 4: a bad second magic, unsupported versions, and footers that do
 -- not start with a newline or are not a POSIX rule.
@@ -157,10 +164,10 @@ v1 = [
     32, 1, 4, 83, 84, 68, 0, 68, 83, 84, 0
   ]
 
-says: TimeZone -> I64 -> I64 -> Bool -> String -> Bool
+says: Zone -> I64 -> I64 -> Bool -> String -> Bool
 says z t secs dst abbr =
-  let i = zone-info-at-unix-seconds z t in
-  offset-to-seconds (offset-info-offset i) == secs
+  let i = zone/info-at-unix-seconds z t in
+  to-seconds (offset-info-offset i) == secs
   && offset-info-is-dst i == dst && offset-info-abbreviation i == abbr
 
 opt-secs: Option I64 -> I64
@@ -168,34 +175,34 @@ opt-secs o = case o of
   None -> -1
   Some t -> t
 
-v1-reads: Result TzifError TimeZone -> Bool
+v1-reads: Result tzif/Error Zone -> Bool
 v1-reads r = case r of
   Err _ -> False
   Ok z ->
-    zone-name z == "Hand/Made" && zone-transition-count z == 2
+    zone/name z == "Hand/Made" && transition-count z == 2
     && says z 0 3600 False "STD"
     && says z 999999 3600 False "STD"
     && says z 1000000 7200 True "DST"
     && says z 1999999 7200 True "DST"
     && says z 2000000 3600 False "STD"
     && says z 9000000000 3600 False "STD"
-    && opt-secs (zone-next-transition-unix-seconds z 2000000) == -1
-    && opt-secs (zone-previous-transition-unix-seconds z 9000000000) == 2000000
+    && opt-secs (zone/next-transition-unix-seconds z 2000000) == -1
+    && opt-secs (zone/previous-transition-unix-seconds z 9000000000) == 2000000
 
 -- A 32-bit instant with its sign bit set is negative.
-negative-reads: Result TzifError TimeZone -> Bool
+negative-reads: Result tzif/Error Zone -> Bool
 negative-reads r = case r of
   Err _ -> False
   Ok z ->
-    opt-secs (zone-next-transition-unix-seconds z (-9000000000)) == -2146483648
+    opt-secs (zone/next-transition-unix-seconds z (-9000000000)) == -2146483648
     && says z (-2146483649) 3600 False "STD"
     && says z (-2146483648) 7200 True "DST"
 
 -- 8: the hand-written version 1 file parses and reads back.
 check-v1: Int
 check-v1 =
-  if bytes-len v1 == 74 && v1-reads (parse-tzif "Hand/Made" v1)
-     && negative-reads (parse-tzif "Hand/Made" (poke v1 44 128))
+  if len v1 == 74 && v1-reads (tzif/parse "Hand/Made" v1)
+     && negative-reads (tzif/parse "Hand/Made" (poke v1 44 128))
      && parse (sized v1 73) == 1
      && parse (sized v1 80) == 0
     then 0 else 8
@@ -221,7 +228,7 @@ check-tables =
     then 0 else 16
 
 read: forall r. (io: Io r) => String -> [IO] Option Bytes
-read name = case fs-read (path-join (path-from-string "tests/fixtures/time/c/tzif") (path-from-string name)) of
+read name = case fs/read (path/join (from-string "tests/fixtures/time/c/tzif") (from-string name)) of
   Err _ -> None
   Ok b -> Some b
 

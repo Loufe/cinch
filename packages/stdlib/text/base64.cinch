@@ -8,29 +8,33 @@
 -- validation only on malformed input so all `Base64Error` diagnostics match
 -- RFC 4648 and Ruby's strict/urlsafe/lenient semantics identically.
 
+import data/bytes as bytes
+import data/string as string
+import data/nat as nat
+import data/char as char
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (code)
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 
-export Base64Error, InvalidBase64Character, InvalidBase64Length, InvalidBase64Padding
-export base64-encode, base64-decode
-export base64-url-encode, base64-url-decode, base64-decode-lenient
+export Error, InvalidBase64Character, InvalidBase64Length, InvalidBase64Padding
+export encode, decode
+export url-encode, url-decode, decode-lenient
 
 -- | Named decode failures (total over every input, never a fault).
-data Base64Error
+data Error
   -- | A scalar value outside the alphabet the decoder accepts.
-  | InvalidBase64Character: Char -> Base64Error
+  | InvalidBase64Character: Char -> Error
   -- | The scalar count is not a multiple of 4.
-  | InvalidBase64Length: Nat -> Base64Error
+  | InvalidBase64Length: Nat -> Error
   -- | `=` appears before the last group or as a third pad.
-  | InvalidBase64Padding: Base64Error
+  | InvalidBase64Padding: Error
 
 -- -----------------------------------------------------------------
 -- Private linear buffer write primitives (`%1` unique ownership).
@@ -39,8 +43,8 @@ data Base64Error
 -- | Private raw single-byte store returning its buffer.
 put-u8-raw: Bytes -> I64 -> U8 -> Bytes
 put-u8-raw b pos v =
-  if 0 <= pos && pos < bytes-len-i64 b then
-    let w = bytes-set-u8-at b pos v in b
+  if 0 <= pos && pos < len-i64 b then
+    let w = set-u8-at b pos v in b
   else b
 
 -- | Linearly store one byte at an I64 offset.
@@ -50,11 +54,11 @@ put-u8-lin b pos v = put-u8-raw b pos v
 -- | Private raw 32-bit little-endian store returning its buffer.
 put-le32-raw: Bytes -> I64 -> U32 -> Bytes
 put-le32-raw b pos v =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 4 <= n && 0 <= pos then
-    let nn = nat-from-i64 n in
-    if 4 <= nn && nat-from-i64 pos <= nn - 4 then
-      let w = bytes-store-le32-at b pos v in b
+    let nn = from-i64 n in
+    if 4 <= nn && from-i64 pos <= nn - 4 then
+      let w = store-le32-at b pos v in b
     else b
   else b
 
@@ -65,11 +69,11 @@ put-le32-lin b pos v = put-le32-raw b pos v
 -- | Private raw 128-bit store returning its buffer.
 put-u128-raw: Bytes -> I64 -> U128 -> Bytes
 put-u128-raw b pos v =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 16 <= n && 0 <= pos then
-    let nn = nat-from-i64 n in
-    if 16 <= nn && nat-from-i64 pos <= nn - 16 then
-      let w = bytes-store-u128-at b pos v in b
+    let nn = from-i64 n in
+    if 16 <= nn && from-i64 pos <= nn - 16 then
+      let w = store-u128-at b pos v in b
     else b
   else b
 
@@ -80,14 +84,14 @@ put-u128-lin b pos v = put-u128-raw b pos v
 -- | Private raw 12-byte store (8-byte LE + 4-byte LE) returning its buffer.
 put-twelve-raw: Bytes -> I64 -> U64 -> U32 -> Bytes
 put-twelve-raw b pos lo hi =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 12 <= n && 0 <= pos then
-    let nn = nat-from-i64 n in
-    if 12 <= nn && nat-from-i64 pos <= nn - 12 then
-      let s0 = bytes-store-le64-at b pos lo in
+    let nn = from-i64 n in
+    if 12 <= nn && from-i64 pos <= nn - 12 then
+      let s0 = store-le64-at b pos lo in
       let p8 = wrapping-add-i64 pos 8 in
-      if 0 <= p8 && nat-from-i64 p8 <= nn - 4 then
-        let s1 = bytes-store-le32-at b p8 hi in b
+      if 0 <= p8 && from-i64 p8 <= nn - 4 then
+        let s1 = store-le32-at b p8 hi in b
       else b
     else b
   else b
@@ -99,22 +103,22 @@ put-twelve-lin b pos lo hi = put-twelve-raw b pos lo hi
 -- | Private raw 3-byte store returning its buffer.
 put-three-raw: Bytes -> I64 -> U8 -> U8 -> U8 -> Bytes
 put-three-raw b pos b0 b1 b2 =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 0 <= pos && pos < n then
-    let w0 = bytes-set-u8-at b pos b0 in
+    let w0 = set-u8-at b pos b0 in
     let p1 = wrapping-add-i64 pos 1 in
-    let w1 = if 0 <= p1 && p1 < n then bytes-set-u8-at b p1 b1 else () in
+    let w1 = if 0 <= p1 && p1 < n then set-u8-at b p1 b1 else () in
     let p2 = wrapping-add-i64 pos 2 in
-    let w2 = if 0 <= p2 && p2 < n then bytes-set-u8-at b p2 b2 else () in b
+    let w2 = if 0 <= p2 && p2 < n then set-u8-at b p2 b2 else () in b
   else b
 
 -- | Load a 128-bit vector from a checked I64 offset.
 load-u128-safe: Bytes -> I64 -> U128
 load-u128-safe b pos =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 16 <= n && 0 <= pos then
-    let nn = nat-from-i64 n in
-    if 16 <= nn && nat-from-i64 pos <= nn - 16 then bytes-load-u128-at b pos else 0
+    let nn = from-i64 n in
+    if 16 <= nn && from-i64 pos <= nn - 16 then load-u128-at b pos else 0
   else 0
 
 -- | Linearly store 3 bytes at an I64 offset.
@@ -125,15 +129,15 @@ put-three-lin b pos b0 b1 b2 = put-three-raw b pos b0 b1 b2
 trim-bytes-raw: Bytes -> I64 -> Bytes
 trim-bytes-raw b n =
   if 0 <= n then
-    let len = bytes-len-i64 b in
+    let len = len-i64 b in
     if eq-i64 n len then b
     else
-      let nn = nat-from-i64 n in
-      let exact = bytes-new nn in
-      if nn <= bytes-len b && nn <= bytes-len exact then
-        let copied = bytes-copy-range exact b 0 0 nn in exact
+      let nn = from-i64 n in
+      let exact = new nn in
+      if nn <= bytes/len b && nn <= bytes/len exact then
+        let copied = copy-range exact b 0 0 nn in exact
       else exact
-  else bytes-new 0
+  else new 0
 
 -- | Linearly trim a uniquely owned buffer to its exact written length.
 trim-bytes-lin: Bytes %1 -> I64 -> Bytes
@@ -152,26 +156,26 @@ drop-bytes-lin b = drop-bytes-raw b
 -- -----------------------------------------------------------------
 
 -- | Encode raw bytes using the standard RFC 4648 alphabet with `=` padding.
-base64-encode: Bytes -> String
-base64-encode b = encode-with 0 b
+encode: Bytes -> String
+encode b = encode-with 0 b
 
 -- | Encode raw bytes using the URL-safe RFC 4648 alphabet (`-`/`_`) with `=` padding.
-base64-url-encode: Bytes -> String
-base64-url-encode b = encode-with 1 b
+url-encode: Bytes -> String
+url-encode b = encode-with 1 b
 
 -- | Allocate exact output storage once, fill linearly, and seal as UTF-8 `String`.
 encode-with: U8 -> Bytes -> String
 encode-with mode inb =
-  let n = bytes-len inb in
-  if n == 0 then empty-string
+  let n = bytes/len inb in
+  if n == 0 then empty
   else
-    let out-len = nat-mul (nat-div (n + 2) 3) 4 in
-    let out0 = bytes-new out-len in
-    let ni = bytes-len-i64 inb in
-    let no = bytes-len-i64 out0 in
+    let out-len = mul (div (n + 2) 3) 4 in
+    let out0 = new out-len in
+    let ni = len-i64 inb in
+    let no = len-i64 out0 in
     let filled = encode-loop12 mode inb ni 0 out0 no 0 in
-    case string-from-bytes filled of
-      None -> empty-string
+    case from-bytes filled of
+      None -> empty
       Some s -> s
 
 -- | Split one 24-bit big-endian group into four 6-bit byte lanes inside a U32.
@@ -232,11 +236,11 @@ encode-loop12 mode inb ni ii out no oi =
 encode-tail3: U8 -> Bytes -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> Bytes
 encode-tail3 mode inb ni ii out no oi =
   if 0 <= ii && wrapping-add-i64 ii 3 <= ni then
-    let b0 = u8-to-u32 (if ii < bytes-len-i64 inb then bytes-get-u8-at inb ii else 0) in
+    let b0 = u8-to-u32 (if ii < len-i64 inb then get-u8-at inb ii else 0) in
     let i1 = wrapping-add-i64 ii 1 in
-    let b1 = u8-to-u32 (if 0 <= i1 && i1 < bytes-len-i64 inb then bytes-get-u8-at inb i1 else 0) in
+    let b1 = u8-to-u32 (if 0 <= i1 && i1 < len-i64 inb then get-u8-at inb i1 else 0) in
     let i2 = wrapping-add-i64 ii 2 in
-    let b2 = u8-to-u32 (if 0 <= i2 && i2 < bytes-len-i64 inb then bytes-get-u8-at inb i2 else 0) in
+    let b2 = u8-to-u32 (if 0 <= i2 && i2 < len-i64 inb then get-u8-at inb i2 else 0) in
     let g = bit-or-u32 (bit-or-u32 (wrapping-shl-u32 b0 16) (wrapping-shl-u32 b1 8)) b2 in
     let lanes = encode-group24 g in
     let word = wrapping-u128-to-u32 (map-fixed16 (u32-to-u128 lanes) mode) in
@@ -245,9 +249,9 @@ encode-tail3 mode inb ni ii out no oi =
   else
     let rem = wrapping-sub-i64 ni ii in
     if eq-i64 rem 2 && 0 <= ii then
-      let b0 = if ii < bytes-len-i64 inb then bytes-get-u8-at inb ii else 0 in
+      let b0 = if ii < len-i64 inb then get-u8-at inb ii else 0 in
       let i1 = wrapping-add-i64 ii 1 in
-      let b1 = if 0 <= i1 && i1 < bytes-len-i64 inb then bytes-get-u8-at inb i1 else 0 in
+      let b1 = if 0 <= i1 && i1 < len-i64 inb then get-u8-at inb i1 else 0 in
       let c0 = encode-byte mode (wrapping-shr-u8 b0 2) in
       let c1 = encode-byte mode (bit-or-u8 (wrapping-shl-u8 (bit-and-u8 b0 3) 4) (wrapping-shr-u8 b1 4)) in
       let c2 = encode-byte mode (wrapping-shl-u8 (bit-and-u8 b1 15) 2) in
@@ -255,7 +259,7 @@ encode-tail3 mode inb ni ii out no oi =
                          (bit-or-u32 (wrapping-shl-u32 (u8-to-u32 c2) 16) (wrapping-shl-u32 61 24)) in
       put-le32-lin out oi w
     else if eq-i64 rem 1 && 0 <= ii then
-      let b0 = if ii < bytes-len-i64 inb then bytes-get-u8-at inb ii else 0 in
+      let b0 = if ii < len-i64 inb then get-u8-at inb ii else 0 in
       let c0 = encode-byte mode (wrapping-shr-u8 b0 2) in
       let c1 = encode-byte mode (wrapping-shl-u8 (bit-and-u8 b0 3) 4) in
       let w = bit-or-u32 (bit-or-u32 (u8-to-u32 c0) (wrapping-shl-u32 (u8-to-u32 c1) 8))
@@ -268,12 +272,12 @@ encode-tail3 mode inb ni ii out no oi =
 -- -----------------------------------------------------------------
 
 -- | Decode standard Base64 text strictly.
-base64-decode: String -> Result Base64Error Bytes
-base64-decode s = decode-strict False s
+decode: String -> Result Error Bytes
+decode s = decode-strict False s
 
 -- | Decode URL-safe Base64 text strictly (also accepting standard `+`/`/`).
-base64-url-decode: String -> Result Base64Error Bytes
-base64-url-decode s = decode-strict True s
+url-decode: String -> Result Error Bytes
+url-decode s = decode-strict True s
 
 -- | Decode one ASCII byte to its 6-bit value (0..63), or 255 if outside alphabet.
 decode-ascii-val: Bool -> U8 -> U8
@@ -332,18 +336,18 @@ simd-decode16 url v =
 
 -- | Read a byte from `raw` at `pos` or 0 when out of bounds.
 get-u8-safe: Bytes -> I64 -> U8
-get-u8-safe raw pos = if 0 <= pos && pos < bytes-len-i64 raw then bytes-get-u8-at raw pos else 0
+get-u8-safe raw pos = if 0 <= pos && pos < len-i64 raw then get-u8-at raw pos else 0
 
 -- | Convert a non-negative I64 to Nat, clamping negatives to 0.
 i64-to-nat: I64 -> Nat
-i64-to-nat x = if 0 <= x then nat-from-i64 x else 0
+i64-to-nat x = if 0 <= x then from-i64 x else 0
 
 -- | Strict decode dispatcher: SIMD fast path for ASCII multiples of 4, exact UTF-8 fallback on error.
-decode-strict: Bool -> String -> Result Base64Error Bytes
+decode-strict: Bool -> String -> Result Error Bytes
 decode-strict url s =
-  let raw = string-to-bytes s in
-  let blen = bytes-len-i64 raw in
-  if eq-i64 blen 0 then Ok (bytes-new 0)
+  let raw = to-bytes s in
+  let blen = len-i64 raw in
+  if eq-i64 blen 0 then Ok (new 0)
   else if ne-i64 (bit-and-i64 blen 3) 0 then decode-slow-error url s raw
   else
     let last1 = get-u8-safe raw (wrapping-sub-i64 blen 1) in
@@ -352,12 +356,12 @@ decode-strict url s =
     let data-end = if gt-i64 pads 0 then wrapping-sub-i64 blen 4 else blen in
     let out-len-i64 = wrapping-sub-i64 (wrapping-mul-i64 (wrapping-shr-i64 blen 2) 3) pads in
     let out-len = i64-to-nat out-len-i64 in
-    let out0 = bytes-new out-len in
+    let out0 = new out-len in
     decode-fast16-strict url s raw blen data-end pads 0 out0 0
 
 -- | Tight 16-byte SIMD strict decode loop threading `out` linearly (`%1`).
 #[diverges]
-decode-fast16-strict: Bool -> String -> Bytes -> I64 -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Base64Error Bytes
+decode-fast16-strict: Bool -> String -> Bytes -> I64 -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Error Bytes
 decode-fast16-strict url s raw blen data-end pads ii out oi =
   if 0 <= ii && wrapping-add-i64 ii 16 <= data-end then
     let v = load-u128-safe raw ii in
@@ -373,7 +377,7 @@ decode-fast16-strict url s raw blen data-end pads ii out oi =
 
 -- | Decode remaining full 4-byte groups and optional final padded group linearly.
 #[diverges]
-decode-tail4-strict: Bool -> String -> Bytes -> I64 -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Base64Error Bytes
+decode-tail4-strict: Bool -> String -> Bytes -> I64 -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Error Bytes
 decode-tail4-strict url s raw blen data-end pads ii out oi =
   if 0 <= ii && wrapping-add-i64 ii 4 <= data-end then
     let v0 = decode-ascii-val url (get-u8-safe raw ii) in
@@ -413,11 +417,11 @@ decode-tail4-strict url s raw blen data-end pads ii out oi =
       Ok (put-u8-lin out oi b0)
 
 -- | Cold exact UTF-8 scalar diagnostic path (O(1) stack, exact precedence of length, padding, char).
-decode-slow-error: Bool -> String -> Bytes -> Result Base64Error Bytes
+decode-slow-error: Bool -> String -> Bytes -> Result Error Bytes
 decode-slow-error url s raw =
-  let slen = string-length s in
-  if nat-rem slen 4 /= 0 then Err (InvalidBase64Length slen)
-  else if count-trailing-pads raw (bytes-len raw) 0 > 2 then Err InvalidBase64Padding
+  let slen = string/length s in
+  if nat/rem slen 4 /= 0 then Err (InvalidBase64Length slen)
+  else if count-trailing-pads raw (bytes/len raw) 0 > 2 then Err InvalidBase64Padding
   else scan-utf8-error url raw 0
 
 -- | Count trailing `=` bytes from the end of `raw`.
@@ -426,7 +430,7 @@ count-trailing-pads raw pos acc =
   if pos == 0 then acc
   else
     let prev = pos - 1 in
-    if prev < bytes-len raw && bytes-get raw prev == 61 then count-trailing-pads raw prev (acc + 1)
+    if prev < bytes/len raw && get raw prev == 61 then count-trailing-pads raw prev (acc + 1)
     else acc
 
 -- | Decode one UTF-8 scalar at byte offset `pos` (returns the scalar and next byte offset).
@@ -438,17 +442,17 @@ next-scalar raw pos = case utf8-at raw pos of
 -- | Test whether a decoded scalar is valid in the chosen Base64 alphabet.
 scalar-valid: Bool -> Char -> Bool
 scalar-valid url c =
-  let code = char-code c in
+  let code = char/code c in
   if code < 128 then
-    let b = wrapping-i64-to-u8 (nat-to-i64 code) in
+    let b = wrapping-i64-to-u8 (to-i64 code) in
     lt-u8 (decode-ascii-val url b) 64
   else False
 
 -- | Tail-recursively walk 4-scalar groups to report the exact first padding or character error.
 #[diverges]
-scan-utf8-error: Bool -> Bytes -> Nat -> Result Base64Error Bytes
+scan-utf8-error: Bool -> Bytes -> Nat -> Result Error Bytes
 scan-utf8-error url raw pos =
-  if pos >= bytes-len raw then Err InvalidBase64Padding
+  if pos >= bytes/len raw then Err InvalidBase64Padding
   else case next-scalar raw pos of
     None -> Err InvalidBase64Padding
     Some (a, p1) -> case next-scalar raw p1 of
@@ -458,17 +462,17 @@ scan-utf8-error url raw pos =
         Some (c, p3) -> case next-scalar raw p3 of
           None -> Err InvalidBase64Padding
           Some (d, p4) ->
-            let at-end = p4 >= bytes-len raw in
-            if char-code a == 61 then Err InvalidBase64Padding
-            else if char-code b == 61 then Err InvalidBase64Padding
-            else if char-code d == 61 then
+            let at-end = p4 >= bytes/len raw in
+            if char/code a == 61 then Err InvalidBase64Padding
+            else if char/code b == 61 then Err InvalidBase64Padding
+            else if char/code d == 61 then
               if not at-end then Err InvalidBase64Padding
               else if not (scalar-valid url a) then Err (InvalidBase64Character a)
               else if not (scalar-valid url b) then Err (InvalidBase64Character b)
-              else if char-code c == 61 then Err InvalidBase64Padding
+              else if char/code c == 61 then Err InvalidBase64Padding
               else if not (scalar-valid url c) then Err (InvalidBase64Character c)
               else Err InvalidBase64Padding
-            else if char-code c == 61 then Err InvalidBase64Padding
+            else if char/code c == 61 then Err InvalidBase64Padding
             else if not (scalar-valid url a) then Err (InvalidBase64Character a)
             else if not (scalar-valid url b) then Err (InvalidBase64Character b)
             else if not (scalar-valid url c) then Err (InvalidBase64Character c)
@@ -480,14 +484,14 @@ scan-utf8-error url raw pos =
 -- -----------------------------------------------------------------
 
 -- | Decode standard Base64 ignoring all non-alphabet scalars, never failing.
-base64-decode-lenient: String -> Bytes
-base64-decode-lenient s =
-  let raw = string-to-bytes s in
-  let blen = bytes-len-i64 raw in
-  if eq-i64 blen 0 then bytes-new 0
+decode-lenient: String -> Bytes
+decode-lenient s =
+  let raw = to-bytes s in
+  let blen = len-i64 raw in
+  if eq-i64 blen 0 then new 0
   else
-    let max-out = nat-add (nat-mul (nat-div (bytes-len raw) 4) 3) 3 in
-    let out0 = bytes-new max-out in
+    let max-out = add (mul (div (bytes/len raw) 4) 3) 3 in
+    let out0 = new max-out in
     lenient-loop raw blen 0 0 0 out0 0
 
 -- | Lenient decode loop: 16-byte SIMD blocks when aligned and clean, scalar skip otherwise.

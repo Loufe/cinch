@@ -1,44 +1,49 @@
+import kafka/protocol/compression/snappy as snappy
 import data/bool
-import data/bytes
-import data/bytes/build
+import data/bytes hiding (get-u8)
+import data/bytes/build as build
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
-import kafka/protocol
-import kafka/protocol/compression/snappy
-import kafka/protocol/compression/lz4
-import kafka/protocol/compression/zstd
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import kafka/protocol (
+  mk-kafka-string, mk-kafka-array, empty-kafka-array, null-uuid, Codec, NoCompression, Gzip, Snappy,
+  Lz4, Zstd, compress, decompress, CreateTime, Attributes, Header, mk-record, mk-record-batch,
+  encode-record-batch, decode-record-batch, key-produce, broker-api-versions-from-response,
+  negotiate-for-meta)
+import kafka/protocol/compression/snappy (compress-xerial)
+import kafka/protocol/compression/lz4 (xxhash32)
+import kafka/protocol/compression/zstd (xxhash64)
 import kafka/protocol/generated/produce-request as PReq
 import kafka/protocol/generated/produce-response as PResp
 import kafka/protocol/generated/request-header as ReqHdr
 import kafka/protocol/generated/api-versions-response as AvResp
 
-check-codec: CompressionCodec -> Bytes -> Bool
+check-codec: Codec -> Bytes -> Bool
 check-codec codec input =
   case compress codec input of
     Err _ -> False
     Ok compressed ->
       case decompress codec compressed of
         Err _ -> False
-        Ok restored -> eq-i64 (bytes-compare input restored) 0
+        Ok restored -> eq-i64 (compare input restored) 0
 
 check-xerial: Bytes -> Bool
 check-xerial sample =
-  case compress-snappy-xerial sample of
+  case compress-xerial sample of
     Err _ -> False
     Ok x ->
-      case decompress-snappy x of
+      case snappy/decompress x of
         Err _ -> False
-        Ok r -> eq-i64 (bytes-compare sample r) 0
+        Ok r -> eq-i64 (compare sample r) 0
 
-check-batch: CompressionCodec -> Bool
+check-batch: Codec -> Bool
 check-batch codec =
-  let r0 = mk-record 0 0 (Some (string-to-bytes "k0")) (Some (string-to-bytes "hello kafka world hello kafka world hello kafka world!")) [RecordHeader { key = "h1", val = Some (string-to-bytes "v1") }] in
-  let r1 = mk-record 5 1 None (Some (string-to-bytes "second payload repeated repeated repeated")) Nil in
-  let r2 = mk-record 10 2 (Some (string-to-bytes "tombstone")) None [RecordHeader { key = "empty", val = None }] in
+  let r0 = mk-record 0 0 (Some (to-bytes "k0")) (Some (to-bytes "hello kafka world hello kafka world hello kafka world!")) [Header { key = "h1", val = Some (to-bytes "v1") }] in
+  let r1 = mk-record 5 1 None (Some (to-bytes "second payload repeated repeated repeated")) Nil in
+  let r2 = mk-record 10 2 (Some (to-bytes "tombstone")) None [Header { key = "empty", val = None }] in
   let attrs = Attributes { compression = codec, timestamp-type = CreateTime, is-transactional = True, is-control = False, has-delete-horizon = False } in
   let batch = mk-record-batch 100 7 attrs 1700000000000 42 3 0 [r0, r1, r2] in
   case encode-record-batch batch of
@@ -57,16 +62,16 @@ check-batch codec =
 check-hdr: Bool
 check-hdr =
   let hdr = ReqHdr/RequestHeader {
-    request-api-key = api-key-produce,
+    request-api-key = key-produce,
     request-api-version = 9,
     correlation-id = 777,
     client-id = mk-kafka-string "cinch-kafka",
     client-instance-id = null-uuid
   } in
-  case ReqHdr/encode-request-header 2 hdr of
+  case ReqHdr/encode 2 hdr of
     Err _ -> False
     Ok hw ->
-      case ReqHdr/decode-request-header 2 hw of
+      case ReqHdr/decode 2 hw of
         Err _ -> False
         Ok hd -> eq-i32 hd.correlation-id 777 && (hd.client-id == mk-kafka-string "cinch-kafka")
 
@@ -88,10 +93,10 @@ check-neg =
 
 main: Int
 main =
-  let sample = bytes-repeat 20 (string-to-bytes "The quick brown fox jumps over the lazy dog! 0123456789 ") in
-  let rle-sample = bytes-repeat 1000 (string-to-bytes "A") in
-  let x32-ok = eq-u32 (xxhash32 (bytes-new 0) 0) 0x02CC5D05 in
-  let x64-ok = eq-u64 (xxhash64 (bytes-new 0) 0) 0xEF46DB3751D8E999 in
+  let sample = build/repeat 20 (to-bytes "The quick brown fox jumps over the lazy dog! 0123456789 ") in
+  let rle-sample = build/repeat 1000 (to-bytes "A") in
+  let x32-ok = eq-u32 (xxhash32 (new 0) 0) 0x02CC5D05 in
+  let x64-ok = eq-u64 (xxhash64 (new 0) 0) 0xEF46DB3751D8E999 in
   if not x32-ok then 10
   else if not x64-ok then 11
   else if not (check-codec NoCompression sample) then 12

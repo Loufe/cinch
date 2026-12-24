@@ -1,19 +1,20 @@
 -- | Explicit byte-stream events, advanced continuations and transfer capabilities for buffered I/O.
 -- Raw callbacks report signed counts and may return data together with a failure.
 -- Buffered adapters validate those counts before reading or copying caller storage.
+import effect/stream as stream
 import data/bytes
 import data/bool
 import data/machine
-import data/option
-import data/result
-import data/string
-import effect/stream
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import effect/stream hiding (ShortWrite, read, write)
 import effect/io
 import effect/buffered/internal/cell as Cell
 
-export BufferError, BufferEnd, BufferFull, BufferNegativeCount
-export BufferInvalidUnreadByte, BufferInvalidUnreadRune, BufferInvalidReadCount, BufferInvalidWriteCount
-export BufferNoProgress, BufferShortWrite, BufferSourceError, BufferSinkError, BufferCustomError
+export BufferError, End, Full, NegativeCount
+export InvalidUnreadByte, InvalidUnreadRune, InvalidReadCount, InvalidWriteCount
+export NoProgress, ShortWrite, SourceError, SinkError, CustomError
 export buffer-error-message
 export ReadEvent (..), WriteEvent (..), TransferEvent (..)
 export BufferSource, BufferSink, buffer-source, buffer-sink
@@ -28,45 +29,45 @@ export buffer-read-accepted, buffer-write-accepted
 -- | A stream boundary, capacity refusal, invalid operation or retained transport failure.
 data BufferError
   -- | The input has ended; a read may also return its final nonempty byte prefix.
-  | BufferEnd: BufferError
+  | End: BufferError
   -- | The requested count exceeds the available fixed buffer; carries capacity and requested count.
-  | BufferFull: U64 -> U64 -> BufferError
+  | Full: U64 -> U64 -> BufferError
   -- | A public signed count is negative.
-  | BufferNegativeCount: I64 -> BufferError
+  | NegativeCount: I64 -> BufferError
   -- | No preceding operation permits a byte to be unread.
-  | BufferInvalidUnreadByte: BufferError
+  | InvalidUnreadByte: BufferError
   -- | The preceding successful operation was not a rune read.
-  | BufferInvalidUnreadRune: BufferError
+  | InvalidUnreadRune: BufferError
   -- | A source count is negative, exceeds its request, or exceeds its supplied data length.
-  | BufferInvalidReadCount: U64 -> I64 -> U64 -> BufferError
+  | InvalidReadCount: U64 -> I64 -> U64 -> BufferError
   -- | A sink count is negative or exceeds the offered byte count.
-  | BufferInvalidWriteCount: U64 -> I64 -> BufferError
+  | InvalidWriteCount: U64 -> I64 -> BufferError
   -- | A source repeatedly returned no bytes and no terminal status.
-  | BufferNoProgress: BufferError
+  | NoProgress: BufferError
   -- | A sink accepted a short prefix without reporting a failure.
-  | BufferShortWrite: U64 -> U64 -> BufferError
+  | ShortWrite: U64 -> U64 -> BufferError
   -- | A default stream source reported this original structured failure.
-  | BufferSourceError: StreamError -> BufferError
+  | SourceError: StreamError -> BufferError
   -- | A default stream sink reported this original structured failure.
-  | BufferSinkError: StreamError -> BufferError
+  | SinkError: StreamError -> BufferError
   -- | A custom transport supplied an application diagnostic.
-  | BufferCustomError: String -> BufferError
+  | CustomError: String -> BufferError
 
 -- | Describe a buffered operation while preserving typed metadata in its original error value.
 buffer-error-message: BufferError -> String
 buffer-error-message error = case error of
-  BufferEnd -> "end of input"
-  BufferFull capacity requested -> "buffer full"
-  BufferNegativeCount count -> "negative buffered byte count"
-  BufferInvalidUnreadByte -> "invalid byte unread"
-  BufferInvalidUnreadRune -> "invalid rune unread"
-  BufferInvalidReadCount wanted actual supplied -> "invalid source read count"
-  BufferInvalidWriteCount wanted actual -> "invalid sink write count"
-  BufferNoProgress -> "source made no progress"
-  BufferShortWrite expected actual -> "short buffered write"
-  BufferSourceError original -> "buffered source failed"
-  BufferSinkError original -> "buffered sink failed"
-  BufferCustomError message -> message
+  End -> "end of input"
+  Full capacity requested -> "buffer full"
+  NegativeCount count -> "negative buffered byte count"
+  InvalidUnreadByte -> "invalid byte unread"
+  InvalidUnreadRune -> "invalid rune unread"
+  InvalidReadCount wanted actual supplied -> "invalid source read count"
+  InvalidWriteCount wanted actual -> "invalid sink write count"
+  NoProgress -> "source made no progress"
+  ShortWrite expected actual -> "short buffered write"
+  SourceError original -> "buffered source failed"
+  SinkError original -> "buffered sink failed"
+  CustomError message -> message
 
 -- | A raw source event; the signed count identifies its produced prefix and may accompany an error.
 -- Callback data is mutable. Buffered readers snapshot accepted bytes before retaining them.
@@ -171,26 +172,26 @@ source-proxy cell = SourceProxyStep (\wanted -> source-proxy-read cell wanted) (
 #[diverges]
 source-proxy-read: forall r. Cell/IoCell r BufferSource -> U64 -> [IO] (ReadEvent, BufferSource)
 source-proxy-read cell wanted = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   case buffer-source-read current wanted of
     (event, next) -> do
-      _ <- Cell/cell-write cell next
+      _ <- Cell/write cell next
       (event, source-proxy cell)
 
 -- | Observe a source proxy's actual current optional capability.
 source-proxy-query: forall r. Cell/IoCell r BufferSource -> [IO] Bool
 source-proxy-query cell = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   buffer-source-has-transfer current
 
 -- | Preserve current source capabilities and progress when a retained transfer callback is invoked later.
 #[diverges]
 source-proxy-transfer: forall r. Cell/IoCell r BufferSource -> (Bytes -> [IO] WriteEvent) -> [IO] (Option TransferEvent, BufferSource)
 source-proxy-transfer cell write = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   case run-source-transfer current write of
     (event, next) -> do
-      _ <- Cell/cell-write cell next
+      _ <- Cell/write cell next
       (event, source-proxy cell)
 
 -- | Build a sink proxy whose callbacks keep the authoritative continuation in managed private storage.
@@ -202,26 +203,26 @@ sink-proxy cell = SinkProxyStep (\input -> sink-proxy-write cell input) (sink-pr
 #[diverges]
 sink-proxy-write: forall r. Cell/IoCell r BufferSink -> Bytes -> [IO] (WriteEvent, BufferSink)
 sink-proxy-write cell input = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   case buffer-sink-write current input of
     (event, next) -> do
-      _ <- Cell/cell-write cell next
+      _ <- Cell/write cell next
       (event, sink-proxy cell)
 
 -- | Observe a sink proxy's actual current optional capability.
 sink-proxy-query: forall r. Cell/IoCell r BufferSink -> [IO] Bool
 sink-proxy-query cell = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   buffer-sink-has-transfer current
 
 -- | Keep a retained sink-transfer operation attached to its latest underlying continuation.
 #[diverges]
 sink-proxy-transfer: forall r. Cell/IoCell r BufferSink -> (U64 -> [IO] ReadEvent) -> [IO] (Option TransferEvent, BufferSink)
 sink-proxy-transfer cell read = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   case run-sink-transfer current read of
     (event, next) -> do
-      _ <- Cell/cell-write cell next
+      _ <- Cell/write cell next
       (event, sink-proxy cell)
 
 -- | Invoke a source's own transfer callback without introducing a negatively recursive sink field.
@@ -252,7 +253,7 @@ source-event source wanted = case buffer-source-read source wanted of (event, ne
 buffer-source-transfer: BufferSource -> BufferSink -> [IO] (Option TransferEvent, BufferSource, BufferSink)
 buffer-source-transfer source sink =
   if buffer-source-has-transfer source then do
-    cell <- Cell/cell-new sink
+    cell <- Cell/new sink
     let proxy = sink-proxy cell
     case run-source-transfer source (\input -> sink-event proxy input) of
       (event, next-source) -> (event, next-source, proxy)
@@ -262,7 +263,7 @@ buffer-source-transfer source sink =
 buffer-sink-transfer: BufferSink -> BufferSource -> [IO] (Option TransferEvent, BufferSource, BufferSink)
 buffer-sink-transfer sink source =
   if buffer-sink-has-transfer sink then do
-    cell <- Cell/cell-new source
+    cell <- Cell/new source
     let proxy = source-proxy cell
     case run-sink-transfer sink (\wanted -> source-event proxy wanted) of
       (event, next-sink) -> (event, proxy, next-sink)
@@ -272,18 +273,18 @@ buffer-sink-transfer sink source =
 buffer-read-accepted: U64 -> ReadEvent -> Result BufferError U64
 buffer-read-accepted wanted event = case event of
   ReadEvent actual payload status ->
-    let supplied = wrapping-i64-to-u64 (bytes-len-i64 payload) in
+    let supplied = wrapping-i64-to-u64 (len-i64 payload) in
     case checked-i64-to-u64 actual of
       Some count -> if le-u64 count wanted && le-u64 count supplied then Ok count
-        else Err (BufferInvalidReadCount wanted actual supplied)
-      None -> Err (BufferInvalidReadCount wanted actual supplied)
+        else Err (InvalidReadCount wanted actual supplied)
+      None -> Err (InvalidReadCount wanted actual supplied)
 
 -- | Validate a sink's signed report before advancing any buffered byte interval.
 buffer-write-accepted: U64 -> WriteEvent -> Result BufferError U64
 buffer-write-accepted wanted event = case event of
   WriteEvent actual status -> case checked-i64-to-u64 actual of
-    Some count -> if le-u64 count wanted then Ok count else Err (BufferInvalidWriteCount wanted actual)
-    None -> Err (BufferInvalidWriteCount wanted actual)
+    Some count -> if le-u64 count wanted then Ok count else Err (InvalidWriteCount wanted actual)
+    None -> Err (InvalidWriteCount wanted actual)
 
 -- | Adapt an existing source while preserving its original failures and explicit next continuation.
 -- A successful empty positive read becomes end-of-input; a zero request remains nonterminal.
@@ -294,11 +295,11 @@ buffer-source-from-stream source = buffer-source (\wanted -> source-stream-step 
 -- | Translate one existing source event without inventing simultaneous progress on a failure-only result.
 #[diverges]
 source-stream-step: ByteReader -> U64 -> [IO] (ReadEvent, BufferSource)
-source-stream-step source wanted = case stream-read source wanted of
-  (Err error, next) -> (ReadEvent 0 (bytes-new 0) (Some (BufferSourceError error)), buffer-source-from-stream next)
+source-stream-step source wanted = case stream/read source wanted of
+  (Err error, next) -> (ReadEvent 0 (new 0) (Some (SourceError error)), buffer-source-from-stream next)
   (Ok payload, next) ->
-    let count = bytes-len-i64 payload in
-    let status = if gt-u64 wanted 0 && eq-i64 count 0 then Some BufferEnd else None in
+    let count = len-i64 payload in
+    let status = if gt-u64 wanted 0 && eq-i64 count 0 then Some End else None in
     (ReadEvent count payload status, buffer-source-from-stream next)
 
 -- | Adapt an existing sink, preserving its original structured errors and authoritative next handle.
@@ -310,11 +311,11 @@ buffer-sink-from-stream sink = buffer-sink (\input -> sink-stream-step sink inpu
 -- | Translate one existing sink event without draining a positive short write or discarding its count.
 #[diverges]
 sink-stream-step: ByteWriter -> Bytes -> [IO] (WriteEvent, BufferSink)
-sink-stream-step sink input = case stream-write sink input of
-  (Err error, next) -> (WriteEvent 0 (Some (BufferSinkError error)), buffer-sink-from-stream next)
+sink-stream-step sink input = case stream/write sink input of
+  (Err error, next) -> (WriteEvent 0 (Some (SinkError error)), buffer-sink-from-stream next)
   (Ok count, next) -> case checked-u64-to-i64 count of
     Some c -> (WriteEvent c None, buffer-sink-from-stream next)
-    None -> (WriteEvent 0 (Some (BufferSinkError (StreamInvalidCount (wrapping-i64-to-u64 (bytes-len-i64 input)) count))), buffer-sink-from-stream next)
+    None -> (WriteEvent 0 (Some (SinkError (InvalidCount (wrapping-i64-to-u64 (len-i64 input)) count))), buffer-sink-from-stream next)
 
 -- | Attach an optional text-write operation receiving arbitrary bytes, including malformed UTF-8.
 -- Its returned sink is authoritative. Ordinary byte writes retain only capabilities
@@ -343,17 +344,17 @@ buffer-sink-write-text sink input = case sink of
 -- | Query the current underlying text capability through an advanced transfer proxy.
 sink-proxy-text-query: forall r. Cell/IoCell r BufferSink -> [IO] Bool
 sink-proxy-text-query cell = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   buffer-sink-has-text current
 
 -- | Advance a proxy's underlying text continuation before returning another coherent view of its shared cell.
 #[diverges]
 sink-proxy-text: forall r. Cell/IoCell r BufferSink -> Bytes -> [IO] (Option WriteEvent, BufferSink)
 sink-proxy-text cell input = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   case buffer-sink-write-text current input of
     (event, next) -> do
-      _ <- Cell/cell-write cell next
+      _ <- Cell/write cell next
       (event, sink-proxy cell)
 
 -- | Attach an optional flush operation whose advanced sink remains authoritative on both success and failure.
@@ -385,17 +386,17 @@ buffer-sink-flush sink = case sink of
 -- | Query a transfer proxy's actual current flush capability, including later retained-callback advances.
 sink-proxy-flush-query: forall r. Cell/IoCell r BufferSink -> [IO] Bool
 sink-proxy-flush-query cell = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   buffer-sink-has-flush current
 
 -- | Update a proxy's authoritative continuation before returning the flush result and another coherent proxy view.
 #[diverges]
 sink-proxy-flush: forall r. Cell/IoCell r BufferSink -> [IO] (Option (Option BufferError), BufferSink)
 sink-proxy-flush cell = do
-  current <- Cell/cell-read cell
+  current <- Cell/read cell
   case buffer-sink-flush current of
     (status, next) -> do
-      _ <- Cell/cell-write cell next
+      _ <- Cell/write cell next
       (status, sink-proxy cell)
 
 -- | Attach a current direct-transfer operation without dropping a proxy's independent text and flush queries.

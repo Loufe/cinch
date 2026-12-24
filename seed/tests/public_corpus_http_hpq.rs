@@ -283,7 +283,7 @@ fn public_corpus_hpack_http2jp_cross_implementation_interop() {
             let hcount = cur.u32() as usize;
             assert_eq!(
                 status, 0,
-                "{} seqno={}: hpack-decode-block failed with status={status}",
+                "{} seqno={}: codec/decode-block failed with status={status}",
                 st.label, c.seqno
             );
             assert_eq!(
@@ -570,7 +570,7 @@ fn public_corpus_qpack_qifs_official_interop_and_errors() {
         let err = cur.u8();
         assert_ne!(
             err, 0,
-            "qifs/encoded/errors/{ef}: expected strict RFC 9204 rejection, got qpack-ok!"
+            "qifs/encoded/errors/{ef}: expected strict RFC 9204 rejection, got codec/ok!"
         );
     }
     assert_eq!(cur.pos, out_bytes.len(), "unexpected trailing QPACK output bytes");

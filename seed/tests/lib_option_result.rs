@@ -18,13 +18,13 @@
 //! checks are top-level because a `case` in a `let` binder's right-hand
 //! side must indent past the binder's column under the layout rules.
 //!
-//! Coverage: `maybe`/`either` on both branches; `from-option`/
-//! `from-result` on the present and the absent case; `is-some`/
+//! Coverage: `maybe`/`either` on both branches; `option/from`/
+//! `result/from` on the present and the absent case; `is-some`/
 //! `is-none`/`is-ok`/`is-err` on both cases; `cat-options` mixing `Some`
-//! and `None` (and all-`None`, and the empty list); `map-option`/
-//! `map-result`/`map-err` leaving the other side untouched; the
-//! `option-to-list`/`list-to-option` round trip including the empty list
-//! to `None`; `result-to-option`/`option-to-result`; `or-else` on all
+//! and `None` (and all-`None`, and the empty list); `option/map`/
+//! `result/map`/`map-err` leaving the other side untouched; the
+//! `option/to-list`/`option/from-list` round trip including the empty list
+//! to `None`; `result/to-option`/`result/from-option`; `or-else` on all
 //! three shapes and its agreement with the `Alternative` choice; and
 //! `partition-results` with the `results`/`errors` projections on
 //! all-`Ok`, all-`Err`, mixed and empty lists.

@@ -1,12 +1,15 @@
 
+import net/quic/pacer as pacer
+import net/quic/recovery as recovery
+import net/quic/bbr as bbr
 import data/bool
 import data/machine
 import data/option
 import engine/types
 import net/quic/ack-map
-import net/quic/recovery
-import net/quic/bbr
-import net/quic/pacer
+import net/quic/recovery (pn-space-app, on-ack-received, pto-duration-ns, bytes-in-flight)
+import net/quic/bbr (on-ack, pacing-rate, CubicState, cubic-new, cubic-destroy, cubic-on-ack)
+import net/quic/pacer (can-send-now, burst-budget, next-send-time-ns)
 import prim/atomic
 
 #[inline(always)] #[no-alloc] d-addr: U64 -> U64 -> I64
@@ -40,7 +43,7 @@ load-ackmap ab =
     0 0
 
 #[inline(always)] #[no-alloc]
-store-pacer: U64 -> PacerState -> [MVar] Unit
+store-pacer: U64 -> pacer/State -> [MVar] Unit
 store-pacer pb p = do
   _ <- raw-store-u64 (d-addr pb 0) p.pacer-next-release
   _ <- raw-store-u64 (d-addr pb 8) p.pacer-tokens
@@ -52,9 +55,9 @@ store-pacer pb p = do
   ()
 
 #[inline(always)] #[no-alloc]
-load-pacer: U64 -> [MVar] PacerState
+load-pacer: U64 -> [MVar] pacer/State
 load-pacer pb =
-  PacerState
+  pacer/State
     (raw-load-u64 (d-addr pb 0))
     (raw-load-u64 (d-addr pb 8))
     (raw-load-u64 (d-addr pb 16))
@@ -65,7 +68,7 @@ load-pacer pb =
 
 -- Kept to 7 scalar/handle register arguments so `tailcc` runs 50,000 iterations in O(1) stack.
 #[no-alloc]
-hot-loop: RecoveryState -> BbrState -> CubicState -> U64 -> U64 -> U64 -> U64 -> [MVar] U64
+hot-loop: recovery/State -> bbr/State -> CubicState -> U64 -> U64 -> U64 -> U64 -> [MVar] U64
 hot-loop rec bbr cub dma i total now = do
   case ge-u64 i total of
     True -> raw-load-u64 (d-addr dma 384)
@@ -76,26 +79,26 @@ hot-loop rec bbr cub dma i total now = do
       am <- load-ackmap ab
       pacer <- load-pacer pb
       let pn = wrapping-add-u64 i 1
-      rate <- bbr-pacing-rate bbr
-      let _ = pacer-can-send-now pacer now rate 1200
-      let _ = pacer-burst-budget pacer now rate
-      let _ = pacer-next-send-time-ns pacer now rate
-      let pacer2 = pacer-on-packet-sent pacer now rate 1200
+      rate <- pacing-rate bbr
+      let _ = can-send-now pacer now rate 1200
+      let _ = burst-budget pacer now rate
+      let _ = next-send-time-ns pacer now rate
+      let pacer2 = pacer/on-packet-sent pacer now rate 1200
       _ <- store-pacer pb pacer2
-      _ <- recovery-on-packet-sent rec pn-space-app pn 1200 now 1 1
+      _ <- recovery/on-packet-sent rec pn-space-app pn 1200 now 1 1
       let recv-t = wrapping-add-u64 now 10000
-      let am-res = ack-map-on-recv-checked am pn recv-t 1
-      let am2 = ack-recv-map am-res
+      let am-res = on-recv-checked am pn recv-t 1
+      let am2 = recv-map am-res
       _ <- store-ackmap ab am2
-      let fr = ack-map-first-range am2
-      _ <- ack-map-extract-ranges-raw am2 scratch 8
+      let fr = first-range am2
+      _ <- extract-ranges-raw am2 scratch 8
       let ack-t = wrapping-add-u64 now 20000
-      o <- recovery-on-ack-received rec pn-space-app pn 0 0 ack-t
-      bif <- recovery-bytes-in-flight rec
-      _ <- bbr-on-ack bbr o.ack-out-acked-bytes o.ack-out-lost-bytes bif o.ack-out-delivered-bytes o.ack-out-delivered-ns o.ack-out-prior-delivered-bytes o.ack-out-prior-delivered-ns o.ack-out-latest-rtt-ns o.ack-out-is-app-limited ack-t
-      rtt <- recovery-rtt rec
+      o <- on-ack-received rec pn-space-app pn 0 0 ack-t
+      bif <- bytes-in-flight rec
+      _ <- on-ack bbr o.ack-out-acked-bytes o.ack-out-lost-bytes bif o.ack-out-delivered-bytes o.ack-out-delivered-ns o.ack-out-prior-delivered-bytes o.ack-out-prior-delivered-ns o.ack-out-latest-rtt-ns o.ack-out-is-app-limited ack-t
+      rtt <- recovery/rtt rec
       _ <- cubic-on-ack cub o.ack-out-acked-bytes o.ack-out-largest-acked-pn o.ack-out-latest-rtt-ns rtt.rtt-smoothed-ns ack-t o.ack-out-prior-sent-ns
-      _ <- recovery-pto-duration-ns rec
+      _ <- pto-duration-ns rec
       acc <- raw-load-u64 (d-addr dma 384)
       _ <- raw-store-u64 (d-addr dma 384) (wrapping-add-u64 acc (wrapping-add-u64 o.ack-out-acked-bytes fr))
       hot-loop rec bbr cub dma (wrapping-add-u64 i 1) total (wrapping-add-u64 now 25000)
@@ -106,13 +109,13 @@ main = do
   case eq-u64 dma 0 of
     True -> 99
     False -> do
-      rec-opt <- recovery-new 1024
-      bbr-opt <- bbr-new 1200 0
+      rec-opt <- recovery/new 1024
+      bbr-opt <- bbr/new 1200 0
       cub-opt <- cubic-new 1200
       case (rec-opt, bbr-opt, cub-opt) of
         (Some rec, Some bbr, Some cub) -> do
-          _ <- store-ackmap (wrapping-add-u64 dma 256) (ack-map-empty ())
-          _ <- store-pacer (wrapping-add-u64 dma 320) (pacer-init 1200 0)
+          _ <- store-ackmap (wrapping-add-u64 dma 256) (empty ())
+          _ <- store-pacer (wrapping-add-u64 dma 320) (pacer/init 1200 0)
           _ <- raw-store-u64 (d-addr dma 384) 0
           -- Warm up 1 iteration so initial states are active, then reset thread counters
           _ <- hot-loop rec bbr cub dma 0 1 0
@@ -120,9 +123,9 @@ main = do
           acc <- hot-loop rec bbr cub dma 1 50001 50000
           allocs <- engine-thread-alloc-count ()
           atomic-rcs <- engine-thread-atomic-rc-count ()
-          bif <- recovery-bytes-in-flight rec
-          _ <- recovery-destroy rec
-          _ <- bbr-destroy bbr
+          bif <- bytes-in-flight rec
+          _ <- recovery/destroy rec
+          _ <- bbr/destroy bbr
           _ <- cubic-destroy cub
           _ <- engine-dma-free dma 4096
           if eq-u64 acc 0 then 10
@@ -131,17 +134,17 @@ main = do
             else if ne-u64 atomic-rcs 0 then 13
             else 0
         (Some rec, Some bbr, None) -> do
-          _ <- recovery-destroy rec
-          _ <- bbr-destroy bbr
+          _ <- recovery/destroy rec
+          _ <- bbr/destroy bbr
           _ <- engine-dma-free dma 4096
           90
         (Some rec, None, Some cub) -> do
-          _ <- recovery-destroy rec
+          _ <- recovery/destroy rec
           _ <- cubic-destroy cub
           _ <- engine-dma-free dma 4096
           91
         (None, Some bbr, Some cub) -> do
-          _ <- bbr-destroy bbr
+          _ <- bbr/destroy bbr
           _ <- cubic-destroy cub
           _ <- engine-dma-free dma 4096
           92

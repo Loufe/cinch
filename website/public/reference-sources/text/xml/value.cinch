@@ -1,0 +1,348 @@
+-- | Wireform's XML value tree with a preserved declaration, qualified names and CDATA.
+
+import data/bytes-builder as bytes-builder
+import data/list as list
+import data/bytes
+import data/bytes-builder (BytesBuilder, push-u8, push-bytes, push-bytes-slice, finish)
+import data/machine
+import data/nat
+import data/result
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, length)
+import data/wide
+import text/scan (string-downcase-ascii)
+import text/xml (
+  Error, SyntaxError, QualifiedName, Qualified, SaxAttribute, SaxAttr, Declaration, Decl, SaxEvent,
+  XmlStartDocument, XmlOpen, XmlClose, XmlCharacters, XmlCdata, XmlSaxComment, XmlInstruction,
+  fold-sax)
+
+export Document, ValueDoc, Node
+export Element, Text, CdataValue, CommentValue, ProcessingInstruction, ValueChild, ValueEnd
+export value-decode, value-encode, value-encode-node, value-encode-pretty
+export value-encode-html
+export value-root, value-children, value-attributes, value-name, value-local
+export value-attribute, value-text, value-from-children
+
+-- | A declaration and the document element.
+data Document
+  -- | An optional XML declaration and the root.
+  | ValueDoc: Option Declaration -> Node -> Document
+
+-- | Nodes distinguish text, CDATA, comments and processing instructions.
+data Node
+  -- | A qualified name, ordered attributes and ordered children.
+  | Element: QualifiedName -> list/List SaxAttribute -> Node -> Node
+  -- | Decoded UTF-8 character data.
+  | Text: Bytes -> Node
+  -- | UTF-8 content of a CDATA section.
+  | CdataValue: Bytes -> Node
+  -- | Comment content without delimiters.
+  | CommentValue: Bytes -> Node
+  -- | Target and processing instruction data.
+  | ProcessingInstruction: String -> Bytes -> Node
+  -- | A node and the next child in document order.
+  | ValueChild: Node -> Node -> Node
+  -- | The end of an element's children.
+  | ValueEnd: Node
+
+-- | The document element.
+value-root: Document -> Node
+value-root doc = case doc of ValueDoc _ root -> root
+
+-- | Direct children in source order.
+value-children: Node -> list/List Node
+value-children node = case node of
+  Element _ _ spine -> children-list spine
+  _ -> list/Nil
+
+-- | Project a sibling spine onto a list.
+children-list: Node -> list/List Node
+children-list spine = case spine of
+  ValueEnd -> list/Nil
+  ValueChild node rest -> list/Cons node (children-list rest)
+  node -> list/Cons node list/Nil
+
+-- | Build a sibling spine in list order.
+value-from-children: list/List Node -> Node
+value-from-children children = case children of
+  list/Nil -> ValueEnd
+  list/Cons node rest -> ValueChild node (value-from-children rest)
+
+-- | The source attribute list.
+value-attributes: Node -> list/List SaxAttribute
+value-attributes node = case node of Element _ attrs _ -> attrs; _ -> list/Nil
+
+-- | An element's qualified name.
+value-name: Node -> Option QualifiedName
+value-name node = case node of Element name _ _ -> Some name; _ -> None
+
+-- | An element's local name, or the empty string for a non-element.
+value-local: Node -> String
+value-local node = case node of Element (Qualified local _ _) _ _ -> local; _ -> ""
+
+-- | Find the first attribute with this local name.
+value-attribute: String -> Node -> Option String
+value-attribute key node = find-attribute key (value-attributes node)
+
+-- | Search ordered attributes by local name.
+find-attribute: String -> list/List SaxAttribute -> Option String
+find-attribute key attrs = case attrs of
+  list/Nil -> None
+  list/Cons (SaxAttr (Qualified local _ _) value) rest ->
+    if key == local then Some value else find-attribute key rest
+
+-- | Concatenate descendant text and CDATA in document order.
+value-text: Node -> String
+value-text node =
+  case from-bytes (finish (collect-text node (bytes-builder/new ()))) of
+    Some value -> value
+    None -> ""
+
+-- | Collect only text-bearing descendants.
+collect-text: Node -> BytesBuilder %1 -> BytesBuilder
+collect-text node builder = case node of
+  Element _ _ children -> collect-text children builder
+  Text value -> push-bytes builder value
+  CdataValue value -> push-bytes builder value
+  ValueChild first rest -> collect-text rest (collect-text first builder)
+  _ -> builder
+
+-- | Open element and reversed child nodes.
+data OpenValue
+  | OpenValue: QualifiedName -> list/List SaxAttribute -> list/List Node -> OpenValue
+
+-- | The declaration, completed root and open element stack.
+data BuildingValue
+  | BuildingValue: Option Declaration -> Option Node -> list/List OpenValue -> BuildingValue
+
+-- | Parse an XML document through SAX without first allocating a list of events.
+value-decode: Bytes -> Result Error Document
+value-decode input =
+  case fold-sax build-value (BuildingValue None None list/Nil) input of
+    Err error -> Err error
+    Ok (BuildingValue decl (Some root) _) -> Ok (ValueDoc decl root)
+    Ok _ -> Err (SyntaxError "no XML root element" 1)
+
+-- | Accumulate a value tree in document order.
+build-value: BuildingValue -> SaxEvent -> BuildingValue
+build-value state event = case state of
+  BuildingValue decl root open -> case event of
+    XmlStartDocument prolog -> BuildingValue prolog root open
+    XmlOpen name attrs -> BuildingValue decl root (list/Cons (OpenValue name attrs list/Nil) open)
+    XmlClose _ -> case open of
+      list/Nil -> state
+      list/Cons (OpenValue name attrs children) parents ->
+        let closed = Element name attrs (value-spine children ValueEnd) in
+        case parents of
+          list/Nil -> BuildingValue decl (Some closed) list/Nil
+          _ -> add-child (BuildingValue decl root parents) closed
+    XmlCharacters bytes -> add-child state (Text bytes)
+    XmlCdata bytes -> add-child state (CdataValue bytes)
+    XmlSaxComment bytes -> add-child state (CommentValue bytes)
+    XmlInstruction name bytes -> add-child state (ProcessingInstruction name bytes)
+    _ -> state
+
+-- | Present reversed children as an ordered sibling spine.
+value-spine: list/List Node -> Node -> Node
+value-spine children acc = case children of
+  list/Nil -> acc
+  list/Cons node rest -> value-spine rest (ValueChild node acc)
+
+-- | Only nodes inside the document element are children of the value tree.
+add-child: BuildingValue -> Node -> BuildingValue
+add-child state child = case state of
+  BuildingValue decl root open -> case open of
+    list/Nil -> state
+    list/Cons (OpenValue name attrs children) parents ->
+      BuildingValue decl root (list/Cons (OpenValue name attrs (list/Cons child children)) parents)
+
+-- | Serialize a document with its declaration, if present.
+value-encode: Document -> Bytes
+value-encode doc = case doc of
+  ValueDoc decl root ->
+    finish (write-node root (write-declaration decl (bytes-builder/new ())))
+
+-- | Serialize a single node.
+value-encode-node: Node -> Bytes
+value-encode-node node = finish (write-node node (bytes-builder/new ()))
+
+-- | Indent each nested level by the supplied number of spaces.
+value-encode-pretty: Nat -> Document -> Bytes
+value-encode-pretty width doc = case doc of
+  ValueDoc declaration root ->
+    finish (pretty-node root width 0 (write-declaration declaration (bytes-builder/new ())))
+
+-- | Keep a sole text or CDATA child inline, as in Wireform's pretty encoder.
+pretty-node: Node -> Nat -> Nat -> BytesBuilder %1 -> BytesBuilder
+pretty-node node width depth builder = case node of
+  Element name attrs children ->
+    let line = write-string builder (repeat (width * depth) " ") in
+    let open = write-attributes attrs (write-name (push-u8 line 60) name) in
+    case children of
+      ValueEnd -> write-string open "/>\n"
+      ValueChild (Text value) ValueEnd ->
+        pretty-inline (Text value) name open
+      ValueChild (CdataValue value) ValueEnd ->
+        pretty-inline (CdataValue value) name open
+      _ ->
+        let body = pretty-node children width (depth + 1) (write-string open ">\n") in
+        let close = write-string body (repeat (width * depth) " ") in
+        write-string (write-name (write-string close "</") name) ">\n"
+  ValueChild first rest -> pretty-node rest width depth (pretty-node first width depth builder)
+  ValueEnd -> builder
+  _ -> push-u8 (write-node node (write-string builder (repeat (width * depth) " "))) 10
+
+-- | Finish an inline text or CDATA element and terminate its output line.
+pretty-inline: Node -> QualifiedName -> BytesBuilder %1 -> BytesBuilder
+pretty-inline node name builder =
+  let body = write-node node (push-u8 builder 62) in
+  write-string (write-name (write-string body "</") name) ">\n"
+
+-- | Serialize an XSLT HTML result, using HTML rules for unqualified elements.
+value-encode-html: Node -> Bytes
+value-encode-html node = finish (write-html node False (bytes-builder/new ()))
+
+-- | Emit HTML void elements without a close and preserve script and style text.
+write-html: Node -> Bool -> BytesBuilder %1 -> BytesBuilder
+write-html node raw builder = case node of
+  Element (Qualified local None None) attrs children ->
+    let name = Qualified local None None in
+    let start = push-u8 (write-attributes attrs (write-name (push-u8 builder 60) name)) 62 in
+    let lower = string-downcase-ascii local in
+    if html-void lower then start
+    else
+      let body = write-html children (lower == "script" || lower == "style") start in
+      push-u8 (write-name (write-string body "</") name) 62
+  ValueChild first rest -> write-html rest raw (write-html first raw builder)
+  Text value -> if raw then push-bytes builder value else write-node node builder
+  CdataValue value ->
+    if raw then push-bytes builder value else write-escaped value 0 False builder
+  _ -> write-node node builder
+
+-- | The HTML elements that never carry an end tag.
+html-void: String -> Bool
+html-void name = case name of
+  "area" -> True
+  "base" -> True
+  "br" -> True
+  "col" -> True
+  "embed" -> True
+  "hr" -> True
+  "img" -> True
+  "input" -> True
+  "link" -> True
+  "meta" -> True
+  "param" -> True
+  "source" -> True
+  "track" -> True
+  "wbr" -> True
+  _ -> False
+
+-- | Write a builder string as UTF-8.
+write-string: BytesBuilder %1 -> String -> BytesBuilder
+write-string builder text = push-bytes builder (to-bytes text)
+
+-- | Write an optional declaration field using the standard double-quoted spelling.
+write-field: BytesBuilder %1 -> String -> Option String -> BytesBuilder
+write-field builder name value = case value of
+  None -> builder
+  Some text ->
+    push-u8 (write-string (write-string (write-string (push-u8 builder 32) name) "=\"") text) 34
+
+-- | Serialize a declaration in version, encoding and standalone order.
+write-declaration: Option Declaration -> BytesBuilder %1 -> BytesBuilder
+write-declaration declaration builder = case declaration of
+  None -> builder
+  Some (Decl version encoding standalone) ->
+    let start = write-field (write-string builder "<?xml") "version" (Some version) in
+    let encoded = write-field start "encoding" encoding in
+    let value = case standalone of None -> None; Some yes -> Some (if yes then "yes" else "no") in
+    write-string (write-field encoded "standalone" value) "?>"
+
+-- | Write a name with its source prefix, when present.
+write-name: BytesBuilder %1 -> QualifiedName -> BytesBuilder
+write-name builder name = case name of
+  Qualified local prefix _ -> case prefix of
+    None -> write-string builder local
+    Some value -> write-string (push-u8 (write-string builder value) 58) local
+
+-- | Write attributes in document order with XML attribute escaping.
+write-attributes: list/List SaxAttribute -> BytesBuilder %1 -> BytesBuilder
+write-attributes attrs builder = case attrs of
+  list/Nil -> builder
+  list/Cons (SaxAttr name value) rest ->
+    let start = write-string (write-name (push-u8 builder 32) name) "=\"" in
+    let escaped = write-escaped (to-bytes value) 0 True start in
+    write-attributes rest (push-u8 escaped 34)
+
+-- | Write a value, using empty-element syntax when an element has no children.
+write-node: Node -> BytesBuilder %1 -> BytesBuilder
+write-node node builder = case node of
+  Element name attrs children ->
+    let open = write-attributes attrs (write-name (push-u8 builder 60) name) in
+    case children of
+      ValueEnd -> write-string open "/>"
+      _ ->
+        let body = write-node children (push-u8 open 62) in
+        push-u8 (write-name (write-string body "</") name) 62
+  Text value -> write-escaped value 0 False builder
+  CdataValue value -> write-string (push-bytes (write-string builder "<![CDATA[") value) "]]>"
+  CommentValue value -> write-string (push-bytes (write-string builder "<!--") value) "-->"
+  ProcessingInstruction goal value ->
+    let open = write-string (write-string builder "<?") goal in
+    let body = if len value == 0 then open else push-bytes (push-u8 open 32) value in
+    write-string body "?>"
+  ValueChild first rest -> write-node rest (write-node first builder)
+  ValueEnd -> builder
+
+-- | Return the next byte that needs XML escaping.
+escape-stop: Bytes -> I64 -> Bool -> I64
+escape-stop value offset attr =
+  let length = len value in
+  if 0 <= offset then
+    let start = from-i64 offset in
+    if length >= 16 && start <= length - 16 then
+      let bytes = load-u128 value start in
+      let lt = simd-u8x16-cmpeq bytes (simd-u8x16-splat 60) in
+      let gt = simd-u8x16-cmpeq bytes (simd-u8x16-splat 62) in
+      let amp = simd-u8x16-cmpeq bytes (simd-u8x16-splat 38) in
+      let quotes = if attr then quote-mask bytes else 0 in
+      let mask = simd-u8x16-movemask (bit-or-u128 (bit-or-u128 lt gt) (bit-or-u128 amp quotes)) in
+      if eq-u32 mask 0 then escape-stop value (wrapping-add-i64 offset 16) attr
+      else wrapping-add-i64 offset (u32-to-i64 (trailing-zeros-u32 mask))
+    else escape-tail value offset attr
+  else offset
+
+-- | Match the two quote bytes when escaping attribute values.
+quote-mask: U128 -> U128
+quote-mask bytes =
+  bit-or-u128 (simd-u8x16-cmpeq bytes (simd-u8x16-splat 34))
+    (simd-u8x16-cmpeq bytes (simd-u8x16-splat 39))
+
+-- | Scan a short suffix without a wide load.
+escape-tail: Bytes -> I64 -> Bool -> I64
+escape-tail value offset attr =
+  if 0 <= offset && offset < len-i64 value then
+    let byte = get-u8-at value offset in
+    if eq-u8 byte 60 || eq-u8 byte 62 || eq-u8 byte 38 || (attr && (eq-u8 byte 34 || eq-u8 byte 39)) then offset
+    else escape-tail value (wrapping-add-i64 offset 1) attr
+  else offset
+
+-- | Bulk-copy input spans between entity replacements.
+#[diverges]
+write-escaped: Bytes -> I64 -> Bool -> BytesBuilder %1 -> BytesBuilder
+write-escaped value offset attr builder =
+  let stop = escape-stop value offset attr in
+  let length = len-i64 value in
+  let prefix = push-bytes-slice builder value offset (wrapping-sub-i64 stop offset) in
+  if 0 <= stop && stop < length then
+    write-escaped value (wrapping-add-i64 stop 1) attr (write-string prefix (escaped-byte (get-u8-at value stop)))
+  else prefix
+
+-- | The predefined entity for a byte flagged by the escape scanner.
+escaped-byte: U8 -> String
+escaped-byte byte = case byte of
+  34 -> "&quot;"
+  38 -> "&amp;"
+  39 -> "&apos;"
+  60 -> "&lt;"
+  _ -> "&gt;"

@@ -1,18 +1,19 @@
 -- | Same-artifact public exact-byte and fresh one-byte-pattern query pipelines.
+import data/bytes/view as view
 import data/bytes
-import text/sha256 (sha256-sum)
-import data/bytes/view
+import text/sha256 as sha256
+import data/bytes/view (View, byte-view-snapshot, index-byte, compile-pattern, index-pattern)
 import data/bool
 import data/char
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/clock
-import effect/process
-import text/hex
+import effect/process (args)
+import text/hex (encode)
 
 -- | Parse validated decimal arguments outside the clocked region.
 decimal: String -> Nat
@@ -25,10 +26,10 @@ decimal-from chars value = case chars of
 
 -- | Fill mixed delimiter, sparse-terminal and absent-byte inputs before timing.
 fill: Bytes -> Bool -> Bool -> Nat -> Unit
-fill raw dense missing at = if at < bytes-len raw then
-  let value = ((if dense then (if nat-rem at 64 == 31 then 44 else if nat-rem at 64 == 63 then 59 else 97)
-    else if not missing && at + 1 == bytes-len raw then 44 else 97): InRange 0 255 Nat) in
-  let written = bytes-set raw at value in let following = at + 1 in fill raw dense missing following
+fill raw dense missing at = if at < len raw then
+  let value = ((if dense then (if rem at 64 == 31 then 44 else if rem at 64 == 63 then 59 else 97)
+    else if not missing && at + 1 == len raw then 44 else 97): InRange 0 255 Nat) in
+  let written = set raw at value in let following = at + 1 in fill raw dense missing following
   else ()
 
 -- | Include every actual offset, fragment boundary and current key in a compact observable checksum.
@@ -46,16 +47,16 @@ offset result = case result of
   Some at -> case checked-u64-to-i64 at of Some value -> value; None -> -2
 
 -- | Compare one exact-byte query with a fresh current one-byte snapshot and compiled pattern.
-lookup: Bool -> ByteView -> ByteView -> Option U64
-lookup pattern view separator = if byte-view-is-empty view then None else if pattern then
-  let snapshot = byte-view-snapshot separator in let compiled = bytes-compile-pattern snapshot in byte-view-index-pattern view compiled
-  else case byte-view-get separator 0 of None -> None; Some key -> byte-view-index-byte view key
+lookup: Bool -> View -> View -> Option U64
+lookup pattern view separator = if view/is-empty view then None else if pattern then
+  let snapshot = byte-view-snapshot separator in let compiled = compile-pattern snapshot in index-pattern view compiled
+  else case view/get separator 0 of None -> None; Some key -> index-byte view key
 
 -- | Traverse every nonoverlapping delimiter match through public bounded views.
-pipeline: Bool -> ByteView -> ByteView -> U64 -> U64 -> U64
-pipeline pattern view separator position total = let remaining = byte-view-drop position view in
+pipeline: Bool -> View -> View -> U64 -> U64 -> U64
+pipeline pattern view separator position total = let remaining = view/drop position view in
   case lookup pattern remaining separator of
-    None -> let size = byte-view-length remaining in
+    None -> let size = view/byte-length remaining in
       case checked-u64-to-i64 size of Some width -> mix total width; None -> 0
     Some at -> case checked-u64-to-i64 at of
       Some value -> let next-total = mix total value in
@@ -63,14 +64,14 @@ pipeline pattern view separator position total = let remaining = byte-view-drop 
       None -> 0
 
 -- | Perform changed-input public operations with all per-query allocations and cleanup inside timing.
-work: Bool -> Bool -> Bytes -> ByteView -> Bytes -> ByteView -> Nat -> Nat -> U64 -> U64
+work: Bool -> Bool -> Bytes -> View -> Bytes -> View -> Nat -> Nat -> U64 -> U64
 work pattern many raw view delimiter separator left index total = if left == 0 then total else
-  let key = ((if nat-rem index 2 == 0 then 44 else 59): InRange 0 255 Nat) in
-  let changed = if 0 < bytes-len delimiter then bytes-set delimiter 0 key else () in
-  let byte = ((if nat-rem index 2 == 0 then 121 else 122): InRange 0 255 Nat) in
-  let input-change = if 0 < bytes-len raw then bytes-set raw 0 byte else () in
+  let key = ((if rem index 2 == 0 then 44 else 59): InRange 0 255 Nat) in
+  let changed = if 0 < len delimiter then set delimiter 0 key else () in
+  let byte = ((if rem index 2 == 0 then 121 else 122): InRange 0 255 Nat) in
+  let input-change = if 0 < len raw then set raw 0 byte else () in
   let value = (if many then pipeline pattern view separator 0 0 else let found = offset (lookup pattern view separator) in mix 0 found) in
-  let key-word = nat-to-i64 key in let observed = mix value key-word in let next-total = wrapping-add-u64 total observed in
+  let key-word = to-i64 key in let observed = mix value key-word in let next-total = wrapping-add-u64 total observed in
   let remaining = left - 1 in let following = index + 1 in
   work pattern many raw view delimiter separator remaining following next-total
 
@@ -81,18 +82,18 @@ word-nat word = let low = wrapping-u64-to-u32 word in let upper = wrapping-shr-u
 
 -- | Time one same-binary mode with independent retained input and delimiter observations.
 measure: forall r. (io: Io r) => Bool -> Bool -> String -> Nat -> Nat -> [IO] Int
-measure pattern many name size iterations = let raw = bytes-new size in
+measure pattern many name size iterations = let raw = new size in
   let filled = fill raw (name == "dense") (name == "missing") 0 in
-  let delimiter = bytes-from-u8s [44] in let view = bytes-view raw in let separator = bytes-view delimiter in
-  let original = hex-encode (sha256-sum raw) in let start = clock-monotonic-ns () in
-  let checksum = work pattern many raw view delimiter separator iterations 0 0 in let end = clock-monotonic-ns () in
-  let retained = hex-encode (sha256-sum raw) in let key = hex-encode delimiter in
+  let delimiter = from-u8s [44] in let view = view/view raw in let separator = view/view delimiter in
+  let original = encode (sha256/sum raw) in let start = monotonic-ns () in
+  let checksum = work pattern many raw view delimiter separator iterations 0 0 in let end = monotonic-ns () in
+  let retained = encode (sha256/sum raw) in let key = encode delimiter in
   let elapsed = saturating-sub-u64 end start in let complete = word-nat checksum in
-  let output = string-concat-all [string-from-u64 elapsed," ",nat-to-string complete," ",original," ",retained," ",key,"\n"] in
-  let printed = ioWrite (string-to-bytes output) in 0
+  let output = concat-all [from-u64 elapsed," ",nat-to-string complete," ",original," ",retained," ",key,"\n"] in
+  let printed = ioWrite (to-bytes output) in 0
 
 -- | Select validated runtime modes before allocating inputs or reading the clock.
 main: [IO] Int
-main = with (io = newIO ()) in case process-args () of
+main = with (io = newIO ()) in case args () of
   Ok (Cons method (Cons operation (Cons name (Cons size (Cons iterations Nil))))) -> measure (method == "pattern") (operation == "pipeline") name (decimal size) (decimal iterations)
   other -> 2

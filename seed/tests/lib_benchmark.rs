@@ -103,7 +103,7 @@ fn table_has_a_row_per_label_and_a_total_that_is_the_sum_of_the_rows() {
     // line, one row per report and one total line; 16 the total row
     // carries the sum of the rows' elapsed values.
     expect_exit(
-        "table-rows",
+        "rows",
         common::cinch_corpus::source("lib_benchmark", "table_has_a_row_per_label_and_a_total_that_is_the_sum_of_the_rows"),
         0,
     );

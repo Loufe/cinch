@@ -7,16 +7,18 @@
 --     with `mvar-take` / `mvar-put` so shard read-modify-write is strictly atomic with
 --     zero lost updates across concurrent writers.
 
+import data/hash-map as hash-map
+import effect/concurrent/mvar as mvar
 import data/bool
 import data/hash (Hash, hash)
-import data/hash-map (HashMap, hash-map-empty, hash-map-lookup, hash-map-insert, hash-map-delete, hash-map-size, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/list (List, Nil, Cons, reverse)
-import data/nat (nat-rem)
+import data/nat (rem)
 import data/option (Option, Some, None)
-import effect/concurrent/mvar (MVar, mvar-new, mvar-read, mvar-take, mvar-put)
+import effect/concurrent/mvar (MVar, new, read, put)
 import relation/eq (Eq)
 
-export ConcurrentHashMap
+export HashMap
 export cmap-new, cmap-get, cmap-contains, cmap-insert, cmap-remove, cmap-modify
 export cmap-get-or-insert, cmap-size, cmap-to-list, cmap-clear
 
@@ -28,23 +30,23 @@ data Shard64 a
 
 -- | A 64-shard concurrent hash map. Constructors are private; sharing across
 -- tasks requires `k` and `v` to be `Share`.
-data ConcurrentHashMap k v
-  | MkConcurrentHashMap: Shard64 (MVar (HashMap k v)) -> ConcurrentHashMap k v
+data HashMap k v
+  | MkConcurrentHashMap: Shard64 (MVar (hash-map/HashMap k v)) -> HashMap k v
 
-new-shard8: forall k v. [MVar] Shard8 (MVar (HashMap k v))
+new-shard8: forall k v. [MVar] Shard8 (MVar (hash-map/HashMap k v))
 new-shard8 = do
-  s0 <- mvar-new hash-map-empty
-  s1 <- mvar-new hash-map-empty
-  s2 <- mvar-new hash-map-empty
-  s3 <- mvar-new hash-map-empty
-  s4 <- mvar-new hash-map-empty
-  s5 <- mvar-new hash-map-empty
-  s6 <- mvar-new hash-map-empty
-  s7 <- mvar-new hash-map-empty
+  s0 <- new empty
+  s1 <- new empty
+  s2 <- new empty
+  s3 <- new empty
+  s4 <- new empty
+  s5 <- new empty
+  s6 <- new empty
+  s7 <- new empty
   MkShard8 s0 s1 s2 s3 s4 s5 s6 s7
 
 -- | Create an empty 64-shard `ConcurrentHashMap`.
-cmap-new: forall k v. [MVar] ConcurrentHashMap k v
+cmap-new: forall k v. [MVar] HashMap k v
 cmap-new = do
   g0 <- new-shard8
   g1 <- new-shard8
@@ -69,8 +71,8 @@ pick8 (MkShard8 s0 s1 s2 s3 s4 s5 s6 s7) idx = case idx of
 
 pick64: forall a. Shard64 a -> Nat -> a
 pick64 (MkShard64 g0 g1 g2 g3 g4 g5 g6 g7) h =
-  let hi = case checked-div (nat-rem h 64) 8 of Some q -> q; None -> 0 in
-  let lo = nat-rem h 8 in
+  let hi = case checked-div (rem h 64) 8 of Some q -> q; None -> 0 in
+  let lo = rem h 8 in
   let group = case hi of
         0 -> g0
         1 -> g1
@@ -82,67 +84,67 @@ pick64 (MkShard64 g0 g1 g2 g3 g4 g5 g6 g7) h =
         _ -> g7 in
   pick8 group lo
 
-shard-for: forall k v. (h: Hash k) => ConcurrentHashMap k v -> k -> MVar (HashMap k v)
+shard-for: forall k v. (h: Hash k) => HashMap k v -> k -> MVar (hash-map/HashMap k v)
 shard-for (MkConcurrentHashMap shards) key =
   pick64 shards (hash key)
 
 -- | Look up `key` via a non-destructive shard read.
-cmap-get: forall k v. (h: Hash k, eq: Eq k) => ConcurrentHashMap k v -> k -> [MVar] Option v
+cmap-get: forall k v. (h: Hash k, eq: Eq k) => HashMap k v -> k -> [MVar] Option v
 cmap-get m key =
-  hash-map-lookup key (mvar-read (shard-for m key))
+  hash-map/lookup key (read (shard-for m key))
 
 -- | Return `True` iff `key` is currently present in the map.
-cmap-contains: forall k v. (h: Hash k, eq: Eq k) => ConcurrentHashMap k v -> k -> [MVar] Bool
+cmap-contains: forall k v. (h: Hash k, eq: Eq k) => HashMap k v -> k -> [MVar] Bool
 cmap-contains m key = case cmap-get m key of
   Some _ -> True
   None -> False
 
 -- | Atomically insert or overwrite `key -> value`, returning the previous value if any.
-cmap-insert: forall k v. (h: Hash k, eq: Eq k) => ConcurrentHashMap k v -> k -> v -> [MVar] Option v
+cmap-insert: forall k v. (h: Hash k, eq: Eq k) => HashMap k v -> k -> v -> [MVar] Option v
 cmap-insert m key value = do
   let cell = shard-for m key
-  cur <- mvar-take cell
-  let prev = hash-map-lookup key cur
-  mvar-put cell (hash-map-insert key value cur)
+  cur <- mvar/take cell
+  let prev = hash-map/lookup key cur
+  put cell (hash-map/insert key value cur)
   prev
 
 -- | Atomically remove `key`, returning the removed value if present.
-cmap-remove: forall k v. (h: Hash k, eq: Eq k) => ConcurrentHashMap k v -> k -> [MVar] Option v
+cmap-remove: forall k v. (h: Hash k, eq: Eq k) => HashMap k v -> k -> [MVar] Option v
 cmap-remove m key = do
   let cell = shard-for m key
-  cur <- mvar-take cell
-  let prev = hash-map-lookup key cur
+  cur <- mvar/take cell
+  let prev = hash-map/lookup key cur
   let next = case prev of
         None -> cur
-        Some _ -> hash-map-delete key cur
-  mvar-put cell next
+        Some _ -> hash-map/delete key cur
+  put cell next
   prev
 
 -- | Atomically update `key` by applying `f` to its current `Option v`, returning the new `Option v`.
-cmap-modify: forall k v. (h: Hash k, eq: Eq k) => ConcurrentHashMap k v -> k -> (Option v -> Option v) -> [MVar] Option v
+cmap-modify: forall k v. (h: Hash k, eq: Eq k) => HashMap k v -> k -> (Option v -> Option v) -> [MVar] Option v
 cmap-modify m key f = do
   let cell = shard-for m key
-  cur <- mvar-take cell
-  let next = f (hash-map-lookup key cur)
+  cur <- mvar/take cell
+  let next = f (hash-map/lookup key cur)
   let updated = case next of
-        None -> hash-map-delete key cur
-        Some v -> hash-map-insert key v cur
-  mvar-put cell updated
+        None -> hash-map/delete key cur
+        Some v -> hash-map/insert key v cur
+  put cell updated
   next
 
 -- | Look up `key`; if absent, compute `mk ()` outside the shard lock and
 -- atomically insert if still absent (if another task inserted first, keep
 -- and return the existing value).
-cmap-get-or-insert: forall k v. (h: Hash k, eq: Eq k, Nonempty v) => ConcurrentHashMap k v -> k -> ( [MVar] v) -> [MVar] v
+cmap-get-or-insert: forall k v. (h: Hash k, eq: Eq k, Nonempty v) => HashMap k v -> k -> ( [MVar] v) -> [MVar] v
 cmap-get-or-insert m key mk = case cmap-get m key of
   Some existing -> existing
   None -> do
     candidate <- mk
     let cell = shard-for m key
-    cur <- mvar-take cell
-    case hash-map-lookup key cur of
-      Some existing -> case mvar-put cell cur of _ -> existing
-      None -> case mvar-put cell (hash-map-insert key candidate cur) of
+    cur <- mvar/take cell
+    case hash-map/lookup key cur of
+      Some existing -> case put cell cur of _ -> existing
+      None -> case put cell (hash-map/insert key candidate cur) of
         _ -> candidate
 
 shards8-list: forall a. Shard8 a -> List a -> List a
@@ -153,13 +155,13 @@ all-shards: forall a. Shard64 a -> List a
 all-shards (MkShard64 g0 g1 g2 g3 g4 g5 g6 g7) =
   shards8-list g0 (shards8-list g1 (shards8-list g2 (shards8-list g3 (shards8-list g4 (shards8-list g5 (shards8-list g6 (shards8-list g7 Nil)))))))
 
-sum-cells: forall k v. List (MVar (HashMap k v)) -> Nat -> [MVar] Nat
+sum-cells: forall k v. List (MVar (hash-map/HashMap k v)) -> Nat -> [MVar] Nat
 sum-cells cells acc = case cells of
   Nil -> acc
-  Cons cell rest -> sum-cells rest (acc + hash-map-size (mvar-read cell))
+  Cons cell rest -> sum-cells rest (acc + hash-map/size (read cell))
 
 -- | Approximate total entry count across all shards (snapshot sum).
-cmap-size: forall k v. ConcurrentHashMap k v -> [MVar] Nat
+cmap-size: forall k v. HashMap k v -> [MVar] Nat
 cmap-size (MkConcurrentHashMap shards) =
   sum-cells (all-shards shards) 0
 
@@ -168,25 +170,25 @@ prepend-pairs xs acc = case xs of
   Nil -> acc
   Cons p rest -> prepend-pairs rest (Cons p acc)
 
-collect-cells: forall k v. List (MVar (HashMap k v)) -> List (k, v) -> [MVar] List (k, v)
+collect-cells: forall k v. List (MVar (hash-map/HashMap k v)) -> List (k, v) -> [MVar] List (k, v)
 collect-cells cells acc = case cells of
   Nil -> reverse acc
-  Cons cell rest -> collect-cells rest (prepend-pairs (hash-map-to-list (mvar-read cell)) acc)
+  Cons cell rest -> collect-cells rest (prepend-pairs (to-list (read cell)) acc)
 
 -- | Snapshot all `(key, value)` pairs across shards.
-cmap-to-list: forall k v. ConcurrentHashMap k v -> [MVar] List (k, v)
+cmap-to-list: forall k v. HashMap k v -> [MVar] List (k, v)
 cmap-to-list (MkConcurrentHashMap shards) =
   collect-cells (all-shards shards) Nil
 
-clear-cells: forall k v. List (MVar (HashMap k v)) -> [MVar] Unit
+clear-cells: forall k v. List (MVar (hash-map/HashMap k v)) -> [MVar] Unit
 clear-cells cells = case cells of
   Nil -> ()
   Cons cell rest -> do
-    _ <- mvar-take cell
-    mvar-put cell hash-map-empty
+    _ <- mvar/take cell
+    put cell empty
     clear-cells rest
 
 -- | Clear all shards.
-cmap-clear: forall k v. ConcurrentHashMap k v -> [MVar] Unit
+cmap-clear: forall k v. HashMap k v -> [MVar] Unit
 cmap-clear (MkConcurrentHashMap shards) =
   clear-cells (all-shards shards)

@@ -162,7 +162,7 @@ fn stdlib_and_crypto_verified_laws() {
     }
 
     // Negative mutation test: breaking the constant-time bitmask inversion guard
-    // (`right & mask` instead of `right & bit-not mask`) MUST fail `by bv_decide`.
+    // (`right & mask` instead of `right & bits/not mask`) MUST fail `by bv_decide`.
     refuses(common::cinch_corpus::source("proof_lean_verus", "stdlib_and_crypto_verified_laws_2"), "");
 }
 

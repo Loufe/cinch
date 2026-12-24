@@ -91,7 +91,7 @@ fn run(checks: Vec<String>) {
 fn word_bit_operations_match_reference_widths_and_rotations() {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/go-stdlib-vectors.json")).unwrap();
-    let mut checks = vec![format!("eq-u32 word-bits {}", usize::BITS)];
+    let mut checks = vec![format!("eq-u32 word/bits {}", usize::BITS)];
     for row in fixture["word_ops"]["scalars"].as_array().unwrap() {
         let w = row["width"].as_u64().unwrap();
         let value = input(&row["value"], w);
@@ -115,7 +115,7 @@ fn word_bit_operations_match_reference_widths_and_rotations() {
         }
         for rotate in row["rotates"].as_array().unwrap() {
             checks.push(format!(
-                "eq-u{w} (rotate-signed-u{w} {value} ({} :: I64)) {}",
+                "eq-u{w} (rotate-signed-u{w} {value} ({}: I64)) {}",
                 rotate["count"], rotate["value"]
             ));
         }
@@ -135,7 +135,7 @@ fn word_bit_operations_match_reference_widths_and_rotations() {
             ));
             for rotate in row["rotates"].as_array().unwrap() {
                 checks.push(format!(
-                    "eq-usize (rotate-signed-usize {native} ({} :: I64)) {}",
+                    "eq-usize (rotate-signed-usize {native} ({}: I64)) {}",
                     rotate["count"], rotate["value"]
                 ));
             }
@@ -208,9 +208,9 @@ fn word_division_matches_reference_and_names_invalid_inputs() {
             };
             let condition = if row["failed"].as_bool().unwrap() {
                 if row["divisor"].as_u64().unwrap() == 0 {
-                    "Err WordDivideByZero -> True; other -> False".into()
+                    "Err word/DivideByZero -> True; other -> False".into()
                 } else {
-                    "Err WordQuotientOverflow -> True; other -> False".into()
+                    "Err word/QuotientOverflow -> True; other -> False".into()
                 }
             } else {
                 format!(
@@ -223,7 +223,7 @@ fn word_division_matches_reference_and_names_invalid_inputs() {
                 checks.push(format!("(let h = {h} in let l = {l} in let d = {d} in case decide (d /= 0) of No witness -> False; Yes nonzero -> case decide (h < d) of No witness -> False; Yes fits -> case div-wide-proven-{ty} h l d of (q,r) -> eq-{ty} q {} && eq-{ty} r {})",row["quotient"],row["remainder"]));
             }
             let remainder = if row["divisor"].as_u64().unwrap() == 0 {
-                "Err WordDivideByZero -> True; other -> False".into()
+                "Err word/DivideByZero -> True; other -> False".into()
             } else {
                 format!(
                     "Ok value -> eq-{ty} value {}; Err error -> False",

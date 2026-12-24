@@ -52,13 +52,14 @@
 -- Module scheme (design/base-library.md): `Effect.*` is the effect
 -- system's vocabulary, and `Effect.Fs` is the capability walked here.
 
+import data/path as path
 import data/list
-import data/path
-import data/result
+import data/path (Path, from-string)
+import data/result hiding (map)
 import effect/fs
 
 export Step, Continue, Prune, Stop
-export find, find-files, find-dirs
+export find, files, dirs
 
 
 -- What the visitor decides about the entry it is shown.
@@ -72,7 +73,7 @@ data Step
 data Walk
   | Exhausted: List Path -> Walk
   | Stopped: List Path -> Walk
-  | Broken: FsError -> Walk
+  | Broken: Error -> Walk
 
 -- The visitor that never interferes: descend into everything.
 continue: Path -> Step
@@ -84,12 +85,12 @@ keep-all k = True
 
 keep-file: FileKind -> Bool
 keep-file k = case k of
-  FileIsFile -> True
+  IsFile -> True
   _ -> False
 
 keep-dir: FileKind -> Bool
 keep-dir k = case k of
-  FileIsDirectory -> True
+  IsDirectory -> True
   _ -> False
 
 -- The entry joins the accumulator when the filter keeps it (the
@@ -105,7 +106,7 @@ add-entry keep k p acc = case keep k of
 -- twice. The metadata call is also the existence check, which is why
 -- a missing root is an error before the visitor is asked.
 walk: (FileKind -> Bool) -> (Path -> Step) -> Path -> List Path -> [IO] Walk
-walk keep decide p acc = case fs-metadata p of
+walk keep decide p acc = case metadata p of
   Err e -> Broken e
   Ok m -> case file-meta-kind m of
     k -> visit keep decide p k (add-entry keep k p acc)
@@ -115,7 +116,7 @@ visit keep decide p k acc = case decide p of
   Stop -> Stopped acc
   Prune -> Exhausted acc
   Continue -> case k of
-    FileIsDirectory -> case fs-list p of
+    IsDirectory -> case list p of
       Err e -> Broken e
       Ok names -> walk-names keep decide p names acc
     _ -> Exhausted acc
@@ -127,7 +128,7 @@ visit keep decide p k acc = case decide p of
 walk-names: (FileKind -> Bool) -> (Path -> Step) -> Path -> List String -> List Path -> [IO] Walk
 walk-names keep decide dir names acc = case names of
   Nil -> Exhausted acc
-  Cons n rest -> case walk keep decide (path-join dir (path-from-string n)) acc of
+  Cons n rest -> case walk keep decide (path/join dir (from-string n)) acc of
     Exhausted acc2 -> walk-names keep decide dir rest acc2
     Stopped acc2 -> Stopped acc2
     Broken e -> Broken e
@@ -136,7 +137,7 @@ walk-names keep decide dir names acc = case names of
 -- nothing (the header's partial-results refusal). The accumulator
 -- grows head-first, so the result is one `reverse` here, never an
 -- append per entry.
-collect: (FileKind -> Bool) -> (Path -> Step) -> Path -> [IO] Result FsError (List Path)
+collect: (FileKind -> Bool) -> (Path -> Step) -> Path -> [IO] Result Error (List Path)
 collect keep decide root = case walk keep decide root Nil of
   Exhausted acc -> Ok (reverse acc)
   Stopped acc -> Ok (reverse acc)
@@ -145,15 +146,15 @@ collect keep decide root = case walk keep decide root Nil of
 -- The subtree beneath `root`, pre-order, reporting the paths the
 -- visitor's decisions leave in the walk (see the header for the
 -- order guarantee and the decisions).
-find: Path -> (Path -> Step) -> [IO] Result FsError (List Path)
+find: Path -> (Path -> Step) -> [IO] Result Error (List Path)
 find root decide = collect keep-all decide root
 
 -- Every file beneath `root` (the root itself only when it is one),
 -- pre-order, descending through every directory.
-find-files: Path -> [IO] Result FsError (List Path)
-find-files root = collect keep-file continue root
+files: Path -> [IO] Result Error (List Path)
+files root = collect keep-file continue root
 
 -- Every directory beneath `root` (the root included when it is one),
 -- pre-order.
-find-dirs: Path -> [IO] Result FsError (List Path)
-find-dirs root = collect keep-dir continue root
+dirs: Path -> [IO] Result Error (List Path)
+dirs root = collect keep-dir continue root

@@ -1,27 +1,34 @@
 
+import data/mutable/hash-table as hash-table
+import data/mutable/var as var
+import store/lsm/engine as engine
+import data/int as int
 import data/bool
 import data/bytes
 import data/machine
 import data/nat
-import data/option
-import data/string
-import data/mutable/hash-table
-import data/mutable/var
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/mutable/hash-table (HashTable)
+import data/mutable/var (read, write)
 import engine/sim
 import engine/sim/faults
 import engine/types
 import prim/atomic
 import store/lsm/compaction
-import store/lsm/engine
+import store/lsm/engine (
+  ok, status-found, status-not-found, StorageOps, sim-storage-ops, Engine, destroy, manifest, put-raw,
+  delete-raw, get-raw, range-scan-raw, flush, compact, recover, stage-unfsynced-put-raw,
+  stage-unfsynced-delete-raw)
 import text/show
 
 foreign import ccall "write" c-write: I32 -> I64 -> I64 -> [IO] I64
 
 write-str: String -> [IO] Unit
 write-str s = do
-  let b = string-to-bytes s
-  _ <- c-write 1 (bytes-data b) (nat-to-i64 (bytes-len b))
-  let _ = bytes-len b
+  let b = to-bytes s
+  _ <- c-write 1 (bytes-data b) (to-i64 (len b))
+  let _ = len b
   ()
 
 -- 16-key reference linear KV model stored in DMA scratch (0 allocs):
@@ -83,43 +90,43 @@ ref-live-count sc i acc =
     ref-live-count sc (wrapping-add-u32 i 1) next
 
 -- Crash all virtual SSTable disks in `sst-map` for ids `1..max-id`.
-crash-sst-disks: forall (r: Region). SimWorld r -> HashTable r Nat I32 -> U32 -> U32 -> [Mut r] Unit
+crash-sst-disks: forall (r: Region). World r -> HashTable r Nat I32 -> U32 -> U32 -> [Mut r] Unit
 crash-sst-disks w sst-map fid limit =
   if ge-u32 fid limit then ()
   else do
-    _ <- case hash-table-lookup sst-map (u32-to-nat fid) of
+    _ <- case hash-table/lookup sst-map (u32-to-nat fid) of
       Some raw -> do
-        _c <- sim-disk-crash-power-loss! w (fd-of raw)
+        _c <- disk-crash-power-loss! w (fd-of raw)
         ()
       None -> ()
     crash-sst-disks w sst-map (wrapping-add-u32 fid 1) limit
 
 -- Verify 100% point-lookup equality across all 16 keys against the reference linear model.
-verify-all-keys: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+verify-all-keys: forall (r: Region). StorageOps r -> Engine -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
 verify-all-keys ops eng sc k =
   if ge-u32 k 16 then 0
   else do
     let kbuf = sc
     let obuf = wrapping-add-i64 sc 128
     _wk <- write-chaos-key kbuf k
-    r <- lsm-get-raw ops eng kbuf 8 obuf 64
+    r <- get-raw ops eng kbuf 8 obuf 64
     if ref-is-live sc k then
-      if ne-u32 r.lg-status lsm-status-found then 30
+      if ne-u32 r.lg-status status-found then 30
         else if ne-u32 r.lg-val-len 8 then 31
         else if ne-u64 (raw-load-u64 obuf) (ref-val sc k) then 32
         else verify-all-keys ops eng sc (wrapping-add-u32 k 1)
       else
-        if ne-u32 r.lg-status lsm-status-not-found then 33
+        if ne-u32 r.lg-status status-not-found then 33
           else verify-all-keys ops eng sc (wrapping-add-u32 k 1)
 
 -- Verify full range scan matches the reference linear model (exact live count + values + order).
-verify-range-scan: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> [IO, IO r, MVar, Mut r] U32
+verify-range-scan: forall (r: Region). StorageOps r -> Engine -> I64 -> [IO, IO r, MVar, Mut r] U32
 verify-range-scan ops eng sc = do
-  bad <- var-new False
-  last-k <- var-new (-1: I32)
-  emitted <- lsm-range-scan-raw ops eng 0 0 0 0 (\ka kl va vl _sq ->
+  bad <- var/new False
+  last-k <- var/new (-1: I32)
+  emitted <- range-scan-raw ops eng 0 0 0 0 (\ka kl va vl _sq ->
     if ne-u32 kl 8 || ne-u32 vl 8 then do
-      _ <- var-write bad True
+      _ <- write bad True
       False
     else do
       b6 <- raw-load-u8 (wrapping-add-i64 ka 6)
@@ -128,20 +135,20 @@ verify-range-scan ops eng sc = do
       let d0 = u8-to-u32 (wrapping-sub-u8 b7 48)
       let k = wrapping-add-u32 (wrapping-mul-u32 d1 10) d0
       let ki = wrapping-u32-to-i32 k
-      lk <- var-read last-k
+      lk <- read last-k
       case ge-u32 k 16 || le-i32 ki lk of
         True -> do
-          _ <- var-write bad True
+          _ <- write bad True
           False
         False ->
           case not (ref-is-live sc k) || ne-u64 (raw-load-u64 va) (ref-val sc k) of
             True -> do
-              _ <- var-write bad True
+              _ <- write bad True
               False
             False -> do
-              _ <- var-write last-k ki
+              _ <- write last-k ki
               True)
-  if var-read bad then 35
+  if read bad then 35
     else if ne-u32 emitted (ref-live-count sc 0 0) then 36
     else 0
 
@@ -153,13 +160,13 @@ verify-range-scan ops eng sc = do
 --   9     : clean power-loss crash (drop MemTable/cache) + lsm-recover
 --   10..11: torn uncommitted WAL tail + power-loss crash (100% torn sector) + lsm-recover
 chaos-step-loop: forall (r: Region).
-     SimWorld r
+     World r
   -> HashTable r Nat I32
-  -> LsmStorageOps r
+  -> StorageOps r
   -> Fd
   -> Fd
-  -> LsmConfig
-  -> LsmEngine
+  -> engine/Config
+  -> Engine
   -> I64
   -> U32
   -> U32
@@ -170,10 +177,10 @@ chaos-step-loop w sst-map ops wal-fd man-fd cfg eng sc step limit seed-val =
     rc1 <- verify-all-keys ops eng sc 0
     rc2 <- if eq-u32 rc1 0 then verify-range-scan ops eng sc
       else rc1
-    _d <- lsm-engine-destroy eng
+    _d <- destroy eng
     rc2
   else do
-    r0 <- sim-world-next-u64 w
+    r0 <- world-next-u64 w
     let op = wrapping-u64-to-u32 (rem-u64 r0 12)
     let k = wrapping-u64-to-u32 (bit-and-u64 (wrapping-shr-u64 r0 8) 15)
     let val = bit-xor-u64 (wrapping-mul-u64 (wrapping-add-u64 seed-val (u32-to-u64 step)) 0x9E3779B97F4A7C15) (u32-to-u64 k)
@@ -182,36 +189,36 @@ chaos-step-loop w sst-map ops wal-fd man-fd cfg eng sc step limit seed-val =
     _wk <- write-chaos-key kbuf k
     _wv <- raw-store-u64 vbuf val
     if lt-u32 op 5 then do
-        rc <- lsm-put-raw ops eng kbuf 8 vbuf 8
-        case ne-u32 rc lsm-ok of
+        rc <- put-raw ops eng kbuf 8 vbuf 8
+        case ne-u32 rc ok of
           True -> do
-            _d <- lsm-engine-destroy eng
+            _d <- destroy eng
             10
           False -> do
             _rm <- ref-set sc k val
             chaos-step-loop w sst-map ops wal-fd man-fd cfg eng sc (wrapping-add-u32 step 1) limit seed-val
       else if lt-u32 op 7 then do
-        rc <- lsm-delete-raw ops eng kbuf 8
-        case ne-u32 rc lsm-ok of
+        rc <- delete-raw ops eng kbuf 8
+        case ne-u32 rc ok of
           True -> do
-            _d <- lsm-engine-destroy eng
+            _d <- destroy eng
             11
           False -> do
             _rm <- ref-del sc k
             chaos-step-loop w sst-map ops wal-fd man-fd cfg eng sc (wrapping-add-u32 step 1) limit seed-val
       else if eq-u32 op 7 then do
-        rc <- lsm-flush ops eng
-        case ne-u32 rc lsm-ok of
+        rc <- flush ops eng
+        case ne-u32 rc ok of
           True -> do
-            _d <- lsm-engine-destroy eng
+            _d <- destroy eng
             12
           False ->
             chaos-step-loop w sst-map ops wal-fd man-fd cfg eng sc (wrapping-add-u32 step 1) limit seed-val
       else if eq-u32 op 8 then do
-        res <- lsm-compact ops eng
+        res <- compact ops eng
         case ne-u32 res.cres-status compact-ok && ne-u32 res.cres-status compact-err-empty of
           True -> do
-            _d <- lsm-engine-destroy eng
+            _d <- destroy eng
             13
           False ->
             chaos-step-loop w sst-map ops wal-fd man-fd cfg eng sc (wrapping-add-u32 step 1) limit seed-val
@@ -220,38 +227,38 @@ chaos-step-loop w sst-map ops wal-fd man-fd cfg eng sc step limit seed-val =
         _tear <- if eq-u32 op 10 then do
             _wv2 <- raw-store-u64 (wrapping-add-i64 sc 1024) 0xDEADBEEFCAFEBABE
             _wv3 <- raw-store-u64 (wrapping-add-i64 sc 3200) 0xFEEDFACE12345678
-            _st <- lsm-stage-unfsynced-put-raw ops eng kbuf 8 (wrapping-add-i64 sc 1024) 2500
-            _sf <- sim-world-set-faults w (SimFaultConfig 0 0 0 0 0 0 0 0 0 1000000 0 0)
+            _st <- stage-unfsynced-put-raw ops eng kbuf 8 (wrapping-add-i64 sc 1024) 2500
+            _sf <- world-set-faults w (FaultConfig 0 0 0 0 0 0 0 0 0 1000000 0 0)
             ()
           else if eq-u32 op 11 then do
-            _sf <- sim-world-set-faults w (SimFaultConfig 0 0 0 0 0 0 0 0 0 0 1000000 0)
-            _st <- lsm-stage-unfsynced-delete-raw ops eng kbuf 8
-            _fs <- sim-disk-fsync w wal-fd
-            _sf2 <- sim-world-set-faults w faults-clean
+            _sf <- world-set-faults w (FaultConfig 0 0 0 0 0 0 0 0 0 0 1000000 0)
+            _st <- stage-unfsynced-delete-raw ops eng kbuf 8
+            _fs <- disk-fsync w wal-fd
+            _sf2 <- world-set-faults w clean
             ()
           else
-            sim-world-set-faults w faults-clean
-        vm <- lsm-manifest eng
+            world-set-faults w clean
+        vm <- manifest eng
         max-fid <- version-manifest-next-file-id vm
-        _cw <- sim-disk-crash-power-loss! w wal-fd
-        _cm <- sim-disk-crash-power-loss! w man-fd
+        _cw <- disk-crash-power-loss! w wal-fd
+        _cm <- disk-crash-power-loss! w man-fd
         _cs <- crash-sst-disks w sst-map 1 max-fid
-        _clr-f <- sim-world-set-faults w faults-clean
-        _d <- lsm-engine-destroy eng
+        _clr-f <- world-set-faults w clean
+        _d <- destroy eng
         -- Reopen a brand-new LsmEngine (empty volatile MemTables & S3-FIFO cache) and recover!
-        case lsm-engine-new wal-fd man-fd cfg of
+        case engine/new wal-fd man-fd cfg of
           None -> 14
           Some eng2 -> do
-            rep <- lsm-recover ops eng2
-            case ne-u32 rep.lrr-status lsm-ok of
+            rep <- recover ops eng2
+            case ne-u32 rep.status ok of
               True -> do
-                _d2 <- lsm-engine-destroy eng2
+                _d2 <- destroy eng2
                 15
               False -> do
                 vrc <- verify-all-keys ops eng2 sc 0
                 case ne-u32 vrc 0 of
                   True -> do
-                    _d2 <- lsm-engine-destroy eng2
+                    _d2 <- destroy eng2
                     vrc
                   False ->
                     chaos-step-loop w sst-map ops wal-fd man-fd cfg eng2 sc (wrapping-add-u32 step 1) limit seed-val
@@ -260,19 +267,19 @@ run-one-seed: forall (r: Region). I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
 run-one-seed sc seed-idx = do
   let seed-val = wrapping-add-u64 (u32-to-u64 seed-idx) 0x6C736D5F6368616F
   _cl <- clear-ref-model sc 0
-  w <- sim-world-new seed-val faults-clean
-  wal-fd <- sim-disk-open w 4096 1024
-  man-fd <- sim-disk-open w 4096 8
-  sst-map <- hash-table-new
-  ops <- lsm-sim-storage-ops w 4096 256 sst-map
-  let cfg = LsmConfig 16384 6144 16 2 2 16 131072 8192 1
-  case lsm-engine-new wal-fd man-fd cfg of
+  w <- world-new seed-val clean
+  wal-fd <- disk-open w 4096 1024
+  man-fd <- disk-open w 4096 8
+  sst-map <- hash-table/new
+  ops <- sim-storage-ops w 4096 256 sst-map
+  let cfg = engine/Config 16384 6144 16 2 2 16 131072 8192 1
+  case engine/new wal-fd man-fd cfg of
     None -> 20
     Some eng -> do
-      e-init <- lsm-engine-init ops eng
+      e-init <- engine/init ops eng
       case io-error-is-ok e-init of
         False -> do
-          _d <- lsm-engine-destroy eng
+          _d <- destroy eng
           21
         True ->
           chaos-step-loop w sst-map ops wal-fd man-fd cfg eng sc 0 18 seed-val
@@ -302,4 +309,4 @@ main = do
       _f <- engine-dma-free sc-u64 8192
       _p <- if eq-u32 rc 0 then write-str "CHAOS_SEEDS_PASSED=5000\n"
         else ()
-      int-from-i64 (u32-to-i64 rc)
+      int/from-i64 (u32-to-i64 rc)

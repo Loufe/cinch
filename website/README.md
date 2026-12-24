@@ -1,6 +1,6 @@
 # Cinch documentation site (`website/`)
 
-Astro + Starlight documentation site for Cinch, published at [cinch.systems](https://cinch.systems). `/documentation/` is the reader entry point: `learn/` is the 22-chapter language tutorial, `reference/` is the 29-chapter compiler user's guide, and `library/` is generated from checked `.cinchif` interfaces and published under `/packages/stdlib/` with Hoogle-style API search. Design notes and normative specifications (`design/`, `specifications/`, `examples/`) remain in the repository and are not published as website routes.
+Astro + Starlight documentation site for Cinch, published at [cinch.systems](https://cinch.systems). `/documentation/` is the reader entry point: `learn/` is the 22-chapter language tutorial, `reference/` is the 29-chapter compiler user's guide, and `library/` is generated from checked compiler interfaces and published under `/packages/stdlib/` with Hoogle-style API search. Design notes and normative specifications (`design/`, `specifications/`, `examples/`) remain in the repository and are not published as website routes.
 
 ## Commands
 
@@ -36,18 +36,20 @@ Before making visual changes, read [`AGENTS.md`](AGENTS.md), [`design/design-han
 
 - extracts the first `# Heading` as the Starlight page title and demotes remaining headings by one level;
 - lifts `Source:`, `Exported:`, and `Added:` headers into metadata chrome;
-- rewrites sibling `.md` links to site routes and `library/*.md` links to `/packages/stdlib/<Module>/`;
+- rewrites sibling `.md` links to site routes and `library/**/*.md` links to `/packages/stdlib/<module path>/`;
 - aliases `ebnf` code fences to plain text while leaving fenced code untouched;
 - includes Astro config, syntax themes, and the Cinch TextMate grammar in the render cache digest.
 
 Regenerate standard library reference pages after changing `packages/stdlib/` exports:
 
 ```sh
-node scripts/generate-library-reference.mjs --compiler /absolute/path/to/cinch
+node scripts/generate-library-reference.mjs --compiler /absolute/path/to/seed/target/release/cinch
 node scripts/generate-library-reference.mjs --check
 ```
 
-Website tooling uses Node's standard library, not Python. Generating fresh interfaces uses `tooling/bootstrap.sh inspect-package` to unpack the compiler's `.cpk` output, so Cargo is required unless `CINCH_BOOTSTRAP_BIN` selects a prebuilt bootstrap helper. Pass `--interfaces /path/to/checked-interfaces` to reuse an interface directory from the same source snapshot, or `--save-interfaces /path/to/interfaces` to retain a fresh extraction. `--validate-docs` checks source documentation comments without regenerating pages.
+Website tooling uses Node's standard library, not Python. `--compiler` is the Rust compiler. The generator checks one program that imports every module in `packages/stdlib/package.toml`, which takes a few minutes and about 4 GB of memory. `tooling/bootstrap.sh inspect-package` then unpacks the checked `.cpk`, so Cargo is required unless `CINCH_BOOTSTRAP_BIN` selects a prebuilt bootstrap helper. `scripts/library-docs.mjs` reads documentation comments and source lines. `--save-interfaces DIR` keeps the unpacked interfaces and `--interfaces DIR` reuses them; interfaces from other sources are rejected. `--validate-docs` reports misplaced documentation comments without a compiler.
+
+Pages are named by module path: `data/list` is `library/data/list.md` and `/packages/stdlib/data/list/`. `src/data/stdlib-redirects.json` lists the dotted names published earlier (`Data.List`); their pages and source views forward to the current module.
 
 ## Live Life demo
 

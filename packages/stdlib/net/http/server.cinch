@@ -33,46 +33,89 @@
 --       - `http-server-sim-tick` runs the identical protocol/routing engine
 --         deterministically inside `Engine.Sim`.
 
-import crypto/tls
+import crypto/tls as tls
+import net/http/v3/conn as v3-conn
+import net/tls/fast as fast
+import engine/reactor/darwin as darwin
+import net/quic/endpoint as endpoint
+import net/http/web-socket/hub as hub
+import net/http/v2/conn as v2-conn
+import net/http/v1/conn as v1-conn
+import net/http/web-socket/frame as web-socket-frame
+import net/quic/conn as quic-conn
+import data/bytes as bytes
+import data/list as list
+import crypto/tls (Tls12, Tls13)
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
-import engine/mem/dma-pool
-import engine/reactor/darwin
-import engine/security/dos
-import engine/sim
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import engine/mem/dma-pool as dma-pool
+import engine/reactor/darwin (
+  Reactor, ipv4-loopback, arm-read, disarm, poll, sockaddr-write-dma, sockaddr-read-port-dma,
+  sockaddr-read-ip-dma, tcp-listen-reuseport, tcp-accept-nonblock, udp-bind-reuseport, close-fd,
+  recv-dma, send-dma, udp-sendto-dma, udp-recvfrom-dma, clock-monotonic-ns, clock-wall-ns)
+import engine/security/dos (
+  code-reject429, code-close-after-resp, Verdict, allow, reject503, verdict-is-allow,
+  verdict-http-status, IpKey, ip-v4, Policy, policy-default, conn-dos-init-dma, conn-enter-idle,
+  Telemetry, Guard, guard-new, guard-destroy, guard-policy, guard-set-policy, dos-telemetry-snapshot,
+  on-accept, on-close, on-header-bytes, check-tick, on-body-bytes, on-write-progress, on-request-start,
+  on-quic-initial, should-require-quic-retry, on-ws-fragment, write-rejection-http1-dma)
+import engine/sim (World, world-wall-now, tcp-send, tcp-recv)
 import engine/timer
 import engine/types
-import net/http/grpc
-import net/http/hpack/codec
-import net/http/priority
-import net/http/qpack/codec
-import net/http/router
+import net/http/grpc (
+  code-ok, code-unimplemented, default-max-message-size, decode-ok, frame-decode-raw, ct-invalid,
+  validate-content-type-dma, validate-request-headers, send-response-headers, send-message,
+  send-trailers, send-trailers-only)
+import net/http/hpack/codec (header-read-at)
+import net/http/priority (Scheduler)
+import net/http/qpack/codec (pair-load)
+import net/http/router (
+  route-method-post, route-method-patch, route-method-options, route-method-connect,
+  route-method-trace, route-matched, route-method-not-allowed, ParamSpan, RouteMatch, Frozen,
+  match-dma, param-get)
 import net/http/static
-import net/http/types
-import net/http/v1/conn
-import net/http/v1/parser
-import net/http/v2/conn
-import net/http/v2/frame
-import net/http/v3/conn
-import net/http/v3/frame
-import net/http/web-socket/frame
-import net/http/web-socket/hub
-import net/quic/conn
-import net/quic/endpoint
-import net/quic/types
-import net/tls/fast
+import net/http/types (
+  method-code-get, method-code-head, method-code-post, method-code-put, method-code-delete,
+  method-code-connect, method-code-options, method-code-trace, method-code-patch, method-code-custom,
+  status-of, hdr-method, hdr-path, hdr-accept-encoding, hdr-content-type, hdr-if-none-match, hdr-range,
+  hdr-sec-websocket-key, hdr-upgrade, HeaderPair, header-pair-empty, req-flag-upgrade)
+import net/http/v1/conn (
+  state-reading-head, ev-need-more, ev-request-head, ev-closed, ev-flag-keep-alive, accept-upgrade,
+  on-response-sent, h1-store-dma, h1-load-dma, h1-slot-init, load-request-view-dma, h1-step-dma,
+  write-status-line-dma, write-date-header-dma, write-content-length-dma, write-connection-header-dma,
+  write-content-type-dma, write-crlf-dma, write-bytes-dma)
+import net/http/v1/parser (RequestView, request-view-has-header, request-view-has-flag, request-view-header-at)
+import net/http/v2/conn (last-data-off, write-initial-settings, feed, send-response)
+import net/http/v2/frame (preface-need-more, preface-ok, preface-match-dma)
+import net/http/v3/conn (
+  feed-request, queue-response, flush-priority-dma, init-quic-streams, poll-quic, send-response-quic)
+import net/http/v3/frame (format-alt-svc-raw)
+import net/http/web-socket/frame (
+  opcode-is-control, parse-ok, parse-need-more, handshake-validate-h1-key-dma,
+  handshake-write-upgrade-dma, rfc8441-is-protocol-websocket-dma, utf8-accept, ParserState,
+  parser-apply, parse-frame-dma)
+import net/http/web-socket/hub (
+  ctrl-send-close, Hub, new-standalone, disconnect, subscribe, publish, handle-control-dma)
+import net/quic/conn (is-established)
+import net/quic/endpoint (
+  ep-rx-new-conn, ep-rx-retry-sent, Endpoint, gso-burst-ok, set-require-retry, conn-at,
+  step-crypto-all, step)
+import net/quic/types as quic-types
+import net/tls/fast (
+  conn-tls-version, fast-conn-seal-in-place, fast-conn-open-in-place, fast-conn-seal-in-place-tls12,
+  fast-conn-open-in-place-tls12)
 import net/tls/ktls
 import prim/atomic
 
 -- Protocol mode enum & wire codes
-export ProtoMode, ProtoAuto, ProtoH1, ProtoH2, ProtoH3, ProtoWs, ProtoGrpc, ProtoStatic
+export ProtoMode, Auto, H1, H2, H3, Ws, Grpc, Static
 export proto-mode-auto, proto-mode-h1, proto-mode-h2, proto-mode-h3
 export proto-mode-ws, proto-mode-grpc, proto-mode-static
 export proto-mode-to-u8, proto-mode-from-u8, proto-mode-name, proto-mode-eq
@@ -80,9 +123,9 @@ export proto-mode-to-u8, proto-mode-from-u8, proto-mode-name, proto-mode-eq
 -- Protocol auto-detection codes & #[no-alloc] detectors
 export proto-detect-need-more, proto-detect-h1, proto-detect-h2c
 export proto-detect-tls, proto-detect-unknown
-export http-server-detect-tcp-proto, http-server-detect-alpn
-export http-server-detect-h2-stream-proto, http-server-is-h1-ws-upgrade
-export http-method-to-route-method
+export detect-tcp-proto, detect-alpn
+export detect-h2-stream-proto, is-h1-ws-upgrade
+export method-to-route-method
 
 -- Route action kinds & Tier-1 POD request/response descriptors
 export route-kind-none, route-kind-inline, route-kind-param-template
@@ -92,35 +135,35 @@ export t1w-flag-none, t1w-flag-static, t1w-flag-grpc, t1w-flag-ws
 export Tier1Request (..), Tier1Response (..), tier1-request-empty, tier1-response-make, tier1-response-empty
 
 -- Configuration, Server handle, and Stats POD
-export HttpServerConfig (..), http-server-config-default
-export http-server-config-with-port, http-server-config-with-proto
-export http-server-config-with-alt-svc, http-server-config-with-h3
-export http-server-config-with-tls, http-server-config-with-tls-versions, http-server-config-tls-versions, http-server-config-with-static-prefix
-export server-config-with-dos-policy, http-server-config-with-dos-policy
-export ServerStats (..), server-stats-zero
-export HttpServer (..), http-server-valid, http-server-port
-export http-server-tcp-fd, http-server-udp-fd, http-server-clock, http-server-router
-export http-server-ws-hub, http-server-quic-endpoint, http-server-stats
-export http-server-set-dos-policy, http-server-dos-guard, http-server-dos-telemetry
-export http-server-ktls-available, http-server-tls-seal-record, http-server-tls-open-record
-export http-server-tls-version-mask, http-server-allows-tls12
+export ServerConfig (..), config-default
+export config-with-port, config-with-proto
+export config-with-alt-svc, config-with-h3
+export config-with-tls, config-with-tls-versions, config-tls-versions, config-with-static-prefix
+export config-with-dos-policy, http-server-config-with-dos-policy
+export Stats (..), stats-zero
+export Server (..), valid, port
+export tcp-fd, udp-fd, clock, router
+export ws-hub, quic-endpoint, stats
+export set-dos-policy, dos-guard, dos-telemetry
+export ktls-available, tls-seal-record, tls-open-record
+export tls-version-mask, allows-tls12
 
 -- Lifecycle & route action registration
-export http-server-new, http-server-new-embedded, http-server-destroy
-export http-server-attach-static, http-server-set-static-prefix
-export http-server-bind-inline-route, http-server-bind-param-route
-export http-server-bind-static-route, http-server-bind-ws-route
-export http-server-bind-grpc-route, http-server-bind-compat-route
-export http-server-refresh-clock
+export new, new-embedded, destroy
+export attach-static, set-static-prefix
+export bind-inline-route, bind-param-route
+export bind-static-route, bind-ws-route
+export bind-grpc-route, bind-compat-route
+export refresh-clock
 
 -- Zero-alloc Tier-1 response writers & unified H1/H2/H3 dispatchers (#[no-alloc])
-export http-server-write-alt-svc-dma, http-server-serialize-h1-dma
-export http-server-execute-tier1-dma
-export http-server-dispatch-h1-dma, http-server-dispatch-h2-dma, http-server-dispatch-h3-dma
+export write-alt-svc-dma, serialize-h1-dma
+export execute-tier1-dma
+export dispatch-h1-dma, dispatch-h2-dma, dispatch-h3-dma
 
 -- Unified worker ticks: Live Darwin kqueue+UDP & Deterministic Engine.Sim
-export http-server-worker-tick, http-server-worker-tick-with-compat
-export http-server-sim-tick
+export worker-tick, worker-tick-with-compat
+export sim-tick
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] boolean, byte & DMA layout constants
@@ -209,16 +252,16 @@ shift-left-dma buf i consumed rem =
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then do
-    raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+  else if i < bytes/len src then do
+    raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
     copy-bytes-to-dma src (i + 1) dst n
   else ()
 
 copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i)))
+  else if i < bytes/len dst then do
+    set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (to-i64 i)))
     copy-dma-to-bytes src dst (i + 1) n
   else ()
 
@@ -243,45 +286,45 @@ proto-mode-static = 6
 
 -- | Protocol mode for the unified HTTP server (auto-niched single-word enum).
 data ProtoMode
-  | ProtoAuto: ProtoMode
-  | ProtoH1: ProtoMode
-  | ProtoH2: ProtoMode
-  | ProtoH3: ProtoMode
-  | ProtoWs: ProtoMode
-  | ProtoGrpc: ProtoMode
-  | ProtoStatic: ProtoMode
+  | Auto: ProtoMode
+  | H1: ProtoMode
+  | H2: ProtoMode
+  | H3: ProtoMode
+  | Ws: ProtoMode
+  | Grpc: ProtoMode
+  | Static: ProtoMode
 
 #[no-alloc]
 proto-mode-to-u8: ProtoMode -> U8
 proto-mode-to-u8 m = case m of
-  ProtoAuto -> 0
-  ProtoH1 -> 1
-  ProtoH2 -> 2
-  ProtoH3 -> 3
-  ProtoWs -> 4
-  ProtoGrpc -> 5
-  ProtoStatic -> 6
+  Auto -> 0
+  H1 -> 1
+  H2 -> 2
+  H3 -> 3
+  Ws -> 4
+  Grpc -> 5
+  Static -> 6
 
 proto-mode-from-u8: U8 -> ProtoMode
 proto-mode-from-u8 c =
-  if eq-u8 c 0 then ProtoAuto
-  else if eq-u8 c 1 then ProtoH1
-  else if eq-u8 c 2 then ProtoH2
-  else if eq-u8 c 3 then ProtoH3
-  else if eq-u8 c 4 then ProtoWs
-  else if eq-u8 c 5 then ProtoGrpc
-  else ProtoStatic
+  if eq-u8 c 0 then Auto
+  else if eq-u8 c 1 then H1
+  else if eq-u8 c 2 then H2
+  else if eq-u8 c 3 then H3
+  else if eq-u8 c 4 then Ws
+  else if eq-u8 c 5 then Grpc
+  else Static
 
 #[no-alloc]
 proto-mode-name: ProtoMode -> String
 proto-mode-name m = case m of
-  ProtoAuto -> "auto"
-  ProtoH1 -> "http/1.1"
-  ProtoH2 -> "h2"
-  ProtoH3 -> "h3"
-  ProtoWs -> "websocket"
-  ProtoGrpc -> "grpc"
-  ProtoStatic -> "static"
+  Auto -> "auto"
+  H1 -> "http/1.1"
+  H2 -> "h2"
+  H3 -> "h3"
+  Ws -> "websocket"
+  Grpc -> "grpc"
+  Static -> "static"
 
 #[inline(always)] #[no-alloc] proto-mode-eq: ProtoMode -> ProtoMode -> Bool
 proto-mode-eq a b = eq-u8 (proto-mode-to-u8 a) (proto-mode-to-u8 b)
@@ -299,8 +342,8 @@ proto-detect-unknown = 255
 
 -- | Map canonical `Net.Http.Types.method-code-*` onto `Net.Http.Router.route-method-*`.
 #[inline(always)] #[no-alloc]
-http-method-to-route-method: U8 -> U8
-http-method-to-route-method m =
+method-to-route-method: U8 -> U8
+method-to-route-method m =
   if le-u8 m 4 then m
   else if eq-u8 m method-code-connect then route-method-connect
   else if eq-u8 m method-code-options then route-method-options
@@ -315,8 +358,8 @@ http-method-to-route-method m =
 --   * HTTP/1.1 ASCII method prefix -> HTTP/1.1 (`proto-detect-h1`)
 -- Zero heap allocations (`#[no-alloc]`).
 #[no-alloc]
-http-server-detect-tcp-proto: I64 -> U32 -> [MVar] U8
-http-server-detect-tcp-proto addr len =
+detect-tcp-proto: I64 -> U32 -> [MVar] U8
+detect-tcp-proto addr len =
   if either (eq-i64 addr 0) (eq-u32 len 0) then proto-detect-need-more
   else do
     b0 <- raw-load-u8 addr
@@ -325,9 +368,9 @@ http-server-detect-tcp-proto addr len =
         else if eq-u8 (raw-load-u8 (wrapping-add-i64 addr 1)) 0x03 then proto-detect-tls
         else proto-detect-unknown
       else do
-        pm <- h2-preface-match-dma addr 0 len
-        if eq-u8 pm h2-preface-ok then proto-detect-h2c
-          else if eq-u8 pm h2-preface-need-more then proto-detect-need-more
+        pm <- preface-match-dma addr 0 len
+        if eq-u8 pm preface-ok then proto-detect-h2c
+          else if eq-u8 pm preface-need-more then proto-detect-need-more
           else if lt-u32 len 4 then proto-detect-need-more
           else if both (ge-u8 b0 65) (le-u8 b0 90) then proto-detect-h1
           else proto-detect-unknown
@@ -335,8 +378,8 @@ http-server-detect-tcp-proto addr len =
 -- | Map a negotiated TLS ALPN protocol byte slice in DMA (`"h2"`, `"http/1.1"`)
 -- to its `proto-mode-*` wire code (`#[no-alloc]`).
 #[no-alloc]
-http-server-detect-alpn: I64 -> U32 -> [MVar] U8
-http-server-detect-alpn addr len =
+detect-alpn: I64 -> U32 -> [MVar] U8
+detect-alpn addr len =
   if eq-i64 addr 0 then proto-mode-h1
   else if eq-u32 len 2 then
     if both (eq-u8 (raw-load-u8 addr) 104) (eq-u8 (raw-load-u8 (wrapping-add-i64 addr 1)) 50) then
@@ -413,19 +456,19 @@ detect-h2-hdrs-loop hdrs-addr text-addr i count is-grpc is-connect is-ws-proto =
     else if both (ne-u8 is-connect 0) (ne-u8 is-ws-proto 0) then proto-mode-ws
     else proto-mode-h2
   else do
-    h <- hpack-header-read-at hdrs-addr i
+    h <- header-read-at hdrs-addr i
     let
-      nptr = wrapping-add-i64 text-addr (u32-to-i64 h.hh-name-off)
-      vptr = wrapping-add-i64 text-addr (u32-to-i64 h.hh-val-off)
+      nptr = wrapping-add-i64 text-addr (u32-to-i64 h.name-off)
+      vptr = wrapping-add-i64 text-addr (u32-to-i64 h.val-off)
       nxt = wrapping-add-u32 i 1
-    if eq-u8 h.hh-known hdr-content-type then do
-        g <- if ne-u8 (grpc-validate-content-type-dma vptr h.hh-val-len) grpc-ct-invalid then (1: U8) else is-grpc
+    if eq-u8 h.known hdr-content-type then do
+        g <- if ne-u8 (validate-content-type-dma vptr h.val-len) ct-invalid then (1: U8) else is-grpc
         detect-h2-hdrs-loop hdrs-addr text-addr nxt count g is-connect is-ws-proto
-      else if eq-u8 h.hh-known hdr-method then do
-        c <- if eq-u8 (parse-method-bytes-dma vptr h.hh-val-len) method-code-connect then (1: U8) else is-connect
+      else if eq-u8 h.known hdr-method then do
+        c <- if eq-u8 (parse-method-bytes-dma vptr h.val-len) method-code-connect then (1: U8) else is-connect
         detect-h2-hdrs-loop hdrs-addr text-addr nxt count is-grpc c is-ws-proto
-      else if is-name-colon-protocol nptr h.hh-name-len then do
-        w <- if ws-rfc8441-is-protocol-websocket-dma text-addr h.hh-val-off h.hh-val-len then (1: U8) else is-ws-proto
+      else if is-name-colon-protocol nptr h.name-len then do
+        w <- if rfc8441-is-protocol-websocket-dma text-addr h.val-off h.val-len then (1: U8) else is-ws-proto
         detect-h2-hdrs-loop hdrs-addr text-addr nxt count is-grpc is-connect w
       else
         detect-h2-hdrs-loop hdrs-addr text-addr nxt count is-grpc is-connect is-ws-proto
@@ -437,8 +480,8 @@ detect-h2-hdrs-loop hdrs-addr text-addr i count is-grpc is-connect is-ws-proto =
 --   * Otherwise -> `proto-mode-h2`
 -- Zero heap allocations (`#[no-alloc]`).
 #[no-alloc]
-http-server-detect-h2-stream-proto: I64 -> I64 -> U32 -> [MVar] U8
-http-server-detect-h2-stream-proto hdrs-addr text-addr hdr-count =
+detect-h2-stream-proto: I64 -> I64 -> U32 -> [MVar] U8
+detect-h2-stream-proto hdrs-addr text-addr hdr-count =
   if either (eq-i64 hdrs-addr 0) (eq-i64 text-addr 0) then proto-mode-h2
   else detect-h2-hdrs-loop hdrs-addr text-addr 0 hdr-count 0 0 0
 
@@ -446,30 +489,30 @@ http-server-detect-h2-stream-proto hdrs-addr text-addr hdr-count =
 #[diverges]
 find-h1-header-loop: RequestView -> U16 -> U8 -> [MVar] HeaderPair
 find-h1-header-loop rv idx want-known =
-  if ge-u16 idx rv.rv-header-count then header-pair-empty ()
+  if ge-u16 idx rv.header-count then header-pair-empty ()
   else do
     hp <- request-view-header-at rv idx
-    if eq-u8 hp.hp-known want-known then hp
+    if eq-u8 hp.known want-known then hp
       else find-h1-header-loop rv (wrapping-add-u16 idx 1) want-known
 
 -- | Return `True` if the parsed HTTP/1.1 `RequestView` is a valid RFC 6455
 -- WebSocket upgrade (`Connection: Upgrade`, `Upgrade: websocket`, valid
 -- `Sec-WebSocket-Key`). Zero heap allocations (`#[no-alloc]`).
 #[no-alloc]
-http-server-is-h1-ws-upgrade: RequestView -> I64 -> [MVar] Bool
-http-server-is-h1-ws-upgrade rv rx-base =
+is-h1-ws-upgrade: RequestView -> I64 -> [MVar] Bool
+is-h1-ws-upgrade rv rx-base =
   if b-not (request-view-has-flag rv req-flag-upgrade) then b-false
   else if b-not (request-view-has-header rv hdr-sec-websocket-key) then b-false
   else do
     upg <- find-h1-header-loop rv 0 hdr-upgrade
-    if eq-u32 upg.hp-val-len 0 then b-false
+    if eq-u32 upg.val-len 0 then b-false
       else
-        let upg-addr = wrapping-add-i64 rx-base (u32-to-i64 upg.hp-val-off) in
-        if b-not (is-ascii-websocket upg-addr upg.hp-val-len) then b-false
+        let upg-addr = wrapping-add-i64 rx-base (u32-to-i64 upg.val-off) in
+        if b-not (is-ascii-websocket upg-addr upg.val-len) then b-false
         else do
           key <- find-h1-header-loop rv 0 hdr-sec-websocket-key
-          let key-addr = wrapping-add-i64 rx-base (u32-to-i64 key.hp-val-off)
-          ws-handshake-validate-h1-key-dma key-addr key.hp-val-len
+          let key-addr = wrapping-add-i64 rx-base (u32-to-i64 key.val-off)
+          handshake-validate-h1-key-dma key-addr key.val-len
 
 -- =========================================================================
 -- 2. Route Action Kinds, Tier-1 POD Descriptors, Config, Stats & Slab Layout
@@ -547,13 +590,13 @@ data Tier1Response = {
 #[inline(always)] #[no-alloc]
 tier1-response-make: U16 -> U8 -> I64 -> U32 -> Tier1Response
 tier1-response-make status ct-kind body-addr body-len =
-  Tier1Response status ct-kind t1w-flag-none body-len body-addr 0 0 grpc-code-ok 0 0
+  Tier1Response status ct-kind t1w-flag-none body-len body-addr 0 0 code-ok 0 0
 
 #[inline(always)] #[no-alloc] tier1-response-empty: Unit -> Tier1Response
-tier1-response-empty _ = Tier1Response 404 ct-kind-plain t1w-flag-none 0 0 0 0 grpc-code-ok 0 0
+tier1-response-empty _ = Tier1Response 404 ct-kind-plain t1w-flag-none 0 0 0 0 code-ok 0 0
 
 -- | Unified HTTP server configuration with embedded tunable `DosPolicy` and explicit `tls-versions` (default `[Tls13]` — TLS 1.2 OFF unless opted in).
-data HttpServerConfig = {
+data ServerConfig = {
   srv-cfg-port: U16,
   srv-cfg-proto-mode: U8,
   srv-cfg-enable-alt-svc: U8,
@@ -566,82 +609,82 @@ data HttpServerConfig = {
   srv-cfg-pad: U16,
   srv-cfg-alt-svc-max-age: U32,
   srv-cfg-static-prefix-len: U32,
-  srv-cfg-dos-policy: DosPolicy,
-  tls-versions: List TlsVersion,
+  srv-cfg-dos-policy: Policy,
+  tls-versions: list/List tls/Version,
 
 }
-http-server-config-default: Unit -> HttpServerConfig
-http-server-config-default _ =
-  HttpServerConfig 0 proto-mode-auto 1 1 1 0 16 16 64 0 86400 0 (dos-policy-default ()) [Tls13]
+config-default: Unit -> ServerConfig
+config-default _ =
+  ServerConfig 0 proto-mode-auto 1 1 1 0 16 16 64 0 86400 0 (policy-default ()) [Tls13]
 
-http-server-config-with-port: U16 -> HttpServerConfig -> HttpServerConfig
-http-server-config-with-port p c =
-  HttpServerConfig p c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
+config-with-port: U16 -> ServerConfig -> ServerConfig
+config-with-port p c =
+  ServerConfig p c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
     c.srv-cfg-enable-h3 c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
     c.srv-cfg-max-h2-streams 0 c.srv-cfg-alt-svc-max-age c.srv-cfg-static-prefix-len
     c.srv-cfg-dos-policy c.tls-versions
 
-http-server-config-with-proto: U8 -> HttpServerConfig -> HttpServerConfig
-http-server-config-with-proto m c =
-  HttpServerConfig c.srv-cfg-port m c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
+config-with-proto: U8 -> ServerConfig -> ServerConfig
+config-with-proto m c =
+  ServerConfig c.srv-cfg-port m c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
     c.srv-cfg-enable-h3 c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
     c.srv-cfg-max-h2-streams 0 c.srv-cfg-alt-svc-max-age c.srv-cfg-static-prefix-len
     c.srv-cfg-dos-policy c.tls-versions
 
-http-server-config-with-alt-svc: U8 -> U32 -> HttpServerConfig -> HttpServerConfig
-http-server-config-with-alt-svc en ma c =
-  HttpServerConfig c.srv-cfg-port c.srv-cfg-proto-mode en c.srv-cfg-enable-tls
+config-with-alt-svc: U8 -> U32 -> ServerConfig -> ServerConfig
+config-with-alt-svc en ma c =
+  ServerConfig c.srv-cfg-port c.srv-cfg-proto-mode en c.srv-cfg-enable-tls
     c.srv-cfg-enable-h3 c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
     c.srv-cfg-max-h2-streams 0 ma c.srv-cfg-static-prefix-len
     c.srv-cfg-dos-policy c.tls-versions
 
-http-server-config-with-h3: U8 -> HttpServerConfig -> HttpServerConfig
-http-server-config-with-h3 en c =
-  HttpServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
+config-with-h3: U8 -> ServerConfig -> ServerConfig
+config-with-h3 en c =
+  ServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
     en c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
     c.srv-cfg-max-h2-streams 0 c.srv-cfg-alt-svc-max-age c.srv-cfg-static-prefix-len
     c.srv-cfg-dos-policy c.tls-versions
 
-http-server-config-with-tls: U8 -> HttpServerConfig -> HttpServerConfig
-http-server-config-with-tls en c =
-  HttpServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc en
+config-with-tls: U8 -> ServerConfig -> ServerConfig
+config-with-tls en c =
+  ServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc en
     c.srv-cfg-enable-h3 c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
     c.srv-cfg-max-h2-streams 0 c.srv-cfg-alt-svc-max-age c.srv-cfg-static-prefix-len
     c.srv-cfg-dos-policy c.tls-versions
 
 -- | Explicitly configure supported TLS protocol versions on `HttpServerConfig` (default `[Tls13]`; opt into `Tls12` explicitly).
-http-server-config-with-tls-versions: List TlsVersion -> HttpServerConfig -> HttpServerConfig
-http-server-config-with-tls-versions vers c =
-  HttpServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
+config-with-tls-versions: list/List tls/Version -> ServerConfig -> ServerConfig
+config-with-tls-versions vers c =
+  ServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
     c.srv-cfg-enable-h3 c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
     c.srv-cfg-max-h2-streams 0 c.srv-cfg-alt-svc-max-age c.srv-cfg-static-prefix-len
     c.srv-cfg-dos-policy vers
 
 -- | Read the configured supported TLS protocol versions from `HttpServerConfig`.
-http-server-config-tls-versions: HttpServerConfig -> List TlsVersion
-http-server-config-tls-versions c = c.tls-versions
+config-tls-versions: ServerConfig -> list/List tls/Version
+config-tls-versions c = c.tls-versions
 
-http-server-config-with-static-prefix: U32 -> HttpServerConfig -> HttpServerConfig
-http-server-config-with-static-prefix plen c =
-  HttpServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
+config-with-static-prefix: U32 -> ServerConfig -> ServerConfig
+config-with-static-prefix plen c =
+  ServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
     c.srv-cfg-enable-h3 c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
     c.srv-cfg-max-h2-streams 0 c.srv-cfg-alt-svc-max-age plen
     c.srv-cfg-dos-policy c.tls-versions
 
 -- | Configure a custom `Engine.Security.Dos.DosPolicy` on `HttpServerConfig`.
-server-config-with-dos-policy: DosPolicy -> HttpServerConfig -> HttpServerConfig
-server-config-with-dos-policy pol c =
-  HttpServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
+config-with-dos-policy: Policy -> ServerConfig -> ServerConfig
+config-with-dos-policy pol c =
+  ServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
     c.srv-cfg-enable-h3 c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
     c.srv-cfg-max-h2-streams 0 c.srv-cfg-alt-svc-max-age c.srv-cfg-static-prefix-len
     pol c.tls-versions
 
-http-server-config-with-dos-policy: DosPolicy -> HttpServerConfig -> HttpServerConfig
-http-server-config-with-dos-policy pol c = server-config-with-dos-policy pol c
+http-server-config-with-dos-policy: Policy -> ServerConfig -> ServerConfig
+http-server-config-with-dos-policy pol c = config-with-dos-policy pol c
 
 -- | Unified server telemetry snapshot (96B POD).
 #[repr(C, value)]
-data ServerStats = {
+data Stats = {
   stats-ticks: U64,
   stats-tcp-accepted: U64,
   stats-h1-requests: U64,
@@ -656,26 +699,26 @@ data ServerStats = {
   stats-errors: U64,
 
 }
-#[inline(always)] #[no-alloc] server-stats-zero: Unit -> ServerStats
-server-stats-zero _ = ServerStats 0 0 0 0 0 0 0 0 0 0 0 0
+#[inline(always)] #[no-alloc] stats-zero: Unit -> Stats
+stats-zero _ = Stats 0 0 0 0 0 0 0 0 0 0 0 0
 
 -- | Unified single-port multi-protocol HTTP server handle.
 -- Owns a contiguous DMA control/connection slab, startup-frozen radix trie
 -- `RouterFrozen`, 1s `CoarseClockCache`, live `DarwinReactor`, per-core
 -- `WsHub`, per-core `QuicEndpoint`, and per-core `DosGuard`.
-data HttpServer = {
+data Server = {
   srv-slab: U64,
   srv-slab-bytes: U64,
-  srv-router: RouterFrozen,
+  srv-router: Frozen,
   srv-clock: CoarseClockCache,
-  srv-reactor: DarwinReactor,
-  srv-ws-hub: WsHub,
-  srv-quic-ep: QuicEndpoint,
-  srv-dos-guard: DosGuard,
-  srv-h3-a: H3Conn,
-  srv-h3-b: H3Conn,
-  srv-h3-c: H3Conn,
-  srv-h3-d: H3Conn,
+  srv-reactor: Reactor,
+  srv-ws-hub: Hub,
+  srv-quic-ep: Endpoint,
+  srv-dos-guard: Guard,
+  srv-h3-a: v3-conn/Conn,
+  srv-h3-b: v3-conn/Conn,
+  srv-h3-c: v3-conn/Conn,
+  srv-h3-d: v3-conn/Conn,
 
 }
 -- Server DMA slab layout (total = 327,680 bytes = 320 KiB, 4 KiB-aligned):
@@ -882,96 +925,96 @@ load-u16-raw addr = do
 -- 3. Accessors, TLS Helpers & Stats Snapshot (#[no-alloc])
 -- =========================================================================
 
-#[inline(always)] #[no-alloc] http-server-valid: HttpServer -> Bool
-http-server-valid srv = ne-u64 srv.srv-slab 0
+#[inline(always)] #[no-alloc] valid: Server -> Bool
+valid srv = ne-u64 srv.srv-slab 0
 
-#[inline(always)] #[no-alloc] http-server-port: HttpServer -> [MVar] U16
-http-server-port srv =
+#[inline(always)] #[no-alloc] port: Server -> [MVar] U16
+port srv =
   if eq-u64 srv.srv-slab 0 then 0 else load-u16-raw (addr-at srv.srv-slab s-off-port)
 
-#[inline(always)] #[no-alloc] http-server-tcp-fd: HttpServer -> [MVar] Fd
-http-server-tcp-fd srv =
+#[inline(always)] #[no-alloc] tcp-fd: Server -> [MVar] Fd
+tcp-fd srv =
   if eq-u64 srv.srv-slab 0 then fd-invalid ()
   else fd-of (wrapping-u32-to-i32 (raw-load-u32 (addr-at srv.srv-slab s-off-tcp-fd)))
 
-#[inline(always)] #[no-alloc] http-server-udp-fd: HttpServer -> [MVar] Fd
-http-server-udp-fd srv =
+#[inline(always)] #[no-alloc] udp-fd: Server -> [MVar] Fd
+udp-fd srv =
   if eq-u64 srv.srv-slab 0 then fd-invalid ()
   else fd-of (wrapping-u32-to-i32 (raw-load-u32 (addr-at srv.srv-slab s-off-udp-fd)))
 
-#[inline(always)] #[no-alloc] http-server-clock: HttpServer -> CoarseClockCache
-http-server-clock srv = srv.srv-clock
+#[inline(always)] #[no-alloc] clock: Server -> CoarseClockCache
+clock srv = srv.srv-clock
 
-#[inline(always)] #[no-alloc] http-server-router: HttpServer -> RouterFrozen
-http-server-router srv = srv.srv-router
+#[inline(always)] #[no-alloc] router: Server -> Frozen
+router srv = srv.srv-router
 
-#[inline(always)] #[no-alloc] http-server-ws-hub: HttpServer -> WsHub
-http-server-ws-hub srv = srv.srv-ws-hub
+#[inline(always)] #[no-alloc] ws-hub: Server -> Hub
+ws-hub srv = srv.srv-ws-hub
 
-#[inline(always)] #[no-alloc] http-server-quic-endpoint: HttpServer -> QuicEndpoint
-http-server-quic-endpoint srv = srv.srv-quic-ep
+#[inline(always)] #[no-alloc] quic-endpoint: Server -> Endpoint
+quic-endpoint srv = srv.srv-quic-ep
 
 -- | Return the server's per-core `Engine.Security.Dos.DosGuard` (`#[no-alloc]`).
-#[inline(always)] #[no-alloc] http-server-dos-guard: HttpServer -> DosGuard
-http-server-dos-guard srv = srv.srv-dos-guard
+#[inline(always)] #[no-alloc] dos-guard: Server -> Guard
+dos-guard srv = srv.srv-dos-guard
 
 -- | Live-update the server's active `DosPolicy` in O(1) (`#[no-alloc]`).
-#[inline(always)] #[no-alloc] http-server-set-dos-policy: HttpServer -> DosPolicy -> [MVar] Unit
-http-server-set-dos-policy srv pol = dos-guard-set-policy srv.srv-dos-guard pol
+#[inline(always)] #[no-alloc] set-dos-policy: Server -> Policy -> [MVar] Unit
+set-dos-policy srv pol = guard-set-policy srv.srv-dos-guard pol
 
 -- | Snapshot all per-core zero-alloc DoS drop counters (`#[no-alloc]`).
-#[inline(always)] #[no-alloc] http-server-dos-telemetry: HttpServer -> [MVar] DosTelemetry
-http-server-dos-telemetry srv = dos-telemetry-snapshot srv.srv-dos-guard
+#[inline(always)] #[no-alloc] dos-telemetry: Server -> [MVar] Telemetry
+dos-telemetry srv = dos-telemetry-snapshot srv.srv-dos-guard
 
 -- | True on Linux kernels with kTLS support; False on macOS (falls back to `Net.Tls.Fast`).
-http-server-ktls-available: Unit -> Bool
-http-server-ktls-available _ = ktls-supported
+ktls-available: Unit -> Bool
+ktls-available _ = supported
 
 -- | Zero-alloc record seal using the connection's negotiated TLS version.
 #[inline(always)] #[no-alloc]
-http-server-tls-seal-record: TlsFastConn -> I64 -> U32 -> U8 -> [MVar] U32
-http-server-tls-seal-record tls-conn rec-addr plaintext-len inner-type =
-  if eq-u8 (tls-fast-conn-tls-version tls-conn) 1 then
-    tls-fast-conn-seal-in-place-tls12 tls-conn rec-addr plaintext-len inner-type
-  else tls-fast-conn-seal-in-place tls-conn rec-addr plaintext-len inner-type
+tls-seal-record: fast/Conn -> I64 -> U32 -> U8 -> [MVar] U32
+tls-seal-record tls-conn rec-addr plaintext-len inner-type =
+  if eq-u8 (conn-tls-version tls-conn) 1 then
+    fast-conn-seal-in-place-tls12 tls-conn rec-addr plaintext-len inner-type
+  else fast-conn-seal-in-place tls-conn rec-addr plaintext-len inner-type
 
 -- | Zero-alloc record open using the connection's negotiated TLS version.
 #[inline(always)] #[no-alloc]
-http-server-tls-open-record: TlsFastConn -> I64 -> U32 -> [MVar] TlsFastRecord
-http-server-tls-open-record tls-conn rec-addr wire-len =
-  if eq-u8 (tls-fast-conn-tls-version tls-conn) 1 then
-    tls-fast-conn-open-in-place-tls12 tls-conn rec-addr wire-len
-  else tls-fast-conn-open-in-place tls-conn rec-addr wire-len
+tls-open-record: fast/Conn -> I64 -> U32 -> [MVar] fast/Record
+tls-open-record tls-conn rec-addr wire-len =
+  if eq-u8 (conn-tls-version tls-conn) 1 then
+    fast-conn-open-in-place-tls12 tls-conn rec-addr wire-len
+  else fast-conn-open-in-place tls-conn rec-addr wire-len
 
 -- | Encode a `List TlsVersion` into a compact bitmask (`bit 0 = TLS 1.3`, `bit 1 = TLS 1.2`).
-encode-tls-version-mask: List TlsVersion -> U8 -> U8
+encode-tls-version-mask: list/List tls/Version -> U8 -> U8
 encode-tls-version-mask vers acc = case vers of
-  Nil -> acc
-  Cons v rest -> case v of
+  list/Nil -> acc
+  list/Cons v rest -> case v of
     Tls13 -> encode-tls-version-mask rest (bit-or-u8 acc 1)
     Tls12 -> encode-tls-version-mask rest (bit-or-u8 acc 2)
 
 -- | Read the configured TLS version bitmask (`bit 0 = TLS 1.3`, `bit 1 = TLS 1.2`; default `1`).
 #[inline(always)] #[no-alloc]
-http-server-tls-version-mask: HttpServer -> [MVar] U8
-http-server-tls-version-mask srv =
+tls-version-mask: Server -> [MVar] U8
+tls-version-mask srv =
   if eq-u64 srv.srv-slab 0 then 0
   else raw-load-u8 (addr-at srv.srv-slab s-off-tls-ver-mask)
 
 -- | Return `True` iff the server explicitly opted into safe-subset TLS 1.2 (default `False`).
 #[inline(always)] #[no-alloc]
-http-server-allows-tls12: HttpServer -> [MVar] Bool
-http-server-allows-tls12 srv =
-  ne-u8 (bit-and-u8 (http-server-tls-version-mask srv) 2) 0
+allows-tls12: Server -> [MVar] Bool
+allows-tls12 srv =
+  ne-u8 (bit-and-u8 (tls-version-mask srv) 2) 0
 
 -- | Read a consistent snapshot of all unified server counters (`#[no-alloc]`).
 #[no-alloc]
-http-server-stats: HttpServer -> [MVar] ServerStats
-http-server-stats srv =
+stats: Server -> [MVar] Stats
+stats srv =
   let b = srv.srv-slab in
-  if eq-u64 b 0 then server-stats-zero ()
+  if eq-u64 b 0 then stats-zero ()
   else
-    ServerStats
+    Stats
       (raw-load-u64 (addr-at b s-off-stat-ticks))
       (raw-load-u64 (addr-at b s-off-stat-tcp-acc))
       (raw-load-u64 (addr-at b s-off-stat-h1))
@@ -987,8 +1030,8 @@ http-server-stats srv =
 
 -- | Refresh the server's 1-second cached RFC 9110 `Date:` header (`#[no-alloc]`).
 #[inline(always)] #[no-alloc]
-http-server-refresh-clock: HttpServer -> U64 -> [MVar] Bool
-http-server-refresh-clock srv unix-sec =
+refresh-clock: Server -> U64 -> [MVar] Bool
+refresh-clock srv unix-sec =
   coarse-date-refresh srv.srv-clock unix-sec
 
 -- =========================================================================
@@ -1010,24 +1053,24 @@ wrap-err-pair: IoError -> Result IoError (Fd, Fd, U16)
 wrap-err-pair e = id-res (Err e)
 
 #[inline(never)]
-wrap-ok-srv: HttpServer -> Result IoError HttpServer
+wrap-ok-srv: Server -> Result IoError Server
 wrap-ok-srv s = id-res (Ok s)
 
 #[inline(never)]
-wrap-err-srv: IoError -> Result IoError HttpServer
+wrap-err-srv: IoError -> Result IoError Server
 wrap-err-srv e = id-res (Err e)
 
 -- Bind both TCP and UDP SO_REUSEPORT sockets on the exact same port number!
 bind-tcp-udp-pair: U16 -> U8 -> U32 -> [IO, MVar] Result IoError (Fd, Fd, U16)
 bind-tcp-udp-pair req-port want-h3 tries =
-  case darwin-tcp-listen-reuseport req-port 128 of
+  case tcp-listen-reuseport req-port 128 of
     Err e -> wrap-err-pair e
     Ok (tfd, port) ->
       if eq-u8 want-h3 0 then wrap-ok-pair tfd (fd-invalid ()) port
-      else case darwin-udp-bind-reuseport port of
+      else case udp-bind-reuseport port of
         Ok (ufd, _) -> wrap-ok-pair tfd ufd port
         Err e -> do
-          darwin-close-fd tfd
+          close-fd tfd
           if eq-u16 req-port 0 && gt-u32 tries 1 then
               bind-tcp-udp-pair 0 want-h3 (wrapping-sub-u32 tries 1)
             else wrap-err-pair e
@@ -1053,36 +1096,36 @@ init-h3-slots-loop base i =
     raw-store-u64 (addr-at hb 0) 0
     init-h3-slots-loop base (wrapping-add-u32 i 1)
 
-init-server-common: HttpServerConfig -> RouterFrozen -> U8 -> Fd -> Fd -> U16 -> [IO, MVar] Result IoError HttpServer
+init-server-common: ServerConfig -> Frozen -> U8 -> Fd -> Fd -> U16 -> [IO, MVar] Result IoError Server
 init-server-common cfg router live-net tcp-fd udp-fd bound-port =
   case coarse-clock-new of
     None -> wrap-err-srv IoNoMem
     Some clk -> do
-      wall-ns <- darwin-clock-wall-ns
+      wall-ns <- clock-wall-ns
       coarse-date-refresh clk (div-u64 wall-ns 1000000000)
-      case darwin-reactor-new 256 of
+      case darwin/new 256 of
         Err e -> do
           _fc <- coarse-clock-destroy clk
           wrap-err-srv e
         Ok rx ->
-          case ws-hub-new-standalone (core-id cfg.srv-cfg-core-id) 64 16 128 of
+          case new-standalone (core-id cfg.srv-cfg-core-id) 64 16 128 of
             None -> do
-              _fr <- darwin-reactor-destroy rx
+              _fr <- darwin/destroy rx
               _fc <- coarse-clock-destroy clk
               wrap-err-srv IoNoMem
             Some hub -> do
-              qep <- quic-endpoint-new (core-id cfg.srv-cfg-core-id) s-max-h3-slots 1280 0x43494e4348483331 0x5245545259534543
-              if not (quic-endpoint-is-valid qep) then do
-                  _fh <- ws-hub-destroy hub
-                  _fr <- darwin-reactor-destroy rx
+              qep <- endpoint/new (core-id cfg.srv-cfg-core-id) s-max-h3-slots 1280 0x43494e4348483331 0x5245545259534543
+              if not (endpoint/is-valid qep) then do
+                  _fh <- hub/destroy hub
+                  _fr <- darwin/destroy rx
                   _fc <- coarse-clock-destroy clk
                   wrap-err-srv IoNoMem
                 else do
                   slab <- engine-dma-alloc srv-slab-total 4096
                   if eq-u64 slab 0 then do
-                      _fq <- quic-endpoint-destroy qep
-                      _fh <- ws-hub-destroy hub
-                      _fr <- darwin-reactor-destroy rx
+                      _fq <- endpoint/destroy qep
+                      _fh <- hub/destroy hub
+                      _fr <- darwin/destroy rx
                       _fc <- coarse-clock-destroy clk
                       wrap-err-srv IoNoMem
                     else do
@@ -1106,89 +1149,89 @@ init-server-common cfg router live-net tcp-fd udp-fd bound-port =
                       raw-store-u64 (addr-at slab s-off-static-base) 0
                       raw-store-u32 (addr-at slab s-off-static-prefix-len) 0
                       let alt-port = if ne-u16 bound-port 0 then bound-port else (443: U16)
-                      alen <- h3-format-alt-svc-raw (addr-at slab s-off-alt-svc-buf) 0 64 alt-port (u32-to-u64 ma)
+                      alen <- format-alt-svc-raw (addr-at slab s-off-alt-svc-buf) 0 64 alt-port (u32-to-u64 ma)
                       raw-store-u32 (addr-at slab s-off-alt-svc-len) alen
                       init-conns-loop slab 0
                       init-h3-slots-loop slab 0
-                      case h3-conn-new h3-role-server of
+                      case v3-conn/new v3-conn/role-server of
                         None -> do
                           _fs <- engine-dma-free slab srv-slab-total
-                          _fq <- quic-endpoint-destroy qep
-                          _fh <- ws-hub-destroy hub
-                          _fr <- darwin-reactor-destroy rx
+                          _fq <- endpoint/destroy qep
+                          _fh <- hub/destroy hub
+                          _fr <- darwin/destroy rx
                           _fc <- coarse-clock-destroy clk
                           wrap-err-srv IoNoMem
-                        Some h3-a -> case h3-conn-new h3-role-server of
+                        Some h3-a -> case v3-conn/new v3-conn/role-server of
                           None -> do
-                            _d0 <- h3-conn-destroy h3-a
+                            _d0 <- v3-conn/destroy h3-a
                             _fs <- engine-dma-free slab srv-slab-total
-                            _fq <- quic-endpoint-destroy qep
-                            _fh <- ws-hub-destroy hub
-                            _fr <- darwin-reactor-destroy rx
+                            _fq <- endpoint/destroy qep
+                            _fh <- hub/destroy hub
+                            _fr <- darwin/destroy rx
                             _fc <- coarse-clock-destroy clk
                             wrap-err-srv IoNoMem
-                          Some h3-b -> case h3-conn-new h3-role-server of
+                          Some h3-b -> case v3-conn/new v3-conn/role-server of
                             None -> do
-                              _d1 <- h3-conn-destroy h3-b
-                              _d0 <- h3-conn-destroy h3-a
+                              _d1 <- v3-conn/destroy h3-b
+                              _d0 <- v3-conn/destroy h3-a
                               _fs <- engine-dma-free slab srv-slab-total
-                              _fq <- quic-endpoint-destroy qep
-                              _fh <- ws-hub-destroy hub
-                              _fr <- darwin-reactor-destroy rx
+                              _fq <- endpoint/destroy qep
+                              _fh <- hub/destroy hub
+                              _fr <- darwin/destroy rx
                               _fc <- coarse-clock-destroy clk
                               wrap-err-srv IoNoMem
-                            Some h3-c -> case h3-conn-new h3-role-server of
+                            Some h3-c -> case v3-conn/new v3-conn/role-server of
                               None -> do
-                                _d2 <- h3-conn-destroy h3-c
-                                _d1 <- h3-conn-destroy h3-b
-                                _d0 <- h3-conn-destroy h3-a
+                                _d2 <- v3-conn/destroy h3-c
+                                _d1 <- v3-conn/destroy h3-b
+                                _d0 <- v3-conn/destroy h3-a
                                 _fs <- engine-dma-free slab srv-slab-total
-                                _fq <- quic-endpoint-destroy qep
-                                _fh <- ws-hub-destroy hub
-                                _fr <- darwin-reactor-destroy rx
+                                _fq <- endpoint/destroy qep
+                                _fh <- hub/destroy hub
+                                _fr <- darwin/destroy rx
                                 _fc <- coarse-clock-destroy clk
                                 wrap-err-srv IoNoMem
                               Some h3-d ->
-                                case dos-guard-new cfg.srv-cfg-dos-policy 1024 of
+                                case guard-new cfg.srv-cfg-dos-policy 1024 of
                                   None -> do
-                                    h3-conn-destroy h3-d
-                                    h3-conn-destroy h3-c
-                                    h3-conn-destroy h3-b
-                                    h3-conn-destroy h3-a
+                                    v3-conn/destroy h3-d
+                                    v3-conn/destroy h3-c
+                                    v3-conn/destroy h3-b
+                                    v3-conn/destroy h3-a
                                     engine-dma-free slab srv-slab-total
-                                    quic-endpoint-destroy qep
-                                    ws-hub-destroy hub
-                                    darwin-reactor-destroy rx
+                                    endpoint/destroy qep
+                                    hub/destroy hub
+                                    darwin/destroy rx
                                     coarse-clock-destroy clk
                                     wrap-err-srv IoNoMem
                                   Some dos-g -> do
-                                    if fd-is-valid tcp-fd then do { darwin-reactor-arm-read rx tcp-fd (IoToken 1); () } else ()
-                                    if fd-is-valid udp-fd then do { darwin-reactor-arm-read rx udp-fd (IoToken 2); () } else ()
-                                    wrap-ok-srv (HttpServer slab srv-slab-total router clk rx hub qep dos-g h3-a h3-b h3-c h3-d)
+                                    if fd-is-valid tcp-fd then do { arm-read rx tcp-fd (IoToken 1); () } else ()
+                                    if fd-is-valid udp-fd then do { arm-read rx udp-fd (IoToken 2); () } else ()
+                                    wrap-ok-srv (Server slab srv-slab-total router clk rx hub qep dos-g h3-a h3-b h3-c h3-d)
 
 -- | Create and bind a live single-port multi-protocol `HttpServer` (TCP + UDP
 -- `SO_REUSEPORT` on the same port number, armed on `DarwinReactor`).
-http-server-new: HttpServerConfig -> RouterFrozen -> [IO, MVar] Result IoError HttpServer
-http-server-new cfg router =
+new: ServerConfig -> Frozen -> [IO, MVar] Result IoError Server
+new cfg router =
   case bind-tcp-udp-pair cfg.srv-cfg-port cfg.srv-cfg-enable-h3 8 of
     Err e -> wrap-err-srv e
     Ok (tfd, ufd, bound-port) ->
       case init-server-common cfg router 1 tfd ufd bound-port of
         Ok srv -> wrap-ok-srv srv
         Err e -> do
-          darwin-close-fd tfd
-          if fd-is-valid ufd then darwin-close-fd ufd else IoOk
+          close-fd tfd
+          if fd-is-valid ufd then close-fd ufd else IoOk
           wrap-err-srv e
 
 -- | Create an embedded `HttpServer` without binding OS sockets (ideal for
 -- `Engine.Sim` deterministic simulation and pure Tier-1 dispatch benchmarks).
-http-server-new-embedded: HttpServerConfig -> RouterFrozen -> [IO, MVar] Result IoError HttpServer
-http-server-new-embedded cfg router =
+new-embedded: ServerConfig -> Frozen -> [IO, MVar] Result IoError Server
+new-embedded cfg router =
   let p = if eq-u16 cfg.srv-cfg-port 0 then (443: U16) else cfg.srv-cfg-port in
   init-server-common cfg router 0 (fd-invalid ()) (fd-invalid ()) p
 
 #[diverges]
-destroy-tcp-conns-loop: HttpServer -> U32 -> [IO, MVar] Unit
+destroy-tcp-conns-loop: Server -> U32 -> [IO, MVar] Unit
 destroy-tcp-conns-loop srv i =
   if ge-u32 i s-conn-cap then ()
   else do
@@ -1197,13 +1240,13 @@ destroy-tcp-conns-loop srv i =
     (
       if ne-u8 act 0 then do
         fd-raw <- wrapping-u32-to-i32 (raw-load-u32 (addr-at cb 0))
-        if ge-i32 fd-raw 0 then do { darwin-close-fd (fd-of fd-raw); () } else ()
+        if ge-i32 fd-raw 0 then do { close-fd (fd-of fd-raw); () } else ()
         h2-addr <- raw-load-u64 (addr-at cb 32)
         (
           if ne-u64 h2-addr 0 then do
             h2-bytes <- raw-load-u64 (addr-at cb 40)
             ps-base <- raw-load-u64 (addr-at cb 48)
-            h2-conn-destroy (H2Conn h2-addr h2-bytes (PriorityScheduler ps-base))
+            v2-conn/destroy (v2-conn/Conn h2-addr h2-bytes (Scheduler ps-base))
           else ())
         raw-store-u8 (addr-at cb 4) 0
         ()
@@ -1213,26 +1256,26 @@ destroy-tcp-conns-loop srv i =
 -- | Cleanly close all sockets, connections, HTTP/2 & HTTP/3 engines, QUIC
 -- endpoint, WebSocket hub, Darwin reactor, clock cache, and DMA slabs.
 -- Does not destroy caller-owned `RouterFrozen` or attached `StaticFileCache`.
-http-server-destroy: HttpServer -> [IO, MVar] Unit
-http-server-destroy srv =
+destroy: Server -> [IO, MVar] Unit
+destroy srv =
   let base = srv.srv-slab in
   if eq-u64 base 0 then ()
   else if ne-u8 (raw-load-u8 (addr-at base s-off-destroyed)) 0 then ()
   else do
     raw-store-u8 (addr-at base s-off-destroyed) 1
     destroy-tcp-conns-loop srv 0
-    h3-conn-destroy srv.srv-h3-a
-    h3-conn-destroy srv.srv-h3-b
-    h3-conn-destroy srv.srv-h3-c
-    h3-conn-destroy srv.srv-h3-d
-    tfd <- http-server-tcp-fd srv
-    ufd <- http-server-udp-fd srv
-    if fd-is-valid tfd then do { darwin-close-fd tfd; () } else ()
-    if fd-is-valid ufd then do { darwin-close-fd ufd; () } else ()
-    quic-endpoint-destroy srv.srv-quic-ep
-    dos-guard-destroy srv.srv-dos-guard
-    ws-hub-destroy srv.srv-ws-hub
-    darwin-reactor-destroy srv.srv-reactor
+    v3-conn/destroy srv.srv-h3-a
+    v3-conn/destroy srv.srv-h3-b
+    v3-conn/destroy srv.srv-h3-c
+    v3-conn/destroy srv.srv-h3-d
+    tfd <- tcp-fd srv
+    ufd <- udp-fd srv
+    if fd-is-valid tfd then do { close-fd tfd; () } else ()
+    if fd-is-valid ufd then do { close-fd ufd; () } else ()
+    endpoint/destroy srv.srv-quic-ep
+    guard-destroy srv.srv-dos-guard
+    hub/destroy srv.srv-ws-hub
+    darwin/destroy srv.srv-reactor
     coarse-clock-destroy srv.srv-clock
     engine-dma-free base srv.srv-slab-bytes
     ()
@@ -1242,35 +1285,35 @@ http-server-destroy srv =
 -- =========================================================================
 
 -- | Attach a `Net.Http.Static.StaticFileCache` and URL mount prefix (e.g. `"/static"`).
-http-server-attach-static: HttpServer -> StaticFileCache -> String -> [MVar] Unit
-http-server-attach-static srv cache prefix =
+attach-static: Server -> FileCache -> String -> [MVar] Unit
+attach-static srv cache prefix =
   let base = srv.srv-slab in
   if eq-u64 base 0 then ()
   else do
-    raw-store-u64 (addr-at base s-off-static-base) cache.sfc-base
-    http-server-set-static-prefix srv prefix
+    raw-store-u64 (addr-at base s-off-static-base) cache.base
+    set-static-prefix srv prefix
 
 -- | Configure the URL mount prefix stripped before `StaticFileCache` resolution.
-http-server-set-static-prefix: HttpServer -> String -> [MVar] Unit
-http-server-set-static-prefix srv prefix =
+set-static-prefix: Server -> String -> [MVar] Unit
+set-static-prefix srv prefix =
   let base = srv.srv-slab in
   if eq-u64 base 0 then ()
   else do
     let
-      b = string-to-bytes prefix
-      n = bytes-len b
+      b = to-bytes prefix
+      n = bytes/len b
       cap = if n > 63 then (63: Nat) else n
     copy-bytes-to-dma b 0 (addr-at base s-off-static-prefix-buf) cap
-    let cap32 = if cap <= 63 then wrapping-i64-to-u32 (nat-to-i64 cap) else 63
+    let cap32 = if cap <= 63 then wrapping-i64-to-u32 (to-i64 cap) else 63
     raw-store-u32 (addr-at base s-off-static-prefix-len) cap32
 
 -- Allocate bytes from the server's inline DMA payload pool (startup only).
 pool-copy-string: U64 -> String -> [MVar] (U32, U32)
 pool-copy-string base s = do
   let
-    b = string-to-bytes s
-    n = bytes-len b
-    n32 = wrapping-i64-to-u32 (bytes-len-i64 b)
+    b = to-bytes s
+    n = bytes/len b
+    n32 = wrapping-i64-to-u32 (len-i64 b)
   used <- raw-load-u32 (addr-at base s-off-pool-used)
   if gt-u32 n32 (saturating-sub-u32 s-pool-cap used) then (0, 0)
     else do
@@ -1293,8 +1336,8 @@ pool-copy-string base s = do
 
 -- | Bind `handler-id` (`1..63`) to a zero-copy inline Tier-1 response
 -- (`status`, `content-type`, `body`) served with 0 heap allocations across H1/H2/H3.
-http-server-bind-inline-route: HttpServer -> U32 -> U16 -> String -> String -> [MVar] Bool
-http-server-bind-inline-route srv handler-id status content-type body =
+bind-inline-route: Server -> U32 -> U16 -> String -> String -> [MVar] Bool
+bind-inline-route srv handler-id status content-type body =
   let base = srv.srv-slab in
   if eq-u64 base 0 || eq-u32 handler-id 0 || ge-u32 handler-id s-max-routes then False
   else do
@@ -1314,8 +1357,8 @@ http-server-bind-inline-route srv handler-id status content-type body =
 
 -- | Bind `handler-id` (`1..63`) to a zero-alloc `:param` template response
 -- rendering `prefix || param[0] || suffix` directly into DMA scratch.
-http-server-bind-param-route: HttpServer -> U32 -> U16 -> String -> String -> String -> [MVar] Bool
-http-server-bind-param-route srv handler-id status content-type prefix suffix =
+bind-param-route: Server -> U32 -> U16 -> String -> String -> String -> [MVar] Bool
+bind-param-route srv handler-id status content-type prefix suffix =
   let base = srv.srv-slab in
   if eq-u64 base 0 || eq-u32 handler-id 0 || ge-u32 handler-id s-max-routes then False
   else do
@@ -1335,8 +1378,8 @@ http-server-bind-param-route srv handler-id status content-type prefix suffix =
     True
 
 -- | Bind `handler-id` (`1..63`) to `Net.Http.Static` zero-copy file serving.
-http-server-bind-static-route: HttpServer -> U32 -> [MVar] Bool
-http-server-bind-static-route srv handler-id =
+bind-static-route: Server -> U32 -> [MVar] Bool
+bind-static-route srv handler-id =
   let base = srv.srv-slab in
   if eq-u64 base 0 || eq-u32 handler-id 0 || ge-u32 handler-id s-max-routes then False
   else do
@@ -1345,8 +1388,8 @@ http-server-bind-static-route srv handler-id =
     True
 
 -- | Bind `handler-id` (`1..63`) to `Net.Http.WebSocket` upgrade + `WsHub` topic.
-http-server-bind-ws-route: HttpServer -> U32 -> U32 -> [MVar] Bool
-http-server-bind-ws-route srv handler-id topic-id =
+bind-ws-route: Server -> U32 -> U32 -> [MVar] Bool
+bind-ws-route srv handler-id topic-id =
   let base = srv.srv-slab in
   if eq-u64 base 0 || eq-u32 handler-id 0 || ge-u32 handler-id s-max-routes then False
   else do
@@ -1356,8 +1399,8 @@ http-server-bind-ws-route srv handler-id topic-id =
     True
 
 -- | Bind `handler-id` (`1..63`) to `Net.Http.Grpc` unary/streaming dispatch.
-http-server-bind-grpc-route: HttpServer -> U32 -> [MVar] Bool
-http-server-bind-grpc-route srv handler-id =
+bind-grpc-route: Server -> U32 -> [MVar] Bool
+bind-grpc-route srv handler-id =
   let base = srv.srv-slab in
   if eq-u64 base 0 || eq-u32 handler-id 0 || ge-u32 handler-id s-max-routes then False
   else do
@@ -1366,8 +1409,8 @@ http-server-bind-grpc-route srv handler-id =
     True
 
 -- | Bind `handler-id` (`1..63`) to Tier-2 `Net.Http.Compat` callback dispatch.
-http-server-bind-compat-route: HttpServer -> U32 -> [MVar] Bool
-http-server-bind-compat-route srv handler-id =
+bind-compat-route: Server -> U32 -> [MVar] Bool
+bind-compat-route srv handler-id =
   let base = srv.srv-slab in
   if eq-u64 base 0 || eq-u32 handler-id 0 || ge-u32 handler-id s-max-routes then False
   else do
@@ -1381,8 +1424,8 @@ http-server-bind-compat-route srv handler-id =
 
 -- | Append `"Alt-Svc: h3=\":<port>\"; ma=<max-age>\r\n"` into DMA buffer (`#[no-alloc]`).
 #[no-alloc]
-http-server-write-alt-svc-dma: HttpServer -> I64 -> U32 -> U32 -> [MVar] U32
-http-server-write-alt-svc-dma srv tx-base pos cap =
+write-alt-svc-dma: Server -> I64 -> U32 -> U32 -> [MVar] U32
+write-alt-svc-dma srv tx-base pos cap =
   let b = srv.srv-slab in
   if eq-u64 b 0 then pos
   else if eq-u8 (raw-load-u8 (addr-at b s-off-alt-svc-en)) 0 then pos
@@ -1403,7 +1446,7 @@ http-server-write-alt-svc-dma srv tx-base pos cap =
 write-ct-by-kind: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> [MVar] U32
 write-ct-by-kind tx-base pos cap ct-kind ct-addr ct-len =
   if both (eq-u8 ct-kind ct-kind-custom) (both (ne-i64 ct-addr 0) (gt-u32 ct-len 0)) then
-    h1-write-content-type-dma tx-base pos cap ct-addr ct-len
+    write-content-type-dma tx-base pos cap ct-addr ct-len
   else if eq-u8 ct-kind ct-kind-plain then
     if gt-u32 26 (saturating-sub-u32 cap pos) then wrapping-add-u32 cap 1
     else do
@@ -1432,43 +1475,43 @@ write-ct-by-kind tx-base pos cap ct-kind ct-addr ct-len =
 -- `Content-Length:`, automatic `Alt-Svc: h3=":<port>"; ma=<age>`, `Connection:`,
 -- and body bytes directly into DMA `[tx-base + pos, tx-base + cap)`.
 #[no-alloc]
-http-server-serialize-h1-dma: HttpServer -> I64 -> U32 -> U32 -> Tier1Response -> Bool -> [MVar] U32
-http-server-serialize-h1-dma srv tx-base pos cap resp keep-alive = do
-  p1 <- h1-write-status-line-dma tx-base pos cap (status-of resp.t1w-status)
+serialize-h1-dma: Server -> I64 -> U32 -> U32 -> Tier1Response -> Bool -> [MVar] U32
+serialize-h1-dma srv tx-base pos cap resp keep-alive = do
+  p1 <- write-status-line-dma tx-base pos cap (status-of resp.t1w-status)
   if gt-u32 p1 cap then wrapping-add-u32 cap 1
     else do
-      p2 <- h1-write-date-header-dma tx-base p1 cap srv.srv-clock
+      p2 <- write-date-header-dma tx-base p1 cap srv.srv-clock
       if gt-u32 p2 cap then wrapping-add-u32 cap 1
         else do
           p3 <- write-ct-by-kind tx-base p2 cap resp.t1w-ct-kind resp.t1w-ct-addr resp.t1w-ct-len
           if gt-u32 p3 cap then wrapping-add-u32 cap 1
             else do
-              p4 <- h1-write-content-length-dma tx-base p3 cap (u32-to-u64 resp.t1w-body-len)
+              p4 <- write-content-length-dma tx-base p3 cap (u32-to-u64 resp.t1w-body-len)
               if gt-u32 p4 cap then wrapping-add-u32 cap 1
                 else do
-                  p5 <- http-server-write-alt-svc-dma srv tx-base p4 cap
+                  p5 <- write-alt-svc-dma srv tx-base p4 cap
                   if gt-u32 p5 cap then wrapping-add-u32 cap 1
                     else do
-                      p6 <- h1-write-connection-header-dma tx-base p5 cap keep-alive
+                      p6 <- write-connection-header-dma tx-base p5 cap keep-alive
                       if gt-u32 p6 cap then wrapping-add-u32 cap 1
                         else do
-                          p7 <- h1-write-crlf-dma tx-base p6 cap
+                          p7 <- write-crlf-dma tx-base p6 cap
                           if gt-u32 p7 cap then wrapping-add-u32 cap 1
                             else if eq-u32 resp.t1w-body-len 0 then p7
-                            else h1-write-bytes-dma tx-base p7 cap resp.t1w-body-addr resp.t1w-body-len
+                            else write-bytes-dma tx-base p7 cap resp.t1w-body-addr resp.t1w-body-len
 
 -- | Execute a registered Tier-1 route action (`route-kind-inline` or
 -- `route-kind-param-template`) directly in DMA memory with ZERO heap allocations.
 #[no-alloc]
-http-server-execute-tier1-dma: HttpServer -> RouteMatch -> I64 -> I64 -> I64 -> U32 -> [MVar] Tier1Response
-http-server-execute-tier1-dma srv rm path-addr params-addr scratch-addr scratch-cap =
+execute-tier1-dma: Server -> RouteMatch -> I64 -> I64 -> I64 -> U32 -> [MVar] Tier1Response
+execute-tier1-dma srv rm path-addr params-addr scratch-addr scratch-cap =
   let base = srv.srv-slab in
   if eq-u8 rm.match-kind route-method-not-allowed then
-    Tier1Response 405 ct-kind-plain t1w-flag-none 0 0 0 0 grpc-code-ok 0 0
+    Tier1Response 405 ct-kind-plain t1w-flag-none 0 0 0 0 code-ok 0 0
   else if ne-u8 rm.match-kind route-matched then
-    Tier1Response 404 ct-kind-plain t1w-flag-none 0 0 0 0 grpc-code-ok 0 0
+    Tier1Response 404 ct-kind-plain t1w-flag-none 0 0 0 0 code-ok 0 0
   else if either (eq-u32 rm.match-handler-id 0) (ge-u32 rm.match-handler-id s-max-routes) then
-    Tier1Response 404 ct-kind-plain t1w-flag-none 0 0 0 0 grpc-code-ok 0 0
+    Tier1Response 404 ct-kind-plain t1w-flag-none 0 0 0 0 code-ok 0 0
   else do
     rb <- route-slot-base base rm.match-handler-id
     kind <- raw-load-u8 (addr-at rb 0)
@@ -1480,7 +1523,7 @@ http-server-execute-tier1-dma srv rm path-addr params-addr scratch-addr scratch-
         b-off <- raw-load-u32 (addr-at rb 12)
         b-len <- raw-load-u32 (addr-at rb 16)
         let b-addr = addr-at base (wrapping-add-u64 s-off-pool (u32-to-u64 b-off))
-        Tier1Response status ct-kind-custom t1w-flag-none b-len b-addr ct-addr ct-len grpc-code-ok 0 0
+        Tier1Response status ct-kind-custom t1w-flag-none b-len b-addr ct-addr ct-len code-ok 0 0
       else if eq-u8 kind route-kind-param-template then do
         p-off <- raw-load-u32 (addr-at rb 12)
         p-len <- raw-load-u32 (addr-at rb 16)
@@ -1489,54 +1532,54 @@ http-server-execute-tier1-dma srv rm path-addr params-addr scratch-addr scratch-
         let
           p-addr = addr-at base (wrapping-add-u64 s-off-pool (u32-to-u64 p-off))
           s-addr = addr-at base (wrapping-add-u64 s-off-pool (u32-to-u64 s-off))
-        sp <- if gt-u8 rm.match-param-count 0 then router-param-get params-addr 0 else ParamSpan 0 0
+        sp <- if gt-u8 rm.match-param-count 0 then param-get params-addr 0 else ParamSpan 0 0
         let total = wrapping-add-u32 (wrapping-add-u32 p-len sp.param-len) s-len
         if gt-u32 total scratch-cap then
-            Tier1Response 500 ct-kind-plain t1w-flag-none 0 0 0 0 grpc-code-ok 0 0
+            Tier1Response 500 ct-kind-plain t1w-flag-none 0 0 0 0 code-ok 0 0
           else do
             if gt-u32 p-len 0 then dma-copy-raw scratch-addr p-addr p-len else ()
             if gt-u32 sp.param-len 0 then dma-copy-raw (wrapping-add-i64 scratch-addr (u32-to-i64 p-len)) (wrapping-add-i64 path-addr (u32-to-i64 sp.param-off)) sp.param-len else ()
             if gt-u32 s-len 0 then dma-copy-raw (wrapping-add-i64 scratch-addr (u32-to-i64 (wrapping-add-u32 p-len sp.param-len))) s-addr s-len else ()
-            Tier1Response status ct-kind-custom t1w-flag-none total scratch-addr ct-addr ct-len grpc-code-ok 0 0
+            Tier1Response status ct-kind-custom t1w-flag-none total scratch-addr ct-addr ct-len code-ok 0 0
       else if eq-u8 kind route-kind-static then
-        Tier1Response 200 ct-kind-plain t1w-flag-static 0 0 0 0 grpc-code-ok 0 0
+        Tier1Response 200 ct-kind-plain t1w-flag-static 0 0 0 0 code-ok 0 0
       else if eq-u8 kind route-kind-ws then
-        Tier1Response 101 ct-kind-plain t1w-flag-ws 0 0 0 0 grpc-code-ok 0 0
+        Tier1Response 101 ct-kind-plain t1w-flag-ws 0 0 0 0 code-ok 0 0
       else if eq-u8 kind route-kind-grpc then
-        Tier1Response 200 ct-kind-plain t1w-flag-grpc 0 0 0 0 grpc-code-ok 0 0
+        Tier1Response 200 ct-kind-plain t1w-flag-grpc 0 0 0 0 code-ok 0 0
       else
-        Tier1Response 404 ct-kind-plain t1w-flag-none 0 0 0 0 grpc-code-ok 0 0
+        Tier1Response 404 ct-kind-plain t1w-flag-none 0 0 0 0 code-ok 0 0
 
 -- | Zero-alloc Tier-1 HTTP/1.1 parse -> radix-trie route -> response write
 -- step (`#[no-alloc]`). Steps `conn-addr` against `[rx-base + rx-off, rx-base + rx-end)`
 -- and appends the complete HTTP/1.1 response (with `Date:` + `Alt-Svc:`) into
 -- `[tx-base + tx-pos, tx-base + tx-cap)`. Returns updated `tx-pos`.
 #[no-alloc]
-http-server-dispatch-h1-dma: HttpServer -> I64 -> I64 -> U32 -> U32 -> I64 -> I64 -> I64 -> U32 -> U32 -> [MVar] U32
-http-server-dispatch-h1-dma srv conn-addr rx-base rx-off rx-end hdrs-out req-out tx-base tx-pos tx-cap = do
-  ev <- h1-conn-step-dma conn-addr rx-base rx-off rx-end 0 hdrs-out req-out
-  if ne-u8 ev.ev-kind h1-ev-request-head then tx-pos
+dispatch-h1-dma: Server -> I64 -> I64 -> U32 -> U32 -> I64 -> I64 -> I64 -> U32 -> U32 -> [MVar] U32
+dispatch-h1-dma srv conn-addr rx-base rx-off rx-end hdrs-out req-out tx-base tx-pos tx-cap = do
+  ev <- h1-step-dma conn-addr rx-base rx-off rx-end 0 hdrs-out req-out
+  if ne-u8 ev.ev-kind ev-request-head then tx-pos
     else do
-      rv <- h1-load-request-view-dma req-out
+      rv <- load-request-view-dma req-out
       let
-        path-addr = wrapping-add-i64 rx-base (u32-to-i64 rv.rv-path-off)
+        path-addr = wrapping-add-i64 rx-base (u32-to-i64 rv.path-off)
         params-addr = addr-at srv.srv-slab s-off-params-scratch
         body-scratch = addr-at srv.srv-slab s-off-body-scratch
-      rm <- router-match-dma srv.srv-router (http-method-to-route-method rv.rv-method) path-addr rv.rv-path-len params-addr
-      resp <- http-server-execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
-      let ka = ne-u8 (bit-and-u8 ev.ev-flags h1-ev-flag-keep-alive) 0
+      rm <- match-dma srv.srv-router (method-to-route-method rv.method) path-addr rv.path-len params-addr
+      resp <- execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
+      let ka = ne-u8 (bit-and-u8 ev.flags ev-flag-keep-alive) 0
       next-tx <- (
-        if both (eq-u8 resp.t1w-flags t1w-flag-ws) (http-server-is-h1-ws-upgrade rv rx-base) then do
+        if both (eq-u8 resp.t1w-flags t1w-flag-ws) (is-h1-ws-upgrade rv rx-base) then do
           key <- find-h1-header-loop rv 0 hdr-sec-websocket-key
-          let key-addr = wrapping-add-i64 rx-base (u32-to-i64 key.hp-val-off)
-          w <- ws-handshake-write-upgrade-dma tx-base tx-pos tx-cap key-addr key.hp-val-len
+          let key-addr = wrapping-add-i64 rx-base (u32-to-i64 key.val-off)
+          w <- handshake-write-upgrade-dma tx-base tx-pos tx-cap key-addr key.val-len
           _s <- stat-inc srv.srv-slab s-off-stat-ws-upg
           if gt-u32 w 0 then w else tx-pos
         else do
           stat-inc srv.srv-slab s-off-stat-h1
-          http-server-serialize-h1-dma srv tx-base tx-pos tx-cap resp ka)
-      c1 <- h1-conn-on-response-sent (h1-conn-load-dma conn-addr)
-      h1-conn-store-dma conn-addr c1
+          serialize-h1-dma srv tx-base tx-pos tx-cap resp ka)
+      c1 <- on-response-sent (h1-load-dma conn-addr)
+      h1-store-dma conn-addr c1
       next-tx
 
 -- Extract `(:method, :path-off, :path-len)` from decoded H2 HPACK headers.
@@ -1554,48 +1597,48 @@ extract-h2-pseudo-loop: I64 -> I64 -> U32 -> U32 -> U8 -> U32 -> U32 -> [MVar] E
 extract-h2-pseudo-loop hdrs-addr text-addr i count m poff plen =
   if ge-u32 i count then ExtractedPseudo m 0 0 poff plen
   else do
-    h <- hpack-header-read-at hdrs-addr i
+    h <- header-read-at hdrs-addr i
     let
-      vptr = wrapping-add-i64 text-addr (u32-to-i64 h.hh-val-off)
+      vptr = wrapping-add-i64 text-addr (u32-to-i64 h.val-off)
       nxt = wrapping-add-u32 i 1
-    if eq-u8 h.hh-known hdr-method then
-        extract-h2-pseudo-loop hdrs-addr text-addr nxt count (parse-method-bytes-dma vptr h.hh-val-len) poff plen
-      else if eq-u8 h.hh-known hdr-path then
-        extract-h2-pseudo-loop hdrs-addr text-addr nxt count m h.hh-val-off h.hh-val-len
+    if eq-u8 h.known hdr-method then
+        extract-h2-pseudo-loop hdrs-addr text-addr nxt count (parse-method-bytes-dma vptr h.val-len) poff plen
+      else if eq-u8 h.known hdr-path then
+        extract-h2-pseudo-loop hdrs-addr text-addr nxt count m h.val-off h.val-len
       else
         extract-h2-pseudo-loop hdrs-addr text-addr nxt count m poff plen
 
 -- | Zero-alloc Tier-1 HTTP/2 feed -> protocol/gRPC/RFC-8441/Router dispatch ->
 -- HPACK + DATA response emission (`#[no-alloc]`).
 #[no-alloc]
-http-server-dispatch-h2-dma: HttpServer -> H2Conn -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] H2FeedResult
-http-server-dispatch-h2-dma srv h2conn rx-addr rx-off rx-len tx-addr tx-pos tx-cap = do
-  fr <- h2-conn-feed h2conn rx-addr rx-off rx-len tx-addr tx-pos tx-cap
-  if ne-u32 fr.fr-status h2-feed-headers-ready then fr
+dispatch-h2-dma: Server -> v2-conn/Conn -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] v2-conn/FeedResult
+dispatch-h2-dma srv h2conn rx-addr rx-off rx-len tx-addr tx-pos tx-cap = do
+  fr <- feed h2conn rx-addr rx-off rx-len tx-addr tx-pos tx-cap
+  if ne-u32 fr.fr-status v2-conn/feed-headers-ready then fr
     else do
       let
-        hdrs-addr = h2-conn-decoded-hdrs-addr h2conn
-        text-addr = h2-conn-decoded-text-addr h2conn
-      hcnt <- h2-conn-decoded-hdr-count h2conn
-      skind <- http-server-detect-h2-stream-proto hdrs-addr text-addr hcnt
+        hdrs-addr = v2-conn/decoded-hdrs-addr h2conn
+        text-addr = v2-conn/decoded-text-addr h2conn
+      hcnt <- v2-conn/decoded-hdr-count h2conn
+      skind <- detect-h2-stream-proto hdrs-addr text-addr hcnt
       if eq-u8 skind proto-mode-grpc then do
           _s <- stat-inc srv.srv-slab s-off-stat-grpc
           fr
         else if eq-u8 skind proto-mode-ws then do
           _s <- stat-inc srv.srv-slab s-off-stat-ws-upg
-          wr <- h2-conn-send-response h2conn fr.fr-stream-id 200 0 0 tx-addr fr.fr-tx-pos tx-cap
-          H2FeedResult fr.fr-status fr.fr-consumed wr.wr-tx-pos fr.fr-stream-id fr.fr-error fr.fr-aux
+          wr <- send-response h2conn fr.fr-stream-id 200 0 0 tx-addr fr.fr-tx-pos tx-cap
+          v2-conn/FeedResult fr.fr-status fr.fr-consumed wr.tx-pos fr.fr-stream-id fr.fr-error fr.fr-aux
         else do
           ps <- extract-h2-pseudo-loop hdrs-addr text-addr 0 hcnt method-code-get 0 0
           let
             path-addr = wrapping-add-i64 text-addr (u32-to-i64 ps.ep-path-off)
             params-addr = addr-at srv.srv-slab s-off-params-scratch
             body-scratch = addr-at srv.srv-slab s-off-body-scratch
-          rm <- router-match-dma srv.srv-router (http-method-to-route-method ps.ep-method) path-addr ps.ep-path-len params-addr
-          resp <- http-server-execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
+          rm <- match-dma srv.srv-router (method-to-route-method ps.ep-method) path-addr ps.ep-path-len params-addr
+          resp <- execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
           stat-inc srv.srv-slab s-off-stat-h2
-          wr <- h2-conn-send-response h2conn fr.fr-stream-id resp.t1w-status resp.t1w-body-addr resp.t1w-body-len tx-addr fr.fr-tx-pos tx-cap
-          H2FeedResult fr.fr-status fr.fr-consumed wr.wr-tx-pos fr.fr-stream-id fr.fr-error fr.fr-aux
+          wr <- send-response h2conn fr.fr-stream-id resp.t1w-status resp.t1w-body-addr resp.t1w-body-len tx-addr fr.fr-tx-pos tx-cap
+          v2-conn/FeedResult fr.fr-status fr.fr-consumed wr.tx-pos fr.fr-stream-id fr.fr-error fr.fr-aux
 
 -- Extract `(:method, :path-off, :path-len)` from decoded H3 QPACK headers.
 #[no-alloc]
@@ -1603,38 +1646,38 @@ extract-h3-pseudo-loop: I64 -> I64 -> U32 -> U32 -> U8 -> U32 -> U32 -> [MVar] E
 extract-h3-pseudo-loop hdrs-addr text-addr i count m poff plen =
   if ge-u32 i count then ExtractedPseudo m 0 0 poff plen
   else do
-    hp <- qpack-pair-load hdrs-addr i
+    hp <- pair-load hdrs-addr i
     let
-      vptr = wrapping-add-i64 text-addr (u32-to-i64 hp.hp-val-off)
+      vptr = wrapping-add-i64 text-addr (u32-to-i64 hp.val-off)
       nxt = wrapping-add-u32 i 1
-    if eq-u8 hp.hp-known hdr-method then
-        extract-h3-pseudo-loop hdrs-addr text-addr nxt count (parse-method-bytes-dma vptr hp.hp-val-len) poff plen
-      else if eq-u8 hp.hp-known hdr-path then
-        extract-h3-pseudo-loop hdrs-addr text-addr nxt count m hp.hp-val-off hp.hp-val-len
+    if eq-u8 hp.known hdr-method then
+        extract-h3-pseudo-loop hdrs-addr text-addr nxt count (parse-method-bytes-dma vptr hp.val-len) poff plen
+      else if eq-u8 hp.known hdr-path then
+        extract-h3-pseudo-loop hdrs-addr text-addr nxt count m hp.val-off hp.val-len
       else
         extract-h3-pseudo-loop hdrs-addr text-addr nxt count m poff plen
 
 -- | Zero-alloc Tier-1 HTTP/3 request feed -> radix-trie route -> zero-HOL
 -- QPACK `HEADERS` + `DATA` response encoder (`#[no-alloc]`).
 #[no-alloc]
-http-server-dispatch-h3-dma: HttpServer -> H3Conn -> U64 -> I64 -> U32 -> U8 -> I64 -> U32 -> U32 -> [MVar] U32
-http-server-dispatch-h3-dma srv h3conn sid rx-addr rx-len fin out-addr out-off out-cap = do
-  fr <- h3-conn-feed-request h3conn sid rx-addr rx-len fin
-  if ne-u32 fr.h3fr-status h3-feed-headers-ready then 0
+dispatch-h3-dma: Server -> v3-conn/Conn -> U64 -> I64 -> U32 -> U8 -> I64 -> U32 -> U32 -> [MVar] U32
+dispatch-h3-dma srv h3conn sid rx-addr rx-len fin out-addr out-off out-cap = do
+  fr <- feed-request h3conn sid rx-addr rx-len fin
+  if ne-u32 fr.h3fr-status v3-conn/feed-headers-ready then 0
     else do
-      let hdrs-addr = h3-conn-decoded-hdrs-addr h3conn
-      let text-addr = h3-conn-decoded-text-addr h3conn
-      hcnt <- h3-conn-decoded-hdr-count h3conn
+      let hdrs-addr = v3-conn/decoded-hdrs-addr h3conn
+      let text-addr = v3-conn/decoded-text-addr h3conn
+      hcnt <- v3-conn/decoded-hdr-count h3conn
       ps <- extract-h3-pseudo-loop hdrs-addr text-addr 0 hcnt method-code-get 0 0
       let
         path-addr = wrapping-add-i64 text-addr (u32-to-i64 ps.ep-path-off)
         params-addr = addr-at srv.srv-slab s-off-params-scratch
         body-scratch = addr-at srv.srv-slab s-off-body-scratch
-      rm <- router-match-dma srv.srv-router (http-method-to-route-method ps.ep-method) path-addr ps.ep-path-len params-addr
-      resp <- http-server-execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
+      rm <- match-dma srv.srv-router (method-to-route-method ps.ep-method) path-addr ps.ep-path-len params-addr
+      resp <- execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
       stat-inc srv.srv-slab s-off-stat-h3
-      h3-conn-queue-response h3conn sid resp.t1w-status resp.t1w-body-addr resp.t1w-body-len
-      fl <- h3-conn-flush-priority-dma h3conn 65536 out-addr out-off out-cap
+      queue-response h3conn sid resp.t1w-status resp.t1w-body-addr resp.t1w-body-len
+      fl <- flush-priority-dma h3conn 65536 out-addr out-off out-cap
       fl.h3fl-written
 
 -- =========================================================================
@@ -1650,17 +1693,17 @@ find-free-tcp-slot base i max-c =
 
 foreign import ccall "getpeername" srv-getpeername: I32 -> I64 -> I64 -> [IO] I32
 
-peer-ip-for-fd: HttpServer -> Fd -> [IO, MVar] IpKey
+peer-ip-for-fd: Server -> Fd -> [IO, MVar] IpKey
 peer-ip-for-fd srv fd = do
   let
     sa = addr-at srv.srv-slab s-off-udp-src-sa
     slen = addr-at srv.srv-slab s-off-udp-src-len
   raw-store-u32 slen 16
   r <- srv-getpeername fd.fd-raw sa slen
-  if eq-i32 r 0 then dos-ip-v4 (darwin-sockaddr-read-ip-dma sa)
-    else dos-ip-v4 ipv4-loopback
+  if eq-i32 r 0 then ip-v4 (sockaddr-read-ip-dma sa)
+    else ip-v4 ipv4-loopback
 
-close-tcp-slot: HttpServer -> U32 -> [IO, MVar] Unit
+close-tcp-slot: Server -> U32 -> [IO, MVar] Unit
 close-tcp-slot srv slot = do
   let cb = conn-slot-base srv.srv-slab slot
   act <- raw-load-u8 (addr-at cb 4)
@@ -1670,20 +1713,20 @@ close-tcp-slot srv slot = do
       (
         if ne-u8 (raw-load-u8 (wrapping-add-i64 cds 89)) 0 then do
           ip <- IpKey (raw-load-u64 cds) (raw-load-u64 (wrapping-add-i64 cds 8))
-          dos-on-close srv.srv-dos-guard ip
+          on-close srv.srv-dos-guard ip
           raw-store-u8 (wrapping-add-i64 cds 89) 0
         else ())
       fd-raw <- wrapping-u32-to-i32 (raw-load-u32 (addr-at cb 0))
-      if ge-i32 fd-raw 0 then do { darwin-reactor-disarm srv.srv-reactor (fd-of fd-raw); () } else ()
-      if ge-i32 fd-raw 0 then do { darwin-close-fd (fd-of fd-raw); () } else ()
+      if ge-i32 fd-raw 0 then do { disarm srv.srv-reactor (fd-of fd-raw); () } else ()
+      if ge-i32 fd-raw 0 then do { close-fd (fd-of fd-raw); () } else ()
       wsh <- raw-load-u64 (addr-at cb 24)
-      if ne-u64 wsh 0 then do { ws-hub-disconnect srv.srv-ws-hub (GenHandle wsh); () } else ()
+      if ne-u64 wsh 0 then do { disconnect srv.srv-ws-hub (GenHandle wsh); () } else ()
       h2-addr <- raw-load-u64 (addr-at cb 32)
       (
         if ne-u64 h2-addr 0 then do
           h2-bytes <- raw-load-u64 (addr-at cb 40)
           ps-base <- raw-load-u64 (addr-at cb 48)
-          h2-conn-destroy (H2Conn h2-addr h2-bytes (PriorityScheduler ps-base))
+          v2-conn/destroy (v2-conn/Conn h2-addr h2-bytes (Scheduler ps-base))
         else ())
       raw-store-u32 (addr-at cb 0) (wrapping-i32-to-u32 (-1))
       raw-store-u8 (addr-at cb 4) 0
@@ -1695,31 +1738,31 @@ close-tcp-slot srv slot = do
       raw-store-u32 (addr-at cb 20) 0
 
 #[diverges]
-accept-pending-tcp-loop: HttpServer -> Fd -> U64 -> U32 -> U32 -> [IO, MVar] U32
+accept-pending-tcp-loop: Server -> Fd -> U64 -> U32 -> U32 -> [IO, MVar] U32
 accept-pending-tcp-loop srv listen-fd now-ns budget done =
   if ge-u32 done budget then done
   else
-    case darwin-tcp-accept-nonblock listen-fd of
+    case tcp-accept-nonblock listen-fd of
       Err _ -> done
       Ok cfd -> do
         ip <- peer-ip-for-fd srv cfd
-        acc-v <- dos-on-accept srv.srv-dos-guard ip now-ns
-        if not (dos-verdict-is-allow acc-v) then do
+        acc-v <- on-accept srv.srv-dos-guard ip now-ns
+        if not (verdict-is-allow acc-v) then do
             let rej-buf = addr-at srv.srv-slab s-off-body-scratch
-            wlen <- dos-write-rejection-http1-dma acc-v rej-buf 0 256
-            _sd <- if gt-u32 wlen 0 then do { darwin-send-dma cfd rej-buf wlen; () } else ()
-            _cl <- darwin-close-fd cfd
+            wlen <- write-rejection-http1-dma acc-v rej-buf 0 256
+            _sd <- if gt-u32 wlen 0 then do { send-dma cfd rej-buf wlen; () } else ()
+            _cl <- close-fd cfd
             _st <- stat-inc srv.srv-slab s-off-stat-err
             accept-pending-tcp-loop srv listen-fd now-ns budget (wrapping-add-u32 done 1)
           else do
             max-c <- raw-load-u32 (addr-at srv.srv-slab s-off-max-conns)
             slot <- find-free-tcp-slot srv.srv-slab 0 max-c
             if eq-u32 slot 4294967295 then do
-                dos-on-close srv.srv-dos-guard ip
+                on-close srv.srv-dos-guard ip
                 let rej-buf = addr-at srv.srv-slab s-off-body-scratch
-                wlen <- dos-write-rejection-http1-dma (dos-reject503 ()) rej-buf 0 256
-                if gt-u32 wlen 0 then do { darwin-send-dma cfd rej-buf wlen; () } else ()
-                darwin-close-fd cfd
+                wlen <- write-rejection-http1-dma (reject503 ()) rej-buf 0 256
+                if gt-u32 wlen 0 then do { send-dma cfd rej-buf wlen; () } else ()
+                close-fd cfd
                 done
               else do
                 let cb = conn-slot-base srv.srv-slab slot
@@ -1729,7 +1772,7 @@ accept-pending-tcp-loop srv listen-fd now-ns budget done =
                 raw-store-u8 (addr-at cb 5) c-proto-peeking
                 raw-store-u8 (addr-at cb 6) 0
                 raw-store-u8 (addr-at cb 7) 0
-                raw-store-u8 (addr-at cb 8) ws-utf8-accept
+                raw-store-u8 (addr-at cb 8) utf8-accept
                 raw-store-u8 (addr-at cb 9) 0
                 raw-store-u8 (addr-at cb 10) 0
                 raw-store-u32 (addr-at cb 12) 0
@@ -1737,9 +1780,9 @@ accept-pending-tcp-loop srv listen-fd now-ns budget done =
                 raw-store-u32 (addr-at cb 20) 0
                 raw-store-u64 (addr-at cb 24) 0
                 raw-store-u64 (addr-at cb 32) 0
-                h1-conn-slot-init (addr-at cb 64) max-p
-                conn-dos-init-dma (addr-at cb c-off-dos-state) (dos-guard-policy srv.srv-dos-guard) ip now-ns
-                darwin-reactor-arm-read srv.srv-reactor cfd (IoToken (wrapping-add-u64 100 (u32-to-u64 slot)))
+                h1-slot-init (addr-at cb 64) max-p
+                conn-dos-init-dma (addr-at cb c-off-dos-state) (guard-policy srv.srv-dos-guard) ip now-ns
+                arm-read srv.srv-reactor cfd (IoToken (wrapping-add-u64 100 (u32-to-u64 slot)))
                 stat-inc srv.srv-slab s-off-stat-tcp-acc
                 accept-pending-tcp-loop srv listen-fd now-ns budget (wrapping-add-u32 done 1)
 
@@ -1755,7 +1798,7 @@ flush-tcp-tx cb fd = do
       let
         tx-buf = addr-at cb 10240
         rem = wrapping-sub-u32 tx-len tx-pos
-      nw <- darwin-send-dma fd (wrapping-add-i64 tx-buf (u32-to-i64 tx-pos)) rem
+      nw <- send-dma fd (wrapping-add-i64 tx-buf (u32-to-i64 tx-pos)) rem
       if gt-i32 nw 0 then
           let next-pos = wrapping-add-u32 tx-pos (wrapping-i32-to-u32 nw) in
           if ge-u32 next-pos tx-len then do
@@ -1778,22 +1821,22 @@ has-prefix-dma s slen p plen i =
   else has-prefix-dma s slen p plen (wrapping-add-u32 i 1)
 
 -- Serve a `route-kind-static` HTTP/1.1 request via `Net.Http.Static` + Darwin `sendfile(2)`.
-serve-h1-static-request: HttpServer -> Fd -> U64 -> RequestView -> I64 -> Bool -> U64 -> [IO, MVar] Bool
+serve-h1-static-request: Server -> Fd -> U64 -> RequestView -> I64 -> Bool -> U64 -> [IO, MVar] Bool
 serve-h1-static-request srv fd cb rv rx-base ka now-ns = do
   sfc-base <- raw-load-u64 (addr-at srv.srv-slab s-off-static-base)
   let tx-buf = addr-at cb 10240
   if eq-u64 sfc-base 0 then do
       tx-len0 <- raw-load-u32 (addr-at cb 20)
-      tx-len1 <- http-server-serialize-h1-dma srv tx-buf tx-len0 c-buf-cap (tier1-response-empty ()) ka
+      tx-len1 <- serialize-h1-dma srv tx-buf tx-len0 c-buf-cap (tier1-response-empty ()) ka
       raw-store-u32 (addr-at cb 20) tx-len1
       True
     else do
       -- Flush any queued pipelined headers before calling sendfile
       flush-tcp-tx cb fd
       let
-        cache = StaticFileCache sfc-base
-        path-addr0 = wrapping-add-i64 rx-base (u32-to-i64 rv.rv-path-off)
-        path-len0 = rv.rv-path-len
+        cache = FileCache sfc-base
+        path-addr0 = wrapping-add-i64 rx-base (u32-to-i64 rv.path-off)
+        path-len0 = rv.path-len
       pfx-len <- raw-load-u32 (addr-at srv.srv-slab s-off-static-prefix-len)
       let pfx-addr = addr-at srv.srv-slab s-off-static-prefix-buf
       stripped <- if gt-u32 pfx-len 0 && has-prefix-dma path-addr0 path-len0 pfx-addr pfx-len 0 then True else False
@@ -1812,35 +1855,35 @@ serve-h1-static-request srv fd cb rv rx-base ka now-ns = do
           (tmp-path, wrapping-add-u32 sub-len 1)
         else (sub-addr, sub-len))
       ae-hp <- find-h1-header-loop rv 0 hdr-accept-encoding
-      amask <- if gt-u32 ae-hp.hp-val-len 0 then static-parse-accept-encoding-dma (wrapping-add-i64 rx-base (u32-to-i64 ae-hp.hp-val-off)) ae-hp.hp-val-len else 0
+      amask <- if gt-u32 ae-hp.val-len 0 then parse-accept-encoding-dma (wrapping-add-i64 rx-base (u32-to-i64 ae-hp.val-off)) ae-hp.val-len else 0
       inm-hp <- find-h1-header-loop rv 0 hdr-if-none-match
-      let inm-addr = if gt-u32 inm-hp.hp-val-len 0 then wrapping-add-i64 rx-base (u32-to-i64 inm-hp.hp-val-off) else 0
+      let inm-addr = if gt-u32 inm-hp.val-len 0 then wrapping-add-i64 rx-base (u32-to-i64 inm-hp.val-off) else 0
       rng-hp <- find-h1-header-loop rv 0 hdr-range
-      let rng-addr = if gt-u32 rng-hp.hp-val-len 0 then wrapping-add-i64 rx-base (u32-to-i64 rng-hp.hp-val-off) else 0
-      view <- static-cache-lookup-dma cache req-p-addr req-p-len amask now-ns
-      plan <- static-plan-response-dma rv.rv-method view inm-addr inm-hp.hp-val-len rng-addr rng-hp.hp-val-len
-      hlen <- static-format-headers-dma tx-buf 0 c-buf-cap plan srv.srv-clock ka 0 0
+      let rng-addr = if gt-u32 rng-hp.val-len 0 then wrapping-add-i64 rx-base (u32-to-i64 rng-hp.val-off) else 0
+      view <- cache-lookup-dma cache req-p-addr req-p-len amask now-ns
+      plan <- plan-response-dma rv.method view inm-addr inm-hp.val-len rng-addr rng-hp.val-len
+      hlen <- format-headers-dma tx-buf 0 c-buf-cap plan srv.srv-clock ka 0 0
       if gt-u32 hlen c-buf-cap then False
         else do
-          sf-res <- static-send-response-darwin fd tx-buf hlen plan (static-cache-len-scratch-addr cache)
+          sf-res <- send-response-darwin fd tx-buf hlen plan (cache-len-scratch-addr cache)
           stat-inc srv.srv-slab s-off-stat-static
           stat-inc srv.srv-slab s-off-stat-h1
           ge-i64 sf-res 0
 
 -- Write a DoS HTTP/1.1 rejection into `cb`'s tx buffer and transition to closing.
-queue-dos-rejection: HttpServer -> U64 -> DosVerdict -> [MVar] Unit
+queue-dos-rejection: Server -> U64 -> Verdict -> [MVar] Unit
 queue-dos-rejection srv cb v = do
   let tx-buf = addr-at cb 10240
   tx-len0 <- raw-load-u32 (addr-at cb 20)
-  tx-len1 <- dos-write-rejection-http1-dma v tx-buf tx-len0 c-buf-cap
+  tx-len1 <- write-rejection-http1-dma v tx-buf tx-len0 c-buf-cap
   if le-u32 tx-len1 c-buf-cap then raw-store-u32 (addr-at cb 20) tx-len1 else ()
   stat-inc srv.srv-slab s-off-stat-err
   raw-store-u8 (addr-at cb 5) c-proto-closing
 
 -- Pump pipelined HTTP/1.1 requests in `rx-buf[off..rx-len)`.
 #[diverges]
-pump-h1-loop: HttpServer -> U32 -> Fd -> U64 -> U32 -> U32 -> U64
-  -> (HttpServer -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
+pump-h1-loop: Server -> U32 -> Fd -> U64 -> U32 -> U32 -> U64
+  -> (Server -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
   -> [IO, MVar] U32
 pump-h1-loop srv slot fd cb rx-off rx-len now-ns compat-fn = do
   let
@@ -1850,66 +1893,66 @@ pump-h1-loop srv slot fd cb rx-off rx-len now-ns compat-fn = do
     rv-addr = addr-at cb 128
     hdrs-addr = addr-at cb 256
     cds-addr = addr-at cb c-off-dos-state
-  ev <- h1-conn-step-dma h1-addr rx-buf rx-off rx-len 0 hdrs-addr rv-addr
-  if eq-u8 ev.ev-kind h1-ev-need-more then rx-off
-    else if eq-u8 ev.ev-kind h1-ev-error then do
+  ev <- h1-step-dma h1-addr rx-buf rx-off rx-len 0 hdrs-addr rv-addr
+  if eq-u8 ev.ev-kind ev-need-more then rx-off
+    else if eq-u8 ev.ev-kind v1-conn/ev-error then do
       stat-inc srv.srv-slab s-off-stat-err
       _p <- raw-store-u8 (addr-at cb 5) c-proto-closing
       rx-len
-    else if eq-u8 ev.ev-kind h1-ev-closed then do
+    else if eq-u8 ev.ev-kind ev-closed then do
       raw-store-u8 (addr-at cb 5) c-proto-closing
       rx-len
-    else if eq-u8 ev.ev-kind h1-ev-request-head then do
-      let next-off = wrapping-add-u32 rx-off ev.ev-consumed
-      rv <- h1-load-request-view-dma rv-addr
-      let req-line-est = wrapping-add-u32 (wrapping-add-u32 rv.rv-path-len rv.rv-query-len) 14
-      v-hdr <- dos-on-header-bytes srv.srv-dos-guard cds-addr 0 (u16-to-u32 rv.rv-header-count) req-line-est now-ns
-      if not (dos-verdict-is-allow v-hdr) then do
+    else if eq-u8 ev.ev-kind ev-request-head then do
+      let next-off = wrapping-add-u32 rx-off ev.consumed
+      rv <- load-request-view-dma rv-addr
+      let req-line-est = wrapping-add-u32 (wrapping-add-u32 rv.path-len rv.query-len) 14
+      v-hdr <- on-header-bytes srv.srv-dos-guard cds-addr 0 (u16-to-u32 rv.header-count) req-line-est now-ns
+      if not (verdict-is-allow v-hdr) then do
           _q <- queue-dos-rejection srv cb v-hdr
           rx-len
         else do
-          v-req <- dos-on-request-start srv.srv-dos-guard cds-addr now-ns
-          if eq-u8 v-req.dos-verdict-code dos-code-reject429 then do
+          v-req <- on-request-start srv.srv-dos-guard cds-addr now-ns
+          if eq-u8 v-req.dos-verdict-code code-reject429 then do
               _q <- queue-dos-rejection srv cb v-req
               rx-len
             else do
               v-body <- (
-                if gt-u64 rv.rv-body-len 0 then dos-on-body-bytes srv.srv-dos-guard cds-addr rv.rv-body-len now-ns
-                else dos-allow ())
-              if not (dos-verdict-is-allow v-body) then do
+                if gt-u64 rv.body-len 0 then on-body-bytes srv.srv-dos-guard cds-addr rv.body-len now-ns
+                else allow ())
+              if not (verdict-is-allow v-body) then do
                   _q <- queue-dos-rejection srv cb v-body
                   rx-len
                 else do
                   let
-                    path-addr = wrapping-add-i64 rx-buf (u32-to-i64 rv.rv-path-off)
+                    path-addr = wrapping-add-i64 rx-buf (u32-to-i64 rv.path-off)
                     params-addr = addr-at srv.srv-slab s-off-params-scratch
                     body-scratch = addr-at srv.srv-slab s-off-body-scratch
-                  rm <- router-match-dma srv.srv-router (http-method-to-route-method rv.rv-method) path-addr rv.rv-path-len params-addr
+                  rm <- match-dma srv.srv-router (method-to-route-method rv.method) path-addr rv.path-len params-addr
                   let
-                    ka-raw = ne-u8 (bit-and-u8 ev.ev-flags h1-ev-flag-keep-alive) 0
-                    ka = ka-raw && ne-u8 v-req.dos-verdict-code dos-code-close-after-resp
+                    ka-raw = ne-u8 (bit-and-u8 ev.flags ev-flag-keep-alive) 0
+                    ka = ka-raw && ne-u8 v-req.dos-verdict-code code-close-after-resp
                   rkind <- if eq-u8 rm.match-kind route-matched && gt-u32 rm.match-handler-id 0 && lt-u32 rm.match-handler-id s-max-routes then raw-load-u8 (addr-at (route-slot-base srv.srv-slab rm.match-handler-id) 0) else route-kind-none
-                  if eq-u8 rkind route-kind-ws && http-server-is-h1-ws-upgrade rv rx-buf then do
+                  if eq-u8 rkind route-kind-ws && is-h1-ws-upgrade rv rx-buf then do
                       key <- find-h1-header-loop rv 0 hdr-sec-websocket-key
-                      let key-addr = wrapping-add-i64 rx-buf (u32-to-i64 key.hp-val-off)
+                      let key-addr = wrapping-add-i64 rx-buf (u32-to-i64 key.val-off)
                       tx-len0 <- raw-load-u32 (addr-at cb 20)
-                      tx-len1 <- ws-handshake-write-upgrade-dma tx-buf tx-len0 c-buf-cap key-addr key.hp-val-len
+                      tx-len1 <- handshake-write-upgrade-dma tx-buf tx-len0 c-buf-cap key-addr key.val-len
                       _u <- if gt-u32 tx-len1 0 then raw-store-u32 (addr-at cb 20) tx-len1 else ()
-                      c1 <- h1-conn-accept-upgrade (h1-conn-load-dma h1-addr)
-                      _sc <- h1-conn-store-dma h1-addr c1
+                      c1 <- accept-upgrade (h1-load-dma h1-addr)
+                      _sc <- h1-store-dma h1-addr c1
                       raw-store-u8 (addr-at cb 5) c-proto-ws
-                      _id <- dos-conn-enter-idle cds-addr now-ns
-                      wsh <- ws-hub-connect srv.srv-ws-hub fd (u32-to-u64 slot)
+                      _id <- conn-enter-idle cds-addr now-ns
+                      wsh <- hub/connect srv.srv-ws-hub fd (u32-to-u64 slot)
                       raw-store-u64 (addr-at cb 24) wsh.gen-handle-raw
                       topic <- raw-load-u32 (addr-at (route-slot-base srv.srv-slab rm.match-handler-id) 28)
-                      ws-hub-subscribe srv.srv-ws-hub wsh topic
+                      subscribe srv.srv-ws-hub wsh topic
                       _st <- stat-inc srv.srv-slab s-off-stat-ws-upg
                       next-off
                     else if eq-u8 rkind route-kind-static then do
                       serve-h1-static-request srv fd cb rv rx-buf ka now-ns
-                      c1 <- h1-conn-on-response-sent (h1-conn-load-dma h1-addr)
-                      _sc <- h1-conn-store-dma h1-addr c1
-                      _id <- if ka then dos-conn-enter-idle cds-addr now-ns else ()
+                      c1 <- on-response-sent (h1-load-dma h1-addr)
+                      _sc <- h1-store-dma h1-addr c1
+                      _id <- if ka then conn-enter-idle cds-addr now-ns else ()
                       _cl <- if not ka then raw-store-u8 (addr-at cb 5) c-proto-closing else ()
                       if not ka then next-off else pump-h1-loop srv slot fd cb next-off rx-len now-ns compat-fn
                     else if eq-u8 rkind route-kind-compat then do
@@ -1917,28 +1960,28 @@ pump-h1-loop srv slot fd cb rx-off rx-len now-ns compat-fn = do
                       tx-len1 <- compat-fn srv rv-addr rx-buf tx-buf tx-len0 c-buf-cap (if ka then 1 else 0)
                       _u <- if le-u32 tx-len1 c-buf-cap then raw-store-u32 (addr-at cb 20) tx-len1 else ()
                       _st <- stat-inc srv.srv-slab s-off-stat-h1
-                      c1 <- h1-conn-on-response-sent (h1-conn-load-dma h1-addr)
-                      _sc <- h1-conn-store-dma h1-addr c1
-                      _id <- if ka then dos-conn-enter-idle cds-addr now-ns else ()
+                      c1 <- on-response-sent (h1-load-dma h1-addr)
+                      _sc <- h1-store-dma h1-addr c1
+                      _id <- if ka then conn-enter-idle cds-addr now-ns else ()
                       _cl <- if not ka then raw-store-u8 (addr-at cb 5) c-proto-closing else ()
                       if not ka then next-off else pump-h1-loop srv slot fd cb next-off rx-len now-ns compat-fn
                     else do
-                      resp <- http-server-execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
+                      resp <- execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
                       tx-len0 <- raw-load-u32 (addr-at cb 20)
-                      tx-len1 <- http-server-serialize-h1-dma srv tx-buf tx-len0 c-buf-cap resp ka
+                      tx-len1 <- serialize-h1-dma srv tx-buf tx-len0 c-buf-cap resp ka
                       if le-u32 tx-len1 c-buf-cap then raw-store-u32 (addr-at cb 20) tx-len1 else ()
                       stat-inc srv.srv-slab s-off-stat-h1
-                      c1 <- h1-conn-on-response-sent (h1-conn-load-dma h1-addr)
-                      h1-conn-store-dma h1-addr c1
-                      if ka then dos-conn-enter-idle cds-addr now-ns else ()
+                      c1 <- on-response-sent (h1-load-dma h1-addr)
+                      h1-store-dma h1-addr c1
+                      if ka then conn-enter-idle cds-addr now-ns else ()
                       if not ka then raw-store-u8 (addr-at cb 5) c-proto-closing else ()
                       if not ka then next-off else pump-h1-loop srv slot fd cb next-off rx-len now-ns compat-fn
     else
       -- Body chunk / trailers advancement
-      let next-off = wrapping-add-u32 rx-off ev.ev-consumed in
-      if gt-u32 ev.ev-consumed 0 then do
-        vb <- dos-on-body-bytes srv.srv-dos-guard cds-addr (u32-to-u64 ev.ev-consumed) now-ns
-        if not (dos-verdict-is-allow vb) then do
+      let next-off = wrapping-add-u32 rx-off ev.consumed in
+      if gt-u32 ev.consumed 0 then do
+        vb <- on-body-bytes srv.srv-dos-guard cds-addr (u32-to-u64 ev.consumed) now-ns
+        if not (verdict-is-allow vb) then do
             queue-dos-rejection srv cb vb
             rx-len
           else pump-h1-loop srv slot fd cb next-off rx-len now-ns compat-fn
@@ -1946,103 +1989,103 @@ pump-h1-loop srv slot fd cb rx-off rx-len now-ns compat-fn = do
 
 -- Pump WebSocket frames on an upgraded TCP slot.
 #[diverges]
-pump-ws-loop: HttpServer -> U64 -> U32 -> U32 -> U64 -> [MVar] U32
+pump-ws-loop: Server -> U64 -> U32 -> U32 -> U64 -> [MVar] U32
 pump-ws-loop srv cb rx-off rx-len now-ns = do
   let
     rx-buf = addr-at cb 4096
     tx-buf = addr-at cb 10240
-  ps <- WsParserState (raw-load-u8 (addr-at cb 7)) (raw-load-u8 (addr-at cb 8)) 1 0 (raw-load-u8 (addr-at cb 9)) 0 0 ws-default-max-frame-size
-  fr <- ws-parse-frame-dma ps rx-buf rx-off rx-len
-  if eq-u8 fr.wfr-status ws-parse-need-more then rx-off
-    else if ne-u8 fr.wfr-status ws-parse-ok then do
+  ps <- ParserState (raw-load-u8 (addr-at cb 7)) (raw-load-u8 (addr-at cb 8)) 1 0 (raw-load-u8 (addr-at cb 9)) 0 0 web-socket-frame/default-max-frame-size
+  fr <- parse-frame-dma ps rx-buf rx-off rx-len
+  if eq-u8 fr.status parse-need-more then rx-off
+    else if ne-u8 fr.status parse-ok then do
       wsh <- GenHandle (raw-load-u64 (addr-at cb 24))
       tx-len0 <- raw-load-u32 (addr-at cb 20)
-      act <- ws-hub-handle-control-dma srv.srv-ws-hub wsh fr rx-buf (wrapping-add-i64 tx-buf (u32-to-i64 tx-len0)) (saturating-sub-u32 c-buf-cap tx-len0)
+      act <- handle-control-dma srv.srv-ws-hub wsh fr rx-buf (wrapping-add-i64 tx-buf (u32-to-i64 tx-len0)) (saturating-sub-u32 c-buf-cap tx-len0)
       _u <- raw-store-u32 (addr-at cb 20) (wrapping-add-u32 tx-len0 act.ctrl-tx-len)
       _cl <- raw-store-u8 (addr-at cb 5) c-proto-closing
       rx-len
     else do
-      let ps1 = ws-parser-apply ps fr
+      let ps1 = parser-apply ps fr
       raw-store-u8 (addr-at cb 7) ps1.ws-ps-frag-opcode
       raw-store-u8 (addr-at cb 8) ps1.ws-ps-utf8-state
       raw-store-u8 (addr-at cb 9) ps1.ws-ps-closed
       stat-inc srv.srv-slab s-off-stat-ws-fr
-      let next-off = wrapping-add-u32 rx-off fr.wfr-consumed
+      let next-off = wrapping-add-u32 rx-off fr.consumed
       tx-len0 <- raw-load-u32 (addr-at cb 20)
-      if ws-opcode-is-control fr.wfr-opcode then do
+      if opcode-is-control fr.opcode then do
           wsh <- GenHandle (raw-load-u64 (addr-at cb 24))
-          act <- ws-hub-handle-control-dma srv.srv-ws-hub wsh fr rx-buf (wrapping-add-i64 tx-buf (u32-to-i64 tx-len0)) (saturating-sub-u32 c-buf-cap tx-len0)
+          act <- handle-control-dma srv.srv-ws-hub wsh fr rx-buf (wrapping-add-i64 tx-buf (u32-to-i64 tx-len0)) (saturating-sub-u32 c-buf-cap tx-len0)
           _u <- raw-store-u32 (addr-at cb 20) (wrapping-add-u32 tx-len0 act.ctrl-tx-len)
-          _cl <- if eq-u8 act.ctrl-kind ws-ctrl-send-close then raw-store-u8 (addr-at cb 5) c-proto-closing else ()
-          if eq-u8 act.ctrl-kind ws-ctrl-send-close then next-off
+          _cl <- if eq-u8 act.ctrl-kind ctrl-send-close then raw-store-u8 (addr-at cb 5) c-proto-closing else ()
+          if eq-u8 act.ctrl-kind ctrl-send-close then next-off
             else pump-ws-loop srv cb next-off rx-len now-ns
         else do
           -- Data frame: check WebSocket DoS fragment/message limits, then publish and echo
-          vws <- dos-on-ws-fragment srv.srv-dos-guard (addr-at cb c-off-dos-state) fr.wfr-payload-len (ne-u8 fr.wfr-fin 0)
-          if not (dos-verdict-is-allow vws) then do
+          vws <- on-ws-fragment srv.srv-dos-guard (addr-at cb c-off-dos-state) fr.payload-len (ne-u8 fr.fin 0)
+          if not (verdict-is-allow vws) then do
               stat-inc srv.srv-slab s-off-stat-err
               raw-store-u8 (addr-at cb 5) c-proto-closing
               rx-len
             else do
-              let pay-addr = wrapping-add-i64 rx-buf (u32-to-i64 fr.wfr-payload-off)
-              ws-hub-publish srv.srv-ws-hub 0 fr.wfr-opcode (wrapping-i64-to-u64 pay-addr) fr.wfr-payload-len 0 now-ns
-              wrote <- ws-frame-encode-raw (wrapping-add-i64 tx-buf (u32-to-i64 tx-len0)) (saturating-sub-u32 c-buf-cap tx-len0) (ne-u8 fr.wfr-fin 0) fr.wfr-msg-opcode pay-addr fr.wfr-payload-len
+              let pay-addr = wrapping-add-i64 rx-buf (u32-to-i64 fr.payload-off)
+              publish srv.srv-ws-hub 0 fr.opcode (wrapping-i64-to-u64 pay-addr) fr.payload-len 0 now-ns
+              wrote <- web-socket-frame/frame-encode-raw (wrapping-add-i64 tx-buf (u32-to-i64 tx-len0)) (saturating-sub-u32 c-buf-cap tx-len0) (ne-u8 fr.fin 0) fr.msg-opcode pay-addr fr.payload-len
               raw-store-u32 (addr-at cb 20) (wrapping-add-u32 tx-len0 wrote)
               pump-ws-loop srv cb next-off rx-len now-ns
 
 -- Pump HTTP/2 (+ gRPC + RFC 8441 WS) frames on an H2C TCP slot.
 #[diverges]
-pump-h2-loop: HttpServer -> H2Conn -> U64 -> U32 -> U32 -> [MVar] U32
+pump-h2-loop: Server -> v2-conn/Conn -> U64 -> U32 -> U32 -> [MVar] U32
 pump-h2-loop srv h2conn cb rx-off rx-len = do
   let
     rx-buf = addr-at cb 4096
     tx-buf = addr-at cb 10240
   tx-len0 <- raw-load-u32 (addr-at cb 20)
-  fr <- http-server-dispatch-h2-dma srv h2conn rx-buf rx-off rx-len tx-buf tx-len0 c-buf-cap
+  fr <- dispatch-h2-dma srv h2conn rx-buf rx-off rx-len tx-buf tx-len0 c-buf-cap
   raw-store-u32 (addr-at cb 20) fr.fr-tx-pos
-  if eq-u32 fr.fr-status h2-feed-need-more then rx-off
-    else if eq-u32 fr.fr-status h2-feed-goaway || eq-u32 fr.fr-status h2-feed-error then do
+  if eq-u32 fr.fr-status v2-conn/feed-need-more then rx-off
+    else if eq-u32 fr.fr-status v2-conn/feed-goaway || eq-u32 fr.fr-status v2-conn/feed-error then do
       raw-store-u8 (addr-at cb 5) c-proto-closing
       rx-len
     else do
       let next-off = wrapping-add-u32 rx-off fr.fr-consumed
       (
-        if eq-u32 fr.fr-status h2-feed-headers-ready then do
+        if eq-u32 fr.fr-status v2-conn/feed-headers-ready then do
           let
-            hdrs-addr = h2-conn-decoded-hdrs-addr h2conn
-            text-addr = h2-conn-decoded-text-addr h2conn
-          hcnt <- h2-conn-decoded-hdr-count h2conn
-          skind <- http-server-detect-h2-stream-proto hdrs-addr text-addr hcnt
+            hdrs-addr = v2-conn/decoded-hdrs-addr h2conn
+            text-addr = v2-conn/decoded-text-addr h2conn
+          hcnt <- v2-conn/decoded-hdr-count h2conn
+          skind <- detect-h2-stream-proto hdrs-addr text-addr hcnt
           if eq-u8 skind proto-mode-grpc then do
-              req-meta <- grpc-validate-request-headers hdrs-addr text-addr hcnt
-              if ne-u8 req-meta.grm-valid 0 then do
-                  let path-addr = wrapping-add-i64 text-addr (u32-to-i64 req-meta.grm-path-off)
-                  rm <- router-match-dma srv.srv-router route-method-post path-addr req-meta.grm-path-len 0
+              req-meta <- validate-request-headers hdrs-addr text-addr hcnt
+              if ne-u8 req-meta.valid 0 then do
+                  let path-addr = wrapping-add-i64 text-addr (u32-to-i64 req-meta.path-off)
+                  rm <- match-dma srv.srv-router route-method-post path-addr req-meta.path-len 0
                   if eq-u8 rm.match-kind route-matched then do
                       raw-store-u8 (addr-at cb 10) 1
                       raw-store-u32 (addr-at cb 56) fr.fr-stream-id
                       raw-store-u32 (addr-at cb 60) rm.match-handler-id
                     else do
-                      wr <- grpc-send-trailers-only h2conn fr.fr-stream-id grpc-code-unimplemented 0 0 tx-buf fr.fr-tx-pos c-buf-cap
-                      raw-store-u32 (addr-at cb 20) wr.wr-tx-pos
+                      wr <- send-trailers-only h2conn fr.fr-stream-id code-unimplemented 0 0 tx-buf fr.fr-tx-pos c-buf-cap
+                      raw-store-u32 (addr-at cb 20) wr.tx-pos
                 else do
-                  wr <- grpc-send-trailers-only h2conn fr.fr-stream-id req-meta.grm-err-status 0 0 tx-buf fr.fr-tx-pos c-buf-cap
-                  raw-store-u32 (addr-at cb 20) wr.wr-tx-pos
+                  wr <- send-trailers-only h2conn fr.fr-stream-id req-meta.err-status 0 0 tx-buf fr.fr-tx-pos c-buf-cap
+                  raw-store-u32 (addr-at cb 20) wr.tx-pos
             else ()
-        else if eq-u32 fr.fr-status h2-feed-data-ready then do
+        else if eq-u32 fr.fr-status v2-conn/feed-data-ready then do
           g-act <- raw-load-u8 (addr-at cb 10)
           g-sid <- raw-load-u32 (addr-at cb 56)
           if ne-u8 g-act 0 && eq-u32 g-sid fr.fr-stream-id then do
-              doff <- h2-conn-last-data-off h2conn
-              dlen <- h2-conn-last-data-len h2conn
-              dec <- grpc-frame-decode-raw rx-buf doff (wrapping-add-u32 doff dlen) grpc-default-max-message-size
-              if eq-u8 dec.gfd-state grpc-decode-ok then do
+              doff <- last-data-off h2conn
+              dlen <- v2-conn/last-data-len h2conn
+              dec <- frame-decode-raw rx-buf doff (wrapping-add-u32 doff dlen) default-max-message-size
+              if eq-u8 dec.gfd-state decode-ok then do
                   tx0 <- raw-load-u32 (addr-at cb 20)
-                  w1 <- grpc-send-response-headers h2conn g-sid tx-buf tx0 c-buf-cap
-                  w2 <- grpc-send-message h2conn g-sid 0 dec.gfd-msg-addr dec.gfd-msg-len 0 tx-buf w1.wr-tx-pos c-buf-cap
-                  w3 <- grpc-send-trailers h2conn g-sid grpc-code-ok 0 0 tx-buf w2.wr-tx-pos c-buf-cap
+                  w1 <- send-response-headers h2conn g-sid tx-buf tx0 c-buf-cap
+                  w2 <- send-message h2conn g-sid 0 dec.gfd-msg-addr dec.gfd-msg-len 0 tx-buf w1.tx-pos c-buf-cap
+                  w3 <- send-trailers h2conn g-sid code-ok 0 0 tx-buf w2.tx-pos c-buf-cap
                   raw-store-u8 (addr-at cb 10) 0
-                  raw-store-u32 (addr-at cb 20) w3.wr-tx-pos
+                  raw-store-u32 (addr-at cb 20) w3.tx-pos
                 else ()
             else ()
         else ())
@@ -2050,8 +2093,8 @@ pump-h2-loop srv h2conn cb rx-off rx-len = do
         else next-off
 
 -- Service one active TCP connection slot.
-service-tcp-slot: HttpServer -> U32 -> U64
-  -> (HttpServer -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
+service-tcp-slot: Server -> U32 -> U64
+  -> (Server -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
   -> [IO, MVar] U32
 service-tcp-slot srv slot now-ns compat-fn =
   let cb = conn-slot-base srv.srv-slab slot in
@@ -2063,7 +2106,7 @@ service-tcp-slot srv slot now-ns compat-fn =
       rx-buf = addr-at cb 4096
     rx-len0 <- raw-load-u32 (addr-at cb 12)
     let avail = saturating-sub-u32 c-buf-cap rx-len0
-    nr <- if gt-u32 avail 0 then darwin-recv-dma fd (wrapping-add-i64 rx-buf (u32-to-i64 rx-len0)) avail else (-35: I32)
+    nr <- if gt-u32 avail 0 then recv-dma fd (wrapping-add-i64 rx-buf (u32-to-i64 rx-len0)) avail else (-35: I32)
     let
       peer-eof = eq-i32 nr 0
       read-err = lt-i32 nr 0 && ne-i32 nr (-35) && ne-i32 nr (-4)
@@ -2076,16 +2119,16 @@ service-tcp-slot srv slot now-ns compat-fn =
         proto0 <- raw-load-u8 (addr-at cb 5)
         -- Enforce DoS Slowloris / Header-Bomb / Idle / Slow-Read checks
         dos-v <- (
-          if eq-u8 proto0 c-proto-closing then dos-allow ()
-          else if gt-i32 nr 0 && (eq-u8 proto0 c-proto-peeking || eq-u8 proto0 c-proto-h1) && eq-u8 (raw-load-u8 (addr-at cb 64)) h1-state-reading-head then
-            dos-on-header-bytes srv.srv-dos-guard cds-addr (wrapping-i32-to-u32 nr) 0 0 now-ns
-          else if eq-u32 avail 0 && (eq-u8 proto0 c-proto-peeking || eq-u8 proto0 c-proto-h1) && eq-u8 (raw-load-u8 (addr-at cb 64)) h1-state-reading-head then
-            dos-on-header-bytes srv.srv-dos-guard cds-addr 65536 0 0 now-ns
+          if eq-u8 proto0 c-proto-closing then allow ()
+          else if gt-i32 nr 0 && (eq-u8 proto0 c-proto-peeking || eq-u8 proto0 c-proto-h1) && eq-u8 (raw-load-u8 (addr-at cb 64)) state-reading-head then
+            on-header-bytes srv.srv-dos-guard cds-addr (wrapping-i32-to-u32 nr) 0 0 now-ns
+          else if eq-u32 avail 0 && (eq-u8 proto0 c-proto-peeking || eq-u8 proto0 c-proto-h1) && eq-u8 (raw-load-u8 (addr-at cb 64)) state-reading-head then
+            on-header-bytes srv.srv-dos-guard cds-addr 65536 0 0 now-ns
           else if eq-u8 proto0 c-proto-peeking || eq-u8 proto0 c-proto-h1 then
-            dos-check-tick srv.srv-dos-guard cds-addr now-ns
-          else dos-allow ())
-        if not (dos-verdict-is-allow dos-v) then
-            if gt-u16 (dos-verdict-http-status dos-v) 0 then do
+            check-tick srv.srv-dos-guard cds-addr now-ns
+          else allow ())
+        if not (verdict-is-allow dos-v) then
+            if gt-u16 (verdict-http-status dos-v) 0 then do
               queue-dos-rejection srv cb dos-v
               tx-ok <- flush-tcp-tx cb fd
               tx-rem <- saturating-sub-u32 (raw-load-u32 (addr-at cb 20)) (raw-load-u32 (addr-at cb 16))
@@ -2098,17 +2141,17 @@ service-tcp-slot srv slot now-ns compat-fn =
           -- Protocol auto-detection if still peeking
           proto <- (
             if eq-u8 proto0 c-proto-peeking && gt-u32 rx-len 0 then do
-              det <- http-server-detect-tcp-proto rx-buf rx-len
+              det <- detect-tcp-proto rx-buf rx-len
               if eq-u8 det proto-detect-h2c then do
                   max-s <- raw-load-u32 (addr-at srv.srv-slab s-off-max-h2-streams)
-                  h2 <- h2-conn-new h2-role-server max-s
-                  if h2-conn-valid h2 then do
+                  h2 <- v2-conn/new v2-conn/role-server max-s
+                  if v2-conn/valid h2 then do
                       raw-store-u64 (addr-at cb 32) h2.h2-slab-addr
                       raw-store-u64 (addr-at cb 40) h2.h2-slab-bytes
-                      raw-store-u64 (addr-at cb 48) h2.h2-sched.ps-base
+                      raw-store-u64 (addr-at cb 48) h2.h2-sched.base
                       _3 <- raw-store-u8 (addr-at cb 5) c-proto-h2c
                       let tx-buf = addr-at cb 10240
-                      w <- h2-conn-write-initial-settings h2 tx-buf 0 c-buf-cap
+                      w <- write-initial-settings h2 tx-buf 0 c-buf-cap
                       raw-store-u32 (addr-at cb 20) w
                       raw-store-u8 (addr-at cb 6) 1
                       c-proto-h2c
@@ -2132,7 +2175,7 @@ service-tcp-slot srv slot now-ns compat-fn =
             if eq-u8 proto c-proto-h1 && gt-u32 rx-len 0 then
               pump-h1-loop srv slot fd cb 0 rx-len now-ns compat-fn
             else if eq-u8 proto c-proto-h2c && gt-u32 rx-len 0 then do
-              h2 <- H2Conn (raw-load-u64 (addr-at cb 32)) (raw-load-u64 (addr-at cb 40)) (PriorityScheduler (raw-load-u64 (addr-at cb 48)))
+              h2 <- v2-conn/Conn (raw-load-u64 (addr-at cb 32)) (raw-load-u64 (addr-at cb 40)) (Scheduler (raw-load-u64 (addr-at cb 48)))
               pump-h2-loop srv h2 cb 0 rx-len
             else if eq-u8 proto c-proto-ws && gt-u32 rx-len 0 then
               pump-ws-loop srv cb 0 rx-len now-ns
@@ -2148,7 +2191,7 @@ service-tcp-slot srv slot now-ns compat-fn =
           wr-kill <- (
             if gt-u32 tx-rem-before 0 && gt-u32 tx-rem 0 then
               let wrote = saturating-sub-u32 tx-rem-before tx-rem in
-              not (dos-verdict-is-allow (dos-on-write-progress srv.srv-dos-guard cds-addr (u32-to-u64 wrote) now-ns))
+              not (verdict-is-allow (on-write-progress srv.srv-dos-guard cds-addr (u32-to-u64 wrote) now-ns))
             else False)
           (
             if not tx-ok || wr-kill || (eq-u8 proto-after c-proto-closing && eq-u32 tx-rem 0) || (peer-eof && eq-u32 rem-rx 0 && eq-u32 tx-rem 0) then
@@ -2157,8 +2200,8 @@ service-tcp-slot srv slot now-ns compat-fn =
           if gt-i32 nr 0 || gt-u32 consumed 0 then 1 else 0
 
 #[diverges]
-service-all-tcp-loop: HttpServer -> U32 -> U32 -> U64
-  -> (HttpServer -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
+service-all-tcp-loop: Server -> U32 -> U32 -> U64
+  -> (Server -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
   -> U32 -> [IO, MVar] U32
 service-all-tcp-loop srv i max-c now-ns compat-fn work =
   if ge-u32 i max-c then work
@@ -2179,7 +2222,7 @@ unpack-udp-port p = wrapping-u64-to-u16 p
 
 -- Select the pre-allocated `H3Conn` (`h3-role-server`) for QUIC endpoint slot `qslot`.
 #[inline(always)] #[no-alloc]
-h3-conn-for-slot: HttpServer -> U32 -> H3Conn
+h3-conn-for-slot: Server -> U32 -> v3-conn/Conn
 h3-conn-for-slot srv qslot =
   if eq-u32 qslot 0 then srv.srv-h3-a
   else if eq-u32 qslot 1 then srv.srv-h3-b
@@ -2188,50 +2231,50 @@ h3-conn-for-slot srv qslot =
 
 -- Poll H3 streams & RFC 9297 H3 Datagrams on one established QUIC server connection.
 #[diverges]
-pump-h3-streams-loop: HttpServer -> H3Conn -> QuicConn -> U32 -> U32 -> [MVar] U32
+pump-h3-streams-loop: Server -> v3-conn/Conn -> quic-conn/Conn -> U32 -> U32 -> [MVar] U32
 pump-h3-streams-loop srv h3 qconn budget work =
   if eq-u32 budget 0 then work
   else do
-    fr <- h3-conn-poll-quic h3 qconn
-    if eq-u32 fr.h3fr-status h3-feed-headers-ready then do
-        let hdrs-addr = h3-conn-decoded-hdrs-addr h3
-        let text-addr = h3-conn-decoded-text-addr h3
-        hcnt <- h3-conn-decoded-hdr-count h3
+    fr <- poll-quic h3 qconn
+    if eq-u32 fr.h3fr-status v3-conn/feed-headers-ready then do
+        let hdrs-addr = v3-conn/decoded-hdrs-addr h3
+        let text-addr = v3-conn/decoded-text-addr h3
+        hcnt <- v3-conn/decoded-hdr-count h3
         ps <- extract-h3-pseudo-loop hdrs-addr text-addr 0 hcnt method-code-get 0 0
         let
           path-addr = wrapping-add-i64 text-addr (u32-to-i64 ps.ep-path-off)
           params-addr = addr-at srv.srv-slab s-off-params-scratch
           body-scratch = addr-at srv.srv-slab s-off-body-scratch
-        rm <- router-match-dma srv.srv-router (http-method-to-route-method ps.ep-method) path-addr ps.ep-path-len params-addr
-        resp <- http-server-execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
-        h3-conn-send-response-quic h3 qconn fr.h3fr-stream-id resp.t1w-status resp.t1w-body-addr resp.t1w-body-len
+        rm <- match-dma srv.srv-router (method-to-route-method ps.ep-method) path-addr ps.ep-path-len params-addr
+        resp <- execute-tier1-dma srv rm path-addr params-addr body-scratch 4096
+        send-response-quic h3 qconn fr.h3fr-stream-id resp.t1w-status resp.t1w-body-addr resp.t1w-body-len
         stat-inc srv.srv-slab s-off-stat-h3
         pump-h3-streams-loop srv h3 qconn (wrapping-sub-u32 budget 1) (wrapping-add-u32 work 1)
       else work
 
-pump-h3-dgrams-loop: HttpServer -> H3Conn -> QuicConn -> U32 -> U32 -> [MVar] U32
+pump-h3-dgrams-loop: Server -> v3-conn/Conn -> quic-conn/Conn -> U32 -> U32 -> [MVar] U32
 pump-h3-dgrams-loop srv h3 qconn budget work =
   if eq-u32 budget 0 then work
   else do
     let dg-buf = addr-at srv.srv-slab s-off-h3-dg-scratch
-    dg <- h3-conn-recv-datagram h3 qconn dg-buf 1200
+    dg <- v3-conn/recv-datagram h3 qconn dg-buf 1200
     if eq-u8 dg.h3dg-ok 0 then work
       else do
         stat-inc srv.srv-slab s-off-stat-h3-dg
-        h3-conn-send-datagram h3 qconn dg.h3dg-stream-id dg-buf dg.h3dg-payload-len
+        v3-conn/send-datagram h3 qconn dg.h3dg-stream-id dg-buf dg.h3dg-payload-len
         pump-h3-dgrams-loop srv h3 qconn (wrapping-sub-u32 budget 1) (wrapping-add-u32 work 1)
 
 #[diverges]
-pump-all-h3-conns-loop: HttpServer -> U32 -> U32 -> [IO, MVar] U32
+pump-all-h3-conns-loop: Server -> U32 -> U32 -> [IO, MVar] U32
 pump-all-h3-conns-loop srv qslot work =
   if ge-u32 qslot s-max-h3-slots then work
   else do
-    qconn <- quic-endpoint-conn-at srv.srv-quic-ep qslot
+    qconn <- conn-at srv.srv-quic-ep qslot
     w <- (
-      if quic-conn-is-valid qconn && quic-conn-is-established qconn then
+      if quic-conn/is-valid qconn && is-established qconn then
         let h3 = h3-conn-for-slot srv qslot in
-        if h3-conn-valid h3 then do
-          h3-conn-init-quic-streams h3 qconn
+        if v3-conn/valid h3 then do
+          init-quic-streams h3 qconn
           w1 <- pump-h3-streams-loop srv h3 qconn 8 0
           w2 <- pump-h3-dgrams-loop srv h3 qconn 8 0
           wrapping-add-u32 w1 w2
@@ -2240,7 +2283,7 @@ pump-all-h3-conns-loop srv qslot work =
     pump-all-h3-conns-loop srv (wrapping-add-u32 qslot 1) (wrapping-add-u32 work w)
 
 #[diverges]
-drain-udp-rx-loop: HttpServer -> Fd -> U64 -> U32 -> U32 -> [IO, MVar] U32
+drain-udp-rx-loop: Server -> Fd -> U64 -> U32 -> U32 -> [IO, MVar] U32
 drain-udp-rx-loop srv ufd now-ns budget done =
   if ge-u32 done budget then done
   else do
@@ -2249,45 +2292,45 @@ drain-udp-rx-loop srv ufd now-ns budget done =
       retry-buf = addr-at srv.srv-slab s-off-udp-retry
       src-sa = addr-at srv.srv-slab s-off-udp-src-sa
       src-len = addr-at srv.srv-slab s-off-udp-src-len
-    nr <- darwin-udp-recvfrom-dma ufd rx-buf 2048 src-sa src-len
+    nr <- udp-recvfrom-dma ufd rx-buf 2048 src-sa src-len
     if le-i32 nr 0 then done
       else do
-        ip <- darwin-sockaddr-read-ip-dma src-sa
-        port <- darwin-sockaddr-read-port-dma src-sa
+        ip <- sockaddr-read-ip-dma src-sa
+        port <- sockaddr-read-port-dma src-sa
         let peer-u64 = pack-udp-peer ip port
-        quic-endpoint-set-require-retry srv.srv-quic-ep (if dos-should-require-quic-retry srv.srv-dos-guard then 1 else 0)
-        out <- quic-endpoint-on-datagram srv.srv-quic-ep rx-buf (wrapping-i32-to-u32 nr) peer-u64 now-ns retry-buf 1024
+        set-require-retry srv.srv-quic-ep (if should-require-quic-retry srv.srv-dos-guard then 1 else 0)
+        out <- endpoint/on-datagram srv.srv-quic-ep rx-buf (wrapping-i32-to-u32 nr) peer-u64 now-ns retry-buf 1024
         (
           if eq-u8 out.eprx-status ep-rx-new-conn then do
-            dos-on-quic-initial srv.srv-dos-guard (dos-ip-v4 ip) now-ns True
+            on-quic-initial srv.srv-dos-guard (ip-v4 ip) now-ns True
             ()
           else ())
         (
           if eq-u8 out.eprx-status ep-rx-retry-sent && gt-u32 out.eprx-retry-len 0 then do
-            darwin-udp-sendto-dma ufd retry-buf out.eprx-retry-len src-sa
+            udp-sendto-dma ufd retry-buf out.eprx-retry-len src-sa
             ()
           else ())
         drain-udp-rx-loop srv ufd now-ns budget (wrapping-add-u32 done 1)
 
 #[diverges]
-drain-udp-tx-loop: HttpServer -> Fd -> U64 -> U32 -> U32 -> [IO, MVar] U32
+drain-udp-tx-loop: Server -> Fd -> U64 -> U32 -> U32 -> [IO, MVar] U32
 drain-udp-tx-loop srv ufd now-ns budget sent =
   if ge-u32 sent budget then sent
   else do
     let
       tx-buf = addr-at srv.srv-slab s-off-udp-tx
       dst-sa = addr-at srv.srv-slab s-off-udp-dst-sa
-    b <- quic-endpoint-poll-tx srv.srv-quic-ep tx-buf 2048 now-ns
-    if not (quic-gso-burst-ok b) then sent
+    b <- endpoint/poll-tx srv.srv-quic-ep tx-buf 2048 now-ns
+    if not (gso-burst-ok b) then sent
       else do
-        darwin-sockaddr-write-dma dst-sa (unpack-udp-ip b.gso-peer-addr) (unpack-udp-port b.gso-peer-addr)
-        darwin-udp-sendto-dma ufd tx-buf b.gso-total-len dst-sa
+        sockaddr-write-dma dst-sa (unpack-udp-ip b.gso-peer-addr) (unpack-udp-port b.gso-peer-addr)
+        udp-sendto-dma ufd tx-buf b.gso-total-len dst-sa
         drain-udp-tx-loop srv ufd now-ns budget (wrapping-add-u32 sent 1)
 
 #[no-alloc]
-noop-compat-handler: HttpServer -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32
+noop-compat-handler: Server -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32
 noop-compat-handler srv _ _ tx-base tx-pos tx-cap ka-u8 =
-  http-server-serialize-h1-dma srv tx-base tx-pos tx-cap (tier1-response-empty ()) (ne-u8 ka-u8 0)
+  serialize-h1-dma srv tx-base tx-pos tx-cap (tier1-response-empty ()) (ne-u8 ka-u8 0)
 
 -- | Unified single-port worker tick with an optional Tier-2 `Net.Http.Compat`
 -- handler callback (`compat-fn`).
@@ -2298,28 +2341,28 @@ noop-compat-handler srv _ _ tx-base tx-pos tx-cap ka-u8 =
 --   3. Non-blocking TCP accept + protocol auto-detect (H1 / H2C / TLS / WS / gRPC / Static)
 --   4. Live UDP `SO_REUSEPORT` QUIC + HTTP/3 + RFC 9297 H3 Datagram pump
 -- Returns total work items serviced in this tick.
-http-server-worker-tick-with-compat: HttpServer -> U64 -> U64
-  -> (HttpServer -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
+worker-tick-with-compat: Server -> U64 -> U64
+  -> (Server -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
   -> [IO, MVar] U32
-http-server-worker-tick-with-compat srv timeout-ns wall-ns-opt compat-fn =
+worker-tick-with-compat srv timeout-ns wall-ns-opt compat-fn =
   let base = srv.srv-slab in
   if eq-u64 base 0 then 0
   else do
     stat-inc base s-off-stat-ticks
-    now-ns <- darwin-clock-monotonic-ns
-    wall-ns <- if ne-u64 wall-ns-opt 0 then wall-ns-opt else darwin-clock-wall-ns
+    now-ns <- clock-monotonic-ns
+    wall-ns <- if ne-u64 wall-ns-opt 0 then wall-ns-opt else clock-wall-ns
     coarse-date-refresh srv.srv-clock (div-u64 wall-ns 1000000000)
     let cqe-buf = addr-at base s-off-cqe-scratch
-    darwin-reactor-poll srv.srv-reactor timeout-ns cqe-buf 64
-    tfd <- http-server-tcp-fd srv
+    poll srv.srv-reactor timeout-ns cqe-buf 64
+    tfd <- tcp-fd srv
     acc <- if fd-is-valid tfd then accept-pending-tcp-loop srv tfd now-ns 16 0 else 0
     max-c <- raw-load-u32 (addr-at base s-off-max-conns)
     tcp-w <- service-all-tcp-loop srv 0 max-c now-ns compat-fn 0
-    ufd <- http-server-udp-fd srv
+    ufd <- udp-fd srv
     udp-w <- (
       if fd-is-valid ufd then do
         rx-n <- drain-udp-rx-loop srv ufd now-ns 32 0
-        quic-endpoint-step-crypto-all srv.srv-quic-ep now-ns
+        step-crypto-all srv.srv-quic-ep now-ns
         h3-n <- pump-all-h3-conns-loop srv 0 0
         tx-n <- drain-udp-tx-loop srv ufd now-ns 32 0
         wrapping-add-u32 rx-n (wrapping-add-u32 h3-n tx-n)
@@ -2328,9 +2371,9 @@ http-server-worker-tick-with-compat srv timeout-ns wall-ns-opt compat-fn =
 
 -- | Unified single-port worker tick over live `Engine.Reactor.Darwin`
 -- (`kqueue` + `writev` + `sendfile` + UDP HTTP/3) using registered Tier-1 routes.
-http-server-worker-tick: HttpServer -> U64 -> U64 -> [IO, MVar] U32
-http-server-worker-tick srv timeout-ns wall-ns-opt =
-  http-server-worker-tick-with-compat srv timeout-ns wall-ns-opt noop-compat-handler
+worker-tick: Server -> U64 -> U64 -> [IO, MVar] U32
+worker-tick srv timeout-ns wall-ns-opt =
+  worker-tick-with-compat srv timeout-ns wall-ns-opt noop-compat-handler
 
 -- =========================================================================
 -- 8. Deterministic `Engine.Sim` Unified Worker Tick (`http-server-sim-tick`)
@@ -2340,46 +2383,46 @@ http-server-worker-tick srv timeout-ns wall-ns-opt =
 -- simulated TCP stream `sim-tcp-fd` (HTTP/1.1) and/or simulated UDP socket
 -- `sim-udp-fd` (QUIC + HTTP/3), advancing `CoarseClockCache` from virtual
 -- `sim-world-wall-now` with zero OS network syscalls.
-http-server-sim-tick: forall (r: Region). SimWorld r -> HttpServer -> Fd -> Fd -> [IO, Mut r, MVar] U32
-http-server-sim-tick w srv sim-tcp-fd sim-udp-fd =
+sim-tick: forall (r: Region). World r -> Server -> Fd -> Fd -> [IO, Mut r, MVar] U32
+sim-tick w srv sim-tcp-fd sim-udp-fd =
   let base = srv.srv-slab in
   if eq-u64 base 0 then 0
   else do
     stat-inc base s-off-stat-ticks
-    wall-ns <- time-ns-value (sim-world-wall-now w)
+    wall-ns <- time-ns-value (world-wall-now w)
     coarse-date-refresh srv.srv-clock (div-u64 wall-ns 1000000000)
     tcp-work <- (
       if fd-is-valid sim-tcp-fd then
-        case sim-tcp-recv w sim-tcp-fd 4096 of
+        case tcp-recv w sim-tcp-fd 4096 of
           Err _ -> 0
           Ok req-bytes ->
-            let n = bytes-len req-bytes in
+            let n = bytes/len req-bytes in
             if n == 0 then 0
             else do
               let
-                n32 = wrapping-i64-to-u32 (bytes-len-i64 req-bytes)
+                n32 = wrapping-i64-to-u32 (len-i64 req-bytes)
                 rx-buf = addr-at (conn-slot-base base 0) 4096
                 tx-buf = addr-at (conn-slot-base base 0) 10240
                 h1-addr = addr-at (conn-slot-base base 0) 64
-              h1-conn-slot-init h1-addr 16
+              h1-slot-init h1-addr 16
               copy-bytes-to-dma req-bytes 0 rx-buf n
               let
                 hdrs-addr = addr-at base s-off-sim-tmp-hdrs
                 rv-addr = addr-at base s-off-sim-tmp-rv
-              tx-len <- http-server-dispatch-h1-dma srv h1-addr rx-buf 0 n32 hdrs-addr rv-addr tx-buf 0 c-buf-cap
+              tx-len <- dispatch-h1-dma srv h1-addr rx-buf 0 n32 hdrs-addr rv-addr tx-buf 0 c-buf-cap
               if gt-u32 tx-len 0 then do
-                  let out-b = bytes-new (u32-to-nat tx-len)
+                  let out-b = bytes/new (u32-to-nat tx-len)
                   copy-dma-to-bytes tx-buf out-b 0 (u32-to-nat tx-len)
-                  ignore (sim-tcp-send w sim-tcp-fd out-b)
+                  ignore (tcp-send w sim-tcp-fd out-b)
                   1
                 else 0
       else 0)
     udp-work <- (
       if fd-is-valid sim-udp-fd then do
         let scratch = addr-at base s-off-udp-rx
-        n-ep <- quic-endpoint-step w sim-udp-fd srv.srv-quic-ep scratch 16
+        n-ep <- step w sim-udp-fd srv.srv-quic-ep scratch 16
         h3-n <- pump-all-h3-conns-loop srv 0 0
-        n-ep2 <- quic-endpoint-step w sim-udp-fd srv.srv-quic-ep scratch 16
+        n-ep2 <- step w sim-udp-fd srv.srv-quic-ep scratch 16
         wrapping-add-u32 n-ep (wrapping-add-u32 h3-n n-ep2)
       else 0)
     wrapping-add-u32 tcp-work udp-work

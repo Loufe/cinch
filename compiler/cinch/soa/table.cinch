@@ -15,6 +15,9 @@
 --     `lookup-or`, `all-satisfy`, `any-satisfy`, `zip-or-masks`) eliminate
 --     bespoke monomorphic list loops duplicated across compiler modules.
 
+import text/lex as lex
+import data/hash-map as hash-map
+import data/bool as bool
 import algebra/monoid (Monoid, mempty, mconcat)
 import algebra/semigroup (Semigroup, (<>))
 import category/foldable (Foldable, foldl, foldr, any, all, elem, find)
@@ -28,8 +31,7 @@ import cinch/soa/index (
 )
 import data/hash (Hash)
 import data/hash-map (
-  HashMap, hash-map-empty, hash-map-insert, hash-map-lookup,
-  hash-map-insert-nat, hash-map-lookup-nat
+  HashMap, empty, insert-nat, lookup-nat
 )
 import data/list (List, Nil, Cons, reverse)
 import data/machine (
@@ -42,7 +44,7 @@ import data/machine (
 import data/option (Option, None, Some)
 import function/combinators (($), (|>))
 import relation/eq (Eq)
-import text/lex (span-start, span-end, span-line, span-col)
+import text/lex (span-start, span-end, span-col)
 import text/lex/token (Span)
 
 export SpanTable (..), span-table-empty, span-table-with-capacity, span-table-len
@@ -91,7 +93,7 @@ span-table-push tbl sp = case tbl of
       next = SpanTable {
         starts = arraylist-push ss (span-start sp),
         ends = arraylist-push es (span-end sp),
-        lines = arraylist-push ls (span-line sp),
+        lines = arraylist-push ls (lex/span-line sp),
         cols = arraylist-push cs (span-col sp),
       }
     in (next, idx)
@@ -244,7 +246,7 @@ instance Eq_DenseBitSet: Eq DenseBitSet
       nb = arraylist-length b.words
       n = if gt-u64 na nb then na else nb
     in bitset-eq-loop a.words b.words 0 n
-  (/=) a b = not (a == b)
+  (/=) a b = bool/not (a == b)
 
 -- ------------------------------------------------------------------
 -- SlotIndex: O(1) dense Nat -> SoA slot index with sparse HashMap spillover
@@ -264,7 +266,7 @@ slot-dense-max-gap = 64
 slot-index-empty: SlotIndex
 slot-index-empty = SlotIndex {
   dense = arraylist-empty,
-  overflow = hash-map-empty,
+  overflow = empty,
 }
 
 #[diverges]
@@ -280,8 +282,8 @@ slot-index-lookup key idx =
   in if lt-u64 raw (arraylist-length idx.dense) then
     case arraylist-get idx.dense raw of
       Some slot | ne-u64 slot opt-idx-none-sentinel -> Some slot
-      _ -> hash-map-lookup-nat key idx.overflow
-  else hash-map-lookup-nat key idx.overflow
+      _ -> lookup-nat key idx.overflow
+  else lookup-nat key idx.overflow
 
 slot-index-insert: Nat -> U64 -> SlotIndex -> SlotIndex
 slot-index-insert key slot idx =
@@ -300,7 +302,7 @@ slot-index-insert key slot idx =
           let padded = pad-absent-slots idx.dense raw
           in arraylist-push padded slot
     in SlotIndex { ..idx, dense = next-dense }
-  else SlotIndex { ..idx, overflow = hash-map-insert-nat key slot idx.overflow }
+  else SlotIndex { ..idx, overflow = insert-nat key slot idx.overflow }
 
 -- ------------------------------------------------------------------
 -- Shared polymorphic collection combinators
@@ -310,14 +312,14 @@ slot-index-insert key slot idx =
 -- Preserves first-entry-wins shadowing semantics via right fold (matching
 -- `List` shadowing across resolution & elaboration).
 index-by: forall k v. (h: Hash k, e: Eq k) => (v -> k) -> List v -> HashMap k v
-index-by key-of xs = index-by-into key-of xs hash-map-empty
+index-by key-of xs = index-by-into key-of xs empty
 
 index-by-into: forall k v. (h: Hash k, e: Eq k) => (v -> k) -> List v -> HashMap k v -> HashMap k v
-index-by-into key-of xs base = foldr (\v acc -> hash-map-insert (key-of v) v acc) base xs
+index-by-into key-of xs base = foldr (\v acc -> hash-map/insert (key-of v) v acc) base xs
 
 -- | HashMap lookup with an explicit default value.
 lookup-or: forall k v. (h: Hash k, e: Eq k) => v -> k -> HashMap k v -> v
-lookup-or fallback key m = case hash-map-lookup key m of
+lookup-or fallback key m = case hash-map/lookup key m of
   Some v -> v
   None -> fallback
 

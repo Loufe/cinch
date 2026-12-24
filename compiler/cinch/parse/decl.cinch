@@ -1,18 +1,21 @@
 
+import text/lex as lex
+import data/string as string
+import cinch/ast as ast
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/ast
 import cinch/report
-import text/lex (span-start, span-line, span-col, Token, TVar, TCon, TColon, TInt, TWord, TPunct, TAttr, TEOF, LToken, lt-virtual, lt-token)
+import text/lex (span-start, span-col, Token, TVar, TCon, TColon, TInt, TWord, TPunct, TAttr, TEOF, LToken, lt-virtual, lt-token)
 import text/lex/token (Span)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
-import data/array
+import data/array as array
 import data/bool
 import data/bytes
-import data/char
+import data/char hiding (eq)
 import data/list
-import data/nat
+import data/nat hiding (add)
 import data/option (Option, None, Some)
-import data/string
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/show (nat-to-string)
 import algebra/semigroup
 import function/combinators (fst)
@@ -40,8 +43,8 @@ import cinch/parse/pragma (parse-marked-decl, parse-named-sig-or-eq, parse-opaqu
 import cinch/parse/pragma (parse-repr-justify, parse-rewrite, parse-sig-or-eq, parse-static, parse-type-or-family, parse-upgrade)
 import cinch/parse/pragma (liveness-attribute, parse-when-atoms, split-specialize-clause, when-attribute, wrap-derive-decl)
 
-export DeriveExpandState (..), JsonDeriveOptions (..), derive-generic-alias, derive-json-generic-alias
-export derive-json-types-alias, derive-string-alias, meta-attr-marker-owner, parse-block
+export DeriveExpandState (..), JsonDeriveOptions (..)
+export meta-attr-marker-owner, parse-block
 export parse-json-attr-bool, parse-json-attr-casing, submodule-marker-owner, unquote-json-attr-str
 
 decl-fuel: List LToken -> Bytes -> Nat
@@ -148,7 +151,7 @@ repr-arguments = attribute-argument "repr"
 attribute-argument: String -> String -> Option String
 attribute-argument family text = let trimmed = string-strip text in
   case string-index-of "(" trimmed of
-    Some open-u -> let open = u64-to-nat-clamped open-u in let end = string-length trimmed in
+    Some open-u -> let open = u64-to-nat-clamped open-u in let end = string/length trimmed in
       if string-strip (string-take open-u trimmed) == family && open + 2 <= end
         && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")"
       then Some (string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed))) else None
@@ -377,7 +380,7 @@ finalize-wrapper-decl fuel site repr d tail src fix acc =
 parse-static-nat: List Char -> Nat -> Option Nat
 parse-static-nat digits n = case digits of
   [] -> Some n
-  ch : rest -> let code = char-code ch in
+  ch : rest -> let code = code ch in
     if code < 48 || code > 57 then None
     else parse-static-nat rest (n * 10 + (code - 48))
 
@@ -392,7 +395,7 @@ is-pow2-loop fuel wanted cur =
 parse-static-align: String -> Result String Nat
 parse-static-align raw =
   let trimmed = string-strip raw in
-  if string-length trimmed == 0 then Err "static alignment must be a positive power of two"
+  if string/length trimmed == 0 then Err "static alignment must be a positive power of two"
   else case parse-static-nat (unpack trimmed) 0 of
     Some n -> if n > 0 && is-pow2-loop (n + 1) n 1 then Ok n else Err "static alignment must be a positive power of two"
     None -> Err "static alignment must be a positive power of two"
@@ -400,17 +403,17 @@ parse-static-align raw =
 static-attribute: String -> Option (Result String (Option Bool, Option Nat))
 static-attribute text =
   let trimmed = string-strip text in
-  let end = string-length trimmed in
+  let end = string/length trimmed in
   let open = (case string-index-of "(" trimmed of Some pos -> u64-to-nat-clamped pos; None -> end) in
   let family = string-strip (string-take (nat-to-u64-clamped open) trimmed)
       arg = (if open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then string-strip (string-take (nat-to-u64-clamped (end - (open + 2))) (string-drop (nat-to-u64-clamped (open + 1)) trimmed)) else "")
   in if family == "static_mut" || family == "static-mut" || family == "thread_local" || family == "thread-local" then
     let is-tls = family == "thread_local" || family == "thread-local" in
     if open == end then Some (Ok (Some is-tls, None))
-    else if string-starts-with "align(" arg && string-ends-with ")" arg && 7 <= string-length arg then
-      let inner = string-take (nat-to-u64-clamped (string-length arg - 7)) (string-drop 6 arg) in
+    else if string-starts-with "align(" arg && string-ends-with ")" arg && 7 <= string/length arg then
+      let inner = string-take (nat-to-u64-clamped (string/length arg - 7)) (string-drop 6 arg) in
       Some (case parse-static-align inner of Ok al -> Ok (Some is-tls, Some al); Err msg -> Err msg)
-    else Some (Err (string-concat-all ["`#[", family, "]` takes no arguments or `align(N)`"]))
+    else Some (Err (concat-all ["`#[", family, "]` takes no arguments or `align(N)`"]))
   else if family == "align" then
     if open == end then Some (Err "static alignment must be a positive power of two")
     else Some (case parse-static-align arg of Ok al -> Ok (None, Some al); Err msg -> Err msg)
@@ -785,10 +788,10 @@ parse-decl fuel toks src fix =
       TVar s | s == "shape" || s == "effects" -> case rest of
         key : eq : open : more | is-punct-t (lt-token eq) "=" -> case lt-token key of
           TCon name | s == "shape" && is-punct-t (lt-token open) "{" -> case parse-field-list (open : more) src [] of
-            POk fields tail -> POk (DRecord (sp-of t) (string-concat "$shape$" name) [] fields) tail
+            POk fields tail -> POk (DRecord (sp-of t) (string/concat "$shape$" name) [] fields) tail
             PBad -> PBad
           TCon name | s == "effects" && is-punct-t (lt-token open) "[" -> case effect-row-items-f more src [] [] (fuel - 1) of
-            POk row (close : tail) | is-punct-t (lt-token close) "]" -> POk (DSig (sp-of t) (string-concat "$effects$" name) row) tail
+            POk row (close : tail) | is-punct-t (lt-token close) "]" -> POk (DSig (sp-of t) (string/concat "$effects$" name) row) tail
             _ -> PBad
           _ -> parse-sig-or-eq toks src fix
         _ -> parse-sig-or-eq toks src fix
@@ -947,8 +950,8 @@ parse-compile-time-declaration fuel staged toks src fix =
         POk patterns (equals : quote : tail) | is-punct-t (lt-token equals) "=" && stage-word-t (lt-token quote) "quoteDecls" ->
           let (site, block) = case expect-word-t tail "where" of POk wsp after -> (wsp, after); PBad -> (sp-of quote, tail) in
           (case parse-block-f (fuel - 1) block src fix of
-            POk declarations rest -> let end = case rest of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (bytes-len src) in
-              let range = Span (span-start site) end (span-line site) (span-col site)
+            POk declarations rest -> let end = case rest of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (len src) in
+              let range = Span (span-start site) end (lex/span-line site) (span-col site)
                   body = DDeclarationMacro (sp-of keyword) name patterns (decl-spine range declarations)
               in POk (if staged then DStage (sp-of keyword) body else body) rest
             PBad -> PBad)
@@ -1105,7 +1108,7 @@ parse-export toks src = case toks of
     -- refused by name instead of being read as a plain export of the
     -- name before the parenthesis.
     Some (site, message) -> POk (DUnmodeled site message) boundary
-    None -> case export-items (list-length body + 1) rest [] of
+    None -> case export-items (length-nat body + 1) rest [] of
       POk items rest1 -> if at-boundary rest1 then
         POk (DExport (sp-of t) (slice-src src (run-span toks body)) items) rest1
         else PBad
@@ -1138,7 +1141,7 @@ export-name-t t = case t of
   TWord name -> True
   _ -> False
 same-source-line: Span -> Span -> Bool
-same-source-line first second = span-line first == span-line second
+same-source-line first second = lex/span-line first == lex/span-line second
 
 #[decreases(fuel)]
 export-items: Nat -> List LToken -> List ExportItem -> Ps (List ExportItem)
@@ -1507,7 +1510,7 @@ parse-resolve-instance-head fuel sp named toks src fix =
             POk (first : more) after-clauses ->
               let ladder = case name of
                     Some n -> n
-                    None -> string-concat-all ["r", nat-to-string (u64-to-nat-clamped (span-line sp)), "_", nat-to-string (u64-to-nat-clamped (span-col sp))]
+                    None -> concat-all ["r", nat-to-string (u64-to-nat-clamped (lex/span-line sp)), "_", nat-to-string (u64-to-nat-clamped (span-col sp))]
                   free = reverse (collect-free-inst-vars target (inst-param-names explicit) [])
                   params = explicit <> map (\v -> TypeParam sp v None False) free
                   declaration = DResolve sp (not named) ladder params target parent (decl-spine sp (first : more))
@@ -1626,8 +1629,8 @@ is-lower-inst-tyvar s =
     Some _ -> False
     None -> case string-index-of "." s of
       Some _ -> False
-      None -> case string-char-at s 0 of
-        Some c -> let code = char-code c in 97 <= code && code <= 122
+      None -> case char-at s 0 of
+        Some c -> let code = code c in 97 <= code && code <= 122
         None -> False
 
 add-free-inst-var: String -> List String -> List String -> List String
@@ -1809,7 +1812,7 @@ derive-attribute text =
   else case string-index-of "(" trimmed of
     Some open-u ->
       let open = u64-to-nat-clamped open-u
-          end = string-length trimmed
+          end = string/length trimmed
       in if string-strip (string-take open-u trimmed) == "derive" && open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then
         let inner = string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed))
             items = parse-csv-nonempty inner
@@ -1827,7 +1830,7 @@ json-attribute text =
   else case string-index-of "(" trimmed of
     Some open-u ->
       let open = u64-to-nat-clamped open-u
-          end = string-length trimmed
+          end = string/length trimmed
       in if string-strip (string-take open-u trimmed) == "json" && open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then
         let inner = string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed)) in
         if inner == "" then Some (Err "`#[json(...)]` requires at least one option")
@@ -1928,16 +1931,16 @@ unescape-json-attr-chars: List Char -> Result String (List Char)
 unescape-json-attr-chars cs = case cs of
   [] -> Ok []
   ch : rest ->
-    if char-code ch == 92 then
+    if code ch == 92 then
       case rest of
         [] -> Err "unterminated escape in `#[json(...)]` string"
         e : more ->
           let decoded =
-                if char-code e == 34 then '"'
-                else if char-code e == 92 then '\\'
-                else if char-code e == 110 then '\n'
-                else if char-code e == 116 then '\t'
-                else if char-code e == 114 then '\r'
+                if code e == 34 then '"'
+                else if code e == 92 then '\\'
+                else if code e == 110 then '\n'
+                else if code e == 116 then '\t'
+                else if code e == 114 then '\r'
                 else e in
           case unescape-json-attr-chars more of
             Err err -> Err err
@@ -1949,7 +1952,7 @@ unescape-json-attr-chars cs = case cs of
 unquote-json-attr-str: String -> String -> Result String String
 unquote-json-attr-str raw key =
   let s = string-strip raw
-      n = string-length s
+      n = string/length s
   in if n < 2 || string-take 1 s /= "\"" || string-drop (nat-to-u64-clamped (n - 1)) s /= "\"" then
     Err ("`#[json(" <> key <> " = ...)]` expects a quoted string literal")
   else
@@ -1973,18 +1976,6 @@ parse-json-attr-casing raw key = case unquote-json-attr-str raw key of
   Ok s ->
     if s == "identity" || s == "snake_case" || s == "camel_case" || s == "kebab_case" then Ok s
     else Err ("unknown `" <> key <> "` value `" <> s <> "` in `#[json(...)]`")
-
-derive-generic-alias: String
-derive-generic-alias = "__CinchGeneric"
-
-derive-json-types-alias: String
-derive-json-types-alias = "__CinchJsonTypes"
-
-derive-json-generic-alias: String
-derive-json-generic-alias = "__CinchJsonGeneric"
-
-derive-string-alias: String
-derive-string-alias = "__CinchString"
 
 data DeriveExpandState = {
   need-generic: Bool,

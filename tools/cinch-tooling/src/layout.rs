@@ -63,7 +63,7 @@ pub fn check_compiler_architecture(root:&Path)->Result<Vec<String>>{
    errors.push(format!("compiler/{module}.cinch: {loc} LOC exceeds ceiling of {limit} LOC (split a cohesive submodule per compiler/AGENTS.md)"));
   }
   let (imports,is_facade)=parse_cinch_imports_and_facade(&text);
-  if is_facade{facades.insert(module.clone());}
+  if is_facade&&!module.starts_with("cinch/library"){facades.insert(module.clone());}
   mod_imports.insert(module,imports);
  }
  for (module,imports) in &mod_imports{
@@ -71,7 +71,16 @@ pub fn check_compiler_architecture(root:&Path)->Result<Vec<String>>{
   let is_type_or_core=module.starts_with("cinch/type/")||module.starts_with("cinch/core/")||module=="cinch/nominal";
   let is_infer_or_foreign=module.starts_with("cinch/foreign/")||module=="cinch/layout"||module.starts_with("cinch/infer/");
   let is_pipeline=module=="cinch/pipeline"||module.starts_with("cinch/pipeline/");
+  let is_library=module=="cinch/library"||module.starts_with("cinch/library/");
+  let is_refactor=module=="cinch/refactor"||module.starts_with("cinch/refactor/");
+  let is_l5=is_library||is_refactor||is_pipeline||module.starts_with("cinch/lsp")||module.starts_with("cinch/repl/")||module.starts_with("cinch/pkg/")||module.starts_with("cinch/watch/")||module.starts_with("cinch/cxx/")||module.starts_with("cinch/doc/")||module=="cinch/model-cli"||module=="cinch/bench-runner"||module=="cinch/test-runner"||module=="cinch/core/cli"||module=="cinch/meta/cli"||module=="cinch/meta/fix";
   for dep in imports{
+   if (dep=="cinch/library"||dep.starts_with("cinch/library/"))&&!is_l5{
+    errors.push(format!("compiler/{module}.cinch: layer inversion: L0-L4 module must not import public library module {dep}"));
+   }
+   if is_refactor&&dep.starts_with("cinch/")&&dep!="cinch/library"&&!dep.starts_with("cinch/library/")&&dep!="cinch/refactor"&&!dep.starts_with("cinch/refactor/"){
+    errors.push(format!("compiler/{module}.cinch: refactor module must import compiler functionality only through cinch/library, not {dep}"));
+   }
    if facades.contains(dep){
     errors.push(format!("compiler/{module}.cinch: imports legacy facade {dep} (import the exact submodule instead; see compiler/AGENTS.md)"));
    }

@@ -21,13 +21,21 @@
 -- Module scheme (design/base-library.md): the type's home carries its
 -- instance family (the parked-instance deviation of D159 is over).
 
+import data/bytes-builder as bytes-builder
+import data/bytes as bytes
+import data/nat as nat
 import algebra/arithmetic
-import data/nat
-import data/int
-import data/option
-import data/list
-import data/bytes
-import data/bytes-builder
+import data/nat hiding (from-int, from-i64)
+import data/int hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (map)
+import data/list hiding (concat, is-empty, length)
+import data/bytes hiding (from-list, compare, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, len, new)
+import data/bytes-builder (
+  BytesBuilder, u64-dec-len, write-u64-dec-padded, format-u64-hex-bytes, new, with-capacity,
+  with-headroom, is-empty, reserve, clear, push-u8, push-bytes, prepend-bytes, push-repeat,
+  push-i64-dec, push-u64-dec, push-hex-u64, push-utf8-char, push-builder, finish, flush-span, sink-new,
+  sink-span-new, sink-flush, sink-finish, sink-push-u8, sink-push-bytes, sink-push-i64-dec,
+  sink-push-u64-dec, sink-push-hex-u64, sink-push-utf8-char)
 import prim/machine (
   wrapping-add-i64, wrapping-sub-i64, wrapping-mul-i64, eq-i64, ge-i64, lt-i64,
   bit-and-u8, ne-u8, eq-u64, bit-and-u64, bit-or-u64, bit-not-u64, wrapping-shl-u64,
@@ -43,11 +51,11 @@ import data/hash
 import algebra/semigroup
 import algebra/monoid
 
-export String, compare-bytes-from, copy-bytes-into, empty-string, pack, string-byte-index-from, string-byte-length, string-byte-length-i64, string-char-at, string-char-at-from, string-clone, string-compare, string-concat, string-concat-all, string-from-bytes, string-from-bytes-range, string-from-i64, string-from-u64, string-from-hex-u64, string-get-u8-at, string-join, string-length, string-length-from, string-load-le64-at, string-repeat, string-slice, string-to-bytes, string-utf8-first, string-utf8-last, unpack, utf8-at, utf8-scalar-at, utf8-char, utf8-cont, utf8-encode-into, utf8-encode-width, utf8-lead-payload, utf8-min, utf8-valid-from, utf8-width
-export string-from-nat, string-from-int, string-from-symbol
-export string-substring-index, string-has-substring, string-scalar-index, string-has-prefix, string-has-suffix
-export string-load-u128-at, string-utf8-at, string-slice-bytes, string-find-byte-from, string-find-substring-from
-export StringBuilder, StringSink
+export String, compare-bytes-from, copy-bytes-into, empty, pack, byte-index-from, byte-length, byte-length-i64, char-at, char-at-from, clone, compare, concat, concat-all, from-bytes, from-bytes-range, from-i64, from-u64, from-hex-u64, get-u8-at, join, length, length-from, load-le64-at, repeat, slice, to-bytes, utf8-first, utf8-last, unpack, utf8-at, utf8-scalar-at, utf8-char, utf8-cont, utf8-encode-into, utf8-encode-width, utf8-lead-payload, utf8-min, utf8-valid-from, utf8-width
+export from-nat, from-int, from-symbol
+export substring-index, has-substring, scalar-index, has-prefix, has-suffix
+export load-u128-at, char-at-width, slice-bytes, find-byte-from, find-substring-from
+export Builder, Sink
 export sb-new, sb-with-capacity, sb-with-headroom, sb-len, sb-is-empty, sb-reserve, sb-clear
 export sb-push-str, sb-push-line, sb-push-strs, sb-push-line-strs, sb-push-char, sb-push-ascii
 export sb-push-i64, sb-push-u64, sb-push-hex-u64, sb-push-repeat-ascii, sb-prepend-str, sb-push-builder
@@ -81,6 +89,11 @@ export with-string-sink, with-string-span-sink
 data String
   | StrBuf: Bytes -> String
 
+not-bool: Bool -> Bool
+not-bool b = case b of
+  True -> False
+  False -> True
+
 -- The backing buffer, for read-only internal use only (NOT
 -- exported): the functions below read it in place and never hand it
 -- out.
@@ -91,19 +104,19 @@ string-bytes-raw s = case s of
 -- A private copy of a buffer (the wrap/copy discipline).
 bytes-copy: Bytes -> Bytes
 bytes-copy b =
-  let out = bytes-new (bytes-len b) in
-  let u = copy-bytes-into out b 0 0 (bytes-len b) in
+  let out = bytes/new (bytes/len b) in
+  let u = copy-bytes-into out b 0 0 (bytes/len b) in
   out
 
 -- | Copy a string into independent immutable UTF-8 storage, including empty input.
 -- The mutable backing remains private and cannot alias any caller-owned byte buffer.
-string-clone: String -> String
-string-clone text = StrBuf (bytes-copy (string-bytes-raw text))
+clone: String -> String
+clone text = StrBuf (bytes-copy (string-bytes-raw text))
 
 -- A copy of the backing (the conversion out copies: the caller may
 -- mutate its copy freely and the `String` never changes).
-string-to-bytes: String -> Bytes
-string-to-bytes s = bytes-copy (string-bytes-raw s)
+to-bytes: String -> Bytes
+to-bytes s = bytes-copy (string-bytes-raw s)
 
 -- UTF-8 decoding rules: a lead byte gives the width; continuation
 -- bytes are 10xxxxxx; overlong encodings, surrogates, and values above
@@ -127,11 +140,11 @@ utf8-min w =
 -- The `k` continuation bytes from `i`: the caller has checked that
 -- they lie inside the buffer (`i + k <= bytes-len b`), so each read
 -- is in bounds and the obligation steps with the index.
-utf8-cont: (i + k <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (k: Nat) -> Nat -> Option Nat
+utf8-cont: (i + k <= bytes/len b) => (b: Bytes) -> (i: Nat) -> (k: Nat) -> Nat -> Option Nat
 utf8-cont b i k cp =
   if k == 0 then Some cp
   else
-    let y = bytes-get b i in
+    let y = get b i in
     if y < 128 then None
     else if y >= 192 then None
     else utf8-cont b (i + 1) (k - 1) (cp * 64 + (y - 128))
@@ -155,20 +168,20 @@ utf8-at b i = case utf8-scalar-at b i of
 -- width uniquely. Only the public pair API needs to build a tuple.
 utf8-scalar-at: Bytes -> Nat -> Option Char
 utf8-scalar-at b i =
-  if i >= bytes-len b then None
+  if i >= bytes/len b then None
   else
-    let x = bytes-get b i in
+    let x = get b i in
     let w = utf8-width x in
     if w == 0 then None
-    else if w == 1 then char-from-code x
-    else if i + w > bytes-len b then None
+    else if w == 1 then from-code x
+    else if i + w > bytes/len b then None
     else case utf8-cont b (i + 1) (w - 1) (utf8-lead-payload x w) of
       None -> None
-      Some cp -> if cp < utf8-min w then None else char-from-code cp
+      Some cp -> if cp < utf8-min w then None else from-code cp
 
 utf8-char: Nat -> Nat -> Option (Char, Nat)
 utf8-char cp w =
-  case char-from-code cp of
+  case from-code cp of
     None -> None
     Some c -> Some (c, w)
 
@@ -283,16 +296,16 @@ lookup-errors prev block =
 -- partial vector the first padding byte already rejects an unfinished
 -- sequence. Re-read the last full block and shuffle away the overlap.
 #[decreases(limit - at)]
-finish-blocks: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> U128 -> U128 -> Bool
+finish-blocks: (lim + 16 <= bytes/len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> U128 -> U128 -> Bool
 finish-blocks b lim limit at prev errors =
   if 0 <= at && at <= limit then
-    let block = bytes-load-u128-at b at in
+    let block = bytes/load-u128-at b at in
     finish-blocks b lim limit (wrapping-add-i64 at 16) block (simd-u8x16-or errors (lookup-errors prev block))
   else if at == wrapping-add-i64 limit 16 then
     no-errors (simd-u8x16-or errors (simd-u8x16-cmpgt prev 0xbfdfefffffffffffffffffffffffffff))
   else if 0 <= limit then
     let
-      last = bytes-load-u128-at b limit
+      last = bytes/load-u128-at b limit
       offset = wrapping-i64-to-u8 (wrapping-sub-i64 at limit)
       indices = simd-u8x16-add 0x0f0e0d0c0b0a09080706050403020100 (simd-u8x16-splat offset)
       tail = simd-u8x16-shuffle last indices
@@ -311,15 +324,15 @@ prim earlier: (at: { x: I64 | 0 <= x }) -> (gap: { g: I64 | 0 <= g }) -> { r: I6
 
 -- Validate four vectors in parallel and reject on the first bad group.
 #[decreases(limit - at)]
-validate-blocks: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> U128 -> Bool
+validate-blocks: (lim + 16 <= bytes/len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> U128 -> Bool
 validate-blocks b lim limit at prev =
   let last = wrapping-add-i64 at 48 in
   if 48 <= last && last <= limit && at <= limit then
     let
-      v3 = bytes-load-u128-at b last
-      v2 = bytes-load-u128-at b (earlier last 16)
-      v1 = bytes-load-u128-at b (earlier last 32)
-      v0 = bytes-load-u128-at b (earlier last 48)
+      v3 = bytes/load-u128-at b last
+      v2 = bytes/load-u128-at b (earlier last 16)
+      v1 = bytes/load-u128-at b (earlier last 32)
+      v0 = bytes/load-u128-at b (earlier last 48)
       left = simd-u8x16-or (lookup-errors prev v0) (lookup-errors v0 v1)
       right = simd-u8x16-or (lookup-errors v1 v2) (lookup-errors v2 v3)
     in if no-errors (simd-u8x16-or left right) then
@@ -344,27 +357,27 @@ max-four a b c d = max-lanes (max-lanes a b) (max-lanes c d)
 -- Switch permanently to lookup4 at the first non-ASCII group: mixed
 -- text need not pay for an ASCII test at every step.
 #[decreases(limit - at)]
-skip-ascii: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> Bool
+skip-ascii: (lim + 16 <= bytes/len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> Bool
 skip-ascii b lim limit at =
   let last = wrapping-add-i64 at 240 in
   if 240 <= last && last <= limit && at <= limit then
     let
-      v15 = bytes-load-u128-at b last
-      v14 = bytes-load-u128-at b (earlier last 16)
-      v13 = bytes-load-u128-at b (earlier last 32)
-      v12 = bytes-load-u128-at b (earlier last 48)
-      v11 = bytes-load-u128-at b (earlier last 64)
-      v10 = bytes-load-u128-at b (earlier last 80)
-      v9 = bytes-load-u128-at b (earlier last 96)
-      v8 = bytes-load-u128-at b (earlier last 112)
-      v7 = bytes-load-u128-at b (earlier last 128)
-      v6 = bytes-load-u128-at b (earlier last 144)
-      v5 = bytes-load-u128-at b (earlier last 160)
-      v4 = bytes-load-u128-at b (earlier last 176)
-      v3 = bytes-load-u128-at b (earlier last 192)
-      v2 = bytes-load-u128-at b (earlier last 208)
-      v1 = bytes-load-u128-at b (earlier last 224)
-      v0 = bytes-load-u128-at b (earlier last 240)
+      v15 = bytes/load-u128-at b last
+      v14 = bytes/load-u128-at b (earlier last 16)
+      v13 = bytes/load-u128-at b (earlier last 32)
+      v12 = bytes/load-u128-at b (earlier last 48)
+      v11 = bytes/load-u128-at b (earlier last 64)
+      v10 = bytes/load-u128-at b (earlier last 80)
+      v9 = bytes/load-u128-at b (earlier last 96)
+      v8 = bytes/load-u128-at b (earlier last 112)
+      v7 = bytes/load-u128-at b (earlier last 128)
+      v6 = bytes/load-u128-at b (earlier last 144)
+      v5 = bytes/load-u128-at b (earlier last 160)
+      v4 = bytes/load-u128-at b (earlier last 176)
+      v3 = bytes/load-u128-at b (earlier last 192)
+      v2 = bytes/load-u128-at b (earlier last 208)
+      v1 = bytes/load-u128-at b (earlier last 224)
+      v0 = bytes/load-u128-at b (earlier last 240)
       peak = max-four (max-four v0 v1 v2 v3) (max-four v4 v5 v6 v7) (max-four v8 v9 v10 v11) (max-four v12 v13 v14 v15)
     in if eq-u32 (simd-u8x16-movemask peak) 0 then skip-ascii b lim limit (wrapping-add-i64 at 256)
     else validate-blocks b lim limit at 0
@@ -374,36 +387,36 @@ skip-ascii b lim limit at =
 -- reading beyond the buffer, or counting any overlapping bytes twice.
 short-block: Bytes -> Nat -> U128
 short-block b i =
-  let n = bytes-len b in
+  let n = bytes/len b in
   if i + 8 <= n then
     let
-      first = bytes-load-le64 b i
-      last = bytes-load-le64 b (n - 8)
-      gap = wrapping-sub-i64 (nat-to-i64 n) (nat-to-i64 i)
+      first = load-le64 b i
+      last = load-le64 b (n - 8)
+      gap = wrapping-sub-i64 (to-i64 n) (to-i64 i)
       shift = wrapping-i64-to-u32 (wrapping-mul-i64 (wrapping-sub-i64 16 gap) 8)
     in simd-u64x2-pack first (if gap == 8 then 0 else wrapping-shr-u64 last shift)
   else if i + 4 <= n then
     let
-      first = u32-to-u64 (bytes-load-le32 b i)
-      last = u32-to-u64 (bytes-load-le32 b (n - 4))
-      gap = wrapping-sub-i64 (nat-to-i64 n) (nat-to-i64 i)
+      first = u32-to-u64 (load-le32 b i)
+      last = u32-to-u64 (load-le32 b (n - 4))
+      gap = wrapping-sub-i64 (to-i64 n) (to-i64 i)
       shift = wrapping-i64-to-u32 (wrapping-mul-i64 (wrapping-sub-i64 8 gap) 8)
       high = wrapping-shl-u64 (wrapping-shr-u64 last shift) 32
     in simd-u64x2-pack (bit-or-u64 first high) 0
   else
     let
-      a = if i < n then u8-to-u64 (bytes-get-u8 b i) else 0
-      c = if i + 1 < n then u8-to-u64 (bytes-get-u8 b (i + 1)) else 0
-      d = if i + 2 < n then u8-to-u64 (bytes-get-u8 b (i + 2)) else 0
+      a = if i < n then u8-to-u64 (get-u8 b i) else 0
+      c = if i + 1 < n then u8-to-u64 (get-u8 b (i + 1)) else 0
+      d = if i + 2 < n then u8-to-u64 (get-u8 b (i + 2)) else 0
     in simd-u64x2-pack (bit-or-u64 a (bit-or-u64 (wrapping-shl-u64 c 8) (wrapping-shl-u64 d 16))) 0
 
 validate-scalars: Bytes -> Nat -> Bool
 validate-scalars b i =
-  let n = bytes-len b in
+  let n = bytes/len b in
   if i >= n then i == n
-  else if i + 8 <= n && eq-u64 (bit-and-u64 (bytes-load-le64 b i) 0x8080808080808080) 0 then
+  else if i + 8 <= n && eq-u64 (bit-and-u64 (load-le64 b i) 0x8080808080808080) 0 then
     validate-scalars b (i + 8)
-  else if bytes-get b i < 128 then validate-scalars b (i + 1)
+  else if get b i < 128 then validate-scalars b (i + 1)
   else case utf8-scalar-at b i of
     None -> False
     Some c ->
@@ -416,74 +429,74 @@ validate-scalars b i =
 #[multiversion]
 utf8-valid-from: Bytes -> Nat -> Bool
 utf8-valid-from b i =
-  let n = bytes-len b in
+  let n = bytes/len b in
   if i > n then False
-  else if target-big-endian 0 || not (lookup-available 0) then validate-scalars b i
+  else if target-big-endian 0 || not-bool (lookup-available 0) then validate-scalars b i
   else if 16 <= n then
     let
       lim = n - 16
-      limit = nat-to-i64 lim
+      limit = to-i64 lim
     in
     -- The block loops step by up to 256, and their measure needs the step
     -- to be exact. No buffer is this long; the test is once per call.
     if limit <= 9223372036854775551 then
-      (if lim < 240 then validate-blocks b lim limit (nat-to-i64 i) 0
-       else skip-ascii b lim limit (nat-to-i64 i))
+      (if lim < 240 then validate-blocks b lim limit (to-i64 i) 0
+       else skip-ascii b lim limit (to-i64 i))
     else validate-scalars b i
   else if i == n then True
   else no-errors (lookup-errors 0 (short-block b i))
 
-string-from-bytes: Bytes -> Option String
-string-from-bytes b =
+from-bytes: Bytes -> Option String
+from-bytes b =
   -- The conversion in copies (the wrap/copy discipline): after
   -- wrapping, no alias of the caller's buffer can mutate the string.
   if utf8-valid-from b 0 then Some (StrBuf (bytes-copy b)) else None
 
-is-ascii-tail: (n <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (n: Nat) -> Bool
+is-ascii-tail: (n <= bytes/len b) => (b: Bytes) -> (i: Nat) -> (n: Nat) -> Bool
 is-ascii-tail b i n =
   if i < n then
-    if bytes-get b i < 128 then is-ascii-tail b (i + 1) n else False
+    if get b i < 128 then is-ascii-tail b (i + 1) n else False
   else True
 
 #[diverges]
-is-ascii-simd-loop: (lim + 16 <= bytes-len b) => (b: Bytes) -> (i: I64) -> (lim: Nat) -> Bool
+is-ascii-simd-loop: (lim + 16 <= bytes/len b) => (b: Bytes) -> (i: I64) -> (lim: Nat) -> Bool
 is-ascii-simd-loop b i lim =
-  if 0 <= i && nat-from-i64 i <= lim then
-    if eq-u32 (simd-u8x16-movemask (bytes-load-u128-at b i)) 0 then
+  if 0 <= i && nat/from-i64 i <= lim then
+    if eq-u32 (simd-u8x16-movemask (bytes/load-u128-at b i)) 0 then
       is-ascii-simd-loop b (wrapping-add-i64 i 16) lim
     else False
-  else eq-u32 (simd-u8x16-movemask (bytes-load-u128-at b (nat-to-i64 lim))) 0
+  else eq-u32 (simd-u8x16-movemask (bytes/load-u128-at b (nat/to-i64 lim))) 0
 
 is-ascii-bytes: Bytes -> Bool
 is-ascii-bytes b =
-  let n = bytes-len b in
+  let n = bytes/len b in
   if n == 0 then True
   else if 16 <= n then
     let lim = n - 16 in
     is-ascii-simd-loop b 0 lim
   else if 8 <= n then
     let
-      w0 = bytes-load-le64 b 0
-      w1 = bytes-load-le64 b (n - 8)
+      w0 = load-le64 b 0
+      w1 = load-le64 b (n - 8)
     in eq-u64 (bit-and-u64 (bit-or-u64 w0 w1) 0x8080808080808080) 0
   else if 4 <= n then
     let
-      w0 = bytes-load-le32 b 0
-      w1 = bytes-load-le32 b (n - 4)
+      w0 = load-le32 b 0
+      w1 = load-le32 b (n - 4)
     in eq-u32 (bit-and-u32 (bit-or-u32 w0 w1) 0x80808080) 0
   else is-ascii-tail b 0 n
 
 -- | Validate and copy `b[start..end)` into a fresh immutable `String` in one allocation.
 -- Uses a SWAR/SIMD ASCII fast path when all bytes in the slice have bit 7 clear.
-string-from-bytes-range: Bytes -> Nat -> Nat -> Option String
-string-from-bytes-range b start end =
-  let n = bytes-len b in
+from-bytes-range: Bytes -> Nat -> Nat -> Option String
+from-bytes-range b start end =
+  let n = bytes/len b in
   if start <= end && end <= n then
     let len = end - start in
-    if len == 0 then Some empty-string
+    if len == 0 then Some empty
     else
       let
-        out = bytes-new len
+        out = bytes/new len
         _ = copy-bytes-into out b 0 start len
       in if is-ascii-bytes out then Some (StrBuf out)
          else if utf8-valid-from out 0 then Some (StrBuf out)
@@ -494,53 +507,53 @@ foreign import ccall "cinch.runtime.symName" sym-name-bytes: Symbol -> Bytes
 
 -- | Interning checks UTF-8. Both the runtime and the staging evaluator
 -- return a fresh copy, so sealing it needs neither SIMD nor another copy.
-string-from-symbol: Symbol -> String
-string-from-symbol s = StrBuf (sym-name-bytes s)
+from-symbol: Symbol -> String
+from-symbol s = StrBuf (sym-name-bytes s)
 
-empty-string: String
-empty-string = StrBuf (bytes-new 0)
+empty: String
+empty = StrBuf (bytes/new 0)
 
-string-byte-length: String -> Nat
-string-byte-length s = bytes-len (string-bytes-raw s)
+byte-length: String -> Nat
+byte-length s = bytes/len (string-bytes-raw s)
 
 -- | Byte length of a `String` as a non-negative `I64`, read in place without copying.
-string-byte-length-i64: String -> { r: I64 | 0 <= r }
-string-byte-length-i64 s = bytes-len-i64 (string-bytes-raw s)
+byte-length-i64: String -> { r: I64 | 0 <= r }
+byte-length-i64 s = len-i64 (string-bytes-raw s)
 
 -- | Read one UTF-8 byte at `i` in place without copying or exposing the backing buffer.
 -- Returns `0` if `i` is out of bounds.
-string-get-u8-at: String -> I64 -> U8
-string-get-u8-at s i =
+get-u8-at: String -> I64 -> U8
+get-u8-at s i =
   let raw = string-bytes-raw s in
-  if 0 <= i && i < bytes-len-i64 raw then bytes-get-u8-at raw i else 0
+  if 0 <= i && i < len-i64 raw then bytes/get-u8-at raw i else 0
 
 -- | Read eight little-endian UTF-8 bytes at `i` in place without copying or exposing the backing.
 -- Returns `0` if `[i, i + 8)` does not lie within the string.
-string-load-le64-at: String -> I64 -> U64
-string-load-le64-at s i =
+load-le64-at: String -> I64 -> U64
+load-le64-at s i =
   let raw = string-bytes-raw s in
-  let n = bytes-len raw in
-  if 8 <= n && 0 <= i && nat-from-i64 i <= n - 8 then bytes-load-le64-at raw i else 0
+  let n = bytes/len raw in
+  if 8 <= n && 0 <= i && nat/from-i64 i <= n - 8 then bytes/load-le64-at raw i else 0
 
 -- | Read sixteen little-endian UTF-8 bytes at `i` in place without copying or exposing the backing.
 -- Returns `0` if `[i, i + 16)` does not lie within the string.
-string-load-u128-at: String -> I64 -> U128
-string-load-u128-at s i =
+load-u128-at: String -> I64 -> U128
+load-u128-at s i =
   let raw = string-bytes-raw s in
-  let n = bytes-len raw in
-  if 16 <= n && 0 <= i && nat-from-i64 i <= n - 16 then bytes-load-u128-at raw i else 0
+  let n = bytes/len raw in
+  if 16 <= n && 0 <= i && nat/from-i64 i <= n - 16 then bytes/load-u128-at raw i else 0
 
 -- | Decode one Unicode scalar and its UTF-8 byte width at byte offset `i` without copying.
-string-utf8-at: String -> Nat -> Option (Char, Nat)
-string-utf8-at s i = utf8-at (string-bytes-raw s) i
+char-at-width: String -> Nat -> Option (Char, Nat)
+char-at-width s i = utf8-at (string-bytes-raw s) i
 
 -- | Find the first occurrence of byte `needle` in `s[start..end)` without copying; returns `-1` if absent.
-string-find-byte-from: String -> I64 -> I64 -> U8 -> I64
-string-find-byte-from s start end needle = bytes-find-byte-from (string-bytes-raw s) start end needle
+find-byte-from: String -> I64 -> I64 -> U8 -> I64
+find-byte-from s start end needle = bytes/find-byte-from (string-bytes-raw s) start end needle
 
 -- | Find the first occurrence of `needle` bytes in `s[start..)` without copying; returns `-1` if absent.
-string-find-substring-from: String -> I64 -> Bytes -> I64
-string-find-substring-from s start needle = bytes-find-substring-from (string-bytes-raw s) start needle
+find-substring-from: String -> I64 -> Bytes -> I64
+find-substring-from s start needle = bytes/find-substring-from (string-bytes-raw s) start needle
 
 -- Pack two groups of four digits, most significant digit in the low
 -- byte, ready for a little-endian store. For 0 <= x < 10000, x * 5243
@@ -588,18 +601,18 @@ small-decimal x negative =
   let
     digits = decimal-eight 0 x
     width = if lt-u64 x 100 then (2: I64) else if lt-u64 x 1000 then 3 else 4
-    n = nat-from-i64 (mask-i64 (if negative then wrapping-add-i64 width 1 else width) 7)
+    n = nat/from-i64 (mask-i64 (if negative then wrapping-add-i64 width 1 else width) 7)
     shift = wrapping-i64-to-u32 (wrapping-sub-i64 64 (wrapping-mul-i64 width 8))
     first = with-sign (wrapping-shr-u64 digits shift) negative
-    b = bytes-new n
+    b = bytes/new n
     _ = if 4 <= n then
-          let _ = bytes-store-le32-at b 0 (wrapping-u64-to-u32 first) in
-          if 5 <= n then bytes-set-u8-at b 4 (wrapping-u64-to-u8 (wrapping-shr-u64 digits 56)) else ()
+          let _ = store-le32-at b 0 (wrapping-u64-to-u32 first) in
+          if 5 <= n then set-u8-at b 4 (wrapping-u64-to-u8 (wrapping-shr-u64 digits 56)) else ()
         else if 2 <= n then
           let
-            _ = bytes-set-u8-at b 0 (wrapping-u64-to-u8 first)
-            _ = bytes-set-u8-at b 1 (wrapping-u64-to-u8 (wrapping-shr-u64 first 8))
-          in if 3 <= n then bytes-set-u8-at b 2 (wrapping-u64-to-u8 (wrapping-shr-u64 first 16)) else ()
+            _ = set-u8-at b 0 (wrapping-u64-to-u8 first)
+            _ = set-u8-at b 1 (wrapping-u64-to-u8 (wrapping-shr-u64 first 8))
+          in if 3 <= n then set-u8-at b 2 (wrapping-u64-to-u8 (wrapping-shr-u64 first 16)) else ()
         else ()
   in b
 
@@ -613,14 +626,14 @@ word-decimal x negative =
     let digit = wrapping-u64-to-u8 (bit-or-u64 48 x) in
     if negative then
       let
-        b = bytes-new 2
-        _ = bytes-set-u8-at b 0 45
-        _ = bytes-set-u8-at b 1 digit
+        b = bytes/new 2
+        _ = set-u8-at b 0 45
+        _ = set-u8-at b 1 digit
       in b
     else
       let
-        b = bytes-new 1
-        _ = bytes-set-u8-at b 0 digit
+        b = bytes/new 1
+        _ = set-u8-at b 0 digit
       in b
   else if lt-u64 x 10000 then small-decimal x negative
   else if lt-u64 x 100000000 then
@@ -631,25 +644,25 @@ word-decimal x negative =
     in if ge-u64 p 1000 then
       if negative then
         let
-          b = bytes-new 9
-          _ = bytes-set-u8-at b 0 45
-          _ = bytes-store-le64-at b 1 digits
+          b = bytes/new 9
+          _ = set-u8-at b 0 45
+          _ = store-le64-at b 1 digits
         in b
       else
         let
-          b = bytes-new 8
-          _ = bytes-store-le64-at b 0 digits
+          b = bytes/new 8
+          _ = store-le64-at b 0 digits
         in b
     else
       let
         width = wrapping-add-i64 4 (quad-width p)
-        n = nat-from-i64 (mask-i64 (if negative then wrapping-add-i64 width 1 else width) 15)
+        n = nat/from-i64 (mask-i64 (if negative then wrapping-add-i64 width 1 else width) 15)
         skip = wrapping-i64-to-u32 (wrapping-sub-i64 64 (wrapping-mul-i64 width 8))
         first = with-sign (wrapping-shr-u64 digits skip) negative
-        b = bytes-new n
+        b = bytes/new n
         _ = if 4 <= n then
-              let _ = bytes-store-le32-at b 0 (wrapping-u64-to-u32 first) in
-              bytes-store-le32 b (n - 4) (wrapping-u64-to-u32 (wrapping-shr-u64 digits 32))
+              let _ = store-le32-at b 0 (wrapping-u64-to-u32 first) in
+              store-le32 b (n - 4) (wrapping-u64-to-u32 (wrapping-shr-u64 digits 32))
             else ()
       in b
   else
@@ -667,13 +680,13 @@ word-decimal x negative =
       skip = leading-shift head
       first = with-sign (wrapping-shr-u64 head skip) negative
       width = if negative then wrapping-add-i64 digits 1 else digits
-      n = nat-from-i64 (mask-i64 width 31)
-      b = bytes-new n
+      n = nat/from-i64 (mask-i64 width 31)
+      b = bytes/new n
       _ = if 8 < n then
             let
-              _ = bytes-store-le64-at b 0 first
-              _ = if 16 < n then bytes-store-le64 b (n - 16) mid else ()
-            in bytes-store-le64 b (n - 8) low
+              _ = store-le64-at b 0 first
+              _ = if 16 < n then store-le64 b (n - 16) mid else ()
+            in store-le64 b (n - 8) low
           else ()
     in b
 
@@ -684,12 +697,12 @@ signed-decimal x =
 
 -- | Decimal ASCII with one exact-length allocation. The sign and digits
 -- are ASCII by construction, so sealing the buffer needs no UTF-8 scan.
-string-from-u64: U64 -> String
-string-from-u64 v = StrBuf (word-decimal v False)
+from-u64: U64 -> String
+from-u64 v = StrBuf (word-decimal v False)
 
 -- | Signed decimal ASCII, including the minimum signed word.
-string-from-i64: I64 -> String
-string-from-i64 x = StrBuf (signed-decimal x)
+from-i64: I64 -> String
+from-i64 x = StrBuf (signed-decimal x)
 
 -- The high word of x*y+z. With z <= 2^64-1 the sum fits in 128 bits.
 prim high-product: U64 -> U64 -> U64 -> U64
@@ -727,7 +740,7 @@ decimal-rem l q = wrapping-sub-u64 l (wrapping-mul-u64 q 10000000000000000000)
 
 -- A full group has three digits followed by two groups of eight.
 #[inline(always)]
-write-group: (at + 19 <= bytes-len b) => (b: Bytes) -> (at: Nat) -> U64 -> Unit
+write-group: (at + 19 <= bytes/len b) => (b: Bytes) -> (at: Nat) -> U64 -> Unit
 write-group b at x =
   let
     p = raw-div-u64 x 10000
@@ -737,23 +750,23 @@ write-group b at x =
     low = decimal-eight (decimal-quad p q) (decimal-quad x p)
     mid = decimal-eight (decimal-quad r s) (decimal-quad q r)
     first = wrapping-shr-u64 (decimal-eight 0 s) 40
-    _ = bytes-store-le32 b at (wrapping-u64-to-u32 first)
-    _ = bytes-store-le64 b (at + 3) mid
-  in bytes-store-le64 b (at + 11) low
+    _ = store-le32 b at (wrapping-u64-to-u32 first)
+    _ = store-le64 b (at + 3) mid
+  in store-le64 b (at + 11) low
 
 head-size: U64 -> Bool -> Nat
 head-size x negative =
   let
     digits = u64-dec-len x
     width = if negative then wrapping-add-i64 digits 1 else digits
-  in nat-from-i64 (mask-i64 width 31)
+  in nat/from-i64 (mask-i64 width 31)
 
-write-head: (width <= bytes-len b) => (b: Bytes) -> (width: Nat) -> U64 -> Bool -> Unit
+write-head: (width <= bytes/len b) => (b: Bytes) -> (width: Nat) -> U64 -> Bool -> Unit
 write-head b width x negative =
   let
-    end = nat-to-i64 width
+    end = to-i64 width
     digits = if negative then wrapping-sub-i64 end 1 else end
-    _ = if negative && 0 < width then bytes-set-u8-at b 0 45 else ()
+    _ = if negative && 0 < width then set-u8-at b 0 45 else ()
   in write-u64-dec-padded b end digits x
 
 -- Keep up to five binary words in registers. Each division by 10^19
@@ -762,7 +775,7 @@ emit-groups: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> Nat -> Bool -> Bytes
 emit-groups top a c d e f count negative =
   let
     width = head-size top negative
-    b = bytes-new (width + 19 + 19 * count)
+    b = bytes/new (width + 19 + 19 * count)
     _ = write-head b width top negative
     _ = write-group b width a
     _ = if 1 <= count then write-group b (width + 19) c else ()
@@ -846,59 +859,59 @@ foreign import ccall "cinch.runtime.intWordAt" int-word-at: Int -> I64 -> U64
 -- Multiply the base-10^19 scratch digits by 2^64 and add one word.
 -- Each step propagates a single word of carry; the final carry needs
 -- at most two new digits. `top` is the index of the highest digit.
-append-word: (at <= top, 8 * top + 24 <= bytes-len b) => (b: Bytes) -> (top: Nat) -> (at: Nat) -> U64 -> { n: Nat | n <= top + 2 }
+append-word: (at <= top, 8 * top + 24 <= bytes/len b) => (b: Bytes) -> (top: Nat) -> (at: Nat) -> U64 -> { n: Nat | n <= top + 2 }
 append-word b top at carry =
   let
-    digit = bytes-load-le64 b (8 * at)
+    digit = load-le64 b (8 * at)
     q = decimal-quotient digit carry
-    _ = bytes-store-le64 b (8 * at) (decimal-rem carry q)
+    _ = store-le64 b (8 * at) (decimal-rem carry q)
   in if at < top then append-word b top (at + 1) q
   else if eq-u64 q 0 then top
   else if lt-u64 q 10000000000000000000 then
-    let _ = bytes-store-le64 b (8 * top + 8) q in top + 1
+    let _ = store-le64 b (8 * top + 8) q in top + 1
   else
     let
-      _ = bytes-store-le64 b (8 * top + 8) (wrapping-sub-u64 q 10000000000000000000)
-      _ = bytes-store-le64 b (8 * top + 16) 1
+      _ = store-le64 b (8 * top + 8) (wrapping-sub-u64 q 10000000000000000000)
+      _ = store-le64 b (8 * top + 16) 1
     in top + 2
 
 -- Consume the words most significant first. Keep both loops as direct
 -- reads so neither source needs a closure or an intermediate array.
-collect-nat: (8 * top + 16 * left + 8 <= bytes-len b) => (b: Bytes) -> (top: Nat) -> (left: Nat) -> Nat -> { n: Nat | 8 * n + 8 <= bytes-len b }
+collect-nat: (8 * top + 16 * left + 8 <= bytes/len b) => (b: Bytes) -> (top: Nat) -> (left: Nat) -> Nat -> { n: Nat | 8 * n + 8 <= bytes/len b }
 collect-nat b top left n =
   if left == 0 then top
   else
     let
       at = left - 1
-      word = nat-word-at n (nat-to-i64 at)
+      word = nat-word-at n (to-i64 at)
       next = append-word b top 0 word
     in collect-nat b next at n
 
-collect-int: (8 * top + 16 * left + 8 <= bytes-len b) => (b: Bytes) -> (top: Nat) -> (left: Nat) -> Int -> { n: Nat | 8 * n + 8 <= bytes-len b }
+collect-int: (8 * top + 16 * left + 8 <= bytes/len b) => (b: Bytes) -> (top: Nat) -> (left: Nat) -> Int -> { n: Nat | 8 * n + 8 <= bytes/len b }
 collect-int b top left x =
   if left == 0 then top
   else
     let
       at = left - 1
-      word = int-word-at x (nat-to-i64 at)
+      word = int-word-at x (to-i64 at)
       next = append-word b top 0 word
     in collect-int b next at x
 
-write-groups: (8 * left <= bytes-len src, at + 19 * left <= bytes-len dst) => (src: Bytes) -> (dst: Bytes) -> (at: Nat) -> (left: Nat) -> Unit
+write-groups: (8 * left <= bytes/len src, at + 19 * left <= bytes/len dst) => (src: Bytes) -> (dst: Bytes) -> (at: Nat) -> (left: Nat) -> Unit
 write-groups src dst at left =
   if left == 0 then ()
   else
     let
       index = left - 1
-      _ = write-group dst at (bytes-load-le64 src (8 * index))
+      _ = write-group dst at (load-le64 src (8 * index))
     in write-groups src dst (at + 19) index
 
-emit-many: (8 * count + 8 <= bytes-len scratch) => (scratch: Bytes) -> (count: Nat) -> Bool -> Bytes
+emit-many: (8 * count + 8 <= bytes/len scratch) => (scratch: Bytes) -> (count: Nat) -> Bool -> Bytes
 emit-many scratch count negative =
   let
-    top = bytes-load-le64 scratch (8 * count)
+    top = load-le64 scratch (8 * count)
     width = head-size top negative
-    b = bytes-new (width + 19 * count)
+    b = bytes/new (width + 19 * count)
     _ = write-head b width top negative
     _ = write-groups scratch b width count
   in b
@@ -912,8 +925,8 @@ nat-decimal-bytes n =
   else if count <= 5 then wide-words (nat-word-at n 4) (nat-word-at n 3) (nat-word-at n 2) (nat-word-at n 1) (nat-word-at n 0) False
   else
     let
-      words = nat-from-i64 count
-      b = bytes-new (16 * words + 8)
+      words = nat/from-i64 count
+      b = bytes/new (16 * words + 8)
       top = collect-nat b 0 words n
     in emit-many b top False
 
@@ -929,35 +942,35 @@ int-decimal-bytes x =
   else if count <= 5 then wide-words (int-word-at x 4) (int-word-at x 3) (int-word-at x 2) (int-word-at x 1) (int-word-at x 0) negative
   else
     let
-      words = nat-from-i64 count
-      b = bytes-new (16 * words + 8)
+      words = nat/from-i64 count
+      b = bytes/new (16 * words + 8)
       top = collect-int b 0 words x
     in emit-many b top negative
 
 -- Both conversions build a fresh ASCII buffer, so sealing it needs no
 -- UTF-8 scan or copy.
-string-from-nat: Nat -> String
-string-from-nat n = StrBuf (nat-decimal-bytes n)
+from-nat: Nat -> String
+from-nat n = StrBuf (nat-decimal-bytes n)
 
-string-from-int: Int -> String
-string-from-int n = StrBuf (int-decimal-bytes n)
+from-int: Int -> String
+from-int n = StrBuf (int-decimal-bytes n)
 
 -- | Format an unsigned 64-bit integer as lowercase hex ASCII directly into an immutable `String`
 -- with one exact-length allocation, zero extra copy, and zero UTF-8 re-validation.
-string-from-hex-u64: U64 -> String
-string-from-hex-u64 v = StrBuf (format-u64-hex-bytes v)
+from-hex-u64: U64 -> String
+from-hex-u64 v = StrBuf (format-u64-hex-bytes v)
 
 -- | Observe the first scalar and its encoded byte width without copying private backing.
 -- Empty text has no scalar; every present width is between one and four bytes.
-string-utf8-first: String -> Option (Char, Nat)
-string-utf8-first text = utf8-at (string-bytes-raw text) 0
+utf8-first: String -> Option (Char, Nat)
+utf8-first text = utf8-at (string-bytes-raw text) 0
 
 -- | Find the final scalar by checking at most four preceding bytes of valid UTF-8.
 string-last-scalar-from: Bytes -> Nat -> Nat -> Option (Char, Nat)
 string-last-scalar-from raw pos left = if pos > 0 && left > 0 then
   let previous = pos - 1 in
-  if previous < bytes-len raw then
-    let byte = bytes-get raw previous in
+  if previous < bytes/len raw then
+    let byte = get raw previous in
     if byte < 128 || byte >= 192 then utf8-at raw previous else
       let remaining = left - 1 in string-last-scalar-from raw previous remaining
   else None
@@ -965,57 +978,57 @@ string-last-scalar-from raw pos left = if pos > 0 && left > 0 then
 
 -- | Observe the final scalar and its encoded byte width without scanning or copying the prefix.
 -- Empty text has no scalar; reverse lookup reads at most four bytes before decoding it.
-string-utf8-last: String -> Option (Char, Nat)
-string-utf8-last text = let raw = string-bytes-raw text in
-  string-last-scalar-from raw (bytes-len raw) 4
+utf8-last: String -> Option (Char, Nat)
+utf8-last text = let raw = string-bytes-raw text in
+  string-last-scalar-from raw (bytes/len raw) 4
 
 -- Length in Unicode scalar values (O(n) scan).
 #[diverges]
-string-length-from: Bytes -> Nat -> Nat -> Nat
-string-length-from b i n =
-  if i >= bytes-len b then n
+length-from: Bytes -> Nat -> Nat -> Nat
+length-from b i n =
+  if i >= bytes/len b then n
   else case utf8-scalar-at b i of
     None -> n
-    Some c -> string-length-from b (i + utf8-encode-width (char-code c)) (n + 1)
+    Some c -> length-from b (i + utf8-encode-width (char-code c)) (n + 1)
 
 -- | Count Unicode scalars in sealed-valid UTF-8 using packed leading-byte classification.
 -- Private SIMD/SWAR blocks count non-continuation bytes; exact scalar fringes never overread.
-string-length: String -> Nat
-string-length text =
+length: String -> Nat
+length text =
   let raw = string-bytes-raw text in
-  let end = bytes-len-i64 raw in
+  let end = len-i64 raw in
   let count = string-count-from raw 0 end 0 in
-  if 0 <= count then nat-from-i64 count else 0
+  if 0 <= count then nat/from-i64 count else 0
 
 -- Like memchr's searches on borrowed UTF-8 slices, these queries scan the
 -- backing in place. Only answers cross the module boundary.
 -- https://github.com/BurntSushi/memchr#why-is-the-standard-librarys-substring-search-so-much-slower
-string-substring-index: String -> String -> Option Nat
-string-substring-index needle text =
+substring-index: String -> String -> Option Nat
+substring-index needle text =
   let raw = string-bytes-raw text in
-  scalar-index-at raw (bytes-find-substring-from raw 0 (string-bytes-raw needle))
+  scalar-index-at raw (bytes/find-substring-from raw 0 (string-bytes-raw needle))
 
-string-has-substring: String -> String -> Bool
-string-has-substring needle text =
-  ge-i64 (bytes-find-substring-from (string-bytes-raw text) 0 (string-bytes-raw needle)) 0
+has-substring: String -> String -> Bool
+has-substring needle text =
+  ge-i64 (bytes/find-substring-from (string-bytes-raw text) 0 (string-bytes-raw needle)) 0
 
-string-scalar-index: Char -> String -> Option Nat
-string-scalar-index c text =
+scalar-index: Char -> String -> Option Nat
+scalar-index c text =
   let raw = string-bytes-raw text in
-  let len = bytes-len-i64 raw in
+  let len = len-i64 raw in
   if eq-i64 len 0 then None
   else
-    let code = char-to-u32 c in
+    let code = to-u32 c in
     if lt-u32 code 128 then
-      scalar-index-at raw (bytes-find-byte-from raw 0 len (wrapping-u32-to-u8 code))
+      scalar-index-at raw (bytes/find-byte-from raw 0 len (wrapping-u32-to-u8 code))
     else
       let cp = char-code c in
       let width = utf8-encode-width cp in
-      if width <= bytes-len raw then
-        let needle = bytes-new width in
-        if 0 + utf8-encode-width cp <= bytes-len needle then
+      if width <= bytes/len raw then
+        let needle = bytes/new width in
+        if 0 + utf8-encode-width cp <= bytes/len needle then
           let encoded = utf8-encode-into needle 0 cp in
-          scalar-index-at raw (bytes-find-substring-from raw 0 needle)
+          scalar-index-at raw (bytes/find-substring-from raw 0 needle)
         else None
       else None
 
@@ -1024,31 +1037,31 @@ scalar-index-at raw pos =
   if eq-i64 pos 0 then Some 0
   else if 0 < pos then
     let count = string-count-from raw 0 pos 0 in
-    if 0 <= count then Some (nat-from-i64 count) else None
+    if 0 <= count then Some (nat/from-i64 count) else None
   else None
 
-string-has-prefix: String -> String -> Bool
-string-has-prefix pre text =
+has-prefix: String -> String -> Bool
+has-prefix pre text =
   let needle = string-bytes-raw pre in
-  bytes-match-range (string-bytes-raw text) 0 needle 0 (bytes-len-i64 needle)
+  match-range (string-bytes-raw text) 0 needle 0 (len-i64 needle)
 
-string-has-suffix: String -> String -> Bool
-string-has-suffix suf text =
+has-suffix: String -> String -> Bool
+has-suffix suf text =
   let raw = string-bytes-raw text in
   let needle = string-bytes-raw suf in
-  let len = bytes-len-i64 needle in
-  bytes-match-range raw (wrapping-sub-i64 (bytes-len-i64 raw) len) needle 0 len
+  let len = len-i64 needle in
+  match-range raw (wrapping-sub-i64 (len-i64 raw) len) needle 0 len
 
 -- The scalar value at code point index `n`, by scan (O(n)).
-string-char-at-from: Bytes -> Nat -> Nat -> Option Char
-string-char-at-from b i n =
-  if i >= bytes-len b then None
+char-at-from: Bytes -> Nat -> Nat -> Option Char
+char-at-from b i n =
+  if i >= bytes/len b then None
   else case utf8-scalar-at b i of
     None -> None
-    Some c -> if n == 0 then Some c else string-char-at-from b (i + utf8-encode-width (char-code c)) (n - 1)
+    Some c -> if n == 0 then Some c else char-at-from b (i + utf8-encode-width (char-code c)) (n - 1)
 
-string-char-at: String -> Nat -> Option Char
-string-char-at s n = string-char-at-from (string-bytes-raw s) 0 n
+char-at: String -> Nat -> Option Char
+char-at s n = char-at-from (string-bytes-raw s) 0 n
 
 utf8-encode-width: Nat -> InRange 1 4 Nat
 utf8-encode-width cp =
@@ -1067,45 +1080,45 @@ utf8-encode-width cp =
 -- 64 < 32` in the second, `cp / 4096 < 16` in the third, and `cp <
 -- 2^22` in the last, past which the unmasked lead byte did not fit a
 -- byte at all).
-utf8-encode-into: (pos + utf8-encode-width cp <= bytes-len b) => (b: Bytes) -> (pos: Nat) -> (cp: Nat) -> Nat
+utf8-encode-into: (pos + utf8-encode-width cp <= bytes/len b) => (b: Bytes) -> (pos: Nat) -> (cp: Nat) -> Nat
 utf8-encode-into b pos cp =
   if utf8-encode-width cp <= 1 then
-    let u = bytes-set b pos (nat-rem cp 128) in 0
+    let u = set b pos (rem cp 128) in 0
   else if utf8-encode-width cp <= 2 then
-    let u = bytes-set b pos (192 + nat-rem (nat-div cp 64) 32) in
-    let v = bytes-set b (pos + 1) (128 + nat-rem cp 64) in 0
+    let u = set b pos (192 + rem (div cp 64) 32) in
+    let v = set b (pos + 1) (128 + rem cp 64) in 0
   else if utf8-encode-width cp <= 3 then
-    let u = bytes-set b pos (224 + nat-rem (nat-div cp 4096) 16) in
-    let v = bytes-set b (pos + 1) (128 + nat-rem (nat-div cp 64) 64) in
-    let w = bytes-set b (pos + 2) (128 + nat-rem cp 64) in 0
+    let u = set b pos (224 + rem (div cp 4096) 16) in
+    let v = set b (pos + 1) (128 + rem (div cp 64) 64) in
+    let w = set b (pos + 2) (128 + rem cp 64) in 0
   else
-    let u = bytes-set b pos (240 + nat-rem (nat-div cp 262144) 16) in
-    let v = bytes-set b (pos + 1) (128 + nat-rem (nat-div cp 4096) 64) in
-    let w = bytes-set b (pos + 2) (128 + nat-rem (nat-div cp 64) 64) in
-    let x = bytes-set b (pos + 3) (128 + nat-rem cp 64) in 0
+    let u = set b pos (240 + rem (div cp 262144) 16) in
+    let v = set b (pos + 1) (128 + rem (div cp 4096) 64) in
+    let w = set b (pos + 2) (128 + rem (div cp 64) 64) in
+    let x = set b (pos + 3) (128 + rem cp 64) in 0
 
 -- Concatenation (O(n + m) copies). The range copy is the runtime's
 -- `memmove` (`bytes-copy-range`, with its two range obligations): a
 -- loop here boxed a `Nat` for every index step.
-copy-bytes-into: (di + n <= bytes-len dst, si + n <= bytes-len src) => (dst: Bytes) -> (src: Bytes) -> (di: Nat) -> (si: Nat) -> (n: Nat) -> Unit
-copy-bytes-into dst src di si n = bytes-copy-range dst src di si n
+copy-bytes-into: (di + n <= bytes/len dst, si + n <= bytes/len src) => (dst: Bytes) -> (src: Bytes) -> (di: Nat) -> (si: Nat) -> (n: Nat) -> Unit
+copy-bytes-into dst src di si n = copy-range dst src di si n
 
-string-concat: String -> String -> String
-string-concat a b =
+concat: String -> String -> String
+concat a b =
   let x = string-bytes-raw a in
   let y = string-bytes-raw b in
-  let out = bytes-new (bytes-len x + bytes-len y) in
-  let u = copy-bytes-into out x 0 0 (bytes-len x) in
-  let v = copy-bytes-into out y (bytes-len x) 0 (bytes-len y) in
+  let out = bytes/new (bytes/len x + bytes/len y) in
+  let u = copy-bytes-into out x 0 0 (bytes/len x) in
+  let v = copy-bytes-into out y (bytes/len x) 0 (bytes/len y) in
   StrBuf out
 
 -- | Concatenate every string in list order into one fresh immutable backing.
 -- A tail-recursive size pass and a checked bulk-copy pass use bounded traversal
 -- stack, including lists of empty strings. Concatenation preserves valid UTF-8.
-string-concat-all: List String -> String
-string-concat-all xs =
+concat-all: List String -> String
+concat-all xs =
   let size = concat-size xs 0 in
-  let out = bytes-new size in
+  let out = bytes/new size in
   let copied = concat-copy out 0 xs in
   StrBuf out
 
@@ -1114,7 +1127,7 @@ concat-size: List String -> Nat -> Nat
 concat-size xs total = case xs of
   Nil -> total
   Cons s rest ->
-    let size = bytes-len (string-bytes-raw s) in
+    let size = bytes/len (string-bytes-raw s) in
     let next = total + size in
     concat-size rest next
 
@@ -1125,8 +1138,8 @@ concat-copy out pos xs = case xs of
   Nil -> ()
   Cons s rest ->
     let source = string-bytes-raw s in
-    let size = bytes-len source in
-    if pos + size <= bytes-len out then
+    let size = bytes/len source in
+    if pos + size <= bytes/len out then
       let copied = copy-bytes-into out source pos 0 size in
       let next = pos + size in
       concat-copy out next rest
@@ -1137,7 +1150,7 @@ join-size: List String -> Nat -> Nat -> Bool -> Nat
 join-size pieces gap total first = case pieces of
   Nil -> total
   Cons text rest ->
-    let width = bytes-len (string-bytes-raw text) in
+    let width = bytes/len (string-bytes-raw text) in
     let next = total + width + (if first then 0 else gap) in
     join-size rest gap next False
 
@@ -1146,13 +1159,13 @@ join-copy: Bytes -> Bytes -> Nat -> List String -> Unit
 join-copy out separator pos pieces = case pieces of
   Nil -> ()
   Cons text rest ->
-    let source = string-bytes-raw text in let width = bytes-len source in
-    if pos + width <= bytes-len out then
+    let source = string-bytes-raw text in let width = bytes/len source in
+    if pos + width <= bytes/len out then
       let copied = copy-bytes-into out source pos 0 width in let following = pos + width in
       case rest of
         Nil -> ()
-        Cons _ _ -> let gap = bytes-len separator in
-          if following + gap <= bytes-len out then
+        Cons _ _ -> let gap = bytes/len separator in
+          if following + gap <= bytes/len out then
             let separated = copy-bytes-into out separator following 0 gap in
             let next = following + gap in join-copy out separator next rest
           else ()
@@ -1160,22 +1173,22 @@ join-copy out separator pos pieces = case pieces of
 
 -- | Join valid UTF-8 pieces with separators into one fresh immutable backing.
 -- Empty pieces contribute adjacent separators; an empty list produces empty text.
-string-join: List String -> String -> String
-string-join pieces separator =
+join: List String -> String -> String
+join pieces separator =
   let gap = string-bytes-raw separator in
-  if bytes-len gap == 0 then string-concat-all pieces else
-    let size = join-size pieces (bytes-len gap) 0 True in let out = bytes-new size in
+  if bytes/len gap == 0 then concat-all pieces else
+    let size = join-size pieces (bytes/len gap) 0 True in let out = bytes/new size in
     let copied = join-copy out gap 0 pieces in StrBuf out
 
 -- | Repeat a string the requested natural count into one fresh immutable backing.
 -- A complete first copy seeds checked prefix doubling, giving logarithmically
 -- many bulk-copy steps and linear copied bytes. Empty results need no fill loop.
-string-repeat: Nat -> String -> String
-string-repeat n s =
+repeat: Nat -> String -> String
+repeat n s =
   let source = string-bytes-raw s in
-  let size = bytes-len source in
-  let out = bytes-new (n * size) in
-  if size > 0 && size <= bytes-len out then
+  let size = bytes/len source in
+  let out = bytes/new (n * size) in
+  if size > 0 && size <= bytes/len out then
     let seeded = copy-bytes-into out source 0 0 size in
     let copied = repeat-double out size in
     StrBuf out
@@ -1186,10 +1199,10 @@ string-repeat n s =
 -- its initialized prefix remains immutable until each non-overlapping copy ends.
 repeat-double: Bytes -> Nat -> Unit
 repeat-double out filled =
-  if filled > 0 && filled < bytes-len out then
-    let remaining = bytes-len out - filled in
+  if filled > 0 && filled < bytes/len out then
+    let remaining = bytes/len out - filled in
     let count = if filled < remaining then filled else remaining in
-    if filled + count <= bytes-len out && count <= bytes-len out then
+    if filled + count <= bytes/len out && count <= bytes/len out then
       let copied = copy-bytes-into out out filled 0 count in
       let next = filled + count in
       repeat-double out next
@@ -1201,51 +1214,51 @@ repeat-double out filled =
 -- passes the end, and the result says so. A sequence whose width runs
 -- past the end is malformed, as `utf8-at` decides; the step restates
 -- that end test, so it answers `i` as a malformed sequence does.
-string-byte-index-from: (i <= bytes-len b) => (b: Bytes) -> (i: Nat) -> Nat -> { r: Nat | i <= r && r <= bytes-len b }
-string-byte-index-from b i n =
-  if i >= bytes-len b then i
+byte-index-from: (i <= bytes/len b) => (b: Bytes) -> (i: Nat) -> Nat -> { r: Nat | i <= r && r <= bytes/len b }
+byte-index-from b i n =
+  if i >= bytes/len b then i
   else if n == 0 then i
   else case utf8-scalar-at b i of
     None -> i
-    Some c -> let w = utf8-encode-width (char-code c) in if i + w <= bytes-len b then string-byte-index-from b (i + w) (n - 1) else i
+    Some c -> let w = utf8-encode-width (char-code c) in if i + w <= bytes/len b then byte-index-from b (i + w) (n - 1) else i
 
 -- The code point range [start, end); indices past the end clamp and a
 -- reversed range yields the empty string (the span's subtraction
 -- takes its `start < end` evidence from the test).
-string-slice: String -> Nat -> Nat -> String
-string-slice s start end =
+slice: String -> Nat -> Nat -> String
+slice s start end =
   let b = string-bytes-raw s in
-  let i0 = string-byte-index-from b 0 start in
+  let i0 = byte-index-from b 0 start in
   let span = if end > start then end - start else 0 in
-  let i1 = string-byte-index-from b i0 span in
-  let out = bytes-new (i1 - i0) in
+  let i1 = byte-index-from b i0 span in
+  let out = bytes/new (i1 - i0) in
   let u = copy-bytes-into out b 0 i0 (i1 - i0) in
   StrBuf out
 
 -- | Slice byte range `[a, b)` of a valid `String` when both endpoints lie on UTF-8 scalar boundaries.
 -- Returns the empty string for reversed, out-of-range, or non-boundary byte offsets.
-string-slice-bytes: String -> Nat -> Nat -> String
-string-slice-bytes s a b =
+slice-bytes: String -> Nat -> Nat -> String
+slice-bytes s a b =
   let raw = string-bytes-raw s in
-  let n = bytes-len raw in
+  let n = bytes/len raw in
   let hi = if b <= n then b else n in
   if a < hi && hi <= n then
-    let b0 = bytes-get raw a in
+    let b0 = get raw a in
     let start-ok = b0 < 128 || b0 >= 192 in
-    let end-ok = if hi < n then (let b1 = bytes-get raw hi in b1 < 128 || b1 >= 192) else True in
+    let end-ok = if hi < n then (let b1 = get raw hi in b1 < 128 || b1 >= 192) else True in
     if start-ok && end-ok then
-      let out = bytes-new (hi - a) in
+      let out = bytes/new (hi - a) in
       let u = copy-bytes-into out raw 0 a (hi - a) in
       StrBuf out
-    else empty-string
-  else empty-string
+    else empty
+  else empty
 
 -- | Encode a list of Unicode scalar values into one fresh immutable UTF-8 backing.
 -- A tail size pass and a checked tail encoding pass keep traversal stack bounded.
 pack: List Char -> String
 pack cs =
   let size = pack-size cs 0 in
-  let out = bytes-new size in
+  let out = bytes/new size in
   let encoded = pack-copy out 0 cs in
   StrBuf out
 
@@ -1265,7 +1278,7 @@ pack-copy out pos cs = case cs of
   Cons c rest ->
     let cp = char-code c in
     let width = utf8-encode-width cp in
-    if pos + utf8-encode-width cp <= bytes-len out then
+    if pos + utf8-encode-width cp <= bytes/len out then
       let encoded = utf8-encode-into out pos cp in
       let next = pos + width in
       pack-copy out next rest
@@ -1276,14 +1289,14 @@ unpack s = unpack-from (string-bytes-raw s) 0 Nil
 
 -- The scalar value of a character (the encoding family above).
 char-code: Char -> Nat
-char-code c = nat-from-i64 (u32-to-i64 (char-to-u32 c))
+char-code c = nat/from-i64 (u32-to-i64 (to-u32 c))
 
 -- Advance by the decoded byte width so each scalar is decoded once. The
 -- width is never zero, and the step says so where the checker can read
 -- it, so the walk is bounded by `bytes-len b - i`.
 unpack-from: Bytes -> Nat -> List Char -> List Char
 unpack-from b i acc =
-  if i >= bytes-len b then reverse acc
+  if i >= bytes/len b then reverse acc
   else case utf8-scalar-at b i of
     None -> reverse acc
     Some c ->
@@ -1293,43 +1306,43 @@ unpack-from b i acc =
 
 -- Byte-wise comparison; UTF-8 preserves scalar value order under
 -- byte-wise lexicographic order, so this is also code point order.
-#[decreases(bytes-len a - i)]
+#[decreases(bytes/len a - i)]
 compare-bytes-from: Bytes -> Bytes -> Nat -> I64
 compare-bytes-from a b i =
-  if i >= bytes-len a then
-    (if i >= bytes-len b then 0 else -1)
-  else if i >= bytes-len b then 1
-  else case nat-cmp (bytes-get a i) (bytes-get b i) of
+  if i >= bytes/len a then
+    (if i >= bytes/len b then 0 else -1)
+  else if i >= bytes/len b then 1
+  else case cmp (get a i) (get b i) of
     0 -> compare-bytes-from a b (i + 1)
     c -> c
 
 -- Compares the two backings in place: `string-to-bytes` would copy
 -- both operands first, and the lexer's keyword table compares every
 -- identifier against dozens of literals.
-string-compare: String -> String -> I64
-string-compare a b = bytes-compare (string-bytes-raw a) (string-bytes-raw b)
+compare: String -> String -> I64
+compare a b = bytes/compare (string-bytes-raw a) (string-bytes-raw b)
 
 instance Eq_String: Eq String
-  (==) x y = bytes-content-eq (string-bytes-raw x) (string-bytes-raw y)
-  (/=) x y = if bytes-content-eq (string-bytes-raw x) (string-bytes-raw y) then False else True
+  (==) x y = content-eq (string-bytes-raw x) (string-bytes-raw y)
+  (/=) x y = if content-eq (string-bytes-raw x) (string-bytes-raw y) then False else True
 
 instance Ord_String: Ord String
-  (<) x y = lt-i64 (string-compare x y) 0
-  (<=) x y = le-i64 (string-compare x y) 0
-  (>) x y = gt-i64 (string-compare x y) 0
-  (>=) x y = ge-i64 (string-compare x y) 0
+  (<) x y = lt-i64 (compare x y) 0
+  (<=) x y = le-i64 (compare x y) 0
+  (>) x y = gt-i64 (compare x y) 0
+  (>=) x y = ge-i64 (compare x y) 0
 
 -- Strings under concatenation over the UTF-8 Bytes backing (moved
 -- from Algebra.Semigroup at the prelude split; the instance lives
 -- with its type).
 instance Semigroup_String: Semigroup String
-  (<>) x y = string-concat x y
+  (<>) x y = concat x y
 
 -- `empty-string` is the identity (moved from Algebra.Monoid); `mconcat`
 -- overrides the class's balanced fold with the one-pass concatenation.
 instance Monoid_String: Monoid String
-  mempty = empty-string
-  mconcat xs = string-concat-all xs
+  mempty = empty
+  mconcat xs = concat-all xs
 
 -- The digest of the UTF-8 backing through the `Bytes` instance
 -- (Data.Bytes owns the byte fold, so the two instances agree by
@@ -1341,13 +1354,13 @@ instance Hash_String: Hash String
 
 -- | Validate exactly eight available ASCII bytes using one unaligned word load.
 -- No byte beyond the proved range is touched; the high-bit mask works in either host byte order.
-ascii-block: (i + 8 <= bytes-len b) => (b: Bytes) -> (i: Nat) -> Bool
-ascii-block b i = eq-u64 (bit-and-u64 (bytes-load-le64 b i) 9259542123273814144) 0
+ascii-block: (i + 8 <= bytes/len b) => (b: Bytes) -> (i: Nat) -> Bool
+ascii-block b i = eq-u64 (bit-and-u64 (load-le64 b i) 9259542123273814144) 0
 
 -- | Validate exactly sixteen available ASCII bytes: every lane's sign bit
 -- is clear, which the movemask reduction reports as a zero mask.
-ascii-block-sixteen: (i + 16 <= bytes-len b) => (b: Bytes) -> (i: Nat) -> Bool
-ascii-block-sixteen b i = eq-u32 (simd-u8x16-movemask (bytes-load-u128 b i)) 0
+ascii-block-sixteen: (i + 16 <= bytes/len b) => (b: Bytes) -> (i: Nat) -> Bool
+ascii-block-sixteen b i = eq-u32 (simd-u8x16-movemask (load-u128 b i)) 0
 
 -- | Add bounded private machine counters without imported object calls inside scans.
 string-count-add: I64 -> I64 -> I64
@@ -1364,40 +1377,40 @@ string-count-more at end = lt-i64 at end
 -- | Count exact leading bytes in sixteen proved available sealed-valid UTF-8 bytes.
 -- SIMD byte-lane comparisons identify continuation bytes and popcount subtracts them from sixteen.
 -- The reduction counts bytes in either host order and never returns a backing address.
-string-count-sixteen: (0 <= at, at + 16 <= bytes-len-i64 raw) => (raw: Bytes) -> (at: I64) -> I64
+string-count-sixteen: (0 <= at, at + 16 <= len-i64 raw) => (raw: Bytes) -> (at: I64) -> I64
 string-count-sixteen raw at =
-  let chunk = bytes-load-u128-at raw at in
+  let chunk = bytes/load-u128-at raw at in
   let top = bit-and-u128 chunk (simd-u8x16-splat 192) in
   let cont = simd-u8x16-cmpeq top (simd-u8x16-splat 128) in
   let mask = simd-u8x16-movemask cont in
   wrapping-sub-i64 16 (u32-to-i64 (count-ones-u32 mask))
 
 -- | Count exact leading bytes in eight proved available bytes with order-independent SWAR.
-string-count-eight: (0 <= at, at + 8 <= bytes-len-i64 raw) => (raw: Bytes) -> (at: I64) -> I64
+string-count-eight: (0 <= at, at + 8 <= len-i64 raw) => (raw: Bytes) -> (at: I64) -> I64
 string-count-eight raw at =
-  let word = bytes-load-le64-at raw at in
+  let word = bytes/load-le64-at raw at in
   let noncont = bit-and-u64 (bit-or-u64 (bit-not-u64 word) (wrapping-shl-u64 word 1)) 9259542123273814144 in
   u32-to-i64 (count-ones-u64 noncont)
 
 -- | Classify exactly one proved available fringe byte without a wide speculative load.
-string-count-one: (0 <= at, at < bytes-len-i64 raw) => (raw: Bytes) -> (at: I64) -> I64
+string-count-one: (0 <= at, at < len-i64 raw) => (raw: Bytes) -> (at: I64) -> I64
 string-count-one raw at =
-  if ne-u8 (bit-and-u8 (bytes-get-u8-at raw at) 192) 128 then 1 else 0
+  if ne-u8 (bit-and-u8 (bytes/get-u8-at raw at) 192) 128 then 1 else 0
 
 -- | Traverse complete SIMD/SWAR blocks with unboxed counters and proved bounds.
 string-count-from: Bytes -> I64 -> I64 -> I64 -> I64
 string-count-from raw at end total =
-  let n = bytes-len raw in
+  let n = bytes/len raw in
   if 16 <= n then
     let lim = n - 16 in
     string-count-loop16 raw at end lim total
   else string-count-eight-or-tail raw at end total
 
 -- | Tight 16-byte SIMD loop once the 16-byte upper bound is established.
-string-count-loop16: (lim + 16 <= bytes-len raw) => (raw: Bytes) -> (at: I64) -> (end: I64) -> (lim: Nat) -> I64 -> I64
+string-count-loop16: (lim + 16 <= bytes/len raw) => (raw: Bytes) -> (at: I64) -> (end: I64) -> (lim: Nat) -> I64 -> I64
 string-count-loop16 raw at end lim total =
-  if 0 <= at && at < bytes-len-i64 raw then
-    let na = nat-from-i64 at in
+  if 0 <= at && at < len-i64 raw then
+    let na = nat/from-i64 at in
     if na <= lim && string-count-wide at end 16 then
       let count = string-count-sixteen raw at in
       let next-total = string-count-add total count in
@@ -1409,10 +1422,10 @@ string-count-loop16 raw at end lim total =
 -- | Consume one 8-byte SWAR block if available, then count the remaining scalar fringe.
 string-count-eight-or-tail: Bytes -> I64 -> I64 -> I64 -> I64
 string-count-eight-or-tail raw at end total =
-  let n = bytes-len raw in
+  let n = bytes/len raw in
   if 8 <= n && 0 <= at then
     let lim8 = n - 8 in
-    let na = nat-from-i64 at in
+    let na = nat/from-i64 at in
     if na <= lim8 && string-count-wide at end 8 then
       let count = string-count-eight raw at in
       let next-total = string-count-add total count in
@@ -1424,7 +1437,7 @@ string-count-eight-or-tail raw at end total =
 -- | Count only the final available bytes after all complete packed blocks.
 string-count-tail: Bytes -> I64 -> I64 -> I64 -> I64
 string-count-tail raw at end total =
-  if 0 <= at && at < bytes-len-i64 raw && string-count-more at end then
+  if 0 <= at && at < len-i64 raw && string-count-more at end then
     let count = string-count-one raw at in
     let next-total = string-count-add total count in
     let next = string-count-add at 1 in
@@ -1441,168 +1454,168 @@ string-count-tail raw at end total =
 -- full-buffer copy.
 -- ---------------------------------------------------------------------------
 
-data StringBuilder
-  | MkStringBuilder: BytesBuilder -> StringBuilder
+data Builder
+  | MkStringBuilder: BytesBuilder -> Builder
 
-data StringSink
-  | MkStringSink: BytesSink -> StringSink
+data Sink
+  | MkStringSink: bytes-builder/Sink -> Sink
 
-sb-new: Unit -> StringBuilder
-sb-new _ = MkStringBuilder (bb-new ())
+sb-new: Unit -> Builder
+sb-new _ = MkStringBuilder (new ())
 
-sb-with-capacity: I64 -> StringBuilder
-sb-with-capacity cap = MkStringBuilder (bb-with-capacity cap)
+sb-with-capacity: I64 -> Builder
+sb-with-capacity cap = MkStringBuilder (with-capacity cap)
 
-sb-with-headroom: I64 -> I64 -> StringBuilder
-sb-with-headroom front back = MkStringBuilder (bb-with-headroom front back)
+sb-with-headroom: I64 -> I64 -> Builder
+sb-with-headroom front back = MkStringBuilder (with-headroom front back)
 
-sb-len: StringBuilder %1 -> (I64, StringBuilder)
+sb-len: Builder %1 -> (I64, Builder)
 sb-len sb = case sb of
-  MkStringBuilder bb -> case bb-len bb of
+  MkStringBuilder bb -> case bytes-builder/len bb of
     (n, bb1) -> (n, MkStringBuilder bb1)
 
-sb-is-empty: StringBuilder %1 -> (Bool, StringBuilder)
+sb-is-empty: Builder %1 -> (Bool, Builder)
 sb-is-empty sb = case sb of
-  MkStringBuilder bb -> case bb-is-empty bb of
+  MkStringBuilder bb -> case is-empty bb of
     (e, bb1) -> (e, MkStringBuilder bb1)
 
-sb-reserve: StringBuilder %1 -> I64 -> StringBuilder
+sb-reserve: Builder %1 -> I64 -> Builder
 sb-reserve sb extra = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-reserve bb extra)
+  MkStringBuilder bb -> MkStringBuilder (reserve bb extra)
 
-sb-clear: StringBuilder %1 -> StringBuilder
+sb-clear: Builder %1 -> Builder
 sb-clear sb = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-clear bb)
+  MkStringBuilder bb -> MkStringBuilder (clear bb)
 
-sb-push-str: StringBuilder %1 -> String -> StringBuilder
+sb-push-str: Builder %1 -> String -> Builder
 sb-push-str sb s = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-push-bytes bb (string-bytes-raw s))
+  MkStringBuilder bb -> MkStringBuilder (push-bytes bb (string-bytes-raw s))
 
-sb-push-line: StringBuilder %1 -> String -> StringBuilder
+sb-push-line: Builder %1 -> String -> Builder
 sb-push-line sb s = case sb of
   MkStringBuilder bb ->
-    let bb1 = bb-push-bytes bb (string-bytes-raw s) in
-    MkStringBuilder (bb-push-u8 bb1 10)
+    let bb1 = push-bytes bb (string-bytes-raw s) in
+    MkStringBuilder (push-u8 bb1 10)
 
-sb-push-strs: StringBuilder %1 -> List String -> StringBuilder
+sb-push-strs: Builder %1 -> List String -> Builder
 sb-push-strs sb xs = case xs of
   Nil -> sb
   Cons s rest -> sb-push-strs (sb-push-str sb s) rest
 
-sb-push-line-strs: StringBuilder %1 -> List String -> StringBuilder
+sb-push-line-strs: Builder %1 -> List String -> Builder
 sb-push-line-strs sb xs = case sb-push-strs sb xs of
-  MkStringBuilder bb -> MkStringBuilder (bb-push-u8 bb 10)
+  MkStringBuilder bb -> MkStringBuilder (push-u8 bb 10)
 
-sb-push-char: StringBuilder %1 -> Char -> StringBuilder
+sb-push-char: Builder %1 -> Char -> Builder
 sb-push-char sb c = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-push-utf8-char bb c)
+  MkStringBuilder bb -> MkStringBuilder (push-utf8-char bb c)
 
-sb-push-ascii: StringBuilder %1 -> InRange 0 127 Nat -> StringBuilder
+sb-push-ascii: Builder %1 -> InRange 0 127 Nat -> Builder
 sb-push-ascii sb b = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-push-u8 bb (wrapping-i64-to-u8 (nat-to-i64 b)))
+  MkStringBuilder bb -> MkStringBuilder (push-u8 bb (wrapping-i64-to-u8 (to-i64 b)))
 
-sb-push-repeat-ascii: StringBuilder %1 -> InRange 0 127 Nat -> I64 -> StringBuilder
+sb-push-repeat-ascii: Builder %1 -> InRange 0 127 Nat -> I64 -> Builder
 sb-push-repeat-ascii sb b count = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-push-repeat bb (wrapping-i64-to-u8 (nat-to-i64 b)) count)
+  MkStringBuilder bb -> MkStringBuilder (push-repeat bb (wrapping-i64-to-u8 (to-i64 b)) count)
 
-sb-push-i64: StringBuilder %1 -> I64 -> StringBuilder
+sb-push-i64: Builder %1 -> I64 -> Builder
 sb-push-i64 sb x = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-push-i64-dec bb x)
+  MkStringBuilder bb -> MkStringBuilder (push-i64-dec bb x)
 
-sb-push-u64: StringBuilder %1 -> U64 -> StringBuilder
+sb-push-u64: Builder %1 -> U64 -> Builder
 sb-push-u64 sb x = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-push-u64-dec bb x)
+  MkStringBuilder bb -> MkStringBuilder (push-u64-dec bb x)
 
-sb-push-hex-u64: StringBuilder %1 -> U64 -> StringBuilder
+sb-push-hex-u64: Builder %1 -> U64 -> Builder
 sb-push-hex-u64 sb x = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-push-hex-u64 bb x)
+  MkStringBuilder bb -> MkStringBuilder (push-hex-u64 bb x)
 
-sb-prepend-str: StringBuilder %1 -> String -> StringBuilder
+sb-prepend-str: Builder %1 -> String -> Builder
 sb-prepend-str sb s = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-prepend-bytes bb (string-bytes-raw s))
+  MkStringBuilder bb -> MkStringBuilder (prepend-bytes bb (string-bytes-raw s))
 
-sb-push-builder: StringBuilder %1 -> StringBuilder %1 -> StringBuilder
+sb-push-builder: Builder %1 -> Builder %1 -> Builder
 sb-push-builder dst src = case dst of
   MkStringBuilder bbd -> case src of
-    MkStringBuilder bbs -> MkStringBuilder (bb-push-builder bbd bbs)
+    MkStringBuilder bbs -> MkStringBuilder (push-builder bbd bbs)
 
 -- UTF-8 validity is maintained by every `StringBuilder` operation, so
 -- finishing transfers the `Bytes` directly into `StrBuf` without rescanning.
-sb-finish: StringBuilder %1 -> String
+sb-finish: Builder %1 -> String
 sb-finish sb = case sb of
-  MkStringBuilder bb -> StrBuf (bb-finish bb)
+  MkStringBuilder bb -> StrBuf (finish bb)
 
-sb-finish-bytes: StringBuilder %1 -> Bytes
+sb-finish-bytes: Builder %1 -> Bytes
 sb-finish-bytes sb = case sb of
-  MkStringBuilder bb -> bb-finish bb
+  MkStringBuilder bb -> finish bb
 
-sb-flush-span: forall (e: Row). StringBuilder %1 -> (Bytes -> I64 -> I64 -> [..e] Unit) -> [..e] StringBuilder
+sb-flush-span: forall (e: Row). Builder %1 -> (Bytes -> I64 -> I64 -> [..e] Unit) -> [..e] Builder
 sb-flush-span sb emit = case sb of
-  MkStringBuilder bb -> MkStringBuilder (bb-flush-span bb emit)
+  MkStringBuilder bb -> MkStringBuilder (flush-span bb emit)
 
-with-string-builder: I64 -> (StringBuilder %1 -> StringBuilder) -> String
+with-string-builder: I64 -> (Builder %1 -> Builder) -> String
 with-string-builder cap f = sb-finish (f (sb-with-capacity cap))
 
 -- Streaming linear `StringSink` (chunks flush directly to callback/handle).
 
-sb-sink-new: I64 -> (Bytes -> [IO] Unit) -> StringSink
-sb-sink-new chunk emit = MkStringSink (bb-sink-new chunk emit)
+sb-sink-new: I64 -> (Bytes -> [IO] Unit) -> Sink
+sb-sink-new chunk emit = MkStringSink (sink-new chunk emit)
 
-sb-sink-span-new: I64 -> (Bytes -> I64 -> I64 -> [IO] Unit) -> StringSink
-sb-sink-span-new chunk emit = MkStringSink (bb-sink-span-new chunk emit)
+sb-sink-span-new: I64 -> (Bytes -> I64 -> I64 -> [IO] Unit) -> Sink
+sb-sink-span-new chunk emit = MkStringSink (sink-span-new chunk emit)
 
-sb-sink-flush: StringSink %1 -> [IO] StringSink
+sb-sink-flush: Sink %1 -> [IO] Sink
 sb-sink-flush sink = case sink of
-  MkStringSink bs -> MkStringSink (bb-sink-flush bs)
+  MkStringSink bs -> MkStringSink (sink-flush bs)
 
-sb-sink-finish: StringSink %1 -> [IO] Unit
+sb-sink-finish: Sink %1 -> [IO] Unit
 sb-sink-finish sink = case sink of
-  MkStringSink bs -> bb-sink-finish bs
+  MkStringSink bs -> sink-finish bs
 
-sb-sink-push-str: StringSink %1 -> String -> [IO] StringSink
+sb-sink-push-str: Sink %1 -> String -> [IO] Sink
 sb-sink-push-str sink s = case sink of
-  MkStringSink bs -> MkStringSink (bb-sink-push-bytes bs (string-bytes-raw s))
+  MkStringSink bs -> MkStringSink (sink-push-bytes bs (string-bytes-raw s))
 
-sb-sink-push-line: StringSink %1 -> String -> [IO] StringSink
+sb-sink-push-line: Sink %1 -> String -> [IO] Sink
 sb-sink-push-line sink s = case sink of
   MkStringSink bs -> do
-    bs1 <- bb-sink-push-bytes bs (string-bytes-raw s)
-    bs2 <- bb-sink-push-u8 bs1 10
+    bs1 <- sink-push-bytes bs (string-bytes-raw s)
+    bs2 <- sink-push-u8 bs1 10
     MkStringSink bs2
 
-sb-sink-push-strs: StringSink %1 -> List String -> [IO] StringSink
+sb-sink-push-strs: Sink %1 -> List String -> [IO] Sink
 sb-sink-push-strs sink xs = case xs of
   Nil -> sink
   Cons s rest -> sb-sink-push-strs (sb-sink-push-str sink s) rest
 
-sb-sink-push-line-strs: StringSink %1 -> List String -> [IO] StringSink
+sb-sink-push-line-strs: Sink %1 -> List String -> [IO] Sink
 sb-sink-push-line-strs sink xs = case sb-sink-push-strs sink xs of
-  MkStringSink bs -> MkStringSink (bb-sink-push-u8 bs 10)
+  MkStringSink bs -> MkStringSink (sink-push-u8 bs 10)
 
-sb-sink-push-char: StringSink %1 -> Char -> [IO] StringSink
+sb-sink-push-char: Sink %1 -> Char -> [IO] Sink
 sb-sink-push-char sink c = case sink of
-  MkStringSink bs -> MkStringSink (bb-sink-push-utf8-char bs c)
+  MkStringSink bs -> MkStringSink (sink-push-utf8-char bs c)
 
-sb-sink-push-ascii: StringSink %1 -> InRange 0 127 Nat -> [IO] StringSink
+sb-sink-push-ascii: Sink %1 -> InRange 0 127 Nat -> [IO] Sink
 sb-sink-push-ascii sink b = case sink of
-  MkStringSink bs -> MkStringSink (bb-sink-push-u8 bs (wrapping-i64-to-u8 (nat-to-i64 b)))
+  MkStringSink bs -> MkStringSink (sink-push-u8 bs (wrapping-i64-to-u8 (to-i64 b)))
 
-sb-sink-push-i64: StringSink %1 -> I64 -> [IO] StringSink
+sb-sink-push-i64: Sink %1 -> I64 -> [IO] Sink
 sb-sink-push-i64 sink x = case sink of
-  MkStringSink bs -> MkStringSink (bb-sink-push-i64-dec bs x)
+  MkStringSink bs -> MkStringSink (sink-push-i64-dec bs x)
 
-sb-sink-push-u64: StringSink %1 -> U64 -> [IO] StringSink
+sb-sink-push-u64: Sink %1 -> U64 -> [IO] Sink
 sb-sink-push-u64 sink x = case sink of
-  MkStringSink bs -> MkStringSink (bb-sink-push-u64-dec bs x)
+  MkStringSink bs -> MkStringSink (sink-push-u64-dec bs x)
 
-sb-sink-push-hex-u64: StringSink %1 -> U64 -> [IO] StringSink
+sb-sink-push-hex-u64: Sink %1 -> U64 -> [IO] Sink
 sb-sink-push-hex-u64 sink x = case sink of
-  MkStringSink bs -> MkStringSink (bb-sink-push-hex-u64 bs x)
+  MkStringSink bs -> MkStringSink (sink-push-hex-u64 bs x)
 
-with-string-sink: I64 -> (Bytes -> [IO] Unit) -> (StringSink %1 -> [IO] StringSink) -> [IO] Unit
+with-string-sink: I64 -> (Bytes -> [IO] Unit) -> (Sink %1 -> [IO] Sink) -> [IO] Unit
 with-string-sink chunk emit body =
   sb-sink-finish (body (sb-sink-new chunk emit))
 
-with-string-span-sink: I64 -> (Bytes -> I64 -> I64 -> [IO] Unit) -> (StringSink %1 -> [IO] StringSink) -> [IO] Unit
+with-string-span-sink: I64 -> (Bytes -> I64 -> I64 -> [IO] Unit) -> (Sink %1 -> [IO] Sink) -> [IO] Unit
 with-string-span-sink chunk emit body =
   sb-sink-finish (body (sb-sink-span-new chunk emit))

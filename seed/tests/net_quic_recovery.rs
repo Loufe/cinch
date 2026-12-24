@@ -149,16 +149,16 @@ fn net_quic_recovery_manifest_abi_and_no_alloc() {
     assert_eq!(layout_of(ack_iface, "AckMap").size, 56);
     assert_eq!(layout_of(rec_iface, "SentPacketEntry").size, 48);
     assert_eq!(layout_of(rec_iface, "RttEstimator").size, 48);
-    assert_eq!(layout_of(pac_iface, "PacerState").size, 48);
+    assert_eq!(layout_of(pac_iface, "State").size, 48);
 
     for f in [
-        "ack-map-empty",
-        "ack-map-is-duplicate",
-        "ack-map-has-pn",
-        "ack-map-on-recv",
-        "ack-map-on-recv-checked",
-        "ack-map-first-range",
-        "ack-map-extract-ranges-raw",
+        "empty",
+        "is-duplicate",
+        "has-pn",
+        "on-recv",
+        "on-recv-checked",
+        "first-range",
+        "extract-ranges-raw",
     ] {
         assert_no_alloc(ack_iface, f);
     }
@@ -168,24 +168,24 @@ fn net_quic_recovery_manifest_abi_and_no_alloc() {
         "rtt-estimator-update",
         "rtt-estimator-pto-base-ns",
         "rtt-estimator-loss-delay-ns",
-        "recovery-on-packet-sent",
-        "recovery-on-ack-received",
-        "recovery-on-ack-ranges-received",
-        "recovery-pto-duration-ns",
-        "recovery-loss-time-ns",
-        "recovery-next-timeout-ns",
-        "recovery-on-loss-timeout",
+        "on-packet-sent",
+        "on-ack-received",
+        "on-ack-ranges-received",
+        "pto-duration-ns",
+        "loss-time-ns",
+        "next-timeout-ns",
+        "on-loss-timeout",
     ] {
         assert_no_alloc(rec_iface, f);
     }
 
     for f in [
-        "bbr-on-ack",
-        "bbr-on-ecn",
-        "bbr-on-persistent-congestion",
-        "bbr-cwnd",
-        "bbr-pacing-rate",
-        "bbr-bdp",
+        "on-ack",
+        "on-ecn",
+        "on-persistent-congestion",
+        "cwnd",
+        "pacing-rate",
+        "bdp",
         "cubic-on-ack",
         "cubic-on-loss",
         "cubic-on-persistent-congestion",
@@ -197,13 +197,13 @@ fn net_quic_recovery_manifest_abi_and_no_alloc() {
     }
 
     for f in [
-        "pacer-init",
-        "pacer-refill",
-        "pacer-next-send-time-ns",
-        "pacer-next-burst-time-ns",
-        "pacer-can-send-now",
-        "pacer-burst-budget",
-        "pacer-on-packet-sent",
+        "init",
+        "refill",
+        "next-send-time-ns",
+        "next-burst-time-ns",
+        "can-send-now",
+        "burst-budget",
+        "on-packet-sent",
     ] {
         assert_no_alloc(pac_iface, f);
     }

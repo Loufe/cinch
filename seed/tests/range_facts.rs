@@ -1,11 +1,11 @@
 //! Results that lie in a known range by construction state it in their
 //! types (`design/refinement-types.md`, "refined results"): a widening
-//! conversion's `InRange lo hi`, `mask-i64`'s `[0, m]`, `char-code`'s
-//! scalar range, `nat-rem`'s `r < d`, and the value-keeping `Nat`/`Int`/
+//! conversion's `InRange lo hi`, `mask-i64`'s `[0, m]`, `char/code`'s
+//! scalar range, `nat/rem`'s `r < d`, and the value-keeping `Nat`/`Int`/
 //! `I64` conversions. The range reaches the difference-logic discharge as
 //! a fact (a let-bound result's refined type, or an application's result
 //! refinement inside an obligation), and where no range is demanded the
-//! value is its number. `nat-from-i64`, `nat-to-i64` and `int-to-i64`
+//! value is its number. `nat/from-i64`, `nat/to-i64` and `int/to-i64`
 //! state the range they need, so a value out of range is a compile error
 //! and the `checked-*` forms answer `None`.
 
@@ -50,7 +50,7 @@ fn widening_intrinsics_preserve_signed_values_and_prove_named_bounds() {
 
 #[test]
 fn addition_preserves_a_refined_operand_in_either_position() {
-    for expression in ["65 + nat-rem n 10", "nat-rem n 10 + 65"] {
+    for expression in ["65 + nat/rem n 10", "nat/rem n 10 + 65"] {
         let source = common::cinch_corpus::fill(&common::cinch_corpus::source("range_facts", "addition_preserves_a_refined_operand_in_either_position"), &[("_n_expression", &(expression).to_string())]);
         expect_run(expression, &source, 0);
         expect_err(expression, &source.replace("0 74 Nat", "0 73 Nat"), &["73"]);
@@ -82,7 +82,7 @@ fn the_mask_bounds_its_result() {
 #[test]
 fn char_code_is_a_scalar_value() {
     expect_run(
-        "char-code",
+        "code",
         common::cinch_corpus::source("range_facts", "char_code_is_a_scalar_value"),
         0,
     );

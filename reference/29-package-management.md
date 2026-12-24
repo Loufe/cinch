@@ -246,20 +246,23 @@ Suppose a library `acme/greet` provides `greet.cinch` and an application `acme/a
 
 <!-- cinch:project group=pkg-two-module file=main.cinch exit=0 stdout="hello, world" -->
 ```cinch
+import data/string as string
 import greet (greeting)
 
 main: [IO r] Int
 main = do
-  written <- ioWrite (string-to-bytes (greeting "world"))
+  written <- ioWrite (string/to-bytes (greeting "world"))
   0
 ```
 
 <!-- cinch:project group=pkg-two-module file=greet.cinch -->
 ```cinch
+import data/string as string
+
 export greeting
 
 greeting: String -> String
-greeting name = string-concat "hello, " name
+greeting name = string/concat "hello, " name
 ```
 
 Running `cinch pkg install` inside `app/` vendors the package, compiles its interfaces and native object, emits SLSA L1 provenance, and updates `.cinchlock`:

@@ -63,16 +63,21 @@
 --   - the rest of a mail header (the field name, unfolding of a header
 --     line before the date begins): the caller's.
 
+import text/time/scan as scan
+import data/time/zoned as zoned
+import data/bool as bool
 import data/machine
 import data/option
-import data/result
-import data/bytes
-import data/string
+import data/result hiding (from, map)
+import data/bytes hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import algebra/arithmetic
 import relation/eq
 import relation/ord
-import text/time/scan
-import data/time/timestamp
+import text/time/scan (
+  bytes-of-string, string-of-bytes, byte-at, digits, count-digits, lower-at, put-byte, put-digits,
+  put-bytes, quot, rem)
+import data/time/timestamp (Timestamp)
 import data/time/weekday as W
 import data/time/date (Date)
 import data/time/date as D
@@ -80,107 +85,107 @@ import data/time/time-of-day (TimeOfDay)
 import data/time/time-of-day as T
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
-import data/time/offset
-import data/time/zone
-import data/time/zoned
+import data/time/offset (Offset, from-hms, to-seconds, timestamp-to-datetime, datetime-to-timestamp)
+import data/time/zone (fixed)
+import data/time/zoned (Zoned, offset, datetime)
 
-export Rfc2822Error, Rfc2822UnexpectedEnd, Rfc2822ExpectedDigit, Rfc2822ExpectedSpace
-export Rfc2822ExpectedComma, Rfc2822ExpectedColon, Rfc2822ExpectedZone
-export Rfc2822InvalidDayName, Rfc2822InvalidMonth, Rfc2822InvalidYear
-export Rfc2822ObsoleteYear, Rfc2822ObsoleteZone, Rfc2822UnknownZone
-export Rfc2822CommentNotAllowed, Rfc2822UnclosedComment
-export Rfc2822DayOutOfRange, Rfc2822HourOutOfRange, Rfc2822MinuteOutOfRange
-export Rfc2822SecondOutOfRange, Rfc2822LeapSecond, Rfc2822OffsetOutOfRange
-export Rfc2822WeekdayMismatch, Rfc2822TrailingInput, Rfc2822TimestampOutOfRange
-export Rfc2822YearNotPrintable, Rfc2822OffsetNotPrintable
-export rfc2822-error-position
-export timestamp-to-rfc2822, zoned-to-rfc2822
-export timestamp-from-rfc2822, timestamp-from-rfc2822-lenient
-export zoned-from-rfc2822, zoned-from-rfc2822-lenient
+export Error, UnexpectedEnd, ExpectedDigit, ExpectedSpace
+export ExpectedComma, ExpectedColon, ExpectedZone
+export InvalidDayName, InvalidMonth, InvalidYear
+export ObsoleteYear, ObsoleteZone, UnknownZone
+export CommentNotAllowed, UnclosedComment
+export DayOutOfRange, HourOutOfRange, MinuteOutOfRange
+export SecondOutOfRange, LeapSecond, OffsetOutOfRange
+export WeekdayMismatch, TrailingInput, TimestampOutOfRange
+export YearNotPrintable, OffsetNotPrintable
+export error-position
+export from-timestamp, from-zoned
+export to-timestamp, timestamp-from-lenient
+export to-zoned, zoned-from-lenient
 
 
 -- One constructor per refusal. A position is a byte index into the
 -- input.
-data Rfc2822Error
+data Error
   -- The input ended where the grammar needs more.
-  | Rfc2822UnexpectedEnd: I64 -> Rfc2822Error
+  | UnexpectedEnd: I64 -> Error
   -- Not a digit where the day, the year, a time field or the zone's
   -- digits are required.
-  | Rfc2822ExpectedDigit: I64 -> Rfc2822Error
+  | ExpectedDigit: I64 -> Error
   -- No white space where the grammar requires some.
-  | Rfc2822ExpectedSpace: I64 -> Rfc2822Error
+  | ExpectedSpace: I64 -> Error
   -- No `,` after the day name.
-  | Rfc2822ExpectedComma: I64 -> Rfc2822Error
+  | ExpectedComma: I64 -> Error
   -- No `:` between the hour and the minute.
-  | Rfc2822ExpectedColon: I64 -> Rfc2822Error
+  | ExpectedColon: I64 -> Error
   -- Neither a sign nor a letter where the zone starts.
-  | Rfc2822ExpectedZone: I64 -> Rfc2822Error
+  | ExpectedZone: I64 -> Error
   -- Letters at the start that are no day name.
-  | Rfc2822InvalidDayName: I64 -> Rfc2822Error
-  | Rfc2822InvalidMonth: I64 -> Rfc2822Error
+  | InvalidDayName: I64 -> Error
+  | InvalidMonth: I64 -> Error
   -- A year of one digit, or of five or more.
-  | Rfc2822InvalidYear: I64 -> Rfc2822Error
+  | InvalidYear: I64 -> Error
   -- Strict mode: a year of two or three digits.
-  | Rfc2822ObsoleteYear: I64 -> Rfc2822Error
+  | ObsoleteYear: I64 -> Error
   -- Strict mode: one of the zone names the lenient parser reads.
-  | Rfc2822ObsoleteZone: I64 -> Rfc2822Error
+  | ObsoleteZone: I64 -> Error
   -- A zone name that is not one of them.
-  | Rfc2822UnknownZone: I64 -> Rfc2822Error
+  | UnknownZone: I64 -> Error
   -- Strict mode: a `(`.
-  | Rfc2822CommentNotAllowed: I64 -> Rfc2822Error
+  | CommentNotAllowed: I64 -> Error
   -- Lenient mode: a `(` with no matching `)`.
-  | Rfc2822UnclosedComment: I64 -> Rfc2822Error
+  | UnclosedComment: I64 -> Error
   -- Day 0, or a day beyond the month's length in that year. The
   -- position is the day.
-  | Rfc2822DayOutOfRange: I64 -> Rfc2822Error
-  | Rfc2822HourOutOfRange: I64 -> Rfc2822Error
-  | Rfc2822MinuteOutOfRange: I64 -> Rfc2822Error
-  | Rfc2822SecondOutOfRange: I64 -> Rfc2822Error
+  | DayOutOfRange: I64 -> Error
+  | HourOutOfRange: I64 -> Error
+  | MinuteOutOfRange: I64 -> Error
+  | SecondOutOfRange: I64 -> Error
   -- Strict mode: second 60.
-  | Rfc2822LeapSecond: I64 -> Rfc2822Error
+  | LeapSecond: I64 -> Error
   -- A zone beyond +-2559, or with minutes above 59. The position is
   -- the sign.
-  | Rfc2822OffsetOutOfRange: I64 -> Rfc2822Error
+  | OffsetOutOfRange: I64 -> Error
   -- The day name is not the date's weekday. The position is the name.
-  | Rfc2822WeekdayMismatch: I64 -> Rfc2822Error
+  | WeekdayMismatch: I64 -> Error
   -- Input after the zone.
-  | Rfc2822TrailingInput: I64 -> Rfc2822Error
+  | TrailingInput: I64 -> Error
   -- The instant is outside the `Timestamp` range.
-  | Rfc2822TimestampOutOfRange: Rfc2822Error
+  | TimestampOutOfRange: Error
   -- Printing: the civil year is negative.
-  | Rfc2822YearNotPrintable: Rfc2822Error
+  | YearNotPrintable: Error
   -- Printing: the offset has seconds.
-  | Rfc2822OffsetNotPrintable: Rfc2822Error
+  | OffsetNotPrintable: Error
 
 -- The byte position of a parse refusal; `None` for the range and the
 -- two printing refusals.
-rfc2822-error-position: Rfc2822Error -> Option I64
-rfc2822-error-position e = case e of
-  Rfc2822UnexpectedEnd p -> Some p
-  Rfc2822ExpectedDigit p -> Some p
-  Rfc2822ExpectedSpace p -> Some p
-  Rfc2822ExpectedComma p -> Some p
-  Rfc2822ExpectedColon p -> Some p
-  Rfc2822ExpectedZone p -> Some p
-  Rfc2822InvalidDayName p -> Some p
-  Rfc2822InvalidMonth p -> Some p
-  Rfc2822InvalidYear p -> Some p
-  Rfc2822ObsoleteYear p -> Some p
-  Rfc2822ObsoleteZone p -> Some p
-  Rfc2822UnknownZone p -> Some p
-  Rfc2822CommentNotAllowed p -> Some p
-  Rfc2822UnclosedComment p -> Some p
-  Rfc2822DayOutOfRange p -> Some p
-  Rfc2822HourOutOfRange p -> Some p
-  Rfc2822MinuteOutOfRange p -> Some p
-  Rfc2822SecondOutOfRange p -> Some p
-  Rfc2822LeapSecond p -> Some p
-  Rfc2822OffsetOutOfRange p -> Some p
-  Rfc2822WeekdayMismatch p -> Some p
-  Rfc2822TrailingInput p -> Some p
-  Rfc2822TimestampOutOfRange -> None
-  Rfc2822YearNotPrintable -> None
-  Rfc2822OffsetNotPrintable -> None
+error-position: Error -> Option I64
+error-position e = case e of
+  UnexpectedEnd p -> Some p
+  ExpectedDigit p -> Some p
+  ExpectedSpace p -> Some p
+  ExpectedComma p -> Some p
+  ExpectedColon p -> Some p
+  ExpectedZone p -> Some p
+  InvalidDayName p -> Some p
+  InvalidMonth p -> Some p
+  InvalidYear p -> Some p
+  ObsoleteYear p -> Some p
+  ObsoleteZone p -> Some p
+  UnknownZone p -> Some p
+  CommentNotAllowed p -> Some p
+  UnclosedComment p -> Some p
+  DayOutOfRange p -> Some p
+  HourOutOfRange p -> Some p
+  MinuteOutOfRange p -> Some p
+  SecondOutOfRange p -> Some p
+  LeapSecond p -> Some p
+  OffsetOutOfRange p -> Some p
+  WeekdayMismatch p -> Some p
+  TrailingInput p -> Some p
+  TimestampOutOfRange -> None
+  YearNotPrintable -> None
+  OffsetNotPrintable -> None
 
 -- -----------------------------------------------------------------
 -- Printing.
@@ -188,43 +193,43 @@ rfc2822-error-position e = case e of
 
 -- The civil reading of the instant at `o` (header). The subsecond is
 -- dropped.
-timestamp-to-rfc2822: Offset -> Timestamp -> Result Rfc2822Error String
-timestamp-to-rfc2822 o ts = print-at (offset-timestamp-to-datetime o ts) (offset-to-seconds o)
+from-timestamp: Offset -> Timestamp -> Result Error String
+from-timestamp o ts = print-at (timestamp-to-datetime o ts) (to-seconds o)
 
 -- At the zone's offset in force. The zone's name is not written (the
 -- format has no place for one).
-zoned-to-rfc2822: Zoned -> Result Rfc2822Error String
-zoned-to-rfc2822 x = print-at (zoned-datetime x) (offset-to-seconds (zoned-offset x))
+from-zoned: Zoned -> Result Error String
+from-zoned x = print-at (datetime x) (to-seconds (offset x))
 
 day-names: Bytes
-day-names = scan-bytes-of-string "MonTueWedThuFriSatSun"
+day-names = bytes-of-string "MonTueWedThuFriSatSun"
 
 month-names: Bytes
-month-names = scan-bytes-of-string "JanFebMarAprMayJunJulAugSepOctNovDec"
+month-names = bytes-of-string "JanFebMarAprMayJunJulAugSepOctNovDec"
 
 -- `Sat, 13 Jul 2024 15:09:59 -0400`: 3 + 2 + 2 + 1 + 3 + 1 + 4 + 1 +
 -- 8 + 1 + 5 = 31 bytes. The magnitude of the offset is at most 93599,
 -- so the hour field is at most 25.
-print-at: DateTime -> I64 -> Result Rfc2822Error String
+print-at: DateTime -> I64 -> Result Error String
 print-at dt off =
   let y = DT/year dt in
   let a = if off < 0 then minus 0 off else off in
-  if y < 0 || y > 9999 then Err Rfc2822YearNotPrintable
-  else if scan-rem a 60 /= 0 then Err Rfc2822OffsetNotPrintable
+  if y < 0 || y > 9999 then Err YearNotPrintable
+  else if rem a 60 /= 0 then Err OffsetNotPrintable
   else
-    let b = scan-new 31 in
-    let i1 = scan-put-bytes b 0 day-names (times (W/to-monday-zero (DT/weekday dt)) 3) 3 in
-    let i2 = scan-put-byte b (scan-put-byte b i1 44) 32 in
-    let i3 = scan-put-byte b (scan-put-digits b i2 2 (DT/day dt)) 32 in
-    let i4 = scan-put-byte b (scan-put-bytes b i3 month-names (times (minus (DT/month dt) 1) 3) 3) 32 in
-    let i5 = scan-put-byte b (scan-put-digits b i4 4 y) 32 in
-    let i6 = scan-put-byte b (scan-put-digits b i5 2 (DT/hour dt)) 58 in
-    let i7 = scan-put-byte b (scan-put-digits b i6 2 (DT/minute dt)) 58 in
-    let i8 = scan-put-byte b (scan-put-digits b i7 2 (DT/second dt)) 32 in
-    let i9 = scan-put-byte b i8 (if off < 0 then 45 else 43) in
-    let i10 = scan-put-digits b i9 2 (scan-quot a 3600) in
-    let u = scan-put-digits b i10 2 (scan-rem (scan-quot a 60) 60) in
-    Ok (scan-string-of-bytes b)
+    let b = scan/new 31 in
+    let i1 = put-bytes b 0 day-names (times (W/to-monday-zero (DT/weekday dt)) 3) 3 in
+    let i2 = put-byte b (put-byte b i1 44) 32 in
+    let i3 = put-byte b (put-digits b i2 2 (DT/day dt)) 32 in
+    let i4 = put-byte b (put-bytes b i3 month-names (times (minus (DT/month dt) 1) 3) 3) 32 in
+    let i5 = put-byte b (put-digits b i4 4 y) 32 in
+    let i6 = put-byte b (put-digits b i5 2 (DT/hour dt)) 58 in
+    let i7 = put-byte b (put-digits b i6 2 (DT/minute dt)) 58 in
+    let i8 = put-byte b (put-digits b i7 2 (DT/second dt)) 32 in
+    let i9 = put-byte b i8 (if off < 0 then 45 else 43) in
+    let i10 = put-digits b i9 2 (quot a 3600) in
+    let u = put-digits b i10 2 (rem (quot a 60) 60) in
+    Ok (string-of-bytes b)
 
 -- -----------------------------------------------------------------
 -- Parsing. States, in order:
@@ -235,25 +240,25 @@ print-at dt off =
 -- lenient mode, comment and line break) reader between tokens.
 -- -----------------------------------------------------------------
 
-timestamp-from-rfc2822: String -> Result Rfc2822Error (Timestamp, Offset)
-timestamp-from-rfc2822 s = st-start False (scan-bytes-of-string s)
+to-timestamp: String -> Result Error (Timestamp, Offset)
+to-timestamp s = st-start False (bytes-of-string s)
 
 -- Also the obsolete forms (header).
-timestamp-from-rfc2822-lenient: String -> Result Rfc2822Error (Timestamp, Offset)
-timestamp-from-rfc2822-lenient s = st-start True (scan-bytes-of-string s)
+timestamp-from-lenient: String -> Result Error (Timestamp, Offset)
+timestamp-from-lenient s = st-start True (bytes-of-string s)
 
 -- The instant in the fixed-offset zone of the offset written.
-zoned-from-rfc2822: String -> Result Rfc2822Error Zoned
-zoned-from-rfc2822 s = in-fixed-zone (timestamp-from-rfc2822 s)
+to-zoned: String -> Result Error Zoned
+to-zoned s = in-fixed-zone (to-timestamp s)
 
-zoned-from-rfc2822-lenient: String -> Result Rfc2822Error Zoned
-zoned-from-rfc2822-lenient s = in-fixed-zone (timestamp-from-rfc2822-lenient s)
+zoned-from-lenient: String -> Result Error Zoned
+zoned-from-lenient s = in-fixed-zone (timestamp-from-lenient s)
 
-in-fixed-zone: Result Rfc2822Error (Timestamp, Offset) -> Result Rfc2822Error Zoned
+in-fixed-zone: Result Error (Timestamp, Offset) -> Result Error Zoned
 in-fixed-zone r = case r of
   Err e -> Err e
   Ok p -> case p of
-    (ts, o) -> Ok (zoned-from-timestamp (zone-fixed o) ts)
+    (ts, o) -> Ok (zoned/from-timestamp (fixed o) ts)
 
 -- The position after the white space at `i` (`i` itself when there
 -- is none). Strict: spaces and tabs. Lenient: also CR, LF and
@@ -263,7 +268,7 @@ in-fixed-zone r = case r of
 #[diverges]
 skip: Bool -> Bytes -> I64 -> I64
 skip lenient b i =
-  let c = scan-byte-at b i in
+  let c = byte-at b i in
   if c == 32 || c == 9 then skip lenient b (plus i 1)
   else if c == 40 then
     (if lenient then
@@ -279,7 +284,7 @@ skip lenient b i =
 #[diverges]
 comment-end: Bytes -> I64 -> I64 -> I64
 comment-end b i depth =
-  let c = scan-byte-at b i in
+  let c = byte-at b i in
   if c < 0 then -1
   else if c == 92 then comment-end b (plus i 2) depth
   else if c == 40 then comment-end b (plus i 1) (plus depth 1)
@@ -288,10 +293,10 @@ comment-end b i depth =
   else comment-end b (plus i 1) depth
 
 -- The refusal a negative `skip` answer `r` stands for.
-skip-error: forall a. Bool -> I64 -> Result Rfc2822Error a
+skip-error: forall a. Bool -> I64 -> Result Error a
 skip-error lenient r =
   let p = minus (-1) r in
-  if lenient then Err (Rfc2822UnclosedComment p) else Err (Rfc2822CommentNotAllowed p)
+  if lenient then Err (UnclosedComment p) else Err (CommentNotAllowed p)
 
 is-alpha: I64 -> Bool
 is-alpha c = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
@@ -303,57 +308,57 @@ name-index b i table k count =
   if k >= count then -1
   else
     let t = times k 3 in
-    if scan-lower-at b i == scan-byte-at table t
-       && scan-lower-at b (plus i 1) == scan-byte-at table (plus t 1)
-       && scan-lower-at b (plus i 2) == scan-byte-at table (plus t 2)
+    if lower-at b i == byte-at table t
+       && lower-at b (plus i 1) == byte-at table (plus t 1)
+       && lower-at b (plus i 2) == byte-at table (plus t 2)
       then k
       else name-index b i table (plus k 1) count
 
-st-start: Bool -> Bytes -> Result Rfc2822Error (Timestamp, Offset)
+st-start: Bool -> Bytes -> Result Error (Timestamp, Offset)
 st-start lenient b =
   let i = skip lenient b 0 in
   if i < 0 then skip-error lenient i
-  else if is-alpha (scan-byte-at b i) then
-    let wd = name-index b i (scan-bytes-of-string "montuewedthufrisatsun") 0 7 in
-    if wd < 0 then Err (Rfc2822InvalidDayName i)
+  else if is-alpha (byte-at b i) then
+    let wd = name-index b i (bytes-of-string "montuewedthufrisatsun") 0 7 in
+    if wd < 0 then Err (InvalidDayName i)
     else st-comma lenient b (skip lenient b (plus i 3)) wd i
   else st-day lenient b i (-1) i
 
 -- `wd` is the day name's index (Monday 0) and `wp` its position.
-st-comma: Bool -> Bytes -> I64 -> I64 -> I64 -> Result Rfc2822Error (Timestamp, Offset)
+st-comma: Bool -> Bytes -> I64 -> I64 -> I64 -> Result Error (Timestamp, Offset)
 st-comma lenient b i wd wp =
   if i < 0 then skip-error lenient i
   else
-    let c = scan-byte-at b i in
+    let c = byte-at b i in
     if c == 44 then
       let j = skip lenient b (plus i 1) in
       if j < 0 then skip-error lenient j else st-day lenient b j wd wp
-    else if c < 0 then Err (Rfc2822UnexpectedEnd i)
-    else Err (Rfc2822ExpectedComma i)
+    else if c < 0 then Err (UnexpectedEnd i)
+    else Err (ExpectedComma i)
 
 -- One or two digits, then white space.
-st-day: Bool -> Bytes -> I64 -> I64 -> I64 -> Result Rfc2822Error (Timestamp, Offset)
+st-day: Bool -> Bytes -> I64 -> I64 -> I64 -> Result Error (Timestamp, Offset)
 st-day lenient b i wd wp =
-  let k = scan-count-digits b i 2 in
+  let k = count-digits b i 2 in
   if k == 0 then no-digit b i
   else
     let j = skip lenient b (plus i k) in
     if j < 0 then skip-error lenient j
     else if j == plus i k then no-space b j
-    else st-month lenient b j wd wp (scan-digits b i k) i
+    else st-month lenient b j wd wp (digits b i k) i
 
-no-digit: forall a. Bytes -> I64 -> Result Rfc2822Error a
-no-digit b i = if scan-byte-at b i < 0 then Err (Rfc2822UnexpectedEnd i) else Err (Rfc2822ExpectedDigit i)
+no-digit: forall a. Bytes -> I64 -> Result Error a
+no-digit b i = if byte-at b i < 0 then Err (UnexpectedEnd i) else Err (ExpectedDigit i)
 
-no-space: forall a. Bytes -> I64 -> Result Rfc2822Error a
-no-space b i = if scan-byte-at b i < 0 then Err (Rfc2822UnexpectedEnd i) else Err (Rfc2822ExpectedSpace i)
+no-space: forall a. Bytes -> I64 -> Result Error a
+no-space b i = if byte-at b i < 0 then Err (UnexpectedEnd i) else Err (ExpectedSpace i)
 
 -- `d` is the day and `dp` its position.
-st-month: Bool -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Rfc2822Error (Timestamp, Offset)
+st-month: Bool -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Error (Timestamp, Offset)
 st-month lenient b i wd wp d dp =
-  let m = name-index b i (scan-bytes-of-string "janfebmaraprmayjunjulaugsepoctnovdec") 0 12 in
+  let m = name-index b i (bytes-of-string "janfebmaraprmayjunjulaugsepoctnovdec") 0 12 in
   if m < 0 then
-    (if scan-byte-at b i < 0 then Err (Rfc2822UnexpectedEnd i) else Err (Rfc2822InvalidMonth i))
+    (if byte-at b i < 0 then Err (UnexpectedEnd i) else Err (InvalidMonth i))
   else
     let j = skip lenient b (plus i 3) in
     if j < 0 then skip-error lenient j
@@ -362,22 +367,22 @@ st-month lenient b i wd wp d dp =
 
 -- Four digits; two or three in lenient mode (header). Then the date
 -- is complete: it must exist, and agree with the day name.
-st-year: Bool -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Rfc2822Error (Timestamp, Offset)
+st-year: Bool -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Error (Timestamp, Offset)
 st-year lenient b i wd wp d dp m =
-  let k = scan-count-digits b i 5 in
+  let k = count-digits b i 5 in
   if k == 0 then no-digit b i
-  else if k == 1 || k == 5 then Err (Rfc2822InvalidYear i)
-  else if k < 4 && not lenient then Err (Rfc2822ObsoleteYear i)
+  else if k == 1 || k == 5 then Err (InvalidYear i)
+  else if k < 4 && bool/not lenient then Err (ObsoleteYear i)
   else
-    let v = scan-digits b i k in
+    let v = digits b i k in
     let y = if k == 4 then v else if k == 3 then plus v 1900 else if v < 50 then plus v 2000 else plus v 1900 in
     let j = skip lenient b (plus i k) in
     if j < 0 then skip-error lenient j
     else if j == plus i k then no-space b j
     else case D/date y m d of
-      None -> Err (Rfc2822DayOutOfRange dp)
+      None -> Err (DayOutOfRange dp)
       Some date ->
-        if wd >= 0 && W/to-monday-zero (D/weekday date) /= wd then Err (Rfc2822WeekdayMismatch wp)
+        if wd >= 0 && W/to-monday-zero (D/weekday date) /= wd then Err (WeekdayMismatch wp)
         else st-hour lenient b j date
 
 -- The position after optional white space around a colon: lenient
@@ -385,91 +390,91 @@ st-year lenient b i wd wp d dp m =
 around: Bool -> Bytes -> I64 -> I64
 around lenient b i = if lenient then skip lenient b i else i
 
-st-hour: Bool -> Bytes -> I64 -> Date -> Result Rfc2822Error (Timestamp, Offset)
+st-hour: Bool -> Bytes -> I64 -> Date -> Result Error (Timestamp, Offset)
 st-hour lenient b i date =
-  let h = scan-digits b i 2 in
-  if h < 0 then no-digit b (plus i (scan-count-digits b i 2))
-  else if h > 23 then Err (Rfc2822HourOutOfRange i)
+  let h = digits b i 2 in
+  if h < 0 then no-digit b (plus i (count-digits b i 2))
+  else if h > 23 then Err (HourOutOfRange i)
   else
     let j = around lenient b (plus i 2) in
     if j < 0 then skip-error lenient j
-    else if scan-byte-at b j == 58 then
+    else if byte-at b j == 58 then
       let k = around lenient b (plus j 1) in
       if k < 0 then skip-error lenient k else st-minute lenient b k date h
-    else if scan-byte-at b j < 0 then Err (Rfc2822UnexpectedEnd j)
-    else Err (Rfc2822ExpectedColon j)
+    else if byte-at b j < 0 then Err (UnexpectedEnd j)
+    else Err (ExpectedColon j)
 
-st-minute: Bool -> Bytes -> I64 -> Date -> I64 -> Result Rfc2822Error (Timestamp, Offset)
+st-minute: Bool -> Bytes -> I64 -> Date -> I64 -> Result Error (Timestamp, Offset)
 st-minute lenient b i date h =
-  let mi = scan-digits b i 2 in
-  if mi < 0 then no-digit b (plus i (scan-count-digits b i 2))
-  else if mi > 59 then Err (Rfc2822MinuteOutOfRange i)
+  let mi = digits b i 2 in
+  if mi < 0 then no-digit b (plus i (count-digits b i 2))
+  else if mi > 59 then Err (MinuteOutOfRange i)
   else
     let j = around lenient b (plus i 2) in
     if j < 0 then skip-error lenient j
-    else if scan-byte-at b j == 58 then
+    else if byte-at b j == 58 then
       let k = around lenient b (plus j 1) in
       if k < 0 then skip-error lenient k else st-second lenient b k date h mi
     else st-zone lenient b (plus i 2) date h mi 0
 
-st-second: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> Result Rfc2822Error (Timestamp, Offset)
+st-second: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> Result Error (Timestamp, Offset)
 st-second lenient b i date h mi =
-  let s = scan-digits b i 2 in
-  if s < 0 then no-digit b (plus i (scan-count-digits b i 2))
-  else if s > 60 then Err (Rfc2822SecondOutOfRange i)
+  let s = digits b i 2 in
+  if s < 0 then no-digit b (plus i (count-digits b i 2))
+  else if s > 60 then Err (SecondOutOfRange i)
   else if s == 60 then
-    (if lenient then st-zone lenient b (plus i 2) date h mi 59 else Err (Rfc2822LeapSecond i))
+    (if lenient then st-zone lenient b (plus i 2) date h mi 59 else Err (LeapSecond i))
   else st-zone lenient b (plus i 2) date h mi s
 
 -- `i` is just after the time: white space (required in strict mode),
 -- then the zone.
-st-zone: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> I64 -> Result Rfc2822Error (Timestamp, Offset)
+st-zone: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> I64 -> Result Error (Timestamp, Offset)
 st-zone lenient b i date h mi s =
   let j = skip lenient b i in
   if j < 0 then skip-error lenient j
-  else if j == i && not lenient then no-space b j
+  else if j == i && bool/not lenient then no-space b j
   else
-    let c = scan-byte-at b j in
+    let c = byte-at b j in
     if c == 43 then st-zone-digits lenient b j date h mi s False
     else if c == 45 then st-zone-digits lenient b j date h mi s True
     else if is-alpha c then st-zone-name lenient b j date h mi s
-    else if c < 0 then Err (Rfc2822UnexpectedEnd j)
-    else Err (Rfc2822ExpectedZone j)
+    else if c < 0 then Err (UnexpectedEnd j)
+    else Err (ExpectedZone j)
 
 -- `i` is at the sign; four digits follow.
-st-zone-digits: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> I64 -> Bool -> Result Rfc2822Error (Timestamp, Offset)
+st-zone-digits: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> I64 -> Bool -> Result Error (Timestamp, Offset)
 st-zone-digits lenient b i date h mi s negative =
-  let oh = scan-digits b (plus i 1) 2 in
-  let om = scan-digits b (plus i 3) 2 in
-  if oh < 0 || om < 0 then no-digit b (plus (plus i 1) (scan-count-digits b (plus i 1) 4))
-  else case offset-from-hms negative oh om 0 of
-    None -> Err (Rfc2822OffsetOutOfRange i)
+  let oh = digits b (plus i 1) 2 in
+  let om = digits b (plus i 3) 2 in
+  if oh < 0 || om < 0 then no-digit b (plus (plus i 1) (count-digits b (plus i 1) 4))
+  else case from-hms negative oh om 0 of
+    None -> Err (OffsetOutOfRange i)
     Some o -> st-end lenient b (plus i 5) date h mi s o
 
 -- A run of letters at `i`: one of the obsolete names (lenient), each
 -- a whole number of hours west of UTC.
-st-zone-name: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> I64 -> Result Rfc2822Error (Timestamp, Offset)
+st-zone-name: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> I64 -> Result Error (Timestamp, Offset)
 st-zone-name lenient b i date h mi s =
   let n = letters b i 0 in
   let west = zone-hours-west b i n in
-  if west < 0 then Err (Rfc2822UnknownZone i)
-  else if not lenient then Err (Rfc2822ObsoleteZone i)
-  else case offset-from-hms True west 0 0 of
-    None -> Err (Rfc2822UnknownZone i)
+  if west < 0 then Err (UnknownZone i)
+  else if bool/not lenient then Err (ObsoleteZone i)
+  else case from-hms True west 0 0 of
+    None -> Err (UnknownZone i)
     Some o -> st-end lenient b (plus i n) date h mi s o
 
 -- The length of the run of letters at `i` (counted from `k`).
 #[diverges]
 letters: Bytes -> I64 -> I64 -> I64
-letters b i k = if is-alpha (scan-byte-at b (plus i k)) then letters b i (plus k 1) else k
+letters b i k = if is-alpha (byte-at b (plus i k)) then letters b i (plus k 1) else k
 
 -- Hours west of UTC for the `n`-letter name at `i`, or -1.
 zone-hours-west: Bytes -> I64 -> I64 -> I64
 zone-hours-west b i n =
   if n == 2 then
-    (if scan-lower-at b i == 117 && scan-lower-at b (plus i 1) == 116 then 0 else -1)
+    (if lower-at b i == 117 && lower-at b (plus i 1) == 116 then 0 else -1)
   else if n == 3 then
-    let k = name-index b i (scan-bytes-of-string "gmtestedtcstcdtmstmdtpstpdt") 0 9 in
+    let k = name-index b i (bytes-of-string "gmtestedtcstcdtmstmdtpstpdt") 0 9 in
     if k < 0 then -1
     else if k == 0 then 0
     else if k == 1 then 5
@@ -485,15 +490,15 @@ zone-hours-west b i n =
 -- Only white space may follow. The fields were range-checked by
 -- their states, so `time-of-day-checked` answers `Some`; its `None`
 -- arm is unreachable and reports the second.
-st-end: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> I64 -> Offset -> Result Rfc2822Error (Timestamp, Offset)
+st-end: Bool -> Bytes -> I64 -> Date -> I64 -> I64 -> I64 -> Offset -> Result Error (Timestamp, Offset)
 st-end lenient b i date h mi s o =
   let j = skip lenient b i in
   if j < 0 then skip-error lenient j
-  else if scan-byte-at b j >= 0 then Err (Rfc2822TrailingInput j)
-  else case T/time-of-day-checked h mi s 0 of
-    None -> Err (Rfc2822SecondOutOfRange i)
-    Some t -> case offset-datetime-to-timestamp o (DT/datetime date t) of
-      None -> Err Rfc2822TimestampOutOfRange
+  else if byte-at b j >= 0 then Err (TrailingInput j)
+  else case T/checked h mi s 0 of
+    None -> Err (SecondOutOfRange i)
+    Some t -> case datetime-to-timestamp o (DT/datetime date t) of
+      None -> Err TimestampOutOfRange
       Some ts -> Ok (ts, o)
 
 -- -----------------------------------------------------------------

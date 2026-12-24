@@ -26,7 +26,7 @@ export CheckinAction (..)
 export action-from-code
 export CheckinInput (..), decide-checkin, pod-checkin-action
 export AbsTxModelState (..), abs-tx-init, abs-tx-begin, abs-tx-commit, abs-tx-abort
-export SqlTxSpecState (..), sql-tx-spec-init, sql-tx-view
+export TxSpecState (..), sql-tx-spec-init, sql-tx-view
 export module pool-spec
 
 -- =========================================================================
@@ -487,7 +487,7 @@ machine AbstractAtomicTx
   max_states = 64
 
 -- | Concrete transaction + nested savepoint + `'E'` error-recovery model state driven by `step-tx`.
-data SqlTxSpecState = {
+data TxSpecState = {
   tx: TxState,
   committed: Nat,
   aborted: Nat,
@@ -497,8 +497,8 @@ data SqlTxSpecState = {
 }
 
 -- | Initial concrete transaction specification state.
-sql-tx-spec-init: SqlTxSpecState
-sql-tx-spec-init = SqlTxSpecState {
+sql-tx-spec-init: TxSpecState
+sql-tx-spec-init = TxSpecState {
   tx = tx-init,
   committed = 0,
   aborted = 0,
@@ -509,7 +509,7 @@ sql-tx-spec-init = SqlTxSpecState {
 
 -- | Abstraction projection onto `AbstractAtomicTx`.
 #[refines(AbstractAtomicTx)]
-sql-tx-view: SqlTxSpecState -> AbsTxModelState
+sql-tx-view: TxSpecState -> AbsTxModelState
 sql-tx-view s = AbsTxModelState {
   in-tx = s.tx.phase /= Idle,
   committed = s.committed,
@@ -517,52 +517,52 @@ sql-tx-view s = AbsTxModelState {
 }
 
 -- | Step: begin read-write transaction via `step-tx`.
-tx-step-begin: SqlTxSpecState -> Option SqlTxSpecState
+tx-step-begin: TxSpecState -> Option TxSpecState
 tx-step-begin s =
   if s.committed + s.aborted >= 2 then None
   else case step-tx s.tx BeginRw of
-    Some next -> Some (SqlTxSpecState { ..s, tx = next, ops-in-tx = 0 })
+    Some next -> Some (TxSpecState { ..s, tx = next, ops-in-tx = 0 })
     None -> None
 
 -- | Step: push nested savepoint (`sp-depth < 2`) via `step-tx`.
-tx-step-savepoint: SqlTxSpecState -> Option SqlTxSpecState
+tx-step-savepoint: TxSpecState -> Option TxSpecState
 tx-step-savepoint s =
   if s.tx.sp-depth >= 2 || s.ops-in-tx >= 4 then None
   else case step-tx s.tx Savepoint of
-    Some next -> Some (SqlTxSpecState { ..s, tx = next, ops-in-tx = s.ops-in-tx + 1 })
+    Some next -> Some (TxSpecState { ..s, tx = next, ops-in-tx = s.ops-in-tx + 1 })
     None -> None
 
 -- | Step: release savepoint via `step-tx`.
-tx-step-release-sp: SqlTxSpecState -> Option SqlTxSpecState
+tx-step-release-sp: TxSpecState -> Option TxSpecState
 tx-step-release-sp s =
   if s.ops-in-tx >= 4 then None
   else case step-tx s.tx ReleaseSavepoint of
-    Some next -> Some (SqlTxSpecState { ..s, tx = next, ops-in-tx = s.ops-in-tx + 1 })
+    Some next -> Some (TxSpecState { ..s, tx = next, ops-in-tx = s.ops-in-tx + 1 })
     None -> None
 
 -- | Step: statement failure poisoning the block to `Aborted` (`'E'`).
-tx-step-fail: SqlTxSpecState -> Option SqlTxSpecState
+tx-step-fail: TxSpecState -> Option TxSpecState
 tx-step-fail s =
   let q = s.faults-left in
   if q == 0 then None
   else case step-tx s.tx StmtFail of
-    Some next -> Some (SqlTxSpecState { ..s, tx = next, faults-left = q - 1 })
+    Some next -> Some (TxSpecState { ..s, tx = next, faults-left = q - 1 })
     None -> None
 
 -- | Step: recover from `Aborted` via `RollbackTo` when `sp-depth > 0`.
-tx-step-rollback-to: SqlTxSpecState -> Option SqlTxSpecState
+tx-step-rollback-to: TxSpecState -> Option TxSpecState
 tx-step-rollback-to s =
   if s.tx.phase /= Aborted then None
   else case step-tx s.tx RollbackTo of
-    Some next -> Some (SqlTxSpecState { ..s, tx = next })
+    Some next -> Some (TxSpecState { ..s, tx = next })
     None -> None
 
 -- | Step: commit active transaction via `step-tx`.
-tx-step-commit: SqlTxSpecState -> Option SqlTxSpecState
+tx-step-commit: TxSpecState -> Option TxSpecState
 tx-step-commit s =
   let was-aborted = s.tx.phase == Aborted in
   case step-tx s.tx Commit of
-    Some next -> Some (SqlTxSpecState {
+    Some next -> Some (TxSpecState {
       ..s,
       tx = next,
       committed = s.committed + 1,
@@ -572,9 +572,9 @@ tx-step-commit s =
     None -> None
 
 -- | Step: rollback transaction via `step-tx`.
-tx-step-rollback: SqlTxSpecState -> Option SqlTxSpecState
+tx-step-rollback: TxSpecState -> Option TxSpecState
 tx-step-rollback s = case step-tx s.tx Rollback of
-  Some next -> Some (SqlTxSpecState {
+  Some next -> Some (TxSpecState {
     ..s,
     tx = next,
     aborted = s.aborted + 1,
@@ -583,13 +583,13 @@ tx-step-rollback s = case step-tx s.tx Rollback of
   None -> None
 
 -- | Terminal idle loop once horizon completes.
-tx-step-done-idle: SqlTxSpecState -> Option SqlTxSpecState
+tx-step-done-idle: TxSpecState -> Option TxSpecState
 tx-step-done-idle s =
   if s.tx.phase == Idle && s.committed + s.aborted >= 2 then Some s else None
 
 -- | Concrete transaction + nested savepoint + `'E'` recovery TLA+ machine over `step-tx`.
 machine SqlTxMachine
-  state = SqlTxSpecState
+  state = TxSpecState
   init = sql-tx-spec-init
   actions = [
     tx-step-begin,
@@ -606,7 +606,7 @@ machine SqlTxMachine
 
 -- | Safety invariant: never commits from a poisoned `'E'` state and `Idle` always clears savepoint stack.
 #[invariant(SqlTxMachine)]
-sqlTxSafety: SqlTxSpecState -> Bool
+sqlTxSafety: TxSpecState -> Bool
 sqlTxSafety s =
   not s.poisoned-commit-bug
   && s.tx.sp-depth <= 2
@@ -614,7 +614,7 @@ sqlTxSafety s =
 
 -- | Liveness (`GF Idle`): under fair commit/rollback/recovery, every execution settles to `Idle`.
 #[liveness(SqlTxMachine)]
-sqlTxAlwaysSettles: SqlTxSpecState -> Bool
+sqlTxAlwaysSettles: TxSpecState -> Bool
 sqlTxAlwaysSettles s = s.tx.phase == Idle
 
 -- | Nested specification module for `SqlPoolHygieneMachine` refining `AbstractCleanPool`.

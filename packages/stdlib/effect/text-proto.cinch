@@ -1,131 +1,136 @@
 -- | Streaming text-protocol reader, writer, and connection over `Effect.Stream`
 -- and `Effect.Net` (text-protocol `Reader`, `Writer`, and `Conn`).
 
+import effect/net as net
+import text/text-proto as text-proto
+import effect/stream as stream
 import data/bool
 import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
-import effect/net
-import effect/stream
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
+import effect/net (Socket, connect, close)
+import effect/stream hiding (UnexpectedEnd, Closed, reader, read, write)
 import text/show
-import text/text-proto
+import text/text-proto (
+  MimeHeader, trim-bytes, UnexpectedEnd, error-message, read-mime-header, read-code-line,
+  read-response, read-dot-bytes, dot-encode)
 
-export TextProtoStreamError, TpStreamIo, TpNetError, TpProtocolError, tp-stream-error-message
-export TextProtoReader (..), tp-reader, tp-read-line, tp-read-continued-line, tp-read-mime-header
+export StreamError, StreamIo, NetError, ProtocolError, tp-stream-error-message
+export Reader (..), tp-reader, tp-read-line, tp-read-continued-line, tp-read-mime-header
 export tp-read-code-line, tp-read-response, tp-read-dot-bytes
-export TextProtoWriter (..), tp-writer, tp-writer-sink, tp-write-line, tp-write-dot-bytes
-export TextProtoConn (..), tp-conn-from-socket, tp-dial, tp-conn-reader, tp-conn-writer, tp-conn-cmd, tp-conn-close
+export Writer (..), tp-writer, tp-writer-sink, tp-write-line, tp-write-dot-bytes
+export Conn (..), tp-conn-from-socket, tp-dial, tp-conn-reader, tp-conn-writer, tp-conn-cmd, tp-conn-close
 
 -- | Errors produced by streaming text-protocol operations.
-data TextProtoStreamError
+data StreamError
   -- | Underlying byte stream I/O failure.
-  | TpStreamIo: StreamError -> TextProtoStreamError
+  | StreamIo: stream/StreamError -> StreamError
   -- | Underlying network socket error.
-  | TpNetError: NetError -> TextProtoStreamError
+  | NetError: net/Error -> StreamError
   -- | Protocol framing or response code mismatch.
-  | TpProtocolError: TextProtoError -> TextProtoStreamError
+  | ProtocolError: text-proto/Error -> StreamError
 
 -- | Render a streaming text-protocol error as text.
-tp-stream-error-message: TextProtoStreamError -> String
+tp-stream-error-message: StreamError -> String
 tp-stream-error-message err = case err of
-  TpStreamIo _ -> "textproto: stream I/O error"
-  TpNetError _ -> "textproto: network error"
-  TpProtocolError pe -> text-proto-error-message pe
+  StreamIo _ -> "textproto: stream I/O error"
+  NetError _ -> "textproto: network error"
+  ProtocolError pe -> error-message pe
 
 -- | Incremental text-protocol reader over `Effect.Stream.ByteReader`.
-data TextProtoReader
+data Reader
   -- | Source reader, unread buffer, cursor inside buffer, and EOF flag.
-  | TextProtoReader: ByteReader -> Bytes -> Nat -> Bool -> TextProtoReader
+  | Reader: ByteReader -> Bytes -> Nat -> Bool -> Reader
 
 -- | Create a `TextProtoReader` wrapping `reader`.
-tp-reader: ByteReader -> TextProtoReader
-tp-reader reader = TextProtoReader reader (bytes-new 0) 0 False
+tp-reader: ByteReader -> Reader
+tp-reader reader = Reader reader (new 0) 0 False
 
 -- | Slice a byte buffer `[start, stop)`.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes b start stop =
-  if start < stop && stop <= bytes-len b then
+  if start < stop && stop <= len b then
     let n = stop - start in
-    let out = bytes-new n in
-    let done = bytes-copy-range out b 0 start n in
+    let out = new n in
+    let done = copy-range out b 0 start n in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two byte buffers.
 concat2: Bytes -> Bytes -> Bytes
 concat2 a b =
-  let la = bytes-len a in
-  let lb = bytes-len b in
-  let out = bytes-new (la + lb) in
-  let c1 = if la > 0 then bytes-copy-range out a 0 0 la else () in
-  let c2 = if lb > 0 then bytes-copy-range out b la 0 lb else () in
+  let la = len a in
+  let lb = len b in
+  let out = new (la + lb) in
+  let c1 = if la > 0 then copy-range out a 0 0 la else () in
+  let c2 = if lb > 0 then copy-range out b la 0 lb else () in
   out
 
 -- | Find the first `'\n'` (byte 10) at or after `i`.
 find-lf: Bytes -> Nat -> Option Nat
 find-lf b i =
-  if i >= bytes-len b then None
-  else if bytes-get b i == 10 then Some i
+  if i >= len b then None
+  else if get b i == 10 then Some i
   else find-lf b (i + 1)
 
 -- | Refill unread buffer with up to 4096 bytes from the underlying `ByteReader`.
-refill-tp: TextProtoReader -> [IO] (Result TextProtoStreamError Bool, TextProtoReader)
+refill-tp: Reader -> [IO] (Result StreamError Bool, Reader)
 refill-tp rdr = case rdr of
-  TextProtoReader src buf pos eof ->
+  Reader src buf pos eof ->
     if eof then (Ok False, rdr)
-    else case stream-read src 4096 of
-      (Err se, next-s) -> (Err (TpStreamIo se), TextProtoReader next-s buf pos eof)
+    else case stream/read src 4096 of
+      (Err se, next-s) -> (Err (StreamIo se), Reader next-s buf pos eof)
       (Ok more, next-s) ->
-        let tail = slice-bytes buf pos (bytes-len buf) in
-        if bytes-len more == 0 then (Ok False, TextProtoReader next-s tail 0 True)
-        else (Ok True, TextProtoReader next-s (concat2 tail more) 0 False)
+        let tail = slice-bytes buf pos (len buf) in
+        if len more == 0 then (Ok False, Reader next-s tail 0 True)
+        else (Ok True, Reader next-s (concat2 tail more) 0 False)
 
 -- | Read a single `\r\n`- or `\n`-terminated line (stripping the line ending).
 #[diverges]
-tp-read-line: TextProtoReader -> [IO] (Result TextProtoStreamError Bytes, TextProtoReader)
+tp-read-line: Reader -> [IO] (Result StreamError Bytes, Reader)
 tp-read-line rdr = case rdr of
-  TextProtoReader src buf pos eof ->
+  Reader src buf pos eof ->
     case find-lf buf pos of
       Some lf ->
-        let stop = if lf > pos && lf > 0 && lf - 1 < bytes-len buf && bytes-get buf (lf - 1) == 13 then lf - 1 else lf in
+        let stop = if lf > pos && lf > 0 && lf - 1 < len buf && get buf (lf - 1) == 13 then lf - 1 else lf in
         let line = slice-bytes buf pos stop in
-        (Ok line, TextProtoReader src buf (lf + 1) eof)
+        (Ok line, Reader src buf (lf + 1) eof)
       None ->
         if eof then
-          if pos < bytes-len buf then
-            let line = slice-bytes buf pos (bytes-len buf) in
-            (Ok line, TextProtoReader src (bytes-new 0) 0 True)
-          else (Err (TpProtocolError (UnexpectedEnd 0)), rdr)
+          if pos < len buf then
+            let line = slice-bytes buf pos (len buf) in
+            (Ok line, Reader src (new 0) 0 True)
+          else (Err (ProtocolError (UnexpectedEnd 0)), rdr)
         else case refill-tp rdr of
           (Err e, next-r) -> (Err e, next-r)
           (Ok _, next-r) -> tp-read-line next-r
 
 -- | Peek the next unread byte without consuming it (`None` at EOF).
 #[diverges]
-peek-byte: TextProtoReader -> [IO] (Result TextProtoStreamError (Option Nat), TextProtoReader)
+peek-byte: Reader -> [IO] (Result StreamError (Option Nat), Reader)
 peek-byte rdr = case rdr of
-  TextProtoReader src buf pos eof ->
-    if pos < bytes-len buf then (Ok (Some (bytes-get buf pos)), rdr)
+  Reader src buf pos eof ->
+    if pos < len buf then (Ok (Some (get buf pos)), rdr)
     else if eof then (Ok None, rdr)
     else case refill-tp rdr of
       (Err e, next-r) -> (Err e, next-r)
       (Ok got, next-r) -> if got then peek-byte next-r else (Ok None, next-r)
 
 -- | Read a possibly folded (continuation-indented) line matching `textproto.Reader.ReadContinuedLine`.
-tp-read-continued-line: TextProtoReader -> [IO] (Result TextProtoStreamError Bytes, TextProtoReader)
+tp-read-continued-line: Reader -> [IO] (Result StreamError Bytes, Reader)
 tp-read-continued-line rdr = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok first, r1) ->
-    if bytes-len first == 0 then (Ok first, r1)
+    if len first == 0 then (Ok first, r1)
     else read-continuations r1 (trim-bytes first)
 
 -- | Consume any subsequent lines starting with space (32) or tab (9), joining with one space.
 #[diverges]
-read-continuations: TextProtoReader -> Bytes -> [IO] (Result TextProtoStreamError Bytes, TextProtoReader)
+read-continuations: Reader -> Bytes -> [IO] (Result StreamError Bytes, Reader)
 read-continuations rdr acc = case peek-byte rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok (Some b), r1) ->
@@ -134,179 +139,179 @@ read-continuations rdr acc = case peek-byte rdr of
         (Err e, r2) -> (Err e, r2)
         (Ok line, r2) ->
           let trimmed = trim-bytes line in
-          let next-acc = if bytes-len trimmed == 0 then acc else concat2 (concat2 acc (bytes-from-u8s [32])) trimmed in
+          let next-acc = if len trimmed == 0 then acc else concat2 (concat2 acc (from-u8s [32])) trimmed in
           read-continuations r2 next-acc
     else (Ok acc, r1)
   (Ok None, r1) -> (Ok acc, r1)
 
 -- | Read a MIME header block terminated by an empty line.
-tp-read-mime-header: TextProtoReader -> [IO] (Result TextProtoStreamError MimeHeader, TextProtoReader)
+tp-read-mime-header: Reader -> [IO] (Result StreamError MimeHeader, Reader)
 tp-read-mime-header rdr = read-header-lines rdr Nil
 
 -- | Accumulate raw header block lines until an empty line, then parse via `Text.TextProto.read-mime-header`.
 #[diverges]
-read-header-lines: TextProtoReader -> List Bytes -> [IO] (Result TextProtoStreamError MimeHeader, TextProtoReader)
+read-header-lines: Reader -> List Bytes -> [IO] (Result StreamError MimeHeader, Reader)
 read-header-lines rdr acc = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok line, r1) ->
-    if bytes-len line == 0 then
+    if len line == 0 then
       let block = join-crlf (reverse acc) in
       case read-mime-header block 0 of
-        Err pe -> (Err (TpProtocolError pe), r1)
+        Err pe -> (Err (ProtocolError pe), r1)
         Ok (hdr, _) -> (Ok hdr, r1)
     else read-header-lines r1 (Cons line acc)
 
 -- | Join lines with CRLF and append the terminating blank CRLF line.
 join-crlf: List Bytes -> Bytes
 join-crlf lines = case lines of
-  Nil -> string-to-bytes "\r\n"
-  Cons l rest -> concat2 l (concat2 (string-to-bytes "\r\n") (join-crlf rest))
+  Nil -> to-bytes "\r\n"
+  Cons l rest -> concat2 l (concat2 (to-bytes "\r\n") (join-crlf rest))
 
 -- | Parse a single-line status response `NNN message` checking `expect-code` (0 accepts any 3-digit code).
-tp-read-code-line: TextProtoReader -> Nat -> [IO] (Result TextProtoStreamError (Nat, Bytes), TextProtoReader)
+tp-read-code-line: Reader -> Nat -> [IO] (Result StreamError (Nat, Bytes), Reader)
 tp-read-code-line rdr expect-code = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok line, r1) ->
-    let wire = concat2 line (string-to-bytes "\r\n") in
+    let wire = concat2 line (to-bytes "\r\n") in
     case read-code-line wire 0 expect-code of
-      Err pe -> (Err (TpProtocolError pe), r1)
+      Err pe -> (Err (ProtocolError pe), r1)
       Ok (code, msg, _) -> (Ok (code, msg), r1)
 
 -- | Read a single- or multi-line response (`NNN-...\r\nNNN ...`) checking `expect-code` (0 accepts any).
-tp-read-response: TextProtoReader -> Nat -> [IO] (Result TextProtoStreamError (Nat, Bytes), TextProtoReader)
+tp-read-response: Reader -> Nat -> [IO] (Result StreamError (Nat, Bytes), Reader)
 tp-read-response rdr expect-code = read-response-lines rdr expect-code Nil
 
 -- | Collect response lines until the terminating `NNN ` line, then validate with `Text.TextProto.read-response`.
 #[diverges]
-read-response-lines: TextProtoReader -> Nat -> List Bytes -> [IO] (Result TextProtoStreamError (Nat, Bytes), TextProtoReader)
+read-response-lines: Reader -> Nat -> List Bytes -> [IO] (Result StreamError (Nat, Bytes), Reader)
 read-response-lines rdr expect-code acc = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok line, r1) ->
     let next-acc = Cons line acc in
-    if bytes-len line >= 4 && bytes-get line 3 == 45 then
+    if len line >= 4 && get line 3 == 45 then
       read-response-lines r1 expect-code next-acc
     else
       let wire = join-lines-only (reverse next-acc) in
       case read-response wire 0 expect-code of
-        Err pe -> (Err (TpProtocolError pe), r1)
+        Err pe -> (Err (ProtocolError pe), r1)
         Ok (code, msg, _) -> (Ok (code, msg), r1)
 
 -- | Join lines with CRLF without an extra trailing blank line.
 join-lines-only: List Bytes -> Bytes
 join-lines-only lines = case lines of
-  Nil -> bytes-new 0
-  Cons l rest -> concat2 l (concat2 (string-to-bytes "\r\n") (join-lines-only rest))
+  Nil -> new 0
+  Cons l rest -> concat2 l (concat2 (to-bytes "\r\n") (join-lines-only rest))
 
 -- | Read a dot-encoded block terminated by a line containing only `.`, unstuffing leading `..`.
-tp-read-dot-bytes: TextProtoReader -> [IO] (Result TextProtoStreamError Bytes, TextProtoReader)
+tp-read-dot-bytes: Reader -> [IO] (Result StreamError Bytes, Reader)
 tp-read-dot-bytes rdr = read-dot-loop rdr Nil
 
 -- | Collect dot-encoded lines until `.` then decode with `Text.TextProto.read-dot-bytes`.
 #[diverges]
-read-dot-loop: TextProtoReader -> List Bytes -> [IO] (Result TextProtoStreamError Bytes, TextProtoReader)
+read-dot-loop: Reader -> List Bytes -> [IO] (Result StreamError Bytes, Reader)
 read-dot-loop rdr acc = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok line, r1) ->
     let next-acc = Cons line acc in
-    if bytes-len line == 1 && bytes-get line 0 == 46 then
+    if len line == 1 && get line 0 == 46 then
       let wire = join-lines-only (reverse next-acc) in
       case read-dot-bytes wire 0 of
-        Err pe -> (Err (TpProtocolError pe), r1)
+        Err pe -> (Err (ProtocolError pe), r1)
         Ok (body, _) -> (Ok body, r1)
     else read-dot-loop r1 next-acc
 
 -- | Text-protocol writer over `Effect.Stream.ByteWriter`.
-data TextProtoWriter
+data Writer
   -- | Underlying byte sink.
-  | TextProtoWriter: ByteWriter -> TextProtoWriter
+  | Writer: ByteWriter -> Writer
 
 -- | Create a `TextProtoWriter` wrapping `writer`.
-tp-writer: ByteWriter -> TextProtoWriter
-tp-writer w = TextProtoWriter w
+tp-writer: ByteWriter -> Writer
+tp-writer w = Writer w
 
 -- | Recover the underlying `ByteWriter` from a `TextProtoWriter`.
-tp-writer-sink: TextProtoWriter -> ByteWriter
-tp-writer-sink tw = case tw of TextProtoWriter w -> w
+tp-writer-sink: Writer -> ByteWriter
+tp-writer-sink tw = case tw of Writer w -> w
 
 -- | Write a single line followed by `\r\n`.
-tp-write-line: TextProtoWriter -> String -> [IO] (Result TextProtoStreamError Unit, TextProtoWriter)
+tp-write-line: Writer -> String -> [IO] (Result StreamError Unit, Writer)
 tp-write-line tw line = case tw of
-  TextProtoWriter w ->
-    let wire = concat2 (string-to-bytes line) (string-to-bytes "\r\n") in
-    case stream-write-all w wire of
-      (Err se, next-w) -> (Err (TpStreamIo se), TextProtoWriter next-w)
-      (Ok _, next-w) -> (Ok (), TextProtoWriter next-w)
+  Writer w ->
+    let wire = concat2 (to-bytes line) (to-bytes "\r\n") in
+    case write-all w wire of
+      (Err se, next-w) -> (Err (StreamIo se), Writer next-w)
+      (Ok _, next-w) -> (Ok (), Writer next-w)
 
 -- | Dot-encode `body` (byte-stuffing leading dots and appending `.\r\n`) and write it to the stream.
-tp-write-dot-bytes: TextProtoWriter -> Bytes -> [IO] (Result TextProtoStreamError Unit, TextProtoWriter)
+tp-write-dot-bytes: Writer -> Bytes -> [IO] (Result StreamError Unit, Writer)
 tp-write-dot-bytes tw body = case tw of
-  TextProtoWriter w ->
-    case stream-write-all w (dot-encode body) of
-      (Err se, next-w) -> (Err (TpStreamIo se), TextProtoWriter next-w)
-      (Ok _, next-w) -> (Ok (), TextProtoWriter next-w)
+  Writer w ->
+    case write-all w (dot-encode body) of
+      (Err se, next-w) -> (Err (StreamIo se), Writer next-w)
+      (Ok _, next-w) -> (Ok (), Writer next-w)
 
 -- | A text-protocol client connection combining a `Socket`, `TextProtoReader`, and `TextProtoWriter`.
-data TextProtoConn
+data Conn
   -- | Live socket, buffered reader, and writer.
-  | TextProtoConn: Socket -> TextProtoReader -> TextProtoWriter -> TextProtoConn
+  | Conn: Socket -> Reader -> Writer -> Conn
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
 -- | Wrap an `Effect.Net.Socket` as a `ByteReader`.
 #[diverges]
 socket-byte-reader: Socket -> ByteReader
-socket-byte-reader sock = stream-reader (\n ->
-  case net-read sock n of
-    Err _ -> (Err (StreamClosed "net-socket"), socket-byte-reader sock)
+socket-byte-reader sock = stream/reader (\n ->
+  case net/read sock n of
+    Err _ -> (Err (stream/Closed "net-socket"), socket-byte-reader sock)
     Ok chunk -> (Ok chunk, socket-byte-reader sock))
 
 -- | Wrap an `Effect.Net.Socket` as a `ByteWriter`.
 #[diverges]
 socket-byte-writer: Socket -> ByteWriter
-socket-byte-writer sock = stream-writer (\chunk ->
-  case net-write sock chunk of
-    Err _ -> (Err (StreamClosed "net-socket"), socket-byte-writer sock)
+socket-byte-writer sock = writer (\chunk ->
+  case net/write sock chunk of
+    Err _ -> (Err (stream/Closed "net-socket"), socket-byte-writer sock)
     Ok n -> (Ok n, socket-byte-writer sock))
 
 -- | Wrap an already-connected `Effect.Net.Socket` in a `TextProtoConn`.
-tp-conn-from-socket: Socket -> TextProtoConn
-tp-conn-from-socket sock = TextProtoConn sock (tp-reader (socket-byte-reader sock)) (tp-writer (socket-byte-writer sock))
+tp-conn-from-socket: Socket -> Conn
+tp-conn-from-socket sock = Conn sock (tp-reader (socket-byte-reader sock)) (tp-writer (socket-byte-writer sock))
 
 -- | Connect over TCP to `(host, port)` and return a `TextProtoConn`.
-tp-dial: String -> Nat -> [IO] Result TextProtoStreamError TextProtoConn
-tp-dial host port = case net-connect host (nat-to-u64-clamped port) of
-  Err ne -> Err (TpNetError ne)
+tp-dial: String -> Nat -> [IO] Result StreamError Conn
+tp-dial host port = case connect host (nat-to-u64-clamped port) of
+  Err ne -> Err (NetError ne)
   Ok sock -> Ok (tp-conn-from-socket sock)
 
 -- | Access the connection's `TextProtoReader`.
-tp-conn-reader: TextProtoConn -> TextProtoReader
-tp-conn-reader c = case c of TextProtoConn _ r _ -> r
+tp-conn-reader: Conn -> Reader
+tp-conn-reader c = case c of Conn _ r _ -> r
 
 -- | Access the connection's `TextProtoWriter`.
-tp-conn-writer: TextProtoConn -> TextProtoWriter
-tp-conn-writer c = case c of TextProtoConn _ _ w -> w
+tp-conn-writer: Conn -> Writer
+tp-conn-writer c = case c of Conn _ _ w -> w
 
 -- | Send a command line and read a response expecting `expect-code` (0 accepts any code).
-tp-conn-cmd: TextProtoConn -> String -> Nat -> [IO] (Result TextProtoStreamError (Nat, Bytes), TextProtoConn)
+tp-conn-cmd: Conn -> String -> Nat -> [IO] (Result StreamError (Nat, Bytes), Conn)
 tp-conn-cmd conn cmd expect-code = case conn of
-  TextProtoConn sock rdr wr ->
+  Conn sock rdr wr ->
     case tp-write-line wr cmd of
-      (Err e, wr1) -> (Err e, TextProtoConn sock rdr wr1)
+      (Err e, wr1) -> (Err e, Conn sock rdr wr1)
       (Ok _, wr1) ->
         case tp-read-response rdr expect-code of
-          (res, rdr1) -> (res, TextProtoConn sock rdr1 wr1)
+          (res, rdr1) -> (res, Conn sock rdr1 wr1)
 
 -- | Close the underlying socket of a `TextProtoConn`.
-tp-conn-close: TextProtoConn -> [IO] Result TextProtoStreamError Unit
+tp-conn-close: Conn -> [IO] Result StreamError Unit
 tp-conn-close conn = case conn of
-  TextProtoConn sock _ _ -> case net-close sock of
-    Err ne -> Err (TpNetError ne)
+  Conn sock _ _ -> case close sock of
+    Err ne -> Err (NetError ne)
     Ok u -> Ok u

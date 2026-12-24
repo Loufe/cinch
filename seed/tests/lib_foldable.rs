@@ -21,8 +21,8 @@
 //!                `maximum-by`/`minimum-by`) as `Option` values, the
 //!                search family (`elem`/`not-elem`, `find`,
 //!                `any`/`all` with the vacuous cases), and the
-//!                traversals' left-to-right order (`for`, `map-m`,
-//!                `for-m`, `sequence-a`) observed in the result.
+//!                traversals' left-to-right order (`for`, `traversable/traverse`,
+//!                `traversable/for`, `traversable/sequence`) observed in the result.
 //!
 //! Each check is a top-level `check-*` function returning 0 or its bit;
 //! `main` sums them, so a nonzero exit code is a bitmask naming the

@@ -5104,7 +5104,7 @@ meta rule joined = do
 
     #[test]
     fn equality_with_a_closed_side_stays_indexable() {
-        // `f.module == module-path "M"` compares a row field with a value no
+        // `f.module == path "M"` compares a row field with a value no
         // binder reaches: the constant side is a parameterless closure site
         // (the checker folds it to a constant once), and the equality stays
         // a filter on the draw rather than a closure over the whole row.
@@ -5113,7 +5113,7 @@ meta rule joined = do
 (==) a b = True
 meta rule filtered = do
   f <- package/meta/functions
-  guard (f.module == module-path "M")
+  guard (f.module == path "M")
   insert Out { a = f.symbol, b = f.module }
 "#;
         let rules = parse_rules_from_src(src, &reg);

@@ -1,4 +1,6 @@
 
+import data/list as list
+import data/string as string
 import algebra/semigroup
 import cinch/core/grind/simplex (core-sources-profile)
 import cinch/core (CoreSourceEvent)
@@ -18,13 +20,13 @@ import cinch/type (substitute-bound)
 import cinch/type/syntax (UType)
 import cinch/type (scheme-body, scheme-params)
 import data/bool
-import data/int
+import data/int hiding (rem)
 import data/list (nth, reverse)
 import data/machine
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
 import data/result (Result, Ok, Err)
-import data/string (string-concat, string-length, string-slice, unpack)
+import data/string (concat, length, slice, unpack)
 import text/scan (string-split-on, string-starts-with, string-strip, string-words)
 import text/show (nat-to-string)
 import cinch/prim-verify/types (MkLlvmEnv, MkSemPair, MkSemVal)
@@ -71,7 +73,7 @@ tv-source-natural-new low big memory graph = case memory of
     let (identity, graph2) = case tv-memory-natural-format memory of
           None -> (boxed, graph1)
           Some format -> let (small, encoded, g1) = tv-source-natural-immediate format low big graph1 in g-ite small encoded boxed g1 in
-    let produced = TvMemory reads (Cons (TvNaturalOrigin False identity low big) effects) (next + 1) in
+    let produced = TvMemory reads (list/Cons (TvNaturalOrigin False identity low big) effects) (next + 1) in
     case tv-memory-natural-format memory of
       None -> Ok (TvNatural low big identity, produced, graph2)
       Some format ->
@@ -207,18 +209,18 @@ tv-source-byte-set natural reach bytes index value memory graph = case tv-source
         let (memory4, graph6) = tv-memory-store reach address byte 0 1 memory3 graph5 in
         let (zero, graph7) = g-bv 64 0 graph6 in Ok (TvScalar zero (SBv 64), memory4, graph7)
       other -> Err "Source byte store value conversion is not scalar"
-tv-memory-safety-effects: List TvMemoryEffect -> Nat -> SemGraph -> (Nat, SemGraph)
+tv-memory-safety-effects: list/List TvMemoryEffect -> Nat -> SemGraph -> (Nat, SemGraph)
 tv-memory-safety-effects effects acc graph = case effects of
-  Nil -> (acc, graph)
-  Cons (TvReachedSafety reach valid) rest -> let (safe, graph1) = g-implies reach valid graph in let (both, graph2) = g-and acc safe graph1 in tv-memory-safety-effects rest both graph2
-  Cons _ rest -> tv-memory-safety-effects rest acc graph
+  list/Nil -> (acc, graph)
+  list/Cons (TvReachedSafety reach valid) rest -> let (safe, graph1) = g-implies reach valid graph in let (both, graph2) = g-and acc safe graph1 in tv-memory-safety-effects rest both graph2
+  list/Cons _ rest -> tv-memory-safety-effects rest acc graph
 tv-memory-safe: TvMemory -> SemGraph -> (Nat, SemGraph)
 tv-memory-safe memory graph = case memory of TvMemory _ effects _ -> let (yes, graph1) = g-bool True graph in tv-memory-safety-effects effects yes graph1
 
 -- Defined termination is not poison/UB. Resource exhaustion is excluded only
 -- at a validated allocation event under the explicitly selected model.
 tv-world-exit: Nat -> Nat -> Bool -> TvMemory -> TvMemory
-tv-world-exit active code resource memory = case memory of TvMemory reads effects next -> TvMemory reads (Cons (TvDefinedExit active code resource) effects) next
+tv-world-exit active code resource memory = case memory of TvMemory reads effects next -> TvMemory reads (list/Cons (TvDefinedExit active code resource) effects) next
 tv-scalar-suffix: Nat -> String -> Option (Nat, Bool)
 tv-scalar-suffix word-bits suf =
   if suf == "i8" then Some (8, True)
@@ -241,7 +243,7 @@ tv-slot-size s = case s of MkTvSlotLayout sz arr fs -> sz
 tv-slot-array: TvSlotLayout -> Option (Nat, Nat)
 tv-slot-array s = case s of MkTvSlotLayout sz arr fs -> arr
 
-tv-slot-fields: TvSlotLayout -> List (Nat, String)
+tv-slot-fields: TvSlotLayout -> list/List (Nat, String)
 tv-slot-fields s = case s of MkTvSlotLayout sz arr fs -> fs
 
 tv-align-up: Nat -> Nat -> Nat
@@ -251,51 +253,51 @@ tv-align-up off al =
     let rem = off % al in
     if rem == 0 then off else off + (saturating-sub al rem)
 
-tv-parse-struct-fields: List String -> Nat -> List (Nat, String) -> Option (Nat, List (Nat, String))
+tv-parse-struct-fields: list/List String -> Nat -> list/List (Nat, String) -> Option (Nat, list/List (Nat, String))
 tv-parse-struct-fields parts off acc = case parts of
-  Nil -> Some (if off == 0 then 1 else off, reverse acc)
-  Cons raw rest ->
+  list/Nil -> Some (if off == 0 then 1 else off, reverse acc)
+  list/Cons raw rest ->
     let fty = string-strip raw in
-    if string-length fty == 0 then tv-parse-struct-fields rest off acc
+    if string/length fty == 0 then tv-parse-struct-fields rest off acc
     else case tv-scalar-bytes fty of
       None -> None
       Some sz ->
         let al = if sz > 16 then 16 else sz
             aligned = tv-align-up off al
-        in tv-parse-struct-fields rest (aligned + sz) (Cons (aligned, fty) acc)
+        in tv-parse-struct-fields rest (aligned + sz) (list/Cons (aligned, fty) acc)
 
 tv-parse-alloca-layout: String -> Option TvSlotLayout
 tv-parse-alloca-layout rest =
   let t = string-strip rest in
   if string-starts-with "{" t then
-    case string-split-on "}" (string-slice t 1 (string-length t)) of
-      Cons inner more ->
-        (case tv-parse-struct-fields (string-split-on "," inner) 0 Nil of
+    case string-split-on "}" (slice t 1 (string/length t)) of
+      list/Cons inner more ->
+        (case tv-parse-struct-fields (string-split-on "," inner) 0 list/Nil of
           Some (sz, fields) -> Some (MkTvSlotLayout sz None fields)
           None -> None)
-      Nil -> None
+      list/Nil -> None
   else if string-starts-with "[" t then
-    case string-split-on "]" (string-slice t 1 (string-length t)) of
-      Cons inner more ->
+    case string-split-on "]" (slice t 1 (string/length t)) of
+      list/Cons inner more ->
         (case string-split-on " x " inner of
-          Cons cnt-s (Cons ety-s tail) ->
+          list/Cons cnt-s (list/Cons ety-s tail) ->
             (case (parse-nat-str (string-strip cnt-s), tv-scalar-bytes (string-strip ety-s)) of
               (Some cnt, Some esz) | cnt <= 1024 ->
                 let total = if cnt * esz == 0 then 1 else cnt * esz in
-                Some (MkTvSlotLayout total (Some (esz, cnt)) Nil)
+                Some (MkTvSlotLayout total (Some (esz, cnt)) list/Nil)
               other -> None)
           other -> None)
-      Nil -> None
+      list/Nil -> None
   else
-    let ty-tok = case string-split-on "," t of Cons h _ -> string-strip h; Nil -> t in
+    let ty-tok = case string-split-on "," t of list/Cons h _ -> string-strip h; list/Nil -> t in
     case tv-scalar-bytes ty-tok of
       Some sz -> Some (MkTvSlotLayout sz None [(0, ty-tok)])
       None -> None
 
-tv-lookup-ptr: String -> List (String, String, Nat) -> Option (String, Nat)
+tv-lookup-ptr: String -> list/List (String, String, Nat) -> Option (String, Nat)
 tv-lookup-ptr k xs = case xs of
-  Nil -> None
-  Cons (reg, base, off) rest -> if k == reg then Some (base, off) else tv-lookup-ptr k rest
+  list/Nil -> None
+  list/Cons (reg, base, off) rest -> if k == reg then Some (base, off) else tv-lookup-ptr k rest
 
 tv-parse-gep-idx: String -> Option Nat
 tv-parse-gep-idx item =
@@ -303,15 +305,15 @@ tv-parse-gep-idx item =
     Some tok -> parse-nat-str tok
     None -> None
 
-tv-resolve-gep: String -> List (String, TvSlotLayout) -> List (String, String, Nat) -> Result String (Option (String, Nat))
+tv-resolve-gep: String -> list/List (String, TvSlotLayout) -> list/List (String, String, Nat) -> Result String (Option (String, Nat))
 tv-resolve-gep rhs layouts ptrs =
-  let rest0 = if string-starts-with "getelementptr " rhs then string-strip (string-slice rhs 14 (string-length rhs)) else ""
-      rest1 = if string-starts-with "inbounds " rest0 then string-strip (string-slice rest0 9 (string-length rest0)) else rest0
-      parts = tv-split-commas-top (unpack rest1) 0 Nil Nil
+  let rest0 = if string-starts-with "getelementptr " rhs then string-strip (slice rhs 14 (string/length rhs)) else ""
+      rest1 = if string-starts-with "inbounds " rest0 then string-strip (slice rest0 9 (string/length rest0)) else rest0
+      parts = tv-split-commas-top (unpack rest1) 0 list/Nil list/Nil
   in case parts of
-    Cons gty (Cons ptr-part (Cons idx0-part more-idxs)) ->
+    list/Cons gty (list/Cons ptr-part (list/Cons idx0-part more-idxs)) ->
       if string-starts-with "ptr " ptr-part then
-        let base-reg = string-strip (string-slice ptr-part 4 (string-length ptr-part)) in
+        let base-reg = string-strip (slice ptr-part 4 (string/length ptr-part)) in
         case (tv-lookup-ptr base-reg ptrs, tv-parse-gep-idx idx0-part) of
           (Some (base-slot, base-off), Some i0) ->
             (case tv-lookup-layout base-slot layouts of
@@ -324,24 +326,24 @@ tv-resolve-gep rhs layouts ptrs =
                           Some glay ->
                             let outer = i0 * tv-slot-size glay in
                             case more-idxs of
-                              Cons idx1-part _ ->
+                              list/Cons idx1-part _ ->
                                 (case tv-parse-gep-idx idx1-part of
                                   Some fidx ->
                                     (case nth fidx (tv-slot-fields glay) of
                                       Some (foff, _) -> Ok (outer + foff)
-                                      None -> Err (string-concat "out-of-bounds struct GEP field index on " base-slot))
+                                      None -> Err (concat "out-of-bounds struct GEP field index on " base-slot))
                                   None -> Err "non-constant struct GEP index")
-                              Nil -> Ok outer)
+                              list/Nil -> Ok outer)
                       else if string-starts-with "[" gty then
                         (case tv-parse-alloca-layout gty of
                           None -> Err "unsupported FixedArray GEP type"
                           Some glay ->
                             let outer = i0 * tv-slot-size glay in
                             case (more-idxs, tv-slot-array glay) of
-                              (Cons idx1-part _, Some (esz, cnt)) ->
+                              (list/Cons idx1-part _, Some (esz, cnt)) ->
                                 (case tv-parse-gep-idx idx1-part of
                                   Some eidx ->
-                                    if eidx >= cnt then Err (string-concat "out-of-bounds FixedArray GEP index on " base-slot)
+                                    if eidx >= cnt then Err (concat "out-of-bounds FixedArray GEP index on " base-slot)
                                     else Ok (outer + eidx * esz)
                                   None -> Err "non-constant FixedArray GEP index")
                               other -> Ok outer)
@@ -354,7 +356,7 @@ tv-resolve-gep rhs layouts ptrs =
                   Ok delta ->
                     let new-off = base-off + delta in
                     if new-off >= tv-slot-size lay then
-                      Err (string-concat "out-of-bounds stack GEP offset on " base-slot)
+                      Err (concat "out-of-bounds stack GEP offset on " base-slot)
                     else Ok (Some (base-slot, new-off)))
           other -> Ok None
       else Ok None
@@ -362,7 +364,7 @@ tv-resolve-gep rhs layouts ptrs =
 
 tv-memory-copy: Nat -> Nat -> Nat -> Nat -> TvMemory -> TvMemory
 tv-memory-copy reach destination source count mem = case mem of
-  TvMemory reads effects next -> TvMemory reads (Cons (TvCopyWrite reach destination source count effects) effects) next
+  TvMemory reads effects next -> TvMemory reads (list/Cons (TvCopyWrite reach destination source count effects) effects) next
 
 #[diverges]
 tv-memory-store: Nat -> Nat -> Nat -> Nat -> Nat -> TvMemory -> SemGraph -> (TvMemory, SemGraph)
@@ -371,7 +373,7 @@ tv-memory-store reach addr value i count mem g =
   else
     let (at, g1) = tv-memory-address addr i g in
     let (byte, g2) = if count == 1 then (value, g1) else g-bv-extract (i * 8 + 7) (i * 8) value g1 in
-    let next = case mem of TvMemory reads writes np -> TvMemory reads (Cons (TvByteWrite reach at byte) writes) np in
+    let next = case mem of TvMemory reads writes np -> TvMemory reads (list/Cons (TvByteWrite reach at byte) writes) np in
     tv-memory-store reach addr value (i + 1) count next g2
 
 tv-stack-read-byte: String -> Nat -> TvStack -> SemGraph -> Result String (SemVal, SemGraph)
@@ -410,7 +412,7 @@ tv-stack-store reach base off value i count stack g =
       let (byte, g2) = if count == 1 then (sv-val value, g1) else g-bv-extract (i * 8 + 7) (i * 8) (sv-val value) g1 in
       let (merged, g3) = g-ite reach byte (sv-val old) g2 in
       let (poison, g4) = g-ite reach (sv-poison value) (sv-poison old) g3 in
-      let next = case stack of TvStack layouts ptrs cells -> TvStack layouts ptrs (Cons (base, off + i, MkSemVal merged poison (SBv 8)) cells) in
+      let next = case stack of TvStack layouts ptrs cells -> TvStack layouts ptrs (list/Cons (base, off + i, MkSemVal merged poison (SBv 8)) cells) in
       tv-stack-store reach base off value (i + 1) count next g4
 
 tv-stack-pointer: String -> TvStack -> Option (String, Nat)
@@ -418,28 +420,28 @@ tv-stack-pointer reg stack = case stack of TvStack _ ptrs _ -> tv-lookup-ptr reg
 
 tv-stack-add-pointer: String -> String -> Nat -> TvStack -> TvStack
 tv-stack-add-pointer reg base off stack = case stack of
-  TvStack layouts ptrs cells -> TvStack layouts (Cons (reg, base, off) ptrs) cells
+  TvStack layouts ptrs cells -> TvStack layouts (list/Cons (reg, base, off) ptrs) cells
 
-tv-code-address-in: Nat -> List TvMemoryEffect -> Option TvLlvmCodeTarget
+tv-code-address-in: Nat -> list/List TvMemoryEffect -> Option TvLlvmCodeTarget
 tv-code-address-in address effects = case effects of
-  Nil -> None
-  Cons (TvCodeReference _ actual callee) rest | actual == address -> Some callee
-  Cons _ rest -> tv-code-address-in address rest
+  list/Nil -> None
+  list/Cons (TvCodeReference _ actual callee) rest | actual == address -> Some callee
+  list/Cons _ rest -> tv-code-address-in address rest
 
-tv-code-seen: Nat -> List Nat -> Bool
-tv-code-seen node nodes = case nodes of Nil -> False; Cons actual rest -> node == actual || tv-code-seen node rest
+tv-code-seen: Nat -> list/List Nat -> Bool
+tv-code-seen node nodes = case nodes of list/Nil -> False; list/Cons actual rest -> node == actual || tv-code-seen node rest
 -- Follow actual value dependencies in the one semantic DAG. Conditions and
 -- address comparisons are not value provenance. Byte loads/copies already
 -- contain the exact reached write snapshots; no pointer heap is introduced.
 #[diverges]
-tv-code-flow: Nat -> List Nat -> List Nat -> List TvMemoryEffect -> SemGraph -> List (Nat, TvLlvmCodeTarget) -> Result String (List (Nat, TvLlvmCodeTarget))
+tv-code-flow: Nat -> list/List Nat -> list/List Nat -> list/List TvMemoryEffect -> SemGraph -> list/List (Nat, TvLlvmCodeTarget) -> Result String (list/List (Nat, TvLlvmCodeTarget))
 tv-code-flow fuel pending seen effects graph found = case pending of
-  Nil -> Ok found
-  Cons node rest -> if tv-code-seen node seen then tv-code-flow fuel rest seen effects graph found else
+  list/Nil -> Ok found
+  list/Cons node rest -> if tv-code-seen node seen then tv-code-flow fuel rest seen effects graph found else
     if fuel == 0 then Err "Source actual code-pointer value provenance exceeds its explicit traversal bound" else
-    let visited = Cons node seen in
+    let visited = list/Cons node seen in
     case tv-code-address-in node effects of
-      Some callee -> tv-code-flow (saturating-sub fuel 1) rest visited effects graph (Cons (node, callee) found)
+      Some callee -> tv-code-flow (saturating-sub fuel 1) rest visited effects graph (list/Cons (node, callee) found)
       None ->
         let children = case graph-node node graph of
               Some (NIte _ yes no) -> [yes, no]
@@ -448,51 +450,51 @@ tv-code-flow fuel pending seen effects graph found = case pending of
               Some (NBvConcat high low) -> [high, low]
               Some (NBvUn _ _ inner) -> [inner]
               Some (NBvBin _ _ left right) -> [left, right]
-              other -> Nil in
+              other -> list/Nil in
         tv-code-flow (saturating-sub fuel 1) (children <> rest) visited effects graph found
-tv-code-depth: List TvMemoryEffect -> Nat
-tv-code-depth effects = case effects of Nil -> 0; Cons (TvLlvmCallDepth depth) _ -> depth; Cons _ rest -> tv-code-depth rest
-tv-code-parameter-aliases: List (String, String) -> List String -> List String -> Result String (List (String, String))
+tv-code-depth: list/List TvMemoryEffect -> Nat
+tv-code-depth effects = case effects of list/Nil -> 0; list/Cons (TvLlvmCallDepth depth) _ -> depth; list/Cons _ rest -> tv-code-depth rest
+tv-code-parameter-aliases: list/List (String, String) -> list/List String -> list/List String -> Result String (list/List (String, String))
 tv-code-parameter-aliases parameters types values = case (parameters, types, values) of
-  (Nil, Nil, Nil) -> Ok Nil
-  (Cons (expected, name) rest, Cons actual more, Cons value remaining) ->
+  (list/Nil, list/Nil, list/Nil) -> Ok list/Nil
+  (list/Cons (expected, name) rest, list/Cons actual more, list/Cons value remaining) ->
     if expected /= actual then Err "Source actual defined callee parameter ABI differs from its actual call" else
     case tv-code-parameter-aliases rest more remaining of
       Err reason -> Err reason
-      Ok aliases -> Ok (Cons (name, value) aliases)
+      Ok aliases -> Ok (list/Cons (name, value) aliases)
   other -> Err "Source actual defined callee arity differs from its actual call"
-tv-code-local-names: List (String, String) -> List (String, String)
+tv-code-local-names: list/List (String, String) -> list/List (String, String)
 tv-code-local-names names = case names of
-  Nil -> Nil
-  Cons (key, value) rest -> Cons (key, string-concat "%tv.dynamic" (string-slice value 6 (string-length value))) (tv-code-local-names rest)
-tv-code-return-abi: String -> List String -> Bool
+  list/Nil -> list/Nil
+  list/Cons (key, value) rest -> list/Cons (key, concat "%tv.dynamic" (slice value 6 (string/length value))) (tv-code-local-names rest)
+tv-code-return-abi: String -> list/List String -> Bool
 tv-code-return-abi result lines = case lines of
-  Nil -> True
-  Cons line rest -> if not (string-starts-with "ret " line) then tv-code-return-abi result rest else
+  list/Nil -> True
+  list/Cons line rest -> if not (string-starts-with "ret " line) then tv-code-return-abi result rest else
     case source-llvm-return-type line of
       Err _ -> False
       Ok actual -> actual == result && tv-code-return-abi result rest
-tv-code-caller-origins: Option TvLlvmCallOrigin -> List TvLlvmCallOrigin -> List TvLlvmCallOrigin
+tv-code-caller-origins: Option TvLlvmCallOrigin -> list/List TvLlvmCallOrigin -> list/List TvLlvmCallOrigin
 tv-code-caller-origins caller origins = case origins of
-  Nil -> Nil
-  Cons (TvLlvmCallOrigin expanded worker block result frames bindings) rest ->
-    let outer = case caller of None -> Nil; Some (TvLlvmCallOrigin _ cw cb cr callers _) -> callers <> [(cw, cb, cr)] in
-    Cons (TvLlvmCallOrigin expanded worker block result (outer <> frames) bindings) (tv-code-caller-origins caller rest)
-tv-code-keep-cells: List (String, TvSlotLayout) -> List (String, Nat, SemVal) -> List (String, Nat, SemVal)
+  list/Nil -> list/Nil
+  list/Cons (TvLlvmCallOrigin expanded worker block result frames bindings) rest ->
+    let outer = case caller of None -> list/Nil; Some (TvLlvmCallOrigin _ cw cb cr callers _) -> callers <> [(cw, cb, cr)] in
+    list/Cons (TvLlvmCallOrigin expanded worker block result (outer <> frames) bindings) (tv-code-caller-origins caller rest)
+tv-code-keep-cells: list/List (String, TvSlotLayout) -> list/List (String, Nat, SemVal) -> list/List (String, Nat, SemVal)
 tv-code-keep-cells layouts cells = case cells of
-  Nil -> Nil
-  Cons cell@(base, _, _) rest -> case tv-lookup-layout base layouts of
-    Some _ -> Cons cell (tv-code-keep-cells layouts rest)
+  list/Nil -> list/Nil
+  list/Cons cell@(base, _, _) rest -> case tv-lookup-layout base layouts of
+    Some _ -> list/Cons cell (tv-code-keep-cells layouts rest)
     None -> tv-code-keep-cells layouts rest
 tv-code-pop-stack: TvStack -> TvStack -> TvStack
 tv-code-pop-stack before after = case (before, after) of
   (TvStack layouts pointers _, TvStack _ _ cells) -> TvStack layouts pointers (tv-code-keep-cells layouts cells)
-tv-code-origins: List TvMemoryEffect -> List TvLlvmCallOrigin
-tv-code-origins effects = case effects of Nil -> Nil; Cons (TvLlvmCallOrigins origins) _ -> origins; Cons _ rest -> tv-code-origins rest
-tv-code-covered: Nat -> List (Nat, TvLlvmCodeTarget) -> Nat -> SemGraph -> (Nat, SemGraph)
+tv-code-origins: list/List TvMemoryEffect -> list/List TvLlvmCallOrigin
+tv-code-origins effects = case effects of list/Nil -> list/Nil; list/Cons (TvLlvmCallOrigins origins) _ -> origins; list/Cons _ rest -> tv-code-origins rest
+tv-code-covered: Nat -> list/List (Nat, TvLlvmCodeTarget) -> Nat -> SemGraph -> (Nat, SemGraph)
 tv-code-covered pointer targets covered graph = case targets of
-  Nil -> (covered, graph)
-  Cons (address, _) rest ->
+  list/Nil -> (covered, graph)
+  list/Cons (address, _) rest ->
     let (same-address, graph1) = g-bv-cmp "eq" 64 pointer address graph in
     let (all, graph2) = g-or covered same-address graph1 in tv-code-covered pointer rest all graph2
 tv-llvm-memory-load: Nat -> String -> String -> String -> TvLlvm -> Result String TvLlvm
@@ -517,7 +519,7 @@ tv-llvm-memory-load reach dst ty ptr state = case state of
                 let (poison, g4) = g-bool False g3 in
                 let (bad, g5) = g-and reach (sv-poison addr) g4 in
                 let (ub2, g6) = g-or ub1 bad g5 in
-                Ok (TvLlvm (MkLlvmEnv (Cons (dst, MkSemVal canonical poison sty) bs) ub2 g6 rt) st mem1)
+                Ok (TvLlvm (MkLlvmEnv (list/Cons (dst, MkSemVal canonical poison sty) bs) ub2 g6 rt) st mem1)
       other -> Err "Core TV unsupported LLVM memory load type"
 
 tv-llvm-memory-store: Nat -> String -> String -> String -> TvLlvm -> Result String TvLlvm
@@ -556,10 +558,10 @@ tv-call-value item = case last-nonempty (string-words item) of Some value -> val
 -- The word is resolved against reached typed roots/producers in this same
 -- chronological journal. Neither pointer alignment nor a descriptor creates
 -- a Bytes object or a readable/writable span.
-tv-source-runtime-call-arguments: Nat -> List String -> List String -> TvLlvm -> Result String (List TvValue, TvLlvm)
+tv-source-runtime-call-arguments: Nat -> list/List String -> list/List String -> TvLlvm -> Result String (list/List TvValue, TvLlvm)
 tv-source-runtime-call-arguments reach roles operands state = case (roles, operands) of
-  (Nil, Nil) -> Ok (Nil, state)
-  (Cons role rest, Cons token more) -> case tv-llvm-resolve token (SBv 64) state of
+  (list/Nil, list/Nil) -> Ok (list/Nil, state)
+  (list/Cons role rest, list/Cons token more) -> case tv-llvm-resolve token (SBv 64) state of
     Err reason -> Err reason
     Ok (operand, TvLlvm (MkLlvmEnv binds ub graph returned) stack memory) ->
       let (bad, graph1) = g-and reach (sv-poison operand) graph in
@@ -572,13 +574,13 @@ tv-source-runtime-call-arguments reach roles operands state = case (roles, opera
           let checked = if role == "BytesWord" || role == "NatWord" then tv-memory-safety reach live memory1 else memory1 in
           case tv-source-runtime-call-arguments reach rest more (TvLlvm (MkLlvmEnv binds next-ub graph4 returned) stack checked) of
             Err reason -> Err reason
-            Ok (values, final) -> Ok (Cons value values, final)
+            Ok (values, final) -> Ok (list/Cons value values, final)
   other -> Err "Source runtime call operands differ from the canonical C ABI roles"
-tv-source-natural-born: Nat -> List TvMemoryEffect -> SemGraph -> (Nat, SemGraph)
+tv-source-natural-born: Nat -> list/List TvMemoryEffect -> SemGraph -> (Nat, SemGraph)
 tv-source-natural-born word effects graph = case effects of
-  Nil -> g-bool False graph
-  Cons (TvRuntimeCAbiCall _ active _ _ _ _ (TvNatural _ _ identity)) rest | word == identity -> (active, graph)
-  Cons _ rest -> tv-source-natural-born word rest graph
+  list/Nil -> g-bool False graph
+  list/Cons (TvRuntimeCAbiCall _ active _ _ _ _ (TvNatural _ _ identity)) rest | word == identity -> (active, graph)
+  list/Cons _ rest -> tv-source-natural-born word rest graph
 tv-source-natural-readable: Nat -> TvMemory -> SemGraph -> (Nat, SemGraph)
 tv-source-natural-readable word memory graph = case memory of
   TvMemory _ effects _ -> case tv-memory-natural-format memory of
@@ -590,32 +592,32 @@ tv-source-natural-readable word memory graph = case memory of
       let (immediate, graph4) = g-bv-cmp "eq" 64 bits tag graph3 in
       let (born, graph5) = tv-source-natural-born word effects graph4 in g-or immediate born graph5
 
-tv-source-bytes-live: Nat -> List TvMemoryEffect -> SemGraph -> (Nat, SemGraph)
+tv-source-bytes-live: Nat -> list/List TvMemoryEffect -> SemGraph -> (Nat, SemGraph)
 tv-source-bytes-live word effects graph = case effects of
-  Nil -> g-bool False graph
-  Cons (TvBytesBirth _ active _ identity _ _ _) rest | word == identity -> (active, graph)
-  Cons (TvBytesWordAlias active actual identity) rest | word == actual ->
+  list/Nil -> g-bool False graph
+  list/Cons (TvBytesBirth _ active _ identity _ _ _) rest | word == identity -> (active, graph)
+  list/Cons (TvBytesWordAlias active actual identity) rest | word == actual ->
     let (live, graph1) = tv-source-bytes-live identity rest graph in g-and active live graph1
-  Cons (TvBytesOrigin identity _ _) rest | word == identity -> g-bool False graph
-  Cons _ rest -> tv-source-bytes-live word rest graph
-tv-source-bytes-writable: Nat -> List TvMemoryEffect -> SemGraph -> Result String (Nat, SemGraph)
+  list/Cons (TvBytesOrigin identity _ _) rest | word == identity -> g-bool False graph
+  list/Cons _ rest -> tv-source-bytes-live word rest graph
+tv-source-bytes-writable: Nat -> list/List TvMemoryEffect -> SemGraph -> Result String (Nat, SemGraph)
 tv-source-bytes-writable word effects graph = case effects of
-  Nil -> Err "Source Bytes write has no reached writable allocation/RC generation"
-  Cons (TvBytesBirth descriptor active _ identity _ _ _) rest | word == identity ->
+  list/Nil -> Err "Source Bytes write has no reached writable allocation/RC generation"
+  list/Cons (TvBytesBirth descriptor active _ identity _ _ _) rest | word == identity ->
     if runtime-bytes-producer-readonly descriptor then let (no, graph1) = g-bool False graph in Ok (no, graph1) else Ok (active, graph)
-  Cons _ rest -> tv-source-bytes-writable word rest graph
-tv-source-bytes-readable: Nat -> List TvMemoryEffect -> SemGraph -> (Nat, SemGraph)
+  list/Cons _ rest -> tv-source-bytes-writable word rest graph
+tv-source-bytes-readable: Nat -> list/List TvMemoryEffect -> SemGraph -> (Nat, SemGraph)
 tv-source-bytes-readable word effects graph = case effects of
-  Nil -> g-bool False graph
-  Cons (TvBytesBirth _ active _ identity _ _ readable) rest | word == identity -> g-and active readable graph
-  Cons (TvBytesOrigin identity _ _) rest | word == identity -> g-bool False graph
-  Cons _ rest -> tv-source-bytes-readable word rest graph
+  list/Nil -> g-bool False graph
+  list/Cons (TvBytesBirth _ active _ identity _ _ readable) rest | word == identity -> g-and active readable graph
+  list/Cons (TvBytesOrigin identity _ _) rest | word == identity -> g-bool False graph
+  list/Cons _ rest -> tv-source-bytes-readable word rest graph
 -- Read payload fields from the actual current heap. A recorded birth is not
 -- a cache of metadata after a raw alias has overwritten that payload.
-tv-source-bytes-header: Nat -> Nat -> List TvMemoryEffect -> TvMemory -> SemGraph -> Result String (RuntimeBytesProducerDescriptor, TvMemory, SemGraph)
+tv-source-bytes-header: Nat -> Nat -> list/List TvMemoryEffect -> TvMemory -> SemGraph -> Result String (RuntimeBytesProducerDescriptor, TvMemory, SemGraph)
 tv-source-bytes-header reach identity effects memory graph = case effects of
-  Nil -> Err "Source Bytes access has no actual successful object/RC birth"
-  Cons (TvBytesBirth descriptor active generation actual _ _ _) rest | identity == actual ->
+  list/Nil -> Err "Source Bytes access has no actual successful object/RC birth"
+  list/Cons (TvBytesBirth descriptor active generation actual _ _ _) rest | identity == actual ->
     let (distance, graph1) = g-bv 64 (nat-u64 (runtime-bytes-producer-header-word-distance descriptor)) graph in
     let (address, graph2) = g-bv-bin "sub" 64 identity distance graph1 in
     let (header, memory1, graph3) = tv-memory-load address (runtime-bytes-producer-header-word-bytes descriptor) memory graph2 in
@@ -623,7 +625,7 @@ tv-source-bytes-header reach identity effects memory graph = case effects of
     let (intact, graph5) = g-bv-cmp "eq" 64 header expected graph4 in
     let (live, graph6) = g-and active intact graph5 in
     Ok (descriptor, tv-memory-safety reach live memory1, graph6)
-  Cons _ rest -> tv-source-bytes-header reach identity rest memory graph
+  list/Cons _ rest -> tv-source-bytes-header reach identity rest memory graph
 tv-source-bytes-current: Nat -> TvValue -> TvMemory -> SemGraph -> Result String (TvValue, TvMemory, SemGraph)
 tv-source-bytes-current reach value memory graph = case (value, memory) of
   (TvBytes identity original-base original-length, TvMemory _ effects _) ->
@@ -646,15 +648,15 @@ tv-source-readable-range pointer count base length graph =
   let (remaining, graph3) = g-bv-bin "sub" 64 length offset graph2 in
   let (fits, graph4) = g-bv-cmp "ule" 64 count remaining graph3 in
   g-and starts fits graph4
-tv-source-readable-spans: Nat -> Nat -> List TvMemoryEffect -> Nat -> SemGraph -> (Nat, SemGraph)
+tv-source-readable-spans: Nat -> Nat -> list/List TvMemoryEffect -> Nat -> SemGraph -> (Nat, SemGraph)
 tv-source-readable-spans pointer count effects known graph = case effects of
-  Nil -> (known, graph)
-  Cons (TvBytesBirth _ active _ _ base length readable) rest ->
+  list/Nil -> (known, graph)
+  list/Cons (TvBytesBirth _ active _ _ base length readable) rest ->
     let (inside, graph1) = tv-source-readable-range pointer count base length graph in
     let (live, graph2) = g-and active readable graph1 in
     let (valid, graph3) = g-and live inside graph2 in
     let (more, graph4) = g-or known valid graph3 in tv-source-readable-spans pointer count rest more graph4
-  Cons _ rest -> tv-source-readable-spans pointer count rest known graph
+  list/Cons _ rest -> tv-source-readable-spans pointer count rest known graph
 tv-source-ranges-separate: Nat -> Nat -> Nat -> Nat -> SemGraph -> (Nat, SemGraph)
 tv-source-ranges-separate start end other-start other-end graph =
   let (a, graph1) = g-bv-cmp "ule" 64 end other-start graph in
@@ -663,10 +665,10 @@ tv-source-ranges-separate start end other-start other-end graph =
   let (right-empty, graph4) = g-bv-cmp "eq" 64 other-start other-end graph3 in
   let (clear, graph5) = g-or a b graph4 in
   let (empty, graph6) = g-or left-empty right-empty graph5 in g-or clear empty graph6
-tv-source-bytes-separate: Nat -> Nat -> Nat -> Nat -> Nat -> List TvMemoryEffect -> TvMemory -> SemGraph -> (TvMemory, SemGraph)
+tv-source-bytes-separate: Nat -> Nat -> Nat -> Nat -> Nat -> list/List TvMemoryEffect -> TvMemory -> SemGraph -> (TvMemory, SemGraph)
 tv-source-bytes-separate active object-start object-end data-start data-end effects memory graph = case effects of
-  Nil -> (memory, graph)
-  Cons (TvBytesBirth descriptor prior _ identity base length _) rest ->
+  list/Nil -> (memory, graph)
+  list/Cons (TvBytesBirth descriptor prior _ identity base length _) rest ->
     let (header, graph1) = g-bv 64 (nat-u64 (runtime-bytes-producer-header-bytes descriptor)) graph in
     let (start, graph2) = g-bv-bin "sub" 64 identity header graph1 in
     let (size, graph3) = g-bv 64 (nat-u64 (runtime-bytes-producer-payload-bytes descriptor)) graph2 in
@@ -681,7 +683,7 @@ tv-source-bytes-separate active object-start object-end data-start data-end effe
     let (clear, graph12) = g-and objects regions graph11 in
     let (live, graph13) = g-and active prior graph12 in
     tv-source-bytes-separate active object-start object-end data-start data-end rest (tv-memory-fact live clear memory) graph13
-  Cons _ rest -> tv-source-bytes-separate active object-start object-end data-start data-end rest memory graph
+  list/Cons _ rest -> tv-source-bytes-separate active object-start object-end data-start data-end rest memory graph
 
 -- Only the reached authenticated C ABI action calls this constructor.
 -- Failure remains a safety/exit condition, never a successful birth fact.
@@ -721,8 +723,8 @@ tv-source-bytes-produce operation reach source length memory graph = case (tv-me
         let (b, graph24) = g-and data-nowrap aligned graph23 in
         let (c, graph25) = g-and a b graph24 in
         let (shape, graph26) = g-and c positive graph25 in
-        let born = TvMemory reads (Cons (TvBytesEpoch active next identity next (runtime-bytes-producer-fresh-rc descriptor))
-              (Cons (TvBytesBirth descriptor active next identity base length readable) effects)) (next + 4) in
+        let born = TvMemory reads (list/Cons (TvBytesEpoch active next identity next (runtime-bytes-producer-fresh-rc descriptor))
+              (list/Cons (TvBytesBirth descriptor active next identity base length readable) effects)) (next + 4) in
         let (own-clear, own-graph) = tv-source-ranges-separate object-start object-end base data-end graph26 in
         let constrained = tv-memory-fact active own-clear (tv-memory-fact active shape (tv-memory-safety reach normal born)) in
         let (separate, graph27) = tv-source-bytes-separate active object-start object-end base data-end effects constrained own-graph in
@@ -771,11 +773,11 @@ tv-source-bytes-map reach fd length memory graph = case memory of
       Err reason -> Err reason
       Ok (TvBytes identity _ _, born, graph19) ->
         let (result, graph20) = g-ite mapped identity error graph19 in
-        let aliased = case born of TvMemory rows journal counter -> TvMemory rows (Cons (TvBytesWordAlias active result identity) journal) counter in
+        let aliased = case born of TvMemory rows journal counter -> TvMemory rows (list/Cons (TvBytesWordAlias active result identity) journal) counter in
         Ok (TvScalar result (SBv 64), aliased, graph20)
       other -> Err "Source package mapping normal branch has no actual Bytes producer"
 
-tv-source-runtime-leaf: RuntimeCAbiOperation -> Nat -> List TvValue -> TvMemory -> SemGraph -> Result String (TvValue, TvMemory, SemGraph)
+tv-source-runtime-leaf: RuntimeCAbiOperation -> Nat -> list/List TvValue -> TvMemory -> SemGraph -> Result String (TvValue, TvMemory, SemGraph)
 tv-source-runtime-leaf operation reach values memory graph = case (operation, values) of
   (RuntimeCAbiNatAdd, [a, b]) -> tv-source-natural-binary "add" reach a b memory graph
   (RuntimeCAbiNatSub, [a, b]) -> tv-source-natural-binary "sub" reach a b memory graph
@@ -811,21 +813,21 @@ tv-source-runtime-leaf operation reach values memory graph = case (operation, va
   (RuntimeCAbiBytesFromData, [TvScalar source (SBv 64), TvScalar length (SBv 64)]) -> tv-source-bytes-produce ConstBytesCopy reach source length memory graph
   (RuntimeCAbiMapPackageBytes, [TvScalar fd (SBv 64), TvScalar length (SBv 64)]) -> tv-source-bytes-map reach fd length memory graph
   other -> Err "Source runtime C ABI leaf has incompatible actual typed operands"
-tv-source-call-bindings: List Nat -> List UType -> Result String (List (Nat, UType))
+tv-source-call-bindings: list/List Nat -> list/List UType -> Result String (list/List (Nat, UType))
 tv-source-call-bindings ids actuals = case (ids, actuals) of
-  (Nil, Nil) -> Ok Nil
-  (Cons id rest, Cons actual more) -> case tv-source-call-bindings rest more of
+  (list/Nil, list/Nil) -> Ok list/Nil
+  (list/Cons id rest, list/Cons actual more) -> case tv-source-call-bindings rest more of
     Err reason -> Err reason
-    Ok pairs -> Ok (Cons (id, actual) pairs)
+    Ok pairs -> Ok (list/Cons (id, actual) pairs)
   other -> Err "Source call edge semantic actuals differ from its original quantified Scheme"
-tv-source-call-types: List (Nat, UType) -> List UType -> List UType
+tv-source-call-types: list/List (Nat, UType) -> list/List UType -> list/List UType
 tv-source-call-types bindings types = case types of
-  Nil -> Nil
-  Cons ty rest -> Cons (substitute-bound bindings ty) (tv-source-call-types bindings rest)
-tv-source-origin-frames: SourceEmission -> List (String, String, String) -> List (Nat, UType) -> Option CoreSourceEvent -> List UType -> Result String (Option CoreSourceEvent, List UType)
+  list/Nil -> list/Nil
+  list/Cons ty rest -> list/Cons (substitute-bound bindings ty) (tv-source-call-types bindings rest)
+tv-source-origin-frames: SourceEmission -> list/List (String, String, String) -> list/List (Nat, UType) -> Option CoreSourceEvent -> list/List UType -> Result String (Option CoreSourceEvent, list/List UType)
 tv-source-origin-frames emission frames bindings event signatures = case frames of
-  Nil -> Ok (event, reverse signatures)
-  Cons (worker, block, result) rest ->
+  list/Nil -> Ok (event, reverse signatures)
+  list/Cons (worker, block, result) rest ->
     let actual = case source-emission-runtime-birth emission (source-emission-ir emission) worker block result of
           None -> event
           Some birth -> case source-birth-source-event emission birth of Some found -> Some found; None -> event in
@@ -838,33 +840,33 @@ tv-source-origin-frames emission frames bindings event signatures = case frames 
           Err reason -> Err reason
           Ok selected ->
             let instantiated = substitute-bound selected (scheme-body (definition.scheme)) in
-            tv-source-origin-frames emission rest selected actual (Cons instantiated signatures)
-tv-source-origin-find: String -> List TvLlvmCallOrigin -> Option TvLlvmCallOrigin -> Result String (Option TvLlvmCallOrigin)
+            tv-source-origin-frames emission rest selected actual (list/Cons instantiated signatures)
+tv-source-origin-find: String -> list/List TvLlvmCallOrigin -> Option TvLlvmCallOrigin -> Result String (Option TvLlvmCallOrigin)
 tv-source-origin-find destination origins found = case origins of
-  Nil -> Ok found
-  Cons origin@(TvLlvmCallOrigin actual _ _ _ _ _) rest -> if destination /= actual then tv-source-origin-find destination rest found else case found of
+  list/Nil -> Ok found
+  list/Cons origin@(TvLlvmCallOrigin actual _ _ _ _ _) rest -> if destination /= actual then tv-source-origin-find destination rest found else case found of
     None -> tv-source-origin-find destination rest (Some origin)
     Some _ -> Err "Source LLVM runtime call has ambiguous original instruction coordinates"
-tv-source-origin-in: String -> List TvMemoryEffect -> Result String (Option TvLlvmCallOrigin)
+tv-source-origin-in: String -> list/List TvMemoryEffect -> Result String (Option TvLlvmCallOrigin)
 tv-source-origin-in destination effects = case effects of
-  Nil -> Ok None
-  Cons (TvLlvmCallOrigins origins) _ -> tv-source-origin-find destination origins None
-  Cons _ rest -> tv-source-origin-in destination rest
-tv-source-primitive-in: List TvMemoryEffect -> Option CoreSourceEvent
+  list/Nil -> Ok None
+  list/Cons (TvLlvmCallOrigins origins) _ -> tv-source-origin-find destination origins None
+  list/Cons _ rest -> tv-source-origin-in destination rest
+tv-source-primitive-in: list/List TvMemoryEffect -> Option CoreSourceEvent
 tv-source-primitive-in effects = case effects of
-  Nil -> None
-  Cons (TvPrimitiveScope event) _ -> event
-  Cons _ rest -> tv-source-primitive-in rest
+  list/Nil -> None
+  list/Cons (TvPrimitiveScope event) _ -> event
+  list/Cons _ rest -> tv-source-primitive-in rest
 
-tv-source-runtime-projection: SourceEmission -> String -> TvMemory -> Result String (Option SourceRuntimeBirth, Option CoreSourceEvent, List UType)
+tv-source-runtime-projection: SourceEmission -> String -> TvMemory -> Result String (Option SourceRuntimeBirth, Option CoreSourceEvent, list/List UType)
 tv-source-runtime-projection emission destination memory = case memory of
   TvMemory _ effects _ -> case tv-source-origin-in destination effects of
     Err reason -> Err reason
-    Ok None -> Ok (None, tv-source-primitive-in effects, Nil)
+    Ok None -> Ok (None, tv-source-primitive-in effects, list/Nil)
     Ok (Some (TvLlvmCallOrigin _ worker block result callers bindings)) ->
       let birth = source-emission-runtime-birth emission (source-emission-ir emission) worker block result in
       let event = case birth of None -> None; Some actual -> source-birth-source-event emission actual in
-      case tv-source-origin-frames emission callers Nil event Nil of
+      case tv-source-origin-frames emission callers list/Nil event list/Nil of
         Err reason -> Err reason
         Ok (actual, signatures) -> Ok (birth, actual, signatures)
 
@@ -898,7 +900,7 @@ tv-source-runtime-llvm-call reach instruction state = case state of
                         let (bad, graph4) = g-not safe graph3 in
                         let (active-bad, graph5) = g-and reach bad graph4 in
                         let (next-ub, graph6) = g-or ub active-bad graph5 in
-                        let journaled = case after of TvMemory reads effects next -> TvMemory reads (Cons (TvRuntimeCAbiCall leaf reach birth original signatures values value) effects) next in
+                        let journaled = case after of TvMemory reads effects next -> TvMemory reads (list/Cons (TvRuntimeCAbiCall leaf reach birth original signatures values value) effects) next in
                         Ok (tv-llvm-bind destination (MkSemVal node clean (SBv 64)) (TvLlvm (MkLlvmEnv binds next-ub graph6 returned) stack journaled))
     other -> Err "Source runtime call requires its same selected artifact/profile and actual emitted IR"
 
@@ -910,7 +912,7 @@ tv-llvm-fill reach ptr value i count state =
     TvLlvm (MkLlvmEnv binds ub g ret) stack mem -> case tv-stack-pointer ptr stack of
       None -> Err "Core TV memset requires a nonescaping stack destination"
       Some (base, off) ->
-        let named = string-concat "%tv.fill." (nat-to-string i)
+        let named = concat "%tv.fill." (nat-to-string i)
             stack1 = tv-stack-add-pointer named base (off + i) stack
         in case tv-llvm-memory-store reach "i8" value named (TvLlvm (MkLlvmEnv binds ub g ret) stack1 mem) of
           Err reason -> Err reason
@@ -942,9 +944,9 @@ tv-llvm-copy reach dst src i count state =
             Ok (stack1, g2) -> tv-llvm-copy reach dst src (i + 1) count (TvLlvm (MkLlvmEnv binds ub g2 ret) stack1 mem)
       (None, None) -> Err "Core TV external memcpy requires a proven-disjoint stack endpoint"
       other ->
-        let source = string-concat "%tv.copy.src." (nat-to-string i)
-            destination = string-concat "%tv.copy.dst." (nat-to-string i)
-            value = string-concat "%tv.copy.byte." (nat-to-string i)
+        let source = concat "%tv.copy.src." (nat-to-string i)
+            destination = concat "%tv.copy.dst." (nat-to-string i)
+            value = concat "%tv.copy.byte." (nat-to-string i)
         in case tv-llvm-offset-pointer source src i state of
           Err reason -> Err reason
           Ok st1 -> case tv-llvm-offset-pointer destination dst i st1 of
@@ -1015,19 +1017,19 @@ tv-llvm-pair token state = case state of
 tv-llvm-pair-op: String -> String -> TvLlvm -> Result String TvLlvm
 tv-llvm-pair-op dst rhs state =
   let insert = string-starts-with "insertvalue " rhs
-      body = string-slice rhs 12 (string-length rhs)
-  in case tv-split-commas-top (unpack body) 0 Nil Nil of
-    Cons pair-part rest -> case tv-llvm-pair (tv-call-value pair-part) state of
+      body = slice rhs 12 (string/length rhs)
+  in case tv-split-commas-top (unpack body) 0 list/Nil list/Nil of
+    list/Cons pair-part rest -> case tv-llvm-pair (tv-call-value pair-part) state of
       Err reason -> Err reason
       Ok (MkSemPair lo hi, state1) -> case rest of
-        Cons val-part (Cons index Nil) | insert ->
+        list/Cons val-part (list/Cons index list/Nil) | insert ->
           (case tv-llvm-resolve (tv-call-value val-part) (SBv 64) state1 of
             Err reason -> Err reason
             Ok (value, state2) ->
               if index == "0" then Ok (tv-llvm-bind dst (MkSemPair value hi) state2)
               else if index == "1" then Ok (tv-llvm-bind dst (MkSemPair lo value) state2)
               else Err "Core TV pair insertion index out of range")
-        Cons index Nil | not insert ->
+        list/Cons index list/Nil | not insert ->
           if index == "0" then Ok (tv-llvm-bind dst lo state1)
           else if index == "1" then Ok (tv-llvm-bind dst hi state1)
           else Err "Core TV pair extraction index out of range"
@@ -1040,18 +1042,18 @@ tv-llvm-gep word-bits dst rhs state = case state of
   TvLlvm (MkLlvmEnv binds ub g ret) (TvStack layouts ptrs cells) mem ->
     case tv-resolve-gep rhs layouts ptrs of
       Err reason -> Err reason
-      Ok (Some (base, off)) -> Ok (TvLlvm (MkLlvmEnv binds ub g ret) (TvStack layouts (Cons (dst, base, off) ptrs) cells) mem)
+      Ok (Some (base, off)) -> Ok (TvLlvm (MkLlvmEnv binds ub g ret) (TvStack layouts (list/Cons (dst, base, off) ptrs) cells) mem)
       Ok None ->
         if string-starts-with "getelementptr inbounds " rhs then Err "Core TV external inbounds GEP requires an actual allocated live-span proof" else
-        let raw = string-strip (string-slice rhs 14 (string-length rhs))
-            body = if string-starts-with "inbounds " raw then string-slice raw 9 (string-length raw) else raw
-        in case tv-split-commas-top (unpack body) 0 Nil Nil of
-          Cons ty (Cons ptr (Cons index Nil)) -> case tv-scalar-bytes ty of
+        let raw = string-strip (slice rhs 14 (string/length rhs))
+            body = if string-starts-with "inbounds " raw then slice raw 9 (string/length raw) else raw
+        in case tv-split-commas-top (unpack body) 0 list/Nil list/Nil of
+          list/Cons ty (list/Cons ptr (list/Cons index list/Nil)) -> case tv-scalar-bytes ty of
             None -> Err "Core TV unsupported symbolic GEP element type"
             Some size -> case tv-llvm-resolve (tv-call-value ptr) (SBv 64) state of
               Err reason -> Err reason
               Ok (base, state1) -> case string-words index of
-                Cons index-type _ -> case parse-llvm-type index-type of
+                list/Cons index-type _ -> case parse-llvm-type index-type of
                   Some (SBv width) -> case tv-llvm-resolve (tv-call-value index) (SBv width) state1 of
                     Err reason -> Err reason
                     Ok (offset, state2) -> case state2 of
@@ -1071,8 +1073,8 @@ tv-llvm-gep word-bits dst rhs state = case state of
 
 tv-llvm-pair-store: Nat -> String -> TvLlvm -> Result String TvLlvm
 tv-llvm-pair-store reach line state =
-  case tv-split-commas-top (unpack (string-slice line 6 (string-length line))) 0 Nil Nil of
-    Cons value-part (Cons ptr-part _) -> case tv-llvm-pair (tv-call-value value-part) state of
+  case tv-split-commas-top (unpack (slice line 6 (string/length line))) 0 list/Nil list/Nil of
+    list/Cons value-part (list/Cons ptr-part _) -> case tv-llvm-pair (tv-call-value value-part) state of
       Err reason -> Err reason
       Ok (MkSemPair lo hi, TvLlvm (MkLlvmEnv binds ub g ret) stack mem) ->
         case tv-stack-pointer (tv-call-value ptr-part) stack of
@@ -1101,7 +1103,7 @@ tv-llvm-pointer-cast: Nat -> String -> String -> TvLlvm -> Result String TvLlvm
 tv-llvm-pointer-cast word-bits dst rhs state =
   if word-bits /= 32 && word-bits /= 64 then Err "Core TV unsupported integral pointer width"
   else case ir-words rhs of
-    Cons instruction (Cons source-type (Cons token (Cons separator (Cons destination-type Nil)))) ->
+    list/Cons instruction (list/Cons source-type (list/Cons token (list/Cons separator (list/Cons destination-type list/Nil)))) ->
       if not (separator == "to") then Err "Core TV malformed pointer cast"
       else case (instruction, source-type, destination-type) of
         ("inttoptr", integer-type, "ptr") -> case parse-llvm-type integer-type of
@@ -1149,7 +1151,7 @@ tv-allocator-constant: Nat -> SemGraph -> Result String U64
 tv-allocator-constant node graph = case graph-node node graph of
   Some (NBvConst 64 low high) | eq-u64 high 0 -> Ok low
   other -> Err "Source allocator request/header operand has no exact concrete canonical metadata realization"
-tv-allocator-arguments: RuntimeAllocatorDescriptor -> List TvValue -> SemGraph -> Result String (U64, U64, Nat, SemGraph)
+tv-allocator-arguments: RuntimeAllocatorDescriptor -> list/List TvValue -> SemGraph -> Result String (U64, U64, Nat, SemGraph)
 tv-allocator-arguments descriptor values graph = case (runtime-allocator-fixed-bytes descriptor, runtime-allocator-fixed-kind descriptor, values) of
   (Some bytes, Some kind, [TvScalar field (SBv 64)]) -> Ok (nat-u64 bytes, nat-u64 kind, field, graph)
   (None, Some kind, [TvScalar requested (SBv 64), TvScalar field (SBv 64)]) -> case tv-allocator-constant requested graph of
@@ -1161,18 +1163,18 @@ tv-allocator-arguments descriptor values graph = case (runtime-allocator-fixed-b
       (Err reason, _) -> Err reason
       (_, Err reason) -> Err reason
   other -> Err "Source allocator operands differ from the same canonical leaf's actual parameter protocol"
-tv-heap-live-in: Nat -> List TvMemoryEffect -> SemGraph -> (Nat, SemGraph)
+tv-heap-live-in: Nat -> list/List TvMemoryEffect -> SemGraph -> (Nat, SemGraph)
 tv-heap-live-in generation effects graph = case effects of
-  Nil -> g-bool False graph
-  Cons (TvHeapBirth _ active actual _ _ _ _ _ _ _) rest | actual == generation -> (active, graph)
-  Cons (TvHeapReclaimed active actual) rest | actual == generation ->
+  list/Nil -> g-bool False graph
+  list/Cons (TvHeapBirth _ active actual _ _ _ _ _ _ _) rest | actual == generation -> (active, graph)
+  list/Cons (TvHeapReclaimed active actual) rest | actual == generation ->
     let (earlier, graph1) = tv-heap-live-in generation rest graph in
     let (not-released, graph2) = g-not active graph1 in g-and earlier not-released graph2
-  Cons _ rest -> tv-heap-live-in generation rest graph
-tv-heap-fresh: Nat -> Nat -> Nat -> List TvMemoryEffect -> List TvMemoryEffect -> TvMemory -> SemGraph -> (TvMemory, SemGraph)
+  list/Cons _ rest -> tv-heap-live-in generation rest graph
+tv-heap-fresh: Nat -> Nat -> Nat -> list/List TvMemoryEffect -> list/List TvMemoryEffect -> TvMemory -> SemGraph -> (TvMemory, SemGraph)
 tv-heap-fresh active start end remaining all memory graph = case remaining of
-  Nil -> (memory, graph)
-  Cons (TvHeapBirth _ _ generation address payload prefix _ _ _ _) rest ->
+  list/Nil -> (memory, graph)
+  list/Cons (TvHeapBirth _ _ generation address payload prefix _ _ _ _) rest ->
     let (live, graph1) = tv-heap-live-in generation all graph in
     let (distance, graph2) = g-bv 64 (nat-u64 prefix) graph1 in
     let (other-start, graph3) = g-bv-bin "sub" 64 address distance graph2 in
@@ -1180,11 +1182,11 @@ tv-heap-fresh active start end remaining all memory graph = case remaining of
     let (clear, graph5) = tv-source-ranges-separate start end other-start other-end graph4 in
     let (needed, graph6) = g-and active live graph5 in
     tv-heap-fresh active start end rest all (tv-memory-fact needed clear memory) graph6
-  Cons (TvStaticWords _ address words _) rest ->
-    let (other-end, graph1) = tv-memory-address address (list-length words * 8) graph in
+  list/Cons (TvStaticWords _ address words _) rest ->
+    let (other-end, graph1) = tv-memory-address address (length-nat words * 8) graph in
     let (clear, graph2) = tv-source-ranges-separate start end address other-end graph1 in
     tv-heap-fresh active start end rest all (tv-memory-fact active clear memory) graph2
-  Cons (TvBytesBirth descriptor reached _ identity base length _) rest ->
+  list/Cons (TvBytesBirth descriptor reached _ identity base length _) rest ->
     let (distance, graph1) = g-bv 64 (nat-u64 (runtime-bytes-producer-header-bytes descriptor)) graph in
     let (other-start, graph2) = g-bv-bin "sub" 64 identity distance graph1 in
     let (other-end, graph3) = tv-memory-address identity (runtime-bytes-producer-payload-bytes descriptor) graph2 in
@@ -1194,37 +1196,37 @@ tv-heap-fresh active start end remaining all memory graph = case remaining of
     let (clear, graph7) = g-and object-clear data-clear graph6 in
     let (needed, graph8) = g-and active reached graph7 in
     tv-heap-fresh active start end rest all (tv-memory-fact needed clear memory) graph8
-  Cons _ rest -> tv-heap-fresh active start end rest all memory graph
+  list/Cons _ rest -> tv-heap-fresh active start end rest all memory graph
 tv-allocator-exit: Nat -> U64 -> Bool -> TvMemory -> SemGraph -> (TvValue, TvMemory, SemGraph)
 tv-allocator-exit active code resource memory graph =
   let (exit-code, graph1) = g-bv 64 code graph in (TvExited, tv-world-exit active exit-code resource memory, graph1)
-tv-static-descriptor-in: Nat -> List TvMemoryEffect -> Option (List Nat)
+tv-static-descriptor-in: Nat -> list/List TvMemoryEffect -> Option (list/List Nat)
 tv-static-descriptor-in address effects = case effects of
-  Nil -> None
-  Cons (TvStaticWords _ actual words alignment) rest | actual == address && alignment >= 8 -> Some words
-  Cons _ rest -> tv-static-descriptor-in address rest
+  list/Nil -> None
+  list/Cons (TvStaticWords _ actual words alignment) rest | actual == address && alignment >= 8 -> Some words
+  list/Cons _ rest -> tv-static-descriptor-in address rest
 
-tv-allocator-descriptor-current: Nat -> Nat -> List Nat -> Nat -> TvMemory -> SemGraph -> Result String (TvMemory, SemGraph)
+tv-allocator-descriptor-current: Nat -> Nat -> list/List Nat -> Nat -> TvMemory -> SemGraph -> Result String (TvMemory, SemGraph)
 tv-allocator-descriptor-current active address words offset memory graph = case words of
-  Nil -> Ok (memory, graph)
-  Cons expected rest ->
+  list/Nil -> Ok (memory, graph)
+  list/Cons expected rest ->
     let (at, graph1) = tv-memory-address address offset graph in
     let (current, after, graph2) = tv-memory-load at 8 memory graph1 in
     let (intact, graph3) = g-bv-cmp "eq" 64 current expected graph2 in
     case tv-source-path-check active intact after graph3 of
       Err _ -> Err "Source allocator escape descriptor is not its current immutable actual-module storage"
       Ok graph4 -> tv-allocator-descriptor-current active address rest (offset + 8) after graph4
-tv-allocator-description-values: List Nat -> SemGraph -> Result String (List Nat)
+tv-allocator-description-values: list/List Nat -> SemGraph -> Result String (list/List Nat)
 tv-allocator-description-values words graph = case words of
-  Nil -> Ok Nil
-  Cons word rest -> case tv-allocator-constant word graph of
+  list/Nil -> Ok list/Nil
+  list/Cons word rest -> case tv-allocator-constant word graph of
     Err reason -> Err reason
     Ok actual -> case tv-allocator-description-values rest graph of
       Err reason -> Err reason
-      Ok more -> Ok (Cons (tv-word-natural actual) more)
-tv-allocator-description: RuntimeAllocatorDescriptor -> Nat -> Nat -> TvMemory -> SemGraph -> Result String (List Nat, TvMemory, SemGraph)
+      Ok more -> Ok (list/Cons (tv-word-natural actual) more)
+tv-allocator-description: RuntimeAllocatorDescriptor -> Nat -> Nat -> TvMemory -> SemGraph -> Result String (list/List Nat, TvMemory, SemGraph)
 tv-allocator-description descriptor reach field memory@(TvMemory _ effects _) graph =
-  if not (runtime-allocator-uses-escape-descriptor descriptor) then Ok (Nil, memory, graph) else
+  if not (runtime-allocator-uses-escape-descriptor descriptor) then Ok (list/Nil, memory, graph) else
   case tv-static-descriptor-in field effects of
     None -> Err "Source allocator escape descriptor has no actual readonly global lifetime"
     Some words -> case tv-allocator-descriptor-current reach field words 0 memory graph of
@@ -1232,7 +1234,7 @@ tv-allocator-description descriptor reach field memory@(TvMemory _ effects _) gr
       Ok (prepared, graph1) -> case tv-allocator-description-values words graph1 of
         Err reason -> Err reason
         Ok actual -> Ok (actual, prepared, graph1)
-tv-source-allocator-native: RuntimeAllocatorDescriptor -> Nat -> List TvValue -> Option SourceRuntimeBirth -> TvMemory -> SemGraph -> Result String (TvValue, TvMemory, SemGraph)
+tv-source-allocator-native: RuntimeAllocatorDescriptor -> Nat -> list/List TvValue -> Option SourceRuntimeBirth -> TvMemory -> SemGraph -> Result String (TvValue, TvMemory, SemGraph)
 tv-source-allocator-native descriptor reach values original memory graph =
   case tv-allocator-arguments descriptor values graph of
     Err reason -> Err reason
@@ -1282,7 +1284,7 @@ tv-source-allocator-create descriptor reach payload total kind field inline-fiel
       let (a, graph20) = g-and before after graph19 in
       let (b, graph21) = g-and nonnull aligned graph20 in
       let (domain, graph22) = g-and a b graph21 in
-      let born = case terminated of TvMemory slots journal _ -> TvMemory slots (Cons (TvHeapBirth descriptor active epoch identity payload prefix kind inline-field arena original) journal) (epoch + 3) in
+      let born = case terminated of TvMemory slots journal _ -> TvMemory slots (list/Cons (TvHeapBirth descriptor active epoch identity payload prefix kind inline-field arena original) journal) (epoch + 3) in
       let prior = case prepared of TvMemory _ entries _ -> entries in
       let (fresh, graph23) = tv-heap-fresh active start end prior prior (tv-memory-fact active domain born) graph22 in
       let (heap-word, graph24) = g-bv 64 heap-header graph23 in

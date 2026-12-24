@@ -1,15 +1,20 @@
 
+import engine/mem/dma-pool as dma-pool
+import engine/reactor/darwin as reactor-darwin
 import data/bool
 import data/bytes
 import data/machine
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import engine/types
-import engine/mem/dma-pool
-import engine/reactor/darwin
+import engine/mem/dma-pool (buf-addr)
+import engine/reactor/darwin (
+  Reactor, ipv4-loopback, arm-read, arm-write, poll, tcp-listen-reuseport, tcp-accept-nonblock,
+  tcp-connect-nonblock, close-fd, recv-dma, sendfile-fd, open-direct, pread-dma, pwrite-dma, fsync-fd,
+  clock-monotonic-ns, ops, clock-ops)
 import prim/atomic
-import prim/sys/io/darwin
+import prim/sys/io/darwin hiding (is-err, errno)
 
 -- | Fill `words` 64-bit words at `addr` with a deterministic page-unique pattern.
 fill-words: I64 -> U64 -> U64 -> U64 -> [MVar] Unit
@@ -30,20 +35,20 @@ verify-words addr base-seed i words =
     if ne-u64 got expect then eq-u32 0 1
       else verify-words addr base-seed (wrapping-add-u64 i 1) words
 
-accept-wait: DarwinReactor -> Fd -> I64 -> U32 -> [IO, MVar] Fd
+accept-wait: Reactor -> Fd -> I64 -> U32 -> [IO, MVar] Fd
 accept-wait rx lfd cqe-buf budget =
   if eq-u32 budget 0 then fd-invalid ()
   else
-    case darwin-tcp-accept-nonblock lfd of
+    case tcp-accept-nonblock lfd of
       Ok cfd -> cfd
       Err IoAgain -> do
-        _ <- darwin-reactor-poll rx 100000000 cqe-buf 16
+        _ <- poll rx 100000000 cqe-buf 16
         accept-wait rx lfd cqe-buf (wrapping-sub-u32 budget 1)
       Err _ -> fd-invalid ()
 
 -- | Drive non-blocking `darwin-sendfile-fd` AND peer `darwin-recv-dma` concurrently
 -- in one thread over loopback until all `total` bytes are sent and received.
-sendfile-and-recv: DarwinReactor -> Fd -> Fd -> Fd -> I64 -> I64 -> U64 -> U64 -> U64 -> U32 -> [IO, MVar] I32
+sendfile-and-recv: Reactor -> Fd -> Fd -> Fd -> I64 -> I64 -> U64 -> U64 -> U64 -> U32 -> [IO, MVar] I32
 sendfile-and-recv rx file-fd tx-sock rx-sock rx-buf cqe-buf sent recvd total budget =
   if ge-u64 recvd total then 0
   else if eq-u32 budget 0 then 70
@@ -53,15 +58,15 @@ sendfile-and-recv rx file-fd tx-sock rx-sock rx-buf cqe-buf sent recvd total bud
       False -> sent
       True -> do
         let rem = wrapping-sub-u64 total sent
-        s <- darwin-sendfile-fd file-fd tx-sock sent rem
+        s <- sendfile-fd file-fd tx-sock sent rem
         if lt-i64 0 s then wrapping-add-u64 sent (wrapping-i64-to-u64 s) else sent
     -- Drain available bytes on receiver socket
     let rx-rem = wrapping-u64-to-u32 (wrapping-sub-u64 total recvd)
-    nr <- darwin-recv-dma rx-sock (wrapping-add-i64 rx-buf (wrapping-u64-to-i64 recvd)) rx-rem
+    nr <- recv-dma rx-sock (wrapping-add-i64 rx-buf (wrapping-u64-to-i64 recvd)) rx-rem
     let next-recvd = (if gt-i32 nr 0 then wrapping-add-u64 recvd (u32-to-u64 (wrapping-i32-to-u32 nr)) else recvd)
     if ge-u64 next-recvd total then 0
       else do
-        _ <- darwin-reactor-poll rx 50000000 cqe-buf 16
+        _ <- poll rx 50000000 cqe-buf 16
         sendfile-and-recv rx file-fd tx-sock rx-sock rx-buf cqe-buf next-sent next-recvd total (wrapping-sub-u32 budget 1)
 
 -- | Generic capability-based check using `Engine.Types.ReactorOps` & `ClockOps`.
@@ -82,96 +87,96 @@ cap-smoke tx-fd rx-fd tx-addr rx-addr = do
   _ <- engine-reactor-close ()
   eq-i32 c1.cqe-res 64 && eq-i32 c2.cqe-res 64 && time-ns-le t0 t1 && gt-u64 (time-ns-value w0) 0
 
-test-cap-bridge: forall (r: Region). DarwinReactor -> Fd -> Fd -> I64 -> I64 -> [IO r, Mut r] Bool
+test-cap-bridge: forall (r: Region). Reactor -> Fd -> Fd -> I64 -> I64 -> [IO r, Mut r] Bool
 test-cap-bridge rx tx-fd rx-fd tx-addr rx-addr = do
-  rx-ops <- darwin-reactor-ops rx
+  rx-ops <- ops rx
   with-reactor-ops rx-ops (\() ->
-    with-clock-ops darwin-clock-ops (\() ->
+    with-clock-ops clock-ops (\() ->
       cap-smoke tx-fd rx-fd tx-addr rx-addr))
 
 main: forall (r: Region). [IO, IO r, MVar, Mut r] Int
 main =
   -- 1. Open file with F_NOCACHE (`darwin-open-direct`) and use 4 KiB-aligned DmaPool buffers
-  let path = string-to-bytes "__DIRECT_FILE_PATH__" in
+  let path = to-bytes "__DIRECT_FILE_PATH__" in
   let open-flags = wrapping-i64-to-i32 (bit-or-i64 (bit-or-i64 o-rdwr o-creat) o-trunc) in
-  case darwin-open-direct path open-flags of
+  case open-direct path open-flags of
     Err _ -> 1
     Ok file-fd ->
-      case dma-pool-new 16384 2 of
+      case dma-pool/new 16384 2 of
         None -> do
-          _ <- darwin-close-fd file-fd
+          _ <- close-fd file-fd
           2
         Some pool -> do
-          tx-addr <- dma-pool-buf-addr pool 0
-          rx-addr <- dma-pool-buf-addr pool 1
+          tx-addr <- buf-addr pool 0
+          rx-addr <- buf-addr pool 1
           -- Write 16 KiB (2048 x U64 words) via pwrite + fsync
           _ <- fill-words tx-addr 42 0 2048
-          nw <- darwin-pwrite-dma file-fd tx-addr 16384 0
+          nw <- pwrite-dma file-fd tx-addr 16384 0
           case ne-i32 nw 16384 of
             True -> do
-              _ <- dma-pool-destroy pool
-              _ <- darwin-close-fd file-fd
+              _ <- dma-pool/destroy pool
+              _ <- close-fd file-fd
               3
             False -> do
-              fs-err <- darwin-fsync-fd file-fd
+              fs-err <- fsync-fd file-fd
               case io-error-is-ok fs-err of
                 False -> do
-                  _ <- dma-pool-destroy pool
-                  _ <- darwin-close-fd file-fd
+                  _ <- dma-pool/destroy pool
+                  _ <- close-fd file-fd
                   4
                 True -> do
                   -- Read back 16 KiB via pread and verify every 64-bit word
-                  nr <- darwin-pread-dma file-fd rx-addr 16384 0
+                  nr <- pread-dma file-fd rx-addr 16384 0
                   vw0 <- verify-words rx-addr 42 0 2048
                   case ne-i32 nr 16384 || not vw0 of
                     True -> do
-                      _ <- dma-pool-destroy pool
-                      _ <- darwin-close-fd file-fd
+                      _ <- dma-pool/destroy pool
+                      _ <- close-fd file-fd
                       5
                     False -> do
                       -- 2. Zero-copy `sendfile` of the 16 KiB file over live loopback TCP
                       _ <- fill-words rx-addr 0 0 2048
-                      case darwin-reactor-new 128 of
+                      case reactor-darwin/new 128 of
                         Err _ -> do
-                          _ <- dma-pool-destroy pool
-                          _ <- darwin-close-fd file-fd
+                          _ <- dma-pool/destroy pool
+                          _ <- close-fd file-fd
                           6
                         Ok rx -> do
                           cqe-slab <- engine-dma-alloc 4096 4096
                           let cqe-buf = wrapping-u64-to-i64 cqe-slab
-                          case darwin-tcp-listen-reuseport 0 16 of
+                          case tcp-listen-reuseport 0 16 of
                             Err _ -> do
                               _ <- engine-dma-free cqe-slab 4096
-                              _ <- darwin-reactor-destroy rx
-                              _ <- dma-pool-destroy pool
-                              _ <- darwin-close-fd file-fd
+                              _ <- reactor-darwin/destroy rx
+                              _ <- dma-pool/destroy pool
+                              _ <- close-fd file-fd
                               7
                             Ok (lfd, port) -> do
-                              _ <- darwin-reactor-arm-read rx lfd (io-token-pack op-code-accept 1 1)
-                              case darwin-tcp-connect-nonblock ipv4-loopback port of
+                              _ <- arm-read rx lfd (io-token-pack op-code-accept 1 1)
+                              case tcp-connect-nonblock ipv4-loopback port of
                                 Err _ -> do
-                                  _ <- darwin-close-fd lfd
+                                  _ <- close-fd lfd
                                   _ <- engine-dma-free cqe-slab 4096
-                                  _ <- darwin-reactor-destroy rx
-                                  _ <- dma-pool-destroy pool
-                                  _ <- darwin-close-fd file-fd
+                                  _ <- reactor-darwin/destroy rx
+                                  _ <- dma-pool/destroy pool
+                                  _ <- close-fd file-fd
                                   8
                                 Ok cli -> do
-                                  _ <- darwin-reactor-poll rx 500000000 cqe-buf 16
+                                  _ <- poll rx 500000000 cqe-buf 16
                                   srv <- accept-wait rx lfd cqe-buf 64
                                   case fd-is-valid srv of
                                     False -> do
-                                      _ <- darwin-close-fd cli
-                                      _ <- darwin-close-fd lfd
+                                      _ <- close-fd cli
+                                      _ <- close-fd lfd
                                       _ <- engine-dma-free cqe-slab 4096
-                                      _ <- darwin-reactor-destroy rx
-                                      _ <- dma-pool-destroy pool
-                                      _ <- darwin-close-fd file-fd
+                                      _ <- reactor-darwin/destroy rx
+                                      _ <- dma-pool/destroy pool
+                                      _ <- close-fd file-fd
                                       9
                                     True -> do
-                                      _ <- darwin-reactor-arm-read rx cli (io-token-pack op-code-recv 1 2)
-                                      _ <- darwin-reactor-arm-write rx srv (io-token-pack op-code-send 1 3)
-                                      _ <- darwin-reactor-poll rx 0 cqe-buf 16
+                                      _ <- arm-read rx cli (io-token-pack op-code-recv 1 2)
+                                      _ <- arm-write rx srv (io-token-pack op-code-send 1 3)
+                                      _ <- poll rx 0 cqe-buf 16
                                       sf-rc <- sendfile-and-recv rx file-fd srv cli rx-addr cqe-buf 0 0 16384 128
                                       vw1 <- verify-words rx-addr 42 0 2048
                                       let sf-ok = eq-i32 sf-rc 0 && vw1
@@ -181,16 +186,16 @@ main =
                                       vw2 <- verify-words rx-addr 42 0 8
                                       let cap-ok = cb-ok && vw2
                                       -- 4. Verify standalone monotonic clock advances monotonically
-                                      m0 <- darwin-clock-monotonic-ns ()
-                                      m1 <- darwin-clock-monotonic-ns ()
+                                      m0 <- clock-monotonic-ns ()
+                                      m1 <- clock-monotonic-ns ()
                                       let clk-ok = gt-u64 m0 0 && le-u64 m0 m1
-                                      _ <- darwin-close-fd srv
-                                      _ <- darwin-close-fd cli
-                                      _ <- darwin-close-fd lfd
+                                      _ <- close-fd srv
+                                      _ <- close-fd cli
+                                      _ <- close-fd lfd
                                       _ <- engine-dma-free cqe-slab 4096
-                                      _ <- darwin-reactor-destroy rx
-                                      _ <- dma-pool-destroy pool
-                                      _ <- darwin-close-fd file-fd
+                                      _ <- reactor-darwin/destroy rx
+                                      _ <- dma-pool/destroy pool
+                                      _ <- close-fd file-fd
                                       if not sf-ok then 10
                                         else if not cap-ok then 11
                                         else if not clk-ok then 12

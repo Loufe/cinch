@@ -10,23 +10,23 @@
 -- a key to Crypto.Cipher's CTR, CBC, OFB, CFB and GCM modes.
 
 import algebra/bits
-import crypto/cipher
-import data/bytes
+import crypto/cipher (BlockCipher, block-cipher, block-from-bytes, block-to-bytes)
+import data/bytes hiding (set)
 import data/bytes/word
 import data/machine
 import data/wide
 import data/nat
 import data/result
-import data/string
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export AesKey, aes-key, aes-portable-key, aes-key-size, aes-key-hardware, aes-block-size
-export AesKeyError, InvalidAesKeySize, InvalidAesBlockSize, aes-key-error-message
-export aes-encrypt-word, aes-decrypt-word, aes-encrypt-block, aes-decrypt-block, aes-cipher
+export Key, key, portable-key, key-size, key-hardware, block-size
+export KeyError, InvalidAesKeySize, InvalidAesBlockSize, key-error-message
+export encrypt-word, decrypt-word, encrypt-block, decrypt-block, cipher
 export ArmAes
 
 -- | AES block size in bytes, always 16.
-aes-block-size: Nat
-aes-block-size = 16
+block-size: Nat
+block-size = 16
 
 -- | Private round keys in application order for 10, 12 or 14 rounds.
 data AesSchedule
@@ -39,47 +39,47 @@ data AesSchedule
 
 -- | An expanded key: key size in bytes, whether hardware rounds are used, and encryption and decryption schedules.
 -- With hardware rounds the decryption schedule holds the equivalent inverse cipher's keys.
-data AesKey
+data Key
   -- | Private fields in the order listed above.
-  | Key: Nat -> Bool -> AesSchedule -> AesSchedule -> AesKey
+  | Key: Nat -> Bool -> AesSchedule -> AesSchedule -> Key
 
 -- | A key or block of the wrong length.
-data AesKeyError
+data KeyError
   -- | Keys must be 16, 24 or 32 bytes; the actual length is recorded.
-  | InvalidAesKeySize: Nat -> AesKeyError
+  | InvalidAesKeySize: Nat -> KeyError
   -- | Block operations take exactly 16 bytes; the actual length is recorded.
-  | InvalidAesBlockSize: Nat -> AesKeyError
+  | InvalidAesBlockSize: Nat -> KeyError
 
 -- | Render a key or block size error.
-aes-key-error-message: AesKeyError -> String
-aes-key-error-message error = case error of
-  InvalidAesKeySize size -> string-concat "AES key must be 16, 24 or 32 bytes; received " (nat-to-string size)
-  InvalidAesBlockSize size -> string-concat "AES block must be 16 bytes; received " (nat-to-string size)
+key-error-message: KeyError -> String
+key-error-message error = case error of
+  InvalidAesKeySize size -> concat "AES key must be 16, 24 or 32 bytes; received " (nat-to-string size)
+  InvalidAesBlockSize size -> concat "AES block must be 16 bytes; received " (nat-to-string size)
 
 -- | Expand a 16-, 24- or 32-byte key, selecting hardware rounds when the processor supports them.
-aes-key: Bytes -> Result AesKeyError AesKey
-aes-key key = expand-key key (hardware-aes-available 0 /= (0: U32))
+key: Bytes -> Result KeyError Key
+key key = expand-key key (hardware-aes-available 0 /= (0: U32))
 
 -- | Expand a key that always uses the constant-time portable rounds, whatever the processor supports.
-aes-portable-key: Bytes -> Result AesKeyError AesKey
-aes-portable-key key = expand-key key False
+portable-key: Bytes -> Result KeyError Key
+portable-key key = expand-key key False
 
 -- | Key size in bytes: 16, 24 or 32.
-aes-key-size: AesKey -> Nat
-aes-key-size key = case key of Key size hardware enc dec -> size
+key-size: Key -> Nat
+key-size key = case key of Key size hardware enc dec -> size
 
 -- | Whether this key's rounds run on hardware AES instructions.
-aes-key-hardware: AesKey -> Bool
-aes-key-hardware key = case key of Key size hardware enc dec -> hardware
+key-hardware: Key -> Bool
+key-hardware key = case key of Key size hardware enc dec -> hardware
 
 -- | Load the key once. Each expansion step produces four schedule words;
 -- neither schedule needs a mutable copy of the key.
-expand-key: Bytes -> Bool -> Result AesKeyError AesKey
+expand-key: Bytes -> Bool -> Result KeyError Key
 expand-key key hardware =
-  let size = bytes-len key in
-  if size == 16 then Ok (expand128 hardware (bytes-load-u128 key 0))
-  else if size == 24 then Ok (expand192 hardware (bytes-load-u128 key 0) (bytes-read-le64 key 16))
-  else if size == 32 then Ok (expand256 hardware (bytes-load-u128 key 0) (bytes-load-u128 key 16))
+  let size = len key in
+  if size == 16 then Ok (expand128 hardware (load-u128 key 0))
+  else if size == 24 then Ok (expand192 hardware (load-u128 key 0) (read-le64 key 16))
+  else if size == 32 then Ok (expand256 hardware (load-u128 key 0) (load-u128 key 16))
   else Err (InvalidAesKeySize size)
 
 -- | The four new words are the prefix XORs of the old words, each XORed
@@ -101,7 +101,7 @@ dec-inner: Bool -> U128 -> U128
 dec-inner hardware k = if hardware then aes-inverse-mix k else k
 
 -- | One group of four words per round.
-expand128: Bool -> U128 -> AesKey
+expand128: Bool -> U128 -> Key
 expand128 hw k0 =
   let
     k1 = expand-round hw k0 k0 1
@@ -129,7 +129,7 @@ tail192 back group =
 
 -- | Two six-word groups make three round keys. The middle key spans
 -- the boundary between the groups.
-expand192: Bool -> U128 -> U64 -> AesKey
+expand192: Bool -> U128 -> U64 -> Key
 expand192 hw k0 tail =
   let
     b0 = u64-to-u128 tail << (64: U32)
@@ -163,7 +163,7 @@ expand192 hw k0 tail =
   in Key 24 hw enc dec
 
 -- | Alternate RotWord/SubWord/Rcon and SubWord-only steps.
-expand256: Bool -> U128 -> U128 -> AesKey
+expand256: Bool -> U128 -> U128 -> Key
 expand256 hw k0 k1 =
   let
     k2 = expand-round hw k0 k1 1
@@ -187,8 +187,8 @@ expand256 hw k0 k1 =
   in Key 32 hw enc dec
 
 -- | Encrypt one canonical block.
-aes-encrypt-word: AesKey -> U128 -> U128
-aes-encrypt-word key block = case key of
+encrypt-word: Key -> U128 -> U128
+encrypt-word key block = case key of
   Key size hardware enc dec -> case enc of
     Schedule10 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 ->
       if hardware then hardware-encrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
@@ -201,8 +201,8 @@ aes-encrypt-word key block = case key of
       else portable-encrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
 
 -- | Decrypt one canonical block.
-aes-decrypt-word: AesKey -> U128 -> U128
-aes-decrypt-word key block = case key of
+decrypt-word: Key -> U128 -> U128
+decrypt-word key block = case key of
   Key size hardware enc dec -> case dec of
     Schedule10 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 ->
       if hardware then hardware-decrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
@@ -215,20 +215,20 @@ aes-decrypt-word key block = case key of
       else portable-decrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
 
 -- | Encrypt exactly sixteen bytes into fresh storage.
-aes-encrypt-block: AesKey -> Bytes -> Result AesKeyError Bytes
-aes-encrypt-block key input = case block-from-bytes input 0 of
-  Some block -> if bytes-len input == 16 then Ok (block-to-bytes (aes-encrypt-word key block)) else Err (InvalidAesBlockSize (bytes-len input))
-  None -> Err (InvalidAesBlockSize (bytes-len input))
+encrypt-block: Key -> Bytes -> Result KeyError Bytes
+encrypt-block key input = case block-from-bytes input 0 of
+  Some block -> if len input == 16 then Ok (block-to-bytes (encrypt-word key block)) else Err (InvalidAesBlockSize (len input))
+  None -> Err (InvalidAesBlockSize (len input))
 
 -- | Decrypt exactly sixteen bytes into fresh storage.
-aes-decrypt-block: AesKey -> Bytes -> Result AesKeyError Bytes
-aes-decrypt-block key input = case block-from-bytes input 0 of
-  Some block -> if bytes-len input == 16 then Ok (block-to-bytes (aes-decrypt-word key block)) else Err (InvalidAesBlockSize (bytes-len input))
-  None -> Err (InvalidAesBlockSize (bytes-len input))
+decrypt-block: Key -> Bytes -> Result KeyError Bytes
+decrypt-block key input = case block-from-bytes input 0 of
+  Some block -> if len input == 16 then Ok (block-to-bytes (decrypt-word key block)) else Err (InvalidAesBlockSize (len input))
+  None -> Err (InvalidAesBlockSize (len input))
 
 -- | Adapt a key to the generic block-cipher modes.
-aes-cipher: AesKey -> BlockCipher
-aes-cipher key = block-cipher (\block -> aes-encrypt-word key block) (\block -> aes-decrypt-word key block)
+cipher: Key -> BlockCipher
+cipher key = block-cipher (\block -> encrypt-word key block) (\block -> decrypt-word key block)
 
 -- | Encrypt one block with 10 portable constant-time rounds over round keys k0..k10.
 portable-encrypt10: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128

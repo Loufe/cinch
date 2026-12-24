@@ -5,6 +5,7 @@
 //! `devenv.nix` as `cinch-gfx-gen` (with shell helpers `cinch-gen-vulkan`,
 //! `cinch-gen-opengl`, and `cinch-gen-gfx`).
 
+mod facade;
 mod opengl;
 mod vulkan;
 mod xml;

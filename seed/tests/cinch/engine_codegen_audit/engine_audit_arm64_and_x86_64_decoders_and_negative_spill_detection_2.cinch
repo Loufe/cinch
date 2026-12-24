@@ -1,14 +1,15 @@
 
 
+import data/string as string
 import data/bool
 import data/bytes
 import data/int
 import data/list
 import data/machine
-import data/option
-import data/path
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/fs
 import effect/test
 import engine/audit
@@ -25,26 +26,26 @@ find-fn fns sym = case fns of
 is-macho-arm64: BinaryAuditReport -> Bool
 is-macho-arm64 rep =
   let f-ok = (case bin-report-format rep of
-    FormatMachO -> True
-    FormatElf -> False) in
+    MachO -> True
+    Elf -> False) in
   let a-ok = (case bin-report-arch rep of
-    ArchArm64 -> True
+    Arm64 -> True
     _ -> False) in
   f-ok && a-ok
 
 is-elf-x8664: BinaryAuditReport -> Bool
 is-elf-x8664 rep =
   let f-ok = (case bin-report-format rep of
-    FormatElf -> True
-    FormatMachO -> False) in
+    Elf -> True
+    MachO -> False) in
   let a-ok = (case bin-report-arch rep of
-    ArchX8664 -> True
+    X8664 -> True
     _ -> False) in
   f-ok && a-ok
 
 -- Minimal synthetic LLVM IR with all 4 HW primitives + 1 hot module
 hw-ir-prelude: String
-hw-ir-prelude = string-concat-all (
+hw-ir-prelude = concat-all (
   Cons "define i32 @\"Prim.SimdExt.hw-crc32c-u64.llvm\"(i32 %a, i64 %b) {\n  %r = call i32 asm \"crc32cx $0, $1, $2\", \"=r,r,r\"(i32 %a, i64 %b)\n  ret i32 %r\n}\n" (
   Cons "define i128 @\"Prim.SimdExt.simd-u8x16-shuffle.llvm\"(i128 %a, i128 %b) {\n  %r = call i128 asm \"tbl $0.16b, {$1.16b}, $2.16b\", \"=w,w,w\"(i128 %a, i128 %b)\n  ret i128 %r\n}\n" (
   Cons "define i128 @\"Prim.Wide.simd-1.llvm\"(i128 %x) {\n  %v = bitcast i128 %x to <16 x i8>\n  ret i128 %x\n}\n" (
@@ -64,7 +65,7 @@ test-arm64-macho-decoder arm-bytes =
   let budgets = (
     Cons (BinarySpillBudget "" "clean_leaf_arm64" 0 0 0 True)
     (Cons (BinarySpillBudget "" "spilling_arm64" 4 2 1 True) Nil)) in
-  case audit-native-binary arm-bytes budgets of
+  case native-binary arm-bytes budgets of
     Err e -> Cons (Fail "arm64 Mach-O parse" (binary-audit-error-message e)) Nil
     Ok rep ->
       let base-checks = (
@@ -88,17 +89,17 @@ test-arm64-macho-decoder arm-bytes =
           (Cons (assert "spilling_arm64 frame ops == 2" (eq-u64 (spill-frame-ops st) 2))
           (Cons (assert "spilling_arm64 bl calls == 1" (eq-u64 (spill-bl-calls st) 1)) Nil)))) in
       -- Negative test 1: zero-vec-spill budget on spilling_arm64 MUST FAIL
-      let neg-vec = (case audit-native-binary arm-bytes (Cons (BinarySpillBudget "" "spilling_arm64" 0 10 10 True) Nil) of
+      let neg-vec = (case native-binary arm-bytes (Cons (BinarySpillBudget "" "spilling_arm64" 0 10 10 True) Nil) of
         Err e -> Cons (Fail "arm64 neg-vec parse" (binary-audit-error-message e)) Nil
         Ok r2 -> Cons (refute "arm64 spilling_arm64 fails max-vec=0 budget" (bin-report-passed r2)) Nil) in
       -- Negative test 2: .shared cold-path stub MUST FAIL when forbid-shared == True
-      let neg-shared = (case audit-native-binary arm-bytes (Cons (BinarySpillBudget "MyMod" "hot-fn" 0 0 0 True) Nil) of
+      let neg-shared = (case native-binary arm-bytes (Cons (BinarySpillBudget "MyMod" "hot-fn" 0 0 0 True) Nil) of
         Err e -> Cons (Fail "arm64 neg-shared parse" (binary-audit-error-message e)) Nil
         Ok r3 ->
           Cons (refute "arm64 MyMod.hot-fn.shared0 fails forbid-shared=True" (bin-report-passed r3))
           (Cons (assert "arm64 matched .shared stub" (eq-u64 (bin-report-audited-fns r3) 1)) Nil)) in
       -- Negative test 3: missing budget symbol MUST FAIL
-      let neg-missing = (case audit-native-binary arm-bytes (Cons (BinarySpillBudget "NoSuch" "fn" 0 0 0 True) Nil) of
+      let neg-missing = (case native-binary arm-bytes (Cons (BinarySpillBudget "NoSuch" "fn" 0 0 0 True) Nil) of
         Err e -> Cons (Fail "arm64 neg-missing parse" (binary-audit-error-message e)) Nil
         Ok r4 -> Cons (refute "arm64 missing symbol fails audit" (bin-report-passed r4)) Nil) in
       concat-checks base-checks (concat-checks clean-checks (concat-checks spill-checks (concat-checks neg-vec (concat-checks neg-shared neg-missing))))
@@ -108,7 +109,7 @@ test-x8664-elf-decoder x86-bytes =
   let budgets = (
     Cons (BinarySpillBudget "" "clean_leaf_x86" 0 0 0 True)
     (Cons (BinarySpillBudget "" "spilling_x86" 3 2 1 True) Nil)) in
-  case audit-native-binary x86-bytes budgets of
+  case native-binary x86-bytes budgets of
     Err e -> Cons (Fail "x86_64 ELF parse" (binary-audit-error-message e)) Nil
     Ok rep ->
       let base-checks = (
@@ -130,25 +131,25 @@ test-x8664-elf-decoder x86-bytes =
           Cons (assert "spilling_x86 vec spills == 3 (SSE+AVX+AVX512)" (eq-u64 (spill-vec-ops st) 3))
           (Cons (assert "spilling_x86 gp spills == 2" (eq-u64 (spill-gp-ops st) 2))
           (Cons (assert "spilling_x86 call count == 1" (eq-u64 (spill-bl-calls st) 1)) Nil))) in
-      let neg-vec = (case audit-native-binary x86-bytes (Cons (BinarySpillBudget "" "spilling_x86" 0 10 10 True) Nil) of
+      let neg-vec = (case native-binary x86-bytes (Cons (BinarySpillBudget "" "spilling_x86" 0 10 10 True) Nil) of
         Err e -> Cons (Fail "x86_64 neg-vec parse" (binary-audit-error-message e)) Nil
         Ok r2 -> Cons (refute "x86_64 spilling_x86 fails max-vec=0 budget" (bin-report-passed r2)) Nil) in
       concat-checks base-checks (concat-checks clean-checks (concat-checks spill-checks neg-vec))
 
 test-llvm-ir-positive-and-negative: Unit -> List Check
 test-llvm-ir-positive-and-negative _ =
-  let clean-ir = (string-concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %y = add i64 %x, 1\n  ret i64 %y\n}\n") in
-  let r-clean = audit-llvm-ir (string-to-bytes clean-ir) synthetic-targets in
-  let alloc-ir = (string-concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %p = call ptr @cinch_alloc(i64 32)\n  ret i64 %x\n}\n") in
-  let r-alloc = audit-llvm-ir (string-to-bytes alloc-ir) synthetic-targets in
-  let atomic-ir = (string-concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %r = atomicrmw add ptr null, i64 1 monotonic\n  ret i64 %x\n}\n") in
-  let r-atomic = audit-llvm-ir (string-to-bytes atomic-ir) synthetic-targets in
-  let apply-ir = (string-concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %r = call i64 @cinch_apply(i64 %x)\n  ret i64 %r\n}\n") in
-  let r-apply = audit-llvm-ir (string-to-bytes apply-ir) synthetic-targets in
-  let sh-def-ir = (string-concat hw-ir-prelude "define i64 @\"TestMod.hot-loop.shared0\"(i64 %x) {\n  ret i64 %x\n}\n") in
-  let r-sh-def = audit-llvm-ir (string-to-bytes sh-def-ir) synthetic-targets in
-  let sh-call-ir = (string-concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %r = call i64 @\"TestMod.hot-loop.shared0\"(i64 %x)\n  ret i64 %r\n}\n") in
-  let r-sh-call = audit-llvm-ir (string-to-bytes sh-call-ir) synthetic-targets in
+  let clean-ir = (string/concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %y = add i64 %x, 1\n  ret i64 %y\n}\n") in
+  let r-clean = llvm-ir (to-bytes clean-ir) synthetic-targets in
+  let alloc-ir = (string/concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %p = call ptr @cinch_alloc(i64 32)\n  ret i64 %x\n}\n") in
+  let r-alloc = llvm-ir (to-bytes alloc-ir) synthetic-targets in
+  let atomic-ir = (string/concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %r = atomicrmw add ptr null, i64 1 monotonic\n  ret i64 %x\n}\n") in
+  let r-atomic = llvm-ir (to-bytes atomic-ir) synthetic-targets in
+  let apply-ir = (string/concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %r = call i64 @cinch_apply(i64 %x)\n  ret i64 %r\n}\n") in
+  let r-apply = llvm-ir (to-bytes apply-ir) synthetic-targets in
+  let sh-def-ir = (string/concat hw-ir-prelude "define i64 @\"TestMod.hot-loop.shared0\"(i64 %x) {\n  ret i64 %x\n}\n") in
+  let r-sh-def = llvm-ir (to-bytes sh-def-ir) synthetic-targets in
+  let sh-call-ir = (string/concat hw-ir-prelude "define i64 @\"TestMod.hot-loop\"(i64 %x) {\n  %r = call i64 @\"TestMod.hot-loop.shared0\"(i64 %x)\n  ret i64 %r\n}\n") in
+  let r-sh-call = llvm-ir (to-bytes sh-call-ir) synthetic-targets in
   Cons (assert "clean IR passes" (ir-report-passed r-clean))
   (Cons (assert "clean IR detects crypto HW" (ir-hw-crypto-active (ir-report-hw-checks r-clean)))
   (Cons (refute "cinch_alloc in hot-loop fails IR audit" (ir-report-passed r-alloc))
@@ -172,17 +173,17 @@ concat-rev rev-xs ys = case rev-xs of
 
 run-all: forall r. [IO r] Int
 run-all =
-  case fs-read (path-from-string "{{arm_path}}") of
+  case read (from-string "{{arm_path}}") of
     Err _ -> 10
-    Ok arm-bytes -> case fs-read (path-from-string "{{x86_path}}") of
+    Ok arm-bytes -> case read (from-string "{{x86_path}}") of
       Err _ -> 11
       Ok x86-bytes ->
         let suite = (
-          Cons (TestCase "arm64-macho-decoder-and-negatives" (\_ -> test-arm64-macho-decoder arm-bytes))
-          (Cons (TestCase "x86_64-elf-decoder-and-negatives" (\_ -> test-x8664-elf-decoder x86-bytes))
-          (Cons (TestCase "llvm-ir-positive-and-negatives" test-llvm-ir-positive-and-negative) Nil))) in
+          Cons (Case "arm64-macho-decoder-and-negatives" (\_ -> test-arm64-macho-decoder arm-bytes))
+          (Cons (Case "x86_64-elf-decoder-and-negatives" (\_ -> test-x8664-elf-decoder x86-bytes))
+          (Cons (Case "llvm-ir-positive-and-negatives" test-llvm-ir-positive-and-negative) Nil))) in
         let rep = run-suite suite in
-        let _ = ioWrite (string-to-bytes (render-report rep)) in
+        let _ = ioWrite (to-bytes (render-report rep)) in
         if report-ok rep then 0 else 1
 
 main: [IO r] Int

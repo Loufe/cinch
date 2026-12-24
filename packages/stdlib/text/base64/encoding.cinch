@@ -4,124 +4,125 @@
 -- original input bytes in diagnostics. Strict mode rejects nonzero unused bits.
 -- All returned buffers are fresh; no caller-owned buffer aliases retained state.
 
+import data/bool as bool
 import data/bytes
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide
 
-export Base64Encoding, base64-standard-encoding, base64-url-encoding, base64-raw-standard-encoding, base64-raw-url-encoding
-export base64-encoding, base64-with-padding, base64-strict, base64-encoding-alphabet, base64-encoding-padding
-export Base64ConfigError, Base64AlphabetLength, Base64AlphabetNewline, Base64AlphabetDuplicate, Base64PaddingValue, Base64PaddingCollision, base64-config-error-message
-export Base64InputError, InvalidBase64Byte, TruncatedBase64Quantum, InvalidBase64TrailingBits, Base64ShortDestination, base64-input-error-offset, base64-input-error-message
-export base64-encoded-length, base64-decoded-length, base64-encode-bytes, base64-encode-text, base64-encode-append, base64-encode-into
-export base64-decode-prefix, base64-decode-bytes, base64-decode-text, base64-decode-append, base64-decode-into
-export Base64Encoder, base64-encoder, base64-encoder-feed, base64-encoder-finish
-export Base64Decoder, base64-decoder, base64-decoder-feed, base64-decoder-finish, base64-decoder-error
+export Encoding, standard-encoding, url-encoding, raw-standard-encoding, raw-url-encoding
+export encoding, with-padding, strict, alphabet, padding
+export ConfigError, AlphabetLength, AlphabetNewline, AlphabetDuplicate, PaddingValue, PaddingCollision, config-error-message
+export InputError, InvalidBase64Byte, TruncatedBase64Quantum, InvalidBase64TrailingBits, ShortDestination, input-error-offset, input-error-message
+export encoded-length, decoded-length, encode-bytes, encode-text, encode-append, encode-into
+export decode-prefix, decode-bytes, decode-text, decode-append, decode-into
+export Encoder, encoder, encoder-feed, encoder-finish
+export Decoder, decoder, decoder-feed, decoder-finish, decoder-error
 
 -- | Opaque immutable alphabet, optional padding and trailing-bit validation policy.
-data Base64Encoding
+data Encoding
   -- | Mode 0/1 uses fixed SIMD mapping; mode 2 owns copied 64/256-byte lookup tables.
-  | Encoding: U8 -> Bytes -> Bytes -> Option Nat -> Bool -> Base64Encoding
+  | Encoding: U8 -> Bytes -> Bytes -> Option Nat -> Bool -> Encoding
 
 -- | Invalid alphabet or padding configuration, returned without mutating caller storage.
-data Base64ConfigError
+data ConfigError
   -- | Actual alphabet length; exactly 64 bytes are required.
-  | Base64AlphabetLength: Nat -> Base64ConfigError
+  | AlphabetLength: Nat -> ConfigError
   -- | Original alphabet offset of a forbidden CR or LF byte.
-  | Base64AlphabetNewline: Nat -> Base64ConfigError
+  | AlphabetNewline: Nat -> ConfigError
   -- | Original alphabet offset of a repeated byte.
-  | Base64AlphabetDuplicate: Nat -> Base64ConfigError
+  | AlphabetDuplicate: Nat -> ConfigError
   -- | Rejected padding value: CR, LF or a number above 255.
-  | Base64PaddingValue: Nat -> Base64ConfigError
+  | PaddingValue: Nat -> ConfigError
   -- | Rejected padding byte that is already an alphabet symbol.
-  | Base64PaddingCollision: Nat -> Base64ConfigError
+  | PaddingCollision: Nat -> ConfigError
 
 -- | Describe the first invalid alphabet position or rejected padding value.
-base64-config-error-message: Base64ConfigError -> String
-base64-config-error-message error = case error of
-  Base64AlphabetLength n -> string-concat "Base64 alphabet requires 64 bytes; received " (nat-to-string n)
-  Base64AlphabetNewline at -> string-concat "Base64 alphabet contains a newline at byte " (nat-to-string at)
-  Base64AlphabetDuplicate at -> string-concat "Base64 alphabet repeats a symbol at byte " (nat-to-string at)
-  Base64PaddingValue byte -> string-concat "invalid Base64 padding byte " (nat-to-string byte)
-  Base64PaddingCollision byte -> string-concat "Base64 padding is an alphabet symbol: " (nat-to-string byte)
+config-error-message: ConfigError -> String
+config-error-message error = case error of
+  AlphabetLength n -> concat "Base64 alphabet requires 64 bytes; received " (nat-to-string n)
+  AlphabetNewline at -> concat "Base64 alphabet contains a newline at byte " (nat-to-string at)
+  AlphabetDuplicate at -> concat "Base64 alphabet repeats a symbol at byte " (nat-to-string at)
+  PaddingValue byte -> concat "invalid Base64 padding byte " (nat-to-string byte)
+  PaddingCollision byte -> concat "Base64 padding is an alphabet symbol: " (nat-to-string byte)
 
 -- | Standard alphabet with equals-sign padding and permissive unused trailing bits.
-base64-standard-encoding: Base64Encoding
-base64-standard-encoding = Encoding 0 (bytes-new 0) (bytes-new 0) (Some 61) False
+standard-encoding: Encoding
+standard-encoding = Encoding 0 (new 0) (new 0) (Some 61) False
 
 -- | URL alphabet with hyphen/underscore symbols and equals-sign padding.
-base64-url-encoding: Base64Encoding
-base64-url-encoding = Encoding 1 (bytes-new 0) (bytes-new 0) (Some 61) False
+url-encoding: Encoding
+url-encoding = Encoding 1 (new 0) (new 0) (Some 61) False
 
 -- | Standard alphabet without padding.
-base64-raw-standard-encoding: Base64Encoding
-base64-raw-standard-encoding = Encoding 0 (bytes-new 0) (bytes-new 0) None False
+raw-standard-encoding: Encoding
+raw-standard-encoding = Encoding 0 (new 0) (new 0) None False
 
 -- | URL alphabet without padding.
-base64-raw-url-encoding: Base64Encoding
-base64-raw-url-encoding = Encoding 1 (bytes-new 0) (bytes-new 0) None False
+raw-url-encoding: Encoding
+raw-url-encoding = Encoding 1 (new 0) (new 0) None False
 
 -- | Copy an exact checked interval into independent storage.
 part: Bytes -> Nat -> Nat -> Bytes
-part input at n = if at + n <= bytes-len input then
-  let out = bytes-new n in let copied = bytes-copy-range out input 0 at n in out
-  else bytes-new 0
+part input at n = if at + n <= len input then
+  let out = new n in let copied = copy-range out input 0 at n in out
+  else new 0
 
 -- | Concatenate independent byte intervals without retaining mutable aliases.
 join: Bytes -> Bytes -> Bytes
-join first last = let n = bytes-len first in let out = bytes-new (n + bytes-len last) in
-  let a = bytes-copy-range out first 0 0 n in
-  let b = bytes-copy-range out last n 0 (bytes-len last) in out
+join first last = let n = len first in let out = new (n + len last) in
+  let a = copy-range out first 0 0 n in
+  let b = copy-range out last n 0 (len last) in out
 
 -- | Set every private inverse entry to the invalid-symbol sentinel.
 fill-inverse: Bytes -> Nat -> Unit
-fill-inverse table at = if at < bytes-len table then
-  let written = bytes-set table at 255 in fill-inverse table (at + 1)
+fill-inverse table at = if at < len table then
+  let written = set table at 255 in fill-inverse table (at + 1)
   else ()
 
 -- | Construct an independent encoding from 64 distinct non-newline bytes.
 -- The default pad is '='. If that byte is in the custom alphabet, change or
 -- disable padding before relying on an invertible final short quantum.
-base64-encoding: Bytes -> Result Base64ConfigError Base64Encoding
-base64-encoding alphabet = if bytes-len alphabet == 64 then
-  let inverse = bytes-new 256 in let filled = fill-inverse inverse 0 in
+encoding: Bytes -> Result ConfigError Encoding
+encoding alphabet = if len alphabet == 64 then
+  let inverse = new 256 in let filled = fill-inverse inverse 0 in
   validate-alphabet alphabet inverse 0
-  else Err (Base64AlphabetLength (bytes-len alphabet))
+  else Err (AlphabetLength (len alphabet))
 
 -- | Populate inverse entries, reporting the first newline or duplicate in source order.
-validate-alphabet: Bytes -> Bytes -> Nat -> Result Base64ConfigError Base64Encoding
+validate-alphabet: Bytes -> Bytes -> Nat -> Result ConfigError Encoding
 validate-alphabet alphabet inverse at =
-  if at < 64 && at < bytes-len alphabet then
-    let byte = bytes-get alphabet at in
-    if byte == 10 || byte == 13 then Err (Base64AlphabetNewline at)
-    else if byte < bytes-len inverse then
-      if bytes-get inverse byte /= 255 then Err (Base64AlphabetDuplicate at)
-      else let written = bytes-set inverse byte (u8-to-nat (wrapping-i64-to-u8 (nat-to-i64 at))) in
+  if at < 64 && at < len alphabet then
+    let byte = get alphabet at in
+    if byte == 10 || byte == 13 then Err (AlphabetNewline at)
+    else if byte < len inverse then
+      if get inverse byte /= 255 then Err (AlphabetDuplicate at)
+      else let written = set inverse byte (u8-to-nat (wrapping-i64-to-u8 (to-i64 at))) in
         validate-alphabet alphabet inverse (at + 1)
-    else Err (Base64AlphabetLength (bytes-len alphabet))
+    else Err (AlphabetLength (len alphabet))
   else Ok (Encoding 2 (part alphabet 0 64) inverse (Some 61) False)
 
 -- | Return an independent copy of the complete byte alphabet.
-base64-encoding-alphabet: Base64Encoding -> Bytes
-base64-encoding-alphabet encoding = case encoding of
+alphabet: Encoding -> Bytes
+alphabet encoding = case encoding of
   Encoding mode alphabet inverse padding strict ->
-    if eq-u8 mode 0 then string-to-bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    else if eq-u8 mode 1 then string-to-bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-    else part alphabet 0 (bytes-len alphabet)
+    if eq-u8 mode 0 then to-bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    else if eq-u8 mode 1 then to-bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    else part alphabet 0 (len alphabet)
 
 -- | Observe the optional one-byte padding policy.
-base64-encoding-padding: Base64Encoding -> Option Nat
-base64-encoding-padding encoding = case encoding of Encoding mode alphabet inverse padding strict -> padding
+padding: Encoding -> Option Nat
+padding encoding = case encoding of Encoding mode alphabet inverse padding strict -> padding
 
 -- | Look up one byte in a fixed or private custom alphabet.
-value: Base64Encoding -> Nat -> Option (InRange 0 63 Nat)
+value: Encoding -> Nat -> Option (InRange 0 63 Nat)
 value encoding byte = case encoding of
   Encoding mode alphabet inverse padding strict ->
     if eq-u8 mode 2 then
-      if byte < bytes-len inverse then let v = bytes-get inverse byte in if v < 64 then Some v else None
+      if byte < len inverse then let v = get inverse byte in if v < 64 then Some v else None
       else None
     else if byte >= 65 && byte <= 90 then Some (byte - 65)
     else if byte >= 97 && byte <= 122 then Some (byte - 71)
@@ -133,36 +134,36 @@ value encoding byte = case encoding of
     else None
 
 -- | Preserve lookup tables and strictness while disabling padding.
-raw: Base64Encoding -> Base64Encoding
+raw: Encoding -> Encoding
 raw encoding = case encoding of Encoding mode alphabet inverse padding strict -> Encoding mode alphabet inverse None strict
 
 -- | Select a validated padding byte, or None for unpadded output.
-base64-with-padding: Base64Encoding -> Option Nat -> Result Base64ConfigError Base64Encoding
-base64-with-padding encoding selected = case selected of
+with-padding: Encoding -> Option Nat -> Result ConfigError Encoding
+with-padding encoding selected = case selected of
   None -> Ok (raw encoding)
-  Some byte -> if byte > 255 || byte == 10 || byte == 13 then Err (Base64PaddingValue byte)
+  Some byte -> if byte > 255 || byte == 10 || byte == 13 then Err (PaddingValue byte)
     else case value encoding byte of
-      Some v -> Err (Base64PaddingCollision byte)
+      Some v -> Err (PaddingCollision byte)
       None -> case encoding of Encoding mode alphabet inverse padding strict -> Ok (Encoding mode alphabet inverse selected strict)
 
 -- | Copy the encoding with unused trailing-bit validation enabled; encoding output is unchanged.
-base64-strict: Base64Encoding -> Base64Encoding
-base64-strict encoding = case encoding of Encoding mode alphabet inverse padding strict -> Encoding mode alphabet inverse padding True
+strict: Encoding -> Encoding
+strict encoding = case encoding of Encoding mode alphabet inverse padding strict -> Encoding mode alphabet inverse padding True
 
 -- | Exact output byte count, including any final padding.
-base64-encoded-length: Base64Encoding -> Nat -> Nat
-base64-encoded-length encoding n = case base64-encoding-padding encoding of
-  None -> nat-div n 3 * 4 + nat-div (nat-rem n 3 * 8 + 5) 6
-  Some padding -> nat-div (n + 2) 3 * 4
+encoded-length: Encoding -> Nat -> Nat
+encoded-length encoding n = case padding encoding of
+  None -> div n 3 * 4 + div (rem n 3 * 8 + 5) 6
+  Some pad -> div (n + 2) 3 * 4
 
 -- | Maximum decoded byte count for an encoded byte count; this does not validate the bytes.
-base64-decoded-length: Base64Encoding -> Nat -> Nat
-base64-decoded-length encoding n = case base64-encoding-padding encoding of
-  None -> nat-div n 4 * 3 + nat-div (nat-rem n 4 * 6) 8
-  Some padding -> nat-div n 4 * 3
+decoded-length: Encoding -> Nat -> Nat
+decoded-length encoding n = case padding encoding of
+  None -> div n 4 * 3 + div (rem n 4 * 6) 8
+  Some pad -> div n 4 * 3
 
 -- | Map eight six-bit values to exact alphabet bytes with portable SIMD mapping or checked table loads.
-encode-word: Base64Encoding -> U64 -> U64
+encode-word: Encoding -> U64 -> U64
 encode-word encoding word = case encoding of
   Encoding mode alphabet inverse padding strict ->
     let values = encode-values word in
@@ -170,7 +171,7 @@ encode-word encoding word = case encoding of
     else wrapping-u128-to-u64 (map-fixed16 (u64-to-u128 values) mode)
 
 -- | Validate and decode eight encoded bytes, with invalid-lane flags in bit 56.
-decode-word: Base64Encoding -> U64 -> U64
+decode-word: Encoding -> U64 -> U64
 decode-word encoding word = case encoding of
   Encoding mode alphabet inverse padding strict ->
     if eq-u8 mode 2 then decode-values (lookup-eight256 inverse word)
@@ -178,44 +179,44 @@ decode-word encoding word = case encoding of
 
 -- | Collect at most six caller-proved bytes without overreading a short fringe.
 collect: Bytes -> Nat -> Nat -> U64 -> Nat -> U64
-collect input at n word shift = if n > 0 && at < bytes-len input && shift <= 56 then
-  let byte = u8-to-u64 (bytes-get-u8 input at) in
-  collect input (at + 1) (n - 1) (bit-or-u64 word (wrapping-shl-u64 byte (wrapping-i64-to-u32 (nat-to-i64 shift)))) (shift + 8)
+collect input at n word shift = if n > 0 && at < len input && shift <= 56 then
+  let byte = u8-to-u64 (get-u8 input at) in
+  collect input (at + 1) (n - 1) (bit-or-u64 word (wrapping-shl-u64 byte (wrapping-i64-to-u32 (to-i64 shift)))) (shift + 8)
   else word
 
 -- | Store exactly the requested low bytes within the checked destination interval.
 store: Bytes -> Nat -> U64 -> Nat -> Unit
-store out at word n = if n > 0 && at < bytes-len out then
-  let written = bytes-set-u8 out at (wrapping-u64-to-u8 word) in
+store out at word n = if n > 0 && at < len out then
+  let written = set-u8 out at (wrapping-u64-to-u8 word) in
   store out (at + 1) (wrapping-shr-u64 word 8) (n - 1)
   else ()
 
 -- | Fill a complete final padding interval with one exact byte value.
 pad-output: Bytes -> Nat -> Nat -> Nat -> Unit
-pad-output out at end byte = if at < end && at < bytes-len out && byte <= 255 then
-  let written = bytes-set out at byte in pad-output out (at + 1) end byte
+pad-output out at end byte = if at < end && at < len out && byte <= 255 then
+  let written = set out at byte in pad-output out (at + 1) end byte
   else ()
 
 -- | Encode twelve-byte blocks to sixteen fixed-alphabet ASCII bytes with 128-bit SIMD.
 encode-loop12: U8 -> Bytes -> I64 -> Bytes -> I64 -> (I64, I64)
 encode-loop12 mode input at out oi =
-  let ni-len = bytes-len-i64 input in
+  let ni-len = len-i64 input in
   if 16 <= ni-len then
-    let no-len = bytes-len-i64 out in
+    let no-len = len-i64 out in
     if 16 <= no-len then
       if 0 <= at && 0 <= oi then
-        let nni = nat-from-i64 ni-len in
-        let nno = nat-from-i64 no-len in
+        let nni = from-i64 ni-len in
+        let nno = from-i64 no-len in
         if 16 <= nni then
           if 16 <= nno then
-            let na = nat-from-i64 at in
-            let no = nat-from-i64 oi in
+            let na = from-i64 at in
+            let no = from-i64 oi in
             if na <= nni - 16 && no <= nno - 16 then
-              let chunk = bytes-load-u128-at input at in
+              let chunk = load-u128-at input at in
               let lo = encode-values (wrapping-u128-to-u64 chunk) in
               let hi = encode-values (wrapping-u128-to-u64 (wrapping-shr-u128 chunk 48)) in
               let encoded = map-fixed16 (simd-u64x2-pack lo hi) mode in
-              let written = bytes-store-u128-at out oi encoded in
+              let written = store-u128-at out oi encoded in
               encode-loop12 mode input (wrapping-add-i64 at 12) out (wrapping-add-i64 oi 16)
             else (at, oi)
           else (at, oi)
@@ -225,146 +226,146 @@ encode-loop12 mode input at out oi =
   else (at, oi)
 
 -- | Encode six-byte blocks and at most one partial six-byte fringe.
-encode-buffer-tail: Base64Encoding -> Bytes -> Nat -> Bytes -> Nat -> Unit
+encode-buffer-tail: Encoding -> Bytes -> Nat -> Bytes -> Nat -> Unit
 encode-buffer-tail encoding input at out oi =
-  if at + 6 <= bytes-len input && oi + 8 <= bytes-len out then
-    let low = u32-to-u64 (bytes-load-le32 input at) in
-    let high = wrapping-shr-u32 (bytes-load-le32 input (at + 2)) 16 in
+  if at + 6 <= len input && oi + 8 <= len out then
+    let low = u32-to-u64 (load-le32 input at) in
+    let high = wrapping-shr-u32 (load-le32 input (at + 2)) 16 in
     let word = bit-or-u64 low (wrapping-shl-u64 (u32-to-u64 high) 32) in
-    let written = bytes-store-le64 out oi (encode-word encoding word) in
+    let written = store-le64 out oi (encode-word encoding word) in
     encode-buffer-tail encoding input (at + 6) out (oi + 8)
-  else if at < bytes-len input then
-    let n = bytes-len input - at in
-    let symbols = nat-div (n * 8 + 5) 6 in
+  else if at < len input then
+    let n = len input - at in
+    let symbols = div (n * 8 + 5) 6 in
     let word = encode-word encoding (collect input at n 0 0) in
     let written = store out oi word symbols in
-    case base64-encoding-padding encoding of
+    case padding encoding of
       None -> ()
-      Some byte -> pad-output out (oi + symbols) (oi + nat-div (n + 2) 3 * 4) byte
+      Some byte -> pad-output out (oi + symbols) (oi + div (n + 2) 3 * 4) byte
   else ()
 
 -- | Encode twelve-byte SIMD blocks for fixed alphabets, then six-byte blocks and the exact fringe.
-encode-buffer: Base64Encoding -> Bytes -> Nat -> Bytes -> Nat -> Unit
+encode-buffer: Encoding -> Bytes -> Nat -> Bytes -> Nat -> Unit
 encode-buffer encoding input at out oi = case encoding of
   Encoding mode alphabet inverse padding strict ->
-    if ne-u8 mode 2 && at <= bytes-len input && oi <= bytes-len out then
-      case encode-loop12 mode input (nat-to-i64 at) out (nat-to-i64 oi) of
+    if ne-u8 mode 2 && at <= len input && oi <= len out then
+      case encode-loop12 mode input (to-i64 at) out (to-i64 oi) of
         (fa, fo) ->
-          if 0 <= fa && 0 <= fo then encode-buffer-tail encoding input (nat-from-i64 fa) out (nat-from-i64 fo)
+          if 0 <= fa && 0 <= fo then encode-buffer-tail encoding input (from-i64 fa) out (from-i64 fo)
           else encode-buffer-tail encoding input at out oi
     else encode-buffer-tail encoding input at out oi
 
 -- | Encode into fresh bytes, preserving custom bytes without a UTF-8 conversion.
-base64-encode-bytes: Base64Encoding -> Bytes -> Bytes
-base64-encode-bytes encoding input =
-  let out = bytes-new (base64-encoded-length encoding (bytes-len input)) in
+encode-bytes: Encoding -> Bytes -> Bytes
+encode-bytes encoding input =
+  let out = new (encoded-length encoding (len input)) in
   let written = encode-buffer encoding input 0 out 0 in out
 
 -- | Return text only when the exact encoded byte sequence is valid UTF-8.
-base64-encode-text: Base64Encoding -> Bytes -> Option String
-base64-encode-text encoding input = string-from-bytes (base64-encode-bytes encoding input)
+encode-text: Encoding -> Bytes -> Option String
+encode-text encoding input = from-bytes (encode-bytes encoding input)
 
 -- | Append encoded bytes to a copied prefix without changing either input buffer.
-base64-encode-append: Base64Encoding -> Bytes -> Bytes -> Bytes
-base64-encode-append encoding prefix input =
-  let start = bytes-len prefix in let out = bytes-new (start + base64-encoded-length encoding (bytes-len input)) in
-  if start <= bytes-len out then
-    let copied = bytes-copy-range out prefix 0 0 start in
+encode-append: Encoding -> Bytes -> Bytes -> Bytes
+encode-append encoding prefix input =
+  let start = len prefix in let out = new (start + encoded-length encoding (len input)) in
+  if start <= len out then
+    let copied = copy-range out prefix 0 0 start in
     let written = encode-buffer encoding input 0 out start in out
-  else bytes-new 0
+  else new 0
 
 -- | Precise original-byte failures and caller-buffer capacity failures.
-data Base64InputError
+data InputError
   -- | Invalid original byte offset followed by its byte value.
-  | InvalidBase64Byte: Nat -> Nat -> Base64InputError
+  | InvalidBase64Byte: Nat -> Nat -> InputError
   -- | Original offset of the first symbol in an unfinished final quantum.
-  | TruncatedBase64Quantum: Nat -> Base64InputError
+  | TruncatedBase64Quantum: Nat -> InputError
   -- | Original offset of the final alphabet symbol whose unused low bits are nonzero.
-  | InvalidBase64TrailingBits: Nat -> Base64InputError
+  | InvalidBase64TrailingBits: Nat -> InputError
   -- | Required and available destination capacity, with no destination mutation.
-  | Base64ShortDestination: Nat -> Nat -> Base64InputError
+  | ShortDestination: Nat -> Nat -> InputError
 
 -- | Original byte position for an input failure; capacity failures return zero.
-base64-input-error-offset: Base64InputError -> Nat
-base64-input-error-offset error = case error of
+input-error-offset: InputError -> Nat
+input-error-offset error = case error of
   InvalidBase64Byte at byte -> at
   TruncatedBase64Quantum at -> at
   InvalidBase64TrailingBits at -> at
-  Base64ShortDestination required available -> 0
+  ShortDestination required available -> 0
 
 -- | Render a diagnostic with an original byte position or complete destination capacity.
-base64-input-error-message: Base64InputError -> String
-base64-input-error-message error = case error of
-  InvalidBase64Byte at byte -> string-concat "invalid Base64 byte " (string-concat (nat-to-string byte) (string-concat " at byte " (nat-to-string at)))
-  TruncatedBase64Quantum at -> string-concat "incomplete Base64 quantum at byte " (nat-to-string at)
-  InvalidBase64TrailingBits at -> string-concat "nonzero unused Base64 bits at byte " (nat-to-string at)
-  Base64ShortDestination required available -> string-concat "Base64 output requires " (string-concat (nat-to-string required) (string-concat " bytes; available " (nat-to-string available)))
+input-error-message: InputError -> String
+input-error-message error = case error of
+  InvalidBase64Byte at byte -> concat "invalid Base64 byte " (concat (nat-to-string byte) (concat " at byte " (nat-to-string at)))
+  TruncatedBase64Quantum at -> concat "incomplete Base64 quantum at byte " (nat-to-string at)
+  InvalidBase64TrailingBits at -> concat "nonzero unused Base64 bits at byte " (nat-to-string at)
+  ShortDestination required available -> concat "Base64 output requires " (concat (nat-to-string required) (concat " bytes; available " (nat-to-string available)))
 
 -- | Encode into a complete destination range after checking capacity and snapshotting overlap.
-base64-encode-into: Base64Encoding -> Bytes -> Nat -> Bytes -> Result Base64InputError Nat
-base64-encode-into encoding destination at input =
-  let n = base64-encoded-length encoding (bytes-len input) in
-  if at + n <= bytes-len destination then
-    let source = part input 0 (bytes-len input) in
+encode-into: Encoding -> Bytes -> Nat -> Bytes -> Result InputError Nat
+encode-into encoding destination at input =
+  let n = encoded-length encoding (len input) in
+  if at + n <= len destination then
+    let source = part input 0 (len input) in
     let written = encode-buffer encoding source 0 destination at in Ok n
-  else Err (Base64ShortDestination n (saturating-sub (bytes-len destination) at))
+  else Err (ShortDestination n (saturating-sub (len destination) at))
 
 -- | Immutable encoding continuation with at most two copied pending input bytes.
-data Base64Encoder
+data Encoder
   -- | Private encoding and partial three-byte quantum.
-  | EncodeState: Base64Encoding -> Bytes -> Base64Encoder
+  | EncodeState: Encoding -> Bytes -> Encoder
 
 -- | Begin an encoding that emits full quanta until explicitly finished.
-base64-encoder: Base64Encoding -> Base64Encoder
-base64-encoder encoding = EncodeState encoding (bytes-new 0)
+encoder: Encoding -> Encoder
+encoder encoding = EncodeState encoding (new 0)
 
 -- | Emit complete three-byte quanta and copy only the remaining zero to two input bytes.
-base64-encoder-feed: Base64Encoder -> Bytes -> (Bytes, Base64Encoder)
-base64-encoder-feed state input = case state of
+encoder-feed: Encoder -> Bytes -> (Bytes, Encoder)
+encoder-feed state input = case state of
   EncodeState encoding pending ->
-    let combined = if bytes-len pending == 0 then input else join pending input in
-    let n = bytes-len combined in let tail = nat-rem n 3 in let complete = saturating-sub n tail in
-    (base64-encode-bytes (raw encoding) (part combined 0 complete), EncodeState encoding (part combined complete tail))
+    let combined = if len pending == 0 then input else join pending input in
+    let n = len combined in let tail = rem n 3 in let complete = saturating-sub n tail in
+    (encode-bytes (raw encoding) (part combined 0 complete), EncodeState encoding (part combined complete tail))
 
 -- | Render the final short quantum with the selected padding, preserving the original continuation.
-base64-encoder-finish: Base64Encoder -> Bytes
-base64-encoder-finish state = case state of EncodeState encoding pending -> base64-encode-bytes encoding pending
+encoder-finish: Encoder -> Bytes
+encoder-finish state = case state of EncodeState encoding pending -> encode-bytes encoding pending
 
 -- | Immutable decoder with a packed partial quantum, absolute offsets and sticky error.
-data Base64Decoder
+data Decoder
   -- | Private config, packed values, count, position, quantum start, last digit, padding and terminal flag.
-  | DecodeState: Base64Encoding -> U64 -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Option Base64InputError -> Base64Decoder
+  | DecodeState: Encoding -> U64 -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Option InputError -> Decoder
 
 -- | Begin an independent decoder; CR/LF remain ignored even in strict mode.
-base64-decoder: Base64Encoding -> Base64Decoder
-base64-decoder encoding = DecodeState encoding 0 0 0 0 0 0 False None
+decoder: Encoding -> Decoder
+decoder encoding = DecodeState encoding 0 0 0 0 0 0 False None
 
 -- | Observe a sticky failure after retaining all output returned with its feed.
-base64-decoder-error: Base64Decoder -> Option Base64InputError
-base64-decoder-error state = case state of DecodeState encoding word digits position start last pads ended error -> error
+decoder-error: Decoder -> Option InputError
+decoder-error state = case state of DecodeState encoding word digits position start last pads ended error -> error
 
 -- | Test the exact selected padding byte.
-is-padding: Base64Encoding -> Nat -> Bool
-is-padding encoding byte = case base64-encoding-padding encoding of None -> False; Some padding -> padding == byte
+is-padding: Encoding -> Nat -> Bool
+is-padding encoding byte = case padding encoding of None -> False; Some pad -> pad == byte
 
 -- | Check only the unused low bits of the last symbol in a short final quantum.
-valid-bits: Base64Encoding -> U64 -> Nat -> Bool
+valid-bits: Encoding -> U64 -> Nat -> Bool
 valid-bits encoding word digits = case encoding of
   Encoding mode alphabet inverse padding strict ->
-    if not strict then True
+    if bool/not strict then True
     else if digits == 2 then eq-u64 (bit-and-u64 (wrapping-shr-u64 word 8) 15) 0
     else if digits == 3 then eq-u64 (bit-and-u64 (wrapping-shr-u64 word 16) 3) 0
     else True
 
 -- | Feed encoded bytes, preserving complete output before any malformed byte or strict-bit error.
-base64-decoder-feed: Base64Decoder -> Bytes -> (Bytes, Base64Decoder)
-base64-decoder-feed state input = case state of
+decoder-feed: Decoder -> Bytes -> (Bytes, Decoder)
+decoder-feed state input = case state of
   DecodeState encoding word digits position start last pads ended error ->
-    let out = bytes-new (nat-div (bytes-len input + digits) 4 * 3 + 3) in
+    let out = new (div (len input + digits) 4 * 3 + 3) in
     case decode-buffer input 0 out 0 state of (n, next) -> (part out 0 n, next)
 
 -- | Transfer the state fields once before processing a potentially large feed.
-decode-buffer: Bytes -> Nat -> Bytes -> Nat -> Base64Decoder -> (Nat, Base64Decoder)
+decode-buffer: Bytes -> Nat -> Bytes -> Nat -> Decoder -> (Nat, Decoder)
 decode-buffer input at out oi state = case state of
   DecodeState encoding word digits position start last pads ended error ->
     decode-fields encoding word digits position start last pads ended error input at out oi
@@ -372,17 +373,17 @@ decode-buffer input at out oi state = case state of
 -- | Store twelve decoded bytes (eight-byte word plus four-byte tail) into a checked output interval.
 store-twelve-bytes: Bytes -> I64 -> U64 -> U32 -> Unit
 store-twelve-bytes out oi out-lo out-hi =
-  let no-len = bytes-len-i64 out in
+  let no-len = len-i64 out in
   if 12 <= no-len && 0 <= oi then
-    let nno = nat-from-i64 no-len in
+    let nno = from-i64 no-len in
     if 12 <= nno then
-      let no = nat-from-i64 oi in
+      let no = from-i64 oi in
       if no <= nno - 12 then
-        let s0 = bytes-store-le64-at out oi out-lo in
+        let s0 = store-le64-at out oi out-lo in
         let oi8 = wrapping-add-i64 oi 8 in
         if 0 <= oi8 then
-          let noi8 = nat-from-i64 oi8 in
-          if noi8 <= nno - 4 then bytes-store-le32-at out oi8 out-hi else ()
+          let noi8 = from-i64 oi8 in
+          if noi8 <= nno - 4 then store-le32-at out oi8 out-hi else ()
         else ()
       else ()
     else ()
@@ -391,19 +392,19 @@ store-twelve-bytes out oi out-lo out-hi =
 -- | Decode sixteen fixed-alphabet ASCII bytes to twelve output bytes per 128-bit SIMD step.
 decode-fast16-i64: U8 -> Bytes -> I64 -> Bytes -> I64 -> (I64, I64)
 decode-fast16-i64 mode input at out oi =
-  let ni-len = bytes-len-i64 input in
+  let ni-len = len-i64 input in
   if 16 <= ni-len then
-    let no-len = bytes-len-i64 out in
+    let no-len = len-i64 out in
     if 12 <= no-len then
       if 0 <= at && 0 <= oi then
-        let nni = nat-from-i64 ni-len in
-        let nno = nat-from-i64 no-len in
+        let nni = from-i64 ni-len in
+        let nno = from-i64 no-len in
         if 16 <= nni then
           if 12 <= nno then
-            let na = nat-from-i64 at in
-            let no = nat-from-i64 oi in
+            let na = from-i64 at in
+            let no = from-i64 oi in
             if na <= nni - 16 && no <= nno - 12 then
-              let v = bytes-load-u128-at input at in
+              let v = load-u128-at input at in
               let u = simd-u8x16-sub v (simd-u8x16-splat 65) in
               let is-upper = simd-u8x16-cmplt u (simd-u8x16-splat 26) in
               let l = simd-u8x16-sub v (simd-u8x16-splat 97) in
@@ -433,25 +434,25 @@ decode-fast16-i64 mode input at out oi =
   else (at, oi)
 
 -- | Extract the fixed-or-custom mode byte from an encoding.
-encoding-mode-byte: Base64Encoding -> U8
+encoding-mode-byte: Encoding -> U8
 encoding-mode-byte encoding = case encoding of Encoding mode alphabet inverse padding strict -> mode
 
 -- | Carry scalar decoder fields through one direct tail loop, allocating state only at return.
 -- Recursive arguments are sequenced before each call to preserve bounded lowering across frontends.
 #[diverges]
-decode-fields: Base64Encoding -> U64 -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Option Base64InputError -> Bytes -> Nat -> Bytes -> Nat -> (Nat, Base64Decoder)
+decode-fields: Encoding -> U64 -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Option InputError -> Bytes -> Nat -> Bytes -> Nat -> (Nat, Decoder)
 decode-fields encoding word digits position start last pads ended error input at out oi = case error of
   Some failure -> (oi, DecodeState encoding word digits position start last pads ended error)
   None ->
-    if at >= bytes-len input then (oi, DecodeState encoding word digits position start last pads ended None)
+    if at >= len input then (oi, DecodeState encoding word digits position start last pads ended None)
     else
       let mode = encoding-mode-byte encoding in
-      if ne-u8 mode 2 && digits == 0 && pads == 0 && not ended && at + 16 <= bytes-len input && oi + 12 <= bytes-len out then
-        case decode-fast16-i64 mode input (nat-to-i64 at) out (nat-to-i64 oi) of
+      if ne-u8 mode 2 && digits == 0 && pads == 0 && bool/not ended && at + 16 <= len input && oi + 12 <= len out then
+        case decode-fast16-i64 mode input (to-i64 at) out (to-i64 oi) of
           (fa, fo) ->
             if 0 <= fa && 0 <= fo then
-              let nfa = (nat-from-i64 fa: Nat) in
-              let nfo = (nat-from-i64 fo: Nat) in
+              let nfa = (from-i64 fa: Nat) in
+              let nfo = (from-i64 fo: Nat) in
               if nfa > at then
                 let delta = nfa - at in
                 let next-pos = position + delta in
@@ -462,21 +463,21 @@ decode-fields encoding word digits position start last pads ended error input at
       else decode-fields-step encoding word digits position start last pads ended input at out oi
 
 -- | Handle eight-byte blocks (for custom alphabets or short tails) and scalar CR/LF, padding, or errors.
-decode-fields-step: Base64Encoding -> U64 -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Bytes -> Nat -> Bytes -> Nat -> (Nat, Base64Decoder)
+decode-fields-step: Encoding -> U64 -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Bytes -> Nat -> Bytes -> Nat -> (Nat, Decoder)
 decode-fields-step encoding word digits position start last pads ended input at out oi =
-  if at >= bytes-len input then (oi, DecodeState encoding word digits position start last pads ended None)
+  if at >= len input then (oi, DecodeState encoding word digits position start last pads ended None)
   else
-    let decoded = if digits == 0 && pads == 0 && not ended && at + 8 <= bytes-len input && oi + 6 <= bytes-len out then
-          let source = bytes-load-le64 input at in decode-word encoding source
+    let decoded = if digits == 0 && pads == 0 && bool/not ended && at + 8 <= len input && oi + 6 <= len out then
+          let source = load-le64 input at in decode-word encoding source
           else 18374686479671623680 in
-    if eq-u64 (wrapping-shr-u64 decoded 56) 0 && at + 8 <= bytes-len input && oi + 6 <= bytes-len out then
-      let first = bytes-store-le32 out oi (wrapping-u64-to-u32 decoded) in
+    if eq-u64 (wrapping-shr-u64 decoded 56) 0 && at + 8 <= len input && oi + 6 <= len out then
+      let first = store-le32 out oi (wrapping-u64-to-u32 decoded) in
       let last-bytes = store out (oi + 4) (wrapping-shr-u64 decoded 32) 2 in
       let next-at = at + 8 in let next-out = oi + 6 in
       let next-position = position + 8 in let next-last = position + 7 in
       decode-fields encoding 0 0 next-position next-position next-last 0 False None input next-at out next-out
     else if digits < 4 then
-      let byte = bytes-get input at in
+      let byte = get input at in
       let next-at = at + 1 in let next-position = position + 1 in
       if byte == 10 || byte == 13 then
         decode-fields encoding word digits next-position start last pads ended None input next-at out oi
@@ -491,8 +492,8 @@ decode-fields-step encoding word digits position start last pads ended input at 
         else (oi, DecodeState encoding word digits position start last pads ended (Some (InvalidBase64Byte position byte)))
       else case value encoding byte of
         Some v ->
-          let raw-value = wrapping-i64-to-u64 (nat-to-i64 v) in
-          let shift = wrapping-i64-to-u32 (nat-to-i64 (digits * 8)) in
+          let raw-value = wrapping-i64-to-u64 (to-i64 v) in
+          let shift = wrapping-i64-to-u32 (to-i64 (digits * 8)) in
           let shifted = wrapping-shl-u64 raw-value shift in
           let next = bit-or-u64 word shifted in
           if digits == 3 then
@@ -513,48 +514,48 @@ decode-fields-step encoding word digits position start last pads ended input at 
     else (oi, DecodeState encoding word digits position start last pads ended (Some (TruncatedBase64Quantum start)))
 
 -- | Validate EOF and render an allowed unpadded tail, retaining strict trailing-bit failures.
-base64-decoder-finish: Base64Decoder -> (Bytes, Option Base64InputError)
-base64-decoder-finish state = case state of
+decoder-finish: Decoder -> (Bytes, Option InputError)
+decoder-finish state = case state of
   DecodeState encoding word digits position start last pads ended error -> case error of
-    Some failure -> (bytes-new 0, error)
-    None -> if digits == 0 && pads == 0 then (bytes-new 0, None)
-      else case base64-encoding-padding encoding of
-        Some padding -> (bytes-new 0, Some (TruncatedBase64Quantum start))
+    Some failure -> (new 0, error)
+    None -> if digits == 0 && pads == 0 then (new 0, None)
+      else case padding encoding of
+        Some pad -> (new 0, Some (TruncatedBase64Quantum start))
         None -> if digits >= 2 && pads == 0 then
           if valid-bits encoding word digits then
-            let n = digits - 1 in let out = bytes-new n in let written = store out 0 (decode-values word) n in (out, None)
-          else (bytes-new 0, Some (InvalidBase64TrailingBits last))
-          else (bytes-new 0, Some (TruncatedBase64Quantum start))
+            let n = digits - 1 in let out = new n in let written = store out 0 (decode-values word) n in (out, None)
+          else (new 0, Some (InvalidBase64TrailingBits last))
+          else (new 0, Some (TruncatedBase64Quantum start))
 
 -- | Decode all bytes while preserving the completed prefix beside a later input error.
-base64-decode-prefix: Base64Encoding -> Bytes -> (Bytes, Option Base64InputError)
-base64-decode-prefix encoding input = case base64-decoder-feed (base64-decoder encoding) input of
-  (out, next) -> case base64-decoder-finish next of (tail, error) -> (join out tail, error)
+decode-prefix: Encoding -> Bytes -> (Bytes, Option InputError)
+decode-prefix encoding input = case decoder-feed (decoder encoding) input of
+  (out, next) -> case decoder-finish next of (tail, error) -> (join out tail, error)
 
 -- | Decode complete input atomically; use the prefix API when progress is needed on failure.
-base64-decode-bytes: Base64Encoding -> Bytes -> Result Base64InputError Bytes
-base64-decode-bytes encoding input = case base64-decode-prefix encoding input of
+decode-bytes: Encoding -> Bytes -> Result InputError Bytes
+decode-bytes encoding input = case decode-prefix encoding input of
   (out, None) -> Ok out
   (out, Some error) -> Err error
 
 -- | Decode text with original UTF-8 byte offsets while preserving completed output on error.
-base64-decode-text: Base64Encoding -> String -> (Bytes, Option Base64InputError)
-base64-decode-text encoding input = base64-decode-prefix encoding (string-to-bytes input)
+decode-text: Encoding -> String -> (Bytes, Option InputError)
+decode-text encoding input = decode-prefix encoding (to-bytes input)
 
 -- | Append decoded bytes to a copied prefix, preserving any later input failure.
-base64-decode-append: Base64Encoding -> Bytes -> Bytes -> (Bytes, Option Base64InputError)
-base64-decode-append encoding prefix input = case base64-decode-prefix encoding input of (out, error) -> (join prefix out, error)
+decode-append: Encoding -> Bytes -> Bytes -> (Bytes, Option InputError)
+decode-append encoding prefix input = case decode-prefix encoding input of (out, error) -> (join prefix out, error)
 
 -- | Decode into a checked capacity bound; complete decoding before copying makes overlap safe.
 -- A short range fails before mutation, otherwise completed output is retained beside its input error.
-base64-decode-into: Base64Encoding -> Bytes -> Nat -> Bytes -> (Nat, Option Base64InputError)
-base64-decode-into encoding destination at input =
-  let required = base64-decoded-length encoding (bytes-len input) in
-  if at + required <= bytes-len destination then case base64-decode-prefix encoding input of
-    (out, error) -> if at + bytes-len out <= bytes-len destination then
-      let copied = bytes-copy-range destination out at 0 (bytes-len out) in (bytes-len out, error)
-      else (0, Some (Base64ShortDestination (bytes-len out) (saturating-sub (bytes-len destination) at)))
-  else (0, Some (Base64ShortDestination required (saturating-sub (bytes-len destination) at)))
+decode-into: Encoding -> Bytes -> Nat -> Bytes -> (Nat, Option InputError)
+decode-into encoding destination at input =
+  let required = decoded-length encoding (len input) in
+  if at + required <= len destination then case decode-prefix encoding input of
+    (out, error) -> if at + len out <= len destination then
+      let copied = copy-range destination out at 0 (len out) in (len out, error)
+      else (0, Some (ShortDestination (len out) (saturating-sub (len destination) at)))
+  else (0, Some (ShortDestination required (saturating-sub (len destination) at)))
 
 -- | Split one 24-bit big-endian group into four 6-bit byte lanes inside a 32-bit word.
 encode-group24: U32 -> U32
@@ -643,15 +644,15 @@ decode-values vals =
 -- | Gather eight bytes from a 64-byte custom alphabet table with one hoisted length check.
 lookup-eight64: Bytes -> U64 -> U64
 lookup-eight64 table indices =
-  if 64 <= bytes-len-i64 table then
-    let b0 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 indices) 63)) in
-    let b1 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 8)) 63)) in
-    let b2 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 16)) 63)) in
-    let b3 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 24)) 63)) in
-    let b4 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 32)) 63)) in
-    let b5 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 40)) 63)) in
-    let b6 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 48)) 63)) in
-    let b7 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 56)) 63)) in
+  if 64 <= len-i64 table then
+    let b0 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 indices) 63)) in
+    let b1 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 8)) 63)) in
+    let b2 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 16)) 63)) in
+    let b3 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 24)) 63)) in
+    let b4 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 32)) 63)) in
+    let b5 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 40)) 63)) in
+    let b6 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 48)) 63)) in
+    let b7 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 56)) 63)) in
     let lo = bit-or-u64 (bit-or-u64 b0 (wrapping-shl-u64 b1 8)) (bit-or-u64 (wrapping-shl-u64 b2 16) (wrapping-shl-u64 b3 24)) in
     let hi = bit-or-u64 (bit-or-u64 (wrapping-shl-u64 b4 32) (wrapping-shl-u64 b5 40)) (bit-or-u64 (wrapping-shl-u64 b6 48) (wrapping-shl-u64 b7 56)) in
     bit-or-u64 lo hi
@@ -660,15 +661,15 @@ lookup-eight64 table indices =
 -- | Gather eight bytes from a 256-byte custom inverse table with one hoisted length check.
 lookup-eight256: Bytes -> U64 -> U64
 lookup-eight256 table indices =
-  if 256 <= bytes-len-i64 table then
-    let b0 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 indices) 255)) in
-    let b1 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 8)) 255)) in
-    let b2 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 16)) 255)) in
-    let b3 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 24)) 255)) in
-    let b4 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 32)) 255)) in
-    let b5 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 40)) 255)) in
-    let b6 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 48)) 255)) in
-    let b7 = u8-to-u64 (bytes-get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 56)) 255)) in
+  if 256 <= len-i64 table then
+    let b0 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 indices) 255)) in
+    let b1 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 8)) 255)) in
+    let b2 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 16)) 255)) in
+    let b3 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 24)) 255)) in
+    let b4 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 32)) 255)) in
+    let b5 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 40)) 255)) in
+    let b6 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 48)) 255)) in
+    let b7 = u8-to-u64 (get-u8-at table (mask-i64 (wrapping-u64-to-i64 (wrapping-shr-u64 indices 56)) 255)) in
     let lo = bit-or-u64 (bit-or-u64 b0 (wrapping-shl-u64 b1 8)) (bit-or-u64 (wrapping-shl-u64 b2 16) (wrapping-shl-u64 b3 24)) in
     let hi = bit-or-u64 (bit-or-u64 (wrapping-shl-u64 b4 32) (wrapping-shl-u64 b5 40)) (bit-or-u64 (wrapping-shl-u64 b6 48) (wrapping-shl-u64 b7 56)) in
     bit-or-u64 lo hi

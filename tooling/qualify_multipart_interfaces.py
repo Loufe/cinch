@@ -20,26 +20,27 @@ from check_compare import digest
 #: Ordinary client wrappers preserve the full callback and shared mutation region.
 CLIENT = """-- | Genuine source-absent multipart session and callback contract controls.
 module Main where
+  import effect/multipart as multipart
   import Effect.Multipart
   import Data.Bytes
   import Data.Option
   import Data.Result
 
   -- | Forward a live part without hiding either required capability.
-  forward-part :: forall (r :: Region) e. MultipartPart r e -> Nat ->{IO r, Mut r} (Bytes, MultipartReadStatus (MultipartError e))
-  forward-part part wanted = multipart-part-read part wanted
+  forward-part :: forall (r :: Region) e. multipart/Part r e -> Nat ->{IO r, Mut r} (Bytes, multipart/ReadStatus (multipart/Error e))
+  forward-part part wanted = multipart/part-read part wanted
 
   -- | Forward arbitrary backend key, handle, state and caller error identities.
-  forward-file :: forall (r :: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> Nat ->{IO r, Mut r} (Bytes, MultipartReadStatus (MultipartError e))
-  forward-file file wanted = multipart-file-read file wanted
+  forward-file :: forall (r :: Region) e key fileHandle state. multipart/File r e key fileHandle state -> Nat ->{IO r, Mut r} (Bytes, multipart/ReadStatus (multipart/Error e))
+  forward-file file wanted = multipart/file-read file wanted
 
   -- | Retain a caller source callback through the original pure factory.
-  forward-source :: forall (r :: Region) e. (Nat ->{IO r} ((Bytes, MultipartReadStatus e), MultipartSource r e)) -> MultipartSource r e
-  forward-source callback = multipart-source callback
+  forward-source :: forall (r :: Region) e. (Nat ->{IO r} ((Bytes, multipart/ReadStatus e), multipart/Source r e)) -> multipart/Source r e
+  forward-source callback = multipart/source callback
 
   -- | Preserve both the optional form and independent deferred-close error.
-  forward-form :: forall (r :: Region) e key fileHandle state. MultipartFormReadOutcome r e key fileHandle state -> (Option (MultipartForm r e key fileHandle state), Option (MultipartError e))
-  forward-form outcome = (multipart-form-read-form outcome, multipart-form-read-error outcome)
+  forward-form :: forall (r :: Region) e key fileHandle state. multipart/FormReadOutcome r e key fileHandle state -> (Option (multipart/Form r e key fileHandle state), Option (multipart/Error e))
+  forward-form outcome = (multipart/form-read-form outcome, multipart/form-read-error outcome)
 
   -- | Finish checking without constructing a fabricated session or backend.
   main :: Unit -> Int

@@ -283,11 +283,11 @@ fn sconcat_and_stimes_combine_a_carrier() {
 
 #[test]
 fn string_concat_all_still_concatenates_in_order() {
-    // `string-concat-all` (Data.String) is now `mconcat`; the same
+    // `string/concat-all` (Data.String) is now `mconcat`; the same
     // output as before, since String's `<>` is concatenation and its
     // identity is the empty string.
     expect_exit(
-        "string-concat-all",
+        "concat-all",
         common::cinch_corpus::source("lib_algebra", "string_concat_all_still_concatenates_in_order"),
         0,
     );
@@ -300,7 +300,7 @@ fn regex_escape_goes_through_mconcat_behaviour_preserving() {
     // metacharacter gains a leading backslash, plain characters pass
     // through, and the empty input is the empty string.
     let main = common::cinch_corpus::source("lib_algebra", "regex_escape_goes_through_mconcat_behaviour_preserving");
-    expect_regex_exit("regex-escape", main, 0);
+    expect_regex_exit("escape", main, 0);
 }
 
 // ------------------------------------------- the real files as project

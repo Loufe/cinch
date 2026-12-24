@@ -2,24 +2,26 @@
 -- API key: 19 | Valid versions: 2-7 | Flexible versions: 5+
 
 import data/bool
-import data/bytes
-import data/bytes-builder
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
-import data/uuid
-import kafka/protocol/primitives
-import kafka/protocol/wire
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka/protocol/primitives (
+  KafkaString, mk-kafka-string, null-kafka-string, KafkaArray, empty-kafka-array)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, put-bool, put-i16-be, put-i32-be, run-put-with, get-bool, get-i16-be,
+  get-i32-be, run-get)
 import kafka/protocol/wire/primitives
-import kafka/protocol/message
+import kafka/protocol/message (Meta, Message, WireCodec)
 
 export CreatableReplicaAssignment (..), default-creatable-replica-assignment, put-creatable-replica-assignment, get-creatable-replica-assignment, CreatableTopicConfig (..), default-creatable-topic-config
 export put-creatable-topic-config, get-creatable-topic-config, CreatableTopic (..), default-creatable-topic, put-creatable-topic, get-creatable-topic
-export CreateTopicsRequest (..), default-create-topics-request, put-create-topics-request, get-create-topics-request, encode-create-topics-request, decode-create-topics-request
-export create-topics-request-meta, create-topics-request-min-version, create-topics-request-max-version
+export CreateTopicsRequest (..), default, put, get, encode, decode
+export create-topics-request-meta, min-version, max-version
 
 data CreatableReplicaAssignment = {
   partition-index: I32,
@@ -35,7 +37,7 @@ put-creatable-replica-assignment ver bb0 msg =
   let bb2 = (put-versioned-array ver 5 put-i32-be) bb1 msg.broker-ids in
   if ge-i16 ver 5 then put-empty-tagged-fields bb2 else bb2
 
-get-creatable-replica-assignment: I16 -> Bytes -> I64 -> I64 -> Result WireError (CreatableReplicaAssignment, I64)
+get-creatable-replica-assignment: I16 -> Bytes -> I64 -> I64 -> Result Error (CreatableReplicaAssignment, I64)
 get-creatable-replica-assignment ver buf p0 end =
   case get-i32-be buf p0 end of
     Err e -> Err e
@@ -62,7 +64,7 @@ put-creatable-topic-config ver bb0 msg =
   let bb2 = (put-versioned-string ver 5) bb1 msg.value in
   if ge-i16 ver 5 then put-empty-tagged-fields bb2 else bb2
 
-get-creatable-topic-config: I16 -> Bytes -> I64 -> I64 -> Result WireError (CreatableTopicConfig, I64)
+get-creatable-topic-config: I16 -> Bytes -> I64 -> I64 -> Result Error (CreatableTopicConfig, I64)
 get-creatable-topic-config ver buf p0 end =
   case get-versioned-string ver 5 buf p0 end of
     Err e -> Err e
@@ -95,7 +97,7 @@ put-creatable-topic ver bb0 msg =
   let bb5 = (put-versioned-array ver 5 (put-creatable-topic-config ver)) bb4 msg.configs in
   if ge-i16 ver 5 then put-empty-tagged-fields bb5 else bb5
 
-get-creatable-topic: I16 -> Bytes -> I64 -> I64 -> Result WireError (CreatableTopic, I64)
+get-creatable-topic: I16 -> Bytes -> I64 -> I64 -> Result Error (CreatableTopic, I64)
 get-creatable-topic ver buf p0 end =
   case get-versioned-string ver 5 buf p0 end of
     Err e -> Err e
@@ -123,18 +125,18 @@ data CreateTopicsRequest = {
   validate-only: Bool,
 
 }
-default-create-topics-request: CreateTopicsRequest
-default-create-topics-request = CreateTopicsRequest { topics = empty-kafka-array, timeout-ms = 60000, validate-only = False }
+default: CreateTopicsRequest
+default = CreateTopicsRequest { topics = empty-kafka-array, timeout-ms = 60000, validate-only = False }
 
-put-create-topics-request: I16 -> BytesBuilder %1 -> CreateTopicsRequest -> BytesBuilder
-put-create-topics-request ver bb0 msg =
+put: I16 -> BytesBuilder %1 -> CreateTopicsRequest -> BytesBuilder
+put ver bb0 msg =
   let bb1 = (put-versioned-array ver 5 (put-creatable-topic ver)) bb0 msg.topics in
   let bb2 = put-i32-be bb1 msg.timeout-ms in
   let bb3 = if ge-i16 ver 1 then put-bool bb2 msg.validate-only else bb2 in
   if ge-i16 ver 5 then put-empty-tagged-fields bb3 else bb3
 
-get-create-topics-request: I16 -> Bytes -> I64 -> I64 -> Result WireError (CreateTopicsRequest, I64)
-get-create-topics-request ver buf p0 end =
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (CreateTopicsRequest, I64)
+get ver buf p0 end =
   case get-versioned-array ver 5 (get-creatable-topic ver) buf p0 end of
     Err e -> Err e
     Ok (v0, p1) ->
@@ -149,32 +151,32 @@ get-create-topics-request ver buf p0 end =
                 Ok p-tags ->
                   Ok (CreateTopicsRequest { topics = v0, timeout-ms = v1, validate-only = v2 }, p-tags)
 
-create-topics-request-min-version: I16
-create-topics-request-min-version = 2
+min-version: I16
+min-version = 2
 
-create-topics-request-max-version: I16
-create-topics-request-max-version = 7
+max-version: I16
+max-version = 7
 
-create-topics-request-meta: MessageMeta
-create-topics-request-meta = MessageMeta { api-key = 19, min-version = 2, max-version = 7, flexible-version = Some 5 }
+create-topics-request-meta: Meta
+create-topics-request-meta = Meta { api-key = 19, min-version = 2, max-version = 7, flexible-version = Some 5 }
 
-encode-create-topics-request: I16 -> CreateTopicsRequest -> Result WireError Bytes
-encode-create-topics-request ver msg =
+encode: I16 -> CreateTopicsRequest -> Result Error Bytes
+encode ver msg =
   if ge-i16 ver 2 && le-i16 ver 7 then
-    Ok (run-wire-put-with (put-create-topics-request ver) msg)
+    Ok (run-put-with (put ver) msg)
   else
-    Err (WireUnsupportedVersion "CreateTopicsRequest" ver)
+    Err (UnsupportedVersion "CreateTopicsRequest" ver)
 
-decode-create-topics-request: I16 -> Bytes -> Result WireError CreateTopicsRequest
-decode-create-topics-request ver buf =
+decode: I16 -> Bytes -> Result Error CreateTopicsRequest
+decode ver buf =
   if ge-i16 ver 2 && le-i16 ver 7 then
-    run-wire-get (get-create-topics-request ver) buf
+    run-get (get ver) buf
   else
-    Err (WireUnsupportedVersion "CreateTopicsRequest" ver)
+    Err (UnsupportedVersion "CreateTopicsRequest" ver)
 
-instance KafkaMessage_CreateTopicsRequest: KafkaMessage CreateTopicsRequest
+instance KafkaMessage_CreateTopicsRequest: Message CreateTopicsRequest
   message-meta _ = create-topics-request-meta
 
 instance WireCodec_CreateTopicsRequest: WireCodec CreateTopicsRequest
-  wire-encode ver msg = encode-create-topics-request ver msg
-  wire-decode ver buf = decode-create-topics-request ver buf
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

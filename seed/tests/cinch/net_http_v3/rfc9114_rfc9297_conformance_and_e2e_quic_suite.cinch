@@ -1,49 +1,67 @@
 
+import net/http/v3/conn as v3-conn
+import net/quic/conn as quic-conn
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
-import net/http/types
+import net/http/types (method-code-get, method-code-post)
 import net/http/priority
-import net/http/qpack/codec
-import net/http/v3/frame
-import net/http/v3/conn
-import net/quic/types
+import net/http/qpack/codec (
+  huff-never, pair-load, encode-prefix, table-insert-count, enc-set-capacity, enc-insert-literal,
+  encode-indexed-dynamic)
+import net/http/v3/frame (
+  frame-data, frame-headers, frame-settings, frame-priority-update-req, is-grease, uni-control,
+  uni-qpack-encoder, uni-write-type-raw, err-stream-creation-error, err-closed-critical-stream,
+  err-frame-unexpected, err-settings-error, err-missing-settings, err-request-rejected, fdec-ok,
+  fdec-error, settings-default, frame-encode-header-raw, frame-decode-header-raw, frame-encode-raw,
+  frame-skip-unknown-raw, settings-encode-raw, settings-decode-raw, frame-encode-goaway-raw,
+  frame-encode-priority-update-raw, frame-decode-priority-update-raw, format-alt-svc-raw,
+  dgram-encode-raw, dgram-decode-raw)
+import net/http/v3/conn (
+  role-client, role-server, state-open, state-goaway, state-error, feed-ok, feed-headers-ready,
+  feed-settings-ready, feed-error, sid-unset, new-with-qpack, peer-settings-seen, peer-settings,
+  peer-ctrl-count, peer-qenc-count, peer-qdec-count, goaway-recv, peer-goaway-id, active-req-count,
+  decoded-hdrs-addr, decoded-text-addr, decoded-hdr-count, qpack-table, req-priority, req-data-total,
+  req-fin-rcvd, req-status, write-initial-control-stream, feed-uni, feed-request, queue-response,
+  send-request-quic, flush-priority-quic, send-goaway-quic, send-priority-update-quic, drive-quic)
+import net/quic/types (cid-encode-core)
 import net/quic/varint
-import net/quic/conn
+import net/quic/conn (new-client, new-server, is-established)
 import prim/atomic
 
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma b i dst n =
   if i >= n then ()
-  else if i < bytes-len b then do
-    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i)
+  else if i < bytes/len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i)
     copy-bytes-to-dma b (i + 1) dst n
   else ()
 
 copy-str-to-dma: String -> I64 -> [MVar] U32
 copy-str-to-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = bytes/len b
   _ <- copy-bytes-to-dma b 0 dst n
-  wrapping-i64-to-u32 (nat-to-i64 n)
+  wrapping-i64-to-u32 (to-i64 n)
 
 dma-eq-str-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Bool
 dma-eq-str-loop addr b i n =
   if i >= n then True
-  else if i < bytes-len b then do
-    got <- raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i))
-    if eq-u8 got (bytes-get-u8 b i) then dma-eq-str-loop addr b (i + 1) n
+  else if i < bytes/len b then do
+    got <- raw-load-u8 (wrapping-add-i64 addr (to-i64 i))
+    if eq-u8 got (get-u8 b i) then dma-eq-str-loop addr b (i + 1) n
       else False
   else False
 
 dma-eq-str: I64 -> U32 -> String -> [MVar] Bool
 dma-eq-str addr len expected =
-  let b = string-to-bytes expected in
-  let n = bytes-len b in
+  let b = to-bytes expected in
+  let n = bytes/len b in
   if u32-to-nat len /= n then False
   else dma-eq-str-loop addr b 0 n
 
@@ -52,36 +70,36 @@ test-frame-codecs: I64 -> [MVar] Int
 test-frame-codecs buf = do
   let tmp = wrapping-add-i64 buf 4096
   -- A1: Alt-Svc formatting
-  as1 <- h3-format-alt-svc-raw buf 0 64 443 86400
+  as1 <- format-alt-svc-raw buf 0 64 443 86400
   ok-as1 <- eq-u32 as1 19 && dma-eq-str buf as1 "h3=\":443\"; ma=86400"
-  as2 <- h3-format-alt-svc-raw buf 0 64 8443 3600
+  as2 <- format-alt-svc-raw buf 0 64 8443 3600
   ok-as2 <- eq-u32 as2 19 && dma-eq-str buf as2 "h3=\":8443\"; ma=3600"
   -- A2: Forbidden HTTP/2 frame types (0x02, 0x06, 0x08, 0x09) -> H3_FRAME_UNEXPECTED
-  _f2 <- h3-frame-encode-header-raw buf 0 64 0x02 0
-  d2 <- h3-frame-decode-header-raw buf 0 64
-  _f6 <- h3-frame-encode-header-raw buf 0 64 0x06 0
-  d6 <- h3-frame-decode-header-raw buf 0 64
-  _f8 <- h3-frame-encode-header-raw buf 0 64 0x08 0
-  d8 <- h3-frame-decode-header-raw buf 0 64
-  _f9 <- h3-frame-encode-header-raw buf 0 64 0x09 0
-  d9 <- h3-frame-decode-header-raw buf 0 64
+  _f2 <- frame-encode-header-raw buf 0 64 0x02 0
+  d2 <- frame-decode-header-raw buf 0 64
+  _f6 <- frame-encode-header-raw buf 0 64 0x06 0
+  d6 <- frame-decode-header-raw buf 0 64
+  _f8 <- frame-encode-header-raw buf 0 64 0x08 0
+  d8 <- frame-decode-header-raw buf 0 64
+  _f9 <- frame-encode-header-raw buf 0 64 0x09 0
+  d9 <- frame-decode-header-raw buf 0 64
   let ok-forb-f = (
-    eq-u8 d2.h3f-status h3-fdec-error && eq-u64 d2.h3f-error h3-err-frame-unexpected
-      && eq-u8 d6.h3f-status h3-fdec-error && eq-u64 d6.h3f-error h3-err-frame-unexpected
-      && eq-u8 d8.h3f-status h3-fdec-error && eq-u64 d8.h3f-error h3-err-frame-unexpected
-      && eq-u8 d9.h3f-status h3-fdec-error && eq-u64 d9.h3f-error h3-err-frame-unexpected)
+    eq-u8 d2.h3f-status fdec-error && eq-u64 d2.h3f-error err-frame-unexpected
+      && eq-u8 d6.h3f-status fdec-error && eq-u64 d6.h3f-error err-frame-unexpected
+      && eq-u8 d8.h3f-status fdec-error && eq-u64 d8.h3f-error err-frame-unexpected
+      && eq-u8 d9.h3f-status fdec-error && eq-u64 d9.h3f-error err-frame-unexpected)
   -- A3: GREASE identification & unknown frame skipping (0x21 = 0x1f*0 + 0x21, 0x40 = 0x1f*1 + 0x21)
-  let ok-grease-id = h3-is-grease 0x21 && h3-is-grease 0x40 && not (h3-is-grease 0x04)
+  let ok-grease-id = is-grease 0x21 && is-grease 0x40 && not (is-grease 0x04)
   _gp <- copy-str-to-dma "junk" tmp
-  gw <- h3-frame-encode-raw buf 0 64 0x21 tmp 4
-  gskip <- h3-frame-skip-unknown-raw buf 0 gw
+  gw <- frame-encode-raw buf 0 64 0x21 tmp 4
+  gskip <- frame-skip-unknown-raw buf 0 gw
   let ok-grease = ok-grease-id && gt-u32 gw 4 && eq-u32 gskip gw
   -- A4: SETTINGS encode/decode round-trip + forbidden H2 setting + duplicate ID rejection
-  sw <- h3-settings-encode-raw buf 0 128 (h3-settings-default ())
-  sh <- h3-frame-decode-header-raw buf 0 sw
-  sd <- h3-settings-decode-raw buf sh.h3f-hdr-len (wrapping-u64-to-u32 sh.h3f-payload-len)
+  sw <- settings-encode-raw buf 0 128 (settings-default ())
+  sh <- frame-decode-header-raw buf 0 sw
+  sd <- settings-decode-raw buf sh.h3f-hdr-len (wrapping-u64-to-u32 sh.h3f-payload-len)
   let ok-set-rt = (
-    eq-u8 sh.h3f-status h3-fdec-ok && eq-u64 sh.h3f-type h3-frame-settings
+    eq-u8 sh.h3f-status fdec-ok && eq-u64 sh.h3f-type frame-settings
       && eq-u8 sd.h3sd-ok 1
       && eq-u64 sd.h3sd-settings.h3s-qpack-max-table-cap 0
       && eq-u64 sd.h3sd-settings.h3s-max-field-section-size 65536
@@ -91,35 +109,35 @@ test-frame-codecs buf = do
   -- Forbidden H2 setting 0x02 (ENABLE_PUSH)
   _fs0 <- raw-store-u8 buf 0x02
   _fs1 <- raw-store-u8 (wrapping-add-i64 buf 1) 0x00
-  fsd <- h3-settings-decode-raw buf 0 2
+  fsd <- settings-decode-raw buf 0 2
   -- Duplicate setting ID (0x06 twice)
   _ds0 <- raw-store-u8 buf 0x06
   _ds1 <- raw-store-u8 (wrapping-add-i64 buf 1) 0x10
   _ds2 <- raw-store-u8 (wrapping-add-i64 buf 2) 0x06
   _ds3 <- raw-store-u8 (wrapping-add-i64 buf 3) 0x20
-  dsd <- h3-settings-decode-raw buf 0 4
+  dsd <- settings-decode-raw buf 0 4
   -- Invalid H3_DATAGRAM value (2)
   _bs0 <- raw-store-u8 buf 0x33
   _bs1 <- raw-store-u8 (wrapping-add-i64 buf 1) 0x02
-  bsd <- h3-settings-decode-raw buf 0 2
+  bsd <- settings-decode-raw buf 0 2
   let ok-set-err = (
-    eq-u8 fsd.h3sd-ok 0 && eq-u64 fsd.h3sd-error h3-err-settings-error
-      && eq-u8 dsd.h3sd-ok 0 && eq-u64 dsd.h3sd-error h3-err-settings-error
-      && eq-u8 bsd.h3sd-ok 0 && eq-u64 bsd.h3sd-error h3-err-settings-error)
+    eq-u8 fsd.h3sd-ok 0 && eq-u64 fsd.h3sd-error err-settings-error
+      && eq-u8 dsd.h3sd-ok 0 && eq-u64 dsd.h3sd-error err-settings-error
+      && eq-u8 bsd.h3sd-ok 0 && eq-u64 bsd.h3sd-error err-settings-error)
   -- A5: PRIORITY_UPDATE (0x0f0700) round-trip
   pv-len <- copy-str-to-dma "u=1, i" tmp
-  puw <- h3-frame-encode-priority-update-raw buf 0 64 8 tmp pv-len
-  puh <- h3-frame-decode-header-raw buf 0 puw
-  pud <- h3-frame-decode-priority-update-raw buf puh.h3f-hdr-len (wrapping-u64-to-u32 puh.h3f-payload-len)
+  puw <- frame-encode-priority-update-raw buf 0 64 8 tmp pv-len
+  puh <- frame-decode-header-raw buf 0 puw
+  pud <- frame-decode-priority-update-raw buf puh.h3f-hdr-len (wrapping-u64-to-u32 puh.h3f-payload-len)
   ok-pu <- (
-    eq-u8 puh.h3f-status h3-fdec-ok && eq-u64 puh.h3f-type h3-frame-priority-update-req
+    eq-u8 puh.h3f-status fdec-ok && eq-u64 puh.h3f-type frame-priority-update-req
       && eq-u8 pud.h3pu-ok 1 && eq-u64 pud.h3pu-element-id 8
       && dma-eq-str (wrapping-add-i64 buf (u32-to-i64 pud.h3pu-val-off)) pud.h3pu-val-len "u=1, i")
   -- A6: RFC 9297 H3 Datagram quarter-stream-id varint prefix codec
   dg-plen <- copy-str-to-dma "dgram-msg" tmp
-  dgw <- h3-dgram-encode-raw buf 0 64 256 tmp dg-plen
-  dgd <- h3-dgram-decode-raw buf 0 dgw
-  dg-bad <- h3-dgram-encode-raw buf 0 64 1 tmp dg-plen -- non-client-bidi must fail!
+  dgw <- dgram-encode-raw buf 0 64 256 tmp dg-plen
+  dgd <- dgram-decode-raw buf 0 dgw
+  dg-bad <- dgram-encode-raw buf 0 64 1 tmp dg-plen -- non-client-bidi must fail!
   ok-dg <- (
     gt-u32 dgw dg-plen && eq-u32 dg-bad 0
       && eq-u8 dgd.h3dg-ok 1 && eq-u64 dgd.h3dg-stream-id 256 && eq-u64 dgd.h3dg-quarter-id 64
@@ -139,121 +157,121 @@ test-h3-invariants buf = do
   let tmp = wrapping-add-i64 buf 4096
   -- B1: H3_MISSING_SETTINGS when first frame on Control stream is GOAWAY
   ok-miss <- (
-    case h3-conn-new h3-role-server of
+    case v3-conn/new role-server of
       None -> False
       Some c -> do
-        w0 <- h3-uni-write-type-raw buf 0 64 h3-uni-control
-        w1 <- h3-frame-encode-goaway-raw buf w0 64 4
-        r <- h3-conn-feed-uni c 2 buf (wrapping-add-u32 w0 w1) 0
-        ok <- eq-u32 r.h3fr-status h3-feed-error && eq-u64 r.h3fr-error h3-err-missing-settings && eq-u8 (h3-conn-state c) h3-state-error
-        _ <- h3-conn-destroy c
+        w0 <- uni-write-type-raw buf 0 64 uni-control
+        w1 <- frame-encode-goaway-raw buf w0 64 4
+        r <- feed-uni c 2 buf (wrapping-add-u32 w0 w1) 0
+        ok <- eq-u32 r.h3fr-status feed-error && eq-u64 r.h3fr-error err-missing-settings && eq-u8 (v3-conn/state c) state-error
+        _ <- v3-conn/destroy c
         ok)
   -- B2: Duplicate peer Control stream -> H3_STREAM_CREATION_ERROR
   ok-dup-ctrl <- (
-    case h3-conn-new h3-role-server of
+    case v3-conn/new role-server of
       None -> False
       Some c -> do
-        w <- h3-conn-write-initial-control-stream c buf 0 128
-        r1 <- h3-conn-feed-uni c 2 buf w 0
-        r2 <- h3-conn-feed-uni c 6 buf w 0
-        ok <- eq-u32 r1.h3fr-status h3-feed-settings-ready && eq-u8 (h3-conn-peer-ctrl-count c) 1 && eq-u32 r2.h3fr-status h3-feed-error && eq-u64 r2.h3fr-error h3-err-stream-creation-error && eq-u8 (h3-conn-peer-ctrl-count c) 1
-        _ <- h3-conn-destroy c
+        w <- write-initial-control-stream c buf 0 128
+        r1 <- feed-uni c 2 buf w 0
+        r2 <- feed-uni c 6 buf w 0
+        ok <- eq-u32 r1.h3fr-status feed-settings-ready && eq-u8 (peer-ctrl-count c) 1 && eq-u32 r2.h3fr-status feed-error && eq-u64 r2.h3fr-error err-stream-creation-error && eq-u8 (peer-ctrl-count c) 1
+        _ <- v3-conn/destroy c
         ok)
   -- B3: Duplicate peer QPACK Encoder/Decoder stream -> H3_STREAM_CREATION_ERROR
   ok-dup-qpack <- (
-    case h3-conn-new h3-role-server of
+    case v3-conn/new role-server of
       None -> False
       Some c -> do
-        _e <- h3-uni-write-type-raw buf 0 16 h3-uni-qpack-encoder
-        r1 <- h3-conn-feed-uni c 6 buf 1 0
-        r2 <- h3-conn-feed-uni c 10 buf 1 0
-        let ok = eq-u32 r1.h3fr-status h3-feed-ok && eq-u32 r2.h3fr-status h3-feed-error && eq-u64 r2.h3fr-error h3-err-stream-creation-error
-        _ <- h3-conn-destroy c
+        _e <- uni-write-type-raw buf 0 16 uni-qpack-encoder
+        r1 <- feed-uni c 6 buf 1 0
+        r2 <- feed-uni c 10 buf 1 0
+        let ok = eq-u32 r1.h3fr-status feed-ok && eq-u32 r2.h3fr-status feed-error && eq-u64 r2.h3fr-error err-stream-creation-error
+        _ <- v3-conn/destroy c
         ok)
   -- B4: Second SETTINGS on Control stream -> H3_FRAME_UNEXPECTED
   ok-dup-set <- (
-    case h3-conn-new h3-role-server of
+    case v3-conn/new role-server of
       None -> False
       Some c -> do
-        w <- h3-conn-write-initial-control-stream c buf 0 128
-        _r1 <- h3-conn-feed-uni c 2 buf w 0
-        sw <- h3-settings-encode-raw buf 0 128 (h3-settings-default ())
-        r2 <- h3-conn-feed-uni c 2 buf sw 0
-        let ok = eq-u32 r2.h3fr-status h3-feed-error && eq-u64 r2.h3fr-error h3-err-frame-unexpected
-        _ <- h3-conn-destroy c
+        w <- write-initial-control-stream c buf 0 128
+        _r1 <- feed-uni c 2 buf w 0
+        sw <- settings-encode-raw buf 0 128 (settings-default ())
+        r2 <- feed-uni c 2 buf sw 0
+        let ok = eq-u32 r2.h3fr-status feed-error && eq-u64 r2.h3fr-error err-frame-unexpected
+        _ <- v3-conn/destroy c
         ok)
   -- B5: Closing critical Control stream -> H3_CLOSED_CRITICAL_STREAM
   ok-close-crit <- (
-    case h3-conn-new h3-role-server of
+    case v3-conn/new role-server of
       None -> False
       Some c -> do
-        w <- h3-conn-write-initial-control-stream c buf 0 128
-        _r1 <- h3-conn-feed-uni c 2 buf w 0
-        r2 <- h3-conn-feed-uni c 2 buf 0 1
-        let ok = eq-u32 r2.h3fr-status h3-feed-error && eq-u64 r2.h3fr-error h3-err-closed-critical-stream
-        _ <- h3-conn-destroy c
+        w <- write-initial-control-stream c buf 0 128
+        _r1 <- feed-uni c 2 buf w 0
+        r2 <- feed-uni c 2 buf 0 1
+        let ok = eq-u32 r2.h3fr-status feed-error && eq-u64 r2.h3fr-error err-closed-critical-stream
+        _ <- v3-conn/destroy c
         ok)
   -- B6: DATA on Control stream & SETTINGS on Request stream -> H3_FRAME_UNEXPECTED
   ok-frame-place <- (
-    case h3-conn-new h3-role-server of
+    case v3-conn/new role-server of
       None -> False
       Some c1 -> do
-        w <- h3-conn-write-initial-control-stream c1 buf 0 128
-        _r1 <- h3-conn-feed-uni c1 2 buf w 0
-        dw <- h3-frame-encode-raw buf 0 64 h3-frame-data tmp 0
-        r-bad-ctrl <- h3-conn-feed-uni c1 2 buf dw 0
-        _ <- h3-conn-destroy c1
-        case h3-conn-new h3-role-server of
+        w <- write-initial-control-stream c1 buf 0 128
+        _r1 <- feed-uni c1 2 buf w 0
+        dw <- frame-encode-raw buf 0 64 frame-data tmp 0
+        r-bad-ctrl <- feed-uni c1 2 buf dw 0
+        _ <- v3-conn/destroy c1
+        case v3-conn/new role-server of
           None -> False
           Some c2 -> do
-            sw <- h3-settings-encode-raw buf 0 128 (h3-settings-default ())
-            r-bad-req <- h3-conn-feed-request c2 0 buf sw 0
-            let ok = eq-u32 r-bad-ctrl.h3fr-status h3-feed-error && eq-u64 r-bad-ctrl.h3fr-error h3-err-frame-unexpected && eq-u32 r-bad-req.h3fr-status h3-feed-error && eq-u64 r-bad-req.h3fr-error h3-err-frame-unexpected
-            _ <- h3-conn-destroy c2
+            sw <- settings-encode-raw buf 0 128 (settings-default ())
+            r-bad-req <- feed-request c2 0 buf sw 0
+            let ok = eq-u32 r-bad-ctrl.h3fr-status feed-error && eq-u64 r-bad-ctrl.h3fr-error err-frame-unexpected && eq-u32 r-bad-req.h3fr-status feed-error && eq-u64 r-bad-req.h3fr-error err-frame-unexpected
+            _ <- v3-conn/destroy c2
             ok)
   -- B7: GREASE unknown uni stream & GREASE frame after SETTINGS skipped cleanly
   ok-grease-skip <- (
-    case h3-conn-new h3-role-server of
+    case v3-conn/new role-server of
       None -> False
       Some c -> do
-        w0 <- h3-conn-write-initial-control-stream c buf 0 128
+        w0 <- write-initial-control-stream c buf 0 128
         _ <- copy-str-to-dma "grease-payload" tmp
-        w1 <- h3-frame-encode-raw buf w0 256 0x40 tmp 14
-        r1 <- h3-conn-feed-uni c 2 buf (wrapping-add-u32 w0 w1) 0
+        w1 <- frame-encode-raw buf w0 256 0x40 tmp 14
+        r1 <- feed-uni c 2 buf (wrapping-add-u32 w0 w1) 0
         -- Also unknown GREASE uni stream (type 0x21) with FIN is allowed!
-        u0 <- h3-uni-write-type-raw buf 0 64 0x21
-        r2 <- h3-conn-feed-uni c 14 buf u0 1
-        ok <- eq-u32 r1.h3fr-status h3-feed-settings-ready && eq-u32 r2.h3fr-status h3-feed-ok && eq-u8 (h3-conn-state c) h3-state-open
-        _ <- h3-conn-destroy c
+        u0 <- uni-write-type-raw buf 0 64 0x21
+        r2 <- feed-uni c 14 buf u0 1
+        ok <- eq-u32 r1.h3fr-status feed-settings-ready && eq-u32 r2.h3fr-status feed-ok && eq-u8 (v3-conn/state c) state-open
+        _ <- v3-conn/destroy c
         ok)
   -- B8: Bounded dynamic QPACK interop (encoder stream Insert + request referencing dynamic index 0)
   ok-dyn-qpack <- (
-    case h3-conn-new-with-qpack h3-role-server 4096 of
+    case new-with-qpack role-server 4096 of
       None -> False
       Some c -> do
         -- Open peer QPACK encoder stream (sid=6) and send SetCapacity(4096) + InsertLiteral("x-cinch", "h3")
-        u0 <- h3-uni-write-type-raw buf 0 64 h3-uni-qpack-encoder
-        e1 <- qpack-enc-set-capacity buf u0 256 4096
+        u0 <- uni-write-type-raw buf 0 64 uni-qpack-encoder
+        e1 <- enc-set-capacity buf u0 256 4096
         nlen <- copy-str-to-dma "x-cinch" tmp
         let vaddr = wrapping-add-i64 tmp 64
         vlen <- copy-str-to-dma "h3" vaddr
-        e2 <- qpack-enc-insert-literal buf e1.qe-written 256 qpack-huff-never tmp nlen qpack-huff-never vaddr vlen
-        r-enc <- h3-conn-feed-uni c 6 buf e2.qe-written 0
+        e2 <- enc-insert-literal buf e1.qe-written 256 huff-never tmp nlen huff-never vaddr vlen
+        r-enc <- feed-uni c 6 buf e2.qe-written 0
         -- Encode a HEADERS section with RIC=1, Base=1 referencing dynamic relative index 0 (`10_000000` = 0x80)
-        pfx <- qpack-encode-prefix tmp 0 64 4096 1 1
-        fld <- qpack-encode-indexed-dynamic tmp pfx.qe-written 64 0
-        hfw <- h3-frame-encode-raw buf 0 128 h3-frame-headers tmp fld.qe-written
-        r-req <- h3-conn-feed-request c 0 buf hfw 1
-        hp <- qpack-pair-load (h3-conn-decoded-hdrs-addr c) 0
-        let txt = h3-conn-decoded-text-addr c
+        pfx <- encode-prefix tmp 0 64 4096 1 1
+        fld <- encode-indexed-dynamic tmp pfx.qe-written 64 0
+        hfw <- frame-encode-raw buf 0 128 frame-headers tmp fld.qe-written
+        r-req <- feed-request c 0 buf hfw 1
+        hp <- pair-load (decoded-hdrs-addr c) 0
+        let txt = decoded-text-addr c
         ok <- (
-          eq-u32 r-enc.h3fr-status h3-feed-ok
-            && eq-u64 (qpack-table-insert-count (h3-conn-qpack-table c)) 1
-            && eq-u32 r-req.h3fr-status h3-feed-headers-ready
-            && eq-u32 (h3-conn-decoded-hdr-count c) 1
-            && dma-eq-str (wrapping-add-i64 txt (u32-to-i64 hp.hp-name-off)) hp.hp-name-len "x-cinch"
-            && dma-eq-str (wrapping-add-i64 txt (u32-to-i64 hp.hp-val-off)) hp.hp-val-len "h3")
-        _ <- h3-conn-destroy c
+          eq-u32 r-enc.h3fr-status feed-ok
+            && eq-u64 (table-insert-count (qpack-table c)) 1
+            && eq-u32 r-req.h3fr-status feed-headers-ready
+            && eq-u32 (decoded-hdr-count c) 1
+            && dma-eq-str (wrapping-add-i64 txt (u32-to-i64 hp.name-off)) hp.name-len "x-cinch"
+            && dma-eq-str (wrapping-add-i64 txt (u32-to-i64 hp.val-off)) hp.val-len "h3")
+        _ <- v3-conn/destroy c
         ok)
   if not ok-miss then 20
     else if not ok-dup-ctrl then 21
@@ -272,41 +290,41 @@ test-e2e-h3-over-quic dma = do
   let str-buf = wrapping-add-i64 dma 4096
   let body-buf = wrapping-add-i64 dma 8192
   let dg-rx = wrapping-add-i64 dma 12288
-  let cli-scid = quic-cid-encode-core (core-id 0) 101 0 8
-  let srv-scid = quic-cid-encode-core (core-id 1) 202 0 8
-  let odcid = quic-cid-encode-core (core-id 0) 303 0 8
+  let cli-scid = cid-encode-core (core-id 0) 101 0 8
+  let srv-scid = cid-encode-core (core-id 1) 202 0 8
+  let odcid = cid-encode-core (core-id 0) 303 0 8
   let cli-addr = (0x01001001: U64)
   let srv-addr = (0x02000443: U64)
-  cli-q <- quic-conn-new-client cli-scid odcid srv-addr 1200 10000 111
-  srv-q <- quic-conn-new-server srv-scid cli-scid odcid cli-addr 1200 10000 222
-  case h3-conn-new h3-role-client of
+  cli-q <- new-client cli-scid odcid srv-addr 1200 10000 111
+  srv-q <- new-server srv-scid cli-scid odcid cli-addr 1200 10000 222
+  case v3-conn/new role-client of
     None -> do
-      _0 <- quic-conn-destroy cli-q
-      _1 <- quic-conn-destroy srv-q
+      _0 <- quic-conn/destroy cli-q
+      _1 <- quic-conn/destroy srv-q
       30
     Some cli-h3 ->
-      case h3-conn-new h3-role-server of
+      case v3-conn/new role-server of
         None -> do
-          _0 <- h3-conn-destroy cli-h3
-          _1 <- quic-conn-destroy cli-q
-          _2 <- quic-conn-destroy srv-q
+          _0 <- v3-conn/destroy cli-h3
+          _1 <- quic-conn/destroy cli-q
+          _2 <- quic-conn/destroy srv-q
           31
         Some srv-h3 -> do
           rc <- run-e2e cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf str-buf body-buf dg-rx
-          _0 <- h3-conn-destroy cli-h3
-          _1 <- h3-conn-destroy srv-h3
-          _2 <- quic-conn-destroy cli-q
-          _3 <- quic-conn-destroy srv-q
+          _0 <- v3-conn/destroy cli-h3
+          _1 <- v3-conn/destroy srv-h3
+          _2 <- quic-conn/destroy cli-q
+          _3 <- quic-conn/destroy srv-q
           rc
 
-run-e2e: H3Conn -> QuicConn -> H3Conn -> QuicConn -> U64 -> U64 -> I64 -> I64 -> I64 -> I64 -> [IO, MVar] Int
+run-e2e: v3-conn/Conn -> quic-conn/Conn -> v3-conn/Conn -> quic-conn/Conn -> U64 -> U64 -> I64 -> I64 -> I64 -> I64 -> [IO, MVar] Int
 run-e2e cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf str-buf body-buf dg-rx = do
   -- 1. Drive QUIC handshake + H3 Control/QPACK uni stream & SETTINGS exchange
-  t1 <- h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf 20000 16
-  if not (quic-conn-is-established cli-q && quic-conn-is-established srv-q) then 32
-    else if not (h3-conn-peer-settings-seen cli-h3 && h3-conn-peer-settings-seen srv-h3) then 33
-    else if ne-u8 (h3-conn-peer-ctrl-count srv-h3) 1 || ne-u8 (h3-conn-peer-qenc-count srv-h3) 1 || ne-u8 (h3-conn-peer-qdec-count srv-h3) 1 then 34
-    else if ne-u8 (h3-conn-peer-settings srv-h3).h3s-h3-datagram 1 || ne-u8 (h3-conn-peer-settings cli-h3).h3s-enable-connect-protocol 1 then 35
+  t1 <- drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf 20000 16
+  if not (is-established cli-q && is-established srv-q) then 32
+    else if not (peer-settings-seen cli-h3 && peer-settings-seen srv-h3) then 33
+    else if ne-u8 (peer-ctrl-count srv-h3) 1 || ne-u8 (peer-qenc-count srv-h3) 1 || ne-u8 (peer-qdec-count srv-h3) 1 then 34
+    else if ne-u8 (peer-settings srv-h3).h3s-h3-datagram 1 || ne-u8 (peer-settings cli-h3).h3s-enable-connect-protocol 1 then 35
     else do
       -- 2. Send 3 concurrent HTTP/3 requests (streams 0, 4, 8) + RFC 9218 PRIORITY_UPDATE frames!
       let auth-addr = str-buf
@@ -319,63 +337,63 @@ run-e2e cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf str-buf body-buf dg-
       p8-len <- copy-str-to-dma "/c" p8-addr
       let req-body = wrapping-add-i64 str-buf 256
       req-blen <- copy-str-to-dma "hello-h3-body" req-body
-      sid0 <- h3-conn-send-request-quic cli-h3 cli-q method-code-get p0-addr p0-len auth-addr auth-len 0 0
-      sid4 <- h3-conn-send-request-quic cli-h3 cli-q method-code-post p4-addr p4-len auth-addr auth-len req-body req-blen
-      sid8 <- h3-conn-send-request-quic cli-h3 cli-q method-code-get p8-addr p8-len auth-addr auth-len 0 0
+      sid0 <- send-request-quic cli-h3 cli-q method-code-get p0-addr p0-len auth-addr auth-len 0 0
+      sid4 <- send-request-quic cli-h3 cli-q method-code-post p4-addr p4-len auth-addr auth-len req-body req-blen
+      sid8 <- send-request-quic cli-h3 cli-q method-code-get p8-addr p8-len auth-addr auth-len 0 0
       if ne-u64 sid0 0 || ne-u64 sid4 4 || ne-u64 sid8 8 then 36
         else do
-          t2 <- h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t1 12
-          if ne-u32 (h3-conn-active-req-count srv-h3) 3 then 37
-            else if ne-u32 (h3-conn-req-data-total srv-h3 4) req-blen then 38
-            else if not (h3-conn-req-fin-rcvd srv-h3 0 && h3-conn-req-fin-rcvd srv-h3 4 && h3-conn-req-fin-rcvd srv-h3 8) then 39
+          t2 <- drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t1 12
+          if ne-u32 (active-req-count srv-h3) 3 then 37
+            else if ne-u32 (req-data-total srv-h3 4) req-blen then 38
+            else if not (req-fin-rcvd srv-h3 0 && req-fin-rcvd srv-h3 4 && req-fin-rcvd srv-h3 8) then 39
             else do
               -- Send RFC 9218 PRIORITY_UPDATE frames over Control stream:
               -- sid=0 -> u=5, sid=4 -> u=1, i, sid=8 -> u=1, i
               u5-len <- copy-str-to-dma "u=5" (wrapping-add-i64 str-buf 512)
               u1i-len <- copy-str-to-dma "u=1, i" (wrapping-add-i64 str-buf 544)
-              _pu0 <- h3-conn-send-priority-update-quic cli-h3 cli-q 0 (wrapping-add-i64 str-buf 512) u5-len
-              _pu4 <- h3-conn-send-priority-update-quic cli-h3 cli-q 4 (wrapping-add-i64 str-buf 544) u1i-len
-              _pu8 <- h3-conn-send-priority-update-quic cli-h3 cli-q 8 (wrapping-add-i64 str-buf 544) u1i-len
-              t3 <- h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t2 8
-              if ne-u8 (h3-conn-req-priority srv-h3 0).prio-urgency 5 || ne-u8 (h3-conn-req-priority srv-h3 4).prio-urgency 1 || ne-u8 (h3-conn-req-priority srv-h3 8).prio-incremental 1 then 40
+              _pu0 <- send-priority-update-quic cli-h3 cli-q 0 (wrapping-add-i64 str-buf 512) u5-len
+              _pu4 <- send-priority-update-quic cli-h3 cli-q 4 (wrapping-add-i64 str-buf 544) u1i-len
+              _pu8 <- send-priority-update-quic cli-h3 cli-q 8 (wrapping-add-i64 str-buf 544) u1i-len
+              t3 <- drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t2 8
+              if ne-u8 (req-priority srv-h3 0).urgency 5 || ne-u8 (req-priority srv-h3 4).urgency 1 || ne-u8 (req-priority srv-h3 8).incremental 1 then 40
                 else do
                   -- 3. Server queues 8-byte bodies on streams 0, 4, 8 and flushes via PriorityScheduler (4B quantum -> 4, 8, 4, 8, 0, 0!)
                   _rb <- copy-str-to-dma "resp-h3!" body-buf
-                  _q0 <- h3-conn-queue-response srv-h3 0 200 body-buf 8
-                  _q4 <- h3-conn-queue-response srv-h3 4 200 body-buf 8
-                  _q8 <- h3-conn-queue-response srv-h3 8 200 body-buf 8
-                  s1 <- h3-conn-flush-priority-quic srv-h3 srv-q 4
-                  s2 <- h3-conn-flush-priority-quic srv-h3 srv-q 4
-                  s3 <- h3-conn-flush-priority-quic srv-h3 srv-q 4
-                  s4 <- h3-conn-flush-priority-quic srv-h3 srv-q 4
-                  s5 <- h3-conn-flush-priority-quic srv-h3 srv-q 4
-                  s6 <- h3-conn-flush-priority-quic srv-h3 srv-q 4
-                  s7 <- h3-conn-flush-priority-quic srv-h3 srv-q 4
-                  if ne-u64 s1 4 || ne-u64 s2 8 || ne-u64 s3 4 || ne-u64 s4 8 || ne-u64 s5 0 || ne-u64 s6 0 || ne-u64 s7 h3-sid-unset then 41
+                  _q0 <- queue-response srv-h3 0 200 body-buf 8
+                  _q4 <- queue-response srv-h3 4 200 body-buf 8
+                  _q8 <- queue-response srv-h3 8 200 body-buf 8
+                  s1 <- flush-priority-quic srv-h3 srv-q 4
+                  s2 <- flush-priority-quic srv-h3 srv-q 4
+                  s3 <- flush-priority-quic srv-h3 srv-q 4
+                  s4 <- flush-priority-quic srv-h3 srv-q 4
+                  s5 <- flush-priority-quic srv-h3 srv-q 4
+                  s6 <- flush-priority-quic srv-h3 srv-q 4
+                  s7 <- flush-priority-quic srv-h3 srv-q 4
+                  if ne-u64 s1 4 || ne-u64 s2 8 || ne-u64 s3 4 || ne-u64 s4 8 || ne-u64 s5 0 || ne-u64 s6 0 || ne-u64 s7 sid-unset then 41
                     else do
-                      t4 <- h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t3 12
-                      if ne-u16 (h3-conn-req-status cli-h3 0) 200 || ne-u16 (h3-conn-req-status cli-h3 4) 200 || ne-u16 (h3-conn-req-status cli-h3 8) 200 then 42
-                        else if ne-u32 (h3-conn-req-data-total cli-h3 0) 8 || ne-u32 (h3-conn-req-data-total cli-h3 4) 8 || ne-u32 (h3-conn-req-data-total cli-h3 8) 8 then 43
+                      t4 <- drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t3 12
+                      if ne-u16 (req-status cli-h3 0) 200 || ne-u16 (req-status cli-h3 4) 200 || ne-u16 (req-status cli-h3 8) 200 then 42
+                        else if ne-u32 (req-data-total cli-h3 0) 8 || ne-u32 (req-data-total cli-h3 4) 8 || ne-u32 (req-data-total cli-h3 8) 8 then 43
                         else do
                           -- 4. RFC 9297 H3 Datagrams bidirectionally over real QUIC DATAGRAM frames!
                           dg-msg-len <- copy-str-to-dma "h3-dgram-ping" body-buf
-                          _ds <- h3-conn-send-datagram cli-h3 cli-q 4 body-buf dg-msg-len
-                          t5 <- h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t4 6
-                          dr <- h3-conn-recv-datagram srv-h3 srv-q dg-rx 256
+                          _ds <- v3-conn/send-datagram cli-h3 cli-q 4 body-buf dg-msg-len
+                          t5 <- drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t4 6
+                          dr <- v3-conn/recv-datagram srv-h3 srv-q dg-rx 256
                           if eq-u8 dr.h3dg-ok 0 || ne-u64 dr.h3dg-stream-id 4 || ne-u64 dr.h3dg-quarter-id 1 || not (dma-eq-str dg-rx dr.h3dg-payload-len "h3-dgram-ping") then 44
                             else do
                               dg-rep-len <- copy-str-to-dma "h3-dgram-pong" body-buf
-                              _ds2 <- h3-conn-send-datagram srv-h3 srv-q 8 body-buf dg-rep-len
-                              _t6 <- h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t5 6
-                              dr2 <- h3-conn-recv-datagram cli-h3 cli-q dg-rx 256
+                              _ds2 <- v3-conn/send-datagram srv-h3 srv-q 8 body-buf dg-rep-len
+                              _t6 <- drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf t5 6
+                              dr2 <- v3-conn/recv-datagram cli-h3 cli-q dg-rx 256
                               if eq-u8 dr2.h3dg-ok 0 || ne-u64 dr2.h3dg-stream-id 8 || ne-u64 dr2.h3dg-quarter-id 2 || not (dma-eq-str dg-rx dr2.h3dg-payload-len "h3-dgram-pong") then 45
                                 else do
                                   -- 5. GOAWAY graceful drain! Server sends GOAWAY(12) -> client sees GOAWAY, server rejects sid=12
-                                  _ga <- h3-conn-send-goaway-quic srv-h3 srv-q 12
-                                  _t7 <- h3-conn-drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf _t6 6
-                                  rej <- h3-conn-feed-request srv-h3 12 body-buf 0 0
-                                  if not (h3-conn-goaway-recv cli-h3) || ne-u64 (h3-conn-peer-goaway-id cli-h3) 12 || ne-u8 (h3-conn-state cli-h3) h3-state-goaway then 46
-                                    else if ne-u32 rej.h3fr-status h3-feed-error || ne-u64 rej.h3fr-error h3-err-request-rejected then 47
+                                  _ga <- send-goaway-quic srv-h3 srv-q 12
+                                  _t7 <- drive-quic cli-h3 cli-q srv-h3 srv-q cli-addr srv-addr pkt-buf _t6 6
+                                  rej <- feed-request srv-h3 12 body-buf 0 0
+                                  if not (goaway-recv cli-h3) || ne-u64 (peer-goaway-id cli-h3) 12 || ne-u8 (v3-conn/state cli-h3) state-goaway then 46
+                                    else if ne-u32 rej.h3fr-status feed-error || ne-u64 rej.h3fr-error err-request-rejected then 47
                                     else 0
 
 main: [IO, MVar] Int

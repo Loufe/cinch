@@ -1,4 +1,7 @@
 
+import data/hash-map as hash-map
+import data/list as list
+import data/bool as bool
 import cinch/nominal (GlobalSymbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -23,16 +26,17 @@ import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements, shar
 import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string, int-to-string)
-import data/string (string-to-bytes, string-concat-all)
+import data/string (to-bytes, concat-all)
+import text/scan (string-split-on)
 import data/list (map, take, drop, all, elem, any, nth)
-import data/option (from-option)
-import data/bytes (bytes-len, bytes-get)
+import data/option (from)
+import data/bytes (len, get)
 import text/lex/token (Span)
-import data/array
+import data/array as array
 import cinch/ownership (pattern-binds-id, term-uses-id, terms-use-id, type-is-non-nullary-unique-in)
 import cinch/document
 import cinch/target (isa-capability-bit)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap)
 import cinch/runtime-ir/plan (BindingIndex, CallableBindings, ForeignBindings, NoInline, ProgramInfo, RuntimeContext, Writer, active-niche-layout, arg-word-classes, argument-words, arguments, arity, base, call, cat, class-bindings, constructor, data-declaration, decision-word-type, dictionary-name, display-global-name, empty-queue, entry, ev-in-ev-function, ev-label-key, ev-string-hash, foreign-type-equal, fresh, head, imm-word-bound, insn-parts, insn2, insn3, insn4, insn5, insn6, join, line, line-label, local, named, program-arch, program-returns-unique, program-wasm32, record-imm-bound, refuse, row-guarded, runtime-source-call, runtime-source-set-trace, runtime-source-word-call, scheme-supported, source-scheme-classes, symbol, type-arg-list, uniform-owner, val-class-align, val-class-size, value-llvm, value-llvms, wide-type, word-class, word-type, worker-definition, writer-program, ev-runtime-label-hash)
 import cinch/runtime-ir/llvm (all-i64-llvms, apply-ret-needs-sret, builtin-classes, class-vector, constant-word, constructor-context, count-line-class-obj, count-op, data-descriptor, description-escaped, description-field, descriptor-symbol, same-block-shape, external-shape, gep-i64-slot, is-single-ctor-data, load-word, machine-integer-builtin, nat-arithmetic-builtin, nat-runtime-extern, niche-pow2, niche-word-literal, program-callable-bindings, regular-constructor, request-data, runtime-source-count, same-classes, shape-description, store-fields, string-bytes, term-uses, typed-words, val-code, with-descriptor, word-codes)
 
@@ -60,10 +64,10 @@ writer-type-is-non-nullary-unique w ty =
 writer-type-is-deep-unique: Writer -> UType -> Bool
 writer-type-is-deep-unique w ty =
   case deep-type-head-name ty of
-    Some name -> (case hash-map-lookup ("#deep:" <> name) (program-returns-unique (writer-program w)) of Some True -> True; _ -> False)
+    Some name -> (case hash-map/lookup ("#deep:" <> name) (program-returns-unique (writer-program w)) of Some True -> True; _ -> False)
     None -> False
 
-writer-capture-list-deep-unique: Writer -> List UType -> Bool -> Bool
+writer-capture-list-deep-unique: Writer -> list/List UType -> Bool -> Bool
 writer-capture-list-deep-unique w tys has-counted = case tys of
   [] -> has-counted
   t : rest -> case word-class (w.context) t of
@@ -76,15 +80,29 @@ program-imported-borrows: ProgramInfo -> ImportedBorrows
 program-imported-borrows info = case info.object of
   Some provider -> ImportedBorrows (object-lent-fns provider) (object-lent-methods provider) (object-non-escape-fns provider)
   None -> empty-imported-borrows
-in-loop-locals: List Local -> Bool
+in-loop-locals: list/List Local -> Bool
 in-loop-locals locals = any (\local -> case local of LoopMarker -> True; other -> False) locals
-foreign-symbol-plans: String -> ProgramInfo -> List ForeignPlan
+foreign-symbol-plans: String -> ProgramInfo -> list/List ForeignPlan
 foreign-symbol-plans symbol info = case info of
-  ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints definitions borrows origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request -> case hash-map-lookup symbol symbols of
+  ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints definitions borrows origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request -> case hash-map/lookup symbol symbols of
     Some plans -> plans
     None -> []
+hint-strip-suffix: String -> String -> String
+hint-strip-suffix marker sym = case string-split-on marker sym of
+  first : _ -> first
+  [] -> sym
+hint-base-symbol: String -> String
+hint-base-symbol sym = hint-strip-suffix "$dict" (hint-strip-suffix "$pe" sym)
 lookup-hints: String -> HashMap String FunctionHints -> FunctionHints
-lookup-hints name hints = case hash-map-lookup name hints of Some attributes -> attributes; None -> FunctionHints "" False None False
+lookup-hints name hints = case hash-map/lookup name hints of
+  Some attributes -> attributes
+  None ->
+    let base = hint-base-symbol name in
+    if base /= name then
+      (case hash-map/lookup base hints of
+        Some attributes -> attributes
+        None -> FunctionHints "" False None False)
+    else FunctionHints "" False None False
 nat-hex-digit: Nat -> String
 nat-hex-digit d = case d of
   0 -> "0"; 1 -> "1"; 2 -> "2"; 3 -> "3"; 4 -> "4"; 5 -> "5"; 6 -> "6"; 7 -> "7"
@@ -116,9 +134,9 @@ external-prim-isa-mask arch sym =
     else if sym == "prim/wide.cpu-has-sme" then isa-capability-bit arch "ArmSme"
     else if sym == "prim/wide.cpu-has-sme2" then isa-capability-bit arch "ArmSme2"
     else if sym == "prim/wide.cpu-has-sme-fa64" then isa-capability-bit arch "ArmSmeFa64"
-    else if sym == "prim/atomic.atomic-cas-acqrel-i64" || sym == "prim/atomic.atomic-cas-seqcst-i64"
-        || sym == "prim/atomic.atomic-fetch-add-acqrel-i64" || sym == "prim/atomic.atomic-fetch-add-relaxed-i64"
-        || sym == "prim/atomic.atomic-swap-acqrel-i64" then isa-capability-bit arch "ArmLse"
+    else if sym == "prim/atomic.cas-acqrel-i64" || sym == "prim/atomic.cas-seqcst-i64"
+        || sym == "prim/atomic.fetch-add-acqrel-i64" || sym == "prim/atomic.fetch-add-relaxed-i64"
+        || sym == "prim/atomic.swap-acqrel-i64" then isa-capability-bit arch "ArmLse"
     else 0
   else if arch == "x86_64" || arch == "amd64" then
     if sym == "prim/wide.aes-enc-round" || sym == "prim/wide.aes-enc-last"
@@ -144,23 +162,23 @@ wide-refusal = "a wide scalar (I128 or U128) cannot occupy a word position; its 
 native-class-letters: Nat -> String
 native-class-letters code = if code == 0 then "R" else if code == 1 then "O" else if code == 2 then "T" else if code == 3 then "W" else cat ["V", nat-to-string (val-class-size code), "a", nat-to-string (val-class-align code), "_"]
 
-native-classes: List Nat -> String
-native-classes classes = string-concat-all (map native-class-letters classes)
+native-classes: list/List Nat -> String
+native-classes classes = concat-all (map native-class-letters classes)
 is-odd-const: String -> Bool
 is-odd-const value =
-  if not (constant-word value) then False
+  if bool/not (constant-word value) then False
   else
-    let bs = string-to-bytes value
-        n = bytes-len bs
+    let bs = to-bytes value
+        n = len bs
     in if n == 0 then False
     else
-      let last = bytes-get bs (n - 1) in
+      let last = get bs (n - 1) in
       last == 49 || last == 51 || last == 53 || last == 55 || last == 57
 count-line-class: Option Nat -> Bool -> Bool -> String -> Writer -> Writer
 count-line-class class duplicate local value writer = count-line-class-obj class False duplicate local value writer
 count-line: Bool -> String -> Writer -> Writer
 count-line duplicate value w = count-line-class None duplicate False value w
-drop-locals: List Local -> Writer -> Writer
+drop-locals: list/List Local -> Writer -> Writer
 drop-locals locals w = case locals of
   [] -> w
   (Local id ty value) : rest -> count-op False ty value (drop-locals rest w)
@@ -183,23 +201,23 @@ drop-locals locals w = case locals of
   CauseScope : rest -> drop-locals rest w
   (UsingCleanup _ _ _ _ _) : rest -> drop-locals rest w
   (KnownWorker id name caps param-tys ret-ty) : rest -> drop-locals rest w
-local-isa-scope: List Local -> Option (Nat, Bool)
+local-isa-scope: list/List Local -> Option (Nat, Bool)
 local-isa-scope locals = case locals of
   [] -> None
   (IsaScope mask is-hw) : rest -> Some (mask, is-hw)
   other : rest -> local-isa-scope rest
-term-types: List CoreTerm -> List UType
+term-types: list/List CoreTerm -> list/List UType
 term-types terms = map core-type terms
-request-layout: Span -> List CoreTerm -> Writer -> (Writer, BlockShape)
+request-layout: Span -> list/List CoreTerm -> Writer -> (Writer, BlockShape)
 request-layout sp fields w = case class-vector (w.context) (term-types fields) of
   None -> (refuse w sp "tuple fields need checked runtime representations", InlineShape 0)
   Some classes -> request-tuple-shape sp classes w
-request-tuple-shape: Span -> List Nat -> Writer -> (Writer, BlockShape)
+request-tuple-shape: Span -> list/List Nat -> Writer -> (Writer, BlockShape)
 request-tuple-shape sp classes w = let words = word-codes classes in
-  if not (val-code classes) && list-length words > 16 then (refuse w sp "tuple layout needs an extended runtime descriptor", InlineShape 0)
+  if bool/not (val-code classes) && length-nat words > 16 then (refuse w sp "tuple layout needs an extended runtime descriptor", InlineShape 0)
   else (w, shape-description 1 0 words)
 -- `b.Dec` is Yes (tag 0) or No (tag 1), with no fields.
-borrowed-local-word: List Local -> CoreTerm -> Option String
+borrowed-local-word: list/List Local -> CoreTerm -> Option String
 borrowed-local-word locals term = case term of
   CForget sp ty inner -> borrowed-local-word locals inner
   CCast sp ty inner -> borrowed-local-word locals inner
@@ -220,9 +238,9 @@ term-has-val-auto-mut: Nat -> CoreTerm -> Bool
 term-has-val-auto-mut needle term = case term of
   CPrimitive _ _ op (CArgument _ (CLocal _ _ lid _ []) (CArgumentsEnd _)) | (op == "auto-borrow-mut" || op == "auto-borrow-mut-esc") -> lid == needle
   CLet _ _ lid _ _ rhs body -> term-has-val-auto-mut needle rhs || (lid /= needle && term-has-val-auto-mut needle body)
-  CLambda _ _ pat body -> not (pattern-binds-id needle pat) && term-has-val-auto-mut needle body
+  CLambda _ _ pat body -> bool/not (pattern-binds-id needle pat) && term-has-val-auto-mut needle body
   CAlternative _ pat body rest ->
-    (not (pattern-binds-id needle pat) && term-has-val-auto-mut needle body) || term-has-val-auto-mut needle rest
+    (bool/not (pattern-binds-id needle pat) && term-has-val-auto-mut needle body) || term-has-val-auto-mut needle rest
   other -> any (term-has-val-auto-mut needle) (runtime-term-children other)
 unwrap-let-var: CoreTerm -> Option Nat
 unwrap-let-var term = case term of
@@ -231,22 +249,22 @@ unwrap-let-var term = case term of
   CCast sp ty inner -> unwrap-let-var inner
   other -> None
 
-single-direct-move-slot: Nat -> List CoreTerm -> Nat -> Option Nat
+single-direct-move-slot: Nat -> list/List CoreTerm -> Nat -> Option Nat
 single-direct-move-slot needle args idx = case args of
   [] -> None
   a : rest -> case unwrap-let-var a of
     Some lid | lid == needle -> if terms-use-id needle rest then None else Some idx
     other -> if term-uses-id needle a then None else single-direct-move-slot needle rest (idx + 1)
 
-bool-at-slot: Nat -> List Bool -> Bool
-bool-at-slot idx mask = from-option False (nth idx mask)
+bool-at-slot: Nat -> list/List Bool -> Bool
+bool-at-slot idx mask = from False (nth idx mask)
 
 -- | Last-use move of an owned `let`-bound local directly into an owned
 -- argument slot of a direct function call (0 dup, 0 drop, preserving
 -- rc == 1 uniqueness across the call boundary).
 ev-label-hash: UType -> String
 ev-label-hash label = ev-runtime-label-hash label
-drop-ev-roots: List (UType, String) -> Writer -> Writer
+drop-ev-roots: list/List (UType, String) -> Writer -> Writer
 drop-ev-roots pairs w = case pairs of
   [] -> w
   (ty, value) : rest -> count-op False ty value (drop-ev-roots rest w)
@@ -260,7 +278,7 @@ emit-using-close: UType -> String -> UType -> String -> Writer -> Writer
 emit-using-close res-ty res-word close-ty close-word w =
   let dup = count-op True close-ty close-word (count-op True res-ty res-word w) in
   case apply-one dup close-word res-word of (done, result) -> done
-emit-bubble-walk: List Local -> Writer -> Writer
+emit-bubble-walk: list/List Local -> Writer -> Writer
 emit-bubble-walk locals w = case locals of
   [] -> line w "  ret i64 0"
   (Local id ty value) : rest -> emit-bubble-walk rest (count-op False ty value w)
@@ -293,9 +311,9 @@ emit-bubble-walk locals w = case locals of
     if ret-llvm == "void" then line (drop-ev-roots fn-roots w) "  ret void"
     else insn4 (drop-ev-roots fn-roots w) "  ret " ret-llvm " " (ev-zero-word ret-llvm)
   other : rest -> emit-bubble-walk rest w
-emit-yield-guard: List Local -> UType -> String -> Writer -> (Writer, String)
+emit-yield-guard: list/List Local -> UType -> String -> Writer -> (Writer, String)
 emit-yield-guard locals ty res w = emit-yield-guard-with (\next -> next) locals ty res w
-emit-yield-guard-with: (Writer -> Writer) -> List Local -> UType -> String -> Writer -> (Writer, String)
+emit-yield-guard-with: (Writer -> Writer) -> list/List Local -> UType -> String -> Writer -> (Writer, String)
 emit-yield-guard-with on-yield locals ty res w =
   let (w1, flag) = fresh w "%evy" in
   let (w2, cmp) = fresh w1 "%evyc" in
@@ -311,7 +329,7 @@ reader-unbox payload-ty cap-word w =
   case load-word (insn5 w1 "  " ptr " = inttoptr i64 " cap-word " to ptr") ptr "0" of
     (w2, val) -> (count-line False cap-word (count-op True payload-ty val w2), val)
 
-reader-run-action: List Local -> UType -> String -> String -> Writer -> (Writer, String)
+reader-run-action: list/List Local -> UType -> String -> String -> Writer -> (Writer, String)
 reader-run-action locals res-ty act-word cap-word w =
   case apply-one w act-word cap-word of
     (w1, thunk) -> case apply-one w1 thunk "0" of
@@ -326,7 +344,7 @@ arena-err-helper code = if code == 0 then "err-0" else if code == 2 then "err-2"
 arena-helper-symbol: String -> String
 arena-helper-symbol key = cat ["cinch.arena.", key]
 
-alloc-last-type: List UType -> Option UType
+alloc-last-type: list/List UType -> Option UType
 alloc-last-type ts = case ts of
   [] -> None
   [t] -> Some t
@@ -338,7 +356,7 @@ alloc-unbox-handle w alloc-w =
   case load-word (insn5 w1 "  " ptr " = inttoptr i64 " alloc-w " to ptr") ptr "0" of
     (w2, h-w) -> (count-line False alloc-w w2, h-w)
 
-erased-constructor-call: CoreTerm -> List CoreTerm -> Option (String, List UType, List CoreTerm)
+erased-constructor-call: CoreTerm -> list/List CoreTerm -> Option (String, list/List UType, list/List CoreTerm)
 erased-constructor-call term args = case term of
   CUse sp ty (GlobalSymbol name) role actuals -> if role == "constructor" then Some (name, actuals, args) else None
   CApply sp ty f x -> erased-constructor-call f (x : args)
@@ -370,7 +388,7 @@ apply-one w function value =
 -- passes it for a general application.
 apply-one-returning: Writer -> String -> String -> Nat -> (Writer, String)
 apply-one-returning w function value ret-class =
-  if not (apply-ret-needs-sret ret-class) then apply-one w function value else
+  if bool/not (apply-ret-needs-sret ret-class) then apply-one w function value else
   let wide = ret-class == 3
       sz = val-class-size ret-class
       al = val-class-align ret-class
@@ -389,14 +407,14 @@ apply-one-returning w function value ret-class =
     else let (w6, pair) = fresh called "%v" in (insn5 w6 "  " pair " = load { i64, i64 }, ptr " retbuf ", align 8", pair)
 -- A proof lambda is a delayed zero-argument closure. Its body starts only
 -- at the checked erased application, never when the closure is created.
-any-wide-term: RuntimeContext -> List CoreTerm -> Bool
+any-wide-term: RuntimeContext -> list/List CoreTerm -> Bool
 any-wide-term context terms = any (\first -> wide-type context (core-type first)) terms
-apply-word-batch: Writer -> String -> List String -> (Writer, String)
+apply-word-batch: Writer -> String -> list/List String -> (Writer, String)
 apply-word-batch w function values = case values of
   [] -> (w, function)
   [single] -> apply-one w function single
   other ->
-    let count = list-length values in
+    let count = length-nat values in
     let (opened, mark) = begin-argv w in
     let (w1, argv) = fresh opened "%argv" in
     let w2 = insn5 w1 "  " argv " = alloca [" (nat-to-string count) " x i64], align 8" in
@@ -404,12 +422,12 @@ apply-word-batch w function values = case values of
     let (w4, result) = fresh w3 "%v" in
     let called = insn-parts w4 ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string count, ", ptr ", argv, ")"] in
     (end-argv called mark, result)
-is-plain-local: Nat -> List Local -> Bool
+is-plain-local: Nat -> list/List Local -> Bool
 is-plain-local id locals = any (\local -> case local of
     Local key _ _ -> key == id
     Borrowed key _ _ -> key == id
     other -> False) locals
-apply-atomic-arg: List Local -> CoreTerm -> Bool
+apply-atomic-arg: list/List Local -> CoreTerm -> Bool
 apply-atomic-arg locals term = case term of
   CLocal _ _ id _ [] -> is-plain-local id locals
   CInt _ _ _ -> True
@@ -418,28 +436,28 @@ apply-atomic-arg locals term = case term of
   CString _ _ _ -> True
   CSymbol _ _ _ -> True
   other -> False
-split-atomic-args: List Local -> List CoreTerm -> (List CoreTerm, List CoreTerm)
+split-atomic-args: list/List Local -> list/List CoreTerm -> (list/List CoreTerm, list/List CoreTerm)
 split-atomic-args locals terms = case terms of
   [] -> ([], [])
   first : rest ->
     if apply-atomic-arg locals first then
       case split-atomic-args locals rest of (taken, after) -> (first : taken, after)
     else ([], terms)
-take-terms: Nat -> List CoreTerm -> List CoreTerm
+take-terms: Nat -> list/List CoreTerm -> list/List CoreTerm
 take-terms count terms = take count terms
-drop-terms: Nat -> List CoreTerm -> List CoreTerm
+drop-terms: Nat -> list/List CoreTerm -> list/List CoreTerm
 drop-terms count terms = drop count terms
-constructor-scheme-context: CoreConstructor -> List Nat -> Writer -> Option RuntimeContext
+constructor-scheme-context: CoreConstructor -> list/List Nat -> Writer -> Option RuntimeContext
 constructor-scheme-context c classes w = case class-bindings (scheme-params (c.constructor-scheme)) classes of
   None -> None
   Some bounds -> Some (RuntimeContext (writer-program w) bounds [] empty-queue NoInline)
-constructor-call-context: CoreData -> CoreConstructor -> List Nat -> Writer -> Option RuntimeContext
+constructor-call-context: CoreData -> CoreConstructor -> list/List Nat -> Writer -> Option RuntimeContext
 constructor-call-context d c classes w = if regular-constructor d c then constructor-context d classes w else constructor-scheme-context c classes w
 -- Array workers specialize on checked element classes; packed constructors
 -- carry their fixed format in their canonical operation identity.
-array-head-class: List Nat -> Nat
+array-head-class: list/List Nat -> Nat
 array-head-class classes = case classes of first : rest -> first; [] -> 0
-array-argument-classes: Nat -> List Nat -> List Nat
+array-argument-classes: Nat -> list/List Nat -> list/List Nat
 array-argument-classes operation classes = let element = array-head-class classes in
   if operation == 0 then [1] else if operation == 1 then [2, element]
   else if operation == 3 || operation == 16 then [1, 2]
@@ -501,16 +519,16 @@ array-argument-classes operation classes = let element = array-head-class classe
   else if operation == 114 then [1]
   else if operation == 115 then [element]
   else if operation == 106 then [1] else [1]
-resolve-param-term: List CorePattern -> List CoreTerm -> CoreTerm -> Option CoreTerm
+resolve-param-term: list/List CorePattern -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
 resolve-param-term patterns args term = case term of
   CLocal sp ty id name actuals -> lookup-param-term patterns args id
   CInt sp ty digits -> Some term
   other -> None
-lookup-param-term: List CorePattern -> List CoreTerm -> Nat -> Option CoreTerm
+lookup-param-term: list/List CorePattern -> list/List CoreTerm -> Nat -> Option CoreTerm
 lookup-param-term patterns args wanted = case (patterns, args) of
   ((CPVar sp ty id name) : rest, val : more) -> if id == wanted then Some val else lookup-param-term rest more wanted
   other -> None
-resolve-param-terms: List CorePattern -> List CoreTerm -> List CoreTerm -> Option (List CoreTerm)
+resolve-param-terms: list/List CorePattern -> list/List CoreTerm -> list/List CoreTerm -> Option (list/List CoreTerm)
 resolve-param-terms patterns args items = case items of
   [] -> Some []
   first : rest -> case resolve-param-term patterns args first of
@@ -518,7 +536,7 @@ resolve-param-terms patterns args items = case items of
     Some mapped -> case resolve-param-terms patterns args rest of
       None -> None
       Some tail -> Some (mapped : tail)
-resolve-array-op: Writer -> Nat -> CoreTerm -> Option (String, List CoreTerm)
+resolve-array-op: Writer -> Nat -> CoreTerm -> Option (String, list/List CoreTerm)
 resolve-array-op w depth term = case call-spine term [] of
   None -> None
   Some (name, actuals, args) ->
@@ -528,7 +546,7 @@ resolve-array-op w depth term = case call-spine term [] of
       None -> None
       Some d -> case inline-body-shape d of
         None -> None
-        Some (patterns, body) -> if list-length args /= list-length patterns then None else case resolve-array-op w (depth - 1) body of
+        Some (patterns, body) -> if length-nat args /= length-nat patterns then None else case resolve-array-op w (depth - 1) body of
           None -> None
           Some (inner-name, inner-args) -> case resolve-param-terms patterns args inner-args of
             None -> None
@@ -559,7 +577,7 @@ is-local-id: CoreTerm -> Nat -> Bool
 is-local-id term wanted = case term of
   CLocal sp ty id name actuals -> id == wanted
   other -> False
-mvar-argument-classes: Nat -> Nat -> List Nat
+mvar-argument-classes: Nat -> Nat -> list/List Nat
 mvar-argument-classes operation element =
   if operation == 20 || operation == 30 || operation == 31 || operation == 42 then [0]
   else if operation == 21 then [1, 0]
@@ -588,23 +606,23 @@ builtin-result-llvm name = case fast-bytes-intrinsic name of
   None -> "i64"
 builtin-result-class: String -> Nat
 builtin-result-class name = if builtin-result-llvm name == "i128" then 3 else 0
-builtin-saved-tys: List Nat -> List String -> List UType
+builtin-saved-tys: list/List Nat -> list/List String -> list/List UType
 builtin-saved-tys classes values = case (classes, values) of
   (c : cs, _ : vs) ->
     (if c == 3 then UCon "U128" KType else UCon "Unit" KType) : builtin-saved-tys cs vs
   other -> []
-builtin-arguments-by-class: List Nat -> List String -> List (String, String)
+builtin-arguments-by-class: list/List Nat -> list/List String -> list/List (String, String)
 builtin-arguments-by-class classes values = case (classes, values) of
   (c : cs, v : vs) -> (if c == 3 then "i128" else "i64", v) : (builtin-arguments-by-class cs vs)
   other -> []
-builtin-arguments: String -> List String -> List (String, String)
+builtin-arguments: String -> list/List String -> list/List (String, String)
 builtin-arguments name values = builtin-arguments-by-class (builtin-classes name) values
 bytes-borrowable-builtin: String -> Bool
 bytes-borrowable-builtin name = fast-bytes-builtin name || name == "cinch.runtime.bytesLen" || name == "cinch.runtime.bytesGet"
 #[diverges]
-false-flags: Nat -> List Bool
+false-flags: Nat -> list/List Bool
 false-flags n = if n == 0 then [] else False : (false-flags (n - 1))
-builtin-borrow-mask: String -> Nat -> Option (List Bool)
+builtin-borrow-mask: String -> Nat -> Option (list/List Bool)
 builtin-borrow-mask name count =
   if bytes-borrowable-builtin name && count >= 1 then Some (True : (false-flags (count - 1)))
   else if name == "cinch.runtime.bytesCopy" && count == 5 then Some [True, True, False, False, False]
@@ -613,7 +631,7 @@ builtin-borrow-mask name count =
   else case nat-runtime-extern name of
     Some ext | count == 2 -> Some [True, True]
     other -> None
-any-borrowed-local: List Local -> List CoreTerm -> List Bool -> Bool
+any-borrowed-local: list/List Local -> list/List CoreTerm -> list/List Bool -> Bool
 any-borrowed-local locals args mask = case (args, mask) of
   (arg : rest, True : more) -> (case borrowed-local-word locals arg of Some w -> True; None -> any-borrowed-local locals rest more)
   (arg : rest, False : more) -> any-borrowed-local locals rest more
@@ -636,22 +654,22 @@ foreign-c-result parameter =
     else "void"
   else let ty = foreign-llvm-type parameter in
     if ty == "i8" || ty == "i16" then cat [if parameter.signed then "signext " else "zeroext ", ty] else ty
-foreign-c-parameter-types: List ForeignParameter -> List String
+foreign-c-parameter-types: list/List ForeignParameter -> list/List String
 foreign-c-parameter-types params = foreign-c-parameter-types-for "x86_64" params
-foreign-c-parameter-types-for: String -> List ForeignParameter -> List String
+foreign-c-parameter-types-for: String -> list/List ForeignParameter -> list/List String
 foreign-c-parameter-types-for arch params = case params of
   [] -> []
   first : rest -> if first.class == "unit" then foreign-c-parameter-types-for arch rest else (foreign-c-type-for arch first) : (foreign-c-parameter-types-for arch rest)
 foreign-abi-compatible: ForeignPlan -> ForeignPlan -> Bool
 foreign-abi-compatible first second = foreign-c-result ((first.boundary).result) == foreign-c-result ((second.boundary).result)
   && join (foreign-c-parameter-types ((first.boundary).parameters)) == join (foreign-c-parameter-types ((second.boundary).parameters))
-foreign-abi-coherent: ForeignPlan -> List ForeignPlan -> Bool
+foreign-abi-coherent: ForeignPlan -> list/List ForeignPlan -> Bool
 foreign-abi-coherent plan plans = all (foreign-abi-compatible plan) plans
 foreign-pointer-head: UType -> Option String
 foreign-pointer-head ty = case base ty of
   UApp (UCon name kind) pointee | foreign-pointer ty -> Some name
   other -> None
-foreign-argument-types: List ForeignParameter -> List CoreTerm -> Bool
+foreign-argument-types: list/List ForeignParameter -> list/List CoreTerm -> Bool
 foreign-argument-types params args = case (params, args) of
   ([], []) -> True
   (first : rest, value : more) ->
@@ -665,7 +683,7 @@ foreign-argument-types params args = case (params, args) of
 -- `boundary` is a call of a C symbol, whose narrow arguments carry the
 -- platform's extension; an inline primitive's worker is this module's
 -- own, so its arguments do not.
-foreign-marshal: Bool -> Writer -> List ForeignParameter -> List String -> (Writer, List String)
+foreign-marshal: Bool -> Writer -> list/List ForeignParameter -> list/List String -> (Writer, list/List String)
 foreign-marshal boundary w params values = case (params, values) of
   ([], []) -> (w, [])
   (first : rest, value : more) -> if first.class == "unit" then foreign-marshal boundary w rest more else
@@ -695,13 +713,13 @@ isa-mask-covers: Nat -> Nat -> Bool
 isa-mask-covers avail req =
   if req == 0 then True
   else ((req % 2) == 0 || (avail % 2) == 1) && isa-mask-covers (avail / 2) (req / 2)
-pick-covered-variant: Nat -> List RuntimePrimVariant -> Option Nat
+pick-covered-variant: Nat -> list/List RuntimePrimVariant -> Option Nat
 pick-covered-variant avail variants = case variants of
   [] -> None
   (RuntimePrimVariant mask feats frag) : rest ->
     if mask /= 0 && isa-mask-covers avail mask then Some mask
     else pick-covered-variant avail rest
-resolve-foreign-target: List Local -> Bool -> ForeignPlan -> String
+resolve-foreign-target: list/List Local -> Bool -> ForeignPlan -> String
 resolve-foreign-target locals wasm32 plan =
   if wasm32 then (plan.boundary).symbol
   else case foreign-inline plan of
@@ -717,46 +735,46 @@ resolve-foreign-target locals wasm32 plan =
             Some (mask, False) -> cat [owner, ".llvm"]
             None -> cat [owner, ".rt"]))
     None -> (plan.boundary).symbol
-primitive-immediate-arguments: Option InlinePrimitive -> List CoreTerm -> Bool
+primitive-immediate-arguments: Option InlinePrimitive -> list/List CoreTerm -> Bool
 primitive-immediate-arguments plan args = case plan of
   None -> True
   Some (InlinePrimitive owner family indices llvm assembly variants req-isa) -> immediate-operands indices args
-immediate-operands: List Nat -> List CoreTerm -> Bool
+immediate-operands: list/List Nat -> list/List CoreTerm -> Bool
 immediate-operands indices args = all (\index -> immediate-operand index args) indices
-immediate-operand: Nat -> List CoreTerm -> Bool
+immediate-operand: Nat -> list/List CoreTerm -> Bool
 immediate-operand index args = case args of
   [] -> False
   first : rest -> if index == 0 then (case first of CInt sp ty text -> True; other -> False)
     else immediate-operand (index - 1) rest
 #[diverges]
-repeat-zeros: Nat -> List String
+repeat-zeros: Nat -> list/List String
 repeat-zeros n = if n == 0 then [] else "0" : (repeat-zeros (n - 1))
-pad-word-args: Nat -> List String -> List String
+pad-word-args: Nat -> list/List String -> list/List String
 pad-word-args width values =
-  let have = list-length values in
+  let have = length-nat values in
   if have < width then values <> repeat-zeros (width - have) else values
-take-bools: Nat -> List Bool -> List Bool
+take-bools: Nat -> list/List Bool -> list/List Bool
 take-bools n xs =
   if n == 0 then []
   else case xs of
     [] -> []
     b : rest -> b : (take-bools (n - 1) rest)
-drop-bools: Nat -> List Bool -> List Bool
+drop-bools: Nat -> list/List Bool -> list/List Bool
 drop-bools n xs =
   if n == 0 then xs
   else case xs of
     [] -> []
     b : rest -> drop-bools (n - 1) rest
-given-borrow-drops: List String -> List UType -> List Bool -> List Local
+given-borrow-drops: list/List String -> list/List UType -> list/List Bool -> list/List Local
 given-borrow-drops givens tys mask = case (givens, tys, mask) of
   (g : gs, t : ts, True : ms) -> (Discard t g) : (given-borrow-drops gs ts ms)
   (g : gs, t : ts, False : ms) -> given-borrow-drops gs ts ms
   other -> []
-apply-words: Writer -> String -> List String -> (Writer, String)
+apply-words: Writer -> String -> list/List String -> (Writer, String)
 apply-words w function values = apply-word-batch w function values
 drop-if: Bool -> UType -> String -> Writer -> Writer
 drop-if needs-drop ty value w = if needs-drop then count-op False ty value w else w
-call-cold: Writer -> String -> List String -> (Writer, String)
+call-cold: Writer -> String -> list/List String -> (Writer, String)
 call-cold w name args = let (next, result) = fresh w "%v" in
   (insn-parts (runtime-source-word-call result name args next) ["  ", result, " = call i64 ", name, "(", join (argument-words args), ") cold"], result)
 -- Direct inline fast paths for hot stdlib scalar/immediate wrappers whose
@@ -768,13 +786,13 @@ call-cold w name args = let (next, result) = fresh w "%v" in
 inline-known-unary-op: String -> Option String
 inline-known-unary-op sym = case sym of
   "data/bool.not" -> Some "BoolNot"
-  "data/bool.prim-not-bool" -> Some "BoolNot"
-  "data/char.char-code" -> Some "CharCode"
-  "data/nat.nat-to-int" -> Some "NatToInt"
-  "data/nat.nat-from-i64" -> Some "NatFromI64"
-  "data/nat.nat-to-i64" -> Some "NatToI64"
-  "data/int.int-to-i64" -> Some "IntToI64"
-  "data/string.string-byte-length" -> Some "StrByteLen"
+  "data/bool.prim-not" -> Some "BoolNot"
+  "data/char.code" -> Some "CharCode"
+  "data/nat.to-int" -> Some "NatToInt"
+  "data/nat.from-i64" -> Some "NatFromI64"
+  "data/nat.to-i64" -> Some "NatToI64"
+  "data/int.to-i64" -> Some "IntToI64"
+  "data/string.byte-length" -> Some "StrByteLen"
   other -> None
 inline-known-unary: Writer -> String -> UType -> String -> Bool -> (Writer, String)
 inline-known-unary w op ty operand drop-a = case op of
@@ -792,44 +810,44 @@ inline-known-unary w op ty operand drop-a = case op of
 inline-known-binary-op: String -> Option String
 inline-known-binary-op sym = case sym of
   "data/bool.and" -> Some "BoolAnd"
-  "data/bool.prim-and-bool" -> Some "BoolAnd"
+  "data/bool.prim-and" -> Some "BoolAnd"
   "data/bool.&&" -> Some "BoolAnd"
   "data/bool.or" -> Some "BoolOr"
-  "data/bool.prim-or-bool" -> Some "BoolOr"
+  "data/bool.prim-or" -> Some "BoolOr"
   "data/bool.||" -> Some "BoolOr"
   "data/bool.xor" -> Some "BoolNe"
   "data/bool.Eq_Bool.==" -> Some "BoolEq"
-  "data/bool.prim-eq-bool" -> Some "BoolEq"
+  "data/bool.prim-eq" -> Some "BoolEq"
   "data/bool.Eq_Bool./=" -> Some "BoolNe"
-  "data/bool.prim-ne-bool" -> Some "BoolNe"
-  "data/char.eq-char" -> Some "CharEq"
+  "data/bool.prim-ne" -> Some "BoolNe"
+  "data/char.eq" -> Some "CharEq"
   "data/char.Eq_Char.==" -> Some "CharEq"
-  "data/char.ne-char" -> Some "CharNe"
+  "data/char.ne" -> Some "CharNe"
   "data/char.Eq_Char./=" -> Some "CharNe"
-  "data/char.lt-char" -> Some "CharLt"
+  "data/char.lt" -> Some "CharLt"
   "data/char.Ord_Char.<" -> Some "CharLt"
-  "data/char.le-char" -> Some "CharLe"
+  "data/char.le" -> Some "CharLe"
   "data/char.Ord_Char.<=" -> Some "CharLe"
-  "data/char.gt-char" -> Some "CharGt"
+  "data/char.gt" -> Some "CharGt"
   "data/char.Ord_Char.>" -> Some "CharGt"
-  "data/char.ge-char" -> Some "CharGe"
+  "data/char.ge" -> Some "CharGe"
   "data/char.Ord_Char.>=" -> Some "CharGe"
   "data/nat.Sub_Nat.-" -> Some "NatSub"
-  "data/nat.nat-sub" -> Some "NatSub"
+  "data/nat.sub" -> Some "NatSub"
   "data/nat.Mul_Nat.*" -> Some "NatMul"
   "data/nat.Semiring_Nat.mul" -> Some "NatMul"
-  "data/nat.nat-mul" -> Some "NatMul"
+  "data/nat.mul" -> Some "NatMul"
   "data/nat.Div_Nat./" -> Some "NatDiv"
-  "data/nat.nat-div" -> Some "NatDiv"
+  "data/nat.div" -> Some "NatDiv"
   "data/nat.Rem_Nat.%" -> Some "NatRem"
-  "data/nat.nat-rem" -> Some "NatRem"
+  "data/nat.rem" -> Some "NatRem"
   "data/int.Mul_Int.*" -> Some "IntMul"
   "data/int.Semiring_Int.mul" -> Some "IntMul"
-  "data/int.int-mul" -> Some "IntMul"
+  "data/int.mul" -> Some "IntMul"
   "data/int.Div_Int./" -> Some "IntDiv"
-  "data/int.int-div" -> Some "IntDiv"
+  "data/int.div" -> Some "IntDiv"
   "data/int.Rem_Int.%" -> Some "IntRem"
-  "data/int.int-rem" -> Some "IntRem"
+  "data/int.rem" -> Some "IntRem"
   "data/string.Eq_String.==" -> Some "StrEq"
   "data/string.Eq_String./=" -> Some "StrNe"
   "data/bytes.Eq_Bytes.==" -> Some "BytesEq"
@@ -838,7 +856,7 @@ inline-known-binary-op sym = case sym of
   "data/string.Ord_String.<=" -> Some "StrLe"
   "data/string.Ord_String.>" -> Some "StrGt"
   "data/string.Ord_String.>=" -> Some "StrGe"
-  "data/string.string-compare" -> Some "StrCmp"
+  "data/string.compare" -> Some "StrCmp"
   other -> None
 inline-string-cmp: Writer -> UType -> UType -> String -> String -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-string-cmp w ty-a ty-b pred same-val left drop-a right drop-b =
@@ -997,7 +1015,7 @@ inline-nat-sub w left drop-l right drop-r =
           (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result)
 inline-abi-agrees: Writer -> RuntimeUnit -> Scheme -> Bool
 inline-abi-agrees w unit sc = case scheme-requirements sc of
-  [] -> (case external-shape (list-length (unit.params)) (scheme-body sc) [] of
+  [] -> (case external-shape (length-nat (unit.params)) (scheme-body sc) [] of
     Some (params, result-type) -> case unit.result of
       Some actual-result -> case class-vector (w.context) params of
         Some expected -> case word-class (w.context) result-type of
@@ -1009,10 +1027,10 @@ inline-abi-agrees w unit sc = case scheme-requirements sc of
   other -> False
 imported-total-body: String -> ProgramInfo -> Option TotalFunction
 imported-total-body name info = case program-callable-bindings info of
-  CallableBindings methods externals instances bodies natives -> hash-map-lookup name bodies
+  CallableBindings methods externals instances bodies natives -> hash-map/lookup name bodies
 inline-sort: String -> Bool
 inline-sort sort = sort == "I64" || sort == "Nat" || sort == "Int" || sort == "Bool"
-inline-sorts: List String -> Bool
+inline-sorts: list/List String -> Bool
 inline-sorts sorts = all inline-sort sorts
 -- The operations emitted in place, with the number of operands each takes.
 inline-operation: String -> Option Nat
@@ -1032,19 +1050,19 @@ data ImportedOperations
   | ImportedNot: ImportedOperations -> ImportedOperations
   | ImportedBinary: String -> ImportedOperations -> ImportedOperations -> ImportedOperations
 
-inline-linear: List Nat -> Nat -> Bool
-inline-linear slots count = list-length slots == count &&
-  (if count <= 8 then inline-distinct slots count else inline-distinct-indexed slots count hash-map-empty)
-inline-distinct: List Nat -> Nat -> Bool
+inline-linear: list/List Nat -> Nat -> Bool
+inline-linear slots count = length-nat slots == count &&
+  (if count <= 8 then inline-distinct slots count else inline-distinct-indexed slots count hash-map/empty)
+inline-distinct: list/List Nat -> Nat -> Bool
 inline-distinct slots count = case slots of
   [] -> True
-  first : rest -> first < count && not (elem first rest) && inline-distinct rest count
-inline-distinct-indexed: List Nat -> Nat -> HashMap Nat Nat -> Bool
+  first : rest -> first < count && bool/not (elem first rest) && inline-distinct rest count
+inline-distinct-indexed: list/List Nat -> Nat -> HashMap Nat Nat -> Bool
 inline-distinct-indexed slots count seen = case slots of
   [] -> True
-  first : rest -> first < count && (case hash-map-lookup first seen of
+  first : rest -> first < count && (case hash-map/lookup first seen of
     Some _ -> False
-    None -> inline-distinct-indexed rest count (hash-map-insert first 0 seen))
+    None -> inline-distinct-indexed rest count (hash-map/insert first 0 seen))
 
 inline-fused-num-cmp: Writer -> Bool -> String -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-fused-num-cmp w is-nat op left drop-l right drop-r =
@@ -1281,7 +1299,7 @@ inline-immediates-width-cond w signed left right =
         (w1, tag) = fresh w "%v"
         (w2, is-imm) = fresh w1 "%v"
         base-w = insn-parts (insn-parts w2 ["  ", tag, " = and i64 ", dyn, ", 1"]) ["  ", is-imm, " = icmp ne i64 ", tag, ", 0"]
-    in if not (program-wasm32 (writer-program base-w)) then (base-w, is-imm)
+    in if bool/not (program-wasm32 (writer-program base-w)) then (base-w, is-imm)
        else if signed then
          let (a0, t0) = fresh base-w "%v" in let (a1, s0) = fresh a0 "%v" in
          let (a2, f0) = fresh a1 "%v" in let (a3, cond) = fresh a2 "%v" in
@@ -1296,7 +1314,7 @@ inline-immediates-width-cond w signed left right =
   let base0 = insn-parts w3 ["  ", both, " = and i64 ", left, ", ", right]
       base1 = insn-parts base0 ["  ", tag, " = and i64 ", both, ", 1"]
       base-w = insn-parts base1 ["  ", is-imm, " = icmp ne i64 ", tag, ", 0"]
-  in if not (program-wasm32 (writer-program base-w)) then (base-w, is-imm)
+  in if bool/not (program-wasm32 (writer-program base-w)) then (base-w, is-imm)
   else if signed then
     let (a0, t0) = fresh base-w "%v" in let (a1, s0) = fresh a0 "%v" in let (a2, f0) = fresh a1 "%v" in
     let (a3, t1) = fresh a2 "%v" in let (a4, s1) = fresh a3 "%v" in let (a5, f1) = fresh a4 "%v" in
@@ -1415,28 +1433,28 @@ is-immortal-borrow-arg term = case term of
   CChar sp ty text -> True
   CSymbol sp ty text -> True
   other -> False
-typed-call: Writer -> String -> String -> List (String, String) -> (Writer, String)
+typed-call: Writer -> String -> String -> list/List (String, String) -> (Writer, String)
 typed-call w result name args = typed-call-kind "call" w result name args
-typed-call-kind: String -> Writer -> String -> String -> List (String, String) -> (Writer, String)
+typed-call-kind: String -> Writer -> String -> String -> list/List (String, String) -> (Writer, String)
 typed-call-kind kind w result name args = let (next, value) = fresh w "%v" in
   (insn-parts (runtime-source-call value name args next) ["  ", value, " = ", kind, " ", result, " ", name, "(", join (typed-arguments args), ")"], value)
 -- Only for a call back to the identical worker after releasing its roots.
-typed-self-tail-call: Writer -> String -> String -> List (String, String) -> (Writer, String)
+typed-self-tail-call: Writer -> String -> String -> list/List (String, String) -> (Writer, String)
 typed-self-tail-call w result name args =
   let (next, value) = fresh w "%v"
       op = if elem (program-arch (writer-program w)) ["x86_64", "aarch64"] then "musttail call" else "tail call"
   in (insn-parts (runtime-source-call value name args next) ["  ", value, " = ", op, " ", result, " ", name, "(", join (typed-arguments args), ")"], value)
-typed-arguments: List (String, String) -> List String
+typed-arguments: list/List (String, String) -> list/List String
 typed-arguments args = map (\(ty, value) -> cat [ty, " ", value]) args
 -- The type left once every arrow of a telescope is applied.
-symbol-for-dictionary: String -> List Nat -> String
+symbol-for-dictionary: String -> list/List Nat -> String
 symbol-for-dictionary name classes = symbol (dictionary-name name classes)
-term-fields: CoreTerm -> Option (List CoreTerm)
+term-fields: CoreTerm -> Option (list/List CoreTerm)
 term-fields fields = case fields of
   CArgumentsEnd sp -> Some []
   CArgument sp first rest -> case term-fields rest of Some more -> Some (first : more); None -> None
   other -> None
-field-words: RuntimeContext -> List CoreTerm -> Bool
+field-words: RuntimeContext -> list/List CoreTerm -> Bool
 field-words datas fields = all (\first -> word-type datas (core-type first)) fields
 -- design/rank-n-polymorphism.md section 8. A polymorphic value is a
 -- class-indexed bundle: one block whose word 0 is the raw component count
@@ -1451,11 +1469,11 @@ field-words datas fields = all (\first -> word-type datas (core-type first)) fie
 -- `Effect.State.run-state`) has one component in both, at word 1 after a
 -- count of 1, so library exports of such types cross between them. A
 -- library export over class-carrying binders would not.
-typed-values: List String -> List String -> List (String, String)
+typed-values: list/List String -> list/List String -> list/List (String, String)
 typed-values types values = case types of
   [] -> typed-words values
   ty : more -> case values of value : rest -> (ty, value) : (typed-values more rest); [] -> []
-emit-niche-pack-fields: List PackedField -> List String -> Option String -> Writer -> (Writer, Option String)
+emit-niche-pack-fields: list/List PackedField -> list/List String -> Option String -> Writer -> (Writer, Option String)
 emit-niche-pack-fields pfields vals acc w = case (pfields, vals) of
   ([], []) -> (w, acc)
   (pf : more-pfs, arg : more-vals) ->
@@ -1482,7 +1500,7 @@ emit-niche-pack-fields pfields vals acc w = case (pfields, vals) of
       emit-niche-pack-fields more-pfs more-vals next-acc w4
   other -> (w, acc)
 
-emit-niche-pack: Int -> List PackedField -> List String -> Writer -> (Writer, String)
+emit-niche-pack: Int -> list/List PackedField -> list/List String -> Writer -> (Writer, String)
 emit-niche-pack tag-word pfields vals w =
   let init = if tag-word /= 0 then Some (int-to-string tag-word) else None in
   case emit-niche-pack-fields pfields vals init w of
@@ -1518,7 +1536,7 @@ emit-niche-encode cplan pval w = case cplan of
     (w4, res)
   NichePacked cname mask tag-word pfields -> emit-niche-pack tag-word pfields [pval] w
 
-deferred-constructor: Nat -> List Local -> Option (String, List UType, List CoreTerm)
+deferred-constructor: Nat -> list/List Local -> Option (String, list/List UType, list/List CoreTerm)
 deferred-constructor id locals = case locals of
   [] -> None
   (DeferredConstructor key ty name actuals args) : rest -> if key == id then Some (name, actuals, args) else deferred-constructor id rest
@@ -1538,7 +1556,7 @@ deferred-let w id sc rhs body =
 unpacked-arg-only: ProgramInfo -> Nat -> String -> CoreTerm -> Bool
 unpacked-arg-only datas id cname body = case body of
   CLet sp ty bid bname sc rhs inner ->
-    not (term-uses id rhs) && unpacked-arg-only datas id cname inner
+    bool/not (term-uses id rhs) && unpacked-arg-only datas id cname inner
   other -> case erased-constructor-call body [] of
     Some (rec-ctor, _, args) -> (case constructor rec-ctor datas of
       Some (owner, _, _) -> (case data-declaration owner datas of
@@ -1549,21 +1567,21 @@ unpacked-arg-only datas id cname body = case body of
       None -> False)
     None -> False
 
-unpacked-arg-slots-ok: Nat -> String -> List RecordSlot -> List CoreTerm -> Nat -> Bool
+unpacked-arg-slots-ok: Nat -> String -> list/List RecordSlot -> list/List CoreTerm -> Nat -> Bool
 unpacked-arg-slots-ok id cname slots args hits = case (slots, args) of
   ([], []) -> hits == 1
   ((OrdinarySlot _ _) : more-s, arg : more-a) ->
-    not (term-uses id arg) && unpacked-arg-slots-ok id cname more-s more-a hits
+    bool/not (term-uses id arg) && unpacked-arg-slots-ok id cname more-s more-a hits
   ((ProductSlot _ _ ctor _ _) : more-s, arg : more-a) -> case arg of
     CLocal _ _ lid _ [] | lid == id && ctor.constructor-name == cname ->
       unpacked-arg-slots-ok id cname more-s more-a (hits + 1)
-    other -> not (term-uses id arg) && unpacked-arg-slots-ok id cname more-s more-a hits
+    other -> bool/not (term-uses id arg) && unpacked-arg-slots-ok id cname more-s more-a hits
   other -> False
-deferred-value: ProgramInfo -> CoreTerm -> Option (String, List UType, List CoreTerm)
+deferred-value: ProgramInfo -> CoreTerm -> Option (String, list/List UType, list/List CoreTerm)
 deferred-value datas rhs = case erased-constructor-call rhs [] of
   Some (name, actuals, args) -> if trivial-arguments args && (case constructor name datas of Some found -> True; None -> False) then Some (name, actuals, args) else None
   None -> None
-trivial-arguments: List CoreTerm -> Bool
+trivial-arguments: list/List CoreTerm -> Bool
 trivial-arguments args = all trivial-term args
 trivial-term: CoreTerm -> Bool
 trivial-term term = case term of
@@ -1581,7 +1599,7 @@ trivial-term term = case term of
   other -> False
 -- Exactly one use of the binder, and that use is a case scrutinee.
 case-scrutinee-only: Nat -> CoreTerm -> Bool
-case-scrutinee-only id body = not (other-local-use id body) && case-scrutinee-count id body == 1
+case-scrutinee-only id body = bool/not (other-local-use id body) && case-scrutinee-count id body == 1
 #[diverges]
 other-local-use: Nat -> CoreTerm -> Bool
 other-local-use id term = case term of
@@ -1601,7 +1619,7 @@ case-local-use id value = case value of
   CLocal sp ty key name [] -> False
   other -> other-local-use id other
 #[diverges]
-other-local-use-any: Nat -> List CoreTerm -> Bool
+other-local-use-any: Nat -> list/List CoreTerm -> Bool
 other-local-use-any id terms = case terms of
   [] -> False
   first : rest -> other-local-use id first || other-local-use-any id rest
@@ -1611,7 +1629,7 @@ case-scrutinee-count id term = case term of
   CCase sp ty value alternatives -> case-scrutinee-value id value + case-scrutinee-count-any id (runtime-term-children term)
   other -> case-scrutinee-count-any id (runtime-term-children term)
 #[diverges]
-case-scrutinee-count-any: Nat -> List CoreTerm -> Nat
+case-scrutinee-count-any: Nat -> list/List CoreTerm -> Nat
 case-scrutinee-count-any id terms = case terms of
   [] -> 0
   first : rest -> case-scrutinee-count id first + case-scrutinee-count-any id rest
@@ -1619,19 +1637,19 @@ case-scrutinee-value: Nat -> CoreTerm -> Nat
 case-scrutinee-value id value = case value of
   CLocal sp ty key name [] -> if key == id then 1 else 0
   other -> 0
-inline-body-shape: CoreDefinition -> Option (List CorePattern, CoreTerm)
+inline-body-shape: CoreDefinition -> Option (list/List CorePattern, CoreTerm)
 inline-body-shape d = case d.givens of
   [] -> case d.openings of
     [] -> case d.clauses of
-      [CoreClause sp patterns body] -> if variable-patterns patterns && not (row-guarded body) then Some (patterns, body) else None
+      [CoreClause sp patterns body] -> if variable-patterns patterns && bool/not (row-guarded body) then Some (patterns, body) else None
       other -> None
     other -> None
   other -> None
-variable-patterns: List CorePattern -> Bool
+variable-patterns: list/List CorePattern -> Bool
 variable-patterns patterns = all (\first -> case first of CPVar sp ty id name -> True; other -> False) patterns
-name-listed: String -> List String -> Bool
+name-listed: String -> list/List String -> Bool
 name-listed name names = elem name names
-call-spine: CoreTerm -> List CoreTerm -> Option (String, List UType, List CoreTerm)
+call-spine: CoreTerm -> list/List CoreTerm -> Option (String, list/List UType, list/List CoreTerm)
 call-spine term args = case term of
   CUse sp ty (GlobalSymbol name) role actuals -> if role == "constructor" then None else Some (name, actuals, args)
   CApply sp ty f x -> call-spine f (x : args)
@@ -1658,17 +1676,17 @@ pattern-uniform-tag w pat = case pat of
       None -> None
   other -> None
 
-add-tag-group: Nat -> (CorePattern, CoreTerm) -> List (Nat, List (CorePattern, CoreTerm)) -> List (Nat, List (CorePattern, CoreTerm))
+add-tag-group: Nat -> (CorePattern, CoreTerm) -> list/List (Nat, list/List (CorePattern, CoreTerm)) -> list/List (Nat, list/List (CorePattern, CoreTerm))
 add-tag-group tag item groups = case groups of
   [] -> [(tag, [item])]
   (t, items) : rest -> if t == tag then (t, item : items) : rest else (t, items) : add-tag-group tag item rest
 
-reverse-tag-groups: List (Nat, List (CorePattern, CoreTerm)) -> List (Nat, List (CorePattern, CoreTerm))
+reverse-tag-groups: list/List (Nat, list/List (CorePattern, CoreTerm)) -> list/List (Nat, list/List (CorePattern, CoreTerm))
 reverse-tag-groups groups = case groups of
   [] -> []
   (t, items) : rest -> (t, reverse items) : reverse-tag-groups rest
 
-collect-tag-groups: Writer -> CoreTerm -> List (Nat, List (CorePattern, CoreTerm)) -> Option (List (Nat, List (CorePattern, CoreTerm)), Option (CorePattern, CoreTerm))
+collect-tag-groups: Writer -> CoreTerm -> list/List (Nat, list/List (CorePattern, CoreTerm)) -> Option (list/List (Nat, list/List (CorePattern, CoreTerm)), Option (CorePattern, CoreTerm))
 collect-tag-groups w alts groups = case alts of
   CAlternativesEnd _ -> Some (reverse-tag-groups groups, None)
   CAlternative _ pat body rest -> case pat of
@@ -1683,14 +1701,14 @@ collect-tag-groups w alts groups = case alts of
       None -> None
   other -> None
 
-tag-group-switch-entries: String -> Nat -> List (Nat, List (CorePattern, CoreTerm)) -> String
+tag-group-switch-entries: String -> Nat -> list/List (Nat, list/List (CorePattern, CoreTerm)) -> String
 tag-group-switch-entries base idx groups = case groups of
   [] -> ""
   (tag, _) : rest ->
     cat ["\n  i64 ", nat-to-string tag, ", label %", base, ".", nat-to-string idx, tag-group-switch-entries base (idx + 1) rest]
 
 -- Format accumulated `(value, pred-block)` pairs (in reverse order) for an LLVM `phi`.
-collect-string-arms: CoreTerm -> List (String, CoreTerm) -> Option (List (String, CoreTerm), Option (CorePattern, CoreTerm))
+collect-string-arms: CoreTerm -> list/List (String, CoreTerm) -> Option (list/List (String, CoreTerm), Option (CorePattern, CoreTerm))
 collect-string-arms alts acc = case alts of
   CAlternativesEnd _ -> Some (reverse acc, None)
   CAlternative _ pat body rest ->
@@ -1713,7 +1731,7 @@ switch-join w join incoming = case join of
   SwitchJoin joined missed base ty value owned is-uniq -> let (ready, result) = fresh (line-label w joined) "%v" in
     (insn4 ready "  " result " = phi i64 " incoming, result)
 -- A default arm captures the scrutinee whole, so it needs no cell.
-reset-partition-fields: CoreTerm -> List (Option Nat, UType, String) -> (List Local, List (UType, String))
+reset-partition-fields: CoreTerm -> list/List (Option Nat, UType, String) -> (list/List Local, list/List (UType, String))
 reset-partition-fields body fields = case fields of
   [] -> ([], [])
   (Some id, fty, val) : rest -> case reset-partition-fields body rest of
@@ -1726,13 +1744,13 @@ reset-partition-fields body fields = case fields of
 free-reuse-token: String -> Writer -> Writer
 free-reuse-token tok w = insn3 w "  call void @cinch_free(i64 " tok ")"
 
-matching-reuse-ctor: Writer -> Nat -> BlockShape -> CoreTerm -> Option (Writer, BlockShape, List CoreTerm)
+matching-reuse-ctor: Writer -> Nat -> BlockShape -> CoreTerm -> Option (Writer, BlockShape, list/List CoreTerm)
 matching-reuse-ctor w arity old-desc term =
   let old-escaped = description-escaped old-desc in
   case term of
     CTuple sp ty fields ->
       case term-fields fields of
-        Some actual | list-length actual == arity && arity > 0 && arity <= 16
+        Some actual | length-nat actual == arity && arity > 0 && arity <= 16
           && field-words (w.context) actual
           && all-i64-llvms (value-llvms (w.context) (term-types actual)) ->
           let (planned, desc) = request-layout sp actual w in
@@ -1741,15 +1759,15 @@ matching-reuse-ctor w arity old-desc term =
     other -> case head term of
       CUse at cty (GlobalSymbol name) role actuals | (role == "constructor") ->
         let args = arguments term [] in
-        if list-length args /= arity then None
+        if length-nat args /= arity then None
         else (case constructor name (writer-program w) of
-          Some (owner, tag, c) | list-length (core-constructor-fields c) == arity ->
+          Some (owner, tag, c) | length-nat (core-constructor-fields c) == arity ->
             (case data-declaration owner (writer-program w) of
               Some d -> (case core-data-layout d of
                 UniformData -> (case source-scheme-classes (w.context) (scheme-params (c.constructor-scheme)) actuals of
                   Some classes -> (case constructor-context d classes w of
                     Some ctx ->
-                      if not (all-i64-llvms (value-llvms (w.context) (term-types args))) then None
+                      if bool/not (all-i64-llvms (value-llvms (w.context) (term-types args))) then None
                       else (case request-data at d classes w of
                         (planned, descriptors) ->
                           let desc = data-descriptor descriptors tag in
@@ -1790,7 +1808,7 @@ stamp-reuse-header w rptr old-desc new-desc =
 -- Perceus `partitionSelfSets` / `already_set` (Reinking et al., PLDI 2021):
 -- skip storing payload word `i` on the reuse-hit path when slot `i` already
 -- holds the exact loaded word from the dying block.
-store-reuse-words: Writer -> String -> Nat -> List (Option Nat, UType, String) -> List (String, String) -> Writer
+store-reuse-words: Writer -> String -> Nat -> list/List (Option Nat, UType, String) -> list/List (String, String) -> Writer
 store-reuse-words w pointer index old-fvals words = case words of
   [] -> w
   (ty, value) : rest ->
@@ -1803,14 +1821,14 @@ store-reuse-words w pointer index old-fvals words = case words of
           insn-parts pointed ["  store ", ty, " ", value, ", ptr ", slot, ", align 8, !tbaa !12"] in
     store-reuse-words next-w pointer (index + (if ty == "i128" then 2 else 1)) rest-old rest
 
-fval-field-ids: List (Option Nat, UType, String) -> List Nat
+fval-field-ids: list/List (Option Nat, UType, String) -> list/List Nat
 fval-field-ids fvals = case fvals of
   [] -> []
   first : rest -> (case first of
     (Some fid, fty, fval) -> fid : fval-field-ids rest
     (None, fty, fval) -> fval-field-ids rest)
 
-is-bare-value-local: List Local -> String -> CoreTerm -> Bool
+is-bare-value-local: list/List Local -> String -> CoreTerm -> Bool
 is-bare-value-local locals value term = case term of
   CLocal sp ty id name [] -> (case local id locals of
     Some (_, w) -> w == value
@@ -1819,12 +1837,12 @@ is-bare-value-local locals value term = case term of
   CCast _ _ inner -> is-bare-value-local locals value inner
   other -> False
 
-flat-field-types: List (Option Nat, UType, Nat) -> List UType
+flat-field-types: list/List (Option Nat, UType, Nat) -> list/List UType
 flat-field-types fields = case fields of
   [] -> []
   (_, fty, _) : rest -> fty : flat-field-types rest
 
-knot-local: Nat -> List Local -> Option (UType, String)
+knot-local: Nat -> list/List Local -> Option (UType, String)
 knot-local id locals = case locals of
   [] -> None
   (KnotLocal key region ty slot) : rest -> if id == key then Some (ty, slot) else knot-local id rest

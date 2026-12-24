@@ -1,0 +1,1625 @@
+-- Text.Toml: TOML 1.0 / 1.1 decoder, encoder, and `Json` bridge.
+--
+-- Ported from `wireform-toml` (`TOML.Value`, `TOML.Decode`, `TOML.Encode`)
+-- with backward-compatible `toml-parse` / `toml-print` over `Data.Json`.
+
+import data/string as string
+import data/bytes as bytes
+import data/nat as nat
+import data/int as int
+import data/json
+import data/string hiding (sb-is-empty, length, concat, slice-bytes, sb-len)
+import data/bytes hiding (compare, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, len, new, set)
+import data/nat hiding (from-int, from-i64, rem, sub)
+import data/int hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/char
+import data/list
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/bool
+import data/machine
+import text/show
+
+import algebra/semigroup
+
+
+export Value, TString, TInteger, TFloat, TBool, TDateTime, TDate, TTime, TArray, TTable
+export Error, Syntax, DuplicateKey, DateTime, NotRepresentable
+export decode, decode-bytes, encode, encode-bytes
+export to-json, to-json-lossy, from-json
+export parse, print
+
+
+-- ---------------------------------------------------------------------------
+-- Value and error types.
+-- ---------------------------------------------------------------------------
+
+data Value
+  | TString: String -> Value
+  | TInteger: Int -> Value
+  | TFloat: F64 -> Value
+  | TBool: Bool -> Value
+  | TDateTime: String -> Value
+  | TDate: String -> Value
+  | TTime: String -> Value
+  | TArray: List Value -> Value
+  | TTable: List (String, Value) -> Value
+
+data Error
+  | Syntax: Nat -> String -> Error
+  | DuplicateKey: String -> Error
+  | DateTime: Nat -> Error
+  | NotRepresentable: String -> Error
+
+
+-- ---------------------------------------------------------------------------
+-- Small arithmetic, string, and Result helpers.
+-- ---------------------------------------------------------------------------
+
+nat-eq: Nat -> Nat -> Bool
+nat-eq a b = eq-i64 (cmp a b) 0
+
+nat-lt: Nat -> Nat -> Bool
+nat-lt a b = lt-i64 (cmp a b) 0
+
+nat-le: Nat -> Nat -> Bool
+nat-le a b = le-i64 (cmp a b) 0
+
+nat-ge: Nat -> Nat -> Bool
+nat-ge a b = ge-i64 (cmp a b) 0
+
+str-eq: String -> String -> Bool
+str-eq a b = eq-i64 (compare a b) 0
+
+and-then: forall e a b. Result e a -> (a -> Result e b) -> Result e b
+and-then r k = case r of
+  Err e -> Err e
+  Ok x -> k x
+
+join-strings: String -> List String -> String
+join-strings sep xs = case xs of
+  Nil -> empty
+  Cons h t -> join-strings-go sep h t
+
+join-strings-go: String -> String -> List String -> String
+join-strings-go sep acc xs = case xs of
+  Nil -> acc
+  Cons h t -> join-strings-go sep (string/concat acc (string/concat sep h)) t
+
+bytes-to-string: Bytes -> String
+bytes-to-string b = case from-bytes b of
+  Some s -> s
+  None -> empty
+
+
+-- ---------------------------------------------------------------------------
+-- Character-class predicates over raw UTF-8 bytes.
+-- ---------------------------------------------------------------------------
+
+is-digit-b: Nat -> Bool
+is-digit-b c = nat-ge c 48 && nat-lt c 58
+
+is-oct-b: Nat -> Bool
+is-oct-b c = nat-ge c 48 && nat-lt c 56
+
+is-bin-b: Nat -> Bool
+is-bin-b c = nat-eq c 48 || nat-eq c 49
+
+is-hex-b: Nat -> Bool
+is-hex-b c =
+  is-digit-b c
+    || (nat-ge c 65 && nat-lt c 71)
+    || (nat-ge c 97 && nat-lt c 103)
+
+hex-val: Nat -> Nat
+hex-val c = c % 16 + 9 * (c / 64)
+
+is-bare-key-char: Nat -> Bool
+is-bare-key-char c =
+  is-digit-b c
+    || (nat-ge c 65 && nat-lt c 91)
+    || (nat-ge c 97 && nat-lt c 123)
+    || nat-eq c 95
+    || nat-eq c 45
+
+is-space-tab: Nat -> Bool
+is-space-tab c = nat-eq c 32 || nat-eq c 9
+
+is-control-forbidden: Nat -> Bool
+is-control-forbidden c = (nat-lt c 32 && not (nat-eq c 9)) || nat-eq c 127
+
+is-scalar-char: Nat -> Bool
+is-scalar-char c =
+  not
+    (nat-eq c 32
+      || nat-eq c 9
+      || nat-eq c 10
+      || nat-eq c 13
+      || nat-eq c 35
+      || nat-eq c 44
+      || nat-eq c 93
+      || nat-eq c 125)
+
+
+-- ---------------------------------------------------------------------------
+-- Parser cursor state.
+-- ---------------------------------------------------------------------------
+
+data St
+  | St: Bytes -> Nat -> Nat -> St
+
+st-src: St -> Bytes
+st-src s = case s of
+  St b _ _ -> b
+
+st-off: St -> Nat
+st-off s = case s of
+  St _ off _ -> off
+
+st-line: St -> Nat
+st-line s = case s of
+  St _ _ ln -> ln
+byte-at: Bytes -> Nat -> Nat
+byte-at b i = if i < bytes/len b then get b i else 0
+nat-sub-sat: Nat -> Nat -> Nat
+nat-sub-sat a b = if b <= a then a - b else 0
+nat-to-byte: Nat -> InRange 0 255 Nat
+nat-to-byte n = if n <= 255 then n else 0
+
+nats-to-bytes-list: List Nat -> List (InRange 0 255 Nat)
+nats-to-bytes-list xs = case xs of
+  Nil -> Nil
+  Cons h t -> Cons (nat-to-byte h) (nats-to-bytes-list t)
+
+nats-to-bytes: List Nat -> Bytes
+nats-to-bytes xs = from-list (nats-to-bytes-list xs)
+
+
+
+
+peek-b: St -> Option Nat
+peek-b s = case s of
+  St b off _ ->
+    if off < bytes/len b then Some (get b off)
+    else None
+
+peek-n: St -> Nat -> Option Nat
+peek-n s k = case s of
+  St b off _ ->
+    let i = off + k in
+    if i < bytes/len b then Some (get b i)
+    else None
+
+advance1: St -> St
+advance1 s = case s of
+  St b off ln ->
+    if off < bytes/len b then
+      if nat-eq (get b off) 10 then St b (off + 1) (ln + 1)
+      else St b (off + 1) ln
+    else s
+advance-n: Nat -> St -> St
+advance-n n s =
+  if 1 <= n then advance-n (n - 1) (advance1 s)
+  else s
+
+syntax-err: forall a. St -> String -> Result Error a
+syntax-err s msg = Err (Syntax (st-line s) msg)
+
+expect-b: Nat -> String -> St -> Result Error St
+expect-b want msg s = case peek-b s of
+  Some c -> if nat-eq c want then Ok (advance1 s) else syntax-err s msg
+  None -> syntax-err s msg
+
+slice-bytes: St -> Nat -> Nat -> List Nat
+slice-bytes s start end = slice-bytes-go (st-src s) start end Nil
+
+#[diverges]
+slice-bytes-go: Bytes -> Nat -> Nat -> List Nat -> List Nat
+slice-bytes-go b i end acc =
+  if nat-ge i end then reverse acc
+  else slice-bytes-go b (i + 1) end (Cons (byte-at b i) acc)
+
+slice-string: St -> Nat -> Nat -> String
+slice-string s start end = bytes-to-string (nats-to-bytes (slice-bytes s start end))
+
+
+-- ---------------------------------------------------------------------------
+-- Document IR (collected before BuildState assembly).
+-- ---------------------------------------------------------------------------
+
+data TopAction
+  | APair: List String -> Value -> TopAction
+  | ATable: List String -> TopAction
+  | AArrayOf: List String -> TopAction
+
+
+-- ---------------------------------------------------------------------------
+-- Top-level public entry points.
+-- ---------------------------------------------------------------------------
+
+decode: String -> Result Error Value
+decode src =
+  let s0 = St (to-bytes src) 0 1 in
+  and-then (parse-document s0 Nil) (\acts -> assemble-document acts)
+
+decode-bytes: Bytes -> Result Error Value
+decode-bytes bs = case from-bytes bs of
+  None -> Err (Syntax 1 "invalid UTF-8")
+  Some s -> decode s
+
+encode: Value -> String
+encode v = case v of
+  TTable kvs -> join-strings "\n" (emit-entries-of Nil kvs)
+  other -> encode-inline-value other
+
+encode-bytes: Value -> Bytes
+encode-bytes v = to-bytes (encode v)
+
+parse: String -> Result Error Json
+parse src = and-then (decode src) to-json
+
+print: Json -> Result Error String
+print v = case v of
+  JObj _ _ _ -> and-then (from-json v) (\tv -> Ok (encode tv))
+  JObjEnd -> Ok empty
+  _ -> Err (NotRepresentable "a TOML document must be a table at the root")
+
+
+-- ---------------------------------------------------------------------------
+-- Json bridge.
+-- ---------------------------------------------------------------------------
+
+to-json: Value -> Result Error Json
+to-json v = case v of
+  TString s -> Ok (JStr s)
+  TInteger n -> Ok (JNum n)
+  TFloat f -> Ok (JFloat f)
+  TBool b -> Ok (JBool b)
+  TDateTime _ -> Err (DateTime 0)
+  TDate _ -> Err (DateTime 0)
+  TTime _ -> Err (DateTime 0)
+  TArray xs -> and-then (toml-list-to-json xs) (\js -> Ok (build-jarr js))
+  TTable kvs -> and-then (toml-kvs-to-json kvs) (\ps -> Ok (build-jobj ps))
+
+toml-list-to-json: List Value -> Result Error (List Json)
+toml-list-to-json xs = case xs of
+  Nil -> Ok Nil
+  Cons h t ->
+    and-then (to-json h) (\jh ->
+      and-then (toml-list-to-json t) (\jt -> Ok (Cons jh jt)))
+
+toml-kvs-to-json: List (String, Value) -> Result Error (List (String, Json))
+toml-kvs-to-json kvs = case kvs of
+  Nil -> Ok Nil
+  Cons p rest -> case p of
+    (k, v) ->
+      and-then (to-json v) (\jv ->
+        and-then (toml-kvs-to-json rest) (\jt -> Ok (Cons (k, jv) jt)))
+
+to-json-lossy: Value -> Json
+to-json-lossy v = case v of
+  TString s -> JStr s
+  TInteger n -> JNum n
+  TFloat f -> JFloat f
+  TBool b -> JBool b
+  TDateTime s -> JStr s
+  TDate s -> JStr s
+  TTime s -> JStr s
+  TArray xs -> build-jarr (toml-list-to-json-lossy xs)
+  TTable kvs -> build-jobj (toml-kvs-to-json-lossy kvs)
+
+toml-list-to-json-lossy: List Value -> List Json
+toml-list-to-json-lossy xs = case xs of
+  Nil -> Nil
+  Cons h t -> Cons (to-json-lossy h) (toml-list-to-json-lossy t)
+
+toml-kvs-to-json-lossy: List (String, Value) -> List (String, Json)
+toml-kvs-to-json-lossy kvs = case kvs of
+  Nil -> Nil
+  Cons p rest -> case p of
+    (k, v) -> Cons (k, to-json-lossy v) (toml-kvs-to-json-lossy rest)
+
+from-json: Json -> Result Error Value
+from-json v = case v of
+  JNull -> Err (NotRepresentable "null has no TOML spelling")
+  JBool b -> Ok (TBool b)
+  JNum n -> Ok (TInteger n)
+  JFloat f -> Ok (TFloat f)
+  JStr s -> Ok (TString s)
+  JArr h t -> and-then (jarr-to-toml h t) (\xs -> Ok (TArray xs))
+  JArrEnd -> Ok (TArray Nil)
+  JObj k x rest -> and-then (jobj-to-toml k x rest) (\kvs -> Ok (TTable kvs))
+  JObjEnd -> Ok (TTable Nil)
+
+jarr-to-toml: Json -> Json -> Result Error (List Value)
+jarr-to-toml h t =
+  and-then (from-json h) (\th ->
+    case t of
+      JArrEnd -> Ok (Cons th Nil)
+      JArr h2 t2 -> and-then (jarr-to-toml h2 t2) (\ts -> Ok (Cons th ts))
+      other -> and-then (from-json other) (\to -> Ok (Cons th (Cons to Nil))))
+
+jobj-to-toml: String -> Json -> Json -> Result Error (List (String, Value))
+jobj-to-toml k x rest =
+  and-then (from-json x) (\tx ->
+    case rest of
+      JObjEnd -> Ok (Cons (k, tx) Nil)
+      JObj k2 x2 rest2 -> and-then (jobj-to-toml k2 x2 rest2) (\ks -> Ok (Cons (k, tx) ks))
+      _ -> Err (NotRepresentable "malformed JSON object spine"))
+
+build-jarr: List Json -> Json
+build-jarr xs = case xs of
+  Nil -> JArrEnd
+  Cons y ys -> JArr y (build-jarr ys)
+
+build-jobj: List (String, Json) -> Json
+build-jobj kvs = case kvs of
+  Nil -> JObjEnd
+  Cons p ps -> case p of
+    (k, v) -> JObj k v (build-jobj ps)
+
+
+-- ---------------------------------------------------------------------------
+-- Whitespace, comments, and line endings.
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+skip-inline-ws: St -> St
+skip-inline-ws s = case peek-b s of
+  Some c -> if is-space-tab c then skip-inline-ws (advance1 s) else s
+  None -> s
+
+#[diverges]
+skip-comment: St -> Result Error St
+skip-comment s =
+  and-then (expect-b 35 "expected '#'" s) skip-comment-body
+
+#[diverges]
+skip-comment-body: St -> Result Error St
+skip-comment-body s = case peek-b s of
+  None -> Ok s
+  Some c ->
+    if nat-eq c 10 then Ok s
+    else if nat-eq c 13 then
+      case peek-n s 1 of
+        Some 10 -> Ok s
+        _ -> syntax-err s "bare carriage return in comment"
+    else if is-control-forbidden c then
+      syntax-err s "control character not allowed in comment"
+    else skip-comment-body (advance1 s)
+
+#[diverges]
+skip-ws-and-newlines: St -> Result Error St
+skip-ws-and-newlines s = case peek-b s of
+  Some c ->
+    if is-space-tab c || nat-eq c 10 then skip-ws-and-newlines (advance1 s)
+    else if nat-eq c 13 then
+      case peek-n s 1 of
+        Some 10 -> skip-ws-and-newlines (advance-n 2 s)
+        _ -> syntax-err s "bare carriage return outside CRLF"
+    else if nat-eq c 35 then
+      and-then (skip-comment s) skip-ws-and-newlines
+    else Ok s
+  None -> Ok s
+
+#[diverges]
+skip-line-end: St -> Result Error St
+skip-line-end s0 =
+  let s = skip-inline-ws s0 in
+  case peek-b s of
+    None -> Ok s
+    Some c ->
+      if nat-eq c 35 then and-then (skip-comment s) skip-line-end
+      else if nat-eq c 10 then Ok (advance1 s)
+      else if nat-eq c 13 then
+        case peek-n s 1 of
+          Some 10 -> Ok (advance-n 2 s)
+          _ -> syntax-err s "bare carriage return at end of line"
+      else syntax-err s "unexpected character at end of line"
+
+#[diverges]
+skip-flow-ws: St -> Result Error St
+skip-flow-ws s = case peek-b s of
+  Some c ->
+    if is-space-tab c || nat-eq c 10 then skip-flow-ws (advance1 s)
+    else if nat-eq c 13 then
+      case peek-n s 1 of
+        Some 10 -> skip-flow-ws (advance-n 2 s)
+        _ -> syntax-err s "bare carriage return outside CRLF"
+    else if nat-eq c 35 then
+      and-then (skip-comment s) skip-flow-ws
+    else Ok s
+  None -> Ok s
+
+
+-- ---------------------------------------------------------------------------
+-- Document, header, and key-path parser.
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+parse-document: St -> List TopAction -> Result Error (List TopAction)
+parse-document s0 acc =
+  and-then (skip-ws-and-newlines s0) (\s ->
+    case peek-b s of
+      None -> Ok (reverse acc)
+      Some c ->
+        if nat-eq c 91 then
+          case peek-n s 1 of
+            Some 91 ->
+              and-then (parse-array-header s) (\r -> case r of
+                (kp, s1) ->
+                  and-then (skip-line-end s1) (\s2 ->
+                    parse-document s2 (Cons (AArrayOf kp) acc)))
+            _ ->
+              and-then (parse-table-header s) (\r -> case r of
+                (kp, s1) ->
+                  and-then (skip-line-end s1) (\s2 ->
+                    parse-document s2 (Cons (ATable kp) acc)))
+        else
+          and-then (parse-key-value s) (\r -> case r of
+            ((kp, v), s1) ->
+              and-then (skip-line-end s1) (\s2 ->
+                parse-document s2 (Cons (APair kp v) acc))))
+
+parse-table-header: St -> Result Error (List String, St)
+parse-table-header s0 =
+  and-then (expect-b 91 "expected '['" s0) (\s1 ->
+    and-then (parse-key-path (skip-inline-ws s1)) (\r -> case r of
+      (kp, s2) ->
+        and-then (expect-b 93 "expected ']'" (skip-inline-ws s2)) (\s3 ->
+          Ok (kp, s3))))
+
+parse-array-header: St -> Result Error (List String, St)
+parse-array-header s0 =
+  and-then (expect-b 91 "expected '[['" s0) (\s1 ->
+    and-then (expect-b 91 "expected '[['" s1) (\s2 ->
+      and-then (parse-key-path (skip-inline-ws s2)) (\r -> case r of
+        (kp, s3) ->
+          and-then (expect-b 93 "expected ']]'" (skip-inline-ws s3)) (\s4 ->
+            and-then (expect-b 93 "expected ']]'" s4) (\s5 ->
+              Ok (kp, s5))))))
+
+parse-key-path: St -> Result Error (List String, St)
+parse-key-path s0 =
+  and-then (parse-key-one s0) (\r -> case r of
+    (k, s1) -> parse-key-path-more s1 (Cons k Nil))
+
+#[diverges]
+parse-key-path-more: St -> List String -> Result Error (List String, St)
+parse-key-path-more s0 acc =
+  let s = skip-inline-ws s0 in
+  case peek-b s of
+    Some 46 ->
+      and-then (parse-key-one (skip-inline-ws (advance1 s))) (\r -> case r of
+        (k, s1) -> parse-key-path-more s1 (Cons k acc))
+    _ -> Ok (reverse acc, s)
+
+parse-key-one: St -> Result Error (String, St)
+parse-key-one s = case peek-b s of
+  Some 34 -> parse-basic-string-inner (advance1 s) Nil
+  Some 39 -> parse-literal-string-inner (advance1 s) Nil
+  Some c ->
+    if is-bare-key-char c then parse-bare-key s (st-off s)
+    else syntax-err s "expected key"
+  None -> syntax-err s "expected key"
+
+#[diverges]
+parse-bare-key: St -> Nat -> Result Error (String, St)
+parse-bare-key s start = case peek-b s of
+  Some c ->
+    if is-bare-key-char c then parse-bare-key (advance1 s) start
+    else
+      if nat-eq (st-off s) start then syntax-err s "empty bare key"
+      else Ok (slice-string s start (st-off s), s)
+  None ->
+    if nat-eq (st-off s) start then syntax-err s "empty bare key"
+    else Ok (slice-string s start (st-off s), s)
+
+parse-key-value: St -> Result Error ((List String, Value), St)
+parse-key-value s0 =
+  and-then (parse-key-path s0) (\r -> case r of
+    (kp, s1) ->
+      and-then (expect-b 61 "expected '='" (skip-inline-ws s1)) (\s2 ->
+        and-then (parse-value (skip-inline-ws s2)) (\r2 -> case r2 of
+          (v, s3) -> Ok ((kp, v), s3))))
+
+
+-- ---------------------------------------------------------------------------
+-- Values.
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+parse-value: St -> Result Error (Value, St)
+parse-value s = case peek-b s of
+  None -> syntax-err s "expected value, got EOF"
+  Some c ->
+    if nat-eq c 34 then parse-string-value s
+    else if nat-eq c 39 then parse-literal-string-value s
+    else if nat-eq c 91 then parse-array-value s
+    else if nat-eq c 123 then parse-inline-table-value s
+    else if nat-eq c 116 then parse-literal-keyword "true" (TBool True) s
+    else if nat-eq c 102 then parse-literal-keyword "false" (TBool False) s
+    else parse-scalar s
+
+parse-literal-keyword: String -> Value -> St -> Result Error (Value, St)
+parse-literal-keyword kw v s =
+  let b = to-bytes kw in
+  and-then (consume-exact b 0 s) (\s1 ->
+    case peek-b s1 of
+      Some c ->
+        if is-bare-key-char c || nat-eq c 46 then
+          syntax-err s1 "unexpected continuation after keyword"
+        else Ok (v, s1)
+      None -> Ok (v, s1))
+
+#[diverges]
+consume-exact: Bytes -> Nat -> St -> Result Error St
+consume-exact b i s =
+  if nat-ge i (bytes/len b) then Ok s
+  else case peek-b s of
+    Some c ->
+      if nat-eq c (byte-at b i) then consume-exact b (i + 1) (advance1 s)
+      else syntax-err s "unexpected keyword"
+    None -> syntax-err s "unexpected EOF"
+
+
+-- ---------------------------------------------------------------------------
+-- String values and escapes (TOML 1.0 + TOML 1.1 \e and \xXX).
+-- ---------------------------------------------------------------------------
+
+parse-string-value: St -> Result Error (Value, St)
+parse-string-value s =
+  case (peek-n s 1, peek-n s 2) of
+    (Some 34, Some 34) ->
+      and-then (parse-ml-basic-string (advance-n 3 s)) (\r -> case r of
+        (str, s1) -> Ok (TString str, s1))
+    _ ->
+      and-then (parse-basic-string-inner (advance1 s) Nil) (\r -> case r of
+        (str, s1) -> Ok (TString str, s1))
+
+parse-literal-string-value: St -> Result Error (Value, St)
+parse-literal-string-value s =
+  case (peek-n s 1, peek-n s 2) of
+    (Some 39, Some 39) ->
+      and-then (parse-ml-literal-string (advance-n 3 s)) (\r -> case r of
+        (str, s1) -> Ok (TString str, s1))
+    _ ->
+      and-then (parse-literal-string-inner (advance1 s) Nil) (\r -> case r of
+        (str, s1) -> Ok (TString str, s1))
+
+#[diverges]
+parse-basic-string-inner: St -> List Nat -> Result Error (String, St)
+parse-basic-string-inner s acc = case peek-b s of
+  None -> syntax-err s "unterminated basic string"
+  Some 34 -> Ok (bytes-to-string (nats-to-bytes (reverse acc)), advance1 s)
+  Some 10 -> syntax-err s "newline in basic string"
+  Some 13 -> syntax-err s "carriage return in basic string"
+  Some 92 ->
+    and-then (decode-basic-escape (advance1 s) acc) (\r -> case r of
+      (acc1, s1) -> parse-basic-string-inner s1 acc1)
+  Some c ->
+    if is-control-forbidden c then syntax-err s "control character in basic string"
+    else parse-basic-string-inner (advance1 s) (Cons c acc)
+
+#[diverges]
+parse-literal-string-inner: St -> List Nat -> Result Error (String, St)
+parse-literal-string-inner s acc = case peek-b s of
+  None -> syntax-err s "unterminated literal string"
+  Some 39 -> Ok (bytes-to-string (nats-to-bytes (reverse acc)), advance1 s)
+  Some 10 -> syntax-err s "newline in literal string"
+  Some 13 -> syntax-err s "carriage return in literal string"
+  Some c ->
+    if is-control-forbidden c then syntax-err s "control character in literal string"
+    else parse-literal-string-inner (advance1 s) (Cons c acc)
+
+skip-leading-newline: St -> St
+skip-leading-newline s = case peek-b s of
+  Some 10 -> advance1 s
+  Some 13 ->
+    case peek-n s 1 of
+      Some 10 -> advance-n 2 s
+      _ -> s
+  _ -> s
+
+parse-ml-basic-string: St -> Result Error (String, St)
+parse-ml-basic-string s = parse-ml-basic-loop (skip-leading-newline s) Nil
+
+#[diverges]
+parse-ml-basic-loop: St -> List Nat -> Result Error (String, St)
+parse-ml-basic-loop s acc = case peek-b s of
+  None -> syntax-err s "unterminated multi-line basic string"
+  Some 34 ->
+    case (peek-n s 1, peek-n s 2, peek-n s 3, peek-n s 4) of
+      (Some 34, Some 34, Some 34, Some 34) ->
+        Ok (bytes-to-string (nats-to-bytes (reverse (Cons 34 (Cons 34 acc)))), advance-n 5 s)
+      (Some 34, Some 34, Some 34, _) ->
+        Ok (bytes-to-string (nats-to-bytes (reverse (Cons 34 acc))), advance-n 4 s)
+      (Some 34, Some 34, _, _) ->
+        Ok (bytes-to-string (nats-to-bytes (reverse acc)), advance-n 3 s)
+      _ -> parse-ml-basic-loop (advance1 s) (Cons 34 acc)
+  Some 92 ->
+    if is-line-end-backslash (advance1 s) then
+      let s1 = trim-ml-ws (skip-trailing-ws-then-nl (advance1 s)) in
+      parse-ml-basic-loop s1 acc
+    else
+      and-then (decode-basic-escape (advance1 s) acc) (\r -> case r of
+        (acc1, s1) -> parse-ml-basic-loop s1 acc1)
+  Some 13 ->
+    case peek-n s 1 of
+      Some 10 -> parse-ml-basic-loop (advance-n 2 s) (Cons 10 acc)
+      _ -> syntax-err s "bare carriage return in multi-line basic string"
+  Some c ->
+    if is-control-forbidden c && not (nat-eq c 10) then
+      syntax-err s "control character in multi-line basic string"
+    else parse-ml-basic-loop (advance1 s) (Cons c acc)
+
+#[diverges]
+is-line-end-backslash: St -> Bool
+is-line-end-backslash s = case peek-b s of
+  Some c ->
+    if is-space-tab c then is-line-end-backslash (advance1 s)
+    else nat-eq c 10 || nat-eq c 13
+  None -> False
+
+#[diverges]
+skip-trailing-ws-then-nl: St -> St
+skip-trailing-ws-then-nl s = case peek-b s of
+  Some c ->
+    if is-space-tab c then skip-trailing-ws-then-nl (advance1 s)
+    else if nat-eq c 10 then advance1 s
+    else if nat-eq c 13 then
+      case peek-n s 1 of
+        Some 10 -> advance-n 2 s
+        _ -> advance1 s
+    else s
+  None -> s
+
+#[diverges]
+trim-ml-ws: St -> St
+trim-ml-ws s = case peek-b s of
+  Some c ->
+    if is-space-tab c || nat-eq c 10 || nat-eq c 13 then trim-ml-ws (advance1 s)
+    else s
+  None -> s
+
+parse-ml-literal-string: St -> Result Error (String, St)
+parse-ml-literal-string s = parse-ml-literal-loop (skip-leading-newline s) Nil
+
+#[diverges]
+parse-ml-literal-loop: St -> List Nat -> Result Error (String, St)
+parse-ml-literal-loop s acc = case peek-b s of
+  None -> syntax-err s "unterminated multi-line literal string"
+  Some 39 ->
+    case (peek-n s 1, peek-n s 2, peek-n s 3, peek-n s 4) of
+      (Some 39, Some 39, Some 39, Some 39) ->
+        Ok (bytes-to-string (nats-to-bytes (reverse (Cons 39 (Cons 39 acc)))), advance-n 5 s)
+      (Some 39, Some 39, Some 39, _) ->
+        Ok (bytes-to-string (nats-to-bytes (reverse (Cons 39 acc))), advance-n 4 s)
+      (Some 39, Some 39, _, _) ->
+        Ok (bytes-to-string (nats-to-bytes (reverse acc)), advance-n 3 s)
+      _ -> parse-ml-literal-loop (advance1 s) (Cons 39 acc)
+  Some 13 ->
+    case peek-n s 1 of
+      Some 10 -> parse-ml-literal-loop (advance-n 2 s) (Cons 10 acc)
+      _ -> syntax-err s "bare carriage return in multi-line literal string"
+  Some c ->
+    if is-control-forbidden c && not (nat-eq c 10) then
+      syntax-err s "control character in multi-line literal string"
+    else parse-ml-literal-loop (advance1 s) (Cons c acc)
+
+decode-basic-escape: St -> List Nat -> Result Error (List Nat, St)
+decode-basic-escape s acc = case peek-b s of
+  None -> syntax-err s "unexpected EOF in escape"
+  Some 98 -> Ok (Cons 8 acc, advance1 s)
+  Some 116 -> Ok (Cons 9 acc, advance1 s)
+  Some 110 -> Ok (Cons 10 acc, advance1 s)
+  Some 102 -> Ok (Cons 12 acc, advance1 s)
+  Some 114 -> Ok (Cons 13 acc, advance1 s)
+  Some 34 -> Ok (Cons 34 acc, advance1 s)
+  Some 92 -> Ok (Cons 92 acc, advance1 s)
+  Some 101 -> Ok (Cons 27 acc, advance1 s)
+  Some 120 -> read-hex-escape 2 (advance1 s) acc
+  Some 117 -> read-hex-escape 4 (advance1 s) acc
+  Some 85 -> read-hex-escape 8 (advance1 s) acc
+  Some _ -> syntax-err s "unknown escape sequence"
+
+read-hex-escape: Nat -> St -> List Nat -> Result Error (List Nat, St)
+read-hex-escape n s acc =
+  and-then (read-hex-digits n 0 s) (\r -> case r of
+    (cp, s1) ->
+      if nat-le cp 1114111 && not (nat-ge cp 55296 && nat-le cp 57343) then
+        Ok (push-utf8 cp acc, s1)
+      else syntax-err s "hex escape out of unicode scalar range")
+
+read-hex-digits: Nat -> Nat -> St -> Result Error (Nat, St)
+read-hex-digits n acc s =
+  if 1 <= n then
+    case peek-b s of
+      Some c ->
+        if is-hex-b c then read-hex-digits (n - 1) (acc * 16 + hex-val c) (advance1 s)
+        else syntax-err s "invalid hex escape"
+      None -> syntax-err s "unexpected EOF in hex escape"
+  else Ok (acc, s)
+
+push-utf8: Nat -> List Nat -> List Nat
+push-utf8 cp acc =
+  if nat-lt cp 128 then Cons cp acc
+  else if nat-lt cp 2048 then
+    let b1 = 192 + div cp 64 in
+    let b2 = 128 + nat/rem cp 64 in
+    Cons b2 (Cons b1 acc)
+  else if nat-lt cp 65536 then
+    let b1 = 224 + div cp 4096 in
+    let b2 = 128 + nat/rem (div cp 64) 64 in
+    let b3 = 128 + nat/rem cp 64 in
+    Cons b3 (Cons b2 (Cons b1 acc))
+  else
+    let b1 = 240 + div cp 262144 in
+    let b2 = 128 + nat/rem (div cp 4096) 64 in
+    let b3 = 128 + nat/rem (div cp 64) 64 in
+    let b4 = 128 + nat/rem cp 64 in
+    Cons b4 (Cons b3 (Cons b2 (Cons b1 acc)))
+
+
+-- ---------------------------------------------------------------------------
+-- Arrays.
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+parse-array-value: St -> Result Error (Value, St)
+parse-array-value s0 =
+  and-then (expect-b 91 "expected '['" s0) (\s1 ->
+    and-then (parse-array-items s1 Nil) (\r -> case r of
+      (xs, s2) -> Ok (TArray xs, s2)))
+
+#[diverges]
+parse-array-items: St -> List Value -> Result Error (List Value, St)
+parse-array-items s0 acc =
+  and-then (skip-flow-ws s0) (\s ->
+    case peek-b s of
+      Some 93 -> Ok (reverse acc, advance1 s)
+      None -> syntax-err s "unterminated array"
+      Some _ ->
+        and-then (parse-value s) (\r -> case r of
+          (v, s1) ->
+            and-then (skip-flow-ws s1) (\s2 ->
+              case peek-b s2 of
+                Some 44 ->
+                  and-then (skip-flow-ws (advance1 s2)) (\s3 ->
+                    case peek-b s3 of
+                      Some 93 -> Ok (reverse (Cons v acc), advance1 s3)
+                      _ -> parse-array-items s3 (Cons v acc))
+                Some 93 -> Ok (reverse (Cons v acc), advance1 s2)
+                _ -> syntax-err s2 "expected ',' or ']' in array")))
+
+
+-- ---------------------------------------------------------------------------
+-- Inline tables (TOML 1.0 + TOML 1.1 multiline & trailing comma).
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+parse-inline-table-value: St -> Result Error (Value, St)
+parse-inline-table-value s0 =
+  and-then (expect-b 123 "expected '{'" s0) (\s1 ->
+    and-then (skip-flow-ws s1) (\s2 ->
+      case peek-b s2 of
+        Some 125 -> Ok (TTable Nil, advance1 s2)
+        _ ->
+          and-then (parse-inline-items s2 Nil) (\r -> case r of
+            (pairs, s3) ->
+              and-then (build-inline-table pairs Nil Nil) (\tbl ->
+                Ok (TTable tbl, s3)))))
+
+#[diverges]
+parse-inline-items: St -> List (List String, Value) -> Result Error (List (List String, Value), St)
+parse-inline-items s0 acc =
+  and-then (skip-flow-ws s0) (\s ->
+    and-then (parse-key-value s) (\r -> case r of
+      (pair, s1) ->
+        and-then (skip-flow-ws s1) (\s2 ->
+          case peek-b s2 of
+            Some 44 ->
+              and-then (skip-flow-ws (advance1 s2)) (\s3 ->
+                case peek-b s3 of
+                  Some 125 -> Ok (reverse (Cons pair acc), advance1 s3)
+                  _ -> parse-inline-items s3 (Cons pair acc))
+            Some 125 -> Ok (reverse (Cons pair acc), advance1 s2)
+            _ -> syntax-err s2 "expected ',' or '}' in inline table")))
+
+build-inline-table: List (List String, Value) -> List (String, Value) -> List (List String) -> Result Error (List (String, Value))
+build-inline-table pairs tbl dotted = case pairs of
+  Nil -> Ok tbl
+  Cons p rest -> case p of
+    (kp, v) ->
+      and-then (insert-path-inline Nil tbl kp v dotted) (\r -> case r of
+        (tbl1, dotted1) -> build-inline-table rest tbl1 dotted1)
+
+insert-path-inline: List String -> List (String, Value) -> List String -> Value -> List (List String) -> Result Error (List (String, Value), List (List String))
+insert-path-inline pref tbl kp v dotted = case kp of
+  Nil -> Err (Syntax 0 "empty key path")
+  Cons k ks -> case ks of
+    Nil ->
+      case lookup-key k tbl of
+        Some _ -> Err (DuplicateKey k)
+        None -> Ok (snoc-kv tbl (k, v), dotted)
+    _ ->
+      let here = pref <> Cons k Nil in
+      case lookup-key k tbl of
+        None ->
+          and-then (insert-path-inline here Nil ks v (Cons here dotted)) (\r -> case r of
+            (sub, dotted1) -> Ok (snoc-kv tbl (k, TTable sub), dotted1))
+        Some (TTable sub) ->
+          if path-member here dotted then
+            and-then (insert-path-inline here sub ks v dotted) (\r -> case r of
+              (sub1, dotted1) -> Ok (replace-key k (TTable sub1) tbl, dotted1))
+          else Err (DuplicateKey (show-kp here))
+        Some _ -> Err (DuplicateKey (show-kp here))
+
+
+-- ---------------------------------------------------------------------------
+-- Scalars: inf/nan, integers (dec/hex/oct/bin), floats, date/time/datetime.
+-- ---------------------------------------------------------------------------
+
+parse-scalar: St -> Result Error (Value, St)
+parse-scalar s0 =
+  let start = st-off s0 in
+  let s1 = scan-scalar-run s0 in
+  let s2 = maybe-absorb-dt-space s1 start in
+  if nat-eq (st-off s2) start then syntax-err s2 "expected value"
+  else
+    let raw-bs = slice-bytes s2 start (st-off s2) in
+    let raw = bytes-to-string (nats-to-bytes raw-bs) in
+    and-then (resolve-scalar s2 raw raw-bs) (\v -> Ok (v, s2))
+
+#[diverges]
+scan-scalar-run: St -> St
+scan-scalar-run s = case peek-b s of
+  Some c -> if is-scalar-char c then scan-scalar-run (advance1 s) else s
+  None -> s
+
+maybe-absorb-dt-space: St -> Nat -> St
+maybe-absorb-dt-space s start =
+  let len = nat-sub-sat (st-off s) start in
+  if nat-eq len 10 && looks-like-just-date (st-src s) start then
+    case (peek-b s, peek-n s 1, peek-n s 2, peek-n s 3) of
+      (Some 32, Some a, Some b, Some 58) ->
+        if is-digit-b a && is-digit-b b then scan-scalar-run (advance1 s)
+        else s
+      _ -> s
+  else s
+
+looks-like-just-date: Bytes -> Nat -> Bool
+looks-like-just-date b off =
+  nat-eq (byte-at b (off + 4)) 45
+    && nat-eq (byte-at b (off + 7)) 45
+    && digits-at-b b off 4
+    && digits-at-b b (off + 5) 2
+    && digits-at-b b (off + 8) 2
+
+resolve-scalar: St -> String -> List Nat -> Result Error Value
+resolve-scalar s raw raw-bs =
+  if str-eq raw "inf" || str-eq raw "+inf" then Ok (TFloat (f64-from-decimal (to-bytes "inf")))
+  else if str-eq raw "-inf" then Ok (TFloat (f64-from-decimal (to-bytes "-inf")))
+  else if str-eq raw "nan" || str-eq raw "+nan" then Ok (TFloat (f64-from-decimal (to-bytes "nan")))
+  else if str-eq raw "-nan" then Ok (TFloat (f64-from-decimal (to-bytes "-nan")))
+  else case raw-bs of
+    Cons 48 (Cons 120 rest) -> parse-radix-int s 16 is-hex-b rest
+    Cons 48 (Cons 111 rest) -> parse-radix-int s 8 is-oct-b rest
+    Cons 48 (Cons 98 rest) -> parse-radix-int s 2 is-bin-b rest
+    _ ->
+      let b = nats-to-bytes raw-bs in
+      case classify-datetime raw b of
+        Some v -> Ok v
+        None ->
+          if looks-like-float raw-bs then parse-float-lit s raw-bs
+          else parse-int-lit s raw-bs
+
+parse-radix-int: St -> Nat -> (Nat -> Bool) -> List Nat -> Result Error Value
+parse-radix-int s base ok-digit body =
+  case clean-underscores body ok-digit Nil False True of
+    (clean, ok) ->
+      if ok && not (is-empty clean) then
+        Ok (TInteger (radix-to-int base clean (int/from-i64 0)))
+      else syntax-err s "invalid radix integer"
+
+radix-to-int: Nat -> List Nat -> Int -> Int
+radix-to-int base ds acc = case ds of
+  Nil -> acc
+  Cons d rest ->
+    radix-to-int base rest (int/add (int/mul acc (to-int base)) (to-int (hex-val d)))
+
+clean-underscores: List Nat -> (Nat -> Bool) -> List Nat -> Bool -> Bool -> (List Nat, Bool)
+clean-underscores xs ok-digit acc last-us at-start = case xs of
+  Nil -> (reverse acc, not last-us && not at-start)
+  Cons c rest ->
+    if nat-eq c 95 then
+      if last-us || at-start then (Nil, False)
+      else clean-underscores rest ok-digit acc True False
+    else if ok-digit c then
+      clean-underscores rest ok-digit (Cons c acc) False False
+    else (Nil, False)
+
+parse-int-lit: St -> List Nat -> Result Error Value
+parse-int-lit s raw-bs =
+  let pair = case raw-bs of
+        Cons 43 r -> (False, r)
+        Cons 45 r -> (True, r)
+        _ -> (False, raw-bs)
+  in case pair of
+    (is-neg, body) ->
+      case clean-underscores body is-digit-b Nil False True of
+        (clean, ok) ->
+          if not ok || is-empty clean then syntax-err s "invalid integer"
+          else case clean of
+            Cons 48 (Cons _ _) -> syntax-err s "leading zero in integer"
+            _ ->
+              let mag = dec-to-int clean (int/from-i64 0) in
+              Ok (TInteger (if is-neg then neg mag else mag))
+
+dec-to-int: List Nat -> Int -> Int
+dec-to-int ds acc = case ds of
+  Nil -> acc
+  Cons c rest ->
+    dec-to-int rest (int/add (int/mul acc (int/from-i64 10)) (int/sub (to-int c) (int/from-i64 48)))
+
+looks-like-float: List Nat -> Bool
+looks-like-float bs = case bs of
+  Cons 46 _ -> True
+  _ -> has-float-marker bs && has-any-digit bs
+
+has-float-marker: List Nat -> Bool
+has-float-marker bs = case bs of
+  Nil -> False
+  Cons c rest ->
+    if nat-eq c 46 || nat-eq c 101 || nat-eq c 69 then True
+    else has-float-marker rest
+
+has-any-digit: List Nat -> Bool
+has-any-digit bs = case bs of
+  Nil -> False
+  Cons c rest -> if is-digit-b c then True else has-any-digit rest
+
+parse-float-lit: St -> List Nat -> Result Error Value
+parse-float-lit s raw-bs =
+  let pair = case raw-bs of
+        Cons 43 r -> (False, r)
+        Cons 45 r -> (True, r)
+        _ -> (False, raw-bs)
+  in case pair of
+    (is-neg, body) ->
+      if not (valid-float-body body) then syntax-err s "invalid float"
+      else
+        let cleaned = strip-underscores body in
+        let signed = if is-neg then Cons 45 cleaned else cleaned in
+        Ok (TFloat (f64-from-decimal (nats-to-bytes signed)))
+
+strip-underscores: List Nat -> List Nat
+strip-underscores bs = case bs of
+  Nil -> Nil
+  Cons c rest -> if nat-eq c 95 then strip-underscores rest else Cons c (strip-underscores rest)
+
+valid-float-body: List Nat -> Bool
+valid-float-body body =
+  let b = nats-to-bytes body in
+  let len = bytes/len b in
+  if nat-eq len 0 then False
+  else
+    let first = byte-at b 0 in
+    let last = byte-at b (nat-sub-sat len 1) in
+    if nat-eq first 95 || nat-eq last 95 || nat-eq first 46 || nat-eq last 46 then False
+    else if nat-eq first 48 && nat-lt 1 len && not (nat-eq (byte-at b 1) 46) && not (nat-eq (byte-at b 1) 101) && not (nat-eq (byte-at b 1) 69) then False
+    else valid-float-scan b 0 len False False
+
+#[diverges]
+valid-float-scan: Bytes -> Nat -> Nat -> Bool -> Bool -> Bool
+valid-float-scan b i len seen-dot seen-exp =
+  if nat-ge i len then True
+  else
+    let c = byte-at b i in
+    if is-digit-b c then valid-float-scan b (i + 1) len seen-dot seen-exp
+    else if nat-eq c 95 then
+      if nat-lt 0 i && is-digit-b (byte-at b (nat-sub-sat i 1)) && nat-lt (i + 1) len && is-digit-b (byte-at b (i + 1)) then
+        valid-float-scan b (i + 1) len seen-dot seen-exp
+      else False
+    else if nat-eq c 46 then
+      if seen-dot || seen-exp then False
+      else if nat-lt 0 i && is-digit-b (byte-at b (nat-sub-sat i 1)) && nat-lt (i + 1) len && is-digit-b (byte-at b (i + 1)) then
+        valid-float-scan b (i + 1) len True seen-exp
+      else False
+    else if nat-eq c 101 || nat-eq c 69 then
+      if seen-exp then False
+      else if nat-lt 0 i && is-digit-b (byte-at b (nat-sub-sat i 1)) && nat-lt (i + 1) len then
+        let nxt = byte-at b (i + 1) in
+        if nat-eq nxt 43 || nat-eq nxt 45 then
+          if nat-lt (i + 2) len && is-digit-b (byte-at b (i + 2)) then
+            valid-float-scan b (i + 2) len seen-dot True
+          else False
+        else if is-digit-b nxt then valid-float-scan b (i + 1) len seen-dot True
+        else False
+      else False
+    else False
+
+
+-- ---------------------------------------------------------------------------
+-- RFC 3339 date / time / datetime validation.
+-- ---------------------------------------------------------------------------
+
+classify-datetime: String -> Bytes -> Option Value
+classify-datetime raw b =
+  let len = bytes/len b in
+  if has-date-shape b len then
+    if nat-eq len 10 then
+      if valid-date b len then Some (TDate raw) else None
+    else
+      if not (valid-date b len) then None
+      else parse-datetime-val raw b len
+  else if has-time-shape b len then
+    if valid-time-part b 0 len then Some (TTime raw) else None
+  else None
+
+has-date-shape: Bytes -> Nat -> Bool
+has-date-shape b len =
+  nat-ge len 10
+    && nat-eq (byte-at b 4) 45
+    && nat-eq (byte-at b 7) 45
+    && digits-at-b b 0 4
+    && digits-at-b b 5 2
+    && digits-at-b b 8 2
+
+has-time-shape: Bytes -> Nat -> Bool
+has-time-shape b len =
+  nat-ge len 5
+    && digits-at-b b 0 2
+    && nat-eq (byte-at b 2) 58
+    && digits-at-b b 3 2
+
+parse-datetime-val: String -> Bytes -> Nat -> Option Value
+parse-datetime-val raw b len =
+  if nat-le len 10 then None
+  else
+    let sep = byte-at b 10 in
+    if not (nat-eq sep 84 || nat-eq sep 116 || nat-eq sep 32) then None
+    else
+      let time-end = case find-offset-start b 11 len of
+            Some idx -> idx
+            None -> len
+      in
+      if valid-time-part b 11 time-end && (nat-eq time-end len || valid-offset b time-end len) then
+        Some (TDateTime raw)
+      else None
+
+#[diverges]
+find-offset-start: Bytes -> Nat -> Nat -> Option Nat
+find-offset-start b i len =
+  if nat-ge i len then None
+  else
+    let c = byte-at b i in
+    if nat-eq c 90 || nat-eq c 122 || nat-eq c 43 || nat-eq c 45 then Some i
+    else find-offset-start b (i + 1) len
+
+valid-time-part: Bytes -> Nat -> Nat -> Bool
+valid-time-part b c end =
+  if nat-lt end (c + 5) then False
+  else if not (digits-at-b b c 2 && nat-eq (byte-at b (c + 2)) 58 && digits-at-b b (c + 3) 2) then False
+  else
+    let hh = parse-digits-b b c 2 0 in
+    let mm = parse-digits-b b (c + 3) 2 0 in
+    if nat-lt 23 hh || nat-lt 59 mm then False
+    else if nat-eq end (c + 5) then True
+    else
+      let sec-end = c + 8 in
+      let frac-start = sec-end + 1 in
+      nat-ge end sec-end
+        && nat-eq (byte-at b (c + 5)) 58
+        && digits-at-b b (c + 6) 2
+        && nat-le (parse-digits-b b (c + 6) 2 0) 60
+        && (nat-eq end sec-end
+          || (nat-lt frac-start end && nat-eq (byte-at b sec-end) 46 && digits-at-b b frac-start (nat-sub-sat end frac-start)))
+
+valid-offset: Bytes -> Nat -> Nat -> Bool
+valid-offset b off len =
+  let rem = nat-sub-sat len off in
+  if nat-eq rem 1 then
+    let c = byte-at b off in
+    nat-eq c 90 || nat-eq c 122
+  else if nat-eq rem 6 then
+    let s = byte-at b off in
+    (nat-eq s 43 || nat-eq s 45)
+      && digits-at-b b (off + 1) 2
+      && nat-eq (byte-at b (off + 3)) 58
+      && digits-at-b b (off + 4) 2
+      && nat-le (parse-digits-b b (off + 1) 2 0) 23
+      && nat-le (parse-digits-b b (off + 4) 2 0) 59
+  else False
+
+valid-date: Bytes -> Nat -> Bool
+valid-date b len =
+  if nat-lt len 10 then False
+  else if not (digits-at-b b 0 4 && digits-at-b b 5 2 && digits-at-b b 8 2) then False
+  else if not (nat-eq (byte-at b 4) 45 && nat-eq (byte-at b 7) 45) then False
+  else
+    let yy = parse-digits-b b 0 4 0 in
+    let mm = parse-digits-b b 5 2 0 in
+    let dd = parse-digits-b b 8 2 0 in
+    nat-ge mm 1 && nat-le mm 12 && nat-ge dd 1 && nat-le dd (days-in-month yy mm)
+
+days-in-month: Nat -> Nat -> Nat
+days-in-month yy mm =
+  if nat-eq mm 2 then (if is-leap-year yy then 29 else 28)
+  else if nat-eq mm 4 || nat-eq mm 6 || nat-eq mm 9 || nat-eq mm 11 then 30
+  else 31
+
+is-leap-year: Nat -> Bool
+is-leap-year y = (nat-eq (nat/rem y 4) 0 && not (nat-eq (nat/rem y 100) 0)) || nat-eq (nat/rem y 400) 0
+
+digits-at-b: Bytes -> Nat -> Nat -> Bool
+digits-at-b b off count =
+  if 1 <= count then
+    if nat-ge off (bytes/len b) then False
+    else if is-digit-b (byte-at b off) then digits-at-b b (off + 1) (count - 1)
+    else False
+  else True
+
+parse-digits-b: Bytes -> Nat -> Nat -> Nat -> Nat
+parse-digits-b b off count acc =
+  if 1 <= count then parse-digits-b b (off + 1) (count - 1) (acc * 10 + nat-sub-sat (byte-at b off) 48)
+  else acc
+
+
+-- ---------------------------------------------------------------------------
+-- Document assembly (BuildState with full conflict checking).
+-- ---------------------------------------------------------------------------
+
+data BuildState
+  | BuildState:
+      List (String, Value) ->
+      List String ->
+      List (List String, Value) ->
+      List (List String) ->
+      List (List String) ->
+      List (List String) ->
+      List (List String) ->
+      List (List String) ->
+      BuildState
+
+empty-bs: BuildState
+empty-bs = BuildState Nil Nil Nil Nil Nil Nil Nil Nil
+
+assemble-document: List TopAction -> Result Error Value
+assemble-document acts =
+  and-then (apply-actions empty-bs acts) (\bs ->
+    and-then (flush-pending bs) (\bs1 -> case bs1 of
+      BuildState root _ _ _ _ _ _ _ -> Ok (TTable root)))
+
+apply-actions: BuildState -> List TopAction -> Result Error BuildState
+apply-actions bs acts = case acts of
+  Nil -> Ok bs
+  Cons a rest -> and-then (apply-action bs a) (\bs1 -> apply-actions bs1 rest)
+
+apply-action: BuildState -> TopAction -> Result Error BuildState
+apply-action bs act = case bs of
+  BuildState _ owner _ tables arrays inl dotted stat -> case act of
+    ATable kp ->
+      if path-member kp tables then Err (DuplicateKey (show-kp kp))
+      else if path-member kp arrays then Err (DuplicateKey (show-kp kp))
+      else if path-member kp inl then Err (DuplicateKey (show-kp kp))
+      else if path-member kp dotted then Err (DuplicateKey (show-kp kp))
+      else if any-ancestor-in kp inl then Err (DuplicateKey (show-kp kp))
+      else if any-ancestor-in kp stat then Err (DuplicateKey (show-kp kp))
+      else
+        and-then (flush-pending bs) (\bs1 -> case bs1 of
+          BuildState root1 _ _ t1 a1 i1 d1 s1 ->
+            and-then (ensure-table-path kp root1) (\root2 ->
+              Ok (BuildState root2 kp Nil (Cons kp t1) a1 i1 d1 s1)))
+    AArrayOf kp ->
+      if path-member kp tables then Err (DuplicateKey (show-kp kp))
+      else if path-member kp stat then Err (DuplicateKey (show-kp kp))
+      else if any-ancestor-in kp inl then Err (DuplicateKey (show-kp kp))
+      else if any-ancestor-in kp stat then Err (DuplicateKey (show-kp kp))
+      else
+        and-then (flush-pending bs) (\bs1 -> case bs1 of
+          BuildState root1 _ _ t1 a1 i1 d1 s1 ->
+            and-then (append-aot kp root1) (\root2 ->
+              let t2 = prune-descendants kp t1 in
+              let a2 = Cons kp (prune-descendants kp a1) in
+              let i2 = prune-descendants kp i1 in
+              let d2 = prune-descendants kp d1 in
+              Ok (BuildState root2 kp Nil t2 a2 i2 d2 s1)))
+    APair kp v ->
+      let full-path = owner <> kp in
+      let prefixes-below = dotted-prefixes owner kp in
+      if path-member full-path tables then Err (DuplicateKey (show-kp full-path))
+      else if path-member full-path arrays then Err (DuplicateKey (show-kp full-path))
+      else if any-ancestor-in full-path inl then Err (DuplicateKey (show-kp full-path))
+      else if any-path-in prefixes-below tables then Err (DuplicateKey (show-kp full-path))
+      else if any-path-in prefixes-below arrays then Err (DuplicateKey (show-kp full-path))
+      else
+        case bs of
+          BuildState root0 cur0 pend0 t0 a0 i0 d0 s0 ->
+            let i1 = case v of
+                  TTable _ -> Cons full-path i0
+                  _ -> i0
+            in
+            let s1 = case v of
+                  TArray _ -> Cons full-path s0
+                  _ -> s0
+            in
+            Ok (BuildState root0 cur0 (Cons (kp, v) pend0) t0 a0 i1 (prefixes-below <> d0) s1)
+
+flush-pending: BuildState -> Result Error BuildState
+flush-pending bs = case bs of
+  BuildState root owner pend t a i d s ->
+    if is-empty pend then Ok bs
+    else
+      and-then (batch-insert-under owner (reverse pend) root) (\root1 ->
+        Ok (BuildState root1 owner Nil t a i d s))
+
+batch-insert-under: List String -> List (List String, Value) -> List (String, Value) -> Result Error (List (String, Value))
+batch-insert-under path pairs tbl = case path of
+  Nil -> insert-locals pairs tbl
+  Cons h hs -> case lookup-key h tbl of
+    None ->
+      and-then (batch-insert-under hs pairs Nil) (\sub ->
+        Ok (snoc-kv tbl (h, TTable sub)))
+    Some (TTable sub) ->
+      and-then (batch-insert-under hs pairs sub) (\sub1 ->
+        Ok (replace-key h (TTable sub1) tbl))
+    Some (TArray xs) ->
+      and-then (update-last-aot hs pairs xs h) (\xs1 ->
+        Ok (replace-key h (TArray xs1) tbl))
+    Some _ -> Err (DuplicateKey h)
+
+update-last-aot: List String -> List (List String, Value) -> List Value -> String -> Result Error (List Value)
+update-last-aot hs pairs xs h = case xs of
+  Nil -> Err (DuplicateKey h)
+  Cons el rest -> case rest of
+    Nil -> case el of
+      TTable lst ->
+        and-then (batch-insert-under hs pairs lst) (\lst1 -> Ok (Cons (TTable lst1) Nil))
+      _ -> Err (DuplicateKey h)
+    _ ->
+      and-then (update-last-aot hs pairs rest h) (\rest1 -> Ok (Cons el rest1))
+
+insert-locals: List (List String, Value) -> List (String, Value) -> Result Error (List (String, Value))
+insert-locals pairs tbl = case pairs of
+  Nil -> Ok tbl
+  Cons p rest -> case p of
+    (kp, v) -> and-then (insert-local kp v tbl) (\tbl1 -> insert-locals rest tbl1)
+
+insert-local: List String -> Value -> List (String, Value) -> Result Error (List (String, Value))
+insert-local kp v tbl = case kp of
+  Nil -> Err (Syntax 0 "empty key path")
+  Cons k ks -> case ks of
+    Nil -> case lookup-key k tbl of
+      Some _ -> Err (DuplicateKey k)
+      None -> Ok (snoc-kv tbl (k, v))
+    _ -> case lookup-key k tbl of
+      None ->
+        and-then (insert-local ks v Nil) (\sub ->
+          Ok (snoc-kv tbl (k, TTable sub)))
+      Some (TTable sub) ->
+        and-then (insert-local ks v sub) (\sub1 ->
+          Ok (replace-key k (TTable sub1) tbl))
+      Some _ -> Err (DuplicateKey k)
+
+ensure-table-path: List String -> List (String, Value) -> Result Error (List (String, Value))
+ensure-table-path path tbl = case path of
+  Nil -> Ok tbl
+  Cons k ks -> case lookup-key k tbl of
+    None ->
+      and-then (ensure-table-path ks Nil) (\sub ->
+        Ok (snoc-kv tbl (k, TTable sub)))
+    Some (TTable sub) ->
+      and-then (ensure-table-path ks sub) (\sub1 ->
+        Ok (replace-key k (TTable sub1) tbl))
+    Some (TArray xs) ->
+      and-then (ensure-in-last-aot ks xs k) (\xs1 ->
+        Ok (replace-key k (TArray xs1) tbl))
+    Some _ -> Err (DuplicateKey k)
+
+ensure-in-last-aot: List String -> List Value -> String -> Result Error (List Value)
+ensure-in-last-aot ks xs k = case xs of
+  Nil -> Err (DuplicateKey k)
+  Cons el rest -> case rest of
+    Nil -> case el of
+      TTable lst ->
+        and-then (ensure-table-path ks lst) (\lst1 -> Ok (Cons (TTable lst1) Nil))
+      _ -> Err (DuplicateKey k)
+    _ ->
+      and-then (ensure-in-last-aot ks rest k) (\rest1 -> Ok (Cons el rest1))
+
+append-aot: List String -> List (String, Value) -> Result Error (List (String, Value))
+append-aot path tbl = case path of
+  Nil -> Err (Syntax 0 "empty array-of-tables key")
+  Cons k ks -> case ks of
+    Nil -> case lookup-key k tbl of
+      None -> Ok (snoc-kv tbl (k, TArray (Cons (TTable Nil) Nil)))
+      Some (TArray xs) -> Ok (replace-key k (TArray (snoc-val xs (TTable Nil))) tbl)
+      Some _ -> Err (DuplicateKey k)
+    _ -> case lookup-key k tbl of
+      None ->
+        and-then (append-aot ks Nil) (\sub ->
+          Ok (snoc-kv tbl (k, TTable sub)))
+      Some (TTable sub) ->
+        and-then (append-aot ks sub) (\sub1 ->
+          Ok (replace-key k (TTable sub1) tbl))
+      Some (TArray xs) ->
+        and-then (append-in-last-aot ks xs k) (\xs1 ->
+          Ok (replace-key k (TArray xs1) tbl))
+      Some _ -> Err (DuplicateKey k)
+
+append-in-last-aot: List String -> List Value -> String -> Result Error (List Value)
+append-in-last-aot ks xs k = case xs of
+  Nil -> Err (DuplicateKey k)
+  Cons el rest -> case rest of
+    Nil -> case el of
+      TTable lst ->
+        and-then (append-aot ks lst) (\lst1 -> Ok (Cons (TTable lst1) Nil))
+      _ -> Err (DuplicateKey k)
+    _ ->
+      and-then (append-in-last-aot ks rest k) (\rest1 -> Ok (Cons el rest1))
+
+
+-- ---------------------------------------------------------------------------
+-- Path and table lookup helpers.
+-- ---------------------------------------------------------------------------
+
+show-kp: List String -> String
+show-kp kp = join-strings "." kp
+
+path-eq: List String -> List String -> Bool
+path-eq a b = case a of
+  Nil -> case b of
+    Nil -> True
+    Cons _ _ -> False
+  Cons x xs -> case b of
+    Nil -> False
+    Cons y ys -> if str-eq x y then path-eq xs ys else False
+
+path-member: List String -> List (List String) -> Bool
+path-member p ps = case ps of
+  Nil -> False
+  Cons h t -> if path-eq p h then True else path-member p t
+
+is-strict-descendant: List String -> List String -> Bool
+is-strict-descendant pref path = case pref of
+  Nil -> case path of
+    Nil -> False
+    Cons _ _ -> True
+  Cons x xs -> case path of
+    Nil -> False
+    Cons y ys -> if str-eq x y then is-strict-descendant xs ys else False
+
+prune-descendants: List String -> List (List String) -> List (List String)
+prune-descendants pref ps = case ps of
+  Nil -> Nil
+  Cons h t ->
+    if is-strict-descendant pref h then prune-descendants pref t
+    else Cons h (prune-descendants pref t)
+
+proper-prefixes: List String -> List (List String)
+proper-prefixes kp = proper-prefixes-go Nil kp
+
+proper-prefixes-go: List String -> List String -> List (List String)
+proper-prefixes-go acc kp = case kp of
+  Nil -> Nil
+  Cons _ Nil -> Nil
+  Cons h t ->
+    let next = acc <> Cons h Nil in
+    Cons next (proper-prefixes-go next t)
+
+dotted-prefixes: List String -> List String -> List (List String)
+dotted-prefixes owner kp = proper-prefixes-go owner kp
+
+any-ancestor-in: List String -> List (List String) -> Bool
+any-ancestor-in kp set = any-path-in (proper-prefixes kp) set
+
+any-path-in: List (List String) -> List (List String) -> Bool
+any-path-in ps set = case ps of
+  Nil -> False
+  Cons h t -> if path-member h set then True else any-path-in t set
+
+lookup-key: String -> List (String, Value) -> Option Value
+lookup-key k tbl = case tbl of
+  Nil -> None
+  Cons p rest -> case p of
+    (k1, v) -> if str-eq k k1 then Some v else lookup-key k rest
+
+replace-key: String -> Value -> List (String, Value) -> List (String, Value)
+replace-key k v tbl = case tbl of
+  Nil -> Nil
+  Cons p rest -> case p of
+    (k1, v1) ->
+      if str-eq k k1 then Cons (k1, v) rest
+      else Cons (k1, v1) (replace-key k v rest)
+
+snoc-kv: List (String, Value) -> (String, Value) -> List (String, Value)
+snoc-kv xs x = xs <> Cons x Nil
+
+snoc-val: List Value -> Value -> List Value
+snoc-val xs x = xs <> Cons x Nil
+
+
+-- ---------------------------------------------------------------------------
+-- Encoder (deterministic 3-group emission order).
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+emit-entries-of: List String -> List (String, Value) -> List String
+emit-entries-of path es =
+  let l1 = emit-values (filter-values es) in
+  let l2 = emit-tables path (filter-tables es) in
+  let l3 = emit-aots path (filter-aots es) in
+  l1 <> (l2 <> l3)
+
+is-table-val: Value -> Bool
+is-table-val v = case v of
+  TTable _ -> True
+  _ -> False
+
+is-aot-val: Value -> Bool
+is-aot-val v = case v of
+  TArray xs -> case xs of
+    Nil -> False
+    Cons _ _ -> all-tables xs
+  _ -> False
+
+all-tables: List Value -> Bool
+all-tables xs = case xs of
+  Nil -> True
+  Cons h t -> if is-table-val h then all-tables t else False
+
+filter-values: List (String, Value) -> List (String, Value)
+filter-values es = case es of
+  Nil -> Nil
+  Cons e rest -> case e of
+    (k, v) ->
+      if is-table-val v || is-aot-val v then filter-values rest
+      else Cons (k, v) (filter-values rest)
+
+filter-tables: List (String, Value) -> List (String, Value)
+filter-tables es = case es of
+  Nil -> Nil
+  Cons e rest -> case e of
+    (k, v) -> if is-table-val v then Cons (k, v) (filter-tables rest) else filter-tables rest
+
+filter-aots: List (String, Value) -> List (String, Value)
+filter-aots es = case es of
+  Nil -> Nil
+  Cons e rest -> case e of
+    (k, v) -> if is-aot-val v then Cons (k, v) (filter-aots rest) else filter-aots rest
+
+emit-values: List (String, Value) -> List String
+emit-values es = case es of
+  Nil -> Nil
+  Cons e rest -> case e of
+    (k, v) ->
+      Cons (string/concat (enc-key k) (string/concat " = " (encode-inline-value v))) (emit-values rest)
+
+header-line: String -> String -> List String -> String
+header-line open close path = string/concat open (string/concat (enc-path path) close)
+
+#[diverges]
+emit-tables: List String -> List (String, Value) -> List String
+emit-tables path es = case es of
+  Nil -> Nil
+  Cons e rest -> case e of
+    (k, v) ->
+      let p2 = path <> Cons k Nil in
+      let body = case v of
+            TTable kvs -> emit-entries-of p2 kvs
+            _ -> Nil
+      in
+      Cons (header-line "[" "]" p2) (body <> emit-tables path rest)
+
+#[diverges]
+emit-aots: List String -> List (String, Value) -> List String
+emit-aots path es = case es of
+  Nil -> Nil
+  Cons e rest -> case e of
+    (k, v) ->
+      let p2 = path <> Cons k Nil in
+      let block = case v of
+            TArray xs -> emit-aot-elements p2 xs
+            _ -> Nil
+      in
+      block <> emit-aots path rest
+
+#[diverges]
+emit-aot-elements: List String -> List Value -> List String
+emit-aot-elements p es = case es of
+  Nil -> Nil
+  Cons el rest ->
+    let body = case el of
+          TTable kvs -> emit-entries-of p kvs
+          _ -> Nil
+    in
+    Cons (header-line "[[" "]]" p) (body <> emit-aot-elements p rest)
+
+encode-inline-value: Value -> String
+encode-inline-value v = case v of
+  TString s -> write-basic-string s
+  TInteger n -> int-to-string n
+  TFloat f -> write-float f
+  TBool b -> if b then "true" else "false"
+  TDateTime s -> s
+  TDate s -> s
+  TTime s -> s
+  TArray xs -> string/concat "[" (string/concat (join-strings ", " (encode-array-elems xs)) "]")
+  TTable kvs ->
+    if is-empty kvs then "{}"
+    else string/concat "{ " (string/concat (join-strings ", " (encode-inline-pairs kvs)) " }")
+
+encode-array-elems: List Value -> List String
+encode-array-elems xs = case xs of
+  Nil -> Nil
+  Cons h t -> Cons (encode-inline-value h) (encode-array-elems t)
+
+encode-inline-pairs: List (String, Value) -> List String
+encode-inline-pairs kvs = case kvs of
+  Nil -> Nil
+  Cons p rest -> case p of
+    (k, v) ->
+      Cons (string/concat (enc-key k) (string/concat " = " (encode-inline-value v))) (encode-inline-pairs rest)
+
+write-float: F64 -> String
+write-float f =
+  if is-na-nf64 f then "nan"
+  else if is-infinite-f64 f then (if sign-bit-f64 f then "-inf" else "inf")
+  else bytes-to-string (f64-to-decimal f)
+
+enc-key: String -> String
+enc-key k =
+  if is-empty (unpack k) then write-basic-string k
+  else if all-bare-chars (unpack k) then k
+  else write-basic-string k
+
+all-bare-chars: List Char -> Bool
+all-bare-chars cs = case cs of
+  Nil -> True
+  Cons c rest -> if is-bare-key-char (code c) then all-bare-chars rest else False
+
+enc-path: List String -> String
+enc-path ks = case ks of
+  Nil -> empty
+  Cons k rest -> case rest of
+    Nil -> enc-key k
+    _ -> string/concat (enc-key k) (string/concat "." (enc-path rest))
+
+write-basic-string: String -> String
+write-basic-string s = string/concat "\"" (string/concat (write-chars (unpack s)) "\"")
+
+write-chars: List Char -> String
+write-chars cs = case cs of
+  Nil -> empty
+  Cons c rest -> string/concat (write-char c) (write-chars rest)
+
+write-char: Char -> String
+write-char c =
+  let cp = code c in
+  if nat-eq cp 34 then "\\\""
+  else if nat-eq cp 92 then "\\\\"
+  else if nat-eq cp 8 then "\\b"
+  else if nat-eq cp 9 then "\\t"
+  else if nat-eq cp 10 then "\\n"
+  else if nat-eq cp 12 then "\\f"
+  else if nat-eq cp 13 then "\\r"
+  else if nat-lt cp 32 || nat-eq cp 127 then string/concat "\\u" (hex4 cp)
+  else char-string c
+
+hex4: Nat -> String
+hex4 cp =
+  string/concat (hex-digit (div cp 4096))
+    (string/concat (hex-digit (nat/rem (div cp 256) 16))
+      (string/concat (hex-digit (nat/rem (div cp 16) 16))
+        (hex-digit (nat/rem cp 16))))
+
+hex-digit: Nat -> String
+hex-digit n =
+  if nat-lt n 10 then nat-to-string n
+  else if nat-eq n 10 then "a"
+  else if nat-eq n 11 then "b"
+  else if nat-eq n 12 then "c"
+  else if nat-eq n 13 then "d"
+  else if nat-eq n 14 then "e"
+  else "f"

@@ -132,17 +132,17 @@ fn net_http_hpack_manifest_abi_and_no_alloc_check() {
             .unwrap_or_else(|| panic!("missing layout for {name} in {}", iface.module))
     }
 
-    assert_eq!(layout_of(static_iface, "HpackStaticMatch").size, 8);
-    assert_eq!(layout_of(huff_iface, "HpackHuffmanTable").size, 16);
+    assert_eq!(layout_of(static_iface, "StaticMatch").size, 8);
+    assert_eq!(layout_of(huff_iface, "Table").size, 16);
     assert_eq!(layout_of(huff_iface, "HpackHuffmanResult").size, 8);
-    assert_eq!(layout_of(codec_iface, "HpackIntResult").size, 16);
-    assert_eq!(layout_of(codec_iface, "HpackWriteResult").size, 8);
-    assert_eq!(layout_of(codec_iface, "HpackHeader").size, 20);
-    assert_eq!(layout_of(codec_iface, "HpackDecodeResult").size, 16);
-    assert_eq!(layout_of(codec_iface, "HpackDynEntry").size, 24);
-    assert_eq!(layout_of(codec_iface, "HpackDynamicTable").size, 16);
-    assert_eq!(layout_of(codec_iface, "HpackDecoder").size, 32);
-    assert_eq!(layout_of(codec_iface, "HpackEncoder").size, 32);
+    assert_eq!(layout_of(codec_iface, "IntResult").size, 16);
+    assert_eq!(layout_of(codec_iface, "WriteResult").size, 8);
+    assert_eq!(layout_of(codec_iface, "Header").size, 20);
+    assert_eq!(layout_of(codec_iface, "DecodeResult").size, 16);
+    assert_eq!(layout_of(codec_iface, "DynEntry").size, 24);
+    assert_eq!(layout_of(codec_iface, "DynamicTable").size, 16);
+    assert_eq!(layout_of(codec_iface, "Decoder").size, 32);
+    assert_eq!(layout_of(codec_iface, "Encoder").size, 32);
 
     let assert_no_alloc = |iface: &cinch::interface::Iface, fn_name: &str| {
         let entry = iface
@@ -160,48 +160,48 @@ fn net_http_hpack_manifest_abi_and_no_alloc_check() {
     };
 
     for f in [
-        "hpack-static-name",
-        "hpack-static-value",
-        "hpack-static-name-len",
-        "hpack-static-value-len",
-        "hpack-static-from-known",
-        "hpack-static-to-known",
-        "hpack-static-write-name-dma",
-        "hpack-static-write-value-dma",
-        "hpack-static-match-known-dma",
-        "hpack-static-match-dma",
-        "hpack-is-sensitive-known",
-        "hpack-is-sensitive-name-dma",
+        "static-name",
+        "static-value",
+        "static-name-len",
+        "static-value-len",
+        "static-from-known",
+        "static-to-known",
+        "static-write-name-dma",
+        "static-write-value-dma",
+        "match-known-dma",
+        "match-dma",
+        "is-sensitive-known",
+        "is-sensitive-name-dma",
     ] {
         assert_no_alloc(static_iface, f);
     }
 
     for f in [
-        "hpack-huffman-entry",
-        "hpack-huffman-code",
-        "hpack-huffman-len",
-        "hpack-huffman-encode-len",
-        "hpack-huffman-encode-len-pure",
-        "hpack-huffman-encode-raw",
-        "hpack-huffman-decode-raw",
+        "huffman-entry",
+        "huffman-code",
+        "huffman-len",
+        "huffman-encode-len",
+        "huffman-encode-len-pure",
+        "huffman-encode-raw",
+        "huffman-decode-raw",
     ] {
         assert_no_alloc(huff_iface, f);
     }
 
     for f in [
-        "hpack-encode-int-raw",
-        "hpack-decode-int-raw",
-        "hpack-decode-int-u32-raw",
-        "hpack-dyn-set-max-size",
-        "hpack-dyn-insert",
-        "hpack-dyn-get",
-        "hpack-dyn-find",
-        "hpack-encode-string-raw",
-        "hpack-encode-indexed",
-        "hpack-encode-table-size-update",
-        "hpack-encode-header",
-        "hpack-encode-header-with-mode",
-        "hpack-decode-block",
+        "encode-int-raw",
+        "decode-int-raw",
+        "decode-int-u32-raw",
+        "dyn-set-max-size",
+        "dyn-insert",
+        "dyn-get",
+        "dyn-find",
+        "encode-string-raw",
+        "encode-indexed",
+        "encode-table-size-update",
+        "encode-header",
+        "encode-header-with-mode",
+        "decode-block",
     ] {
         assert_no_alloc(codec_iface, f);
     }

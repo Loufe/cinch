@@ -1,16 +1,22 @@
 -- Compile-time module-local syntax, admitted with the interface and rechecked
 -- by the ordinary elaborator. This table grants no source import names.
+import data/hash-map as hash-map
+import data/list as list
+import cinch/ast as ast
+import data/string as string
+import data/bool as bool
+import data/nat as nat
 import cinch/ast
 import cinch/ast/codec (decode-law-kind, default-expression, default-local, default-type, portable-default-clauses, portable-law-syntax, qualify-default-clauses, source-clauses-document, source-identity-expr, source-identity-type, source-law-document)
 import cinch/builtin/names (primitive-type-names)
 import cinch/document
 import cinch/nominal (interface-global, raw-interface-global, valid-raw-interface-global, resolved-entry-valid, global-data-core-nil, global-data-core-cons, global-algebra-arithmetic-nonzero)
-import data/string (string-byte-length, string-has-prefix)
+import data/string (byte-length, has-prefix)
 import text/lex/token (Span)
 import algebra/semigroup
 import data/list (sort-by, elem, foldr)
 import data/ordering (Ordering, LT, EQ, GT)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 
 export native-declaration-document, native-source-closure, native-module-valid
 export native-source-dependencies, native-source-unsupported, native-source-bindings
@@ -25,7 +31,7 @@ field: String -> Json -> Json
 field key doc = case doc of JObj name value rest -> if key == name then value else field key rest; other -> JNull
 text: Json -> String
 text doc = case doc of JStr value -> value; other -> ""
-keys: List String -> Json -> Bool
+keys: list/List String -> Json -> Bool
 keys allowed doc = case doc of
   JObj name value rest -> elem name allowed && keys allowed rest
   JObjEnd -> True
@@ -36,17 +42,17 @@ reference: String -> Option String
 reference name = if name == "data/core.Nil" then Some global-data-core-nil
   else if name == "data/core.Cons" then Some global-data-core-cons
   else if valid-raw-interface-global name then Some name
-  else if string-has-prefix "b." name
+  else if has-prefix "b." name
     || elem name primitive-type-names
     || elem name ["True", "False", "Type", "Effect", "Prop"] then Some name
   else None
-array: List Json -> Json
+array: list/List Json -> Json
 array values = foldr JArr JArrEnd values
 optional-type: Option TypeExpr -> Json
 optional-type ty = case ty of Some value -> source-identity-type value; None -> JNull
-params-document: List TypeParam -> Json
+params-document: list/List TypeParam -> Json
 params-document params = foldr (\p acc -> JArr (array [JStr ((p: TypeParam).name), JBool (p.is-implicit), optional-type (p.kind)]) acc) JArrEnd params
-fields-document: List (String, TypeExpr) -> Json
+fields-document: list/List (String, TypeExpr) -> Json
 fields-document fields = foldr (\(name, ty) acc -> JArr (array [JStr name, source-identity-type ty]) acc) JArrEnd fields
 
 -- Encode and qualify definition-site names before publishing.
@@ -131,45 +137,45 @@ native-let-bindings syntax = case syntax of
   other -> JNull
 native-sort-declarations: Json -> Json
 native-sort-declarations declarations = native-unkey (sort-by native-key-order (native-keyed declarations))
-native-keyed: Json -> List (String, Json)
+native-keyed: Json -> list/List (String, Json)
 native-keyed declarations = case declarations of
   JArr first rest -> (canonical-json first, first) : native-keyed rest
   other -> []
 native-key-order: (String, Json) -> (String, Json) -> Ordering
 native-key-order first second = case (first, second) of
-  ((a, row), (b, other)) -> let order = string-compare a b in if order < 0 then LT else if order > 0 then GT else EQ
-native-unkey: List (String, Json) -> Json
+  ((a, row), (b, other)) -> let order = string/compare a b in if order < 0 then LT else if order > 0 then GT else EQ
+native-unkey: list/List (String, Json) -> Json
 native-unkey rows = foldr (\(key, row) acc -> JArr row acc) JArrEnd rows
 
-collect-fun-clauses: List Decl -> HashMap String (List (List Pat, Expr))
+collect-fun-clauses: list/List Decl -> HashMap String (list/List (list/List Pat, Expr))
 collect-fun-clauses declarations = case declarations of
-  [] -> hash-map-empty
+  [] -> empty
   (DFun sp name clauses) : rest ->
     let more = collect-fun-clauses rest in
-    let existing = case hash-map-lookup name more of Some cs -> cs; None -> [] in
-    hash-map-insert name (clauses <> existing) more
+    let existing = case hash-map/lookup name more of Some cs -> cs; None -> [] in
+    hash-map/insert name (clauses <> existing) more
   other : rest -> collect-fun-clauses rest
-collect-record-names: List Decl -> HashMap String () -> HashMap String ()
+collect-record-names: list/List Decl -> HashMap String () -> HashMap String ()
 collect-record-names declarations acc = case declarations of
   [] -> acc
-  (DRecord sp name params fields) : rest -> collect-record-names rest (hash-map-insert name () acc)
-  (DCodata sp name params fields) : rest -> collect-record-names rest (hash-map-insert name () acc)
+  (DRecord sp name params fields) : rest -> collect-record-names rest (hash-map/insert name () acc)
+  (DCodata sp name params fields) : rest -> collect-record-names rest (hash-map/insert name () acc)
   other : rest -> collect-record-names rest acc
-merge-fun-declarations: List Decl -> HashMap String () -> HashMap String (List (List Pat, Expr)) -> HashMap String () -> List Decl
+merge-fun-declarations: list/List Decl -> HashMap String () -> HashMap String (list/List (list/List Pat, Expr)) -> HashMap String () -> list/List Decl
 merge-fun-declarations declarations records grouped seen = case declarations of
   [] -> []
-  (DFun sp name clauses) : rest -> case hash-map-lookup name seen of
+  (DFun sp name clauses) : rest -> case hash-map/lookup name seen of
     Some unit -> merge-fun-declarations rest records grouped seen
     None ->
-      let all = case hash-map-lookup name grouped of Some cs -> cs; None -> clauses in
-      (DFun sp name all) : (merge-fun-declarations rest records grouped (hash-map-insert name () seen))
-  (DData sp name params ctors) : rest -> case hash-map-lookup name records of
+      let all = case hash-map/lookup name grouped of Some cs -> cs; None -> clauses in
+      (DFun sp name all) : (merge-fun-declarations rest records grouped (hash-map/insert name () seen))
+  (DData sp name params ctors) : rest -> case hash-map/lookup name records of
     Some unit -> merge-fun-declarations rest records grouped seen
     None -> (DData sp name params ctors) : (merge-fun-declarations rest records grouped seen)
   other : rest -> other : (merge-fun-declarations rest records grouped seen)
-native-group-declarations: List Decl -> List Decl
+native-group-declarations: list/List Decl -> list/List Decl
 native-group-declarations declarations =
-  merge-fun-declarations declarations (collect-record-names declarations hash-map-empty) (collect-fun-clauses declarations) hash-map-empty
+  merge-fun-declarations declarations (collect-record-names declarations empty) (collect-fun-clauses declarations) empty
 
 qualify-top-name: (String -> Option String) -> String -> String
 qualify-top-name globals name = if name == "main" then interface-global "Main.main" else qualify-name globals name
@@ -251,7 +257,7 @@ declaration-document: Decl -> Option Json
 declaration-document declaration = declaration-document-f (decl-doc-size declaration + 4) declaration
 
 #[decreases(fuel)]
-declarations-document-f: Nat -> List Decl -> Option Json
+declarations-document-f: Nat -> list/List Decl -> Option Json
 declarations-document-f fuel declarations =
   if fuel == 0 then None
   else case declarations of
@@ -260,19 +266,19 @@ declarations-document-f fuel declarations =
       (Some first, Some more) -> Some (JArr first more)
       other -> None)
 
-declarations-document: List Decl -> Option Json
+declarations-document: list/List Decl -> Option Json
 declarations-document declarations = declarations-document-f 10000 declarations
 
-decode-params: Span -> (String -> Option String) -> Json -> Option (List TypeParam)
+decode-params: Span -> (String -> Option String) -> Json -> Option (list/List TypeParam)
 decode-params sp globals syntax = case syntax of
   JArrEnd -> Some []
   JArr (JArr (JStr name) (JArr (JBool flag) (JArr kind JArrEnd))) rest ->
-    if not (default-local name) then None else
+    if bool/not (default-local name) then None else
     (case (decode-law-kind sp (portable-type-reference globals) kind, decode-params sp globals rest) of
       (Some annotation, Some more) -> Some ((TypeParam sp name annotation flag) : more)
       other -> None)
   other -> None
-decode-fields: Span -> (String -> Option String) -> Bool -> Json -> Option (List (String, TypeExpr))
+decode-fields: Span -> (String -> Option String) -> Bool -> Json -> Option (list/List (String, TypeExpr))
 decode-fields sp globals constructors syntax = case syntax of
   JArrEnd -> Some []
   JArr (JArr (JStr name) (JArr annotation JArrEnd)) rest ->
@@ -280,14 +286,14 @@ decode-fields sp globals constructors syntax = case syntax of
       (Some identity, Some ty, Some more) -> Some ((identity, ty) : more)
       other -> None)
   other -> None
-decode-declarations: Span -> (String -> Option String) -> Json -> Option (List Decl)
+decode-declarations: Span -> (String -> Option String) -> Json -> Option (list/List Decl)
 decode-declarations sp globals syntax = case syntax of
   JArrEnd -> Some []
   JArr first rest -> (case (decode-declaration sp globals first, decode-declarations sp globals rest) of
     (Some declaration, Some more) -> Some (declaration : more)
     other -> None)
   other -> None
-decode-schema2-declarations: Span -> (String -> Option String) -> Json -> List Decl
+decode-schema2-declarations: Span -> (String -> Option String) -> Json -> list/List Decl
 decode-schema2-declarations sp globals syntax = case syntax of
   JArrEnd -> []
   JArr first rest -> case decode-declaration sp globals first of
@@ -332,22 +338,22 @@ decode-declaration sp globals syntax = case syntax of
 
 native-source-bindings: Json -> Json
 native-source-bindings doc = field "bindings" (field "native_module" (field "exports" doc))
-native-source-unsupported: Json -> List String
+native-source-unsupported: Json -> list/List String
 native-source-unsupported doc = identity-strings (field "unsupported" (field "native_module" (field "exports" doc)))
-identity-strings: Json -> List String
+identity-strings: Json -> list/List String
 identity-strings rows = case rows of JArr (JStr identity) rest -> interface-global identity : identity-strings rest; other -> []
-native-source-dependencies: Json -> List String
+native-source-dependencies: Json -> list/List String
 native-source-dependencies doc = dependency-names (field "imports" doc)
-dependency-names: Json -> List String
+dependency-names: Json -> list/List String
 dependency-names rows = case rows of JArr row rest -> text (field "module" row) : dependency-names rest; other -> []
 -- Strict tables are decoded during validation. Keep that exact syntax for
 -- the caller, with the caller's span, instead of decoding every body twice.
 -- Tagged tables intentionally permit unsupported rows and decode on demand.
 data CheckedNativeTable
-  | StrictNative: List Decl -> CheckedNativeTable
+  | StrictNative: list/List Decl -> CheckedNativeTable
   | TaggedNative: Json -> CheckedNativeTable
 
-native-source-closure: Span -> Json -> Result String (List Decl)
+native-source-closure: Span -> Json -> Result String (list/List Decl)
 native-source-closure sp doc = case field "native_module" (field "exports" doc) of
   JNull -> Ok []
   table -> case check-native-table sp doc table of
@@ -357,7 +363,7 @@ native-source-closure sp doc = case field "native_module" (field "exports" doc) 
 
 owned: String -> String -> Bool
 owned home identity =
-  string-byte-length identity > string-byte-length home + 1 && string-has-prefix (home <> ".") identity
+  byte-length identity > byte-length home + 1 && has-prefix (home <> ".") identity
 native-defining-identity: String -> String -> Bool
 native-defining-identity home identity = owned home identity
 declaration-owned: String -> Decl -> Bool
@@ -371,9 +377,9 @@ declaration-owned home declaration = case declaration of
   other -> case decl-name declaration of Some name -> owned-name home name; None -> False
 owned-name: String -> String -> Bool
 owned-name home name = case raw-interface-global name of Some identity -> owned home identity; None -> False
-fields-owned: String -> List (String, TypeExpr) -> Bool
+fields-owned: String -> list/List (String, TypeExpr) -> Bool
 fields-owned home fields = all (\(name, ty) -> owned-name home name) fields
-declarations-owned: String -> List Decl -> Bool
+declarations-owned: String -> list/List Decl -> Bool
 declarations-owned home declarations = all (declaration-owned home) declarations
 class-members-owned: String -> String -> Decl -> Bool
 class-members-owned home owner declarations = case declarations of
@@ -398,75 +404,75 @@ bindings-valid-map: String -> Json -> HashMap String Json -> Option (HashMap Str
 bindings-valid-map home rows seen = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
     if keys ["identity", "resolved", "mutator"] row && owned home identity
-      && (case hash-map-lookup identity seen of None -> True; Some _ -> False)
+      && (case hash-map/lookup identity seen of None -> True; Some _ -> False)
       && resolved-entry-valid row && (case field "resolved" row of JNull -> False; other -> True)
       && (case field "mutator" row of JBool flag -> True; other -> False)
-    then bindings-valid-map home rest (hash-map-insert identity row seen)
+    then bindings-valid-map home rest (hash-map/insert identity row seen)
     else None
   JArrEnd -> Some seen
   other -> None
 unsupported-valid-map: String -> Json -> HashMap String Json -> HashMap String () -> Bool
 unsupported-valid-map home rows bindings seen = case rows of
   JArr (JStr identity) rest -> owned home identity
-    && (case hash-map-lookup identity bindings of None -> True; Some _ -> False)
-    && (case hash-map-lookup identity seen of None -> True; Some _ -> False)
-    && unsupported-valid-map home rest bindings (hash-map-insert identity () seen)
+    && (case hash-map/lookup identity bindings of None -> True; Some _ -> False)
+    && (case hash-map/lookup identity seen of None -> True; Some _ -> False)
+    && unsupported-valid-map home rest bindings (hash-map/insert identity () seen)
   JArrEnd -> True
   other -> False
-declaration-indexes: List Decl -> (HashMap String (), HashMap String ()) -> (HashMap String (), HashMap String ())
+declaration-indexes: list/List Decl -> (HashMap String (), HashMap String ()) -> (HashMap String (), HashMap String ())
 declaration-indexes declarations acc = case declarations of
   [] -> acc
   declaration : rest -> case (declaration, acc) of
     (DFun sp symbol clauses, (funs, markers)) ->
-      declaration-indexes rest (hash-map-insert symbol () funs, markers)
+      declaration-indexes rest (hash-map/insert symbol () funs, markers)
     (DMutateAttr sp symbol (Ok (MkMutateAttrSpec MutatePluginKind [])), (funs, markers)) ->
-      declaration-indexes rest (funs, hash-map-insert symbol () markers)
+      declaration-indexes rest (funs, hash-map/insert symbol () markers)
     (other, pair) -> declaration-indexes rest pair
-functions-bound-map: List Decl -> HashMap String Json -> HashMap String () -> Bool
+functions-bound-map: list/List Decl -> HashMap String Json -> HashMap String () -> Bool
 functions-bound-map declarations bindings seen = case declarations of
   [] -> True
   (DFun sp name clauses) : rest -> (case raw-interface-global name of
-    Some identity -> (case (hash-map-lookup identity seen, hash-map-lookup identity bindings) of
-      (None, Some _) -> functions-bound-map rest bindings (hash-map-insert identity () seen)
+    Some identity -> (case (hash-map/lookup identity seen, hash-map/lookup identity bindings) of
+      (None, Some _) -> functions-bound-map rest bindings (hash-map/insert identity () seen)
       other -> False)
     None -> False)
   (DPrim sp name ty specification bodies) : rest -> (case raw-interface-global name of
-    Some identity -> (case hash-map-lookup identity seen of
-      None -> functions-bound-map rest bindings (hash-map-insert identity () seen)
+    Some identity -> (case hash-map/lookup identity seen of
+      None -> functions-bound-map rest bindings (hash-map/insert identity () seen)
       Some _ -> False)
     None -> False)
   other : rest -> functions-bound-map rest bindings seen
-public-rows-map: Json -> HashMap String (List Json) -> Option (HashMap String (List Json))
+public-rows-map: Json -> HashMap String (list/List Json) -> Option (HashMap String (list/List Json))
 public-rows-map rows acc = case rows of
   JArr row rest ->
     let sym = text (field "symbol" row) in
-    let prev = case hash-map-lookup sym acc of Some rs -> rs; None -> [] in
-    public-rows-map rest (hash-map-insert sym (row : prev) acc)
+    let prev = case hash-map/lookup sym acc of Some rs -> rs; None -> [] in
+    public-rows-map rest (hash-map/insert sym (row : prev) acc)
   JArrEnd -> Some acc
   other -> None
-public-binding-match-rows: Json -> List Json -> Bool
+public-binding-match-rows: Json -> list/List Json -> Bool
 public-binding-match-rows binding rows = case rows of
   [] -> True
   row : rest -> json-eq (field "resolved" binding) (field "resolved" row) && public-binding-match-rows binding rest
-bindings-match-map: Json -> HashMap String () -> HashMap String () -> HashMap String (List Json) -> Bool
+bindings-match-map: Json -> HashMap String () -> HashMap String () -> HashMap String (list/List Json) -> Bool
 bindings-match-map rows funs markers public = case rows of
   JArr row rest ->
     let identity = text (field "identity" row) in
     let name = interface-global identity in
-    let fun-ok = case hash-map-lookup name funs of Some _ -> True; None -> False in
-    let marker-ok = case hash-map-lookup name markers of Some _ -> True; None -> False in
+    let fun-ok = case hash-map/lookup name funs of Some _ -> True; None -> False in
+    let marker-ok = case hash-map/lookup name markers of Some _ -> True; None -> False in
     let mut-ok = case field "mutator" row of JBool flag -> flag == marker-ok; other -> False in
-    let pub-ok = case hash-map-lookup identity public of
+    let pub-ok = case hash-map/lookup identity public of
           Some matching -> public-binding-match-rows row matching
           None -> True in
     fun-ok && mut-ok && pub-ok && bindings-match-map rest funs markers public
   JArrEnd -> True
   other -> False
-markers-bound-map: List Decl -> HashMap String () -> Bool
+markers-bound-map: list/List Decl -> HashMap String () -> Bool
 markers-bound-map declarations funs = case declarations of
   [] -> True
   (DMutateAttr sp name specification) : rest ->
-    (case hash-map-lookup name funs of Some _ -> True; None -> False) && markers-bound-map rest funs
+    (case hash-map/lookup name funs of Some _ -> True; None -> False) && markers-bound-map rest funs
   other : rest -> markers-bound-map rest funs
 native-module-keys-valid: Json -> Bool
 native-module-keys-valid table =
@@ -488,7 +494,7 @@ native-tagged-declarations-p rows = case rows of
 
 native-module-valid: Json -> Bool
 native-module-valid doc = case field "native_module" (field "exports" doc) of
-  JNull -> not (present "native_module" (field "exports" doc))
+  JNull -> bool/not (present "native_module" (field "exports" doc))
   table -> case check-native-table (Span 0 0 1 1) doc table of
     Some _ -> True
     None -> False
@@ -500,21 +506,21 @@ check-native-table sp doc table =
       tagged = json-eq schema (JNum 2) && present "unsupported_headers" table
       rows = field "declarations" table
       bindings = field "bindings" table
-  in if not (native-module-keys-valid table
+  in if bool/not (native-module-keys-valid table
       && json-eq (field "module" table) (field "module" doc)
       && json-eq (field "source_hash" table) (field "source_hash" doc)
       && (if tagged then native-tagged-declarations-p rows else json-eq schema (JNum 1)))
     then None
-    else case bindings-valid-map home bindings hash-map-empty of
+    else case bindings-valid-map home bindings empty of
       None -> None
       Some binding-map ->
-        if not (unsupported-valid-map home (field "unsupported" table) binding-map hash-map-empty) then None
+        if bool/not (unsupported-valid-map home (field "unsupported" table) binding-map empty) then None
         else if tagged then Some (TaggedNative rows)
-        else case (decode-declarations sp reference rows, public-rows-map (field "values" (field "exports" doc)) hash-map-empty) of
+        else case (decode-declarations sp reference rows, public-rows-map (field "values" (field "exports" doc)) empty) of
           (Some declarations, Some public-map) ->
-            let (funs, markers) = declaration-indexes declarations (hash-map-empty, hash-map-empty) in
+            let (funs, markers) = declaration-indexes declarations (empty, empty) in
             if declarations-owned home declarations
-              && functions-bound-map declarations binding-map hash-map-empty
+              && functions-bound-map declarations binding-map empty
               && bindings-match-map bindings funs markers public-map
               && markers-bound-map declarations funs
             then Some (StrictNative declarations) else None
@@ -524,18 +530,18 @@ portable-type-reference: (String -> Option String) -> String -> Option String
 portable-type-reference globals name = if elem name ["==", "/=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "/", "%", "^"] then Some name else globals name
 primitive-optional-expression: Span -> (String -> Option String) -> Json -> Option (Option Expr)
 primitive-optional-expression sp globals syntax = case syntax of JNull -> Some None; other -> case default-expression sp globals [] syntax of Some expression -> Some (Some expression); None -> None
-primitive-expressions-document: List Expr -> Json
+primitive-expressions-document: list/List Expr -> Json
 primitive-expressions-document expressions = foldr (\expression acc -> JArr (source-identity-expr expression) acc) JArrEnd expressions
-primitive-nats-document: List Nat -> Json
-primitive-nats-document values = foldr (\value acc -> JArr (JNum (nat-to-int value)) acc) JArrEnd values
-primitive-uses-document: List (String, TypeExpr) -> Json
+primitive-nats-document: list/List Nat -> Json
+primitive-nats-document values = foldr (\value acc -> JArr (JNum (to-int value)) acc) JArrEnd values
+primitive-uses-document: list/List (String, TypeExpr) -> Json
 primitive-uses-document uses = foldr (\(name, ty) acc -> JArr (array [JStr name, source-identity-type ty]) acc) JArrEnd uses
 primitive-justification-document: Option RewriteJustification -> Json
 primitive-justification-document evidence = case evidence of
   None -> JNull
   Some (RewriteTerm expression) -> array [JStr "RewriteTerm", source-identity-expr expression]
   Some (RewriteLaw sp owner member arguments) -> array [JStr "RewriteLaw", JStr owner, JStr member, primitive-expressions-document arguments]
-primitive-bodies-document: List PrimBody -> Json
+primitive-bodies-document: list/List PrimBody -> Json
 primitive-bodies-document bodies = case bodies of
   [] -> JArrEnd
   PrimBody sp family fragment is-unsafe conditions projection evidence uses immediates : rest ->
@@ -555,7 +561,7 @@ primitive-proof-reference: (String -> Option String) -> String -> Option String
 primitive-proof-reference globals name = if elem name ["verify", "verify-lrat", "verify-compiled-lrat"] then Some name else globals name
 primitive-when-reference: (String -> Option String) -> String -> Option String
 primitive-when-reference globals name = if default-local name then Some name else globals name
-decode-primitive-expressions: Span -> (String -> Option String) -> Json -> Option (List Expr)
+decode-primitive-expressions: Span -> (String -> Option String) -> Json -> Option (list/List Expr)
 decode-primitive-expressions sp globals rows = case rows of
   JArrEnd -> Some []
   JArr first rest -> case (default-expression sp globals [] first, decode-primitive-expressions sp globals rest) of (Some expression, Some more) -> Some (expression : more); other -> None
@@ -567,16 +573,16 @@ decode-primitive-evidence sp globals syntax = case syntax of
   JArr (JStr "RewriteLaw") (JArr (JStr owner) (JArr (JStr member) (JArr arguments JArrEnd))) ->
     case (globals owner, decode-primitive-expressions sp globals arguments) of (Some identity, Some values) -> Some (Some (RewriteLaw sp identity member values)); other -> None
   other -> None
-decode-primitive-uses: Span -> (String -> Option String) -> Json -> Option (List (String, TypeExpr))
+decode-primitive-uses: Span -> (String -> Option String) -> Json -> Option (list/List (String, TypeExpr))
 decode-primitive-uses sp globals rows = case rows of
   JArrEnd -> Some []
   JArr (JArr (JStr name) (JArr ty JArrEnd)) rest -> case (globals name, default-type sp (portable-type-reference globals) ty, decode-primitive-uses sp globals rest) of
     (Some identity, Some declaration-type, Some more) -> Some ((identity, declaration-type) : more)
     other -> None
   other -> None
-decode-primitive-nats: Json -> Option (List Nat)
-decode-primitive-nats rows = case rows of JArrEnd -> Some []; JArr (JNum value) rest -> if value < 0 then None else (case decode-primitive-nats rest of Some more -> Some (nat-from-int value : more); None -> None); other -> None
-decode-primitive-bodies: Span -> (String -> Option String) -> Json -> Option (List PrimBody)
+decode-primitive-nats: Json -> Option (list/List Nat)
+decode-primitive-nats rows = case rows of JArrEnd -> Some []; JArr (JNum value) rest -> if value < 0 then None else (case decode-primitive-nats rest of Some more -> Some (nat/from-int value : more); None -> None); other -> None
+decode-primitive-bodies: Span -> (String -> Option String) -> Json -> Option (list/List PrimBody)
 decode-primitive-bodies sp globals rows = case rows of
   JArrEnd -> Some []
   JArr (JArr (JStr "PrimBody") (JArr (JStr family) (JArr (JStr fragment) (JArr (JBool is-unsafe) (JArr conditions (JArr evidence (JArr uses (JArr immediates JArrEnd)))))))) rest ->

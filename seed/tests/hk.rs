@@ -40,22 +40,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// registered yet when its signatures are collected. An early home
 /// (`Relation.Eq`, `Data.Ordering`, `Function.Combinators`) is
 /// registered before the shadow point and needs no copy.
-const SHIPPED: &str = concat!(
-    include_str!("../../packages/stdlib/algebra/semigroup.cinch"),
-    include_str!("../../packages/stdlib/algebra/group.cinch"),
-    include_str!("../../packages/stdlib/algebra/semiring.cinch"),
-    include_str!("../../packages/stdlib/algebra/monoid.cinch"),
-    include_str!("../../packages/stdlib/category/functor.cinch"),
-    include_str!("../../packages/stdlib/category/applicative.cinch"),
-    include_str!("../../packages/stdlib/category/monad.cinch"),
-    include_str!("../../packages/stdlib/category/alternative.cinch"),
-    include_str!("../../packages/stdlib/category/foldable.cinch"),
-    include_str!("../../packages/stdlib/category/traversable.cinch"),
-    include_str!("../../packages/stdlib/data/identity.cinch"),
-    include_str!("../../packages/stdlib/data/const.cinch"),
-    include_str!("../../packages/stdlib/data/compose.cinch"),
-    include_str!("../../packages/stdlib/data/non-empty.cinch"),
-);
+///
+/// Each file stays its own module: several of them define the same name
+/// (`map`), which one module could not.
+const SHIPPED: &[(&str, &str)] = &[
+    ("algebra/semigroup", include_str!("../../packages/stdlib/algebra/semigroup.cinch")),
+    ("algebra/group", include_str!("../../packages/stdlib/algebra/group.cinch")),
+    ("algebra/semiring", include_str!("../../packages/stdlib/algebra/semiring.cinch")),
+    ("algebra/monoid", include_str!("../../packages/stdlib/algebra/monoid.cinch")),
+    ("category/functor", include_str!("../../packages/stdlib/category/functor.cinch")),
+    ("category/applicative", include_str!("../../packages/stdlib/category/applicative.cinch")),
+    ("category/monad", include_str!("../../packages/stdlib/category/monad.cinch")),
+    ("category/alternative", include_str!("../../packages/stdlib/category/alternative.cinch")),
+    ("category/foldable", include_str!("../../packages/stdlib/category/foldable.cinch")),
+    ("category/traversable", include_str!("../../packages/stdlib/category/traversable.cinch")),
+    ("data/identity", include_str!("../../packages/stdlib/data/identity.cinch")),
+    ("data/const", include_str!("../../packages/stdlib/data/const.cinch")),
+    ("data/compose", include_str!("../../packages/stdlib/data/compose.cinch")),
+    ("data/non-empty", include_str!("../../packages/stdlib/data/non-empty.cinch")),
+];
 const HK_SURFACE: &str = include_str!("fixtures/hk/hk_surface_fixture.cinch");
 const LIB_CATEGORY_CHECK: &str = include_str!("fixtures/hk/lib_category_check.cinch");
 const PROBE1: &str = include_str!("fixtures/hk/probe1.cinch");
@@ -76,6 +79,25 @@ const PROBE16: &str = include_str!("fixtures/hk/probe16.cinch");
 const PROBE17: &str = include_str!("fixtures/hk/probe17.cinch");
 const MULTI_FUNCTOR: &str = include_str!("fixtures/hk/multi/Functor.cinch");
 const MULTI_MAIN: &str = include_str!("fixtures/hk/multi/Main.cinch");
+
+/// `src` as the body of a `module` block, which is indented under its header.
+fn module_block(name: &str, src: &str) -> String {
+    let mut block = format!("module {name}\n");
+    for line in src.lines() {
+        if !line.is_empty() {
+            block.push_str("  ");
+            block.push_str(line);
+        }
+        block.push('\n');
+    }
+    block
+}
+
+/// `main` in one source with the shipped modules it is checked against.
+fn with_shipped(main: &str) -> String {
+    let shipped: String = SHIPPED.iter().map(|(name, src)| module_block(name, src)).collect();
+    shipped + &module_block("main", main)
+}
 
 fn expect_ok(name: &str, src: &str) {
     if let Err(e) = check_sources(src, name) {
@@ -98,12 +120,12 @@ fn expect_reject(name: &str, needle: &str, src: &str) {
 
 #[test]
 fn hk_surface_fixture_checks() {
-    expect_ok("hk_surface_fixture.cinch", &format!("{SHIPPED}\n{HK_SURFACE}"));
+    expect_ok("hk_surface_fixture.cinch", &with_shipped(HK_SURFACE));
 }
 
 #[test]
 fn lib_category_check_runs() {
-    let code = run_source(&format!("{SHIPPED}\n{LIB_CATEGORY_CHECK}"))
+    let code = run_source(&with_shipped(LIB_CATEGORY_CHECK))
         .expect("lib_category_check compiles");
     assert_eq!(code, 0, "lib_category_check exit code");
 }
