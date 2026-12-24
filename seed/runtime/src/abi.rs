@@ -727,8 +727,10 @@ pub unsafe extern "C" fn cinch_free(word: i64) {
         return;
     }
     let k = crate::block::kind(h);
+    // A finalized block is shaped too, but its reclaimer runs below.
     if !crate::heap::rc_debug()
         && crate::block::kind_has_shape(k)
+        && k != crate::block::KIND_FINALIZED
         && !crate::block::shape_escaped(crate::block::layout(h))
         && unsafe { crate::heap::try_free_small_fast(crate::small::local(), p.sub(crate::block::HEADER_BYTES)) }
     {

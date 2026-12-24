@@ -1075,9 +1075,11 @@ unsafe fn release_graph(
 #[inline(always)]
 unsafe fn dispose_fast(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
     let k = block::kind(h);
+    // A finalized block is shaped too, but its reclaimer runs in `dispose`.
     if !debug
         && !recording_disposal_order()
         && block::kind_has_shape(k)
+        && k != block::KIND_FINALIZED
         && !block::shape_escaped(block::layout(h))
         && unsafe { crate::heap::try_free_small_fast(local, p.sub(block::HEADER_BYTES)) }
     {
