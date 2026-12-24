@@ -1,0 +1,743 @@
+import algebra/semigroup
+import cinch/syntax-island/lexical (
+  Regex, check-ident-cont, compile-regex, is-ident-start-byte, is-word-byte, max-ancestor-walk,
+  str-eq, str-list-mem
+)
+import data/bytes as w-bytes
+import data/json (Json, JBool, JNum, JStr, JArr, JObj, JArrEnd, JObjEnd)
+import data/list (reverse)
+import data/nat as nat
+import data/option (Option, Some, None)
+import data/path as path
+import data/result (Result, Ok, Err)
+import data/string as w-string
+import effect/fs as fs
+import text/json (parse-json)
+import text/parse (Parsed, Failed, render-bundle)
+import text/scan (string-split-on)
+import text/show (nat-to-string)
+
+export CondExpr (..), GrammarRule (..), OutputTemplateList (..), Pattern (..), StrListSpine (..)
+export StrPairList (..), StrPairTupleList (..), SyntaxAliases (..), SyntaxCache (..)
+export SyntaxGrammar (..), Template (..), bind-syntax-alias, build-syntax-candidates
+export empty-syntax-cache, grammar-entry, grammar-helpers, grammar-rules, load-syntax-grammar
+export lookup-syntax-alias, parse-syntax-grammar-value, rule-map-lookup, str-pair-insert
+export str-pair-lookup
+
+-- ---------------------------------------------------------------------------
+-- Grammar AST & v1 `.syntax.json` parser/validator
+-- ---------------------------------------------------------------------------
+
+-- Helper string pair spine declared before recursive trees.
+data StrPairList
+  | SPEmpty: StrPairList
+  | SPCons: String -> String -> StrPairList -> StrPairList
+
+str-pair-lookup: String -> StrPairList -> Option String
+str-pair-lookup key pairs = case pairs of
+  SPEmpty -> None
+  SPCons k v rest -> if str-eq key k then Some v else str-pair-lookup key rest
+
+str-pair-insert: String -> String -> StrPairList -> StrPairList
+str-pair-insert key val pairs = SPCons key val pairs
+
+data StrPairTupleList
+  | SPTNil: StrPairTupleList
+  | SPTCons: String -> String -> StrPairTupleList -> StrPairTupleList
+
+data StrListSpine
+  | SLNil: StrListSpine
+  | SLItem: String -> StrListSpine -> StrListSpine
+
+-- Pattern AST using in-type spines for `PatSeq` / `PatChoice`.
+data Pattern
+  | PatLit: String -> Option String -> Pattern
+  | PatRef: String -> Option String -> Pattern
+  | PatRegex: String -> Regex -> Bool -> Option String -> Pattern
+  | PatSeq: Pattern -> Pattern
+  | PatChoice: Pattern -> Pattern
+  | PatSeqCons: Pattern -> Pattern -> Pattern
+  | PatSeqEnd: Pattern
+  | PatMany: Pattern -> Nat -> String -> Pattern
+  | PatCapture: String -> Pattern -> Pattern
+  | PatQuote: Pattern -> Bool -> Bool -> Pattern
+  | PatHost: Pattern
+
+data CondExpr
+  | CondEq: String -> String -> CondExpr
+  | CondNot: CondExpr -> CondExpr
+  | CondOr: CondExpr -> CondExpr
+  | CondAnd: CondExpr -> CondExpr
+  | CondCons: CondExpr -> CondExpr -> CondExpr
+  | CondEnd: CondExpr
+
+data Template
+  | TplText: String -> Template
+  | TplSeq: Template -> Template
+  | TplCons: Template -> Template -> Template
+  | TplEnd: Template
+  | TplTrim: Template -> Template
+  | TplJoin: Template -> String -> Template
+  | TplEach: String -> String -> Option CondExpr -> Template -> String -> Template
+  | TplLetSelect: String -> String -> String -> Option CondExpr -> Template -> Template
+  | TplLetEval: String -> Template -> Template -> Template
+  | TplIf: CondExpr -> Template -> Template -> Template
+
+data OutputTemplateList
+  | OTEmpty: OutputTemplateList
+  | OTCons: String -> Template -> OutputTemplateList -> OutputTemplateList
+
+output-tpl-lookup: String -> OutputTemplateList -> Option Template
+output-tpl-lookup key outs = case outs of
+  OTEmpty -> None
+  OTCons k t rest -> if str-eq key k then Some t else output-tpl-lookup key rest
+
+data GrammarRule
+  | MkGrammarRule: Pattern -> OutputTemplateList -> StrPairTupleList -> StrListSpine -> StrPairTupleList -> GrammarRule
+
+data RuleMap
+  | RMEmpty: RuleMap
+  | RMCons: String -> GrammarRule -> RuleMap -> RuleMap
+
+rule-map-lookup: String -> RuleMap -> Option GrammarRule
+rule-map-lookup key rules = case rules of
+  RMEmpty -> None
+  RMCons k r rest -> if str-eq key k then Some r else rule-map-lookup key rest
+
+data SyntaxGrammar
+  | MkSyntaxGrammar: String -> String -> StrPairList -> RuleMap -> SyntaxGrammar
+
+grammar-name: SyntaxGrammar -> String
+grammar-name g = case g of
+  MkSyntaxGrammar nm entry helpers rules -> nm
+
+grammar-entry: SyntaxGrammar -> String
+grammar-entry g = case g of
+  MkSyntaxGrammar nm entry helpers rules -> entry
+
+grammar-helpers: SyntaxGrammar -> StrPairList
+grammar-helpers g = case g of
+  MkSyntaxGrammar nm entry helpers rules -> helpers
+
+grammar-rules: SyntaxGrammar -> RuleMap
+grammar-rules g = case g of
+  MkSyntaxGrammar nm entry helpers rules -> rules
+
+data SyntaxCache
+  | SCEmpty: SyntaxCache
+  | SCCons: String -> SyntaxGrammar -> SyntaxCache -> SyntaxCache
+
+empty-syntax-cache: SyntaxCache
+empty-syntax-cache = SCEmpty
+
+cache-lookup: String -> SyntaxCache -> Option SyntaxGrammar
+cache-lookup path cache = case cache of
+  SCEmpty -> None
+  SCCons p g rest -> if str-eq path p then Some g else cache-lookup path rest
+
+cache-insert: String -> SyntaxGrammar -> SyntaxCache -> SyntaxCache
+cache-insert path g cache = case cache-lookup path cache of
+  Some _ -> cache
+  None -> SCCons path g cache
+
+data SyntaxAliases
+  | SAEmpty: SyntaxAliases
+  | SACons: String -> SyntaxGrammar -> SyntaxAliases -> SyntaxAliases
+
+empty-syntax-aliases: SyntaxAliases
+empty-syntax-aliases = SAEmpty
+
+lookup-syntax-alias: String -> SyntaxAliases -> Option SyntaxGrammar
+lookup-syntax-alias alias aliases = case aliases of
+  SAEmpty -> None
+  SACons k g rest -> if str-eq alias k then Some g else lookup-syntax-alias alias rest
+
+bind-syntax-alias: String -> SyntaxGrammar -> SyntaxAliases -> Result String SyntaxAliases
+bind-syntax-alias alias g aliases = case lookup-syntax-alias alias aliases of
+  Some _ -> Err ("duplicate syntax alias '" <> alias <> "' in module")
+  None -> Ok (SACons alias g aliases)
+
+-- JSON helpers over Data.Json
+json-field: String -> Json -> Option Json
+json-field key doc = case doc of
+  JObj k v rest -> if str-eq k key then Some v else json-field key rest
+  other -> None
+
+json-str-field: String -> Json -> Option String
+json-str-field key doc = case json-field key doc of
+  Some (JStr s) -> Some s
+  other -> None
+
+json-bool-field: String -> Json -> Option Bool
+json-bool-field key doc = case json-field key doc of
+  Some (JBool b) -> Some b
+  other -> None
+
+json-nat-field: String -> Json -> Option Nat
+json-nat-field key doc = case json-field key doc of
+  Some (JNum n) -> if n >= 0 then Some (nat/from-int n) else None
+  other -> None
+
+json-arr-to-list: Json -> Option (List Json)
+json-arr-to-list j = json-arr-loop j Nil
+
+json-arr-loop: Json -> List Json -> Option (List Json)
+json-arr-loop j acc = case j of
+  JArrEnd -> Some (reverse acc)
+  JArr x rest -> json-arr-loop rest (Cons x acc)
+  other -> None
+
+is-valid-helper-ident: String -> Bool
+is-valid-helper-ident s =
+  let segs = string-split-on "/" s in
+  case segs of
+    Nil -> False
+    Cons _ Nil -> False
+    Cons first rest ->
+      is-valid-mod-chain (Cons first rest)
+
+is-valid-mod-chain: List String -> Bool
+is-valid-mod-chain segs = case segs of
+  Nil -> False
+  Cons last-seg Nil -> is-valid-fn-segment last-seg
+  Cons mod-seg rest ->
+    is-valid-fn-segment mod-seg && is-valid-mod-chain rest
+
+is-valid-con-segment: String -> Bool
+is-valid-con-segment s =
+  let bs = w-string/to-bytes s in
+  let len = w-bytes/len bs in
+  if len == 0 then False
+  else
+    let b0 = w-bytes/get bs 0 in
+    if b0 >= 65 && b0 <= 90 then check-word-chars bs 1 len
+    else False
+
+check-word-chars: Bytes -> Nat -> Nat -> Bool
+check-word-chars bs pos len =
+  if pos < len && pos < w-bytes/len bs then
+    if is-word-byte (w-bytes/get bs pos) then check-word-chars bs (pos + 1) len
+    else False
+  else True
+
+is-valid-fn-segment: String -> Bool
+is-valid-fn-segment s =
+  let bs = w-string/to-bytes s in
+  let len = w-bytes/len bs in
+  if len == 0 then False
+  else
+    let b0 = w-bytes/get bs 0 in
+    if is-ident-start-byte b0 then check-ident-cont bs 1 len
+    else False
+
+parse-helpers-obj: Json -> Result String StrPairList
+parse-helpers-obj j = case j of
+  JObjEnd -> Ok SPEmpty
+  JObj k v rest -> case v of
+    JStr target-id ->
+      if is-valid-helper-ident target-id then
+        case parse-helpers-obj rest of
+          Err msg -> Err msg
+          Ok tail -> Ok (SPCons k target-id tail)
+      else Err ("helper '" <> k <> "' must map to a module-qualified Cinch identifier")
+    other -> Err ("helper '" <> k <> "' target must be a string")
+  other -> Err "helpers must be a JSON object"
+
+#[diverges]
+parse-pattern-json: Json -> Result String Pattern
+parse-pattern-json j = case j of
+  JStr lit ->
+    if w-string/byte-length lit == 0 then Err "empty literal pattern is not allowed"
+    else Ok (PatLit lit None)
+  JArr _ _ -> parse-pattern-seq j Nil
+  JArrEnd -> Err "empty sequence pattern is not allowed"
+  JObj _ _ _ -> parse-pattern-obj j
+  JObjEnd -> Err "empty object pattern is not allowed"
+  other -> Err "invalid pattern entry in syntax grammar"
+
+#[diverges]
+parse-pattern-seq: Json -> List Pattern -> Result String Pattern
+parse-pattern-seq j acc = case j of
+  JArrEnd -> case acc of
+    Nil -> Err "empty sequence pattern is not allowed"
+    _ -> Ok (PatSeq (build-pat-spine (reverse acc)))
+  JArr x rest -> case parse-pattern-json x of
+    Err msg -> Err msg
+    Ok p -> parse-pattern-seq rest (Cons p acc)
+  other -> Err "expected pattern array"
+
+build-pat-spine: List Pattern -> Pattern
+build-pat-spine xs = case xs of
+  Nil -> PatSeqEnd
+  Cons p rest -> PatSeqCons p (build-pat-spine rest)
+
+#[diverges]
+parse-pattern-choice: Json -> List Pattern -> Result String Pattern
+parse-pattern-choice j acc = case j of
+  JArrEnd -> case acc of
+    Nil -> Err "choice pattern requires at least one branch"
+    _ -> Ok (PatChoice (build-pat-spine (reverse acc)))
+  JArr x rest -> case parse-pattern-json x of
+    Err msg -> Err msg
+    Ok p -> parse-pattern-choice rest (Cons p acc)
+  other -> Err "choice must be a JSON array"
+
+#[diverges]
+parse-pattern-obj: Json -> Result String Pattern
+parse-pattern-obj obj =
+  let lbl = json-str-field "label" obj in
+  case json-str-field "ref" obj of
+    Some rule-nm -> Ok (PatRef rule-nm lbl)
+    None -> case json-str-field "regex" obj of
+      Some rx-str ->
+        case compile-regex rx-str of
+          Err msg -> Err msg
+          Ok rx ->
+            let skip-ws = case json-bool-field "skip" obj of Some b -> b; None -> True in
+            Ok (PatRegex rx-str rx skip-ws lbl)
+      None -> case json-field "choice" obj of
+        Some arr -> parse-pattern-choice arr Nil
+        None -> case json-field "many" obj of
+          Some inner-j ->
+            case parse-pattern-json inner-j of
+              Err msg -> Err msg
+              Ok inner-p ->
+                let min-n = case json-nat-field "min" obj of Some n -> n; None -> 0 in
+                let sep = case json-str-field "join" obj of Some s -> s; None -> ", " in
+                Ok (PatMany inner-p min-n sep)
+          None -> case json-str-field "capture" obj of
+            Some cname ->
+              case json-field "of" obj of
+                Some of-j ->
+                  case parse-pattern-json of-j of
+                    Err msg -> Err msg
+                    Ok inner-p -> Ok (PatCapture cname inner-p)
+                None -> Err ("capture '" <> cname <> "' is missing 'of' pattern")
+            None -> case json-field "quote" obj of
+              Some q-j ->
+                case parse-pattern-json q-j of
+                  Err msg -> Err msg
+                  Ok inner-p ->
+                    let do-strip = case json-bool-field "strip" obj of Some b -> b; None -> False in
+                    let do-html = case json-str-field "decode" obj of
+                          Some d -> str-eq d "html"
+                          None -> False in
+                    Ok (PatQuote inner-p do-strip do-html)
+              None -> case json-field "host" obj of
+                Some (JBool True) -> Ok PatHost
+                Some _ -> Err "'host' pattern flag must be true"
+                None -> Err "unsupported pattern object in syntax grammar"
+
+#[diverges]
+parse-cond-json: Json -> Result String CondExpr
+parse-cond-json j = case j of
+  JObj _ _ _ ->
+    case json-field "eq" j of
+      Some arr ->
+        case json-arr-to-list arr of
+          Some (Cons (JStr a) (Cons (JStr b) Nil)) -> Ok (CondEq a b)
+          _ -> Err "'eq' condition must be a 2-string array"
+      None -> case json-field "not" j of
+        Some inner ->
+          case parse-cond-json inner of
+            Err msg -> Err msg
+            Ok c -> Ok (CondNot c)
+        None -> case json-field "or" j of
+          Some arr -> parse-cond-list arr Nil False
+          None -> case json-field "and" j of
+            Some arr -> parse-cond-list arr Nil True
+            None -> Err "unknown condition operator in syntax grammar"
+  other -> Err "condition must be a JSON object"
+
+#[diverges]
+parse-cond-list: Json -> List CondExpr -> Bool -> Result String CondExpr
+parse-cond-list j acc is-and = case j of
+  JArrEnd ->
+    let spine = build-cond-spine (reverse acc) in
+    Ok (if is-and then CondAnd spine else CondOr spine)
+  JArr x rest -> case parse-cond-json x of
+    Err msg -> Err msg
+    Ok c -> parse-cond-list rest (Cons c acc) is-and
+  other -> Err "'or'/'and' condition must be an array"
+
+build-cond-spine: List CondExpr -> CondExpr
+build-cond-spine xs = case xs of
+  Nil -> CondEnd
+  Cons c rest -> CondCons c (build-cond-spine rest)
+
+has-template-keyword: Json -> Bool
+has-template-keyword obj =
+  let has k = case json-field k obj of Some _ -> True; None -> False in
+  has "trim" || has "each" || has "let" || has "if" || has "join"
+
+#[diverges]
+parse-template-json: Json -> Result String Template
+parse-template-json j = case j of
+  JStr s -> Ok (TplText s)
+  JArr _ _ -> parse-template-seq j Nil
+  JArrEnd -> Ok (TplText "")
+  JObj _ _ _ -> parse-template-obj j
+  JObjEnd -> Err "empty template object"
+  other -> Err "invalid template expression in syntax grammar"
+
+#[diverges]
+parse-template-seq: Json -> List Template -> Result String Template
+parse-template-seq j acc = case j of
+  JArrEnd -> Ok (TplSeq (build-tpl-spine (reverse acc)))
+  JArr x rest -> case parse-template-json x of
+    Err msg -> Err msg
+    Ok t -> parse-template-seq rest (Cons t acc)
+  other -> Err "expected template array"
+
+build-tpl-spine: List Template -> Template
+build-tpl-spine xs = case xs of
+  Nil -> TplEnd
+  Cons t rest -> TplCons t (build-tpl-spine rest)
+
+#[diverges]
+parse-template-obj: Json -> Result String Template
+parse-template-obj obj =
+  case json-field "trim" obj of
+    Some inner ->
+      case parse-template-json inner of
+        Err msg -> Err msg
+        Ok t -> Ok (TplTrim t)
+    None -> case json-field "join" obj of
+      Some items-j ->
+        let sep = case json-str-field "characters" obj of Some s -> s; None -> " " in
+        case items-j of
+          JArr _ _ -> parse-join-items items-j sep Nil
+          JArrEnd -> Ok (TplText "")
+          other ->
+            case parse-template-json items-j of
+              Err msg -> Err msg
+              Ok t -> Ok (TplJoin (TplCons t TplEnd) sep)
+      None -> case json-str-field "each" obj of
+        Some path ->
+          case json-str-field "as" obj of
+            None -> Err "'each' template is missing 'as' binder"
+            Some var-nm ->
+              case json-field "emit" obj of
+                None -> Err "'each' template is missing 'emit' template"
+                Some body-j ->
+                  case parse-template-json body-j of
+                    Err msg -> Err msg
+                    Ok body-t ->
+                      let sep = case json-str-field "join" obj of Some s -> s; None -> "" in
+                      case json-field "where" obj of
+                        None -> Ok (TplEach path var-nm None body-t sep)
+                        Some wj -> case parse-cond-json wj of
+                          Err msg -> Err msg
+                          Ok cond -> Ok (TplEach path var-nm (Some cond) body-t sep)
+        None -> case json-field "let" obj of
+          Some binds-j ->
+            case json-field "emit" obj of
+              None -> Err "'let' template is missing 'emit' template"
+              Some body-j ->
+                case parse-template-json body-j of
+                  Err msg -> Err msg
+                  Ok body-t -> wrap-let-bindings binds-j body-t
+          None -> case json-field "if" obj of
+            Some cond-j ->
+              case parse-cond-json cond-j of
+                Err msg -> Err msg
+                Ok cond ->
+                  case json-field "then" obj of
+                    None -> Err "'if' template is missing 'then' branch"
+                    Some then-j ->
+                      case parse-template-json then-j of
+                        Err msg -> Err msg
+                        Ok then-t ->
+                          case json-field "else" obj of
+                            None -> Ok (TplIf cond then-t (TplText ""))
+                            Some else-j -> case parse-template-json else-j of
+                              Err msg -> Err msg
+                              Ok else-t -> Ok (TplIf cond then-t else-t)
+            None -> Err "unsupported template object in syntax grammar"
+
+#[diverges]
+parse-join-items: Json -> String -> List Template -> Result String Template
+parse-join-items j sep acc = case j of
+  JArrEnd -> Ok (TplJoin (build-tpl-spine (reverse acc)) sep)
+  JArr x rest -> case parse-template-json x of
+    Err msg -> Err msg
+    Ok t -> parse-join-items rest sep (Cons t acc)
+  other -> Err "'join' items must be an array"
+
+wrap-let-bindings: Json -> Template -> Result String Template
+wrap-let-bindings j body = case j of
+  JObjEnd -> Ok body
+  JObj var-nm spec-j rest ->
+    case wrap-let-bindings rest body of
+      Err msg -> Err msg
+      Ok inner-body ->
+        case spec-j of
+          JObj _ _ _ ->
+            case json-str-field "select" spec-j of
+              Some sel-path ->
+                let item-var = case json-str-field "as" spec-j of Some a -> a; None -> var-nm in
+                case json-field "where" spec-j of
+                  None -> Ok (TplLetSelect var-nm sel-path item-var None inner-body)
+                  Some wj -> case parse-cond-json wj of
+                    Err msg -> Err msg
+                    Ok cond -> Ok (TplLetSelect var-nm sel-path item-var (Some cond) inner-body)
+              None ->
+                case parse-template-json spec-j of
+                  Err msg -> Err msg
+                  Ok rhs-t -> Ok (TplLetEval var-nm rhs-t inner-body)
+          other ->
+            case parse-template-json spec-j of
+              Err msg -> Err msg
+              Ok rhs-t -> Ok (TplLetEval var-nm rhs-t inner-body)
+  other -> Err "'let' bindings must be a JSON object"
+
+parse-rule-outputs: Json -> Result String OutputTemplateList
+parse-rule-outputs j = case j of
+  JObjEnd -> Err "empty emit outputs object"
+  JObj _ _ _ ->
+    if has-template-keyword j then
+      case parse-template-json j of
+        Err msg -> Err msg
+        Ok t -> Ok (OTCons "code" t OTEmpty)
+    else parse-multi-outputs j
+  other ->
+    case parse-template-json j of
+      Err msg -> Err msg
+      Ok t -> Ok (OTCons "code" t OTEmpty)
+
+parse-multi-outputs: Json -> Result String OutputTemplateList
+parse-multi-outputs j = case j of
+  JObjEnd -> Ok OTEmpty
+  JObj k v rest ->
+    case parse-template-json v of
+      Err msg -> Err msg
+      Ok t -> case parse-multi-outputs rest of
+        Err msg -> Err msg
+        Ok tail -> Ok (OTCons k t tail)
+  other -> Err "invalid rule emit outputs"
+
+parse-pair-array: Json -> Result String StrPairTupleList
+parse-pair-array j = case j of
+  JArrEnd -> Ok SPTNil
+  JArr item rest ->
+    case json-arr-to-list item of
+      Some (Cons (JStr a) (Cons (JStr b) Nil)) ->
+        case parse-pair-array rest of
+          Err msg -> Err msg
+          Ok tail -> Ok (SPTCons a b tail)
+      _ -> Err "constraint pair must be a 2-string array"
+  other -> Err "constraint field must be an array"
+
+parse-str-array: Json -> Result String StrListSpine
+parse-str-array j = case j of
+  JArrEnd -> Ok SLNil
+  JArr (JStr s) rest -> case parse-str-array rest of
+    Err msg -> Err msg
+    Ok tail -> Ok (SLItem s tail)
+  other -> Err "distinct constraint must be a string array"
+
+parse-rule-json: String -> Json -> Result String GrammarRule
+parse-rule-json rname j = case j of
+  JObj _ _ _ ->
+    case json-field "pattern" j of
+      None -> Err ("rule '" <> rname <> "' is missing 'pattern'")
+      Some pat-j ->
+        case parse-pattern-json pat-j of
+          Err msg -> Err ("rule '" <> rname <> "': " <> msg)
+          Ok pat ->
+            let outputs-res = case json-field "emit" j of
+                  None -> Ok OTEmpty
+                  Some emit-j -> parse-rule-outputs emit-j in
+            case outputs-res of
+              Err msg -> Err ("rule '" <> rname <> "': " <> msg)
+              Ok outs ->
+                let eq-res = case json-field "equal" j of
+                      None -> Ok SPTNil
+                      Some eq-j -> parse-pair-array eq-j in
+                let dist-res = case json-field "distinct" j of
+                      None -> Ok SLNil
+                      Some dj -> parse-str-array dj in
+                let mem-res = case json-field "members" j of
+                      None -> Ok SPTNil
+                      Some mj -> parse-pair-array mj in
+                case (eq-res, dist-res, mem-res) of
+                  (Err msg, _, _) -> Err ("rule '" <> rname <> "': " <> msg)
+                  (_, Err msg, _) -> Err ("rule '" <> rname <> "': " <> msg)
+                  (_, _, Err msg) -> Err ("rule '" <> rname <> "': " <> msg)
+                  (Ok eqs, Ok dists, Ok mems) -> Ok (MkGrammarRule pat outs eqs dists mems)
+  other -> Err ("rule '" <> rname <> "' must be a JSON object")
+
+parse-rules-obj: Json -> Result String RuleMap
+parse-rules-obj j = case j of
+  JObjEnd -> Ok RMEmpty
+  JObj rname rdef rest ->
+    case parse-rule-json rname rdef of
+      Err msg -> Err msg
+      Ok rule -> case parse-rules-obj rest of
+        Err msg -> Err msg
+        Ok tail -> case rule-map-lookup rname tail of
+          Some _ -> Err ("duplicate rule '" <> rname <> "' in syntax grammar")
+          None -> Ok (RMCons rname rule tail)
+  other -> Err "'rules' must be a JSON object"
+
+validate-pattern-refs: String -> Pattern -> RuleMap -> Result String Unit
+validate-pattern-refs rname pat rules = case pat of
+  PatRef target-rule _ -> case rule-map-lookup target-rule rules of
+    Some _ -> Ok ()
+    None -> Err ("rule '" <> rname <> "' references unknown rule '" <> target-rule <> "'")
+  PatSeq inner -> validate-pattern-refs rname inner rules
+  PatChoice inner -> validate-pattern-refs rname inner rules
+  PatSeqCons a b ->
+    case validate-pattern-refs rname a rules of
+      Err msg -> Err msg
+      Ok () -> validate-pattern-refs rname b rules
+  PatMany inner _ _ -> validate-pattern-refs rname inner rules
+  PatCapture _ inner -> validate-pattern-refs rname inner rules
+  PatQuote inner _ _ -> validate-pattern-refs rname inner rules
+  other -> Ok ()
+
+validate-all-rules: RuleMap -> RuleMap -> Result String Unit
+validate-all-rules cur all-rules = case cur of
+  RMEmpty -> Ok ()
+  RMCons rname (MkGrammarRule pat _ _ _ _) rest ->
+    case validate-pattern-refs rname pat all-rules of
+      Err msg -> Err msg
+      Ok () -> validate-all-rules rest all-rules
+
+parse-syntax-grammar-json: String -> Bytes -> Result String SyntaxGrammar
+parse-syntax-grammar-json label raw =
+  case parse-json label raw of
+    Failed bundle ->
+      Err ("invalid syntax JSON in " <> label <> ": " <> render-bundle bundle)
+    Parsed _ (_ : _) ->
+      Err ("invalid syntax JSON in " <> label)
+    Parsed root Nil -> parse-syntax-grammar-value label root
+
+parse-syntax-grammar-value: String -> Json -> Result String SyntaxGrammar
+parse-syntax-grammar-value label root =
+      case root of
+        JObj _ _ _ ->
+          case json-nat-field "version" root of
+            None -> Err ("syntax grammar " <> label <> " is missing integer version")
+            Some ver ->
+              if ver /= 1 then
+                Err ("syntax grammar " <> label <> " has unsupported version " <> nat-to-string ver)
+              else
+                let nm = case json-str-field "name" root of Some s -> s; None -> "" in
+                if w-string/byte-length nm == 0 then
+                  Err ("syntax grammar " <> label <> " is missing 'name'")
+                else case json-str-field "entry" root of
+                  None -> Err ("syntax grammar " <> label <> " is missing 'entry'")
+                  Some entry ->
+                    if w-string/byte-length entry == 0 then
+                      Err ("syntax grammar " <> label <> " has empty 'entry'")
+                    else
+                      let helpers-res = case json-field "helpers" root of
+                            None -> Ok SPEmpty
+                            Some hj -> parse-helpers-obj hj in
+                      case helpers-res of
+                        Err msg -> Err ("syntax grammar " <> label <> ": " <> msg)
+                        Ok helpers ->
+                          case json-field "rules" root of
+                            None -> Err ("syntax grammar " <> label <> " is missing 'rules'")
+                            Some rj -> case parse-rules-obj rj of
+                              Err msg -> Err ("syntax grammar " <> label <> ": " <> msg)
+                              Ok rules ->
+                                case rule-map-lookup entry rules of
+                                  None -> Err ("syntax grammar " <> label <> " entry rule '" <> entry <> "' is not defined in rules")
+                                  Some _ ->
+                                    case validate-all-rules rules rules of
+                                      Err msg -> Err ("syntax grammar " <> label <> ": " <> msg)
+                                      Ok () -> Ok (MkSyntaxGrammar nm entry helpers rules)
+        other -> Err ("syntax grammar " <> label <> " root must be a JSON object")
+
+-- ---------------------------------------------------------------------------
+-- Path resolution & cached loading for `.syntax.json`
+-- ---------------------------------------------------------------------------
+
+dir-string: String -> String
+dir-string p =
+  if w-string/byte-length p == 0 then ""
+  else
+    let d = path/dirname (path/from-string p) in
+    if str-eq d "." then "" else d
+
+join-clean: String -> String -> String
+join-clean base sub =
+  if w-string/byte-length base == 0 || str-eq base "." then
+    path/to-string (path/normalize (path/from-string sub))
+  else if w-string/byte-length sub == 0 || str-eq sub "." then
+    path/to-string (path/normalize (path/from-string base))
+  else
+    path/to-string (path/normalize (path/join (path/from-string base) (path/from-string sub)))
+
+parent-dir-str: String -> String
+parent-dir-str p =
+  if w-string/byte-length p == 0 then ""
+  else path/dirname (path/from-string p)
+
+collect-ancestors: String -> Nat -> List String -> List String
+collect-ancestors cur remaining acc =
+  if remaining == 0 || w-string/byte-length cur == 0 || str-eq cur "." then
+    reverse acc
+  else
+    let parent = parent-dir-str cur in
+    if str-eq parent cur then reverse acc
+    else collect-ancestors parent (remaining - 1) (Cons parent acc)
+
+push-unique-path: String -> List String -> List String
+push-unique-path p acc =
+  if w-string/byte-length p == 0 then acc
+  else if str-list-mem p acc then acc
+  else Cons p acc
+
+build-syntax-candidates: String -> Option String -> String -> List String
+build-syntax-candidates source-file label-opt rel =
+  let p-rel = path/from-string rel in
+  if path/is-absolute p-rel then
+    Cons (path/to-string (path/normalize p-rel)) Nil
+  else
+    let src-dir = dir-string source-file in
+    let lbl-dir = case label-opt of
+          Some lbl -> dir-string lbl
+          None -> "" in
+    let rel-with-lbl =
+          if w-string/byte-length lbl-dir == 0 then rel
+          else join-clean lbl-dir rel in
+    let step1 = push-unique-path (join-clean src-dir rel-with-lbl) Nil in
+    let step1b =
+          if str-eq rel-with-lbl rel then step1
+          else push-unique-path (join-clean src-dir rel) step1 in
+    let ancestors = collect-ancestors src-dir max-ancestor-walk Nil in
+    let step2 = add-ancestor-candidates ancestors lbl-dir rel step1b in
+    let step3a =
+          if w-string/byte-length lbl-dir == 0 then step2
+          else push-unique-path rel-with-lbl step2 in
+    let step3b = push-unique-path (path/to-string (path/normalize p-rel)) step3a in
+    reverse step3b
+
+add-ancestor-candidates: List String -> String -> String -> List String -> List String
+add-ancestor-candidates ancestors lbl-dir rel acc = case ancestors of
+  Nil -> acc
+  Cons anc rest ->
+    let acc1 =
+          if w-string/byte-length lbl-dir == 0 then acc
+          else push-unique-path (join-clean anc (join-clean lbl-dir rel)) acc in
+    let acc2 = push-unique-path (join-clean anc rel) acc1 in
+    add-ancestor-candidates rest lbl-dir rel acc2
+
+load-from-candidates: SyntaxCache -> List String -> String -> [IO] Result String (SyntaxGrammar, SyntaxCache)
+load-from-candidates cache candidates requested = case candidates of
+  Nil -> Err ("cannot find syntax grammar '" <> requested <> "'")
+  Cons cand rest -> case cache-lookup cand cache of
+    Some grammar -> Ok (grammar, cache)
+    None -> case fs/read (path/from-string cand) of
+      Err _ -> load-from-candidates cache rest requested
+      Ok bytes -> case parse-syntax-grammar-json cand bytes of
+        Err msg -> Err msg
+        Ok grammar -> Ok (grammar, cache-insert cand grammar cache)
+
+load-syntax-grammar: SyntaxCache -> String -> Option String -> String -> [IO] Result String (SyntaxGrammar, SyntaxCache)
+load-syntax-grammar cache source-file label-opt rel =
+  let candidates = build-syntax-candidates source-file label-opt rel in
+  load-from-candidates cache candidates rel

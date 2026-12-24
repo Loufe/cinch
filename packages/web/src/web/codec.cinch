@@ -1,0 +1,509 @@
+-- Web.Codec: typed HTTP body, query, path-piece, header, form-urlencoded, and
+-- JSON-Schema codecs with implicit instances for core scalar and web carriers.
+--
+-- Pure library module built on `Web.Types`, `Text.Json`, `Text.Codec`,
+-- and `Text.Url.*`.
+
+import algebra/semigroup
+import data/json
+import data/machine
+import text/builder
+import text/codec (JsonCodec, encode-json, decode-json, JsonDecodeError, json-error-message)
+import text/json (parse-json)
+import text/parse (Parsed, Failed, render-bundle)
+import text/scan (string-downcase-ascii, string-ends-with, string-strip)
+import text/show (nat-to-string)
+import web/types (Href, MediaType, MkMediaType, ResponseSpec, href-raw, href-to-string, media-json, media-sub-type, media-text, media-type-matches, media-type-string, response-bytes)
+import text/builder as builder
+import text/url/codec as codec
+import data/int as int
+import text/json as json
+import data/nat as nat
+import text/url/query as query
+import data/bytes as w-bytes
+import data/string as w-string
+
+export CodecError, CodecInvalidFormat, CodecUnsupportedMediaType, CodecJsonError, CodecOutOfRange, CodecMissingField, codec-error-message
+export JsonSchema, json-schema, json-schema-of
+export BodyDecoder, body-decode, decode-body
+export BodyEncoder, body-media-type, body-encode, encode-body, encode-body-bytes, encode-body-response
+export QueryCodec, query-decode, query-encode, decode-query-param, encode-query-param
+export PathPiece, path-decode, path-encode, decode-path-piece, encode-path-piece
+export HeaderCodec, header-decode, header-encode, decode-header, encode-header
+export parse-form-urlencoded, encode-form-urlencoded
+
+-- ---------------------------------------------------------------------------
+-- Codec error type
+-- ---------------------------------------------------------------------------
+
+data CodecError
+  | CodecInvalidFormat: String -> String -> CodecError
+  | CodecUnsupportedMediaType: String -> CodecError
+  | CodecJsonError: String -> CodecError
+  | CodecOutOfRange: String -> CodecError
+  | CodecMissingField: String -> CodecError
+
+instance Eq_CodecError: Eq CodecError
+  (==) a b = codec-error-message a == codec-error-message b
+  (/=) a b = not (a == b)
+
+codec-error-message: CodecError -> String
+codec-error-message err = case err of
+  CodecInvalidFormat kind detail -> "invalid " <> kind <> ": " <> detail
+  CodecUnsupportedMediaType ct -> "unsupported media type: " <> ct
+  CodecJsonError msg -> "json error: " <> msg
+  CodecOutOfRange msg -> "out of range: " <> msg
+  CodecMissingField fld -> "missing field: " <> fld
+
+-- ---------------------------------------------------------------------------
+-- Internal parsing and sanitization helpers
+-- ---------------------------------------------------------------------------
+
+bytes-slice-safe: Bytes -> Nat -> Nat -> Bytes
+bytes-slice-safe src start finish =
+  if start >= finish then w-bytes/new 0
+  else
+    let slen = w-bytes/len src in
+    let capped = if finish <= slen then finish else slen in
+    if start >= capped then w-bytes/new 0
+    else
+      let n = capped - start in
+      let dst = w-bytes/new n in
+      if 0 + n <= w-bytes/len dst && start + n <= w-bytes/len src then
+        let _ = w-bytes/copy-range dst src 0 start n in
+        dst
+      else w-bytes/new 0
+
+sanitize-header-loop: Bytes -> Nat -> Nat -> Builder -> Builder
+sanitize-header-loop bs pos len acc =
+  if pos >= len || pos >= w-bytes/len bs then acc
+  else
+    let b = w-bytes/get bs pos in
+    if b == 13 || b == 10 || b == 0 then
+      sanitize-header-loop bs (pos + 1) len acc
+    else
+      let chunk = bytes-slice-safe bs pos (pos + 1) in
+      sanitize-header-loop bs (pos + 1) len (builder/add-bytes chunk acc)
+
+sanitize-header-text: String -> String
+sanitize-header-text raw =
+  let bs = w-string/to-bytes raw in
+  builder/run (sanitize-header-loop bs 0 (w-bytes/len bs) builder/new)
+
+decode-utf8-result: String -> Bytes -> Result CodecError String
+decode-utf8-result label bs = case w-string/from-bytes bs of
+  Some s -> Ok s
+  None -> Err (CodecInvalidFormat label "invalid UTF-8 bytes")
+
+parse-nat-digits: Bytes -> Nat -> Nat -> Nat -> Result CodecError Nat
+parse-nat-digits bs pos len acc =
+  if pos >= len || pos >= w-bytes/len bs then Ok acc
+  else
+    let b = w-bytes/get bs pos in
+    if 48 <= b && b <= 57 then
+      let digit = b - 48 in
+      parse-nat-digits bs (pos + 1) len (acc * 10 + digit)
+    else
+      Err (CodecInvalidFormat "Nat" "expected non-negative decimal digits")
+
+parse-nat-strict: String -> Result CodecError Nat
+parse-nat-strict raw =
+  let trimmed = string-strip raw in
+  let bs = w-string/to-bytes trimmed in
+  let len = w-bytes/len bs in
+  if len == 0 then Err (CodecInvalidFormat "Nat" "empty input")
+  else parse-nat-digits bs 0 len 0
+
+parse-i64-strict: String -> Result CodecError I64
+parse-i64-strict raw =
+  let trimmed = string-strip raw in
+  let bs = w-string/to-bytes trimmed in
+  let len = w-bytes/len bs in
+  if 0 >= len || 0 >= w-bytes/len bs then Err (CodecInvalidFormat "I64" "empty input")
+  else
+    let first = w-bytes/get bs 0 in
+    let neg = first == 45 in
+    let start = if first == 45 || first == 43 then 1 else 0 in
+    if start >= len then Err (CodecInvalidFormat "I64" "missing digits")
+    else
+      case parse-nat-digits bs start len 0 of
+        Err _ -> Err (CodecInvalidFormat "I64" "expected decimal integer")
+        Ok mag ->
+          let signed = if neg then int/neg (nat/to-int mag) else nat/to-int mag in
+          case int/checked-to-i64 signed of
+            Some val -> Ok val
+            None -> Err (CodecOutOfRange "I64: value out of range")
+
+parse-bool-strict: String -> Result CodecError Bool
+parse-bool-strict raw =
+  let trimmed = string-strip raw in
+  if trimmed == "true" || trimmed == "1" || trimmed == "t" || trimmed == "T" || trimmed == "TRUE" || trimmed == "True" then
+    Ok True
+  else if trimmed == "false" || trimmed == "0" || trimmed == "f" || trimmed == "F" || trimmed == "FALSE" || trimmed == "False" then
+    Ok False
+  else
+    Err (CodecInvalidFormat "Bool" ("invalid boolean: " <> trimmed))
+
+format-bool: Bool -> String
+format-bool flag = if flag then "true" else "false"
+
+is-json-media: MediaType -> Bool
+is-json-media mt =
+  media-type-matches media-json mt
+    || media-type-matches (MkMediaType "text" "json") mt
+    || string-ends-with "+json" (string-downcase-ascii (media-sub-type mt))
+
+is-text-media: MediaType -> Bool
+is-text-media mt = media-type-matches media-text mt
+
+parse-json-bytes: Bytes -> Result CodecError Json
+parse-json-bytes raw = case parse-json "codec" raw of
+  Parsed val _ -> Ok val
+  Failed bundle -> Err (CodecJsonError (render-bundle bundle))
+
+parse-json-string: String -> Result CodecError Json
+parse-json-string raw = parse-json-bytes (w-string/to-bytes raw)
+
+-- ---------------------------------------------------------------------------
+-- Signatures and polymorphic helper entry points
+-- ---------------------------------------------------------------------------
+
+signature JsonSchema a
+  json-schema: Option a -> Json
+
+json-schema-of: forall a. (sch: JsonSchema a) => Option a -> Json
+json-schema-of witness = json-schema witness
+
+signature BodyDecoder a
+  body-decode: MediaType -> Bytes -> Result CodecError a
+
+decode-body: forall a. (dec: BodyDecoder a) => MediaType -> Bytes -> Result CodecError a
+decode-body mt raw = body-decode mt raw
+
+signature BodyEncoder a
+  body-media-type: Option a -> MediaType
+  body-encode: a -> Bytes
+
+encode-body: forall a. (enc: BodyEncoder a) => a -> (MediaType, Bytes)
+encode-body val = (body-media-type (Some val), body-encode val)
+
+encode-body-bytes: forall a. (enc: BodyEncoder a) => a -> Bytes
+encode-body-bytes val = body-encode val
+
+encode-body-response: forall a. (enc: BodyEncoder a) => Nat -> a -> ResponseSpec
+encode-body-response status val =
+  response-bytes status (body-media-type (Some val)) (body-encode val)
+
+signature QueryCodec a
+  query-decode: String -> Result CodecError a
+  query-encode: a -> String
+
+decode-query-param: forall a. (qc: QueryCodec a) => String -> Result CodecError a
+decode-query-param raw = query-decode raw
+
+encode-query-param: forall a. (qc: QueryCodec a) => a -> String
+encode-query-param val = query-encode val
+
+signature PathPiece a
+  path-decode: String -> Result CodecError a
+  path-encode: a -> String
+
+decode-path-piece: forall a. (pp: PathPiece a) => String -> Result CodecError a
+decode-path-piece raw = path-decode raw
+
+encode-path-piece: forall a. (pp: PathPiece a) => a -> String
+encode-path-piece val = path-encode val
+
+signature HeaderCodec a
+  header-decode: String -> Result CodecError a
+  header-encode: a -> String
+
+decode-header: forall a. (hc: HeaderCodec a) => String -> Result CodecError a
+decode-header raw = header-decode raw
+
+encode-header: forall a. (hc: HeaderCodec a) => a -> String
+encode-header val = header-encode val
+
+-- ---------------------------------------------------------------------------
+-- application/x-www-form-urlencoded helpers
+-- ---------------------------------------------------------------------------
+
+decode-form-values: String -> List Bytes -> List (String, String) -> Result CodecError (List (String, String))
+decode-form-values key vals acc = case vals of
+  Nil -> Ok acc
+  Cons vb rest ->
+    case w-string/from-bytes vb of
+      None -> Err (CodecInvalidFormat "form-urlencoded" "invalid UTF-8 in value")
+      Some vstr -> decode-form-values key rest (Cons (key, vstr) acc)
+
+decode-form-entries: List (Bytes, List Bytes) -> List (String, String) -> Result CodecError (List (String, String))
+decode-form-entries entries acc = case entries of
+  Nil -> Ok (reverse acc)
+  Cons (kb, vbs) rest ->
+    case w-string/from-bytes kb of
+      None -> Err (CodecInvalidFormat "form-urlencoded" "invalid UTF-8 in key")
+      Some kstr ->
+        case vbs of
+          Nil -> decode-form-entries rest (Cons (kstr, "") acc)
+          Cons _ _ -> (
+            case decode-form-values kstr vbs acc of
+              Err err -> Err err
+              Ok acc1 -> decode-form-entries rest acc1
+          )
+
+parse-form-urlencoded: Bytes -> Result CodecError (List (String, String))
+parse-form-urlencoded raw =
+  if w-bytes/len raw == 0 then Ok Nil
+  else
+    let (vals, failure) = query/parse-query raw in
+    case failure of
+      Some _ -> Err (CodecInvalidFormat "form-urlencoded" "malformed percent-encoding")
+      None -> decode-form-entries (query/values-pairs vals) Nil
+
+encode-form-urlencoded: List (String, String) -> Bytes
+encode-form-urlencoded pairs =
+  let encoded = map (\kv -> case kv of (k, v) -> codec/query-escape-text k <> "=" <> codec/query-escape-text v) pairs in
+  w-string/to-bytes (w-string/join encoded "&")
+
+-- ---------------------------------------------------------------------------
+-- JsonSchema instances
+-- ---------------------------------------------------------------------------
+
+instance JsonSchema_String: JsonSchema String
+  json-schema _ = JObj "type" (JStr "string") JObjEnd
+
+instance JsonSchema_Nat: JsonSchema Nat
+  json-schema _ = JObj "type" (JStr "integer") (JObj "minimum" (JNum 0) JObjEnd)
+
+instance JsonSchema_I64: JsonSchema I64
+  json-schema _ = JObj "type" (JStr "integer") (JObj "format" (JStr "int64") JObjEnd)
+
+instance JsonSchema_Bool: JsonSchema Bool
+  json-schema _ = JObj "type" (JStr "boolean") JObjEnd
+
+instance JsonSchema_Json: JsonSchema Json
+  json-schema _ = JObjEnd
+
+instance JsonSchema_Href: JsonSchema Href
+  json-schema _ = JObj "type" (JStr "string") (JObj "format" (JStr "uri-reference") JObjEnd)
+
+-- ---------------------------------------------------------------------------
+-- BodyDecoder instances
+-- ---------------------------------------------------------------------------
+
+instance BodyDecoder_Json: BodyDecoder Json
+  body-decode mt raw =
+    if is-json-media mt then parse-json-bytes raw
+    else Err (CodecUnsupportedMediaType (media-type-string mt))
+
+instance BodyDecoder_String: BodyDecoder String
+  body-decode mt raw =
+    if is-json-media mt then
+      case parse-json-bytes raw of
+        Err err -> Err err
+        Ok j -> (
+          case j of
+            JStr s -> Ok s
+            _ -> Err (CodecJsonError "expected JSON string")
+        )
+    else if is-text-media mt then
+      decode-utf8-result "utf-8" raw
+    else
+      Err (CodecUnsupportedMediaType (media-type-string mt))
+
+instance BodyDecoder_Nat: BodyDecoder Nat
+  body-decode mt raw =
+    if is-json-media mt then
+      case parse-json-bytes raw of
+        Err err -> Err err
+        Ok j -> (
+          case j of
+            JNum n ->
+              if 0 <= n then Ok (nat/from-int n)
+              else Err (CodecOutOfRange "expected non-negative integer for Nat")
+            _ -> Err (CodecJsonError "expected JSON integer for Nat")
+        )
+    else if is-text-media mt then
+      case decode-utf8-result "Nat" raw of
+        Err err -> Err err
+        Ok s -> parse-nat-strict s
+    else
+      Err (CodecUnsupportedMediaType (media-type-string mt))
+
+instance BodyDecoder_I64: BodyDecoder I64
+  body-decode mt raw =
+    if is-json-media mt then
+      case parse-json-bytes raw of
+        Err err -> Err err
+        Ok j -> (
+          case decode-json j of
+            Ok val -> Ok val
+            Err jerr -> Err (CodecJsonError (json-error-message jerr))
+        )
+    else if is-text-media mt then
+      case decode-utf8-result "I64" raw of
+        Err err -> Err err
+        Ok s -> parse-i64-strict s
+    else
+      Err (CodecUnsupportedMediaType (media-type-string mt))
+
+instance BodyDecoder_Bool: BodyDecoder Bool
+  body-decode mt raw =
+    if is-json-media mt then
+      case parse-json-bytes raw of
+        Err err -> Err err
+        Ok j -> (
+          case j of
+            JBool b -> Ok b
+            _ -> Err (CodecJsonError "expected JSON boolean")
+        )
+    else if is-text-media mt then
+      case decode-utf8-result "Bool" raw of
+        Err err -> Err err
+        Ok s -> parse-bool-strict s
+    else
+      Err (CodecUnsupportedMediaType (media-type-string mt))
+
+instance BodyDecoder_Href: BodyDecoder Href
+  body-decode mt raw =
+    if is-json-media mt then
+      case parse-json-bytes raw of
+        Err err -> Err err
+        Ok j -> (
+          case j of
+            JStr s -> Ok (href-raw s)
+            _ -> Err (CodecJsonError "expected JSON string for Href")
+        )
+    else if is-text-media mt then
+      case decode-utf8-result "Href" raw of
+        Err err -> Err err
+        Ok s -> Ok (href-raw s)
+    else
+      Err (CodecUnsupportedMediaType (media-type-string mt))
+
+-- ---------------------------------------------------------------------------
+-- BodyEncoder instances
+-- ---------------------------------------------------------------------------
+
+instance BodyEncoder_String: BodyEncoder String
+  body-media-type _ = media-text
+  body-encode s = w-string/to-bytes s
+
+instance BodyEncoder_Nat: BodyEncoder Nat
+  body-media-type _ = media-json
+  body-encode n = json/ordered-bytes (JNum (nat/to-int n))
+
+instance BodyEncoder_I64: BodyEncoder I64
+  body-media-type _ = media-json
+  body-encode x = json/ordered-bytes (encode-json x)
+
+instance BodyEncoder_Bool: BodyEncoder Bool
+  body-media-type _ = media-json
+  body-encode b = json/ordered-bytes (JBool b)
+
+instance BodyEncoder_Json: BodyEncoder Json
+  body-media-type _ = media-json
+  body-encode j = json/ordered-bytes j
+
+instance BodyEncoder_Href: BodyEncoder Href
+  body-media-type _ = media-json
+  body-encode h = json/ordered-bytes (JStr (href-to-string h))
+
+-- ---------------------------------------------------------------------------
+-- QueryCodec instances
+-- ---------------------------------------------------------------------------
+
+instance QueryCodec_String: QueryCodec String
+  query-decode s = Ok s
+  query-encode s = s
+
+instance QueryCodec_Nat: QueryCodec Nat
+  query-decode s = parse-nat-strict s
+  query-encode n = nat-to-string n
+
+instance QueryCodec_I64: QueryCodec I64
+  query-decode s = parse-i64-strict s
+  query-encode x = w-string/from-i64 x
+
+instance QueryCodec_Bool: QueryCodec Bool
+  query-decode s = parse-bool-strict s
+  query-encode b = format-bool b
+
+instance QueryCodec_Json: QueryCodec Json
+  query-decode s = parse-json-string s
+  query-encode j = json/print j
+
+instance QueryCodec_Href: QueryCodec Href
+  query-decode s = Ok (href-raw s)
+  query-encode h = href-to-string h
+
+-- ---------------------------------------------------------------------------
+-- PathPiece instances
+-- ---------------------------------------------------------------------------
+
+unescape-path-segment: String -> Result CodecError String
+unescape-path-segment raw = case codec/unescape codec/PathSegment (w-string/to-bytes raw) of
+  Err _ -> Err (CodecInvalidFormat "path-piece" "invalid percent-encoding")
+  Ok bs -> decode-utf8-result "path-piece" bs
+
+escape-path-segment: Bytes -> String
+escape-path-segment raw =
+  case w-string/from-bytes (codec/escape codec/PathSegment raw) of
+    Some s -> s
+    None -> ""
+
+instance PathPiece_String: PathPiece String
+  path-decode s = unescape-path-segment s
+  path-encode s = escape-path-segment (w-string/to-bytes s)
+
+instance PathPiece_Nat: PathPiece Nat
+  path-decode s = parse-nat-strict s
+  path-encode n = nat-to-string n
+
+instance PathPiece_I64: PathPiece I64
+  path-decode s = parse-i64-strict s
+  path-encode x = w-string/from-i64 x
+
+instance PathPiece_Bool: PathPiece Bool
+  path-decode s = parse-bool-strict s
+  path-encode b = format-bool b
+
+instance PathPiece_Json: PathPiece Json
+  path-decode s = case unescape-path-segment s of
+    Err err -> Err err
+    Ok decoded -> parse-json-string decoded
+  path-encode j = escape-path-segment (json/ordered-bytes j)
+
+instance PathPiece_Href: PathPiece Href
+  path-decode s = case unescape-path-segment s of
+    Err err -> Err err
+    Ok decoded -> Ok (href-raw decoded)
+  path-encode h = escape-path-segment (w-string/to-bytes (href-to-string h))
+
+-- ---------------------------------------------------------------------------
+-- HeaderCodec instances
+-- ---------------------------------------------------------------------------
+
+instance HeaderCodec_String: HeaderCodec String
+  header-decode s = Ok s
+  header-encode s = sanitize-header-text s
+
+instance HeaderCodec_Nat: HeaderCodec Nat
+  header-decode s = parse-nat-strict s
+  header-encode n = nat-to-string n
+
+instance HeaderCodec_I64: HeaderCodec I64
+  header-decode s = parse-i64-strict s
+  header-encode x = w-string/from-i64 x
+
+instance HeaderCodec_Bool: HeaderCodec Bool
+  header-decode s = parse-bool-strict s
+  header-encode b = format-bool b
+
+instance HeaderCodec_Json: HeaderCodec Json
+  header-decode s = parse-json-string s
+  header-encode j = sanitize-header-text (json/print j)
+
+instance HeaderCodec_Href: HeaderCodec Href
+  header-decode s = Ok (href-raw s)
+  header-encode h = sanitize-header-text (href-to-string h)

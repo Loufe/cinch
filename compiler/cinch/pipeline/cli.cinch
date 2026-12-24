@@ -70,6 +70,7 @@ import cinch/parallel (
 import cinch/parse (parse-program-with-index-tuned)
 import cinch/pipeline/project (index-interface-names, load-project-program)
 import cinch/pipeline/specialize (emit-specialized-client)
+import cinch/syntax-island (expand-syntax-islands)
 import cinch/query/persist (query-cache-build-module, query-cache-build-module-stateful)
 import cinch/report (Diagnostic, render-diagnostics, render-source-diagnostics)
 import cinch/resolve (
@@ -305,6 +306,15 @@ parse-for-tuning tuning name src headers =
     Parsed program [] | tuning-is-release tuning -> Parsed (strip-test-declarations program) []
     other -> other
 
+-- Expand before parsing and before comparing resident inputs. Editing only
+-- an imported grammar can change the program without changing its source.
+read-compiler-source: Path -> String -> [IO] Result (String, Int) Bytes
+read-compiler-source path failure = case read path of
+  Err _ -> Err (failure, pipeline-read-failed)
+  Ok raw -> case expand-syntax-islands (to-string path) raw of
+    Err message -> Err (message, pipeline-parse-failed)
+    Ok expanded -> Ok expanded
+
 compile-source-profile-mode: Bool -> Bool -> Result String TargetProfile -> PipelineMode -> String -> Path -> Path -> Path -> [IO] Int
 compile-source-profile-mode inlining reclaim selection mode source ir exe report =
   compile-source-profile-mode-tuned default-tuning inlining reclaim selection mode source ir exe report
@@ -315,8 +325,8 @@ compile-source-profile-mode-tuned tuning inlining reclaim selection mode source 
     InterfacesOnly -> compile-source-interfaces-tuned tuning profile [] source ir
     ObjectOnly -> pipeline-bad-args
     EmitWithInterfaces -> pipeline-bad-args
-    other -> case read (from-string source) of
-      Err e -> pipeline-read-failed
+    other -> case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
+      Err (reason, code) -> write-failure ir reason code
       Ok src -> after-parse-tuned tuning (effective-inlining tuning inlining) reclaim profile mode source src (parse-for-tuning tuning source src empty) ir exe report
 
 compile-source-with-manifest: Bool -> Bool -> String -> String -> Path -> Path -> Path -> [IO] Int
@@ -339,10 +349,10 @@ compile-manifest-profile-mode-tuned tuning inlining reclaim selection mode manif
     EmitWithInterfaces -> pipeline-bad-args
     InterfacesOnly ->
       if interface-output-conflict InterfacesOnly ir source then pipeline-bad-args
-      else case read (from-string source) of
-        Err error -> case invalidate-interface-package (interface-output-path ir) of
+      else case read-compiler-source (from-string source) "bootstrap.export: cannot read source" of
+        Err (reason, code) -> case invalidate-interface-package (interface-output-path ir) of
           Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-write-failed
-          Ok ready -> write-failure ir "bootstrap.export: cannot read source" pipeline-read-failed
+          Ok ready -> write-failure ir reason code
         Ok src -> case read-client-interfaces False manifest of
           Err message -> write-failure ir (concat "bootstrap.interfaces: " message) pipeline-interface-failed
           Ok admitted ->
@@ -350,8 +360,8 @@ compile-manifest-profile-mode-tuned tuning inlining reclaim selection mode manif
             case invalidate-interface-package (interface-output-path ir) of
               Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-write-failed
               Ok ready -> emit-source-interfaces-bytes-tuned tuning profile interfaces source src ir
-    other -> case read (from-string source) of
-      Err error -> pipeline-read-failed
+    other -> case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
+      Err (reason, code) -> write-failure ir reason code
       Ok src -> case read-client-interfaces (mode == IrOnly || mode == TypesOnly || mode == BodiesOnly || mode == EmitCore) manifest of
         Err message -> write-failure ir (concat "bootstrap.interfaces: " message) pipeline-interface-failed
         Ok admitted ->
@@ -390,8 +400,8 @@ emit-admitted-object-client: Bool -> Bool -> Bool -> TargetProfile -> PipelineMo
 emit-admitted-object-client inlining debug reclaim profile mode manifest object-config source ir =
   emit-admitted-object-client-tuned default-tuning inlining debug reclaim profile mode manifest object-config source ir
 emit-admitted-object-client-tuned: CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> String -> String -> String -> Path -> [IO] Int
-emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode manifest object-config source ir = case read (from-string source) of
-  Err error -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
+emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode manifest object-config source ir = case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
+  Err (reason, code) -> write-failure ir reason code
   Ok src -> do
     arena <- arena-new phase-arena-first-chunk
     status <- case load-object-view mode reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
@@ -561,8 +571,8 @@ serve-object-builds: Bytes -> Path -> Path -> CompileTuning -> ServeEnv -> Optio
 serve-object-builds newline source ir tuning env previous session = case ioRead 1 of
   None -> pipeline-ok
   Some token -> if compare token newline /= 0 then pipeline-bad-args else
-    case read source of
-      Err error -> (case write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed of
+    case read-compiler-source source "bootstrap.object: cannot read source" of
+      Err (reason, code) -> (case write-failure ir reason code of
         status -> case ioWrite (to-bytes (int-to-string status <> "\n")) of
           _ -> serve-object-builds newline source ir tuning env None (invalidate-incremental-session session))
       Ok src -> case previous of
@@ -687,10 +697,10 @@ serve-stream-loop newline cr source ir env inlining tuning previous session =
         let next-rev = session.revision + 1
             watch-notice = (if string-starts-with "changed " cmd then "{\"event\":\"watch\",\"revision\":" <> nat-to-string next-rev <> ",\"trigger\":\"" <> string-drop 8 cmd <> "\"}\n" else "")
         in case (if watch-notice == "" then () else case ioWrite (to-bytes watch-notice) of _ -> ()) of
-          _ -> case read source of
-            Err error ->
-              let msg = "bootstrap.object: cannot read source" in
-              case write-failure ir msg pipeline-read-failed of
+          _ -> case read-compiler-source source "bootstrap.object: cannot read source" of
+            Err (reason, code) ->
+              let msg = reason in
+              case write-failure ir msg code of
                 status -> case ioWrite (to-bytes (render-error-event next-rev status msg)) of
                   _ -> serve-stream-loop newline cr source ir env inlining tuning None (invalidate-incremental-session session)
             Ok src -> case previous of
@@ -831,8 +841,8 @@ target-and-meta-view-io source profile src program = case target-view-program pr
 
 emit-object-client-using-tuned: CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> Bool -> list/List LoadedInterface -> RuntimeObject -> (String -> Bytes -> Outcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Path -> [IO] Int
 emit-object-client-using-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source ir =
-  case read (from-string source) of
-    Err error -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
+  case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
+    Err (reason, code) -> write-failure ir reason code
     Ok src -> emit-object-client-using-bytes-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source src ir
 emit-object-client-using-bytes-tuned: CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> Bool -> list/List LoadedInterface -> RuntimeObject -> (String -> Bytes -> Outcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Bytes -> Path -> [IO] Int
 emit-object-client-using-bytes-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source src ir =
@@ -1123,8 +1133,8 @@ compile-source-interfaces-tuned tuning profile interfaces source prefix =
     Err message -> write-failure prefix ("bootstrap.export: " <> message) pipeline-write-failed
     Ok ready -> emit-source-interfaces-tuned tuning profile interfaces source prefix
 emit-source-interfaces-tuned: CompileTuning -> TargetProfile -> list/List LoadedInterface -> String -> Path -> [IO] Int
-emit-source-interfaces-tuned tuning profile interfaces source prefix = case read (from-string source) of
-  Err error -> write-failure prefix "bootstrap.export: cannot read source" pipeline-read-failed
+emit-source-interfaces-tuned tuning profile interfaces source prefix = case read-compiler-source (from-string source) "bootstrap.export: cannot read source" of
+  Err (reason, code) -> write-failure prefix reason code
   Ok src -> emit-source-interfaces-bytes-tuned tuning profile interfaces source src prefix
 emit-source-interfaces-bytes-tuned: CompileTuning -> TargetProfile -> list/List LoadedInterface -> String -> Bytes -> Path -> [IO] Int
 emit-source-interfaces-bytes-tuned tuning profile interfaces source src prefix = case parse-for-tuning tuning source src (module-name-index (interface-fixity-headers interfaces)) of
@@ -1619,8 +1629,8 @@ compile-object-lss-stats-tuned tuning inlining debug reclaim selection mode mani
         else
           let interfaces = checked.interfaces-members
               headers = module-name-index (interface-fixity-headers interfaces)
-          in case read (from-string source) of
-            Err error -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
+          in case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
+            Err (reason, code) -> write-failure ir reason code
             Ok src -> case checked-object-bytes profile (\name bytes -> parse-for-tuning tuning name bytes headers) (\bytes program -> check-object-client-tuned tuning profile bytes program checked) source src of
               Err (message, code) -> write-failure ir message code
               Ok (_, prog) -> do
@@ -1633,8 +1643,8 @@ compile-object-lss-stats-tuned tuning inlining debug reclaim selection mode mani
 compile-source-lss-stats-tuned: CompileTuning -> Bool -> Bool -> Result String TargetProfile -> String -> Path -> [IO] Int
 compile-source-lss-stats-tuned tuning inlining reclaim selection source ir = case selection of
   Err message -> write-failure ir message pipeline-bad-args
-  Ok profile -> case read (from-string source) of
-    Err e -> pipeline-read-failed
+  Ok profile -> case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
+    Err (reason, code) -> write-failure ir reason code
     Ok src -> case parse-for-tuning tuning source src empty of
       Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
       Parsed prog recoverable -> case recoverable of
@@ -1864,7 +1874,7 @@ emit-object-client-query-cached-core: String
 emit-object-client-query-cached-core cfg-epoch tuning profile inlining debug reclaim admitted provider source ir = do
   let interfaces = admitted.interfaces-members
   let headers = module-name-index (interface-fixity-headers interfaces)
-  snapshots <- case read (from-string source) of
+  snapshots <- case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
         Err _ -> empty
         Ok initial-bytes -> case parse-for-tuning tuning source initial-bytes headers of
           Parsed initial-prog [] ->
@@ -1891,8 +1901,8 @@ emit-object-client-query-cached-core cfg-epoch tuning profile inlining debug rec
           case existing-hit of
             Some existing -> (RuntimeOutput existing (to-bytes "") pipeline-ok, True)
             None ->
-              case read (from-string source) of
-                Err _ -> (failure-output "bootstrap.object: cannot read source" pipeline-read-failed, False)
+              case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
+                Err (reason, code) -> (failure-output reason code, False)
                 Ok src-bytes ->
                   case run-qcc-check-bytes ctx src-bytes of
                     Err (msg, status) -> (failure-output msg status, False)

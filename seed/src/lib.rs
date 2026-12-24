@@ -34,6 +34,7 @@ mod package_interfaces;
 pub mod intern;
 pub mod isa;
 pub mod island;
+mod syntax_island;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod jit_specialize;

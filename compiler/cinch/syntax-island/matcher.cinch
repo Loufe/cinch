@@ -1,0 +1,829 @@
+import algebra/semigroup
+import cinch/syntax-island/grammar (
+  CondAnd, CondCons, CondEnd, CondEq, CondExpr, CondNot, CondOr, MkGrammarRule, OTCons,
+  OTEmpty, OutputTemplateList, PatCapture, PatChoice, PatHost, PatLit, PatMany, PatQuote,
+  PatRef, PatRegex, PatSeq, PatSeqCons, PatSeqEnd, Pattern, SLItem, SLNil, SPCons, SPEmpty,
+  SPTCons, SPTNil, StrListSpine, StrPairList, StrPairTupleList, SyntaxAliases, SyntaxCache,
+  SyntaxGrammar, Template, TplCons, TplEach, TplEnd, TplIf, TplJoin, TplLetEval, TplLetSelect,
+  TplSeq, TplText, TplTrim, grammar-entry, grammar-helpers, grammar-rules, lookup-syntax-alias,
+  rule-map-lookup, str-pair-insert, str-pair-lookup
+)
+import cinch/syntax-island/lexical (
+  MkSyntaxExpandError, SyntaxExpandError, cinch-quote-string, decode-html-entities,
+  decode-utf8-at, find-duplicate-str, flatten-single-line, insert-host-layout,
+  is-ascii-ws-byte, is-decl-expansion, is-ident-start-byte, join-nonempty-str-list,
+  join-str-list, max-island-expansions, max-match-steps, max-rule-depth, max-template-steps,
+  regex-matches-from, scan-ident-invocation, scan-word-end, skip-host-token-bytes,
+  slice-bytes-safe, slice-to-str, split-dots, starts-ascii-at, str-eq, str-list-mem,
+  strip-ascii, strip-outer-delims
+)
+import data/bytes as w-bytes
+import data/char as char
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list (reverse)
+import data/nat (saturating-sub)
+import data/option (Option, Some, None)
+import data/result (Result, Ok, Err)
+import data/string as w-string
+import text/show (nat-to-string)
+
+export ActiveCallList (..), IslandCtx (..), ParseState (..), parse-and-expand-island
+
+-- ---------------------------------------------------------------------------
+-- CFG grammar matching, constraint checking, and template expansion
+-- ---------------------------------------------------------------------------
+
+data MatchNode
+  | MNNode: Nat -> Nat -> String -> String -> StrPairList -> MatchNode -> MatchNode -> MatchNode
+  -- start, end, raw, code-val, outputs, captures-spine, items-spine
+  | MNCap: String -> MatchNode -> MatchNode -> MatchNode
+  | MNCapEnd: MatchNode
+  | MNItem: MatchNode -> MatchNode -> MatchNode
+  | MNItemEnd: MatchNode
+
+mn-start: MatchNode -> Nat
+mn-start m = case m of
+  MNNode s e r v o c i -> s
+  other -> 0
+
+mn-end: MatchNode -> Nat
+mn-end m = case m of
+  MNNode s e r v o c i -> e
+  other -> 0
+
+mn-raw: MatchNode -> String
+mn-raw m = case m of
+  MNNode s e r v o c i -> r
+  other -> ""
+
+mn-val: MatchNode -> String
+mn-val m = case m of
+  MNNode s e r v o c i -> v
+  other -> ""
+
+mn-outputs: MatchNode -> StrPairList
+mn-outputs m = case m of
+  MNNode s e r v o c i -> o
+  other -> SPEmpty
+
+mn-captures: MatchNode -> MatchNode
+mn-captures m = case m of
+  MNNode s e r v o c i -> c
+  other -> MNCapEnd
+
+mn-items: MatchNode -> MatchNode
+mn-items m = case m of
+  MNNode s e r v o c i -> i
+  other -> MNItemEnd
+
+mn-output: MatchNode -> String -> Option String
+mn-output m out-name = case str-pair-lookup out-name (mn-outputs m) of
+  Some s -> Some s
+  None -> if str-eq out-name "code" then Some (mn-val m) else None
+
+cap-lookup: String -> MatchNode -> Option MatchNode
+cap-lookup key caps = case caps of
+  MNCap k v rest -> if str-eq key k then Some v else cap-lookup key rest
+  other -> None
+
+cap-extend: MatchNode -> MatchNode -> MatchNode
+cap-extend base extra = case extra of
+  MNCapEnd -> base
+  MNCap k v rest -> cap-extend (MNCap k v base) rest
+  other -> base
+
+reverse-item-spine: MatchNode -> MatchNode -> MatchNode
+reverse-item-spine sp acc = case sp of
+  MNItem x rest -> reverse-item-spine rest (MNItem x acc)
+  other -> acc
+
+items-to-list: MatchNode -> List MatchNode
+items-to-list sp = items-to-list-acc sp Nil
+
+items-to-list-acc: MatchNode -> List MatchNode -> List MatchNode
+items-to-list-acc sp acc = case sp of
+  MNItem x rest -> items-to-list-acc rest (Cons x acc)
+  other -> reverse acc
+
+list-to-items: List MatchNode -> MatchNode
+list-to-items xs = case xs of
+  Nil -> MNItemEnd
+  Cons x rest -> MNItem x (list-to-items rest)
+
+count-mn-items: MatchNode -> Nat -> Nat
+count-mn-items sp acc = case sp of
+  MNItem _ rest -> count-mn-items rest (acc + 1)
+  other -> acc
+
+with-extra-captures: MatchNode -> MatchNode -> MatchNode
+with-extra-captures node extra = case node of
+  MNNode s e r v o c i -> MNNode s e r v o (cap-extend c extra) i
+  other -> node
+
+with-outputs: MatchNode -> String -> StrPairList -> MatchNode
+with-outputs node code-val outs = case node of
+  MNNode s e r _ _ c i -> MNNode s e r code-val outs c i
+  other -> node
+
+-- Active rule calls `(rule-name, byte-pos)` for left-recursion detection.
+data ActiveCallList
+  | ACEmpty: ActiveCallList
+  | ACCons: String -> Nat -> ActiveCallList -> ActiveCallList
+
+has-active-call: String -> Nat -> ActiveCallList -> Bool
+has-active-call rname pos calls = case calls of
+  ACEmpty -> False
+  ACCons rn p rest ->
+    if p == pos && str-eq rname rn then True
+    else has-active-call rname pos rest
+
+data IslandCtx = {
+  ic-grammar: SyntaxGrammar,
+  ic-source-file: String,
+  ic-label-opt: Option String,
+  ic-aliases: SyntaxAliases,
+  ic-bytes: Bytes,
+  ic-end: Nat,
+  ic-base-line: Nat,
+  ic-base-col: Nat,
+  ic-used-idents: HashMap String Unit,
+  ic-no-macros: Bool,
+
+}
+data ParseState = {
+  ps-active: ActiveCallList,
+  ps-depth: Nat,
+  ps-steps: Nat,
+  ps-fresh-next: Nat,
+  ps-expansions: Nat,
+  ps-cache: SyntaxCache,
+  ps-best-pos: Nat,
+  ps-best-msg: String,
+
+}
+data RuleFreshMap
+  | RFEmpty: RuleFreshMap
+  | RFCons: String -> String -> RuleFreshMap -> RuleFreshMap
+
+fresh-lookup: String -> RuleFreshMap -> Option String
+fresh-lookup key mp = case mp of
+  RFEmpty -> None
+  RFCons k v rest -> if str-eq key k then Some v else fresh-lookup key rest
+
+#[diverges]
+alloc-fresh-ident: String -> Nat -> HashMap String Unit -> (String, Nat)
+alloc-fresh-ident label counter used =
+  let next-c = counter + 1 in
+  let candidate = w-string/concat-all ["__syntax_", nat-to-string next-c, "_", label] in
+  case hash-map/lookup candidate used of
+    Some () -> alloc-fresh-ident label next-c used
+    None -> (candidate, next-c)
+
+#[decreases(target-off - pos)]
+byte-offset-line-col: Bytes -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat)
+byte-offset-line-col bs pos target-off ln cl =
+  if pos >= target-off || pos >= w-bytes/len bs then (ln, cl)
+  else
+    let b = w-bytes/get bs pos in
+    if b == 10 then byte-offset-line-col bs (pos + 1) target-off (ln + 1) 1
+    else if b < 128 || b >= 192 then byte-offset-line-col bs (pos + 1) target-off ln (cl + 1)
+    else byte-offset-line-col bs (pos + 1) target-off ln cl
+
+island-loc: IslandCtx -> Nat -> (String, Nat, Nat)
+island-loc ctx off =
+  let disp = case ctx.ic-label-opt of Some l -> l; None -> ctx.ic-source-file in
+  let (dline, dcol) = byte-offset-line-col (ctx.ic-bytes) 0 off 1 1 in
+  let abs-line = saturating-sub (ctx.ic-base-line + dline) 1 in
+  let abs-col = if dline == 1 then saturating-sub (ctx.ic-base-col + dcol) 1 else dcol in
+  (disp, abs-line, abs-col)
+
+make-island-error: IslandCtx -> Nat -> String -> SyntaxExpandError
+make-island-error ctx off msg =
+  let (file, ln, cl) = island-loc ctx off in
+  MkSyntaxExpandError file ln cl msg
+
+record-best-error: ParseState -> Nat -> String -> ParseState
+record-best-error st pos msg =
+  if pos >= st.ps-best-pos then
+    ParseState (st.ps-active) (st.ps-depth) (st.ps-steps) (st.ps-fresh-next) (st.ps-expansions) (st.ps-cache) pos msg
+  else st
+
+bump-parse-step: IslandCtx -> ParseState -> Nat -> Result SyntaxExpandError ParseState
+bump-parse-step ctx st pos =
+  if st.ps-steps >= max-match-steps then
+    Err (make-island-error ctx pos "syntax island matching budget exhausted")
+  else
+    Ok (ParseState (st.ps-active) (st.ps-depth) (st.ps-steps + 1) (st.ps-fresh-next) (st.ps-expansions) (st.ps-cache) (st.ps-best-pos) (st.ps-best-msg))
+
+skip-island-ws: Bytes -> Nat -> Nat -> Nat
+skip-island-ws bs pos end =
+  if pos < end && pos < w-bytes/len bs then
+    if is-ascii-ws-byte (w-bytes/get bs pos) then skip-island-ws bs (pos + 1) end
+    else pos
+  else pos
+
+prev-char-before: Bytes -> Nat -> Option Char
+prev-char-before bs pos =
+  if pos == 0 then None
+  else
+    let p1 = saturating-sub pos 1 in
+    if p1 < w-bytes/len bs && w-bytes/get bs p1 < 128 then
+      char/from-code (w-bytes/get bs p1)
+    else
+      prev-char-scan bs pos 1
+
+#[decreases(5 - back)]
+prev-char-scan: Bytes -> Nat -> Nat -> Option Char
+prev-char-scan bs pos back =
+  if back > 4 || back > pos then None
+  else
+    let start = saturating-sub pos back in
+    if start < w-bytes/len bs then
+      let b = w-bytes/get bs start in
+      if b >= 128 && b < 192 then prev-char-scan bs pos (back + 1)
+      else case decode-utf8-at bs start pos of
+        Some (ch, end) -> if end == pos then Some ch else None
+        None -> None
+    else None
+
+-- Collect node texts along dotted path (supporting `*` wildcards over `items`).
+resolve-wildcard-nodes: List MatchNode -> List String -> List MatchNode
+resolve-wildcard-nodes cur segs = case segs of
+  Nil -> cur
+  Cons seg rest ->
+    if str-eq seg "*" then
+      resolve-wildcard-nodes (expand-all-items cur Nil) rest
+    else
+      resolve-wildcard-nodes (step-cap-segment cur seg Nil) rest
+
+expand-all-items: List MatchNode -> List MatchNode -> List MatchNode
+expand-all-items nodes acc = case nodes of
+  Nil -> reverse acc
+  Cons n rest ->
+    let its = items-to-list (mn-items n) in
+    expand-all-items rest (prepend-reversed its acc)
+
+prepend-reversed: List MatchNode -> List MatchNode -> List MatchNode
+prepend-reversed xs acc = case xs of
+  Nil -> acc
+  Cons x rest -> prepend-reversed rest (Cons x acc)
+
+step-cap-segment: List MatchNode -> String -> List MatchNode -> List MatchNode
+step-cap-segment nodes seg acc = case nodes of
+  Nil -> reverse acc
+  Cons n rest -> case cap-lookup seg (mn-captures n) of
+    Some child -> step-cap-segment rest seg (Cons child acc)
+    None -> step-cap-segment rest seg acc
+
+nodes-code-texts: List MatchNode -> List String -> Result String (List String)
+nodes-code-texts nodes acc = case nodes of
+  Nil -> Ok (reverse acc)
+  Cons n rest -> case mn-output n "code" of
+    Some txt -> nodes-code-texts rest (Cons txt acc)
+    None -> Err "missing 'code' output in constraint check"
+
+-- Resolve dotted path from current scope `MatchNode` + extra `let`/`each` bindings.
+resolve-scope-node: MatchNode -> List String -> Option MatchNode
+resolve-scope-node root segs = case segs of
+  Nil -> Some root
+  Cons seg rest ->
+    case cap-lookup seg (mn-captures root) of
+      Some child -> resolve-scope-node child rest
+      None -> None
+
+resolve-path-text: MatchNode -> StrPairList -> String -> Result String String
+resolve-path-text scope builtins key =
+  case str-pair-lookup key builtins of
+    Some s -> Ok s
+    None ->
+      let segs = split-dots key in
+      resolve-segs-text scope segs key
+
+resolve-segs-text: MatchNode -> List String -> String -> Result String String
+resolve-segs-text cur segs full-key = case segs of
+  Nil ->
+    case mn-output cur "code" of
+      Some s -> Ok s
+      None -> Err ("template binding '" <> full-key <> "' has no 'code' output")
+  Cons seg Nil ->
+    case cap-lookup seg (mn-captures cur) of
+      Some child ->
+        case mn-output child "code" of
+          Some s -> Ok s
+          None -> Err ("template binding '" <> full-key <> "' has no 'code' output")
+      None ->
+        if str-eq seg "raw" then Ok (mn-raw cur)
+        else if str-eq seg "count" then Ok (nat-to-string (count-mn-items (mn-items cur) 0))
+        else case mn-output cur seg of
+          Some s -> Ok s
+          None -> Err ("unknown template binding '" <> full-key <> "'")
+  Cons seg rest ->
+    case cap-lookup seg (mn-captures cur) of
+      Some child -> resolve-segs-text child rest full-key
+      None -> Err ("unknown template binding '" <> full-key <> "'")
+
+resolve-path-items: MatchNode -> String -> Result String (List MatchNode)
+resolve-path-items scope path =
+  let segs = split-dots path in
+  case resolve-scope-node scope segs of
+    Some target-node -> Ok (items-to-list (mn-items target-node))
+    None -> Err ("unknown template collection '" <> path <> "'")
+
+eval-cond: MatchNode -> StrPairList -> CondExpr -> Nat -> Result String Bool
+eval-cond scope builtins cond fuel =
+  if fuel == 0 then Err "template condition evaluation budget exhausted"
+  else case cond of
+    CondEq pa pb ->
+      case resolve-path-text scope builtins pa of
+        Err msg -> Err msg
+        Ok va -> case resolve-path-text scope builtins pb of
+          Err msg -> Err msg
+          Ok vb -> Ok (str-eq va vb)
+    CondNot inner ->
+      case eval-cond scope builtins inner (fuel - 1) of
+        Err msg -> Err msg
+        Ok b -> Ok (not b)
+    CondOr cs -> eval-cond-list scope builtins cs False (fuel - 1)
+    CondAnd cs -> eval-cond-list scope builtins cs True (fuel - 1)
+    CondCons _ _ -> Ok False
+    CondEnd -> Ok False
+
+eval-cond-list: MatchNode -> StrPairList -> CondExpr -> Bool -> Nat -> Result String Bool
+eval-cond-list scope builtins cs is-and fuel =
+  if fuel == 0 then Err "template condition evaluation budget exhausted"
+  else case cs of
+    CondEnd -> Ok is-and
+    CondCons c rest ->
+      case eval-cond scope builtins c (fuel - 1) of
+        Err msg -> Err msg
+        Ok b ->
+          if is-and then
+            if b then eval-cond-list scope builtins rest True (fuel - 1)
+            else Ok False
+          else
+            if b then Ok True
+            else eval-cond-list scope builtins rest False (fuel - 1)
+    other -> eval-cond scope builtins other (fuel - 1)
+
+#[decreases(len - pos)]
+eval-tpl-str: IslandCtx -> MatchNode -> StrPairList -> RuleFreshMap -> Bytes -> Nat -> Nat -> ParseState -> List String -> Result String (String, RuleFreshMap, ParseState)
+eval-tpl-str ctx scope builtins fmap bs pos len st acc =
+  if pos >= len || pos >= w-bytes/len bs then
+    Ok (w-string/concat-all (reverse acc), fmap, st)
+  else if starts-ascii-at bs pos len "${" then
+    let expr-start = pos + 2 in
+    case find-tpl-brace-end bs expr-start len of
+      None -> Err "unterminated '${...}' interpolation in syntax template"
+      Some expr-end -> if expr-end < expr-start then Err "invalid template span" else
+        let expr = slice-to-str bs expr-start expr-end in
+        let ebs = w-string/to-bytes expr in
+        let elen = w-bytes/len ebs in
+        if elen == 0 then Err "empty '${}' interpolation in syntax template"
+        else if w-bytes/get ebs 0 == 33 then
+          let fkey = slice-to-str ebs 1 elen in
+          let (ident, next-fmap, next-st) = case fresh-lookup fkey fmap of
+                Some existing -> (existing, fmap, st)
+                None ->
+                  let (gen, next-c) = alloc-fresh-ident fkey (st.ps-fresh-next) (ctx.ic-used-idents) in
+                  -- Note: monotonic counter guarantees zero collisions across calls.
+                  let st2 = ParseState (st.ps-active) (st.ps-depth) (st.ps-steps) next-c (st.ps-expansions) (st.ps-cache) (st.ps-best-pos) (st.ps-best-msg) in
+                  (gen, RFCons fkey gen fmap, st2) in
+          eval-tpl-str ctx scope builtins next-fmap bs (expr-end + 1) len next-st (Cons ident acc)
+        else if w-bytes/get ebs 0 == 64 then
+          let hkey = slice-to-str ebs 1 elen in
+          case str-pair-lookup hkey (grammar-helpers (ctx.ic-grammar)) of
+            Some qualified -> eval-tpl-str ctx scope builtins fmap bs (expr-end + 1) len st (Cons qualified acc)
+            None -> Err ("unknown helper '@" <> hkey <> "' in syntax template")
+        else
+          case resolve-path-text scope builtins expr of
+            Err msg -> Err msg
+            Ok val -> eval-tpl-str ctx scope builtins fmap bs (expr-end + 1) len st (Cons val acc)
+  else
+    case decode-utf8-at bs pos len of
+      Some (_, next) -> if next <= pos then Err "invalid template character" else eval-tpl-str ctx scope builtins fmap bs next len st (Cons (slice-to-str bs pos next) acc)
+      None -> eval-tpl-str ctx scope builtins fmap bs (pos + 1) len st (Cons (slice-to-str bs pos (pos + 1)) acc)
+
+find-tpl-brace-end: Bytes -> Nat -> Nat -> Option Nat
+find-tpl-brace-end bs pos len =
+  if pos >= len || pos >= w-bytes/len bs then None
+  else if w-bytes/get bs pos == 125 then Some pos
+  else find-tpl-brace-end bs (pos + 1) len
+
+eval-template: IslandCtx -> MatchNode -> StrPairList -> RuleFreshMap -> Template -> Nat -> ParseState -> Result String (String, RuleFreshMap, ParseState)
+eval-template ctx scope builtins fmap tpl fuel st =
+  if fuel == 0 then Err "syntax template evaluation budget exhausted"
+  else case tpl of
+    TplText s ->
+      let bs = w-string/to-bytes s in
+      eval-tpl-str ctx scope builtins fmap bs 0 (w-bytes/len bs) st Nil
+    TplSeq spine -> eval-tpl-seq ctx scope builtins fmap spine (fuel - 1) st Nil
+    TplCons _ _ -> eval-tpl-seq ctx scope builtins fmap tpl (fuel - 1) st Nil
+    TplEnd -> Ok ("", fmap, st)
+    TplTrim inner ->
+      case eval-template ctx scope builtins fmap inner (fuel - 1) st of
+        Err msg -> Err msg
+        Ok (out, fmap2, st2) -> Ok (strip-ascii out, fmap2, st2)
+    TplJoin items-spine sep ->
+      eval-tpl-join ctx scope builtins fmap items-spine sep (fuel - 1) st Nil
+    TplEach path var-nm opt-where body sep ->
+      case resolve-path-items scope path of
+        Err msg -> Err msg
+        Ok raw-items ->
+          case filter-items-where scope builtins var-nm opt-where raw-items (fuel - 1) Nil of
+            Err msg -> Err msg
+            Ok filtered -> eval-each-loop ctx scope builtins fmap var-nm body sep filtered 0 (fuel - 1) st Nil
+    TplLetSelect var-nm sel-path item-var opt-where body ->
+      case resolve-path-items scope sel-path of
+        Err msg -> Err msg
+        Ok raw-items ->
+          case filter-items-where scope builtins item-var opt-where raw-items (fuel - 1) Nil of
+            Err msg -> Err msg
+            Ok filtered ->
+              let list-node = MNNode 0 0 "" "" SPEmpty MNCapEnd (list-to-items filtered) in
+              let next-scope = with-extra-captures scope (MNCap var-nm list-node MNCapEnd) in
+              eval-template ctx next-scope builtins fmap body (fuel - 1) st
+    TplLetEval var-nm rhs-t body ->
+      case eval-template ctx scope builtins fmap rhs-t (fuel - 1) st of
+        Err msg -> Err msg
+        Ok (rhs-val, fmap2, st2) ->
+          let val-node = MNNode 0 0 rhs-val rhs-val SPEmpty MNCapEnd MNItemEnd in
+          let next-scope = with-extra-captures scope (MNCap var-nm val-node MNCapEnd) in
+          eval-template ctx next-scope builtins fmap2 body (fuel - 1) st2
+    TplIf cond then-t else-t ->
+      case eval-cond scope builtins cond (fuel - 1) of
+        Err msg -> Err msg
+        Ok True -> eval-template ctx scope builtins fmap then-t (fuel - 1) st
+        Ok False -> eval-template ctx scope builtins fmap else-t (fuel - 1) st
+
+eval-tpl-seq: IslandCtx -> MatchNode -> StrPairList -> RuleFreshMap -> Template -> Nat -> ParseState -> List String -> Result String (String, RuleFreshMap, ParseState)
+eval-tpl-seq ctx scope builtins fmap spine fuel st acc = case spine of
+  TplEnd -> Ok (w-string/concat-all (reverse acc), fmap, st)
+  TplCons t rest ->
+    case eval-template ctx scope builtins fmap t fuel st of
+      Err msg -> Err msg
+      Ok (part, fmap2, st2) -> eval-tpl-seq ctx scope builtins fmap2 rest fuel st2 (Cons part acc)
+  other -> eval-template ctx scope builtins fmap other fuel st
+
+eval-tpl-join: IslandCtx -> MatchNode -> StrPairList -> RuleFreshMap -> Template -> String -> Nat -> ParseState -> List String -> Result String (String, RuleFreshMap, ParseState)
+eval-tpl-join ctx scope builtins fmap spine sep fuel st acc = case spine of
+  TplEnd -> Ok (join-nonempty-str-list sep (reverse acc), fmap, st)
+  TplCons t rest ->
+    case eval-template ctx scope builtins fmap t fuel st of
+      Err msg -> Err msg
+      Ok (part, fmap2, st2) -> eval-tpl-join ctx scope builtins fmap2 rest sep fuel st2 (Cons part acc)
+  other -> eval-template ctx scope builtins fmap other fuel st
+
+filter-items-where: MatchNode -> StrPairList -> String -> Option CondExpr -> List MatchNode -> Nat -> List MatchNode -> Result String (List MatchNode)
+filter-items-where scope builtins var-nm opt-where items fuel acc = case items of
+  Nil -> Ok (reverse acc)
+  Cons item rest -> case opt-where of
+    None -> filter-items-where scope builtins var-nm None rest fuel (Cons item acc)
+    Some cond ->
+      let item-scope = with-extra-captures scope (MNCap var-nm item MNCapEnd) in
+      case eval-cond item-scope builtins cond fuel of
+        Err msg -> Err msg
+        Ok True -> filter-items-where scope builtins var-nm opt-where rest fuel (Cons item acc)
+        Ok False -> filter-items-where scope builtins var-nm opt-where rest fuel acc
+
+eval-each-loop: IslandCtx -> MatchNode -> StrPairList -> RuleFreshMap -> String -> Template -> String -> List MatchNode -> Nat -> Nat -> ParseState -> List String -> Result String (String, RuleFreshMap, ParseState)
+eval-each-loop ctx scope builtins fmap var-nm body sep items idx fuel st acc = case items of
+  Nil -> Ok (join-nonempty-str-list sep (reverse acc), fmap, st)
+  Cons item rest ->
+    let item-scope = with-extra-captures scope (MNCap var-nm item MNCapEnd) in
+    let b1 = str-pair-insert "index" (nat-to-string idx) builtins in
+    let b2 = str-pair-insert "next" (nat-to-string (idx + 1)) b1 in
+    case eval-template ctx item-scope b2 fmap body fuel st of
+      Err msg -> Err msg
+      Ok (out, fmap2, st2) ->
+        eval-each-loop ctx scope builtins fmap2 var-nm body sep rest (idx + 1) fuel st2 (Cons out acc)
+
+check-equal-constraints: MatchNode -> StrPairTupleList -> Result String Unit
+check-equal-constraints root pairs = case pairs of
+  SPTNil -> Ok ()
+  SPTCons pa pb rest ->
+    case (resolve-path-text root SPEmpty pa, resolve-path-text root SPEmpty pb) of
+      (Err msg, _) -> Err msg
+      (_, Err msg) -> Err msg
+      (Ok va, Ok vb) ->
+        if str-eq va vb then check-equal-constraints root rest
+        else Err (pa <> " `" <> va <> "` does not match " <> pb <> " `" <> vb <> "`")
+
+check-distinct-constraints: MatchNode -> StrListSpine -> Result String Unit
+check-distinct-constraints root paths = case paths of
+  SLNil -> Ok ()
+  SLItem path rest ->
+    let segs = split-dots path in
+    let nodes = resolve-wildcard-nodes (Cons root Nil) segs in
+    case nodes-code-texts nodes Nil of
+      Err msg -> Err msg
+      Ok vals -> case find-duplicate-str vals hash-map/empty of
+        Some dup -> Err ("duplicate value '" <> dup <> "' in distinct constraint '" <> path <> "'")
+        None -> check-distinct-constraints root rest
+
+check-members-constraints: MatchNode -> StrPairTupleList -> Result String Unit
+check-members-constraints root pairs = case pairs of
+  SPTNil -> Ok ()
+  SPTCons src-path allowed-path rest ->
+    let src-nodes = resolve-wildcard-nodes (Cons root Nil) (split-dots src-path) in
+    let allowed-nodes = resolve-wildcard-nodes (Cons root Nil) (split-dots allowed-path) in
+    case (nodes-code-texts src-nodes Nil, nodes-code-texts allowed-nodes Nil) of
+      (Err msg, _) -> Err msg
+      (_, Err msg) -> Err msg
+      (Ok src-vals, Ok allowed-vals) ->
+        case check-all-in-allowed src-vals allowed-vals src-path of
+          Err msg -> Err msg
+          Ok () -> check-members-constraints root rest
+
+check-all-in-allowed: List String -> List String -> String -> Result String Unit
+check-all-in-allowed vals allowed src-path = case vals of
+  Nil -> Ok ()
+  Cons v rest ->
+    if str-list-mem v allowed then check-all-in-allowed rest allowed src-path
+    else Err ("undeclared reference '" <> v <> "' in '" <> src-path <> "'")
+
+eval-all-outputs: IslandCtx -> MatchNode -> OutputTemplateList -> RuleFreshMap -> ParseState -> Result String (StrPairList, String, ParseState)
+eval-all-outputs ctx root outs fmap st = case outs of
+  OTEmpty -> Ok (SPEmpty, "", st)
+  OTCons out-name tpl rest ->
+    case eval-template ctx root SPEmpty fmap tpl max-template-steps st of
+      Err msg -> Err msg
+      Ok (rendered, fmap2, st2) ->
+        case eval-all-outputs ctx root rest fmap2 st2 of
+          Err msg -> Err msg
+          Ok (tail-outs, code-out, st3) ->
+            let next-code = if str-eq out-name "code" then rendered else code-out in
+            Ok (SPCons out-name rendered tail-outs, next-code, st3)
+
+-- Pattern matching (mutually recursive over Rule / Pattern; tracked via
+-- `ps-depth` + `ps-steps` + `ps-active` left-recursion cycle guard).
+data RuleOutcome
+  | RuleMatched: MatchNode -> ParseState -> RuleOutcome
+  | RuleSoftFail: ParseState -> RuleOutcome
+  | RuleFatal: SyntaxExpandError -> RuleOutcome
+
+#[diverges]
+match-rule: IslandCtx -> String -> Nat -> ParseState -> RuleOutcome
+match-rule ctx rname pos st =
+  if has-active-call rname pos (st.ps-active) then
+    RuleFatal (make-island-error ctx pos ("left-recursive rule '" <> rname <> "'"))
+  else if st.ps-depth >= max-rule-depth then
+    RuleFatal (make-island-error ctx pos ("syntax recursion depth exceeded at rule '" <> rname <> "'"))
+  else case rule-map-lookup rname (grammar-rules (ctx.ic-grammar)) of
+    None -> RuleFatal (make-island-error ctx pos ("unknown rule '" <> rname <> "'"))
+    Some (MkGrammarRule pat outs eqs dists mems) ->
+      let entered = ParseState (ACCons rname pos (st.ps-active)) (st.ps-depth + 1) (st.ps-steps) (st.ps-fresh-next) (st.ps-expansions) (st.ps-cache) (st.ps-best-pos) (st.ps-best-msg) in
+      case match-pattern ctx pat pos entered of
+        RuleFatal err -> RuleFatal err
+        RuleSoftFail st2 ->
+          let restored = ParseState (st.ps-active) (st.ps-depth) (st2.ps-steps) (st.ps-fresh-next) (st2.ps-expansions) (st2.ps-cache) (st2.ps-best-pos) (st2.ps-best-msg) in
+          RuleSoftFail restored
+        RuleMatched raw-m st2 ->
+          let exited = ParseState (st.ps-active) (st.ps-depth) (st2.ps-steps) (st2.ps-fresh-next) (st2.ps-expansions) (st2.ps-cache) (st2.ps-best-pos) (st2.ps-best-msg) in
+          let soft-restored = ParseState (st.ps-active) (st.ps-depth) (st2.ps-steps) (st.ps-fresh-next) (st2.ps-expansions) (st2.ps-cache) (st2.ps-best-pos) (st2.ps-best-msg) in
+          let raw-slice = slice-to-str (ctx.ic-bytes) (mn-start raw-m) (mn-end raw-m) in
+          let anchored = MNNode (mn-start raw-m) (mn-end raw-m) raw-slice (mn-val raw-m) (mn-outputs raw-m) (mn-captures raw-m) (mn-items raw-m) in
+          case check-equal-constraints anchored eqs of
+            Err msg -> RuleSoftFail (record-best-error soft-restored (mn-end raw-m) msg)
+            Ok () -> case check-distinct-constraints anchored dists of
+              Err msg -> RuleSoftFail (record-best-error soft-restored (mn-end raw-m) msg)
+              Ok () -> case check-members-constraints anchored mems of
+                Err msg -> RuleSoftFail (record-best-error soft-restored (mn-end raw-m) msg)
+                Ok () -> case outs of
+                  OTEmpty -> RuleMatched anchored exited
+                  _ ->
+                    case eval-all-outputs ctx anchored outs RFEmpty exited of
+                      Err msg -> RuleFatal (make-island-error ctx (mn-start raw-m) msg)
+                      Ok (eval-outs, code-str, st3) ->
+                        let final-val = case str-pair-lookup "code" eval-outs of Some c -> c; None -> mn-val anchored in
+                        RuleMatched (with-outputs anchored final-val eval-outs) st3
+
+#[diverges]
+match-pattern: IslandCtx -> Pattern -> Nat -> ParseState -> RuleOutcome
+match-pattern ctx pat pos st =
+  case bump-parse-step ctx st pos of
+    Err err -> RuleFatal err
+    Ok st1 -> case pat of
+      PatLit lit lbl-opt ->
+        let p = skip-island-ws (ctx.ic-bytes) pos (ctx.ic-end) in
+        if starts-ascii-at (ctx.ic-bytes) p (ctx.ic-end) lit then
+          let e = p + w-string/byte-length lit in
+          let txt = slice-to-str (ctx.ic-bytes) p e in
+          RuleMatched (MNNode p e txt txt SPEmpty MNCapEnd MNItemEnd) st1
+        else
+          let desc = case lbl-opt of Some l -> l; None -> "'" <> lit <> "'" in
+          RuleSoftFail (record-best-error st1 p ("expected " <> desc))
+      PatRef rname lbl-opt ->
+        case match-rule ctx rname pos st1 of
+          RuleFatal err -> RuleFatal err
+          RuleMatched m st2 -> RuleMatched m st2
+          RuleSoftFail st2 ->
+            let st3 = case lbl-opt of
+                  Some l -> record-best-error st2 pos ("expected " <> l)
+                  None -> st2 in
+            RuleSoftFail st3
+      PatRegex rx-str rx skip-ws lbl-opt ->
+        let p = if skip-ws then skip-island-ws (ctx.ic-bytes) pos (ctx.ic-end) else pos in
+        let prev = prev-char-before (ctx.ic-bytes) p in
+        case regex-matches-from rx (ctx.ic-bytes) 0 p (ctx.ic-end) prev of
+          Some (e, _) ->
+            let txt = slice-to-str (ctx.ic-bytes) p e in
+            RuleMatched (MNNode p e txt txt SPEmpty MNCapEnd MNItemEnd) st1
+          None ->
+            let desc = case lbl-opt of Some l -> l; None -> "token matching /" <> rx-str <> "/" in
+            RuleSoftFail (record-best-error st1 p ("expected " <> desc))
+      PatSeq spine -> match-seq-spine ctx spine pos pos st1 Nil MNCapEnd
+      PatSeqCons _ _ -> match-seq-spine ctx pat pos pos st1 Nil MNCapEnd
+      PatSeqEnd -> RuleMatched (MNNode pos pos "" "" SPEmpty MNCapEnd MNItemEnd) st1
+      PatChoice spine -> match-choice-spine ctx spine pos st1
+      PatMany inner min-n sep ->
+        match-many-loop ctx inner min-n sep pos pos st1 Nil
+      PatCapture cname inner ->
+        case match-pattern ctx inner pos st1 of
+          RuleFatal err -> RuleFatal err
+          RuleSoftFail st2 -> RuleSoftFail st2
+          RuleMatched item st2 ->
+            let code-val = case mn-output item "code" of Some s -> s; None -> mn-val item in
+            let cap = MNCap cname item MNCapEnd in
+            RuleMatched (MNNode (mn-start item) (mn-end item) (mn-raw item) code-val SPEmpty cap MNItemEnd) st2
+      PatQuote inner do-strip do-html ->
+        case match-pattern ctx inner pos st1 of
+          RuleFatal err -> RuleFatal err
+          RuleSoftFail st2 -> RuleSoftFail st2
+          RuleMatched item st2 ->
+            let raw-val = case mn-output item "code" of Some s -> s; None -> mn-val item in
+            let s1 = if do-strip then strip-outer-delims raw-val else raw-val in
+            let s2 = if do-html then decode-html-entities s1 else s1 in
+            let quoted = cinch-quote-string s2 in
+            RuleMatched (MNNode (mn-start item) (mn-end item) (mn-raw item) quoted SPEmpty MNCapEnd MNItemEnd) st2
+      PatHost ->
+        let ib = ctx.ic-bytes in
+        let p = skip-island-ws ib pos (ctx.ic-end) in
+        if p < ctx.ic-end && p < w-bytes/len ib && w-bytes/get ib p == 123 then
+          case scan-host-body ctx ib (ctx.ic-end) p (p + 1) (p + 1) (Cons 125 Nil) st1 Nil of
+            Err err -> RuleFatal err
+            Ok (close-pos, exp-str, st2) ->
+              let laid-out = insert-host-layout exp-str in
+              let flat-host = flatten-single-line laid-out in
+              let raw-host = slice-to-str ib (p + 1) close-pos in
+              RuleMatched (MNNode p (close-pos + 1) raw-host flat-host SPEmpty MNCapEnd MNItemEnd) st2
+        else
+          RuleSoftFail (record-best-error st1 p "expected '{' opening embedded Cinch")
+
+#[diverges]
+scan-host-body: IslandCtx -> Bytes -> Nat -> Nat -> Nat -> Nat -> List Nat -> ParseState -> List String -> Result SyntaxExpandError (Nat, String, ParseState)
+scan-host-body ctx ib end open-pos q copied stack st acc =
+  if q >= end || q >= w-bytes/len ib then
+    Err (make-island-error ctx open-pos "unterminated embedded Cinch brace block")
+  else case skip-host-token-bytes ib q end of
+    Err msg -> Err (make-island-error ctx q msg)
+    Ok (Some next) -> scan-host-body ctx ib end open-pos next copied stack st acc
+    Ok None ->
+      case scan-ident-invocation ib q end of
+        Some (alias, body-start) ->
+          case lookup-syntax-alias alias (ctx.ic-aliases) of
+            Some grammar ->
+              if ctx.ic-no-macros then
+                Err (make-island-error ctx q ("syntax island '" <> alias <> "!{...}' rejected under #[no-macros] policy"))
+              else
+                let rem-bytes = slice-bytes-safe ib body-start end in
+                let (_, body-ln, body-cl) = island-loc ctx body-start in
+                let sub-ctx = IslandCtx grammar (ctx.ic-source-file) (ctx.ic-label-opt) (ctx.ic-aliases) rem-bytes (w-bytes/len rem-bytes) body-ln body-cl (ctx.ic-used-idents) (ctx.ic-no-macros) in
+                let sub-st0 = ParseState ACEmpty 0 0 (st.ps-fresh-next) (st.ps-expansions) (st.ps-cache) 0 "" in
+                case parse-and-expand-island sub-ctx sub-st0 of
+                  Err err -> Err err
+                  Ok (inner-code, end-rel, sub-st1) ->
+                    let island-end = body-start + end-rel in
+                    let sanitized = flatten-single-line inner-code in
+                    let wrapped =
+                          if is-decl-expansion sanitized then sanitized
+                          else w-string/concat-all ["( ", sanitized, " )"] in
+                    let prefix = slice-to-str ib copied q in
+                    let next-st = ParseState (st.ps-active) (st.ps-depth) (st.ps-steps) (sub-st1.ps-fresh-next) (sub-st1.ps-expansions) (sub-st1.ps-cache) (st.ps-best-pos) (st.ps-best-msg) in
+                    scan-host-body ctx ib end open-pos island-end island-end stack next-st (Cons wrapped (Cons prefix acc))
+            None ->
+              let id-end = saturating-sub body-start 2 in
+              scan-host-body ctx ib end open-pos id-end copied stack st acc
+        None ->
+          let b = w-bytes/get ib q in
+          if b == 40 then scan-host-body ctx ib end open-pos (q + 1) copied (Cons 41 stack) st acc
+          else if b == 91 then scan-host-body ctx ib end open-pos (q + 1) copied (Cons 93 stack) st acc
+          else if b == 123 then scan-host-body ctx ib end open-pos (q + 1) copied (Cons 125 stack) st acc
+          else if b == 41 || b == 93 || b == 125 then
+            case stack of
+              Cons expected rest ->
+                if b == expected then
+                  case rest of
+                    Nil ->
+                      let tail = slice-to-str ib copied q in
+                      Ok (q, w-string/concat-all (reverse (Cons tail acc)), st)
+                    _ -> scan-host-body ctx ib end open-pos (q + 1) copied rest st acc
+                else Err (make-island-error ctx q "mismatched delimiter inside embedded Cinch block")
+              Nil -> Err (make-island-error ctx q "mismatched delimiter inside embedded Cinch block")
+          else if is-ident-start-byte b then
+            let id-end = scan-word-end ib (q + 1) end in
+            scan-host-body ctx ib end open-pos id-end copied stack st acc
+          else scan-host-body ctx ib end open-pos (q + 1) copied stack st acc
+
+#[diverges]
+match-seq-spine: IslandCtx -> Pattern -> Nat -> Nat -> ParseState -> List String -> MatchNode -> RuleOutcome
+match-seq-spine ctx spine first-start pos st vals caps = case spine of
+  PatSeqEnd ->
+    let raw = slice-to-str (ctx.ic-bytes) first-start pos in
+    let code-str = w-string/concat-all (reverse vals) in
+    RuleMatched (MNNode first-start pos raw code-str SPEmpty caps MNItemEnd) st
+  PatSeqCons p rest ->
+    case match-pattern ctx p pos st of
+      RuleFatal err -> RuleFatal err
+      RuleSoftFail st2 -> RuleSoftFail st2
+      RuleMatched item st2 ->
+        let item-code = case mn-output item "code" of Some s -> s; None -> mn-val item in
+        let next-start = if is-empty-str-list vals then mn-start item else first-start in
+        let next-caps = cap-extend caps (mn-captures item) in
+        match-seq-spine ctx rest next-start (mn-end item) st2 (Cons item-code vals) next-caps
+  other -> match-pattern ctx other pos st
+
+is-empty-str-list: List String -> Bool
+is-empty-str-list xs = case xs of
+  Nil -> True
+  Cons _ _ -> False
+
+is-empty-mn-list: List MatchNode -> Bool
+is-empty-mn-list xs = case xs of
+  Nil -> True
+  Cons _ _ -> False
+
+#[diverges]
+match-choice-spine: IslandCtx -> Pattern -> Nat -> ParseState -> RuleOutcome
+match-choice-spine ctx spine pos st = case spine of
+  PatSeqEnd -> RuleSoftFail st
+  PatSeqCons branch rest ->
+    case match-pattern ctx branch pos st of
+      RuleFatal err -> RuleFatal err
+      RuleMatched m st2 -> RuleMatched m st2
+      RuleSoftFail st2 ->
+        let st-restored = ParseState (st.ps-active) (st.ps-depth) (st2.ps-steps) (st.ps-fresh-next) (st2.ps-expansions) (st2.ps-cache) (st2.ps-best-pos) (st2.ps-best-msg) in
+        match-choice-spine ctx rest pos st-restored
+  other -> match-pattern ctx other pos st
+
+#[diverges]
+match-many-loop: IslandCtx -> Pattern -> Nat -> String -> Nat -> Nat -> ParseState -> List MatchNode -> RuleOutcome
+match-many-loop ctx inner min-n sep first-start pos st acc =
+  case match-pattern ctx inner pos st of
+    RuleFatal err -> RuleFatal err
+    RuleSoftFail st2 ->
+      let st-restored = ParseState (st.ps-active) (st.ps-depth) (st2.ps-steps) (st.ps-fresh-next) (st2.ps-expansions) (st2.ps-cache) (st2.ps-best-pos) (st2.ps-best-msg) in
+      let items = reverse acc in
+      let cnt = count-list-mn items 0 in
+      if cnt < min-n then RuleSoftFail st-restored
+      else
+        let end-pos = case acc of
+              Nil -> pos
+              Cons last-m _ -> mn-end last-m in
+        let start-pos = case items of
+              Nil -> pos
+              Cons first-m _ -> mn-start first-m in
+        let raw = slice-to-str (ctx.ic-bytes) start-pos end-pos in
+        let joined = join-mn-codes sep items Nil in
+        RuleMatched (MNNode start-pos end-pos raw joined SPEmpty MNCapEnd (list-to-items items)) st-restored
+    RuleMatched item st2 ->
+      if mn-end item <= pos then
+        let items = reverse acc in
+        let cnt = count-list-mn items 0 in
+        if cnt < min-n then RuleSoftFail st2
+        else
+          let raw = slice-to-str (ctx.ic-bytes) first-start pos in
+          let joined = join-mn-codes sep items Nil in
+          RuleMatched (MNNode first-start pos raw joined SPEmpty MNCapEnd (list-to-items items)) st2
+      else
+        let next-first = if is-empty-mn-list acc then mn-start item else first-start in
+        match-many-loop ctx inner min-n sep next-first (mn-end item) st2 (Cons item acc)
+
+count-list-mn: List MatchNode -> Nat -> Nat
+count-list-mn xs acc = case xs of
+  Nil -> acc
+  Cons _ rest -> count-list-mn rest (acc + 1)
+
+join-mn-codes: String -> List MatchNode -> List String -> String
+join-mn-codes sep items acc = case items of
+  Nil -> join-str-list sep (reverse acc)
+  Cons item rest ->
+    let txt = case mn-output item "code" of Some s -> s; None -> mn-val item in
+    join-mn-codes sep rest (Cons txt acc)
+
+#[diverges]
+parse-and-expand-island: IslandCtx -> ParseState -> Result SyntaxExpandError (String, Nat, ParseState)
+parse-and-expand-island ctx st =
+  if st.ps-expansions >= max-island-expansions then
+    Err (make-island-error ctx 0 "syntax expansion budget exhausted")
+  else
+    let st0 = ParseState (st.ps-active) (st.ps-depth) (st.ps-steps) (st.ps-fresh-next) (st.ps-expansions + 1) (st.ps-cache) (st.ps-best-pos) (st.ps-best-msg) in
+    case match-rule ctx (grammar-entry (ctx.ic-grammar)) 0 st0 of
+      RuleFatal err -> Err err
+      RuleSoftFail st2 ->
+        let err-pos = if st2.ps-best-pos > 0 then st2.ps-best-pos else 0 in
+        let err-msg = if w-string/byte-length (st2.ps-best-msg) > 0 then st2.ps-best-msg else "syntax island failed to parse" in
+        Err (make-island-error ctx err-pos err-msg)
+      RuleMatched m st2 ->
+        let raw-out = case mn-output m "code" of Some s -> s; None -> mn-val m in
+        Ok (raw-out, mn-end m, st2)
