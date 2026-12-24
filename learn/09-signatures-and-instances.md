@@ -21,8 +21,6 @@ signature Score a
 
 The indented lines under `signature` belong to its body. `Score a` declares a dictionary of operations, not a data constructor: writing `Score 3` fails with `unknown name Score`.
 
-In [algebra/monoid](../library/algebra/monoid.md), the library defines `signature Monoid a` with methods `mempty: Monoid a => a` and `mconcat: (Monoid a, Semigroup a) => List a -> a`.
-
 # Write an instance
 
 An `instance` supplies the method definitions for a concrete type:
@@ -52,6 +50,19 @@ points value = score value
 ```
 
 `Score a =>` requires an instance of `Score` for whichever type `a` the caller chooses. At each call site, the compiler locates the matching `instance Score ...` and passes its method dictionary at runtime.
+
+# Combine scores
+
+Suppose you earn 40 points on one ticket and 2 on another. To total the points you need a way to combine two scores and an answer for an empty list of tickets. Cinch gives these two jobs separate names.
+
+| Signature | What it supplies | Adding scores | Joining strings |
+| --- | --- | --- | --- |
+| [Semigroup](../library/algebra/semigroup.md) | Combine two values with `<>` | `40 + 2` gives `42` | `"red" <> "wood"` gives `"redwood"` |
+| [Monoid](../library/algebra/monoid.md) | A starting value called `mempty` | `0` | `""` |
+
+For three scores, grouping the first two or the last two gives the same total. This rule is called *associativity*. Adding zero leaves a score unchanged. That makes zero the *identity* for addition.
+
+The library function `mconcat` combines a list using both operations. For an empty list it returns `mempty`. For two tickets it computes the equivalent of `first <> (second <> mempty)`. Wrapping each score in `Sum` tells Cinch to use addition. The two constraints on `total` tell the compiler that it can use both operations.
 
 # A complete program
 
@@ -87,7 +98,7 @@ main =
 
 # Resolve an instance from the library
 
-`Nat` has two natural monoids, addition (`0`) and multiplication (`1`), so `algebra/monoid` provides `Sum` and `Product` newtypes rather than picking one on bare `Nat`. Each newtype carries its own implicit `Monoid` and `Semigroup` instances (`Monoid Sum`, `Monoid Product`, `Semigroup Sum`), so `Sum earned` resolves automatically once `algebra/monoid` is imported.
+The same numbers could also be multiplied. Then the empty product would be `1` and combining `40` and `2` would give `80`. The library provides `Sum` and `Product` so you can choose the operation by choosing the wrapper. Each newtype carries its own implicit `Monoid` and `Semigroup` instances (`Monoid Sum`, `Monoid Product`, `Semigroup Sum`), so `Sum earned` resolves automatically once `algebra/monoid` is imported.
 
 [relation/eq](../library/relation/eq.md) works the same way for equality: `signature Eq a` defines `==` and `/=`, and types implement `instance Eq ...` alongside their declarations.
 
