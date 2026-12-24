@@ -11473,7 +11473,7 @@ impl Checker {
                     no_arg(a)?;
                 }
                 "diverges" => {
-                    if site != AttrSite::FnDecl {
+                    if !matches!(site, AttrSite::FnDecl | AttrSite::ForeignDecl) {
                         return Err(Error::at(a.span, site.placement_error("diverges")));
                     }
                     out.safety.fill_from(a)?;
