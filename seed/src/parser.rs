@@ -7297,7 +7297,11 @@ impl<'a> Parser<'a> {
         let first = if self.at(&Tok::LBracket) {
             let save = self.pos;
             if let Ok(row) = self.parse_effect_row() {
-                if self.starts_type_atom() {
+                // In `[IO] %1 (A -> B)` the marker starts the result.
+                // A marker followed by `->` still belongs to the domain.
+                let closure = matches!(self.peek_tok(), Tok::MultOne | Tok::MultAff)
+                    && matches!(self.peek_tok_at(1), Some(Tok::LParen));
+                if self.starts_type_atom() || closure {
                     let span = row.span;
                     let body = self.parse_infix_type()?;
                     return Ok(Type::Comp(row, Box::new(body), span));

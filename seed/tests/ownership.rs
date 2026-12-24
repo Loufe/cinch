@@ -493,6 +493,15 @@ fn linear_closure_transfers_the_effectful_capture_once() {
 }
 
 #[test]
+fn effectful_calls_can_return_restricted_closures() {
+    let case = "closure_effect_result";
+    expect_ok(case, common::cinch_corpus::source("ownership", case), 0);
+    for case in ["closure_effect_result_twice", "closure_effect_result_weaken"] {
+        expect_err(case, common::cinch_corpus::source("ownership", case), &["multiplicity %1"]);
+    }
+}
+
+#[test]
 fn restricted_closures_reject_duplication_dropping_and_weakening() {
     for (case, message) in [
         ("closure_dropped", "multiplicity %1"),
