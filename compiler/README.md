@@ -72,6 +72,8 @@ The bootstrap builds Stage 0 from a pinned earlier revision, so it needs the ful
 
 A first build takes one to three hours, depending on single-core speed, and needs about 6 GiB of memory and 8 GB of disk.
 
+With Nix you can skip the first build: `tooling/dev-ladder.sh modules` downloads the checked build of the commit where your branch left local `main` (about 10 GB unpacked) and builds your compiler on top of it, as `build/modules/cinch`, in a few minutes. This still needs Rust, Clang 19 or newer and the full Git history. The script stops if that commit isn't in the public cache or Nix doesn't [accept the cache](../tooling/nix/README.md#using-a-cache). See [Working against a checked main](../tooling/nix/README.md#working-against-a-checked-main).
+
 ## The four-stage bootstrap ladder
 
 Self-hosting builds progress through four isolated stages under `build/bootstrap/stageN/`:

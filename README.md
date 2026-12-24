@@ -63,7 +63,7 @@ This verifies the SHA-256 checksum, installs `cinch` to `~/.local/bin/cinch`, an
 
 ### Build from source
 
-`devenv shell` supplies the tools for the source build below. Without it, install the [build prerequisites](compiler/README.md#build-prerequisites) and Python 3, which the commands use to read the runtime path.
+The source build below needs Python 3 to read the runtime path. `devenv shell` supplies the other tools; without it, install the [build prerequisites](compiler/README.md#build-prerequisites).
 
 ```sh
 devenv shell

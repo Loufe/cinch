@@ -72,11 +72,9 @@ started, with what each would buy. In the order to take them:
    schema 11 and a library rebuild.
 6. Harvest the totality retry's closure. It matters to the chain alone.
 
-Publishing the stages as Nix outputs through Cachix is written
-(`tooling/nix/`, `flake.nix`, `.github/workflows/ladder-cache.yml`) and not
-switched on. It needs a `CACHIX_CACHE` repository variable and a
-`CACHIX_AUTH_TOKEN` secret, and `flake.lock` has not been checked against
-GitHub. The owner will return to it; leave it alone until then.
+CI publishes the checked stages of `main` through a public Nix cache.
+[Working against a checked main](../../tooling/nix/README.md#working-against-a-checked-main)
+shows how to build on them instead of running a chain first.
 
 ### The working loop
 
