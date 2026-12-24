@@ -9,7 +9,7 @@ import cinch/core/syntax (
   CPField, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim,
   CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine,
   CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreEvidence, CorePattern, CoreTerm,
-  UniformData, core-constructor-fields, core-data-layout, core-type, handler-abort-mask,
+  UnboxedData, UniformData, core-constructor-fields, core-data-layout, core-type, handler-abort-mask,
   handler-capture-mask, handler-operation-class, handler-parts, map-recursive-functions
 )
 import cinch/document
@@ -48,13 +48,14 @@ import cinch/runtime-ir/llvm (
 import cinch/runtime-ir/ownership (
   alloc-last-type, alloc-unbox-handle, apply-one, arena-err-helper, arena-helper-symbol,
   arena-ok-helper, bool-at-slot, case-scrutinee-only, count-line, deferred-let, deferred-value,
-  emit-bubble-walk, emit-yield-guard, ev-label-hash, field-words, in-loop-locals,
-  program-imported-borrows, reader-run-action, reader-unbox, request-layout, runtime-source-let,
-  single-direct-move-slot, term-fields, term-has-val-auto-mut, term-types, typed-arguments,
-  typed-call, typed-values, unwrap-let-var, writer-type-is-non-nullary-unique
+  emit-bubble-walk, emit-yield-guard, erased-constructor-call, ev-label-hash, field-words,
+  in-loop-locals, program-imported-borrows, reader-run-action, reader-unbox, request-layout,
+  runtime-source-let, single-direct-move-slot, term-fields, term-has-val-auto-mut, term-types,
+  typed-arguments, typed-call, typed-values, unwrap-let-var, writer-type-is-non-nullary-unique
 )
 import cinch/runtime-ir/plan (
-  RuntimeContext, WorkerBinding, Writer, arguments, arity, call, cat, constructor, data-declaration,
+  RuntimeContext, WorkerBinding, Writer, active-niche-layout, arguments, arity, call, cat,
+  constructor, data-declaration,
   definition-parameters, entry, ev-in-ev-function, fresh, head, imm-word-bound, insn-parts, insn2,
   insn3, insn4, insn5, insn6, is-val-class, is-value-type, join, line, line-label, list-null, named,
   number, program-borrow-modes, program-returns-unique, proof-stage-arities, row-can-yield,
@@ -75,6 +76,7 @@ import data/list (all, elem)
 import data/list as list
 import data/option (is-some)
 import text/lex/token (Span)
+import text/scan (string-starts-with)
 import text/show (nat-to-string)
 
 export ev-let-yielding, arena-helper-worker, emit-let, ev-catch-dispatch-worker, ev-dispatch-worker,
@@ -333,7 +335,9 @@ try-move-into-call hooks definitions locals w id ty value body =
                 None -> (try-move-via-inputs hooks) definitions locals w id ty value body
                 Some d ->
                   let count = length-nat (runtime-parameters (definition-parameters d)) in
-                  if length-nat args /= count || length-nat (proof-stage-arities (definition-parameters d) 0) /= 1 then None
+                  if length-nat args > count || length-nat (proof-stage-arities (definition-parameters d) 0) /= 1 then None
+                  else if length-nat args < count then
+                    (try-move-via-inputs hooks) definitions locals w id ty value body
                   else
                     let is-borrowed = (case hash-map/lookup (d.name) (program-borrow-modes (writer-program w)) of
                           Some mask -> length-nat mask == count && any-borrowed mask && bool-at-slot slot mask
@@ -666,8 +670,8 @@ try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
                       Some done -> Some done
                       None ->
                         (case closure-with lsp name classes ret-class cap-tys cap-vals captured of
-                          (ready, clo-word) -> case hooks.hook-expr definitions (kw : (Local id ty clo-word) : locals) ready body of
-                            (done, result) -> Some (count-op False ty clo-word done, result))))))
+                          (ready, clo-word) ->
+                            Some ((eval-let-body-live hooks) definitions (kw : locals) ready id ty clo-word True body))))))
   other -> None
 -- A literal handler creates its own prompt. Even a captured continuation
 -- inside it cannot suspend the enclosing strict binding when neither
@@ -771,6 +775,50 @@ try-narrow-frame-let hooks definitions locals w sp id ty rhs body =
             let out-uniq = term-is-unique-alloc (program-returns-unique (framed-w.context.info)) [] inner-prefix
             in Some ((eval-let-body-u hooks) definitions locals framed-w out-id out-ty out-val out-uniq out-body)
 
+lookup-borrowed-only: Nat -> list/List Local -> Option String
+lookup-borrowed-only wanted locals = case locals of
+  [] -> None
+  (Borrowed key _ value) : rest -> if key == wanted then Some value else lookup-borrowed-only wanted rest
+  (Local key _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  (MovedLocal key _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  (KnotLocal key _ _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  (StackCell key _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  (DeferredConstructor key _ _ _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  _ : rest -> lookup-borrowed-only wanted rest
+
+strictly-borrowed-alias-depth: Nat -> Writer -> list/List Local -> CoreTerm -> Option String
+strictly-borrowed-alias-depth fuel w locals rhs =
+  let inner = unwrap-move-ev-term rhs in
+  case inner of
+    CLocal _ _ id _ [] -> lookup-borrowed-only id locals
+    _ -> if fuel == 0 then None
+      else case erased-constructor-call inner [] of
+        Some (cname, actuals, [payload]) ->
+          (case constructor cname (writer-program w) of
+            Some (owner, _, c) | length-nat (core-constructor-fields c) == 1 ->
+              (case data-declaration owner (writer-program w) of
+                Some d -> (case source-scheme-classes (w.context) (scheme-params (c.constructor-scheme)) actuals of
+                  Some classes -> (case (active-niche-layout d classes, core-data-layout d) of
+                    (None, UnboxedData _ _ _ _) -> strictly-borrowed-alias-depth (fuel - 1) w locals payload
+                    _ -> None)
+                  None -> None)
+                None -> None)
+            _ -> None)
+        _ -> None
+
+strictly-borrowed-alias-word: Writer -> list/List Local -> CoreTerm -> Option String
+strictly-borrowed-alias-word w locals rhs = strictly-borrowed-alias-depth 4 w locals rhs
+
+borrowed-alias-ok: Writer -> Nat -> String -> CoreTerm -> Bool
+borrowed-alias-ok w id alias-word body =
+  if string-starts-with "%fword" alias-word then activation-mode w id body == 1
+  else
+    let info = writer-program w in
+    (info.reclaim)
+      && not (term-uses-ev body)
+      && not (term-can-yield body)
+      && frame-let-mode id body (program-borrow-modes info) hash-map/empty (program-imported-borrows info) False == 1
+
 emit-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 emit-let hooks definitions locals w sp id ty rhs body =
   if ev-in-ev-function locals && term-can-yield rhs && not (contained-handler rhs) then
@@ -783,15 +831,18 @@ emit-let hooks definitions locals w sp id ty rhs body =
     None ->
       case (try-let-lambda hooks) definitions locals w sp id ty rhs body of
         Some lowered -> lowered
-        None -> case (try-frame-let hooks) definitions locals w sp id ty rhs body of
-          Some framed -> framed
-          None ->
-            let is-uniq = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs in
-            (case hooks.hook-expr definitions locals w rhs of
-              (bound, value) ->
-                if is-value-type (bound.context) ty && term-has-val-auto-mut id body then
-                  case materialize-value-ptr bound ty value of (w1, buf) -> hooks.hook-expr definitions ((StackCell id ty buf) : locals) w1 body
-                else (eval-let-body-live hooks) definitions locals bound id ty value is-uniq body)
+        None -> case (if not (is-some (w.globals.source-trace)) && not (is-value-type (w.context) ty) && not (wide-type (w.context) ty) then strictly-borrowed-alias-word w locals rhs else None) of
+          Some alias-word | borrowed-alias-ok w id alias-word body ->
+            hooks.hook-expr definitions ((Borrowed id ty alias-word) : locals) w body
+          _ -> case (try-frame-let hooks) definitions locals w sp id ty rhs body of
+            Some framed -> framed
+            None ->
+              let is-uniq = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs in
+              (case hooks.hook-expr definitions locals w rhs of
+                (bound, value) ->
+                  if is-value-type (bound.context) ty && term-has-val-auto-mut id body then
+                    case materialize-value-ptr bound ty value of (w1, buf) -> hooks.hook-expr definitions ((StackCell id ty buf) : locals) w1 body
+                  else (eval-let-body-live hooks) definitions locals bound id ty value is-uniq body)
 ev-pack-args: Writer -> Span -> list/List UType -> list/List String -> (Writer, String)
 ev-pack-args w sp tys words = case words of
   [] -> (w, "0")

@@ -76,11 +76,12 @@ fn stage3_ir_eliminates_last_use_let_and_ctor_dups() {
     let src = cinch_corpus::source("perceus_coalesce_moves", "moves_and_coalesce");
     let ir = emit_ir(src).expect("emit IR");
 
-    let build_pe = fn_block(&ir, "Main.build$2dtree$pe");
+    let build_trmc = fn_block(&ir, "Main.build$2dtree#trmc\"");
+    let (bt_dups, _) = count_obj_rc_ops(build_trmc);
     assert_eq!(
-        count_rc_ops(build_pe),
-        (0, 0),
-        "build-tree specialized body should move subtrees directly:\n{build_pe}"
+        bt_dups,
+        0,
+        "build-tree#trmc body should move subtrees directly with 0 dup.obj:\n{build_trmc}"
     );
 
     let pass_through = fn_block(&ir, "Main.pass$2dthrough\"");
@@ -156,6 +157,40 @@ fn stage3_ir_eliminates_last_use_let_and_ctor_dups() {
     assert!(
         !make_lin.contains("%fslot"),
         "make-and-flip-lin must not stack-allocate %1 LinPair passed to an owned unchecked-reuse callee:\n{make_lin}"
+    );
+
+    // Wave 3: Zero-copy borrowed record field projections, chained projections,
+    // and borrowed `case rec.tag-tree of` scrutinee matching emit 0 .obj RC ops.
+    let sum_rec = fn_block(&ir, "Main.sum$2drecord$2dfields#b\"");
+    assert_eq!(
+        count_obj_rc_ops(sum_rec),
+        (0, 0),
+        "sum-record-fields#b should borrow projected & case-matched record fields with 0 .obj RC ops:\n{sum_rec}"
+    );
+
+    // Wave 3: LSS-devirtualized `let` closure alias (`let cb = captured in ...`) borrows `%arg0` with 0 .obj RC ops.
+    let run_clo = fn_block(&ir, "Main.run$2dlet$2dclosure");
+    assert_eq!(
+        count_obj_rc_ops(run_clo),
+        (0, 0),
+        "run-let-closure should borrow devirtualized closure alias directly with 0 .obj RC ops:\n{run_clo}"
+    );
+
+    // Wave 3b: Genuine heap-allocated `let` closure moves BOTH its owned capture (`%arg0`)
+    // into the closure and the closure + `%arg1` into `list/map` with 0 total RC ops!
+    let map_clo = fn_block(&ir, "Main.map$2dlet$2dclosure");
+    assert_eq!(
+        count_rc_ops(map_clo),
+        (0, 0),
+        "map-let-closure should move captured param, heap closure, and list arg with 0 RC ops:\n{map_clo}"
+    );
+
+    // Wave 3: Local `KnownWorker` helper only protects its own captured words, allowing `t` and `flipped` to move.
+    let move_helper = fn_block(&ir, "Main.move$2dpast$2dhelper");
+    assert_eq!(
+        count_obj_rc_ops(move_helper),
+        (0, 0),
+        "move-past-helper should move `t` and `flipped` with 0 .obj RC ops despite local helper in scope:\n{move_helper}"
     );
 
     let main_fn = fn_block(&ir, "@\"cinch.typed.main\"");

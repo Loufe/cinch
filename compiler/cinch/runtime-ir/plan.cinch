@@ -1679,11 +1679,15 @@ recursive-call group term = case term of
 
 -- A direct call transfers its new arguments and captures before it
 -- releases this frame's roots. LLVM requires the following ret.
+known-worker-captures-word: String -> list/List (UType, String) -> Bool
+known-worker-captures-word word caps = any (\p -> case p of (_, cw) -> cw == word) caps
+
 word-aliases-unused: String -> list/List Local -> list/List CoreTerm -> Bool
 word-aliases-unused word locals terms = case locals of
   [] -> True
   (Local id ty w) : rest -> (w /= word || bool/not (term-local-use-any id terms)) && word-aliases-unused word rest terms
   (Borrowed id ty w) : rest -> (w /= word || bool/not (term-local-use-any id terms)) && word-aliases-unused word rest terms
+  (KnownWorker _ _ caps _ _) : rest -> bool/not (known-worker-captures-word word caps) && word-aliases-unused word rest terms
   other : rest -> word-aliases-unused word rest terms
 bool-at: Nat -> list/List Bool -> Bool
 bool-at wanted-idx flags = case drop wanted-idx flags of
@@ -1695,6 +1699,7 @@ other-aliases-unused word self-id locals terms = case locals of
   [] -> True
   (Local id ty w) : rest -> (id == self-id || w /= word || bool/not (term-local-use-any id terms)) && other-aliases-unused word self-id rest terms
   (Borrowed id ty w) : rest -> (id == self-id || w /= word || bool/not (term-local-use-any id terms)) && other-aliases-unused word self-id rest terms
+  (KnownWorker _ _ caps _ _) : rest -> bool/not (known-worker-captures-word word caps) && other-aliases-unused word self-id rest terms
   other : rest -> other-aliases-unused word self-id rest terms
 
 terms-skipping: Nat -> Nat -> list/List CoreTerm -> list/List CoreTerm
@@ -1755,14 +1760,14 @@ tail-move-call-args locals roots all-args cur-args mask has-borrow idx = case cu
       None -> next)
 
 -- Every ordinary worker has an EvFunction cleanup marker. A pure
--- transfer cannot bubble to it. An active handler, deferred expression
--- or known closure can reference words outside the visible argument tree.
+-- transfer cannot bubble to it. An active handler or deferred expression
+-- can reference words outside the visible argument tree; KnownWorker
+-- captures are checked directly per word in word/other-aliases-unused.
 move-scope-safe: list/List Local -> Bool
 move-scope-safe locals = case locals of
   [] -> True
   EvScope _ : _ -> False
   DeferredConstructor _ _ _ _ _ : _ -> False
-  KnownWorker _ _ _ _ _ : _ -> False
   _ : rest -> move-scope-safe rest
 
 tail-move-call: list/List CoreTerm -> list/List Local -> list/List Local -> Writer -> CoreTerm -> Option (list/List Local, list/List Local)
@@ -1790,7 +1795,9 @@ tail-move-call live locals roots w term =
             else None
           None -> (case worker-binding name w of
             Some (WorkerBinding d uses-ev has-val-ops) ->
-              if arity /= length-nat (definition-parameters d)
+              let param-count = length-nat (definition-parameters d) in
+              if arity > param-count
+                || (arity < param-count && (has-val-ops || length-nat (proof-stage-arities (definition-parameters d) 0) /= 1))
                 || bool/not (list-null (scheme-requirements (d.scheme)))
                 || bool/not (list-null (d.givens))
                 || bool/not (list-null (d.openings))
@@ -1800,8 +1807,8 @@ tail-move-call live locals roots w term =
                 Some classes ->
                   -- A direct local is never flattened by the worker wrapper.
                   -- Deferred constructors are excluded by move-scope-safe.
-                  -- Functions with unboxed value-op ABIs skip `#b` borrow calls.
-                    let (mask, has-borrow) = (if has-val-ops then ([], False)
+                  -- Partial applications and value-op ABIs consume all passed args as owned.
+                    let (mask, has-borrow) = (if has-val-ops || arity < param-count then ([], False)
                           else case hash-map/lookup (d.name) (program-borrow-modes (writer-program w)) of
                             Some m | length-nat m == arity && any-borrowed m -> (m, True)
                             other -> ([], False)) in
