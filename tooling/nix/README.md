@@ -23,6 +23,8 @@ It cannot start a source build of main. A GC root under
 `build/nix-main/<commit>` makes subsequent calls independent of Nix
 evaluation. Remove old links when you no longer need those revisions.
 If main is ahead of CI, supply an existing trusted build instead.
+If Nix ignores the cache because it doesn't trust your user, run
+`cachix use cinch` once.
 
 ```sh
 tooling/dev-ladder.sh modules --from /path/to/checked/ladder -j 4

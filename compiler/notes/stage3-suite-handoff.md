@@ -97,7 +97,8 @@ python3 tooling/run_stage_targets.py --stage 3 --all-integration --jobs 4 \
 ```
 
 [Build prerequisites](../README.md#build-prerequisites) lists the toolchain.
-`tooling/README.md`, "Development builds", has the rest of the options.
+[Fast development builds](../../tooling/README.md#fast-development-builds--n-1-stage-3-seeding)
+has the rest of the options.
 
 ### What will cost time if forgotten
 
