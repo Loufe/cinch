@@ -1439,6 +1439,7 @@ imported-call-mask w name actuals arity =
 
 -- Live includes siblings and continuations. Only the call being emitted
 -- receives the moved bindings. Its caller carries the reduced cleanup set.
+#[diverges]
 move-call-inputs: list/List Local -> list/List Local -> Writer -> CoreTerm -> list/List CoreTerm -> (list/List Local, list/List Local)
 move-call-inputs locals roots w call live =
   let unchanged = (locals, roots) in
@@ -1447,20 +1448,25 @@ move-call-inputs locals roots w call live =
   else case head call of
     CUse _ _ (GlobalSymbol name) role actuals | role == "value" || role == "external" || role == "constructor" ->
       (case tail-move-call live locals roots w call of
-        Some moved -> moved
+        Some (moved, remaining) ->
+          move-field-calls moved remaining w live (arguments call [])
         None -> case worker-definition name w of
           Some _ -> unchanged
           None ->
             let args = arguments call [] in
             case imported-call-mask w name actuals (length-nat args) of
-              Some mask -> tail-move-call-args locals roots (args <> live) args mask True 0
+              Some mask ->
+                let (moved, remaining) = tail-move-call-args locals roots (args <> live) args mask True 0 in
+                move-field-calls moved remaining w live args
               None -> unchanged)
     _ -> unchanged
 
--- A constructor evaluates every field. Keep every other field live while
--- considering a call so repeated inputs and aliases retain their owners.
+-- A saturated call evaluates each argument even when its result is lent
+-- to the outer worker. Keep the continuation and every sibling live when
+-- checking the inner worker's own parameter modes.
+#[diverges]
 move-field-calls: list/List Local -> list/List Local -> Writer -> list/List CoreTerm -> list/List CoreTerm -> (list/List Local, list/List Local)
-move-field-calls locals roots w before args = case args of
+move-field-calls locals roots w before args = if list-null roots then (locals, roots) else case args of
   [] -> (locals, roots)
   arg : rest ->
     let (moved, remaining) = move-call-inputs locals roots w arg (before <> rest) in

@@ -68,7 +68,7 @@ import cinch/usage (
 )
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
-import data/list (all, any, concat-map, elem, filter-map, find, foldl, map)
+import data/list (all, any, concat-map, elem, filter-map, find, find-map, foldl, indexed, map)
 import data/list as list
 import data/string as string
 import text/lex/token (Span)
@@ -102,9 +102,8 @@ export typing-ptr-pointee, usage-detail, use-count, use-count-after, wf, with-co
   with-share-givens, scoped-share
 export mutation-copyable, with-typing-core-sources, with-typing-rules
 export data-is-structurally-share, append-typing-forwarders
-export alias-usage-error, context-has-type-mults, context-type-is-restricted,
-  context-type-is-unique, context-type-mult, local-use-count, record-linear-fields-error,
-  use-count-fits
+export pattern-usage-error-after, use-count-choice, use-count-sequence
+export alias-usage-error, context-has-type-mults, context-type-is-restricted, context-type-is-unique, context-type-mult, local-use-count, record-linear-fields-error, use-count-fits
 
 data TypingContext = {
   kinds: KindIndex,
@@ -1079,7 +1078,7 @@ use-count-choice a b = case (a, b) of
 data UseInterruptions
   | Uninterrupted: UseInterruptions
   | MayInterrupt: UseInterruptions
-  | CountingPlace: list/List Nat -> UseInterruptions -> UseInterruptions
+  | CountingPlace: list/List Nat -> Bool -> UseInterruptions -> UseInterruptions
   | ResumingContext: TypingContext -> UType -> UseInterruptions
 resuming-kernel-effect: UType -> Bool
 resuming-kernel-effect label = case label of
@@ -1103,7 +1102,7 @@ row-non-interrupting context performed allowed = case performed of
   other -> effects-fit performed allowed
 interrupts-usage: UseInterruptions -> UType -> Bool
 interrupts-usage policy performed = case policy of
-  CountingPlace path inner -> interrupts-usage inner performed
+  CountingPlace _ _ inner -> interrupts-usage inner performed
   Uninterrupted -> False
   MayInterrupt -> not (effects-fit performed empty-row)
   ResumingContext context allowed -> not (row-non-interrupting context performed allowed)
@@ -1111,7 +1110,7 @@ interrupts-usage policy performed = case policy of
 -- its label non-interrupting. Its clause effects still escape.
 resuming-context: Span -> UseInterruptions -> UType -> CoreTerm -> UseInterruptions
 resuming-context sp policy label handled-by = case (policy, handled-by) of
-  (CountingPlace path inner, installed) -> CountingPlace path (resuming-context sp inner label installed)
+  (CountingPlace path subtree inner, installed) -> CountingPlace path subtree (resuming-context sp inner label installed)
   (ResumingContext context allowed, CHandler at ty returned operations) -> (case handler-parts ty of
     Some (actual, input, output, latent) -> if equal-type actual label && effects-fit latent allowed then
       (case handler-usage-error context sp True handled-by of
@@ -1140,7 +1139,7 @@ use-count-once interrupted id callback = case callback of
 context-of-interruptions: UseInterruptions -> Option TypingContext
 context-of-interruptions policy = case policy of
   ResumingContext context _ -> Some context
-  CountingPlace _ inner -> context-of-interruptions inner
+  CountingPlace _ _ inner -> context-of-interruptions inner
   other -> None
 #[diverges]
 flatten-use-call: CoreTerm -> list/List CoreTerm -> (CoreTerm, list/List CoreTerm)
@@ -1271,8 +1270,8 @@ use-count-concurrent-args interrupted id args flags = case (args, flags) of
 #[diverges]
 use-count: UseInterruptions -> Nat -> CoreTerm -> Option (Nat, Nat)
 use-count interrupted id term = case interrupted of
-  CountingPlace path inner -> (case record-place id term of
-    Some actual -> if place-prefix actual path then Some (1, 1) else Some (0, 0)
+  CountingPlace path subtree inner -> (case record-place id term of
+    Some actual -> if place-prefix actual path || (subtree && place-prefix path actual) then Some (1, 1) else Some (0, 0)
     None -> use-count-term interrupted id term)
   other -> use-count-term interrupted id term
 -- An interruption inside the protected prefix consumes the guarded
@@ -1416,7 +1415,7 @@ projected-places root terms = case terms of
 max-place-uses: UseInterruptions -> Nat -> CoreTerm -> list/List (list/List Nat) -> Nat -> Nat -> Option (Nat, Nat)
 max-place-uses policy id body paths min-uses max-uses = case paths of
   [] -> Some (min-uses, max-uses)
-  path : rest -> case use-count (CountingPlace path policy) id body of
+  path : rest -> case use-count (CountingPlace path False policy) id body of
     Some (low, high) -> max-place-uses policy id body rest (if low > min-uses then low else min-uses) (if high > max-uses then high else max-uses)
     None -> None
 -- Any use consumes the root at least once. On each path the most-used
@@ -1498,43 +1497,52 @@ usage-message usage = case usage of
   UsageOne -> "multiplicity %1: the argument must be used exactly once on every path"
   UsageAffine -> "multiplicity %aff: the argument must be used at most once on every path"
   UsageMany -> "multiplicity %many: the argument needs structural Share evidence"
-check-linear-record-slots: TypingContext -> UseInterruptions -> Span -> Nat -> CoreTerm -> Nat -> list/List UType -> Option (Span, String)
-check-linear-record-slots context policy sp id body idx fields = case fields of
-  [] -> None
-  fty : rest ->
-    let next = check-linear-record-slots context policy sp id body (idx + 1) rest in
-    case context-type-mult context fty of
-      UsageOne ->
-        let fcount = use-count (CountingPlace [idx] policy) id body in
-        if use-count-fits UsageOne fcount then next
-        else Some (sp, "multiplicity %1: linear record field must be used exactly once on every path" <> usage-detail fcount)
-      _ -> next
+-- Follow only splits present in the body, even for recursive record types.
+-- A move of the whole record covers each field. A move of a sibling does not.
+record-fields: TypingContext -> UType -> list/List UType
+record-fields context ty = case task-type-spine (task-base ty) [] of
+  (UCon name _, args) -> case hash-map/lookup name (context.data-map) of
+    Some d | length-nat args == length-nat (core-data-params d) ->
+      case core-data-constructors d of
+        [ctor] -> map (substitute-bound (task-actuals (core-data-params d) args)) (core-constructor-fields ctor)
+        _ -> []
+    _ -> []
+  _ -> []
+
+#[diverges]
+check-linear-record-slots: TypingContext -> Span -> Nat -> CoreTerm -> list/List Nat -> list/List (list/List Nat) -> UType -> Option (Span, String)
+check-linear-record-slots context sp id body prefix paths ty =
+  find-map (\(idx, field) -> case context-type-mult context field of
+    UsageOne ->
+      let path = prefix <> [idx]
+          children = filter-map (\p -> case p of
+            i : j : rest | i == idx -> Some (j : rest)
+            _ -> None) paths
+          count = use-count (CountingPlace path True (ResumingContext context empty-row)) id body
+      -- local-use-count already checks overlapping moves. Disjoint children
+      -- can produce several uses of this subtree, but every path needs one.
+      in case count of
+        Some (low, _) | low > 0 -> case children of
+          [] -> None
+          _ -> check-linear-record-slots context sp id body path children field
+        _ -> Some (sp, "multiplicity %1: linear record field must be used exactly once on every path" <> usage-detail count)
+    _ -> None) (indexed (record-fields context ty))
 
 record-linear-fields-error: TypingContext -> Span -> Nat -> UType -> CoreTerm -> Option (Span, String)
 record-linear-fields-error context sp id ty body =
   if not (context-has-type-mults context) then None
   else case projected-places id [body] of
     [] -> None
-    _ ->
-      let base = task-base ty in
-      case task-type-spine base [] of
-        (UCon name _, args) -> (case hash-map/lookup name (context.data-map) of
-          Some d | length-nat args == length-nat (core-data-params d) ->
-            case core-data-constructors d of
-              [ctor] ->
-                let pairs = task-actuals (core-data-params d) args
-                    fields = map (substitute-bound pairs) (core-constructor-fields ctor)
-                in check-linear-record-slots context (ResumingContext context empty-row) sp id body 0 fields
-              _ -> None
-          _ -> None)
-        _ -> None
+    paths -> check-linear-record-slots context sp id body [] paths ty
 
 pattern-usage-error: TypingContext -> Span -> UType -> CorePattern -> CoreTerm -> Option (Span, String)
-pattern-usage-error context sp function pattern body = case function of
+pattern-usage-error context = pattern-usage-error-after context (Some (0, 0))
+pattern-usage-error-after: TypingContext -> Option (Nat, Nat) -> Span -> UType -> CorePattern -> CoreTerm -> Option (Span, String)
+pattern-usage-error-after context before sp function pattern body = case function of
   UUsageArrow usage arrow ->
     let site = case pattern of CPVar at ty id name -> at; CPErasedValue at ty id name -> at; CPWild at ty -> at; CPAs at ty id name inner -> at; other -> sp in
     if (case usage of UsageMany -> True; other -> False) then None else
-    let count = pattern-use-count context pattern body in
+    let count = use-count-sequence before (pattern-use-count context pattern body) in
     if not (use-count-fits usage count) then Some (site, usage-message usage <> usage-detail count)
     else (case pattern of
       CPVar at ty id name ->

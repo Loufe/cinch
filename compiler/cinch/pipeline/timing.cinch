@@ -1,0 +1,55 @@
+-- Profile one fresh, host-target type check. The ordinary driver has no
+-- timers. Time the same IR-only snapshot and checked admission path, and
+-- include overlay resolution and diagnostic output in the final interval.
+import algebra/semigroup
+import cinch/ast (module-name-index)
+import cinch/contracts (interface-fixity-headers)
+import cinch/load (load-validated-package-contracts)
+import cinch/package (decode-snapshot, read-package-source)
+import cinch/parallel (default-tuning)
+import cinch/pipeline/cli (
+  TypesOnly, after-parse-with-tuned, parse-for-tuning, pipeline-interface-failed,
+  read-compiler-source, write-failure
+)
+import cinch/target (host-profile)
+import data/machine (saturating-sub-u64)
+import data/path (Path, from-string)
+import data/result (Err, Ok)
+import data/string (from-u64, to-bytes)
+import effect/clock (monotonic-ns)
+
+export time-check-types
+
+elapsed: U64 -> U64 -> String
+elapsed start end = from-u64 (saturating-sub-u64 end start)
+
+time-check-types: String -> String -> Path -> [IO] Int
+time-check-types package-file source output = case read-compiler-source (from-string source) "cannot read source" of
+  Err (message, status) -> write-failure output message status
+  Ok src -> do
+    start <- monotonic-ns
+    case read-package-source package-file of
+      Err msg -> write-failure output msg pipeline-interface-failed
+      Ok bytes -> do
+        opened <- monotonic-ns
+        case decode-snapshot True bytes of
+          Err msg -> write-failure output msg pipeline-interface-failed
+          Ok (documents, _) -> do
+            decoded <- monotonic-ns
+            case load-validated-package-contracts documents of
+              Err msg -> write-failure output msg pipeline-interface-failed
+              Ok admitted -> do
+                validated <- monotonic-ns
+                let headers = module-name-index (interface-fixity-headers admitted.interfaces-members)
+                let parsed = parse-for-tuning default-tuning source src headers
+                parsed-at <- monotonic-ns
+                status <- after-parse-with-tuned default-tuning True True host-profile TypesOnly
+                  admitted source src parsed output output output
+                done <- monotonic-ns
+                let report = "{\"open_ns\":" <> elapsed start opened
+                      <> ",\"decode_ns\":" <> elapsed opened decoded
+                      <> ",\"validate_ns\":" <> elapsed decoded validated
+                      <> ",\"parse_ns\":" <> elapsed validated parsed-at
+                      <> ",\"check_ns\":" <> elapsed parsed-at done <> "}\n"
+                _ <- ioWrite (to-bytes report)
+                status

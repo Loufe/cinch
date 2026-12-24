@@ -7595,10 +7595,7 @@ impl Checker {
                 let value = path.parts() == ["True"];
                 Ok(Some((if value { yes } else { no }, dec_ty(PTerm::Lit(value)))))
             }
-            // `P && Q` and `P || Q` are the short-circuiting `if`
-            // forms the surface reduces them to (primitive types
-            // specification section 10): the components decide
-            // through the same machinery.
+            // `P && Q` or `P || Q`: the parser turns both into `if`.
             ast::Term::If { cond, then, els, .. } => {
                 let (is_and, la, ra) = match (&**els, &**then) {
                     (ast::Term::Con(p), q) if p.parts() == ["False"] => (true, &**cond, q),
@@ -25924,7 +25921,14 @@ impl Checker {
                         ));
                         body.clone()
                     }
-                    Some(kl) if ecore_is_tail_resumptive(&body, kl) => {
+                    // A direct call leaves the prompt installed. Forwarding
+                    // must instead dispatch outside it, even for a tail k.
+                    Some(kl) if ecore_is_tail_resumptive(&body, kl)
+                        // Resuming k contributes its own open row. Only an
+                        // independent tail can hide another operation here.
+                        && (matches!(perf_resolved.tail, RowTail::Closed)
+                            || perf_resolved.tail == self.uni.resolve_row(&k_eff).tail)
+                        && !perf_resolved.labels.iter().any(|op| op.head == label.head) => {
                         strip_tail_resumption(&body, kl)
                     }
                     Some(kl) => {

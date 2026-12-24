@@ -427,3 +427,13 @@ fn handler_identity() {
         ]);
     }
 }
+
+#[test]
+fn yielding_tail_calls_through_bindings_keep_a_constant_stack() {
+    let source = common::cinch_corpus::source("cross_call_effects", "countdown_bindings");
+    let dir = common::project("countdown-bindings", &[("Main.cinch", source)]);
+    let exe = common::build_executable(&dir, "Main.cinch", "countdown").unwrap();
+    let out = Command::new(exe).env("CINCH_STACK_SIZE", "1M").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -30,7 +30,7 @@ import cinch/parse (parse-program)
 import cinch/query/item-tree (ModuleProjection, body-map-hash-of, item-tree-hash, project-module)
 import cinch/query/types (
   CompilerDbSnapshot, DurHigh, DurLow, DurMedium, Durability, MemoMeta, QItemBodyAst, QItemBodyCore,
-  QItemLlvmIr, QItemTree, QSourceFile, QueryDbSnapshot, QueryKey, query-key-id
+  QItemLlvmIr, QItemTree, QSourceFile, QueryDbSnapshot, QueryKey, query-key-id, module-input-keys
 )
 import data/bool (not)
 import data/hash-map (HashMap, empty, to-list)
@@ -485,38 +485,37 @@ query-cache-build-module-stateful expected-epoch cache-path entry-file dep-files
           (db3, _) = pdb-body-map-hash db2 entry-file
           db4 = pdb-preparse-deps db3 dep-files
           (db5, dep-keys) = pdb-ensure-dep-trees db4 dep-files []
+          inputs = module-input-keys entry-file dep-keys
           check-key = QItemBodyCore entry-file "$module"
           (st1, db6, check-payload) = case pdb-check-hit db5 check-key of
             Some (dbh, cached) -> (st0, dbh, cached)
             None ->
-              let deps = query-key-id (QItemTree entry-file) : (query-key-id (QItemBodyAst entry-file "$all") : dep-keys)
-                  src = case hash-map/lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
+              let src = case hash-map/lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
                   (st-next, cres) = check-fn st0 src dep-files
                   (val, vh) = case cres of
                     Ok summary -> (summary, hash-str ("ok:" <> summary))
                     Err err -> ("ERR:" <> err, hash-str ("err:" <> err))
-              in (st-next, pdb-record-recomputed db5 check-key val vh deps DurLow, val)
+              in (st-next, pdb-record-recomputed db5 check-key val vh inputs DurLow, val)
       in case decode-payload-result check-payload of
         Err e -> (st1, Err e)
         Ok _ ->
-          let (db7, dep-tree-keys) = pdb-ensure-dep-trees db6 dep-files []
-              base-deps = query-key-id (QItemBodyCore entry-file "$module") : dep-tree-keys
+          let base-deps = query-key-id check-key : inputs
               ir-deps = if lowering-scope-allows-cross-module scope then base-deps <> dep-file-keys dep-files else base-deps
               ir-key = QItemLlvmIr (lowering-scope-name scope <> ":" <> entry-file)
-              (st2, db8, ir-payload) = case pdb-check-hit db7 ir-key of
+              (st2, db7, ir-payload) = case pdb-check-hit db6 ir-key of
                 Some (dbh, cached) -> (st1, dbh, cached)
                 None ->
-                  let src = case hash-map/lookup entry-file (db7.pdb-files) of Some s -> s; None -> ""
+                  let src = case hash-map/lookup entry-file (db6.pdb-files) of Some s -> s; None -> ""
                       (st-next, eres) = emit-fn st1 scope src
                       (val, vh) = case eres of
                         Ok ir -> (ir, hash-str ("ir:" <> ir))
                         Err err -> ("ERR:" <> err, hash-str ("err:" <> err))
-                  in (st-next, pdb-record-recomputed db7 ir-key val vh ir-deps DurLow, val)
+                  in (st-next, pdb-record-recomputed db6 ir-key val vh ir-deps DurLow, val)
           in case decode-payload-result ir-payload of
             Err e -> (st2, Err e)
             Ok ir ->
-              if db8.pdb-dirty then
-                case save-pure-db-for-epoch expected-epoch cache-path db8 of
+              if db7.pdb-dirty then
+                case save-pure-db-for-epoch expected-epoch cache-path db7 of
                   _ -> (st2, Ok ir)
               else (st2, Ok ir)
 
@@ -541,38 +540,37 @@ query-cache-build-module-for-epoch expected-epoch cache-path entry-file dep-file
       let (db3, _) = pdb-body-map-hash db2 entry-file
       let db4 = pdb-preparse-deps db3 dep-files
       let (db5, dep-keys) = pdb-ensure-dep-trees db4 dep-files []
+      let inputs = module-input-keys entry-file dep-keys
       let check-key = QItemBodyCore entry-file "$module"
       (db6, check-payload) <- case pdb-check-hit db5 check-key of
         Some (dbh, cached) -> (dbh, cached)
         None -> do
-          let deps = query-key-id (QItemTree entry-file) : (query-key-id (QItemBodyAst entry-file "$all") : dep-keys)
           let src = case hash-map/lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
           cres <- check-fn src dep-files
           let (val, vh) = case cres of
                 Ok summary -> (summary, hash-str ("ok:" <> summary))
                 Err err -> ("ERR:" <> err, hash-str ("err:" <> err))
-          (pdb-record-recomputed db5 check-key val vh deps DurLow, val)
+          (pdb-record-recomputed db5 check-key val vh inputs DurLow, val)
       case decode-payload-result check-payload of
         Err e -> Err e
         Ok _ -> do
-          let (db7, dep-tree-keys) = pdb-ensure-dep-trees db6 dep-files []
-          let base-deps = query-key-id (QItemBodyCore entry-file "$module") : dep-tree-keys
+          let base-deps = query-key-id check-key : inputs
           let ir-deps = if lowering-scope-allows-cross-module scope then base-deps <> dep-file-keys dep-files else base-deps
           let ir-key = QItemLlvmIr (lowering-scope-name scope <> ":" <> entry-file)
-          (db8, ir-payload) <- case pdb-check-hit db7 ir-key of
+          (db7, ir-payload) <- case pdb-check-hit db6 ir-key of
             Some (dbh, cached) -> (dbh, cached)
             None -> do
-              let src = case hash-map/lookup entry-file (db7.pdb-files) of Some s -> s; None -> ""
+              let src = case hash-map/lookup entry-file (db6.pdb-files) of Some s -> s; None -> ""
               eres <- emit-fn scope src
               let (val, vh) = case eres of
                     Ok ir -> (ir, hash-str ("ir:" <> ir))
                     Err err -> ("ERR:" <> err, hash-str ("err:" <> err))
-              (pdb-record-recomputed db7 ir-key val vh ir-deps DurLow, val)
+              (pdb-record-recomputed db6 ir-key val vh ir-deps DurLow, val)
           case decode-payload-result ir-payload of
             Err e -> Err e
             Ok ir ->
-              if db8.pdb-dirty then
-                case save-pure-db-for-epoch expected-epoch cache-path db8 of
+              if db7.pdb-dirty then
+                case save-pure-db-for-epoch expected-epoch cache-path db7 of
                   _ -> Ok ir
               else Ok ir
 

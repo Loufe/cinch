@@ -8087,6 +8087,10 @@ impl Checker {
             for (decl_attrs, d) in &state.flat {
                 self.collect_module_type_decl(&module, decl_attrs, d)?;
             }
+            // Header registration may have queried a record before its
+            // fields were known. Filling in constructors changes neither
+            // table length used in the multiplicity cache key.
+            self.type_mult_0ary_cache.get_mut().2.clear();
             Ok(())
         })();
         self.in_world_root_scope = prev_world_scope;
@@ -33483,8 +33487,8 @@ fn alloc_expr_may_allocate(expr: &AllocExpr) -> bool {
     }
 }
 
-/// Whether a term constructs a freshly unique heap cell or is an immutable
-/// literal / nullary constructor that requires no reuse copy (issue #328).
+/// A reusable argument must be fresh throughout. An in-place callee
+/// may rebuild any reachable child, including the tail of a fresh cons.
 fn is_fresh_unique_term(t: &ast::Term) -> bool {
     match t {
         ast::Term::Ann(inner, _, _) | ast::Term::CpsWrap(inner, _) | ast::Term::Forget { value: inner, .. } => {
@@ -33496,13 +33500,16 @@ fn is_fresh_unique_term(t: &ast::Term) -> bool {
         | ast::Term::Char(..)
         | ast::Term::Sym(..)
         | ast::Term::Str(..)
-        | ast::Term::Unit(_)
-        | ast::Term::Tuple(..)
-        | ast::Term::List(..)
-        | ast::Term::Map(..)
-        | ast::Term::Range(..)
-        | ast::Term::Record { .. } => true,
-        ast::Term::App(f, _, _) => matches!(&**f, ast::Term::Con(_)),
+        | ast::Term::Unit(_) => true,
+        ast::Term::Tuple(items, _) | ast::Term::List(items, _) => items.iter().all(is_fresh_unique_term),
+        ast::Term::Map(items, _) => items.iter().all(|(k, v)| is_fresh_unique_term(k) && is_fresh_unique_term(v)),
+        ast::Term::Range(lo, step, hi, _) => {
+            is_fresh_unique_term(lo) && step.as_deref().is_none_or(is_fresh_unique_term) && is_fresh_unique_term(hi)
+        }
+        ast::Term::Record { spread: None, fields, .. } => fields.iter().all(|field| {
+            matches!(field, ast::RecordFieldInit::Field { value: Some(v), .. } if is_fresh_unique_term(v))
+        }),
+        ast::Term::App(f, args, _) => matches!(&**f, ast::Term::Con(_)) && args.iter().all(is_fresh_unique_term),
         _ => false,
     }
 }
@@ -38177,15 +38184,16 @@ fn check_in_place_arg_for_bounded(
     span: ast::Span,
 ) -> Result<()> {
     match arg {
-        CallArgKind::FreshUnique
-        | CallArgKind::UniqueLocal(_)
-        | CallArgKind::Param { is_linear: true, .. } => Ok(()),
-        CallArgKind::Param { name, is_linear: false, .. } => Err(Error::at(
-            span,
-            format!(
-                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (`{name}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` may be shared (unrestricted parameter); pass a freshly constructed or `%1`/`%aff` linear value instead"
-            ),
-        )),
+        CallArgKind::FreshUnique | CallArgKind::UniqueLocal(_) => Ok(()),
+        CallArgKind::Param { name, is_linear, .. } => {
+            let reason = if *is_linear { "single use does not exclude caller aliases" } else { "unrestricted parameter" };
+            Err(Error::at(
+                span,
+                format!(
+                    "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (`{name}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` may be shared ({reason})"
+                ),
+            ))
+        }
         CallArgKind::Aliased(name) => Err(Error::at(
             span,
             format!(
