@@ -1,0 +1,281 @@
+-- Lazy post-failure structural type-mismatch diffing and diagnostic enrichment.
+--
+-- Inspired by bidirectional/constraint error-localization techniques in:
+-- - Thunderseethe, "Making a Language" (thunderseethe.dev)
+-- - Alexis King (lexi-lambda.github.io)
+-- - Elm / GHC structural anti-unification type diffs
+--
+-- Runs strictly when unification produces an error (zero overhead on valid
+-- compilations), preserving the primary `"type mismatch: ..."` headline while
+-- attaching the outer types, exact mismatch path, function arity difference,
+-- swapped-argument detection, and tuple/constructor length diagnostics.
+
+import algebra/semigroup
+import cinch/report (Diagnostic)
+import cinch/type/pretty (display-type-text, unwrap-app-spine)
+import cinch/type/syntax (ArrowUsage, ErrorLog, KType, MismatchError, PlainError, Store, StoreError, UApp, UArg, UEnd, UForall, UFun, UFunEff, UPi, UQual, URefine, URigid, URow, USigma, UTuple, UType, UUsageArrow, diagnostic-type-application, integer-carrier, quants-length, readable-identities, same-arrow-usage, store-error-count, type-free-bound, uquals-length, wide-carrier)
+import data/list (elem, is-empty, length-nat, map, reverse)
+import data/string (concat-all, join)
+import text/lex/token (Span)
+import text/scan (string-contains, string-starts-with)
+import text/show (nat-to-string)
+
+export mismatch-message-with, enrich-type-mismatch
+
+max-diff-depth: Nat
+max-diff-depth = 16
+
+max-swap-params: Nat
+max-swap-params = 8
+
+mismatch-message-with: (UType -> Bool) -> (UType -> Bool) -> UType -> UType -> String
+mismatch-message-with is-row is-foreign-ptr a b =
+  let prefix = if is-row a && is-row b then "effect row type mismatch: expected " else "type mismatch: expected "
+      pointer-cast = (is-foreign-ptr b && (integer-carrier a || wide-carrier a)) || (is-foreign-ptr a && (integer-carrier b || wide-carrier b))
+      types = concat-all [diagnostic-type-application b, ", found ", diagnostic-type-application a]
+  in concat-all [prefix, readable-identities types,
+    if pointer-cast then " (a boundary pointer role is never constructed from an integer)" else ""]
+
+should-enrich: String -> Bool
+should-enrich msg =
+  let eligible = string-starts-with "type mismatch:" msg
+        || string-starts-with "effect rows do not match:" msg
+        || string-starts-with "effect row type mismatch:" msg
+        || string-starts-with "multiplicity mismatch:" msg
+  in eligible
+    && not (string-contains "\n  while unifying" msg)
+    && not (string-contains "\n  at " msg)
+    && not (string-contains "\n  note:" msg)
+    && not (string-contains "representation mismatch" msg)
+    && not (string-contains "pointer role mismatch" msg)
+    && not (string-contains "clock mismatch" msg)
+    && not (string-contains "Later and Thunk are distinct types" msg)
+    && not (string-contains "boundary pointer role" msg)
+
+push-unique: String -> List String -> List String
+push-unique note notes = if elem note notes then notes else note : notes
+
+count-label: Nat -> String -> String -> String
+count-label n singular plural =
+  if n == 1 then "1 " <> singular else nat-to-string n <> " " <> plural
+
+fun-arity-label: Nat -> String
+fun-arity-label n =
+  if n == 0 then "non-function" else nat-to-string n <> "-argument function"
+
+is-arrow: UType -> Bool
+is-arrow ty = case ty of
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  UPi _ _ _ _ _ -> True
+  UUsageArrow _ inner -> is-arrow inner
+  other -> False
+
+data ArrowView = {
+  av-binder: Option Nat,
+  av-dom: UType,
+  av-usage: Option ArrowUsage,
+  av-eff: UType,
+  av-cod: UType,
+}
+
+arrow-view: UType -> Option ArrowView
+arrow-view ty = case ty of
+  UFun dom cod -> Some (ArrowView None dom None (URow UEnd) cod)
+  UFunEff dom row cod -> Some (ArrowView None dom None row cod)
+  UPi id _ dom row cod -> Some (ArrowView (Some id) dom None row cod)
+  UUsageArrow usage inner -> case arrow-view inner of
+    Some av -> Some (ArrowView { ..av, av-usage = Some usage })
+    None -> None
+  other -> None
+
+same-opt-usage: Option ArrowUsage -> Option ArrowUsage -> Bool
+same-opt-usage a b = case (a, b) of
+  (None, None) -> True
+  (Some u1, Some u2) -> same-arrow-usage u1 u2
+  other -> False
+
+peel-arrows-acc: UType -> List UType -> Bool -> (List UType, Bool)
+peel-arrows-acc ty acc has-dep = case ty of
+  UFun dom cod -> peel-arrows-acc cod (dom : acc) has-dep
+  UFunEff dom _ cod -> peel-arrows-acc cod (dom : acc) has-dep
+  UPi id _ dom _ cod -> peel-arrows-acc cod (dom : acc) (has-dep || elem id (type-free-bound cod))
+  UUsageArrow _ inner -> peel-arrows-acc inner acc has-dep
+  other -> (reverse acc, has-dep)
+
+find-swap-inner: (UType -> UType -> Bool) -> Nat -> UType -> UType -> List UType -> List UType -> Nat -> Option (Nat, Nat)
+find-swap-inner same-ty i ai bi xs ys j =
+  if j > max-swap-params then None
+  else case (xs, ys) of
+    (aj : rxs, bj : rys) ->
+      if not (same-ty aj bj) && same-ty ai bj && same-ty aj bi then Some (i, j)
+      else find-swap-inner same-ty i ai bi rxs rys (j + 1)
+    other -> None
+
+find-swap-outer: (UType -> UType -> Bool) -> List UType -> List UType -> Nat -> Option (Nat, Nat)
+find-swap-outer same-ty xs ys i =
+  if i > max-swap-params then None
+  else case (xs, ys) of
+    (ai : rxs, bi : rys) ->
+      if same-ty ai bi then find-swap-outer same-ty rxs rys (i + 1)
+      else case find-swap-inner same-ty i ai bi rxs rys (i + 1) of
+        Some pair -> Some pair
+        None -> find-swap-outer same-ty rxs rys (i + 1)
+    other -> None
+
+collect-arrow-notes: (UType -> UType -> Bool) -> UType -> UType -> List String -> List String
+collect-arrow-notes same-ty a b notes =
+  let (args-a, dep-a) = peel-arrows-acc a [] False
+      (args-b, dep-b) = peel-arrows-acc b [] False
+      na = length-nat args-a
+      nb = length-nat args-b
+  in if na == 0 && nb == 0 then notes
+  else if na /= nb then
+    push-unique ("function arity differs (" <> fun-arity-label na <> " vs " <> fun-arity-label nb <> ")") notes
+  else if not dep-a && not dep-b && na >= 2 then
+    case find-swap-outer same-ty args-a args-b 1 of
+      Some (i, j) ->
+        push-unique ("argument " <> nat-to-string i <> " and argument " <> nat-to-string j <> " types appear swapped") notes
+      None -> notes
+  else notes
+
+uarg-to-list: UType -> List UType
+uarg-to-list spine = case spine of
+  UArg first rest -> first : uarg-to-list rest
+  UEnd -> []
+  other -> [other]
+
+head-label: UType -> String
+head-label head = display-type-text head
+
+fst-pair: forall a b. (a, b) -> a
+fst-pair p = case p of (x, _) -> x
+
+snd-pair: forall a b. (a, b) -> b
+snd-pair p = case p of (_, y) -> y
+
+#[diverges]
+collect-arrow-diff: (UType -> UType -> Bool) -> (List (Nat, UType) -> UType -> UType) -> UType -> UType -> Nat -> Nat -> (List String, List String) -> (List String, List String)
+collect-arrow-diff same-ty subst-fn a b depth arg-idx acc =
+  if depth + arg-idx > max-diff-depth + 8 then acc
+  else case (arrow-view a, arrow-view b) of
+    (Some av1, Some av2) ->
+      if not (same-opt-usage (av1.av-usage) (av2.av-usage)) then
+        (("multiplicity of argument " <> nat-to-string arg-idx) : fst-pair acc, snd-pair acc)
+      else if not (same-ty (av1.av-dom) (av2.av-dom)) then
+        collect-diff same-ty subst-fn (av1.av-dom) (av2.av-dom) (depth + 1)
+          (("argument " <> nat-to-string arg-idx <> " of function") : fst-pair acc, snd-pair acc)
+      else if not (same-ty (av1.av-eff) (av2.av-eff)) then
+        let seg = if arg-idx == 1 && not (is-arrow (av1.av-cod)) && not (is-arrow (av2.av-cod))
+                  then "effect row of function"
+                  else "effect row at argument " <> nat-to-string arg-idx <> " of function"
+        in (seg : fst-pair acc, snd-pair acc)
+      else
+        let fresh = URigid (900000 + depth * 32 + arg-idx) "$diff" 0 (KType)
+            next-a = case av1.av-binder of Some id -> subst-fn [(id, fresh)] (av1.av-cod); None -> av1.av-cod
+            next-b = case av2.av-binder of Some id -> subst-fn [(id, fresh)] (av2.av-cod); None -> av2.av-cod
+        in collect-arrow-diff same-ty subst-fn next-a next-b depth (arg-idx + 1) acc
+    other ->
+      if arg-idx > 1 && not (same-ty a b) then
+        collect-diff same-ty subst-fn a b (depth + 1) ("return type of function" : fst-pair acc, snd-pair acc)
+      else acc
+
+#[diverges]
+diff-list-elements: (UType -> UType -> Bool) -> (List (Nat, UType) -> UType -> UType) -> Nat -> List UType -> List UType -> Nat -> (Nat -> String) -> (List String, List String) -> (List String, List String)
+diff-list-elements same-ty subst-fn depth xs ys idx mk-seg acc = case (xs, ys) of
+  (x : rx, y : ry) ->
+    if same-ty x y then diff-list-elements same-ty subst-fn depth rx ry (idx + 1) mk-seg acc
+    else collect-diff same-ty subst-fn x y (depth + 1) (mk-seg idx : fst-pair acc, snd-pair acc)
+  other -> acc
+
+#[diverges]
+collect-diff: (UType -> UType -> Bool) -> (List (Nat, UType) -> UType -> UType) -> UType -> UType -> Nat -> (List String, List String) -> (List String, List String)
+collect-diff same-ty subst-fn a b depth acc =
+  if depth >= max-diff-depth || same-ty a b then acc
+  else if is-arrow a && is-arrow b then collect-arrow-diff same-ty subst-fn a b depth 1 acc
+  else case (a, b) of
+    (UApp _ _, UApp _ _) ->
+      let (h1, xs) = unwrap-app-spine a []
+          (h2, ys) = unwrap-app-spine b []
+      in if not (same-ty h1 h2) then acc
+      else
+        let label = head-label h1
+            n1 = length-nat xs
+            n2 = length-nat ys
+        in if (label == "Ref" || label == "Mut") && n1 == 2 && n2 == 2 then
+          case (xs, ys) of
+            ([r1, i1], [r2, i2]) ->
+              if not (same-ty r1 r2) then (("region of `" <> label <> "`") : fst-pair acc, snd-pair acc)
+              else collect-diff same-ty subst-fn i1 i2 (depth + 1) (("referent of `" <> label <> "`") : fst-pair acc, snd-pair acc)
+            other -> acc
+        else if n1 /= n2 then
+          (fst-pair acc, push-unique ("type constructor `" <> label <> "` applied to " <> count-label n1 "type argument" "type arguments" <> " vs " <> count-label n2 "type argument" "type arguments") (snd-pair acc))
+        else diff-list-elements same-ty subst-fn depth xs ys 1 (\i -> "type argument " <> nat-to-string i <> " of `" <> label <> "`") acc
+    (UTuple s1, UTuple s2) ->
+      let xs = uarg-to-list s1
+          ys = uarg-to-list s2
+          n1 = length-nat xs
+          n2 = length-nat ys
+      in if n1 /= n2 then
+        (fst-pair acc, push-unique ("tuple length differs (" <> count-label n1 "element" "elements" <> " vs " <> count-label n2 "element" "elements" <> ")") (snd-pair acc))
+      else diff-list-elements same-ty subst-fn depth xs ys 1 (\i -> "tuple element " <> nat-to-string i) acc
+    (USigma id1 _ d1 c1, USigma id2 _ d2 c2) ->
+      if not (same-ty d1 d2) then
+        collect-diff same-ty subst-fn d1 d2 (depth + 1) ("first component of dependent pair" : fst-pair acc, snd-pair acc)
+      else
+        let fresh = URigid (950000 + depth) "$diff_sigma" 0 KType
+            s1 = subst-fn [(id1, fresh)] c1
+            s2 = subst-fn [(id2, fresh)] c2
+        in if not (same-ty s1 s2) then
+          collect-diff same-ty subst-fn s1 s2 (depth + 1) ("second component of dependent pair" : fst-pair acc, snd-pair acc)
+        else acc
+    (UQual qs1 b1, UQual qs2 b2) ->
+      if uquals-length qs1 /= uquals-length qs2 then
+        ("constraint of qualified type" : fst-pair acc, snd-pair acc)
+      else if not (same-ty b1 b2) then
+        collect-diff same-ty subst-fn b1 b2 (depth + 1) ("body of qualified type" : fst-pair acc, snd-pair acc)
+      else acc
+    (URefine id1 _ c1 _, URefine id2 _ c2 _) ->
+      if not (same-ty c1 c2) then
+        collect-diff same-ty subst-fn c1 c2 (depth + 1) ("base type of refinement" : fst-pair acc, snd-pair acc)
+      else ("refinement predicate" : fst-pair acc, snd-pair acc)
+    (UForall qs1 _, UForall qs2 _) ->
+      if quants-length qs1 /= quants-length qs2 then
+        (fst-pair acc, push-unique "quantifier count differs" (snd-pair acc))
+      else acc
+    other -> acc
+
+format-enriched-mismatch: (UType -> UType -> Bool) -> (List (Nat, UType) -> UType -> UType) -> UType -> UType -> String -> String
+format-enriched-mismatch same-ty subst-fn a b msg =
+  if not (should-enrich msg) || same-ty a b then msg
+  else
+    let notes0 = collect-arrow-notes same-ty a b []
+        (rev-path, rev-notes) = collect-diff same-ty subst-fn a b 0 ([], notes0)
+        path = reverse rev-path
+        notes = reverse rev-notes
+    in if is-empty path && is-empty notes then msg
+    else
+      let with-path = case path of
+            [] -> msg
+            _ : _ -> msg
+              <> "\n  while unifying `" <> display-type-text a <> "` with `" <> display-type-text b <> "`"
+              <> "\n  at " <> join path " -> "
+          note-lines = map (\n -> "\n  note: " <> n) notes
+      in with-path <> concat-all note-lines
+
+enrich-type-mismatch: (UType -> UType -> String) -> (UType -> UType -> Bool) -> (List (Nat, UType) -> UType -> UType) -> UType -> UType -> Store -> Store -> Store
+enrich-type-mismatch mk-mismatch same-ty subst-fn norm-a norm-b before after =
+  if store-error-count after <= store-error-count before then after
+  else case after.errors.errors of
+    [] -> after
+    head-err : rest-errs ->
+      let updated = case head-err of
+            PlainError (Diagnostic label sp msg) ->
+              let next-msg = format-enriched-mismatch same-ty subst-fn norm-a norm-b msg in
+              PlainError (Diagnostic label sp next-msg)
+            MismatchError label sp inner-a inner-b ->
+              let base = mk-mismatch inner-a inner-b
+                  next-msg = format-enriched-mismatch same-ty subst-fn norm-a norm-b base
+              in if next-msg == base then head-err else PlainError (Diagnostic label sp next-msg)
+          next-log = ErrorLog { ..(after.errors), errors = updated : rest-errs }
+      in Store { ..after, errors = next-log }

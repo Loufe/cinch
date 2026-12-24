@@ -14,6 +14,8 @@
 //!   that are not free in the environment.
 
 mod reduction;
+#[path = "type_mismatch.rs"]
+mod type_mismatch;
 use reduction::FamilyTable;
 use crate::intern::Interned;
 use crate::lexer::Span;
@@ -7693,7 +7695,7 @@ impl Unifier {
             (ITerm::Fn(x), ITerm::Fn(y)) if x == y => Ok(()),
             (ITerm::Inst(x), ITerm::Inst(y)) if x.head == y.head && x.types.len() == y.types.len()
                 && x.dictionaries.len() == y.dictionaries.len() && x.arguments.len() == y.arguments.len() && x.arguments.iter().zip(&y.arguments).all(|(a, b)| a.kind() == b.kind()) => {
-                for (a, b) in x.embedded_types().zip(y.embedded_types()) { self.unify(&a, &b)?; }
+                for (a, b) in x.embedded_types().zip(y.embedded_types()) { self.unify_inner(&a, &b)?; }
                 for (a, b) in x.terms().zip(y.terms()) { self.unify_idx_raw(a, b)?; }
                 Ok(())
             }
@@ -7710,7 +7712,7 @@ impl Unifier {
             }
             (ITerm::TyFamily(f1, a1), ITerm::TyFamily(f2, a2)) if f1 == f2 && a1.len() == a2.len() => {
                 for (x, y) in a1.iter().zip(a2.iter()) {
-                    self.unify(x, y)?;
+                    self.unify_inner(x, y)?;
                 }
                 Ok(())
             }
@@ -7788,7 +7790,7 @@ impl Unifier {
                 self.unify_idx(y, v)
             }
             (PTerm::Bisim(t1, x, y), PTerm::Bisim(t2, u, v)) => {
-                self.unify(t1, t2)?;
+                self.unify_inner(t1, t2)?;
                 self.unify_idx(x, u)?;
                 self.unify_idx(y, v)
             }
@@ -7802,7 +7804,7 @@ impl Unifier {
             }
             (PTerm::Forall(x1, t1, b1), PTerm::Forall(x2, t2, b2))
             | (PTerm::Exists(x1, t1, b1), PTerm::Exists(x2, t2, b2)) => {
-                self.unify(t1, t2)?;
+                self.unify_inner(t1, t2)?;
                 let mut name = "$q".to_string();
                 while b1.mentions(&name) || b2.mentions(&name) || name == *x1 || name == *x2 {
                     name.push('$');
@@ -8463,7 +8465,7 @@ impl Unifier {
         }
         let ty_ok = match (&a.ty_arg, &b.ty_arg) {
             (None, None) => true,
-            (Some(x), Some(y)) => self.unify(x, y).is_ok(),
+            (Some(x), Some(y)) => self.unify_inner(x, y).is_ok(),
             _ => false,
         };
         if ty_ok {
@@ -8676,7 +8678,7 @@ impl Unifier {
                 ));
             }
             for (x, y) in xs.iter().zip(ys.iter()) {
-                self.unify(x, y)?;
+                self.unify_inner(x, y)?;
             }
             return Ok(());
         }
@@ -8697,7 +8699,7 @@ impl Unifier {
                 self.check_predicative(*m, &image)?;
                 self.bind_type(m.0, image.clone());
                 let rebuilt = eta(&image, &[], &xs);
-                return self.unify(&rebuilt, b);
+                return self.unify_inner(&rebuilt, b);
             }
         }
         if let Ty::Meta(m) = &h2 {
@@ -8714,7 +8716,7 @@ impl Unifier {
                 self.check_predicative(*m, &image)?;
                 self.bind_type(m.0, image.clone());
                 let rebuilt = eta(&image, &[], &ys);
-                return self.unify(a, &rebuilt);
+                return self.unify_inner(a, &rebuilt);
             }
         }
         if xs.len() != ys.len() {
@@ -8724,9 +8726,9 @@ impl Unifier {
                 self.zonk(b)
             ));
         }
-        self.unify(&h1, &h2)?;
+        self.unify_inner(&h1, &h2)?;
         for (x, y) in xs.iter().zip(ys.iter()) {
-            self.unify(x, y)?;
+            self.unify_inner(x, y)?;
         }
         Ok(())
     }
@@ -8945,7 +8947,7 @@ impl Unifier {
             }
         }
         let mark = self.enter_skolems(skolems);
-        let result = self.unify(&s1.ty.rename_vars(&r1), &s2.ty.rename_vars(&r2));
+        let result = self.unify_inner(&s1.ty.rename_vars(&r1), &s2.ty.rename_vars(&r2));
         self.exit_skolems(mark);
         result
     }
@@ -9069,6 +9071,14 @@ impl Unifier {
 
     #[crate::grows_stack]
     pub fn unify(&mut self, a: &Ty, b: &Ty) -> std::result::Result<(), String> {
+        match self.unify_inner(a, b) {
+            Ok(()) => Ok(()),
+            Err(msg) => Err(type_mismatch::enrich_type_mismatch(self, a, b, msg)),
+        }
+    }
+
+    #[crate::grows_stack]
+    fn unify_inner(&mut self, a: &Ty, b: &Ty) -> std::result::Result<(), String> {
         let a = self.shallow(a);
         let b = self.shallow(b);
         // An identical constraint cannot refine the unifier. Keep its
@@ -9128,7 +9138,7 @@ impl Unifier {
                 if t1 == t2 && a1.len() == a2.len() && !self.type_families.contains_key(t1.as_str()) =>
             {
                 for (x, y) in a1.iter().zip(a2) {
-                    self.unify(x, y)?;
+                    self.unify_inner(x, y)?;
                 }
                 Ok(())
             }
@@ -9143,26 +9153,26 @@ impl Unifier {
                         ));
                     }
                     for (x, y) in ca.args.iter().zip(&cb.args) {
-                        self.unify(x, y)?;
+                        self.unify_inner(x, y)?;
                     }
                 }
-                self.unify(b1, b2)
+                self.unify_inner(b1, b2)
             }
             (Ty::Tuple(a1), Ty::Tuple(a2)) if a1.len() == a2.len() => {
                 for (x, y) in a1.iter().zip(a2) {
-                    self.unify(x, y)?;
+                    self.unify_inner(x, y)?;
                 }
                 Ok(())
             }
             (Ty::Fun(a1, m1, e1, b1), Ty::Fun(a2, m2, e2, b2)) => {
                 unify_mults(*m1, *m2)?;
-                self.unify(a1, a2)?;
+                self.unify_inner(a1, a2)?;
                 self.unify_rows(e1, e2)?;
-                self.unify(b1, b2)
+                self.unify_inner(b1, b2)
             }
             (Ty::Thunk { eff: e1, inner: i1 }, Ty::Thunk { eff: e2, inner: i2 }) => {
                 self.unify_rows(e1, e2)?;
-                self.unify(i1, i2)
+                self.unify_inner(i1, i2)
             }
             (Ty::Row(e1), Ty::Row(e2)) => self.unify_rows(e1, e2),
             (Ty::Later { clock: c1, inner: i1 }, Ty::Later { clock: c2, inner: i2 }) => {
@@ -9177,7 +9187,7 @@ impl Unifier {
                         ));
                     }
                 }
-                self.unify(i1, i2)
+                self.unify_inner(i1, i2)
             }
             // `Later` and `Thunk` are kept apart by design (laziness and
             // reclamation specification, section 2): a `Later` is a
@@ -9194,14 +9204,14 @@ impl Unifier {
             ) => {
                 self.unify_regions(r1, r2)?;
                 self.unify_rows(e1, e2)?;
-                self.unify(i1, i2)
+                self.unify_inner(i1, i2)
             }
             (Ty::Ref(r1, i1), Ty::Ref(r2, i2)) | (Ty::Mut(r1, i1), Ty::Mut(r2, i2)) => {
                 self.unify_regions(r1, r2)?;
-                self.unify(i1, i2)
+                self.unify_inner(i1, i2)
             }
             (Ty::Via(t1, r1), Ty::Via(t2, r2)) => {
-                self.unify(t1, t2)?;
+                self.unify_inner(t1, t2)?;
                 if r1 != r2 {
                     return Err(crate::diagnostic!(
                         "representation mismatch: {} via {} vs {} via {} (convert explicitly across representations)",
@@ -9216,11 +9226,11 @@ impl Unifier {
             (Ty::Via(inner, r), other) | (other, Ty::Via(inner, r)) => {
                 let other_z = self.zonk(other);
                 if other_z.has_meta() {
-                    self.unify(inner, &other_z)
+                    self.unify_inner(inner, &other_z)
                 } else {
                     let key = repr_type_key(&other_z);
                     if self.active_reprs.get(&key).map(|s| s.as_str()) == Some(r.as_str()) {
-                        self.unify(inner, &other_z)
+                        self.unify_inner(inner, &other_z)
                     } else {
                         Err(crate::diagnostic!(
                             "representation mismatch: expected {}, got {} via {} (use `with ({} via {}) in ...` or convert explicitly)",
@@ -9246,7 +9256,7 @@ impl Unifier {
                         self.zonk(&b)
                     ));
                 }
-                self.unify(p1, p2)
+                self.unify_inner(p1, p2)
             }
             (Ty::Region(r1), Ty::Region(r2)) => self.unify_regions(r1, r2),
             (
@@ -9284,7 +9294,7 @@ impl Unifier {
                     }
                 }
                 match (&l1.ty_arg, &l2.ty_arg) {
-                    (Some(x), Some(y)) => self.unify(x, y)?,
+                    (Some(x), Some(y)) => self.unify_inner(x, y)?,
                     (None, None) => {}
                     _ => {
                         return Err(crate::diagnostic!(
@@ -9296,8 +9306,8 @@ impl Unifier {
                 }
                 unify_mults(*m1, *m2)?;
                 self.unify_rows(e1, e2)?;
-                self.unify(i1, i2)?;
-                self.unify(o1, o2)
+                self.unify_inner(i1, i2)?;
+                self.unify_inner(o1, o2)
             }
             (Ty::Sort(s1), Ty::Sort(s2)) if s1 == s2 => Ok(()),
             (Ty::Idx(x), Ty::Idx(y)) => self.unify_idx(x, y),
@@ -9320,10 +9330,10 @@ impl Unifier {
                 Ty::Sigma { var: v1, dom: d1, cod: c1 },
                 Ty::Sigma { var: v2, dom: d2, cod: c2 },
             ) => {
-                self.unify(d1, d2)?;
+                self.unify_inner(d1, d2)?;
                 let mut fresh = format!("$sigma{}", self.subst.len());
                 while self.zonk(c1).mentions_idx(&fresh) || self.zonk(c2).mentions_idx(&fresh) || fresh == *v1 || fresh == *v2 { fresh.push('$'); }
-                self.unify(&c1.subst_idx(v1, &ITerm::Var(fresh.clone().into())), &c2.subst_idx(v2, &ITerm::Var(fresh.into())))
+                self.unify_inner(&c1.subst_idx(v1, &ITerm::Var(fresh.clone().into())), &c2.subst_idx(v2, &ITerm::Var(fresh.into())))
             }
             // A boundary pointer role is never constructed from an
             // integer or any other non-pointer (foreign function
@@ -9373,11 +9383,11 @@ impl Unifier {
         // commit label-argument metas.  Keep seed and Stage 3 in the same
         // order; see Kovacs, "Efficient Evaluation with Controlled Definition
         // Unfolding" (WITS 2024).
-        self.unify(d1, d2)?;
+        self.unify_inner(d1, d2)?;
         self.unify_rows(e1, e2)?;
         let mut fresh = format!("$pi{}", self.subst.len());
         while self.zonk(c1).mentions_idx(&fresh) || self.zonk(c2).mentions_idx(&fresh) || fresh == v1 || fresh == v2 { fresh.push('$'); }
-        self.unify(
+        self.unify_inner(
             &c1.subst_idx(v1, &ITerm::Var(fresh.clone().into())),
             &c2.subst_idx(v2, &ITerm::Var(fresh.into())),
         )
@@ -10683,5 +10693,105 @@ mod fourier_motzkin_tests {
         let resolved_mut = u.resolve_row(&merged_mut);
         assert_eq!(resolved_mut.labels.len(), 2, "Mut regions must remain independent: {resolved_mut}");
         assert_ne!(u.resolve_region("m#1"), u.resolve_region("m#2"));
+    }
+
+    #[test]
+    fn type_mismatch_reports_path_arity_swap_and_preserves_flat_mismatches() {
+        // 1. Flat scalar mismatch must stay clean (no redundant `while unifying` / `at` lines).
+        let mut u = Unifier::new();
+        let flat = u.unify(&Ty::Int, &Ty::Bool).unwrap_err();
+        assert_eq!(flat, "type mismatch: expected Int, got Bool");
+
+        // 2. Nested ADT path localization.
+        let string_ty = Ty::Adt("String".into(), Vec::new());
+        let left_nested = Ty::Adt(
+            "List".into(),
+            vec![Ty::Adt(
+                "Either".into(),
+                vec![Ty::Int, Ty::Adt("Option".into(), vec![Ty::Bool])],
+            )],
+        );
+        let right_nested = Ty::Adt(
+            "List".into(),
+            vec![Ty::Adt(
+                "Either".into(),
+                vec![Ty::Int, Ty::Adt("Option".into(), vec![string_ty.clone()])],
+            )],
+        );
+        let nested_err = u.unify(&left_nested, &right_nested).unwrap_err();
+        assert!(
+            nested_err.starts_with("type mismatch: expected Bool, got String"),
+            "got: {nested_err}"
+        );
+        assert!(
+            nested_err.contains("at type argument 1 of `List` -> type argument 2 of `Either` -> type argument 1 of `Option`"),
+            "got: {nested_err}"
+        );
+
+        // 3. Function arity mismatch note.
+        let fun_left = Ty::Fun(
+            Box::new(Ty::Int),
+            Mult::Many,
+            EffRow::pure(),
+            Box::new(Ty::Fun(
+                Box::new(Ty::Bool),
+                Mult::Many,
+                EffRow::pure(),
+                Box::new(string_ty.clone()),
+            )),
+        );
+        let fun_right = Ty::Fun(
+            Box::new(Ty::Int),
+            Mult::Many,
+            EffRow::pure(),
+            Box::new(string_ty.clone()),
+        );
+        let arity_err = u.unify(&fun_left, &fun_right).unwrap_err();
+        assert!(
+            arity_err.contains("note: function arity differs (2-argument function vs 1-argument function)"),
+            "got: {arity_err}"
+        );
+
+        // 4. Swapped parameter detection on equal-arity non-dependent functions.
+        let swap_left = Ty::Fun(
+            Box::new(Ty::Int),
+            Mult::Many,
+            EffRow::pure(),
+            Box::new(Ty::Fun(
+                Box::new(string_ty.clone()),
+                Mult::Many,
+                EffRow::pure(),
+                Box::new(Ty::Bool),
+            )),
+        );
+        let swap_right = Ty::Fun(
+            Box::new(string_ty.clone()),
+            Mult::Many,
+            EffRow::pure(),
+            Box::new(Ty::Fun(
+                Box::new(Ty::Int),
+                Mult::Many,
+                EffRow::pure(),
+                Box::new(Ty::Bool),
+            )),
+        );
+        let swap_err = u.unify(&swap_left, &swap_right).unwrap_err();
+        assert!(
+            swap_err.contains("at argument 1 of function"),
+            "got: {swap_err}"
+        );
+        assert!(
+            swap_err.contains("note: argument 1 and argument 2 types appear swapped"),
+            "got: {swap_err}"
+        );
+
+        // 5. Tuple length mismatch note.
+        let tup_left = Ty::Tuple(vec![Ty::Int, Ty::Bool, string_ty]);
+        let tup_right = Ty::Tuple(vec![Ty::Int, Ty::Bool]);
+        let tup_err = u.unify(&tup_left, &tup_right).unwrap_err();
+        assert!(
+            tup_err.contains("note: tuple length differs (3 elements vs 2 elements)"),
+            "got: {tup_err}"
+        );
     }
 }
