@@ -360,3 +360,10 @@ fn json_attr_negative_diagnostics() {
         assert!(err.contains(expected), "{name}: expected `{expected}` in:\n{err}");
     }
 }
+
+#[test]
+fn library_shipped_attributes_and_custom_deriver_end_to_end() {
+    let wire = common::cinch_corpus::source("generics_deriving", "wire");
+    let main = common::cinch_corpus::source("generics_deriving", "wire_and_json");
+    run_ok("wire_and_json", &[("wire.cinch", wire), ("main.cinch", main)]);
+}
