@@ -2,7 +2,7 @@
 
 Pure functions compute values from their arguments without touching files, clocks, or stdout. To perform I/O, a Cinch function declares what effect it performs in square brackets before its return type (`[IO r] Int`). Effect labels like `IO r` carry runtime authority directly from the program's entry point, while pure read-only configuration can travel through lexical capabilities without adding any effects at all.
 
-Check and run each complete program with `cinch check main.cinch` and `cinch run main.cinch`.
+Use [chapter 1’s shell functions](01-first-program.md#short-commands-for-the-rest-of-the-tutorial) to check and run each complete program with `cinch_check main.cinch` and `cinch_run main.cinch`.
 
 # Before you start
 
@@ -48,7 +48,7 @@ main = do
   0
 ```
 
-This prints `total 12` followed by a newline and exits `0`.
+This prints `total 12` followed by a newline and exits `0`. The `do` block runs `report sum` before returning the exit code. The name `written` holds `Unit`, the single value returned when there is no useful result to pass on. The next line needs only the fact that the write has finished. You can also write `_ <- report sum` to discard the value.
 
 Notice three things:
 - `main: [IO r] Int` is a suspended computation of type `[IO r] Int` rather than a `Unit -> ...` function; the runtime invokes it with host `IO` authority.
@@ -71,7 +71,7 @@ Plain `do` adds no wrapper type: statements evaluate directly in order, and the 
 
 `main`'s returned `Int` becomes the exit code, truncated to the low eight bits: `0` succeeds, `3` exits `3`, and `300` wraps to `44`. Keep `main: Int` when a program performs no I/O, and use `main: [IO r] Int` when it prints or reads arguments.
 
-Read command-line arguments with `process/args` from [effect/process](../library/effect/process.md), which carries `[IO r]` just like `ioWrite` (`cinch run main.cinch arg1 arg2` forwards extra arguments after the filename). Running out of heap exits separately with status `73` and a runtime diagnostic on stderr.
+Read command-line arguments with `process/args` from [effect/process](../library/effect/process.md), which carries `[IO r]` just like `ioWrite` (`cinch_run main.cinch arg1 arg2` forwards extra arguments after the filename). Running out of heap exits separately with status `73` and a runtime diagnostic on stderr.
 
 # When one piece is missing
 
@@ -111,7 +111,7 @@ main = do
 
 Changing `main: Int` to `main: [IO r] Int` grants the host `IO` authority needed to run `shout`.
 
-Pure lexical capabilities follow a similar scoping rule. Requiring `Read Settings =>` without providing `with (Read ...)` in scope fails with a missing-capability error:
+An effect row such as `[IO r]` tells you which actions a computation may perform. A lexical capability is a value supplied by an enclosing scope. In the next example, `Read Settings` from [effect/reader](../library/effect/reader.md) gives the function access to an existing settings value. Reading that value needs no file access and adds no `IO` effect. Requiring `Read Settings =>` without providing `with (Read ...)` in scope fails with a missing-capability error:
 
 <!-- cinch:reject contains="Read" -->
 ```cinch

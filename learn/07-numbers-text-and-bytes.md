@@ -3,9 +3,11 @@
 Three number families and three text types cover most values that cross a program boundary, and choosing the right one prevents silent overflow, broken characters, and rejected conversions. This chapter explains each type's overflow policy, checked conversions, UTF-8 encoding, and decimal formatting. Run the examples in `main.cinch`:
 
 ```sh
-cinch check main.cinch
-cinch run main.cinch
+cinch_check main.cinch
+cinch_run main.cinch
 ```
+
+These are the [shell functions from chapter 1](01-first-program.md#short-commands-for-the-rest-of-the-tutorial).
 
 **Prerequisites.** [Chapter 5](05-recursion-and-collections.md) for `Nat` and `Dec` obligations, and [chapter 6](06-options-results-and-validation.md) for `Option`, since narrowing or decoding conversions return `Option`.
 

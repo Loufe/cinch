@@ -3,9 +3,11 @@
 This chapter expands our one-line program to use multiple named values, arithmetic, comparisons, conditionals, and local `let` bindings. You also learn the indentation rule that decides where blocks begin and end. Run the commands in the same directory as `main.cinch`:
 
 ```sh
-cinch check main.cinch
-cinch run main.cinch
+cinch_check main.cinch
+cinch_run main.cinch
 ```
+
+These are the [shell functions from chapter 1](01-first-program.md#short-commands-for-the-rest-of-the-tutorial).
 
 Prerequisites: [chapter 1](01-first-program.md) and `cinch` on `PATH`.
 

@@ -3,9 +3,11 @@
 A `data` declaration introduces a new type: either a sum of distinct variants or a record with named fields. `case` inspects a value and forces you to handle every variant. This chapter builds a small pricing program with records, variants, nested patterns, functional updates, and exhaustive checks:
 
 ```sh
-cinch check main.cinch
-cinch run main.cinch
+cinch_check main.cinch
+cinch_run main.cinch
 ```
+
+These are the [shell functions from chapter 1](01-first-program.md#short-commands-for-the-rest-of-the-tutorial).
 
 Prerequisites: [chapter 1](01-first-program.md), [chapter 2](02-values-and-layout.md), and [chapter 3](03-functions.md).
 

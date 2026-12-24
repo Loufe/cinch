@@ -38,10 +38,10 @@ main = do
   if before <= after then 0 else 1
 ```
 
-Running `cinch run main.cinch` typechecks the module, emits LLVM IR, links against the Cinch runtime archive (which provides `cinch_clock_monotonic_ns`), and exits `0`. (`cinch check` verifies types without invoking the linker.) If a C symbol is missing, the system linker fails and names it:
+Running `cinch_run main.cinch` with [chapter 1’s shell functions](01-first-program.md#short-commands-for-the-rest-of-the-tutorial) typechecks the module, emits LLVM IR, links against the Cinch runtime archive (which provides `cinch_clock_monotonic_ns`), and exits `0`. (`cinch check` verifies types without invoking the linker.) If a C symbol is missing, the system linker fails and names it:
 
 ```text
-$ cinch run missing.cinch
+$ cinch_run missing.cinch
 Undefined symbols for architecture arm64:
   "_no_such_c_symbol", referenced from:
       _main/missing in program-b432c4.o

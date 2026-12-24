@@ -6,6 +6,8 @@ Prerequisites: [options and validation](06-options-results-and-validation.md) fo
 
 # Checking a value and proving a fact are different
 
+Imagine an audio player with five equalizer presets. A preset number read from a file is unknown until the program runs. Check it once at the file boundary, then pass the validated index to every function that needs a preset. The compiler checks that those calls have evidence of a valid index. It can catch a missing check even when all your sample files happen to be valid.
+
 You can ask two questions about any predicate: whether it holds mathematically, and whether the compiler has enough evidence to prove it here. The compiler acts only on the second.
 
 | Predicate | What the checker knows | What you may write |

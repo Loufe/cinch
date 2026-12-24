@@ -1,11 +1,6 @@
 # 8. Split a program into modules
 
-Modules group related declarations behind a public interface so you can change internal helpers without breaking callers. In Cinch, a file's path *is* its module name, so splitting code across files requires no boilerplate header. This chapter builds a three-file project, covers exports, imports, and nested modules, and shows how the compiler resolves libraries. Work in one directory with `main.cinch` as the entry file:
-
-```sh
-cinch check main.cinch
-cinch run main.cinch
-```
+Modules group related declarations behind a public interface so you can change internal helpers without breaking callers. In Cinch, a file's path *is* its module name, so splitting code across files requires no boilerplate header. This chapter builds a three-file project, covers exports, imports, and nested modules, and shows how the compiler resolves libraries. Work in one directory with `main.cinch` as the entry file. Save all three files before running the program.
 
 **Prerequisites.** [Chapter 3](03-functions.md) for signatures and application, and [chapter 5](05-recursion-and-collections.md) for `List` and `main: Int`.
 
@@ -58,7 +53,23 @@ main: Int
 main = if orders/order-total [(7, 2), (8, 3)] == 38 && m/zero == 0 then 0 else 1
 ```
 
-`cinch run main.cinch` loads `orders.cinch` and `money.cinch` automatically from their imports and exits 0. You never pass helper filenames on the command line.
+# Run a project with local modules
+
+Start in the terminal where you defined [chapter 1’s shell functions](01-first-program.md#short-commands-for-the-rest-of-the-tutorial). Stage 3 takes a single source input. The following shell function combines the files into a bundle. Each `-- source:` line preserves the module path for the compiler. List the entry first, then its local dependencies.
+
+```sh
+cinch_bundle() (
+  for path in "$@"; do
+    printf '%s\n' "-- source: $path"
+    cat "$path" || return 1
+    printf '\n'
+  done
+)
+cinch_bundle main.cinch orders.cinch money.cinch > program.cinch &&
+  cinch_run program.cinch
+```
+
+This program exits 0. Regenerate `program.cinch` after editing any of the three files.
 
 # Export lists
 
@@ -94,7 +105,7 @@ Alias one module (`import beta as b`) or rename the colliding item (`import beta
 
 # Where the compiler looks for a module
 
-`import data/bytes` resolves straight to `data/bytes.cinch` relative to your source root or installed packages:
+The Stage 3 commands above resolve imports from the supplied source sections and the checked library interfaces. A driver that collects package sources uses the module path to find files such as `data/bytes.cinch` in this order.
 
 1. A nested `module` declared inside the current file (checked before external files).
 2. A file at `<module-path>.cinch` relative to the package or entry directory.

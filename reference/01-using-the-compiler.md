@@ -33,7 +33,7 @@ echo "$?"
 
 # Commands
 
-Every compile command takes one entry `.cinch` file. Imports resolve against sibling files beside the entry first, then `vendor/`, and finally the toolchain's `cinch/stdlib` package (overridable via `CINCH_STDLIB`).
+The native Stage 3 commands below take one source input and resolve imports against its source sections and the supplied interfaces. For a project with sibling files, follow [the bundle example in chapter 8](../learn/08-modules.md#run-a-project-with-local-modules).
 
 Commands are grouped into everyday single-word verbs (`check`, `build`, `run`, `test`, `fmt`, `lint`, `fix`) and focused tool families (`emit`, `verify`, `pkg`, `doc`, `meta`, `hotpatch`, `daemon`). Run `cinch --help` for an overview, or `cinch help <command>` for details on any command or flag group (`-C`, `-V`, `-W`).
 
@@ -42,8 +42,11 @@ Commands are grouped into everyday single-word verbs (`check`, `build`, `run`, `
 With a matching Stage 3 compiler and package, run the diagnostic command in a fresh process.
 
 ```sh
-cinch --time-check-types --interfaces "$stage/base.cpk" main.cinch check
+"$stage/cinch" --time-check-types --interfaces "$stage/base.cpk" main.cinch check
+"$stage/cinch" --time-check-types --interfaces "$stage/interface-consumer/interfaces.cpk" main.cinch check
 ```
+
+The first command measures the base package. The second uses the compiler’s full interface package produced by `tooling/bootstrap.sh check`. Run each command several times in a fresh process with the same source. Compare the median for each field separately.
 
 This host-target check prints one JSON object. The five wall-clock intervals are in nanoseconds.
 The compiler reads the source before starting the timer. A missing source exits with status 2 before opening the package.
