@@ -7,6 +7,7 @@ import cinch/report (Diagnostic)
 import cinch/structural
 import cinch/structural-document
 import cinch/total (read-total-function, total-function-equal, total-parameters, total-result)
+import cinch/type/mismatch (enrich-type-mismatch, mismatch-message-with)
 import cinch/type/pretty (
   app-head-name, apply-app-spine, arrow-constructor, display-type-text, empty-store, enter-level,
   fresh-id, function-pi, kind-result-carrier, known-metas, lookup-active-repr, lower, mismatch,
@@ -221,7 +222,7 @@ kind-equal a b = case a of
 -- Parity keeps those temporary identities separate from real rigids.
 carrier-equal: UType -> UType -> Bool
 carrier-equal first second = carrier-type first && carrier-type second &&
-  (same-shape first second || (case store-errors (unify (Span 0 0 1 1) (opaque-carrier first) (opaque-carrier second) (empty-store "kind conversion")) of [] -> True; other -> False))
+  (same-shape first second || (case store-errors (unify-inner (Span 0 0 1 1) (opaque-carrier first) (opaque-carrier second) (empty-store "kind conversion")) of [] -> True; other -> False))
 normalize-kind: Store -> Kind -> Kind
 normalize-kind st kind = case kind of
   KValue carrier -> KValue (normalize st carrier)
@@ -983,19 +984,21 @@ unify-kind sp first second st =
     else if kind-equal a b then st
     else case a of
       KValue carrier -> case b of
-        KValue right -> unify sp carrier right st
+        KValue right -> unify-inner sp carrier right st
         other -> add-error sp "kind mismatch in type inference" st
       KFun domain range -> case b of
         KFun input output -> unify-kind sp range output (unify-kind sp domain input st)
         other -> add-error sp "kind mismatch in type inference" st
       other -> add-error sp "kind mismatch in type inference" st
-unify: Span -> UType -> UType -> Store -> Store
-unify sp first second st =
+unify-inner: Span -> UType -> UType -> Store -> Store
+unify-inner sp first second st =
   let checked = validate-type-indices sp second (validate-type-indices sp first st) in
   if store-error-count checked > store-error-count st then checked
-  -- Reflexive fast path (Kovacs, WITS 2024): avoid eagerly unfolding identical types.
   else if same-shape first second then checked
   else unify-normalized sp (normalize checked first) (normalize checked second) checked
+unify: Span -> UType -> UType -> Store -> Store
+unify sp first second st = let after = unify-inner sp first second st in
+  if store-error-count after <= store-error-count st then after else enrich-type-mismatch mismatch-message same-shape substitute (normalize after first) (normalize after second) st after
 unify-via-with: Span -> UType -> String -> UType -> Store -> Store
 unify-via-with sp inner inst other st = case normalized-free-metas st other of
   _ : _ -> unify-normalized sp inner other st
@@ -1041,18 +1044,14 @@ foreign-pointer ty = case ty of
   UApp (UApp (UCon name kind) (UCon _ KType)) pointee -> same-tag name "Owned" && kind-equal kind (KFun KType (KFun KType KType)) && valid-type pointee && kind-equal (type-kind pointee) KType
   other -> False
 mismatch-message: UType -> UType -> String
-mismatch-message a b = let prefix = if kind-equal (type-kind a) KRow && kind-equal (type-kind b) KRow then "effect row type mismatch: expected " else "type mismatch: expected " in
-  let pointer-cast = (foreign-pointer b && (integer-carrier a || wide-carrier a)) || (foreign-pointer a && (integer-carrier b || wide-carrier b))
-      types = concat-all [diagnostic-type-application b, ", found ", diagnostic-type-application a]
-  in concat-all [prefix, readable-identities types,
-    if pointer-cast then " (a boundary pointer role is never constructed from an integer)" else ""]
+mismatch-message a b = mismatch-message-with (\t -> kind-equal (type-kind t) KRow) foreign-pointer a b
 -- Flatten the left spine of an application. A nested argument keeps the
 -- parentheses supplied by type-text, so the application remains unambiguous.
 unify-pure-arrow-application: Span -> UType -> UType -> UType -> Store -> Store
 unify-pure-arrow-application sp application arrow effects st =
-  let pure = unify sp effects (URow UEnd) st in
+  let pure = unify-inner sp effects (URow UEnd) st in
   if store-error-count pure > store-error-count st then pure
-  else unify sp application arrow pure
+  else unify-inner sp application arrow pure
 -- An unannotated closed decision defaults to Int. The same two numerals
 -- can witness a Nat comparison when both lie in its domain. Keep the
 -- original kinds for variable operands, machine integers and typed Eq.
@@ -1061,18 +1060,18 @@ unify-comparison sp relation left right x y st = case typed-index-carrier left o
   Some a -> case typed-index-carrier x of
     Some b | not (same-tag relation "Eq") && not (same-shape a b) && mathematical-carrier a && mathematical-carrier b ->
       (case comparison-literals-at b left right of
-        Some (first, second) -> unify sp second y (unify sp first x st)
+        Some (first, second) -> unify-inner sp second y (unify-inner sp first x st)
         None -> case comparison-literals-at a x y of
-          Some (first, second) -> unify sp right second (unify sp left first st)
-          None -> if natural-carrier a then unify sp (promote-nat-comparison-term right) y (unify sp (promote-nat-comparison-term left) x st)
-            else if natural-carrier b then unify sp right (promote-nat-comparison-term y) (unify sp left (promote-nat-comparison-term x) st)
+          Some (first, second) -> unify-inner sp right second (unify-inner sp left first st)
+          None -> if natural-carrier a then unify-inner sp (promote-nat-comparison-term right) y (unify-inner sp (promote-nat-comparison-term left) x st)
+            else if natural-carrier b then unify-inner sp right (promote-nat-comparison-term y) (unify-inner sp left (promote-nat-comparison-term x) st)
             else mismatch sp left x st)
     other -> let epoch = st.solve-epoch in unify-after sp epoch right y (unify-normalized sp left x st)
   None -> let epoch = st.solve-epoch in unify-after sp epoch right y (unify-normalized sp left x st)
 unify-app-fallback: Span -> UType -> UType -> UType -> UType -> Store -> Store
 unify-app-fallback sp a f x b st = case b of
   UApp g y -> let epoch = st.solve-epoch in unify-after sp epoch x y (unify-normalized sp f g st)
-  UFun domain result -> unify sp x result (unify sp f (UApp arrow-constructor domain) st)
+  UFun domain result -> unify-inner sp x result (unify-inner sp f (UApp arrow-constructor domain) st)
   UFunEff domain effects result -> unify-pure-arrow-application sp a (UFun domain result) effects st
   other -> mismatch sp a b st
 unify-structure: Span -> UType -> UType -> Store -> Store
@@ -1125,7 +1124,7 @@ unify-structure sp a b st = case a of
   UIndexMath op left right -> case b of UIndexMath operation a1 a2 -> if same-tag op operation then let epoch = st.solve-epoch in unify-after sp epoch right a2 (unify-normalized sp left a1 st) else mismatch sp a b st; other -> mismatch sp a b st
   UPi id name domain row result -> unify-pi sp a (function-pi b) st
   UIndex carrier value -> case b of
-    UIndex other right -> let checked = unify sp carrier other st in
+    UIndex other right -> let checked = unify-inner sp carrier other st in
       if store-error-count checked > store-error-count st then checked
       else unify-index sp (normalize checked carrier) (resolve-index checked value) (resolve-index checked right) checked
     UIndexConstructor name arrow input -> add-error sp (string/concat (mismatch-message a b) " (index mismatch)") st
@@ -1147,7 +1146,7 @@ unify-structure sp a b st = case a of
     add-error sp (string/concat (mismatch-message a b) " (Later and Thunk are distinct types)") st
     else case refinement-view a of
       URefine id name carrier predicate -> case refinement-view b of
-        URefine key other input condition -> unify sp (URefine id name carrier predicate) (URefine key other input condition) st
+        URefine key other input condition -> unify-inner sp (URefine id name carrier predicate) (URefine key other input condition) st
         other -> unify-app-fallback sp a f x b st
       other -> unify-app-fallback sp a f x b st
   UFun x y -> case b of
@@ -1158,7 +1157,7 @@ unify-structure sp a b st = case a of
     -- see Kovacs, "Efficient Evaluation with Controlled Definition
     -- Unfolding" (WITS 2024).
     UFunEff u row v -> let epoch = st.solve-epoch in unify-after sp epoch y v (unify-after sp epoch (URow UEnd) row (unify-normalized sp x u st))
-    UApp f result -> unify sp y result (unify sp (UApp arrow-constructor x) f st)
+    UApp f result -> unify-inner sp y result (unify-inner sp (UApp arrow-constructor x) f st)
     other -> mismatch sp a b st
   UFunEff x row y -> case b of
     UPi id name domain effects result -> unify-pi sp (function-pi a) b st
@@ -1202,7 +1201,7 @@ extend-row sp labels tail required rest st =
   case match-effects sp False labels required UEnd UEnd st of
     Some matched ->
       let extra = residual-labels (normalize matched required) (normalize matched labels) in
-      unify sp tail (union-effects (URow extra) rest) matched
+      unify-inner sp tail (union-effects (URow extra) rest) matched
     None -> mismatch sp (normalize st (union-effects (URow labels) tail)) (normalize st (union-effects (URow required) rest)) st
 unify-open-rows: Span -> UType -> UType -> Store -> Store
 unify-open-rows sp a b st = case a of
@@ -1212,7 +1211,7 @@ unify-open-rows sp a b st = case a of
       other -> include-effects sp b a (include-effects sp a b st)
     URowJoin (URow right) other-tail ->
       (case match-effects sp True labels right labels right st of
-        Some matched -> unify sp tail other-tail matched
+        Some matched -> unify-inner sp tail other-tail matched
         None -> case tail of
           UMeta id KRow -> case other-tail of
             UMeta key KRow | id /= key ->
@@ -1220,8 +1219,8 @@ unify-open-rows sp a b st = case a of
                   y = residual-labels right labels
               in case fresh-meta KRow st of
                 (shared, next) ->
-                  unify sp other-tail (union-effects (URow x) shared)
-                    (unify sp tail (union-effects (URow y) shared) next)
+                  unify-inner sp other-tail (union-effects (URow x) shared)
+                    (unify-inner sp tail (union-effects (URow y) shared) next)
             other -> extend-row sp labels tail right other-tail st
           other -> case other-tail of
             UMeta id KRow -> extend-row sp right other-tail labels tail st
@@ -1342,7 +1341,7 @@ same-saturated-effect: UType -> UType -> Bool
 same-saturated-effect first second =
   valid-type first && valid-type second
   && kind-equal (type-kind first) KEffect && kind-equal (type-kind second) KEffect
-  && (same-shape first second || (case store-errors (unify (Span 0 0 1 1) (opaque-carrier first) (opaque-carrier second) (empty-store "effect conversion")) of [] -> True; other -> False))
+  && (same-shape first second || (case store-errors (unify-inner (Span 0 0 1 1) (opaque-carrier first) (opaque-carrier second) (empty-store "effect conversion")) of [] -> True; other -> False))
 has-effect: UType -> UType -> Bool
 has-effect label labels = case labels of UArg first rest -> same-saturated-effect label first || has-effect label rest; other -> False
 unique-effects: UType -> UType
@@ -1366,7 +1365,7 @@ match-effects sp reverse-pass remaining candidates original-left original-right 
 match-effect-candidates: Span -> Bool -> UType -> UType -> UType -> UType -> UType -> UType -> Store -> Option Store
 match-effect-candidates sp reverse-pass label rest remaining all original-left original-right st = case effect-label-spine st remaining of
   UArg candidate more ->
-    let trial = unify sp label (normalize st candidate) st in
+    let trial = unify-inner sp label (normalize st candidate) st in
     let result = if store-error-count trial == store-error-count st then
           match-effects sp reverse-pass rest all original-left original-right trial else None in
     case result of
@@ -1421,7 +1420,7 @@ include-effect-rows sp actual allowed st = case actual of
       Some solved -> solved
       None -> add-error sp (concat-all ["effect rows do not match: performed effects exceed the declared row (performed ", type-text actual, ", declared ", type-text allowed, ")"]) st)
     UMeta id KRow -> case fresh-meta KRow st of
-      (tail, next) -> unify sp allowed (union-effects actual tail) next
+      (tail, next) -> unify-inner sp allowed (union-effects actual tail) next
     other -> add-error sp "effect inclusion needs resolved rows" st
   URow labels -> case allowed of
     URow permitted -> (case match-effects sp False labels permitted UEnd UEnd st of
@@ -1432,15 +1431,15 @@ include-effect-rows sp actual allowed st = case actual of
       if store-error-count trial == store-error-count st then trial
       else include-effects sp actual second st
     UMeta id KRow -> case fresh-meta KRow st of
-      (tail, next) -> unify sp allowed (union-effects actual tail) next
+      (tail, next) -> unify-inner sp allowed (union-effects actual tail) next
     other -> add-error sp "effect inclusion needs resolved rows" st
   URowJoin first second -> include-effects sp second allowed (include-effects sp first allowed st)
   UMeta id KRow -> case allowed of
-    UMeta id2 KRow -> unify sp actual allowed st
-    other -> unify sp actual (URow UEnd) st
+    UMeta id2 KRow -> unify-inner sp actual allowed st
+    other -> unify-inner sp actual (URow UEnd) st
   other -> case allowed of
     UMeta id KRow -> case fresh-meta KRow st of
-      (tail, next) -> unify sp allowed (union-effects actual tail) next
+      (tail, next) -> unify-inner sp allowed (union-effects actual tail) next
     URowJoin first second ->
       let trial = include-effects sp actual first st in
       if store-error-count trial == store-error-count st then trial
@@ -1807,7 +1806,7 @@ validate-index-references sp expected term st = case term of
     None -> add-error sp "unknown index inference variable" st
     Some (Cell key level kind solution) -> case value-carrier kind of
       None -> add-error sp "a type inference variable cannot be used as a value index" st
-      Some carrier -> case expected of Some actual -> unify sp actual carrier st; None -> st
+      Some carrier -> case expected of Some actual -> unify-inner sp actual carrier st; None -> st
   IAdd a b -> validate-index-references sp expected b (validate-index-references sp expected a st)
   ISubtract a b -> validate-index-references sp expected b (validate-index-references sp expected a st)
   IMultiply a b -> validate-index-references sp expected b (validate-index-references sp expected a st)
@@ -1905,26 +1904,26 @@ unify-forall sp a b st = case a of
         add-error sp (concat-all ["polymorphic types differ in their quantifiers: expected ", display-type-text b, ", found ", display-type-text a]) st
       else let outer = st.level in
         case instantiate-params True left (enter-level st) of
-          (pairs, opened) -> restore-level outer (unify sp (substitute pairs x) (substitute (shared-rigids right pairs) y) opened)
+          (pairs, opened) -> restore-level outer (unify-inner sp (substitute pairs x) (substitute (shared-rigids right pairs) y) opened)
     other -> mismatch sp a b st
   other -> mismatch sp a b st
 unify-qual: Span -> UQuals -> UType -> UQuals -> UType -> Store -> Store
 unify-qual sp qs x rs y st =
   if uquals-length qs /= uquals-length rs then
     mismatch sp (UQual qs x) (UQual rs y) st
-  else unify sp x y (unify-uquals sp qs rs st)
+  else unify-inner sp x y (unify-uquals sp qs rs st)
 unify-uquals: Span -> UQuals -> UQuals -> Store -> Store
 unify-uquals sp qs rs st = case qs of
   UQEnd -> st
   UQCons n1 t1 r1 -> case rs of
-    UQCons n2 t2 r2 -> unify-uquals sp r1 r2 (unify sp t1 t2 st)
+    UQCons n2 t2 r2 -> unify-uquals sp r1 r2 (unify-inner sp t1 t2 st)
     UQEnd -> st
 unify-pi: Span -> UType -> UType -> Store -> Store
 unify-pi sp first second st = case first of
   UPi id name domain row result -> case second of
     UPi key other input effects output ->
       if not (valid-type first && valid-type second) then add-error sp "ill-formed dependent function type" st
-      else let checked = unify sp domain input st in
+      else let checked = unify-inner sp domain input st in
         if store-error-count checked > store-error-count st then checked
         else if not (valid-type (normalize checked first) && valid-type (normalize checked second)) then
           add-error sp "dependent domain inference captures a binder" checked
@@ -1940,7 +1939,7 @@ unify-pi sp first second st = case first of
               let left-result = substitute [(id, witness)] (normalize checked result) in
               let right-result = substitute [(key, witness)] (normalize checked output) in
               let valid = valid-type left-row && valid-type right-row && valid-type left-result && valid-type right-result in
-              let resolved = if valid then unify sp left-result right-result (unify sp left-row right-row prepared)
+              let resolved = if valid then unify-inner sp left-result right-result (unify-inner sp left-row right-row prepared)
                     else add-error sp "invalid dependent binder substitution" prepared in
               restore-level outer-level resolved
     other -> mismatch sp first second st
