@@ -395,6 +395,10 @@ fn temporary_projection_preserves_linear_field_obligations() {
         "temporary_projection_nested",
         "temporary_projection_call",
         "temporary_projection_deferred",
+        "temporary_projection_closure",
+        "temporary_projection_closure_direct",
+        "temporary_projection_closure_generic",
+        "temporary_projection_closure_call",
     ] {
         let source = common::cinch_corpus::source("ownership", case);
         expect_err(case, source, &["multiplicity %1", "never used"]);
@@ -403,6 +407,7 @@ fn temporary_projection_preserves_linear_field_obligations() {
         "temporary_projection_split",
         "temporary_projection_mixed",
         "temporary_projection_borrow",
+        "temporary_projection_closure_keep",
     ] {
         let source = common::cinch_corpus::source("ownership", case);
         check_sources(source, "Main.cinch").unwrap_or_else(|e| panic!("{case}: {e}"));
