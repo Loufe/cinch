@@ -1,0 +1,55 @@
+-- | Fast versions of `list/nub`: they keep the first occurrence of each
+-- element, in the original order. `hash-nub` is usually the fastest for
+-- long lists, `ord-nub` works for more types.
+
+import data/hash (Hash)
+import data/list (Cons, List, Nil, foldl, reverse)
+import data/mutable (run-mut)
+import data/mutable/hash-set (HashSet)
+import data/mutable/hash-set as hash-set
+import data/set (Set)
+import data/set as set
+import function/combinators (identity)
+import prim/machine (wrapping-add-u64)
+import relation/eq (Eq)
+import relation/ord (Ord)
+
+export hash-nub, hash-nub-on, ord-nub, ord-nub-on
+
+-- | `nub` in O(n log n) time.
+ord-nub: forall a. (ord: Ord a) => List a -> List a
+ord-nub xs = ord-nub-on identity xs
+
+-- | Like `ord-nub`, but elements count as equal when `key` gives the same
+-- result for them.
+ord-nub-on: forall a k. (ord: Ord k) => (a -> k) -> List a -> List a
+ord-nub-on key xs = ord-nub-from key set/empty xs
+
+-- `ord-nub-on key xs` without the elements whose key is in `seen`.
+ord-nub-from: forall a k. (ord: Ord k) => (a -> k) -> Set k -> List a -> List a
+ord-nub-from key seen xs = case xs of
+  Nil -> Nil
+  Cons x rest ->
+    let k = key x in
+    if set/member k seen then ord-nub-from key seen rest
+    else Cons x (ord-nub-from key (set/insert k seen) rest)
+
+-- | `nub` in O(n) time.
+hash-nub: forall a. (h: Hash a, eq: Eq a) => List a -> List a
+hash-nub xs = hash-nub-on identity xs
+
+-- | Like `hash-nub`, but elements count as equal when `key` gives the same
+-- result for them.
+hash-nub-on: forall a k. (h: Hash k, eq: Eq k) => (a -> k) -> List a -> List a
+hash-nub-on key xs = run-mut $ do
+  -- Room for every element, so that the set never has to grow.
+  seen <- hash-set/with-capacity (foldl (\n _ -> wrapping-add-u64 n 1) 0 xs)
+  hash-nub-into key seen xs Nil
+
+-- `acc` holds the elements kept so far, last one first.
+hash-nub-into: forall r a k. (h: Hash k, eq: Eq k) => (a -> k) -> HashSet r k -> List a -> List a -> [Mut r] List a
+hash-nub-into key seen xs acc = case xs of
+  Nil -> reverse acc
+  Cons x rest -> do
+    is-new <- hash-set/insert seen (key x)
+    hash-nub-into key seen rest (if is-new then Cons x acc else acc)
