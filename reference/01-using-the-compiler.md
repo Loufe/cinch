@@ -12,7 +12,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
 
 The installer verifies the SHA-256 checksum and places `cinch` in `~/.local/bin/cinch`. Standalone nightly binaries and checksums are also published on the [downloads page](/downloads/).
 
-The nightly supports `cinch --check SOURCE PREFIX` and `cinch --emit-ir-only SOURCE OUT.ll` without native dependencies. For native builds use a source checkout with the [bootstrap prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md) and Python 3. Read the runtime path from the same build's configuration.
+The nightly supports `cinch --check SOURCE PREFIX` and `cinch --emit-ir-only SOURCE OUT.ll` without native dependencies. For native builds use a source checkout with the [build prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md#build-prerequisites) and Python 3. Read the runtime path from the same build's configuration.
 
 ```sh
 tooling/bootstrap.sh check

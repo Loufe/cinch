@@ -39,7 +39,7 @@ A successful check exits 0. The last command writes LLVM IR. Linking it with Cla
 
 # Build and run with a local toolchain
 
-Start in a [Cinch source checkout](https://github.com/iand675/cinch) with the [bootstrap prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md) and Python 3 installed. The bootstrap check builds the compiler and matching native dependencies. The Python command locates the runtime beside the library object.
+Start in a [Cinch source checkout](https://github.com/iand675/cinch) with the [build prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md#build-prerequisites) and Python 3 installed. The bootstrap check builds the compiler and matching native dependencies. The Python command locates the runtime beside the library object.
 
 ```sh
 tooling/bootstrap.sh check

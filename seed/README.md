@@ -9,11 +9,11 @@ Both `seed/` and `compiler/` speak **interface schema 10** and **runtime ABI 10*
 
 ## Toolchain
 
-The [devenv](https://devenv.sh) shell supplies Rust, LLVM, `clang`, Tree-sitter, and Node 24. Cargo builds the Tree-sitter parser automatically; outside the shell, ensure `tree-sitter` and Node are on `PATH` (or set `TREE_SITTER`). Set `CINCH_CLANG` to override the `clang` binary used for compilation and linking, and `CINCH_BASE` (or `CINCH_STDLIB`) if running a moved `cinch` binary outside a repo/sysroot tree.
+The [devenv](https://devenv.sh) shell supplies the toolchain; without it, install the [build prerequisites](../compiler/README.md#build-prerequisites). Set `CINCH_CLANG` to override the `clang` binary used for compilation and linking, and `CINCH_BASE` (or `CINCH_STDLIB`) if running a moved `cinch` binary outside a repo/sysroot tree.
 
 ```sh
-devenv shell        # rustc, cargo, clang, llvm, tree-sitter, node
-cinch-test          # cargo test
+devenv shell
+cargo test --manifest-path seed/Cargo.toml --lib
 ```
 
 ## CLI overview

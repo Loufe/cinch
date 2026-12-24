@@ -60,6 +60,18 @@ literal to `Int`: `1 + finite/count values` retains the checked `Nat` carrier.
 Subtraction and division still require ordering and nonzero evidence in the
 final unified context; this does not add implicit floating-point conversions.
 
+## Build prerequisites
+
+`devenv shell` supplies everything the bootstrap needs. Without it, install:
+
+- **Rust 1.88 or newer** with Cargo, and a C compiler available as `cc`.
+- **Clang 19 or newer**, as `clang` on `PATH`. Older versions reject the generated LLVM IR with `error: expected type`.
+- **`llvm-profdata`** from the same LLVM version, for profile-guided optimization. Builds with `--no-pgo` don't need it.
+
+The bootstrap builds Stage 0 from a pinned earlier revision, so it needs the full Git history. In a shallow clone it stops with `git ls-tree failed`; run `git fetch --unshallow` first.
+
+A first build takes one to three hours, depending on single-core speed, and needs about 6 GiB of memory and 8 GB of disk.
+
 ## The four-stage bootstrap ladder
 
 Self-hosting builds progress through four isolated stages under `build/bootstrap/stageN/`:

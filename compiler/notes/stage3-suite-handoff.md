@@ -98,8 +98,8 @@ python3 tooling/run_stage_targets.py --stage 3 --all-integration --jobs 4 \
     --out build/evidence
 ```
 
-"A fresh machine" below has the toolchain. `tooling/README.md`,
-"Development builds", has the rest of the options.
+[Build prerequisites](../README.md#build-prerequisites) lists the toolchain.
+`tooling/README.md`, "Development builds", has the rest of the options.
 
 ### What will cost time if forgotten
 
@@ -285,49 +285,6 @@ interface), and each matches the tip test for test.
 `design/compilation-speed.md` sections 2.22 to 2.25 have the measurements,
 what the profile says is left, the naming change an incremental backend
 needs, and a probe of a per-module build of the compiler.
-
-### A fresh machine
-
-The seed and library-producer pins are not in a shallow clone, the emitted
-IR needs clang 19 or newer, and the grammar binding runs the `tree-sitter`
-CLI at build time. On a machine with Nix:
-
-```sh
-git fetch origin "$(jq -r .revision compiler/pins/stage0.lock.json)" \
-                 "$(jq -r .revision compiler/pins/library-provider.lock.json)"
-nix build nixpkgs#llvmPackages_20.clang --out-link build/clang
-nix build nixpkgs#llvmPackages_20.llvm  --out-link build/llvm   # llvm-profdata
-npm install --prefix build/ts tree-sitter-cli@0.25
-export CINCH_CLANG=$PWD/build/clang/bin/clang
-export PATH=$PWD/build/llvm/bin:$PWD/build/ts/node_modules/.bin:$PATH
-export CINCH_CARGO_JOBS=4 CINCH_BUILD_SLOTS=3    # a machine nobody else is using
-```
-
-With a binary cache configured (`tooling/nix/README.md`), `nix build
-.#cinch-pins` and `tooling/bootstrap.py hydrate --from` replace the two
-release cargo builds and the library object, and `nix build .#cinch-ladder`
-is the checked chain for a commit. No cache exists yet: the workflow that
-fills one needs the `CACHIX_CACHE` variable and the `CACHIX_AUTH_TOKEN`
-secret.
-
-Never edit `tooling/` under a running chain: the driver imports its helper
-modules lazily, so a chain started from one revision can load the next
-one's code. Run a chain or a suite from a worktree at a commit, with
-`CINCH_BOOTSTRAP_BUILD` naming the build tree.
-
-To iterate on the compiler's sources (`tooling/README.md`, Development
-builds):
-
-```sh
-# The compiler as a graph of modules: 3 to 30 s after a body edit, by the
-# size of the module edited. The builder is any stage or the last result.
-tooling/module-build.sh --builder build/bootstrap/stage3/cinch --out build/modules -j 4
-python3 tooling/run_stage_targets.py --compiler build/modules/cinch --allow-dirty \
-    --out build/dev-evidence --cargo-target build/test-cargo lattice
-
-# A whole stage through the seed: about 20 s to a type error.
-python3 tooling/bootstrap.py build --stage 1 --dev -j 4
-```
 
 ## Starting point
 
