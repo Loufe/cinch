@@ -39,11 +39,11 @@ Usage:
   tooling/integration-train.sh assemble --train-branch BRANCH --manifest FILE
       [--lanes CSV] [--base origin/main] [--github-output FILE]
       [--no-push] [--no-comment]
-  tooling/integration-train.sh land --manifest FILE --outcome success|failure
+  tooling/integration-train.sh land --manifest FILE --outcome success|failure|cancelled
       [--mode land|dry-run] [--run-url URL] [--no-push] [--no-comment]
   tooling/integration-train.sh status
   tooling/integration-train.sh board <PR_NUMBER>
-  tooling/integration-train.sh dispatch [--lanes CSV] [--mode land|dry-run] [--platforms all|linux]
+  tooling/integration-train.sh dispatch [--lanes CSV] [--mode land|dry-run] [--platforms auto|all|linux]
 EOF
 }
 
@@ -88,6 +88,21 @@ touches_main_only_files() {
       return 0
     fi
   done
+  return 1
+}
+
+wave_needs_darwin() {
+  local base_sha="$1" head_sha="$2"
+  local changed path
+  changed="$(git diff --name-only "$base_sha...$head_sha")"
+  while IFS= read -r path; do
+    [[ -z "$path" ]] && continue
+    case "$path" in
+      seed/runtime/*|packages/stdlib/prim/sys/*|packages/stdlib/foreign/*|tools/*|tooling/nix/*|flake.nix|flake.lock|ci/*|.github/workflows/*|*darwin*|*macos*)
+        return 0
+        ;;
+    esac
+  done <<<"$changed"
   return 1
 }
 
@@ -247,12 +262,15 @@ cmd_assemble() {
     fi
   done < "$candidates_file"
 
-  local boarded_count train_sha has_work="false"
+  local boarded_count train_sha has_work="false" needs_darwin="false"
   boarded_count="$(jq 'length' <<<"$boarded_json")"
   train_sha="$(git rev-parse HEAD)"
 
   if (( boarded_count > 0 )); then
     has_work="true"
+    if wave_needs_darwin "$base_sha" "$train_sha"; then
+      needs_darwin="true"
+    fi
     if (( no_push == 0 )); then
       git push --force-with-lease origin "HEAD:refs/heads/${train_branch}"
     fi
@@ -264,6 +282,7 @@ cmd_assemble() {
     --arg train_branch "$train_branch" \
     --arg train_sha "$train_sha" \
     --argjson has_work "$has_work" \
+    --argjson needs_darwin "$needs_darwin" \
     --argjson boarded "$boarded_json" \
     --argjson skipped "$skipped_json" \
     '{
@@ -272,15 +291,17 @@ cmd_assemble() {
       train_branch: $train_branch,
       train_sha: $train_sha,
       has_work: $has_work,
+      needs_darwin: $needs_darwin,
       boarded: $boarded,
       skipped: $skipped
     }' > "$manifest"
 
-  echo "train: assembled ${boarded_count} candidate(s) onto ${train_branch} (${train_sha:0:10})"
+  echo "train: assembled ${boarded_count} candidate(s) onto ${train_branch} (${train_sha:0:10}, needs_darwin=${needs_darwin})"
 
   if [[ -n "$gh_out" ]]; then
     {
       echo "has_work=${has_work}"
+      echo "needs_darwin=${needs_darwin}"
       echo "base_sha=${base_sha}"
       echo "train_branch=${train_branch}"
       echo "train_sha=${train_sha}"
@@ -307,7 +328,7 @@ cmd_land() {
   done
 
   if [[ -z "$manifest" || ! -f "$manifest" || -z "$outcome" ]]; then
-    echo "land requires --manifest <file> and --outcome <success|failure>" >&2
+    echo "land requires --manifest <file> and --outcome <success|failure|cancelled>" >&2
     exit 2
   fi
 
@@ -353,6 +374,12 @@ ${boarded_summary}" "$no_comment"
     for pr in $pr_list; do
       pr_comment "$pr" "Integration train **dry-run passed** for wave \`${train_sha:0:10}\` (${run_url}). \`main\` was not modified." "$no_comment"
     done
+  elif [[ "$outcome" == "cancelled" ]]; then
+    echo "train: verification cancelled (hosted runner capacity drop or run cancellation); preserving train:ready and leaving main at ${base_sha:0:10}"
+    for pr in $pr_list; do
+      pr_comment "$pr" "Integration train run was **cancelled** before all platforms finished (${run_url}) — typically due to GitHub hosted macOS runner capacity. Keeping \`train:ready\` intact for automatic retry on the next departure." "$no_comment"
+    done
+    return 1
   else
     echo "train: verification failed (${outcome}); leaving main at ${base_sha:0:10}"
     local count
@@ -402,7 +429,7 @@ cmd_board() {
 }
 
 cmd_dispatch() {
-  local lanes="" mode="land" platforms="all"
+  local lanes="" mode="land" platforms="auto"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --lanes)     lanes="$2"; shift 2 ;;
