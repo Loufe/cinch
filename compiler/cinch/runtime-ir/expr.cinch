@@ -155,8 +155,8 @@ import text/scan (string-split-on, string-starts-with)
 import text/show (int-to-string, nat-to-string)
 
 export app-stub, apply-shape, apply-terms, apply-terms-class, dictionary-worker, evidences,
-  expr-hooks, expression, expressions, external-dict-worker, external-word-worker, external-worker,
-  recursive-locals, checked-binary
+  expr-hooks, expression, expressions, external-dict-worker, external-packed-worker,
+  external-word-worker, external-worker, recursive-locals, checked-binary
 
 -- Building the callbacks is finite; invoking them re-enters the emitter
 -- through an indirect call, outside the structural termination analysis.
@@ -776,6 +776,9 @@ external-worker unit w =
 external-word-worker: String -> Nat -> Writer -> Writer
 external-word-worker entry width w =
   global-parts w ["declare i64 ", llvm-object-symbol entry, "(", join (repeat-word-types width), ")"]
+external-packed-worker: String -> String -> list/List String -> Writer -> Writer
+external-packed-worker entry ret-llvm param-llvms w =
+  global-parts w ["declare ", ret-llvm, " ", llvm-object-symbol entry, "(", join param-llvms, ")"]
 external-dict-worker: RuntimeUnit -> Writer -> Writer
 external-dict-worker unit w = global (global-parts w ["declare ", (case unit.result of Some code -> class-llvm code; None -> "i64"), " ", llvm-object-symbol (unit.symbol), "(", join (external-param-types (unit.params)), ") nounwind willreturn memory(none)"])
   (cat ["declare i64 ", llvm-object-symbol (unit.closure), "() nounwind willreturn memory(none)"])
@@ -1097,10 +1100,10 @@ external-call-unit definitions locals w sp unit sc givens args =
                 let eff-unit = if ext-isa == 0 then unit else (case local-isa-scope locals of
                   Some (cm, True) | isa-mask-covers cm ext-isa ->
                     let sym = cat [unit.symbol, "$isa_", nat-to-hex ext-isa] in
-                    RuntimeUnit sym (cat [sym, ".object-closure"]) (unit.params) (unit.result) None (unit.non-escape) None
+                    RuntimeUnit { ..unit, symbol = sym, closure = cat [sym, ".object-closure"], lent = None, result-niche = None, result-cpr = None, result-csr = None }
                   Some (cm, False) ->
                     let sym = cat [unit.symbol, "$base"] in
-                    RuntimeUnit sym (cat [sym, ".object-closure"]) (unit.params) (unit.result) None (unit.non-escape) None
+                    RuntimeUnit { ..unit, symbol = sym, closure = cat [sym, ".object-closure"], lent = None, result-niche = None, result-cpr = None, result-csr = None }
                   other -> unit) in
                 let is-isa-probe = ext-isa /= 0 && (unit.symbol == "prim/wide.cpu-has-aes" || unit.symbol == "prim/wide.cpu-has-clmul" || unit.symbol == "prim/wide.cpu-has-sha2" || unit.symbol == "prim/wide.cpu-has-sha3" || unit.symbol == "prim/wide.cpu-has-sha512" || unit.symbol == "prim/wide.cpu-has-sve" || unit.symbol == "prim/wide.cpu-has-sve2" || unit.symbol == "prim/wide.cpu-has-sme" || unit.symbol == "prim/wide.cpu-has-sme2" || unit.symbol == "prim/wide.cpu-has-sme-fa64" || unit.symbol == "prim/wide.cpu-has-avx2" || unit.symbol == "prim/wide.cpu-has-avx512" || unit.symbol == "prim/wide.cpu-has-vaes" || unit.symbol == "prim/wide.cpu-has-vpclmul" || unit.symbol == "prim/wide.cpu-has-shani") in
                 let probe-const = if not is-isa-probe then None else (case local-isa-scope locals of

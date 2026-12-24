@@ -55,8 +55,8 @@ import cinch/runtime-ir/plan (
   runtime-parameters, runtime-source-call, runtime-source-set-trace, runtime-source-slots,
   runtime-source-word-call, scheme-supported, source-scheme-classes, strict-value-field, symbol,
   take-parameter-root, type-value-size-align, val-class-align, val-class-size, value-dependencies,
-  value-llvm, value-llvms, wide-type, with-representations, word-class, worker-definition,
-  worker-open, writer-program
+  value-llvm, value-llvms, wide-type, with-representations, word-class, word-type,
+  worker-definition, worker-open, writer-program
 )
 import cinch/source-emission
 import cinch/target (isa-llvm-features)
@@ -86,8 +86,9 @@ export TrmcStep (..), all-clause-patterns-irrefutable, all-i64-types, allocate-k
   atomic-runtime-extern, borrowed-parameter-roots, builtin-inline-attr, builtin-result-attr,
   bytes-access-worker, bytes-access-worker-ex, call-fastcc, capture-pairs, capture-roots,
   capture-types, capture-values, captured-bindings, class-llvm, class-method-slots, clear-knots,
-  copy-closure-bytes, copy-givens, count-call, cpr-agg-type, cpr-emit-insert, cpr-plan,
-  def-isa-mask, default-own, definition-has-non-word, analyze-worker, non-word-signature,
+  copy-closure-bytes, copy-givens, count-call, cpr-agg-type, cpr-borrow-mask, cpr-emit-insert,
+  cpr-plan, csr-borrow-mask, def-isa-mask, default-own, definition-has-non-word, analyze-worker,
+  non-word-signature,
   quant-has-type-or-effect-kind, definition-result-llvm, definition-self-values,
   definition-sret-result, definition-wide-result, description-word, dictionary-map, ev-apply-words,
   ev-bound-pairs, ev-opening-rigid-pairs, ev-root-pairs, ev-subst-clauses, ev-unpack-args,
@@ -1309,19 +1310,29 @@ cpr-words codes = case codes of
   c : rest -> (if c == 3 then 2 else 1) + cpr-words rest
 cpr-agg-type: list/List String -> String
 cpr-agg-type llvms = cat ["{ ", join llvms, " }"]
-cpr-term-ctor: CoreTerm -> Option (String, list/List CoreTerm)
-cpr-term-ctor term = case term of
-  CIf sp ty test yes no -> cpr-merge-ctor (cpr-term-ctor yes) (cpr-term-ctor no)
-  CCase sp ty value alts -> cpr-alts-ctor alts
-  CGuard sp ty cond body -> cpr-term-ctor body
-  CLet sp ty id name sc rhs body -> cpr-term-ctor body
-  CRequire sp ty body -> cpr-term-ctor body
-  CProved sp ty ev body -> cpr-term-ctor body
-  CRefine sp ty ev body -> cpr-term-ctor body
-  CRefineProof sp ty witness body -> cpr-term-ctor body
-  CDischarge sp ty ev _ body -> cpr-term-ctor body
-  CForget sp ty body -> cpr-term-ctor body
-  CCast sp ty body -> cpr-term-ctor body
+cpr-term-ctor: Writer -> CoreTerm -> Option (String, list/List CoreTerm)
+cpr-term-ctor scoped term = case term of
+  CIf sp ty test yes no -> cpr-merge-ctor (cpr-term-ctor scoped yes) (cpr-term-ctor scoped no)
+  CCase sp ty value alts ->
+    if word-type (scoped.context) (core-type value) then cpr-alts-ctor scoped alts else None
+  CGuard sp ty cond body -> cpr-term-ctor scoped body
+  CLet sp ty id name sc rhs body ->
+    if list-null (scheme-params sc) && scheme-supported (scoped.context) sc && word-type (scoped.context) (scheme-body sc) then
+      cpr-term-ctor scoped body
+    else None
+  CRequire sp ty body -> cpr-term-ctor scoped body
+  CProved sp ty ev body -> cpr-term-ctor scoped body
+  CRefine sp ty ev body -> cpr-term-ctor scoped body
+  CRefineProof sp ty witness body -> cpr-term-ctor scoped body
+  CDischarge sp ty ev _ body -> cpr-term-ctor scoped body
+  CForget sp ty body -> cpr-term-ctor scoped body
+  CCast sp ty body -> cpr-term-ctor scoped body
+  CTuple sp ty fields ->
+    if (case (writer-program scoped).source-emission of None -> True; Some _ -> False) then
+      (case term-fields fields of
+        Some args | length-nat args >= 2 && length-nat args <= 3 -> Some ("#tuple", args)
+        other -> None)
+    else None
   other -> case erased-constructor-call term [] of
     Some (name, actuals, args) -> Some (name, args)
     None -> None
@@ -1331,15 +1342,15 @@ cpr-merge-ctor a b = case a of
     Some (nb, ab) -> if na == nb && length-nat aa == length-nat ab then Some (na, aa) else None
     None -> None
   None -> None
-cpr-alts-ctor: CoreTerm -> Option (String, list/List CoreTerm)
-cpr-alts-ctor alts = case alts of
-  CAlternative sp pat body (CAlternativesEnd end) -> cpr-term-ctor body
-  CAlternative sp pat body rest -> cpr-merge-ctor (cpr-term-ctor body) (cpr-alts-ctor rest)
+cpr-alts-ctor: Writer -> CoreTerm -> Option (String, list/List CoreTerm)
+cpr-alts-ctor scoped alts = case alts of
+  CAlternative sp pat body (CAlternativesEnd end) -> cpr-term-ctor scoped body
+  CAlternative sp pat body rest -> cpr-merge-ctor (cpr-term-ctor scoped body) (cpr-alts-ctor scoped rest)
   other -> None
-cpr-clauses-ctor: list/List CoreClause -> Option (String, list/List CoreTerm)
-cpr-clauses-ctor clauses = case clauses of
-  [CoreClause sp pats body] -> cpr-term-ctor body
-  (CoreClause sp pats body) : rest -> cpr-merge-ctor (cpr-term-ctor body) (cpr-clauses-ctor rest)
+cpr-clauses-ctor: Writer -> list/List CoreClause -> Option (String, list/List CoreTerm)
+cpr-clauses-ctor scoped clauses = case clauses of
+  [CoreClause sp pats body] -> cpr-term-ctor scoped body
+  (CoreClause sp pats body) : rest -> cpr-merge-ctor (cpr-term-ctor scoped body) (cpr-clauses-ctor scoped rest)
   [] -> None
 -- A state transition often projects a scalar and returns the rebuilt state.
 -- Keep the two words in registers. Restrict this plan to a single match
@@ -1372,31 +1383,65 @@ cpr-plan w d classes = case definition-context d classes w of
   None -> None
   Some ctx ->
     let scoped = (case ctx of RuntimeContext datas bounds rigids queue inlining -> with-representations bounds rigids w) in
-    if not (scheme-supported (scoped.context) (d.scheme)) then None
+    if not (scheme-supported (scoped.context) (d.scheme)) || definition-uses-ev d then None
     else if list-non-empty (runtime-givens scoped d) || list-non-empty (definition-value-dependencies scoped d) || list-non-empty (d.openings) then None
     else case d.clauses of
       (CoreClause at patterns body) : rest ->
         if length-nat (proof-stage-arities patterns 0) /= 1 || list-null (runtime-parameters patterns) then None
-        else (case cpr-clauses-ctor (d.clauses) of
+        else (case cpr-clauses-ctor scoped (d.clauses) of
           None -> pair-cpr-plan scoped d
-          Some (ctor, sample-args) -> case constructor ctor (writer-program scoped) of
-            Some (owner, tag, c) -> case data-declaration owner (writer-program scoped) of
-              Some dd ->
-                let uniform = (case core-data-layout dd of UniformData -> True; other -> False) in
-                let n = length-nat sample-args in
-                if uniform && list-is-singleton (core-data-constructors dd) && n == length-nat (core-constructor-fields c) && n >= 1 && n <= 3 then
-                  (case class-vector (scoped.context) (term-types sample-args) of
-                    Some fclasses ->
-                      if val-code classes || val-code fclasses then None else
-                      let maxw = if wide-code fclasses then (4: Nat) else 3 in
-                      if cpr-words fclasses <= maxw then
-                        Some (ctor, fclasses, value-llvms (scoped.context) (term-types sample-args))
-                      else None
-                    None -> None)
-                else None
-              None -> None
-            None -> None)
+          Some (ctor, sample-args) ->
+            if ctor == "#tuple" then
+              (case class-vector (scoped.context) (term-types sample-args) of
+                Some fclasses ->
+                  if val-code classes || val-code fclasses || wide-code fclasses || cpr-words fclasses > 3 then None
+                  else Some ("#tuple", fclasses, value-llvms (scoped.context) (term-types sample-args))
+                None -> None)
+            else case constructor ctor (writer-program scoped) of
+              Some (owner, tag, c) -> case data-declaration owner (writer-program scoped) of
+                Some dd ->
+                  let uniform = (case core-data-layout dd of UniformData -> True; other -> False) in
+                  let n = length-nat sample-args in
+                  if uniform && list-is-singleton (core-data-constructors dd) && n == length-nat (core-constructor-fields c) && n >= 1 && n <= 3 then
+                    (case class-vector (scoped.context) (term-types sample-args) of
+                      Some fclasses ->
+                        if val-code classes || val-code fclasses then None else
+                        let maxw = if wide-code fclasses then (4: Nat) else 3 in
+                        if cpr-words fclasses <= maxw then
+                          Some (ctor, fclasses, value-llvms (scoped.context) (term-types sample-args))
+                        else None
+                      None -> None)
+                  else None
+                None -> None
+              None -> None)
       [] -> None
+
+any-true-bool: list/List Bool -> Bool
+any-true-bool xs = case xs of
+  [] -> False
+  True : _ -> True
+  False : rest -> any-true-bool rest
+
+cpr-borrow-mask: Writer -> CoreDefinition -> list/List Nat -> list/List Bool
+cpr-borrow-mask w d classes =
+  if list-non-empty classes || definition-uses-ev d
+    || list-non-empty (runtime-givens w d) || list-non-empty (definition-value-dependencies w d)
+    || list-non-empty (opening-value-types (d.openings)) then []
+  else case d.clauses of
+    (CoreClause _ pats _) : _ | list-is-singleton (proof-stage-arities pats 0) ->
+      let params = runtime-parameters pats in
+      (case class-vector (w.context) (pattern-types params) of
+        Some pclasses | not (wide-code pclasses || val-code pclasses) && all-i64-llvms (value-llvms (w.context) (pattern-types params)) ->
+          (case hash-map/lookup (d.name) (program-borrow-modes (writer-program w)) of
+            Some mask | length-nat mask == length-nat params && any-true-bool mask -> mask
+            other -> [])
+        other -> [])
+    other -> []
+
+csr-borrow-mask: Writer -> CoreDefinition -> list/List Nat -> list/List Bool
+csr-borrow-mask w d classes =
+  if self-tail-present (d.name) classes (length-nat (definition-parameters d)) (d.clauses) then []
+  else cpr-borrow-mask w d classes
 cpr-emit-insert: Writer -> String -> String -> list/List (String, String) -> Nat -> (Writer, String)
 cpr-emit-insert w agg-ty acc typed index = case typed of
   [] -> (w, acc)

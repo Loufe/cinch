@@ -54,8 +54,8 @@ export ImportedBorrows (..), empty-imported-borrows, lookup-imported-call-mask
 export compute-frame-borrows, compute-consumed-params, same-bool-maps, frame-let-mode
 export compute-arena-phases, same-arena-phases
 export program-uses-concurrency, is-immortal-enum-data, is-non-arena-leaf-type
-export field-needs-storage, compute-returns-unique, term-is-unique-alloc,
-  type-is-non-nullary-unique-in
+export field-needs-storage, compute-returns-unique, compute-returns-unique-seeded,
+  term-is-unique-alloc, type-is-non-nullary-unique-in
 export CoreArena, core-arena-flatten, core-arena-referenced-locals, core-arena-local-use-counts
 
 -- Cross-object `lent` borrow summaries indexed by `cinch/object`:
@@ -1639,9 +1639,18 @@ alts-are-unique-alloc ret-uniq uniq-locals alts = case alts of
     && alts-are-unique-alloc ret-uniq uniq-locals rest
   other -> False
 
+is-arrow-return-type: UType -> Bool
+is-arrow-return-type ty = case base-type ty of
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  UPi _ _ _ _ _ -> True
+  UUsageArrow _ _ -> True
+  other -> False
+
 app-is-unique-alloc: HashMap String Bool -> List Nat -> CoreTerm -> Bool
 app-is-unique-alloc ret-uniq uniq-locals term =
-  case call-head term of
+  if is-arrow-return-type (core-type term) then False
+  else case call-head term of
     CUse sp ty (GlobalSymbol name) role actuals ->
       if role == "constructor" then constructor-needs-storage ret-uniq uniq-locals term
       else (case hash-map/lookup name ret-uniq of
@@ -1672,16 +1681,21 @@ step-returns-unique active prev next-active out changed = case active of
       step-returns-unique rest prev next-active out True
 
 #[decreases(fuel)]
-fixpoint-returns-unique: Nat -> List CoreDefinition -> HashMap String Bool -> HashMap String Bool
-fixpoint-returns-unique fuel active prev =
+fixpoint-returns-unique-seeded: Nat -> HashMap String Bool -> List CoreDefinition -> HashMap String Bool -> HashMap String Bool
+fixpoint-returns-unique-seeded fuel seeded active prev =
   if fuel == 0 then prev
-  else case step-returns-unique active prev [] empty False of
-    (next-active, next, True) -> fixpoint-returns-unique (fuel - 1) next-active next
+  else case step-returns-unique active prev [] seeded False of
+    (next-active, next, True) -> fixpoint-returns-unique-seeded (fuel - 1) seeded next-active next
     (_, next, False) -> next
 
 -- | Compute the greatest fixed point of definitions whose every exit path
--- returns a freshly-allocated uniquely-owned non-nullary constructor/tuple.
+-- returns a freshly-allocated uniquely-owned non-nullary constructor/tuple,
+-- seeded with imported `.cpk` `returns_unique` facts when cross-module
+-- lowering is enabled (`LoweringWhole`).
+compute-returns-unique-seeded: HashMap String Bool -> List CoreDefinition -> HashMap String Bool
+compute-returns-unique-seeded seeded defs =
+  case init-returns-unique defs [] seeded of
+    (active, initial) -> fixpoint-returns-unique-seeded 4096 seeded active initial
+
 compute-returns-unique: List CoreDefinition -> HashMap String Bool
-compute-returns-unique defs =
-  case init-returns-unique defs [] empty of
-    (active, initial) -> fixpoint-returns-unique 4096 active initial
+compute-returns-unique defs = compute-returns-unique-seeded empty defs
