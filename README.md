@@ -22,9 +22,8 @@ This repository contains the language, the Rust bootstrap compiler (`seed/`), th
 Cinch lets you put a rule in a type and have the compiler enforce it at every call site:
 
 ```cinch
-import data/nat
-import data/non-zero
-import algebra/arithmetic
+import data/nat as nat
+import data/non-zero as non-zero
 
 ratio: Nat -> Nat -> Option Nat
 ratio n d = case non-zero/nat d of
@@ -54,48 +53,37 @@ curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
 
 This verifies the SHA-256 checksum, installs `cinch` to `~/.local/bin/cinch`, and avoids macOS browser quarantine. Manual downloads and checksums are also available on the [downloads page](https://cinch.systems/downloads/).
 
-### Full bootstrapped build
+### Build from source
 
-The full build produces the self-hosted compiler. You need Rust with Cargo and `clang` 19 or newer; the `devenv` shell supplies these plus LLVM, Tree-sitter, and Node 24. Enter the shell and run the four-stage bootstrap ladder:
-
-```sh
-devenv shell
-
-# Rust seed (Stage 0) -> Stage 1 -> Stage 2 -> Stage 3, with fixed-point checks.
-# The verified self-hosted compiler is written to build/bootstrap/stage3/cinch.
-tooling/bootstrap.sh check
-```
-
-To build through Stage 3 without the fixed-point check, run `tooling/bootstrap.sh build --stage 3`; `tooling/bootstrap.sh build --stage 0|1|2` builds a shorter prefix. See [tooling/README.md](tooling/README.md) for PGO, shared cache, and per-stage options.
-
-### Rust seed build
-
-For a quick compiler build without the bootstrap ladder, useful when working on `seed/` or running examples:
+To build the self-hosted Stage 3 compiler from source, you need Rust with Cargo and `clang` 19 or newer (`devenv shell` supplies these along with LLVM, Tree-sitter, and Node 24):
 
 ```sh
 devenv shell
 
-cargo build --manifest-path seed/Cargo.toml --bin cinch
-export PATH="$PWD/seed/target/debug:$PATH"
+# Builds the self-hosted compiler at build/bootstrap/stage3/cinch:
+tooling/bootstrap.sh build --stage 3
+export PATH="$PWD/build/bootstrap/stage3:$PATH"
 
 cinch check examples/compiler/fib.cinch
 cinch run examples/compiler/fib.cinch
 ```
 
-If the toolchain is already installed, skip `devenv shell` in either path. Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
+If the toolchain is already installed, skip `devenv shell`. To also run the full fixed-point verification check, use `tooling/bootstrap.sh check` (see [tooling/README.md](tooling/README.md) for caching and build options). Note that the Rust compiler in `seed/` is only an internal bootstrap seed for building the self-hosted compiler from scratch and is not intended for direct user consumption. Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
 
 Common commands:
 
 | Task | Command |
 | --- | --- |
-| Check a program | `cinch check main.cinch` |
+| Check a program | `cinch check main.cinch` (add `--lint` or `-w` to re-check on save) |
 | Run a program | `cinch run main.cinch` |
 | Build an executable | `cinch build main.cinch -o main` |
-| Emit LLVM IR | `cinch emit-ir main.cinch -o main.ll` |
-| Inspect Core IR | `cinch core emit main.cinch` |
+| Format source files | `cinch fmt` (use `--check` in CI) |
+| Lint source files | `cinch lint` |
+| Apply safe automated fixes | `cinch fix` (add `--dry-run` to preview) |
+| Emit LLVM IR or Core IR | `cinch emit ir main.cinch -o main.ll` / `cinch emit core main.cinch` |
 | Start the REPL or language server | `cinch repl` / `cinch lsp` |
 
-See [Using the compiler](reference/01-using-the-compiler.md) for the full CLI, targets, and build artifacts.
+See [Using the compiler](reference/01-using-the-compiler.md) for the full command reference, compiler flags, targets, and build artifacts.
 
 ## Documentation
 
@@ -113,7 +101,7 @@ See [Using the compiler](reference/01-using-the-compiler.md) for the full CLI, t
 
 | Path | Contents |
 | --- | --- |
-| [`seed/`](seed/README.md) | Rust bootstrap compiler (Stage 0), `cinchruntime`, standard library sources, and the `cinch` CLI |
+| [`seed/`](seed/README.md) | Internal Rust bootstrap seed (Stage 0, not for end-user consumption) and the `cinchruntime` runtime crate |
 | [`compiler/`](compiler/README.md) | Self-hosted Cinch compiler, bootstrap pins, conformance notes, and verification evidence |
 | `learn/`, `reference/`, `library/` | Tutorial, compiler user's guide, and generated standard library reference |
 | `specifications/`, [`design/`](design/README.md) | Normative specifications and architecture documentation |

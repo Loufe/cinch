@@ -37,19 +37,19 @@ add x y = x + y
 apply-twice: (Int -> Int) -> Int -> Int
 apply-twice f x = f (f x)
 
-fact: Nat -> Nat
-fact n = if n == 0 then 1 else n * fact (n - 1)
+factorial: Nat -> Nat
+factorial n = if n == 0 then 1 else n * factorial (n - 1)
 
 main: Int
 main =
   let add-three = add 3
       shifted = apply-twice add-three 4
-  in if shifted == 10 && fact 5 == 120
+  in if shifted == 10 && factorial 5 == 120
      then 0
      else 1
 ```
 
-`add: Int -> Int -> Int` takes two `Int` arguments one at a time. `apply-twice` takes a function `f` and applies it twice to `x`. `fact: Nat -> Nat` returns `1` at `0` and otherwise multiplies `n` by `fact (n - 1)`. Inside `main`, `add-three` partially applies `add 3`, `apply-twice add-three 4` evaluates to `10`, and `fact 5` evaluates to `120`, so the program exits 0.
+`add: Int -> Int -> Int` takes two `Int` arguments one at a time. `apply-twice` takes a function `f` and applies it twice to `x`. `factorial: Nat -> Nat` returns `1` at `0` and otherwise multiplies `n` by `factorial (n - 1)`. Inside `main`, `add-three` partially applies `add 3`, `apply-twice add-three 4` evaluates to `10`, and `factorial 5` evaluates to `120`, so the program exits 0.
 
 # Application and partial application
 
@@ -117,9 +117,9 @@ total price quantity = subtotal + fee
     fee = 3
 ```
 
-`total 4 5` evaluates to `23`. Give a local `where` helper its own signature when its literals must be `Nat`: an unannotated `fee = 3` defaults to `Int`, which fails to match `Nat` in the sum:
+`total 4 5` evaluates to `23`. Unlike top-level definitions, local `where` helpers can omit their signatures and inherit their types from context:
 
-<!-- cinch:reject contains="type mismatch: expected Int, got Nat" -->
+<!-- cinch:run exit=0 -->
 ```cinch
 total: Nat -> Nat -> Nat
 total price quantity = subtotal + fee
@@ -131,7 +131,7 @@ main: Int
 main = if total 4 5 == 23 then 0 else 1
 ```
 
-That reports `type mismatch: expected Int, got Nat` on `fee`. Use `where` for helpers scoped to one equation, and `let` for bindings scoped to one expression.
+Use `where` for helpers scoped to one equation, and `let` for bindings scoped to one expression.
 
 # What the compiler enforces
 

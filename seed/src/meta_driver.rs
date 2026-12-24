@@ -439,6 +439,7 @@ pub struct MetaState {
     pub hidden_symbols: HashMap<String, Vec<HiddenSymbolEntry>>,
     pub meta_diagnostics: Vec<MetaDiagnosticRecord>,
     pub allow_lints: HashSet<(String, Option<String>)>,
+    pub allow_lint_details: HashMap<(String, Option<String>), (Option<String>, Span)>,
     pub deny_lints: HashSet<(String, Option<String>)>,
     pub derivation_arena: ProvenanceArena,
     pub ast_payloads: AstPayloadArena,

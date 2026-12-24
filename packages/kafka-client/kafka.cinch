@@ -2,37 +2,45 @@
 -- Consumer Group, AdminClient, Transactions, SASL/TLS networking, Mock Cluster,
 -- and Kafka Streams.
 
-import kafka/errors
-import kafka/common hiding (Topic, Cluster)
-import kafka/headers hiding (empty)
-import kafka/serde hiding (bytes, string)
-import kafka/topic hiding (string, bytes)
-import kafka/client/murmur2
-import kafka/client/config
-import kafka/client/retry-classifier
-import kafka/client/metadata
+import kafka/client/admin-client hiding (close, from-connection, from-pool, new)
 import kafka/client/assignor
 import kafka/client/batch-accumulator hiding (new)
-import kafka/network/frame-parser
-import kafka/network/auth/plain hiding (mechanism-name)
-import kafka/network/auth/scram hiding (mechanism-name)
-import kafka/network/auth/oauth-bearer hiding (Config)
-import kafka/network/auth/aws-msk-iam hiding (mechanism-name, Config)
-import kafka/network/auth/sasl hiding (Config, mechanism-name)
-import kafka/network/transport hiding (close)
-import kafka/network/connection hiding (Config)
-import kafka/network/cluster
-import kafka/client/mock/cluster hiding (Cluster)
-import kafka/client/producer hiding (new, from-connection, close, from-pool, with-deadline)
-import kafka/client/consumer hiding (new, from-connection, commit-offsets, close, from-pool, with-deadline)
+import kafka/client/config
+import kafka/client/consumer hiding (
+  close, commit-offsets, from-connection, from-pool, new, with-deadline
+)
 import kafka/client/group hiding (commit-offsets)
 import kafka/client/group/runtime hiding (Consumer)
+import kafka/client/metadata
+import kafka/client/mock/cluster hiding (Cluster)
+import kafka/client/murmur2
+import kafka/client/producer hiding (close, from-connection, from-pool, new, with-deadline)
+import kafka/client/retry-classifier
 import kafka/client/transaction
-import kafka/client/admin-client hiding (new, from-connection, close, from-pool)
+import kafka/common hiding (Cluster, Topic)
+import kafka/errors
+import kafka/headers hiding (empty)
+import kafka/network/auth/aws-msk-iam hiding (Config, mechanism-name)
+import kafka/network/auth/oauth-bearer hiding (Config)
+import kafka/network/auth/plain hiding (mechanism-name)
+import kafka/network/auth/sasl hiding (Config, mechanism-name)
+import kafka/network/auth/scram hiding (mechanism-name)
+import kafka/network/cluster
+import kafka/network/connection hiding (Config)
+import kafka/network/frame-parser
+import kafka/network/transport hiding (close)
+import kafka/serde hiding (bytes, string)
 import kafka/streams hiding (Config, empty)
+import kafka/topic hiding (bytes, string)
 
 export module kafka/errors
-export BrokerAddress (..), BrokerNode (..), TopicPartition (..), topic-partition-eq, Acks, AcksNone, AcksLeader, AcksAll, acks-to-i16, IsolationLevel, ReadUncommitted, ReadCommitted, isolation-to-i8, OffsetReset, OffsetEarliest, OffsetLatest, OffsetNone, OffsetSpec, OffsetSpecEarliest, OffsetSpecLatest, OffsetSpecTimestamp, offset-spec-timestamp, RecordMetadata (..), ConsumerRecord (..), resource-type-to-i8, AclOperation, OpAll, OpRead, OpWrite, OpCreate, OpDelete, OpAlter, OpDescribe, acl-op-to-i8, AclPermission, Allow, Deny, acl-perm-to-i8, AclBinding (..), ConfigEntry (..), QuotaEntity (..), list-append
+export BrokerAddress (..), BrokerNode (..), TopicPartition (..), topic-partition-eq, Acks, AcksNone,
+  AcksLeader, AcksAll, acks-to-i16, IsolationLevel, ReadUncommitted, ReadCommitted, isolation-to-i8,
+  OffsetReset, OffsetEarliest, OffsetLatest, OffsetNone, OffsetSpec, OffsetSpecEarliest,
+  OffsetSpecLatest, OffsetSpecTimestamp, offset-spec-timestamp, RecordMetadata (..),
+  ConsumerRecord (..), resource-type-to-i8, AclOperation, OpAll, OpRead, OpWrite, OpCreate,
+  OpDelete, OpAlter, OpDescribe, acl-op-to-i8, AclPermission, Allow, Deny, acl-perm-to-i8,
+  AclBinding (..), ConfigEntry (..), QuotaEntity (..), list-append
 export Headers, from-list, to-list, add, add-string, lookup, lookup-all, remove
 export Serde (..), mk, serialize, deserialize, i32, i64, u64, f64, bool, uuid, unit
 export typed
@@ -41,21 +49,74 @@ export module kafka/client/config
 export module kafka/client/retry-classifier
 export module kafka/client/metadata
 export module kafka/client/assignor
-export PendingRecord (..), PartitionBatch (..), BatchAccumulator, append, drain-all, is-empty, to-build-record-batch, split-records-by-size, batches, remove-partition
+export PendingRecord (..), PartitionBatch (..), BatchAccumulator, append, drain-all, is-empty,
+  to-build-record-batch, split-records-by-size, batches, remove-partition
 export module kafka/network/frame-parser
 export auth-bytes, auth-bytes-with-authzid
-export Algo, Sha256, Sha512, Session (..), ServerFirst (..), Verifier (..), hash, hmac, salted-password, xor-bytes, new-session, client-first, parse-server-first, client-final, verify-server-final
-export oauthbearer-mechanism-name, Parsed (..), oauthbearer-initial-response, oauthbearer-error-ack, oauthbearer-reauth-delay-ms, oauthbearer-parse-initial-response
+export Algo, Sha256, Sha512, Session (..), ServerFirst (..), Verifier (..), hash, hmac,
+  salted-password, xor-bytes, new-session, client-first, parse-server-first, client-final,
+  verify-server-final
+export oauthbearer-mechanism-name, Parsed (..), oauthbearer-initial-response, oauthbearer-error-ack,
+  oauthbearer-reauth-delay-ms, oauthbearer-parse-initial-response
 export sigv4-signing-key, auth-payload
 
-export Transport, TcpTransport, TlsTransport, LoopbackTransport, connect-tcp, connect-tls, loopback, roundtrip-frame, connect-numeric, roundtrip-until, close-until, abort
-export default-config, BrokerConnection, conn-address, conn-api-versions, conn-connect, conn-from-transport, conn-negotiate-api-versions, conn-authenticate-sasl, conn-send-rpc, conn-close, conn-config, conn-request-deadline, conn-check-deadline, conn-resolve-address, conn-monotonic-ns, conn-deadline-after-ms, conn-connect-until, conn-connect-prepared, conn-send-rpc-until, conn-close-until, conn-abort
+export Transport, TcpTransport, TlsTransport, LoopbackTransport, connect-tcp, connect-tls, loopback,
+  roundtrip-frame, connect-numeric, roundtrip-until, close-until, abort
+export default-config, BrokerConnection, conn-address, conn-api-versions, conn-connect,
+  conn-from-transport, conn-negotiate-api-versions, conn-authenticate-sasl, conn-send-rpc,
+  conn-close, conn-config, conn-request-deadline, conn-check-deadline, conn-resolve-address,
+  conn-monotonic-ns, conn-deadline-after-ms, conn-connect-until, conn-connect-prepared,
+  conn-send-rpc-until, conn-close-until, conn-abort
 export module kafka/network/cluster
-export PartitionLog (..), TopicState (..), GroupState (..), Fault (..), ClusterState (..), cluster-state-new, add-topic, inject-fault, clear-faults, cluster-new, transport, read-state, modify-state, handle-frame, drop-produce-acks, drop-end-txn-acks, set-topic-config, relocate-broker
-export Producer, refresh-metadata, metadata, send, from-producer-send, publish, enqueue, flush, id-info, set-transaction-identity, for-transaction, select-partition
-export connection, assign, assignment, subscribe, seek, seek-to-beginning, seek-to-end, position, pause, consumer-resume, paused, poll, commit-sync, committed, group-id, positions, set-isolation, config, subscribe-group, group-metadata, RebalanceHooks (..), default-rebalance-hooks, poll-with-hooks, group-service, commit-offsets-async
-export Membership (..), ConsumerGroupV2State (..), ShareGroupState (..), find-coordinator, join-and-sync, heartbeat, leave, leave-member, consumer-group-v2-heartbeat, share-heartbeat, rejoin-and-sync, txn-metadata, Service, ServiceEvent, RejoinPending, MembershipLost, Failed, ReprepareRequired, with-group-service, with-group-service-timeout, service-close-deadline, service-set-membership, service-suspend-membership, service-leave-now, service-membership, service-event, service-guard-generation, service-guard-rejoin-generation, join-with-assigner, rejoin-with-assigner, service-await-event, service-await-heartbeat, service-commit-async
-export with-group-consumer, run-consumer, run-batched-consumer, run-consumer-with-error-handler, run-batched-consumer-with-error-handler, underlying-consumer, current-assignment, poll-once, acknowledge, commit
+export PartitionLog (..), TopicState (..), GroupState (..), Fault (..), ClusterState (..),
+  cluster-state-new, add-topic, inject-fault, clear-faults, cluster-new, transport, read-state,
+  modify-state, handle-frame, drop-produce-acks, drop-end-txn-acks, set-topic-config,
+  relocate-broker
+export Producer, refresh-metadata, metadata, send, from-producer-send, publish, enqueue, flush,
+  id-info, set-transaction-identity, for-transaction, select-partition
+export connection, assign, assignment, subscribe, seek, seek-to-beginning, seek-to-end, position,
+  pause, consumer-resume, paused, poll, commit-sync, committed, group-id, positions, set-isolation,
+  config, subscribe-group, group-metadata, RebalanceHooks (..), default-rebalance-hooks,
+  poll-with-hooks, group-service, commit-offsets-async
+export Membership (..), ConsumerGroupV2State (..), ShareGroupState (..), find-coordinator,
+  join-and-sync, heartbeat, leave, leave-member, consumer-group-v2-heartbeat, share-heartbeat,
+  rejoin-and-sync, txn-metadata, Service, ServiceEvent, RejoinPending, MembershipLost, Failed,
+  ReprepareRequired, with-group-service, with-group-service-timeout, service-close-deadline,
+  service-set-membership, service-suspend-membership, service-leave-now, service-membership,
+  service-event, service-guard-generation, service-guard-rejoin-generation, join-with-assigner,
+  rejoin-with-assigner, service-await-event, service-await-heartbeat, service-commit-async
+export with-group-consumer, run-consumer, run-batched-consumer, run-consumer-with-error-handler,
+  run-batched-consumer-with-error-handler, underlying-consumer, current-assignment, poll-once,
+  acknowledge, commit
 export module kafka/client/transaction
-export AdminClient, NewTopic (..), TopicOpResult (..), GroupListing (..), GroupDescription (..), ClusterDescription (..), create-topics, delete-topics, describe-cluster, list-groups, describe-groups, delete-groups
-export StreamRecord (..), RawStreamRecord (..), KeyValue (..), Window (..), Windowed (..), window-eq, window-contains, windows-for-timestamp, WindowSpec, TumblingWindow, HoppingWindow, SlidingWindow, SessionWindow, EmitPolicy, OnUpdate, OnWindowClose, JoinType, InnerJoin, LeftJoin, OuterJoin, default-streams-config, ProcessingGuarantee, AtLeastOnce, ExactlyOnceV2, eos-streams-config, KeyValueStore, kv-empty, kv-put, kv-get, kv-delete, kv-all, kv-size, TimestampedValue (..), TimestampedKvStore, tkv-empty, tkv-put, tkv-get, tkv-delete, tkv-all, VersionedKvStore, vkv-empty, vkv-put, vkv-get-latest, vkv-get-as-of, TtlKvStore, ttl-empty, ttl-put, ttl-get-at, ttl-evict-expired, WindowEntry (..), WindowStore, ws-empty, ws-put, ws-fetch, ws-fetch-window, ws-all, ws-evict-before, SessionEntry (..), SessionStore, ss-empty, ss-put-merge, ss-fetch, ss-all, NodeKind, SourceNode, ProcessorNode, SinkNode, Node (..), StateStoreSpec (..), Topology (..), add-source, add-processor, add-sink, add-store, describe, to-dot, TopologyTask (..), task-plans, identity, Builder, Stream (..), Table (..), GroupedStream (..), TimeWindowedKStream (..), RuntimeState (..), NamedKvStore (..), NamedWindowStore (..), TopicBuffer (..), runtime-state-empty, runtime-lookup-kv, runtime-put-kv, runtime-lookup-window, runtime-put-window, runtime-append-output, runtime-read-output, NodeAction (..), StreamGraph (..), builder-graph, builder-topology, builder-new, stream-from-topic, table-from-topic, kstream-filter, kstream-filter-not, kstream-map, kstream-map-values, kstream-flat-map, kstream-flat-map-values, kstream-select-key, kstream-branch, kstream-merge, from-kstream, kstream-group-by-key, kstream-group-by, kgrouped-count, kgrouped-reduce, kgrouped-aggregate, kgrouped-windowed-by, windowed-count, windowed-aggregate, kstream-join-table, kstream-left-join-table, kstream-join-windowed, ktable-filter, ktable-map-values, ktable-to-stream, ktable-to-topic, ktable-store-name, TopologyTestDriver, test-driver-new, topology, pipe-input, pipe-typed, read-output, read-output-typed, get-kv-store, get-window-store, advance-wall-clock, run-streams-poll-cycle, Checkpoint, checkpoint, from-checkpoint, crash, restore, recovery-state, execute-stream-record, Streams, EosTask (..), with-streams-eos, with-streams-eos-configured, run-streams-eos, eos-before-rejoin, eos-revoke, eos-lost, eos-join, eos-cycle, eos-commit, eos-restore, eos-recover, eos-close, eos-control, eos-tasks, eos-membership, eos-await-heartbeat, eos-await-event, eos-state-identity, task-assigner, assignment-protocol
+export AdminClient, NewTopic (..), TopicOpResult (..), GroupListing (..), GroupDescription (..),
+  ClusterDescription (..), create-topics, delete-topics, describe-cluster, list-groups,
+  describe-groups, delete-groups
+export StreamRecord (..), RawStreamRecord (..), KeyValue (..), Window (..), Windowed (..),
+  window-eq, window-contains, windows-for-timestamp, WindowSpec, TumblingWindow, HoppingWindow,
+  SlidingWindow, SessionWindow, EmitPolicy, OnUpdate, OnWindowClose, JoinType, InnerJoin, LeftJoin,
+  OuterJoin, default-streams-config, ProcessingGuarantee, AtLeastOnce, ExactlyOnceV2,
+  eos-streams-config, KeyValueStore, kv-empty, kv-put, kv-get, kv-delete, kv-all, kv-size,
+  TimestampedValue (..), TimestampedKvStore, tkv-empty, tkv-put, tkv-get, tkv-delete, tkv-all,
+  VersionedKvStore, vkv-empty, vkv-put, vkv-get-latest, vkv-get-as-of, TtlKvStore, ttl-empty,
+  ttl-put, ttl-get-at, ttl-evict-expired, WindowEntry (..), WindowStore, ws-empty, ws-put, ws-fetch,
+  ws-fetch-window, ws-all, ws-evict-before, SessionEntry (..), SessionStore, ss-empty, ss-put-merge,
+  ss-fetch, ss-all, NodeKind, SourceNode, ProcessorNode, SinkNode, Node (..), StateStoreSpec (..),
+  Topology (..), add-source, add-processor, add-sink, add-store, describe, to-dot,
+  TopologyTask (..), task-plans, identity, Builder, Stream (..), Table (..), GroupedStream (..),
+  TimeWindowedKStream (..), RuntimeState (..), NamedKvStore (..), NamedWindowStore (..),
+  TopicBuffer (..), runtime-state-empty, runtime-lookup-kv, runtime-put-kv, runtime-lookup-window,
+  runtime-put-window, runtime-append-output, runtime-read-output, NodeAction (..), StreamGraph (..),
+  builder-graph, builder-topology, builder-new, stream-from-topic, table-from-topic, kstream-filter,
+  kstream-filter-not, kstream-map, kstream-map-values, kstream-flat-map, kstream-flat-map-values,
+  kstream-select-key, kstream-branch, kstream-merge, from-kstream, kstream-group-by-key,
+  kstream-group-by, kgrouped-count, kgrouped-reduce, kgrouped-aggregate, kgrouped-windowed-by,
+  windowed-count, windowed-aggregate, kstream-join-table, kstream-left-join-table,
+  kstream-join-windowed, ktable-filter, ktable-map-values, ktable-to-stream, ktable-to-topic,
+  ktable-store-name, TopologyTestDriver, test-driver-new, topology, pipe-input, pipe-typed,
+  read-output, read-output-typed, get-kv-store, get-window-store, advance-wall-clock,
+  run-streams-poll-cycle, Checkpoint, checkpoint, from-checkpoint, crash, restore, recovery-state,
+  execute-stream-record, Streams, EosTask (..), with-streams-eos, with-streams-eos-configured,
+  run-streams-eos, eos-before-rejoin, eos-revoke, eos-lost, eos-join, eos-cycle, eos-commit,
+  eos-restore, eos-recover, eos-close, eos-control, eos-tasks, eos-membership, eos-await-heartbeat,
+  eos-await-event, eos-state-identity, task-assigner, assignment-protocol

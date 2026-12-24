@@ -1,30 +1,49 @@
 -- | cinch/meta/eval: pure meta function, relational `do`-rule, and
 -- template quotation evaluator.
 
-import text/lex as lex
-import data/hash-map as hash-map
-import data/nat as nat
-import data/char as char
-import cinch/soa/index (u64-to-nat-clamped)
 import algebra/semigroup ((<>))
-import cinch/ast (DData, DFun, DGeneratedGroup, DMeta, DRecord, Decl, EAnn, EApp, EAlt, EAltsEnd, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EGuarded, EIf, ELam, ELet, ELetScope, EList, ELitChar, ELitFloat, ELitInt, ELitStr, ELitSym, ELocalEnd, ELocalGroup, ELocalMemo, ELocalSignature, ELocalStrict, ENeg, EOptic, EOpticEnd, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, EUnit, EVar, Expr, MetaFnEq, Module, OpticField, PAnn, PArg, PArgsEnd, PAs, PCon, PCons, PList, PLitChar, PLitInt, PLitStr, PRecord, PRecordField, PTuple, PVar, PWild, Pat, Program, decls-of, expr-span, exprs-of, module-decls)
+import cinch/ast (
+  DData, DFun, DGeneratedGroup, DMeta, DRecord, Decl, EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd,
+  EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EGuarded, EIf, ELam, ELet,
+  ELetScope, EList, ELitChar, ELitFloat, ELitInt, ELitStr, ELitSym, ELocalEnd, ELocalGroup,
+  ELocalMemo, ELocalSignature, ELocalStrict, ENeg, EOptic, EOpticEnd, EProject, EQuote, ERecord,
+  ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, EUnit, EVar, Expr, MetaFnEq, Module,
+  OpticField, PAnn, PArg, PArgsEnd, PAs, PCon, PCons, PList, PLitChar, PLitInt, PLitStr, PRecord,
+  PRecordField, PTuple, PVar, PWild, Pat, Program, decls-of, expr-span, exprs-of, module-decls
+)
+import cinch/meta/types (
+  MVBool, MVBuiltin, MVChar, MVClo, MVCon, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVLam,
+  MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTuple,
+  MVTypeDeclAst, MVTypeExpr, MVUnit, MVValueDeclAst, MetaSiteCtx, MetaTableStore, MetaVal,
+  meta-val-cmp, meta-val-eq, meta-val-render, normalize-table-name, table-insert-row, table-rows
+)
 import cinch/nominal (names-definition)
-import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVBool, MVBuiltin, MVChar, MVClo, MVCon, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVLam, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTuple, MVTypeDeclAst, MVTypeExpr, MVUnit, MVValueDeclAst, meta-val-cmp, meta-val-eq, meta-val-render, normalize-table-name, table-insert-row, table-rows)
+import cinch/soa/index (u64-to-nat-clamped)
 import data/bool (not)
-import data/char (code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii, to-upper-ascii)
+import data/char (
+  code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii,
+  to-upper-ascii
+)
+import data/char as char
 import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
 import data/int hiding (neg)
-import data/list (List, Nil, Cons, map, reverse, any, elem, find, lookup)
-import data/nat (from-int, to-int, saturating-sub)
-import data/option (Option, None, Some)
-import data/ordering (Ordering, LT, EQ, GT)
-import data/string (pack, concat-all, length, unpack)
+import data/list (Cons, List, Nil, any, elem, find, lookup, map, reverse)
+import data/machine (wrapping-add-u64, wrapping-i64-to-u64)
+import data/nat (from-int, saturating-sub, to-int)
+import data/nat as nat
+import data/option (None, Option, Some)
+import data/ordering (EQ, GT, LT, Ordering)
+import data/string (concat-all, length, pack, unpack)
 import text/lex (span-col)
+import text/lex as lex
 import text/lex/token (Span)
 import text/parse (Parsed)
-import text/scan (string-contains, string-drop, string-index-of, join, string-split-on, string-starts-with, string-strip, string-take)
+import text/scan (
+  join, string-contains, string-drop, string-index-of, string-split-on, string-starts-with,
+  string-strip, string-take
+)
 import text/show (int-to-string, nat-to-string)
-import data/machine (wrapping-add-u64, wrapping-i64-to-u64)
 
 export MetaFnEnv (..), MetaEvalState (..)
 export build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body
@@ -101,7 +120,7 @@ fn-lookup raw (MetaFnEnv fns) = case hash-map/lookup raw fns of
     if unqual == raw then None else hash-map/lookup unqual fns
 
 fn-lookup-in: String -> String -> MetaFnEnv -> Option (String, List (List Pat, Expr))
-fn-lookup-in site-mod raw env@(MetaFnEnv fns) =
+fn-lookup-in site-mod raw env @(MetaFnEnv fns) =
   if has-slash-or-dot raw then fn-lookup raw env
   else case hash-map/lookup (site-mod <> "." <> raw) fns of
     Some cs -> Some cs
@@ -610,25 +629,25 @@ builtin-arity name =
 -- The evaluator's own words, by the number of arguments each takes.
 meta-words-unary: List String
 meta-words-unary =
-  [ "sym-to-name", "name-to-sym", "quoteInt", "quoteBool", "quoteString", "quoteRef", "eval", "any?", "none?", "decl.here"
+  ["sym-to-name", "name-to-sym", "quoteInt", "quoteBool", "quoteString", "quoteRef", "eval", "any?", "none?", "decl.here"
   , "decl/here", "hide.symbol", "hide/symbol"
   ]
 
 meta-words-binary: List String
 meta-words-binary =
-  [ "diag.notes", "diag/notes", "diag.path", "diag/path", "diag.for-symbol", "diag/for-symbol"
+  ["diag.notes", "diag/notes", "diag.path", "diag/path", "diag.for-symbol", "diag/for-symbol"
   ]
 
 meta-words-ternary: List String
 meta-words-ternary =
-  [ "decl.in", "decl/in", "diag.note", "diag/note", "diag.error", "diag/error", "diag.warning", "diag/warning", "diag.warn"
+  ["decl.in", "decl/in", "diag.note", "diag/note", "diag.error", "diag/error", "diag.warning", "diag/warning", "diag.warn"
   , "diag/warn", "diag.hint", "diag/hint", "diag.info", "diag/info"
   ]
 
 -- The library functions the evaluator interprets itself, by their definitions.
 meta-library-unary: List String
 meta-library-unary =
-  [ "data/symbol.intern", "data/symbol.sym-name", "data/reflect.symbol-name", "data/reflect.module-path", "meta/compiler.path"
+  ["data/symbol.intern", "data/symbol.sym-name", "data/reflect.symbol-name", "data/reflect.module-path", "meta/compiler.path"
   , "data/reflect.module-path-name", "data/reflect.type-expr-text", "meta/compiler.text", "meta/compiler.kebab-case", "meta/compiler.pascal-case"
   , "text/show.show", "text/show.int-to-string", "text/show.nat-to-string", "data/string.from-nat", "data/string.from-int"
   , "data/string.concat-all", "data/string.pack", "data/string.unpack", "data/string.sb-is-empty", "data/list.is-empty"
@@ -641,7 +660,7 @@ meta-library-unary =
 
 meta-library-binary: List String
 meta-library-binary =
-  [ "data/string.concat", "data/string.join", "data/string.has-prefix", "text/scan.string-starts-with"
+  ["data/string.concat", "data/string.join", "data/string.has-prefix", "text/scan.string-starts-with"
   , "text/scan.string-ends-with", "data/char.eq", "data/reflect.has-attr", "data/reflect.has-attr-in", "data/option.map"
   , "data/result.map", "data/list.map", "category/foldable.fold-map", "data/list.filter", "data/list.find"
   , "category/foldable.find", "data/list.any", "category/foldable.any", "data/list.all", "category/foldable.all"
@@ -651,7 +670,7 @@ meta-library-binary =
 
 meta-library-ternary: List String
 meta-library-ternary =
-  [ "data/list.foldl", "category/foldable.foldl", "data/list.foldr", "category/foldable.foldr", "data/list.zip-with"
+  ["data/list.foldl", "category/foldable.foldl", "data/list.foldr", "category/foldable.foldr", "data/list.zip-with"
   , "data/reflect.attr-keyed"
   ]
 

@@ -23,7 +23,7 @@ Put the types, refinement, error ADT, and pure calculation in `orders.cinch`:
 
 <!-- cinch:project group=orders file=orders.cinch -->
 ```cinch
-export Line, Order, OrderError, ZeroQuantity, line-total, order-total
+export Line (..), Order (..), OrderError (..), line-total, order-total
 
 data Line = {
   price: Nat,
@@ -41,13 +41,13 @@ data OrderError
 
 positive: Nat -> Option Positive
 positive n = case decide (n > 0) of
-  Yes witness -> Some (Positive n witness)
+  Yes _ -> Some n
   No _ -> None
 
 line-total: Line -> Result OrderError Nat
 line-total line = case positive line.quantity of
   None -> Err (ZeroQuantity line.price)
-  Some quantity -> Ok (line.price * unrefine quantity)
+  Some quantity -> Ok (line.price * quantity)
 
 total-of: List Line -> Result OrderError Nat
 total-of lines = case lines of
@@ -69,13 +69,14 @@ The `export` list defines the module's public boundary: `Line`, `Order`, `OrderE
 
 <!-- cinch:project group=orders file=main.cinch exit=1 stdout="38\nrejected: a line at price 8 has quantity zero\n" -->
 ```cinch
+import data/string as string
 import orders
 
 sample: orders/Order
 sample = orders/Order {
   lines = [
     orders/Line { price = 7, quantity = 2 },
-    orders/Line { price = 8, quantity = 3 },
+    orders/Line { price = 8, quantity = 3 }
   ],
 }
 
@@ -106,7 +107,7 @@ main = do
 Build and run both files together as one project:
 
 ```sh
-cinch build main.cinch --out example && \
+cinch build main.cinch -o example && \
   ./example
 ```
 
@@ -184,7 +185,7 @@ Leaving `total-of`'s `Nil -> Ok 0` untouched lets the recursion terminate cleanl
 
 <details><summary>Answer</summary>
 
-Import `effect/process` and call `process-args: [IO r] Result process/Error (List String)` inside `main`. Match `Err process/InvalidArgument` at the input boundary, parse each argument string into a `Nat` with a distinct parse error before calling `orders/order-total`, and run with:
+Import `effect/process` and call `process/args: [IO r] Result process/Error (List String)` inside `main`. Match `Err process/InvalidArgument` at the input boundary, parse each argument string into a `Nat` with a distinct parse error before calling `orders/order-total`, and run with:
 
 ```sh
 cinch run main.cinch -- 7 2 8 3

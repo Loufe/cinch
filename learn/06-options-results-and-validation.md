@@ -126,7 +126,7 @@ Rejected input, missing files, and parse failures belong in `Option` or `Result`
 <!-- cinch:run exit=0 -->
 ```cinch
 import data/nat as nat
-import data/non-zero
+import data/non-zero as non-zero
 import data/non-empty
 
 data OrderError

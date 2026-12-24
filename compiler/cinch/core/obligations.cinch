@@ -1,48 +1,128 @@
--- Check Core contracts and translate between typed terms and solver evidence.
-import data/list as list
-import data/string as string
-import data/bool as bool
-import cinch/nominal (GlobalSymbol)
+import algebra/semigroup
+import cinch/bit-vector-proof
+import cinch/body-contract
+import cinch/bytes-content
+import cinch/core/ops (
+  CBEquality, CBFrame, CBLAllocation, CBLEvent, CBLInput, CBLNumber, CBLRead, CBLWord, CBWorld,
+  CoreByteEquality, CoreBytesLeaf, CoreClause, CoreDefinition, CoreObservationFrame, ProofScope,
+  TotalCoreSources, core-byte-zero-index, core-mutable-writes, core-type-spine-values,
+  float-bin-prop, float-expand-all, float-finite-from-bounds, float-flatten-conj,
+  float-goal-derived, float-prop-present, list-has-float-prop, nat-type, number-sort,
+  numeric-carrier-view, scope-bodies, scope-entry, scope-index-valid, scope-region-closed,
+  scope-remove, scope-value
+)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel,
+  CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle,
+  CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope,
+  CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString,
+  CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef,
+  CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse,
+  CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine,
+  CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith,
+  CoreEvidence, CoreGiven, CorePattern, CoreTerm, closed-quants, closed-type, contract-equal,
+  core-effects, core-type, handler-opening-values, handler-openings-closed, local-id,
+  mutable-borrow, quant-index-bounds, recursive-function-ids, requirements-closed, scheme-closed,
+  scheme-index-scope-with, type-index-scope
+)
+import cinch/document
+import cinch/export-type (export-global)
+import cinch/guarded
 import cinch/index
-import cinch/type/syntax (KFun, KProp, KRow, KType, KValue, Kind, Quant, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageZero, carrier-tree, float-literal-bits, index-measure-name, index-of-type, integer-carrier, integer-literal-valid, integer-decimal-valid, number-decimal-valid, number-literal-valid, value-carrier, value-kind, integer-bounds)
-import cinch/type/pretty (unwrap-app-spine)
-import cinch/type/subst (borrow-type-parts, core-list-element, ctor-arrow-result, float-carrier, index-runtime-admissible, kind-equal, make-index-math, refinement-view, same-shape, structural-function-equal, type-kind, typed-index-admissible, typed-index-carrier, valid-kind, valid-type)
-import cinch/type (Requirement, Scheme, arrow-shape, boxed-marker-carrier, copy-marker-carrier, erased-value-arrow, float-string-bits, float-string-valid, index-value-bounds, kernel-marker-carrier, map-kind-types, map-requirements, map-type-immediate, mono, nonempty-marker-carrier, pi-dependent, reduce-types, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, strip-via, substitute-bound, without-index-levels, unify-without-index-levels-in)
-import cinch/promote (PromotedFn, is-promoted-fn-name, strip-promoted-fn-name, PVal, PVNat, PVBool, PVSymAdd, PVSymSub, PVSymMul, PVOpaque, PValList, PVArg, PVEnd, eval-promoted-call)
-import cinch/nominal (global-data-string-length, global-data-string-string, global-data-ordering-eq, global-data-ordering-gt, global-data-ordering-lt, global-data-ordering-ordering)
-import cinch/proof
 import cinch/math-tactics
+import cinch/nominal (
+  global-data-ordering-eq, global-data-ordering-gt, global-data-ordering-lt,
+  global-data-ordering-ordering, global-data-string-length, global-data-string-string
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/promote (
+  PVArg, PVBool, PVEnd, PVNat, PVOpaque, PVSymAdd, PVSymMul, PVSymSub, PVal, PValList, PromotedFn,
+  eval-promoted-call, is-promoted-fn-name, strip-promoted-fn-name
+)
+import cinch/proof
 import cinch/simp
+import cinch/structural hiding (SAtom)
 import cinch/total
 import cinch/total-semantics (total-numeric-comparison)
-import cinch/body-contract
-import cinch/guarded
-import cinch/export-type (export-global)
-import cinch/document
+import cinch/type (
+  Requirement, Scheme, arrow-shape, boxed-marker-carrier, copy-marker-carrier, erased-value-arrow,
+  float-string-bits, float-string-valid, index-value-bounds, kernel-marker-carrier, map-kind-types,
+  map-requirements, map-type-immediate, mono, nonempty-marker-carrier, pi-dependent, reduce-types,
+  scheme-body, scheme-params, scheme-requirements, share-marker-carrier, strip-via,
+  substitute-bound, unify-without-index-levels-in, without-index-levels
+)
+import cinch/type/pretty (unwrap-app-spine)
+import cinch/type/subst (
+  borrow-type-parts, core-list-element, ctor-arrow-result, float-carrier, index-runtime-admissible,
+  kind-equal, make-index-math, refinement-view, same-shape, structural-function-equal, type-kind,
+  typed-index-admissible, typed-index-carrier, valid-kind, valid-type
+)
+import cinch/type/syntax (
+  KFun, KProp, KRow, KType, KValue, Kind, Quant, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare,
+  UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength,
+  UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote,
+  UIndexStringLength, UIndexStructural, UIndexTuple, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii,
+  UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropNonNegative, UPropNonZero,
+  UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive,
+  UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma,
+  UTuple, UType, UUsageArrow, UVia, UsageZero, carrier-tree, float-literal-bits, index-measure-name,
+  index-of-type, integer-bounds, integer-carrier, integer-decimal-valid, integer-literal-valid,
+  number-decimal-valid, number-literal-valid, value-carrier, value-kind
+)
+import data/bool as bool
+import data/bytes (get, len)
 import data/hash-map as hash-map
-import data/bytes (len, get)
-import data/nat (to-int)
 import data/int (rem, to-i64)
-import data/string (compare, byte-length, slice, to-bytes)
-import prim/machine (ge-i64, lt-i64, wrapping-i64-to-u64, wrapping-add-u32, bit-and-u64, wrapping-shr-u64, eq-u64, ne-u64)
-import text/scan (string-drop, string-starts-with)
-import text/lex/token (Span)
-import text/show (show)
-import algebra/semigroup
-import cinch/structural hiding (SAtom)
-import cinch/bytes-content
-import cinch/bit-vector-proof
-import text/parse (Parsed)
 import data/list (all, any, find)
+-- Check Core contracts and translate between typed terms and solver evidence.
+import data/list as list
+import data/nat (to-int)
 import data/option (map)
+import data/string (byte-length, compare, slice, to-bytes)
+import data/string as string
 import function/combinators (fst)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEvidence, CoreGiven, CorePattern, CoreTerm, closed-quants, closed-type, contract-equal, core-effects, core-type, handler-opening-values, handler-openings-closed, local-id, mutable-borrow, quant-index-bounds, recursive-function-ids, requirements-closed, scheme-closed, scheme-index-scope-with, type-index-scope)
-import cinch/core/ops (CBEquality, CBFrame, CBLAllocation, CBLEvent, CBLInput, CBLNumber, CBLRead, CBLWord, CBWorld, CoreByteEquality, CoreBytesLeaf, CoreClause, CoreDefinition, CoreObservationFrame, ProofScope, TotalCoreSources, core-byte-zero-index, core-mutable-writes, core-type-spine-values, float-bin-prop, float-expand-all, float-finite-from-bounds, float-flatten-conj, float-goal-derived, float-prop-present, list-has-float-prop, nat-type, number-sort, numeric-carrier-view, scope-bodies, scope-entry, scope-index-valid, scope-region-closed, scope-remove, scope-value)
+import prim/machine (
+  bit-and-u64, eq-u64, ge-i64, lt-i64, ne-u64, wrapping-add-u32, wrapping-i64-to-u64,
+  wrapping-shr-u64
+)
+import text/lex/token (Span)
+import text/parse (Parsed)
+import text/scan (string-drop, string-starts-with)
+import text/show (show)
 
-import cinch/core/total (GrindGraph, grind-find, grind-rfind-byte)
 import cinch/core/proof-scope (grind-class-const, grind-term-of)
+import cinch/core/total (GrindGraph, grind-find, grind-rfind-byte)
 
-export abstract-float-premise, borrow-observation-reading, borrow-read-variable, byte-buffer-ids, byte-length-facts, byte-length-variable, closed-runtime-type, closed-types, comparison-name, const-index-int, contains-required, contract-equal-in, core-bv-arithmetic-json, core-bv-width, core-byte-evaluation-scope, core-byte-known-equality, core-byte-query-scope, core-byte-zero-comparison-form, core-bytes-add, core-bytes-byte-valid, core-bytes-disjoint, core-bytes-length-valid, core-bytes-less, core-bytes-natural, core-bytes-prove, core-bytes-read-key, core-bytes-same, core-bytes-subtract, core-bytes-view-key, core-bytes-view-proposition, core-definition-result-types, core-definition-result-types-with, core-float-literal-word, core-guard-query-safe, core-index-byte-observer, core-index-has-byte-input, core-index-scoped-exact, core-indices-scoped-exact, core-observation-writes-same, core-reduction-native, core-source-infer-types, decimal-value, declaration-scheme-closed, definition-clause-types-in, definition-given-types-in, empty-core-observations, erasable-value-argument, erased-after-writes, evidence-index-scope-with, evidences-closed, evidences-index-scope-with, float-compare-prop, float-identity-predicate, float-implication-facts, float-index-operand, givens-closed, givens-index-scope, grind-can-eval-apps, grind-const-args, grind-core-reduction-args, grind-encode-ctor-key, grind-eval-promoted-sym, grind-kind-owner-key, grind-short-ctor-name, grind-sym-args, grind-uapp-spine, grind-uarg-list, index-arithmetic, integer-index-carrier, list-shape-reading, list-shape-variable, machine-comparison, machine-facts, machine-ids, make-proof-scope, mutable-fact-write, mutable-predicate-write, natural-facts, natural-ids, nominal-index-key, ordering-result, ordering-row-comparison, ordering-slot-proves, pattern-result-in, pattern-scope-with, pattern-type, patterns-result-in, proof-integer-projection, proof-integer-projection-shape, proof-lemma-actuals, proof-lemma-match, proof-lemma-subterms, proof-local, proof-spine-list, proof-variable, refinement-gamma, replace-integer-projection, replace-utype, same-number-sort, scope-without-value, scoped-clauses, scoped-term, simp-carrier-sort, simp-type-key, string-length-reading, structural-core-opening, structural-core-type-spine, total-call-spine, valid-bv-certificate-spine, valid-clauses, valid-integer-literal, valid-number-literal, valid-proof-reference, valid-term, volatile-borrow-index, with-checked-body-bindings
+export abstract-float-premise, borrow-observation-reading, borrow-read-variable, byte-buffer-ids,
+  byte-length-facts, byte-length-variable, closed-runtime-type, closed-types, comparison-name,
+  const-index-int, contains-required, contract-equal-in, core-bv-arithmetic-json, core-bv-width,
+  core-byte-evaluation-scope, core-byte-known-equality, core-byte-query-scope,
+  core-byte-zero-comparison-form, core-bytes-add, core-bytes-byte-valid, core-bytes-disjoint,
+  core-bytes-length-valid, core-bytes-less, core-bytes-natural, core-bytes-prove,
+  core-bytes-read-key, core-bytes-same, core-bytes-subtract, core-bytes-view-key,
+  core-bytes-view-proposition, core-definition-result-types, core-definition-result-types-with,
+  core-float-literal-word, core-guard-query-safe, core-index-byte-observer,
+  core-index-has-byte-input, core-index-scoped-exact, core-indices-scoped-exact,
+  core-observation-writes-same, core-reduction-native, core-source-infer-types, decimal-value,
+  declaration-scheme-closed, definition-clause-types-in, definition-given-types-in,
+  empty-core-observations, erasable-value-argument, erased-after-writes, evidence-index-scope-with,
+  evidences-closed, evidences-index-scope-with, float-compare-prop, float-identity-predicate,
+  float-implication-facts, float-index-operand, givens-closed, givens-index-scope,
+  grind-can-eval-apps, grind-const-args, grind-core-reduction-args, grind-encode-ctor-key,
+  grind-eval-promoted-sym, grind-kind-owner-key, grind-short-ctor-name, grind-sym-args,
+  grind-uapp-spine, grind-uarg-list, index-arithmetic, integer-index-carrier, list-shape-reading,
+  list-shape-variable, machine-comparison, machine-facts, machine-ids, make-proof-scope,
+  mutable-fact-write, mutable-predicate-write, natural-facts, natural-ids, nominal-index-key,
+  ordering-result, ordering-row-comparison, ordering-slot-proves, pattern-result-in,
+  pattern-scope-with, pattern-type, patterns-result-in, proof-integer-projection,
+  proof-integer-projection-shape, proof-lemma-actuals, proof-lemma-match, proof-lemma-subterms,
+  proof-local, proof-spine-list, proof-variable, refinement-gamma, replace-integer-projection,
+  replace-utype, same-number-sort, scope-without-value, scoped-clauses, scoped-term,
+  simp-carrier-sort, simp-type-key, string-length-reading, structural-core-opening,
+  structural-core-type-spine, total-call-spine, valid-bv-certificate-spine, valid-clauses,
+  valid-integer-literal, valid-number-literal, valid-proof-reference, valid-term,
+  volatile-borrow-index, with-checked-body-bindings
 
 closed-types: list/List UType -> Bool
 closed-types types = all closed-type types
@@ -1206,7 +1286,6 @@ abstract-float-premise gamma predicate value = if bool/not (valid-type predicate
     Some (URigid id name level KType) -> Some (PCompare Equal (AVariable ("#typed-proposition:" <> simp-type-key predicate)) (AInteger 1))
     Some (UBound id name KType) -> Some (PCompare Equal (AVariable ("#typed-proposition:" <> simp-type-key predicate)) (AInteger 1))
     other -> None
-
 
 -- A frame maps source binders to values, never to another function's binder
 -- IDs. Allocations share one execution counter across calls; local IDs are

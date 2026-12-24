@@ -22,23 +22,31 @@
 --     structural hash (`new-hash == old-hash`), `changed_at` stays backdated
 --     to its previous revision so downstream dependents remain GREEN.
 
-import effect/concurrent/mvar as mvar
-import effect/concurrent/atomic as atomic
-import data/list as list
-import data/bool as bool
-import cinch/query/singleflight-kernel (SfRole, SfOwner, SfWaiter, sf-role-for-owner, sf-resolve-wait)
+import cinch/query/singleflight-kernel (
+  SfOwner, SfRole, SfWaiter, sf-resolve-wait, sf-role-for-owner
+)
 import cinch/query/types
+import data/bool as bool
 import data/list (reverse)
-import data/machine (u8-to-u64, checked-u64-to-i64, bit-and-u64, bit-xor-u64, wrapping-add-i64, wrapping-add-u64, wrapping-mul-u64, wrapping-shr-u64)
-import data/map (Map, empty, lookup, insert, delete, to-list)
+import data/list as list
+import data/machine (
+  bit-and-u64, bit-xor-u64, checked-u64-to-i64, u8-to-u64, wrapping-add-i64, wrapping-add-u64,
+  wrapping-mul-u64, wrapping-shr-u64
+)
+import data/map (Map, delete, empty, insert, lookup, to-list)
 import data/nat (checked-div, checked-from-i64, checked-to-i64, rem)
-import data/option (Option, Some, None)
+import data/option (None, Option, Some)
 import data/string (byte-length, byte-length-i64, get-u8-at, load-le64-at)
-import effect/concurrent/atomic (Atomic, MemoryOrder, Relaxed, Acquire, Release, SeqCst, load, store, fetch-add, fetch-sub)
-import effect/concurrent/mvar (MVar, new-empty, read, read-or-cancel, put)
+import effect/concurrent/atomic (
+  Acquire, Atomic, MemoryOrder, Relaxed, Release, SeqCst, fetch-add, fetch-sub, load, store
+)
+import effect/concurrent/atomic as atomic
+import effect/concurrent/mvar (MVar, new-empty, put, read, read-or-cancel)
+import effect/concurrent/mvar as mvar
 
 export QueryDb, QueryDbSnapshot (..), StrTable
-export str-table-new, str-table-get, str-table-insert, str-table-remove, str-table-modify, str-table-size, str-table-to-list
+export str-table-new, str-table-get, str-table-insert, str-table-remove, str-table-modify,
+  str-table-size, str-table-to-list
 export query-db-new, query-db-revision, query-db-cancel, query-db-clear-cancel, query-db-is-canceled
 export query-db-is-dirty, query-db-clear-dirty, query-db-is-fresh
 export query-db-set-input, query-db-set-input-meta, query-db-get-input-hash
@@ -309,16 +317,16 @@ data InflightEntry a
 
 -- | Concurrent Salsa-style query database parameterized by payload type `a`.
 data QueryDb a
-  | MkQueryDb: Atomic U64                         -- current revision
-    -> Atomic U64                         -- last_changed_at[DurLow]
-    -> Atomic U64                         -- last_changed_at[DurMedium]
-    -> Atomic U64                         -- last_changed_at[DurHigh]
-    -> Atomic Bool                        -- cooperative cancellation_flag
-    -> Atomic Bool                        -- dirty flag for persistence skip
-    -> Atomic U64                         -- monotonic singleflight owner id
-    -> StrTable MemoMeta                  -- permanent lightweight metadata
-    -> PayloadCache a                     -- bounded evictable payloads
-    -> StrTable (InflightEntry a)         -- singleflight in-flight deduplication
+  | MkQueryDb: Atomic U64 -- current revision
+    -> Atomic U64 -- last_changed_at[DurLow]
+    -> Atomic U64 -- last_changed_at[DurMedium]
+    -> Atomic U64 -- last_changed_at[DurHigh]
+    -> Atomic Bool -- cooperative cancellation_flag
+    -> Atomic Bool -- dirty flag for persistence skip
+    -> Atomic U64 -- monotonic singleflight owner id
+    -> StrTable MemoMeta -- permanent lightweight metadata
+    -> PayloadCache a -- bounded evictable payloads
+    -> StrTable (InflightEntry a) -- singleflight in-flight deduplication
     -> QueryDb a
 
 -- | Allocate a fresh `QueryDb` at revision 1 with LRU payload cap `lru-cap`.
@@ -481,7 +489,7 @@ any-dep-changed db metas cur-rev deps verified-at = case deps of
 -- backdating.
 --
 -- `compute` returns `(value, value-hash, recorded-dep-keys, min-durability)`.
-query-db-eval: forall r a. QueryDb a -> list/List String -> QueryKey -> ( [Cancel r, MVar] (a, String, list/List String, Durability)) -> [Cancel r, MVar] QueryOutcome a
+query-db-eval: forall r a. QueryDb a -> list/List String -> QueryKey -> ([Cancel r, MVar] (a, String, list/List String, Durability)) -> [Cancel r, MVar] QueryOutcome a
 query-db-eval db active-stack key compute =
   if query-db-is-canceled db || pollCancel () then QueryCanceled
   else
@@ -524,7 +532,7 @@ recompute-singleflight: forall r a.
   -> String
   -> U64
   -> Option MemoMeta
-  -> ( [Cancel r, MVar] (a, String, list/List String, Durability))
+  -> ([Cancel r, MVar] (a, String, list/List String, Durability))
   -> [Cancel r, MVar] QueryOutcome a
 recompute-singleflight dirty next-id metas payloads inflight k cur-rev prev compute = do
   my-id <- fetch-add next-id (1: U64) Relaxed
@@ -546,7 +554,7 @@ recompute-singleflight dirty next-id metas payloads inflight k cur-rev prev comp
     None ->
       recompute-and-backdate dirty metas payloads k cur-rev prev compute
 
-recompute-and-backdate: forall r a. Atomic Bool -> StrTable MemoMeta -> PayloadCache a -> String -> U64 -> Option MemoMeta -> ( [Cancel r, MVar] (a, String, list/List String, Durability)) -> [Cancel r, MVar] QueryOutcome a
+recompute-and-backdate: forall r a. Atomic Bool -> StrTable MemoMeta -> PayloadCache a -> String -> U64 -> Option MemoMeta -> ([Cancel r, MVar] (a, String, list/List String, Durability)) -> [Cancel r, MVar] QueryOutcome a
 recompute-and-backdate dirty metas payloads k cur-rev prev compute = do
   computed <- compute
   case computed of

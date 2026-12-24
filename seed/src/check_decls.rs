@@ -7890,23 +7890,44 @@ impl Checker {
             }
         }
         flat.extend(row_decls);
-        let mut insert_lint_attr = |attr_name: &str, raw: &str, target: Option<String>| {
-            for part in crate::meta_driver::split_attr_args(raw) {
-                let code = arg_text(part.trim()).trim().trim_matches('"').to_string();
-                if code.is_empty() {
-                    continue;
+        let mut insert_lint_attr =
+            |attr_name: &str, raw: &str, attr_span: ast::Span, target: Option<String>| -> Result<()> {
+                let parts = crate::meta_driver::split_attr_args(raw);
+                let mut codes: Vec<String> = Vec::new();
+                let mut reason: Option<String> = None;
+                for part in parts {
+                    let trimmed = part.trim();
+                    if let Some(rhs) = trimmed
+                        .strip_prefix("reason")
+                        .and_then(|r| r.trim_start().strip_prefix('='))
+                    {
+                        let val = rhs.trim().trim_matches('"').trim().to_string();
+                        if !val.is_empty() {
+                            reason = Some(val);
+                        }
+                        continue;
+                    }
+                    let code = arg_text(trimmed).trim().trim_matches('"').to_string();
+                    if !code.is_empty() {
+                        codes.push(code);
+                    }
                 }
-                if attr_name == "allow" {
-                    self.meta_state.allow_lints.insert((code, target.clone()));
-                } else if attr_name == "deny" {
-                    self.meta_state.deny_lints.insert((code, target.clone()));
+                for code in codes {
+                    if attr_name == "allow" {
+                        self.meta_state
+                            .allow_lint_details
+                            .insert((code.clone(), target.clone()), (reason.clone(), attr_span));
+                        self.meta_state.allow_lints.insert((code, target.clone()));
+                    } else if attr_name == "deny" {
+                        self.meta_state.deny_lints.insert((code, target.clone()));
+                    }
                 }
-            }
-        };
+                Ok(())
+            };
         for a in &all_mod_attrs {
             let an = a.name();
             if an == "allow" || an == "deny" {
-                insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), Some(module.clone()));
+                insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), a.span, Some(module.clone()))?;
             }
         }
         for (decl_attrs, d) in &flat {
@@ -7936,7 +7957,7 @@ impl Checker {
             for a in decl_attrs {
                 let an = a.name();
                 if an == "allow" || an == "deny" {
-                    insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), target.clone());
+                    insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), a.span, target.clone())?;
                 }
             }
         }
@@ -54313,6 +54334,122 @@ impl Checker {
                 }
             }
         }
+        // Demand-populate Step-1 `meta/files` and `meta/cst-nodes` when any
+        // collected `meta rule` or `meta lint` references them.
+        let mut wants_files = false;
+        let mut wants_cst = false;
+        for cr in &self.meta_state.rules {
+            let dbg = format!("{:?}", cr.body);
+            if dbg.contains("meta/files") || dbg.contains("files\"") {
+                wants_files = true;
+            }
+            if dbg.contains("meta/cst-nodes") || dbg.contains("cst-nodes\"") {
+                wants_cst = true;
+            }
+        }
+        if wants_files {
+            if let Some(files_tid) = engine.registry.id_of("meta/files") {
+                let mut dir_counts: HashMap<String, u128> = HashMap::new();
+                let mut file_rows: Vec<(String, String, u128, u128, String)> = Vec::new();
+                for (module, flat) in &self.meta_state.source_decls_snap {
+                    if self.embedded_modules.contains(module) {
+                        continue;
+                    }
+                    let fpath = self
+                        .module_files
+                        .get(module)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{module}.cinch"));
+                    let dir = std::path::Path::new(&fpath)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| ".".to_string());
+                    let (lines, bytes) = std::fs::read_to_string(&fpath)
+                        .map(|txt| (txt.lines().count() as u128, txt.len() as u128))
+                        .unwrap_or_else(|_| {
+                            let max_ln = flat
+                                .iter()
+                                .map(|(_, d)| decl_name_and_kind(d).2.line() as u128)
+                                .max()
+                                .unwrap_or(1);
+                            (max_ln, 0)
+                        });
+                    *dir_counts.entry(dir.clone()).or_insert(0) += 1;
+                    file_rows.push((fpath, module.clone(), lines, bytes, dir));
+                }
+                for (fpath, module, lines, bytes, dir) in file_rows {
+                    let sibs = std::fs::read_dir(&dir)
+                        .ok()
+                        .map(|rd| {
+                            rd.filter_map(|e| e.ok())
+                                .filter(|e| {
+                                    e.path().extension().and_then(|s| s.to_str()) == Some("cinch")
+                                })
+                                .count() as u128
+                        })
+                        .unwrap_or_else(|| *dir_counts.get(&dir).unwrap_or(&1));
+                    engine.insert_fact(
+                        files_tid,
+                        &[
+                            MetaValue::String(fpath),
+                            MetaValue::ModulePath(module),
+                            MetaValue::Nat(lines),
+                            MetaValue::Nat(bytes),
+                            MetaValue::String(dir),
+                            MetaValue::Nat(sibs),
+                        ],
+                    );
+                }
+            }
+        }
+        if wants_cst {
+            if let Some(cst_tid) = engine.registry.id_of("meta/cst-nodes") {
+                for (module, flat) in &self.meta_state.source_decls_snap {
+                    if self.embedded_modules.contains(module) {
+                        continue;
+                    }
+                    let mut next_id = 1u128;
+                    for (_, d) in flat {
+                        let (dname, dkind, dspan) = decl_name_and_kind(d);
+                        let (_, (s_ln, e_ln)) = Self::decl_name_and_line_range(d);
+                        let ln_count = (e_ln.saturating_sub(s_ln) + 1) as u128;
+                        let decl_id = next_id;
+                        next_id += 1;
+                        engine.insert_fact(
+                            cst_tid,
+                            &[
+                                MetaValue::ModulePath(module.clone()),
+                                MetaValue::Nat(decl_id),
+                                MetaValue::Nat(0),
+                                MetaValue::String(dkind.to_string()),
+                                MetaValue::String(dname.clone()),
+                                MetaValue::Nat(ln_count),
+                                MetaValue::Span(dspan.line(), dspan.col()),
+                                MetaValue::String(dname),
+                            ],
+                        );
+                        if let ast::Decl::Equation { eq, .. } = d {
+                            let body_sp = eq.body.span();
+                            let body_id = next_id;
+                            next_id += 1;
+                            engine.insert_fact(
+                                cst_tid,
+                                &[
+                                    MetaValue::ModulePath(module.clone()),
+                                    MetaValue::Nat(body_id),
+                                    MetaValue::Nat(decl_id),
+                                    MetaValue::String("Expr".to_string()),
+                                    MetaValue::String(eq.name.text.clone()),
+                                    MetaValue::Nat(1),
+                                    MetaValue::Span(body_sp.line(), body_sp.col()),
+                                    MetaValue::String(String::new()),
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // Seed `#[allow(...)]` / `#![allow(...)]` and `#[deny(...)]` annotations
         // into `compiler/AllowLint` and `compiler/DenyLint` so `meta lint` `AntiJoin`
         // queries observe them directly.
@@ -54322,13 +54459,24 @@ impl Checker {
                     Some(t) => MetaValue::Symbol(t.clone()),
                     None => MetaValue::String(String::new()),
                 };
+                let (reason_val, sp) = self
+                    .meta_state
+                    .allow_lint_details
+                    .get(&(code.clone(), target_opt.clone()))
+                    .map(|(r, s)| {
+                        (
+                            MetaValue::Option(r.as_ref().map(|txt| Box::new(MetaValue::String(txt.clone())))),
+                            *s,
+                        )
+                    })
+                    .unwrap_or((MetaValue::Option(None), ast::Span::new(1, 1)));
                 engine.insert_fact(
                     allow_tid,
                     &[
                         target_val,
                         MetaValue::String(code.clone()),
-                        MetaValue::Option(None),
-                        MetaValue::Span(1, 1),
+                        reason_val,
+                        MetaValue::Span(sp.line(), sp.col()),
                     ],
                 );
             }
@@ -65631,11 +65779,7 @@ mod draft_03_m1_2d_tests {
         assert!(err_b.contains("E-META-CAPABILITY"), "unexpected (b): {err_b}");
 
         // (c) Dep plugin rule FIRST + App rule SECOND using `decl/here` => `bridge_mod` attributes `decl/here` to app, NOT plugin!
-        let plugin_diag_first = "\
-meta rule warn-first = do
-  m <- meta/modules { path = path \"app\" }
-  warn-at m \"plugin-note\" \"note from plugin\"
-";
+        let plugin_diag_first = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_5");
         let app_here_second = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_3");
         let mut scx_c = StagingCx::default();
         scx_c.entry_modules = vec!["app".into()];
@@ -65655,11 +65799,7 @@ meta rule warn-first = do
         );
 
         // (d) Step4World rule in dep plugin checks `"world"` capability.
-        let plugin_world = "\
-meta rule world-lint = do
-  m <- world/meta/modules
-  warn-at m \"world-check\" \"world module seen\"
-";
+        let plugin_world = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_6");
         let app_world = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_4");
         let mut scx_d_fail = StagingCx::default();
         scx_d_fail.entry_modules = vec!["app".into()];
@@ -65818,11 +65958,7 @@ meta rule world-lint = do
 
     #[test]
     fn m1_3a_reg_r3_scoped_plugin_use_meta_without_deriving_rejected() {
-        let sneak_src = "\
-scoped meta rule sneak-diag = do
-  m <- meta/modules { path = path \"app/main\" }
-  warn-at m \"sneak-code\" \"injected without meta_plugins or deriving\"
-";
+        let sneak_src = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_r3_scoped_plugin_use_meta_without_deriving_rejected_2");
         let app_src = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_r3_scoped_plugin_use_meta_without_deriving_rejected");
         let mut scx = StagingCx::default();
         scx.entry_modules = vec!["app/main".into()];
@@ -65993,54 +66129,7 @@ scoped meta rule sneak-diag = do
     fn meta_typed_rule_query_functions_keep_their_rows() {
         use crate::meta_tables::MetaValue as V;
         let report = meta_typed_rows_check(
-            "\
-import meta/compiler (Scope, package)
-
-data Shape
-  | Circle Int
-  | Square Int
-
-meta table Counts = { via-fn: Nat, inline: Nat, in-fn: Nat }
-meta table Flags = { has: Bool, lacks: Bool }
-meta table Names = { names: String }
-meta table Item = { name: String, n: Nat }
-fact Item { name = \"b\", n = 2 }
-fact Item { name = \"a\", n = 1 }
-
-meta ctors-of: Scope -> Symbol -> Query MetaCtors
-meta ctors-of sc owner = do
-  c <- package/meta/ctors { owner = owner }
-  pure c
-
-meta n-ctors: Symbol -> Nat
-meta n-ctors owner = count (package/meta/ctors { owner = owner })
-
-meta has-ctors: Symbol -> Bool
-meta has-ctors owner = any? (package/meta/ctors { owner = owner })
-
-meta lacks-ctors: Symbol -> Bool
-meta lacks-ctors owner = none? (package/meta/ctors { owner = owner })
-
-meta items: Query Item
-meta items = do
-  i <- Item
-  pure i
-
-meta rule counts = do
-  t <- meta/types { name = \"Shape\" }
-  insert Counts { via-fn = count (ctors-of package t.symbol), inline = count (package/meta/ctors { owner = t.symbol }), in-fn = n-ctors t.symbol }
-
-meta rule flags = do
-  t <- meta/types { name = \"Shape\" }
-  insert Flags { has = has-ctors t.symbol, lacks = lacks-ctors t.symbol }
-
-meta rule sorted = do
-  xs <- sort-by (.n) items
-  insert Names { names = string-join (map (\\r -> r.name) xs) \",\" }
-
-main: Int
-main = 0
-",
+            crate::cinch_corpus::source("src_check_decls", "meta_typed_rule_query_functions_keep_their_rows"),
         )
         .expect("query functions inline into the rules that call them");
         // (a) a query function's count equals the inline query's, and

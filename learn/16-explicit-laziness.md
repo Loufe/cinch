@@ -18,7 +18,7 @@ Prerequisites: [effects and IO](10-effects-and-io.md) for `[IO r]` effect rows, 
 ```cinch
 main: Int
 main =
-  let pending = delay (20 + 22)
+  let pending = delay (\() -> 20 + 22)
   in if force pending == 42 then 0 else 1
 ```
 
@@ -45,7 +45,7 @@ mark v = do
 
 once: [IO r] Int
 once =
-  let pending = delay (mark 65)
+  let pending = delay (\() -> mark 65)
   in if force pending == 1 then 0 else 1
 
 main: [IO r] Int
@@ -60,7 +60,7 @@ Because `Thunk` is affine by default, forcing the same thunk twice fails as a us
 ```cinch
 main: Int
 main =
-  let pending = delay (20 + 22)
+  let pending = delay (\() -> 20 + 22)
       a = force pending
       b = force pending
   in if a + b == 84 then 0 else 1
@@ -142,11 +142,14 @@ mark v = do
   _ <- ioWrite (one-byte v)
   1
 
+body: Unit -> [IO r] Nat
+body _ = mark 65
+
 called-twice: [IO r] Nat
-called-twice = body + body
-  where
-    body: [IO r] Nat
-    body = mark 65
+called-twice = do
+  x <- body ()
+  y <- body ()
+  x + y
 
 demanded-twice: [IO r] Nat
 demanded-twice = cell + cell

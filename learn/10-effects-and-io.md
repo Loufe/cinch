@@ -159,10 +159,10 @@ adjust x =
   in x * s + b
 
 main: Int
-main = reader/run (Settings { scale = 3, offset = 6 }) do
+main = reader/run (Settings { scale = 3, offset = 6 }) (do
   let outer = adjust 4
       inner = local (\c -> Settings { ..c, offset = c.offset + 10 }) (adjust 2)
-  outer + inner + 2
+  outer + inner + 2)
 ```
 
 Because `reader/run` expects a delayed computation, Cinch auto-thunks the `do` block and the `adjust 2` argument without extra `\` wrappers. `adjust` keeps an empty effect row (no `[IO r]`), `local` temporarily updates `Settings` using `Settings { ..c, ... }`, and `main` exits `42`.

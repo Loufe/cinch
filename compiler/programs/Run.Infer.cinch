@@ -1,25 +1,28 @@
 -- Observable rank-one checking, with namespace/export facts retained.
 
-import data/list as list
-import data/string as string
 import cinch/ast
 import cinch/ast/codec (program-unmodeled-count)
-import cinch/parse (parse-program)
 import cinch/check (check-program)
+import cinch/document
+import cinch/infer (elaborate-program)
 import cinch/infer/context (field)
 import cinch/infer/imports (positive)
-import cinch/infer (elaborate-program)
-import cinch/type/syntax (Kind, KEffect, KType, KFun, UType, UArg, UCon, UBound, UEnd, UFun, UFunEff, UMeta, URow, Quant, value-kind)
-import cinch/type/pretty (empty-store, enter-level)
-import cinch/type/subst (fresh-meta, normalize, unify, store-errors, kind-equal)
-import cinch/type (scheme-params, scheme-arity, Scheme, MkScheme, open-scheme)
-import cinch/resolve (resolve-program)
+import cinch/parse (parse-program)
 import cinch/report (Diagnostic, render-diagnostics)
-import cinch/document
+import cinch/resolve (resolve-program)
+import cinch/type (MkScheme, Scheme, open-scheme, scheme-arity, scheme-params)
+import cinch/type/pretty (empty-store, enter-level)
+import cinch/type/subst (fresh-meta, kind-equal, normalize, store-errors, unify)
+import cinch/type/syntax (
+  KEffect, KFun, KType, Kind, Quant, UArg, UBound, UCon, UEnd, UFun, UFunEff, UMeta, URow, UType,
+  value-kind
+)
+import data/list as list
 import data/path (from-string)
+import data/string as string
 import effect/fs (write)
-import text/parse (Outcome, Parsed, Failed)
 import text/lex/token (Span)
+import text/parse (Failed, Outcome, Parsed)
 
 identity-source: String
 identity-source = "module Main where\n  identity :: forall a. a -> a\n  identity x = x\n"
@@ -27,7 +30,7 @@ sequence-source: String
 sequence-source = "module Main where\n  data Seq a where\n    End :: Seq a\n    Link :: a -> Seq a -> Seq a\n"
 positive: list/List String
 positive =
-  [ string/concat identity-source "  main :: Int\n  main = if identity True then identity 0 else 1\n"
+  [string/concat identity-source "  main :: Int\n  main = if identity True then identity 0 else 1\n"
   , "module Main where\n  main :: Int\n  main = let local = \\x -> x in if local True then local 0 else 1\n"
   , "module Main where\n  a :: Bool\n  a = True\n  main :: Int\n  main = let local = ((\\x -> if a then (x :: a) else x) :: forall a. a -> a) in if local True then local 0 else 1\n"
   , string/concat sequence-source "  map-seq :: forall a b. (a -> b) -> Seq a -> Seq b\n  map-seq f End = End\n  map-seq f (Link x xs) = Link (f x) (map-seq f xs)\n  size :: forall a. Seq a -> Int\n  size xs = case xs of End -> 0; Link x rest -> 1 + size rest\n  main :: Int\n  main = size (map-seq (\\x -> x + 1) (Link 1 End))\n"
@@ -59,7 +62,7 @@ positive =
 
 negative: list/List (String, String)
 negative =
-  [ ("module Main where\n  data Crate a where\n    Pack :: a -> Crate a\n  bad :: Crate Bool -> Bool\n  bad value = case value of Pack 0 -> True; Pack n -> False\n  main :: Int\n  main = 0\n", "type mismatch")
+  [("module Main where\n  data Crate a where\n    Pack :: a -> Crate a\n  bad :: Crate Bool -> Bool\n  bad value = case value of Pack 0 -> True; Pack n -> False\n  main :: Int\n  main = 0\n", "type mismatch")
   , ("module Main where\n  data Crate a where\n    Pack :: a -> Crate a\n  bad :: Crate I8 -> Bool\n  bad value = case value of Pack 128 -> True; Pack n -> False\n  main :: Int\n  main = 0\n", "out of range for I8")
   , ("module Main where\n  bad :: forall a. a -> a\n  bad x = 1\n  main :: Int\n  main = 0\n", "type mismatch")
   , ("module Main where\n  bad :: forall a. a -> Int\n  bad x = x\n  main :: Int\n  main = 0\n", "type mismatch")
@@ -190,7 +193,7 @@ malformed-spine-refused =
   let sp = Span 0 0 1 1 in
   let int = TName sp "Int" in
   let ty = TForall sp (TName sp "lost-binders") (TFun sp int int) in
-  let body = DFun sp "identity" [( [PVar sp "x"], EVar sp "x" )] in
+  let body = DFun sp "identity" [([PVar sp "x"], EVar sp "x")] in
   let program = Program sp [Module sp "Main" (decl-spine sp [DSig sp "identity" ty, body])] in
   has-diagnostic "malformed quantified parameter spine" (check-program program)
 
@@ -199,7 +202,7 @@ describe results index = case results of
   list/Nil -> ""
   list/Cons (accepted, errors) rest -> concat-all ["case ", int-to-string index, ": ", errors, "\n", describe rest (index + 1)]
 main: [IO] Int
-main unit = 
+main unit =
   let positives = evaluate-positive positive in
   let negatives = evaluate-negative negative in
   let report = string/concat (describe positives 1) (describe negatives 101) in

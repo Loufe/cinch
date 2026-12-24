@@ -1,36 +1,82 @@
-import data/list as list
-import cinch/nominal (GlobalSymbol)
-import cinch/runtime-ir/resume (prepare-resumptions)
-import cinch/runtime-ir/cache
-import cinch/runtime-ir/discovery
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDecision, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreEvidence, CoreTerm, UniformData, core-constructor-fields, core-data-layout, core-type, handler-abort-mask, handler-capture-mask, handler-closure-classify, handler-parts, map-recursive-functions)
-import cinch/core/ops (CoreClause, CoreDefinition, handler-strip-evidence)
+import algebra/semigroup
+import cinch/borrow (any-borrowed)
 import cinch/core/grind/simplex (erased-pattern)
+import cinch/core/ops (CoreClause, CoreDefinition, handler-strip-evidence)
+import cinch/core/syntax (
+  CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDecision, CDischarge,
+  CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CJoin,
+  CLambda, CLet, CLocal, CMemoScope, CMethod, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive,
+  CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions,
+  CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith,
+  CoreEvidence, CoreTerm, UniformData, core-constructor-fields, core-data-layout, core-type,
+  handler-abort-mask, handler-capture-mask, handler-closure-classify, handler-parts,
+  map-recursive-functions
+)
+import cinch/document
 import cinch/foreign
-import cinch/source-emission
-import cinch/runtime-artifact (runtime-header-format, runtime-header-frame-rc, runtime-header-frame-released-rc)
 import cinch/index
 import cinch/instance
-import cinch/type/syntax (KEffect, KFun, KType, UApp, UCon, UError, UFun, UFunEff, UPi, UProofFun, UType, UUsageArrow)
-import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements)
+import cinch/nominal (GlobalSymbol)
+import cinch/ownership (frame-let-mode, term-is-unique-alloc, term-uses-id)
 import cinch/report
-import algebra/semigroup
-import text/show (nat-to-string)
-import data/list (all)
-import text/lex/token (Span)
+import cinch/runtime-artifact (
+  runtime-header-format, runtime-header-frame-rc, runtime-header-frame-released-rc
+)
+import cinch/runtime-ir/alloc (
+  ExprHooks, allocate-typed, captures-from-patterns, closure, closure-with,
+  concrete-ctor-descriptor, demand-worker, fresh-scoped, materialize-value-ptr, request-demand,
+  store-typed-slots, trace-site
+)
+import cinch/runtime-ir/array (
+  capture-pairs, capture-types, capture-values, ev-apply-words, ev-unpack-args, pattern-types,
+  program-consumed-params, rec-needs-closure, take-types, value-param-llvms, value-sret-info
+)
+import cinch/runtime-ir/cache
+import cinch/runtime-ir/discovery
+import cinch/runtime-ir/foreign (
+  drop-typed-fields-rev, ev-lookup-op-slot, ev-op-sig, ev-row-first-label, frame-rhs-shape,
+  lambda-parameters, program-frame-borrows, subst-given-ev, subst-given-evs
+)
+import cinch/runtime-ir/llvm (
+  all-i64-llvms, apply-ret-needs-sret, class-vector, closure-word-classes, constructor-context,
+  constructor-tag, count-op, data-descriptor, description-escaped, description-field, final-result,
+  load-word, payload-words, request-data, request-shape-for, runtime-source-closure,
+  shape-description, store-fields, store-typed, typed-words, unsupported, val-code, wide-code
+)
+import cinch/runtime-ir/ownership (
+  alloc-last-type, alloc-unbox-handle, apply-one, arena-err-helper, arena-helper-symbol,
+  arena-ok-helper, bool-at-slot, case-scrutinee-only, count-line, deferred-value, emit-bubble-walk,
+  emit-yield-guard, ev-label-hash, field-words, in-loop-locals, program-imported-borrows,
+  reader-run-action, reader-unbox, request-layout, runtime-source-let, single-direct-move-slot,
+  term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-values,
+  unwrap-let-var
+)
+import cinch/runtime-ir/plan (
+  RuntimeContext, WorkerBinding, Writer, arguments, arity, call, cat, constructor, data-declaration,
+  definition-parameters, entry, ev-in-ev-function, fresh, head, insn-parts, insn2, insn3, insn4,
+  insn5, insn6, is-value-type, join, line, line-label, list-null, named, program-borrow-modes,
+  program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters,
+  source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm,
+  value-llvms, wide-type, with-representations, word-class, worker-binding, worker-definition,
+  worker-linkage, worker-open, writer-program
+)
+import cinch/runtime-ir/resume (prepare-resumptions)
+import cinch/source-emission
+import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements)
+import cinch/type/syntax (
+  KEffect, KFun, KType, UApp, UCon, UError, UFun, UFunEff, UPi, UProofFun, UType, UUsageArrow
+)
 import data/array as data-array
-import cinch/borrow (any-borrowed)
-import cinch/ownership (term-uses-id, frame-let-mode, term-is-unique-alloc)
-import cinch/document
 import data/hash-map as hash-map
-import cinch/runtime-ir/plan (RuntimeContext, Writer, arguments, arity, call, cat, constructor, data-declaration, definition-parameters, entry, ev-in-ev-function, fresh, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-null, named, program-borrow-modes, program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, WorkerBinding, worker-binding, worker-definition, worker-linkage, worker-open, writer-program)
-import cinch/runtime-ir/llvm (all-i64-llvms, apply-ret-needs-sret, class-vector, closure-word-classes, constructor-context, constructor-tag, count-op, data-descriptor, description-escaped, description-field, final-result, load-word, payload-words, request-data, request-shape-for, runtime-source-closure, shape-description, store-fields, store-typed, typed-words, unsupported, val-code, wide-code)
-import cinch/runtime-ir/ownership (alloc-last-type, alloc-unbox-handle, apply-one, arena-err-helper, arena-helper-symbol, arena-ok-helper, bool-at-slot, case-scrutinee-only, count-line, deferred-value, emit-bubble-walk, emit-yield-guard, ev-label-hash, field-words, in-loop-locals, program-imported-borrows, reader-run-action, reader-unbox, request-layout, runtime-source-let, single-direct-move-slot, term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-values, unwrap-let-var)
-import cinch/runtime-ir/array (capture-pairs, capture-types, capture-values, ev-apply-words, ev-unpack-args, pattern-types, program-consumed-params, rec-needs-closure, take-types, value-param-llvms, value-sret-info)
-import cinch/runtime-ir/foreign (drop-typed-fields-rev, ev-lookup-op-slot, ev-op-sig, ev-row-first-label, frame-rhs-shape, lambda-parameters, program-frame-borrows, subst-given-ev, subst-given-evs)
-import cinch/runtime-ir/alloc (ExprHooks, allocate-typed, captures-from-patterns, closure, closure-with, concrete-ctor-descriptor, demand-worker, fresh-scoped, materialize-value-ptr, request-demand, store-typed-slots, trace-site)
+import data/list (all)
+import data/list as list
+import text/lex/token (Span)
+import text/show (nat-to-string)
 
-export ev-let-yielding, arena-helper-worker, emit-let, ev-catch-dispatch-worker, ev-dispatch-worker, ev-external-allocator, ev-external-arena-abort, ev-external-arena-run, ev-external-catch, ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle, ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape
+export ev-let-yielding, arena-helper-worker, emit-let, ev-catch-dispatch-worker, ev-dispatch-worker,
+  ev-external-allocator, ev-external-arena-abort, ev-external-arena-run, ev-external-catch,
+  ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle, ev-perform,
+  eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape
 
 #[diverges]
 subst-given-term: String -> CoreEvidence -> CoreTerm -> CoreTerm -> CoreTerm

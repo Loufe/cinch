@@ -11,11 +11,11 @@
 --     irrefutable products/single-constructor types, exhaustive constructor
 --     default elimination, and shared per-arm leaf blocks with SSA phis.
 
-import data/hash-map as hash-map
-import data/list as list
 import algebra/semigroup
 import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
 import data/list (all, any, elem, filter, map, reverse)
+import data/list as list
 import data/option (is-some)
 import text/lex/token (Span)
 import text/scan (string-split-on)
@@ -23,18 +23,39 @@ import text/show (int-to-string, nat-to-string)
 
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/core/ops (CoreClause)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CCase, CCast, CDischarge, CForget, CGuard, CIf, CLet, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CProved, CRefine, CRefineProof, CRequire, CWith, CorePattern, CoreTerm, NicheCtor, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted, PackedField, TransparentData, UnboxedData, ValueData, ValueField, core-data-constructors, core-data-layout)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CCase, CCast, CDischarge, CForget, CGuard, CIf, CLet, CPAs,
+  CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar,
+  CPWild, CProved, CRefine, CRefineProof, CRequire, CWith, CorePattern, CoreTerm, NicheCtor,
+  NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted, PackedField,
+  TransparentData, UnboxedData, ValueData, ValueField, core-data-constructors, core-data-layout
+)
 import cinch/elaboration (checked-scheme)
 import cinch/object (object-constructor-layout)
 import cinch/type (scheme-params, shared-pattern-carrier)
 import cinch/type/syntax (UType)
 
+import cinch/runtime-ir/alloc (
+  decimal, emit-load-at, materialize-value-ptr, read-slot, request-demand, string-pattern,
+  symbol-literal
+)
 import cinch/runtime-ir/cache (Borrowed, Local, SymbolEquality)
-import cinch/runtime-ir/alloc (decimal, emit-load-at, materialize-value-ptr, read-slot, request-demand, string-pattern, symbol-literal)
-import cinch/runtime-ir/llvm (check-niche-range, check-not-sentinels, constructor-tag-for-ptr, constructor-tag-inline, continue-if-cmp, count-op, emit-niche-unpack-field, emit-phi-join, external-binding, field-slot-words, is-single-ctor-data, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, pattern-is-dead, prepare-match, runtime-number, wide-literal)
-import cinch/runtime-ir/plan (Writer, active-niche-layout, arg-word-classes, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, erased-decision-fields, fresh, immediate-literal, insn-parts, insn2, insn5, insn6, inttoptr-word, line, line-label, named, number, pattern-type, raw-integer, row-guarded, source-scheme-classes, term-uses-ev, type-arg-list, value-llvm, wide-scalar, word-type, writer-program)
+import cinch/runtime-ir/llvm (
+  check-niche-range, check-not-sentinels, constructor-tag-for-ptr, constructor-tag-inline,
+  continue-if-cmp, count-op, emit-niche-unpack-field, emit-phi-join, external-binding,
+  field-slot-words, is-single-ctor-data, niche-ctor-lookup, niche-nullary-sentinels,
+  niche-word-literal, pattern-is-dead, prepare-match, runtime-number, wide-literal
+)
+import cinch/runtime-ir/plan (
+  Writer, active-niche-layout, arg-word-classes, base, call, cat, char-word, constructor,
+  continue-if, data-declaration, decision-word-type, erased-decision-fields, fresh,
+  immediate-literal, insn-parts, insn2, insn5, insn6, inttoptr-word, line, line-label, named,
+  number, pattern-type, raw-integer, row-guarded, source-scheme-classes, term-uses-ev,
+  type-arg-list, value-llvm, wide-scalar, word-type, writer-program
+)
 
-export dtree-compile-expr, dtree-compile-expr-reuse, dtree-compile-tail, dtree-compile-clauses, tuple-root-types
+export dtree-compile-expr, dtree-compile-expr-reuse, dtree-compile-tail, dtree-compile-clauses,
+  tuple-root-types
 
 -- ---------------------------------------------------------------------------
 -- Occurrence recipes & pattern-matrix data model
@@ -54,7 +75,7 @@ data OccSpec
 data OccTable = {
   occs: list/List (Nat, OccSpec),
   children: HashMap String (list/List Nat),
-  next-occ: Nat
+  next-occ: Nat,
 }
 
 alloc-occ: OccSpec -> OccTable -> (Nat, OccTable)
@@ -89,14 +110,14 @@ occ-type occspec = case occspec of
 data PatBind = {
   pb-id: Nat,
   pb-ty: UType,
-  pb-occ: Nat
+  pb-occ: Nat,
 }
 
 data DTRow = {
   arm-idx: Nat,
   guarded: Bool,
   cols: list/List (Nat, CorePattern),
-  binds: list/List PatBind
+  binds: list/List PatBind,
 }
 
 data PreparedArm = {
@@ -104,14 +125,14 @@ data PreparedArm = {
   pa-pat: CorePattern,
   pa-body: CoreTerm,
   pa-guarded: Bool,
-  pa-vars: list/List (Nat, UType)
+  pa-vars: list/List (Nat, UType),
 }
 
 data SwitchBranch = {
   sb-key: String,
   sb-cname: Option String,
   sb-occs: list/List Nat,
-  sb-node: Nat
+  sb-node: Nat,
 }
 
 data DTree
@@ -127,7 +148,7 @@ data DTree
 data DTreeDag = {
   dag-by-key: HashMap String Nat,
   dag-nodes: HashMap Nat DTree,
-  dag-next: Nat
+  dag-next: Nat,
 }
 
 empty-dtree-dag: DTreeDag
@@ -916,7 +937,7 @@ build-imm-branches w col-idx occ lits rows tab dag budget = case lits of
 data EmitCache = {
   ec-vals: list/List (Nat, String),
   ec-ptrs: list/List (Nat, String),
-  ec-tags: list/List (Nat, String)
+  ec-tags: list/List (Nat, String),
 }
 
 lookup-str: Nat -> list/List (Nat, String) -> Option String
@@ -1089,21 +1110,21 @@ materialize-binds w tab cache vars binds = case vars of
 data ArmIncoming = {
   ai-arm: Nat,
   ai-blk: String,
-  ai-regs: list/List (Nat, String)
+  ai-regs: list/List (Nat, String),
 }
 
 data NodeIncoming = {
   ni-node: Nat,
   ni-blk: String,
   ni-cache: EmitCache,
-  ni-root-match: Option (String, list/List Nat)
+  ni-root-match: Option (String, list/List Nat),
 }
 
 data EmitAcc = {
   ea-writer: Writer,
   ea-incomings: list/List ArmIncoming,
   ea-node-edges: list/List NodeIncoming,
-  ea-phis: list/List (String, String)
+  ea-phis: list/List (String, String),
 }
 
 find-arm: Nat -> list/List PreparedArm -> Option PreparedArm

@@ -8,51 +8,57 @@
 -- (the exact kernel proved by `by bv_decide` and Models P1-P3 in
 -- `postgres/spec`).
 
-import postgres/wire as wire
-import data/bytes-builder as bytes-builder
 import algebra/semigroup ((<>))
 import category/functor ((<$>))
 import data/bool
 import data/bytes hiding (len)
 import data/bytes-builder (
-  BytesBuilder, push-bytes, finish, format-u64-dec-bytes
+  BytesBuilder, finish, format-u64-dec-bytes, push-bytes
 )
+import data/bytes-builder as bytes-builder
 import data/list
 import data/machine
 import data/nat hiding (rem, sub)
-import data/option hiding (or-else, from-list, map)
-import data/result (Result, Ok, Err, is-ok)
-import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
+import data/option hiding (from-list, map, or-else)
+import data/result (Err, Ok, Result, is-ok)
 import data/sql/dialect (DoubleQuoteIdent, quote-ident)
 import data/sql/kernel as sql-kernel
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new, slice-bytes
+)
 import effect/sql/backend (
-  WireFormat, BinaryFormat, TextFormat, ByteView, byte-view-to-bytes,
-  WireRow, RowDecoder, run-decoder, Error,
-  NoRows, TxAborted, TxDone, PoolClosed, Cancelled, BadConn,
-  DecodeFailed, ProtocolError, ServerError
+  BadConn, BinaryFormat, ByteView, Cancelled, DecodeFailed, Error, NoRows, PoolClosed,
+  ProtocolError, RowDecoder, ServerError, TextFormat, TxAborted, TxDone, WireFormat, WireRow,
+  byte-view-to-bytes, run-decoder
 )
 import effect/stm (
-  STM, atomically, stm-pure, stm-bind, stm-then, tvar-read, tvar-write, tvar-modify, tvar-new-io,
-  tvar-read-io)
+  STM, atomically, stm-bind, stm-pure, stm-then, tvar-modify, tvar-new-io, tvar-read, tvar-read-io,
+  tvar-write
+)
 import function/combinators (($))
 import postgres/auth/scram
 import postgres/kernel (
-  Ready, Broken, TxStatus, TxIdle, TxInBlock, TxFailed, WireEvent, SendStartup, RecvAuthOkPlain,
-  RecvAuthSasl, SendSaslInitial, RecvAuthSaslContinue, SendSaslResponse, RecvAuthSaslFinalVerified,
-  RecvAuthOkAfterSasl, RecvReadyIdle, RecvReadyTx, RecvReadyFailed, SendPipelineStep, SendSync,
-  SendSimpleQuery, RecvErrorResponse, RecvCopyInStart, SendCopyData, SendCopyDone, RecvCopyOutStart,
-  RecvCopyData, RecvCopyDone, ExecListen, FatalTransport, ConnState, conn-init, step-wire)
+  Broken, ConnState, ExecListen, FatalTransport, Ready, RecvAuthOkAfterSasl, RecvAuthOkPlain,
+  RecvAuthSasl, RecvAuthSaslContinue, RecvAuthSaslFinalVerified, RecvCopyData, RecvCopyDone,
+  RecvCopyInStart, RecvCopyOutStart, RecvErrorResponse, RecvReadyFailed, RecvReadyIdle, RecvReadyTx,
+  SendCopyData, SendCopyDone, SendPipelineStep, SendSaslInitial, SendSaslResponse, SendSimpleQuery,
+  SendStartup, SendSync, TxFailed, TxIdle, TxInBlock, TxStatus, WireEvent, conn-init, step-wire
+)
 import postgres/wire (
-  FieldDesc, Notification, ChallengeOk, ChallengeCleartext, ChallengeSasl, ChallengeSaslContinue,
-  ChallengeSaslFinal, BackendMsg, MsgAuth, MsgNegotiateVersion, MsgParamStatus, MsgBackendKey,
-  MsgReadyForQuery, MsgRowDesc, MsgDataRow, MsgCommandComplete, MsgErrorResponse, MsgNoticeResponse,
-  MsgNotification, MsgCopyInResponse, MsgCopyOutResponse, MsgCopyData, MsgCopyDone, encode-ssl-request,
-  encode-startup-v32, encode-startup-v30, encode-cancel-request, encode-sasl-initial,
-  encode-sasl-response, encode-password-cleartext, encode-terminate, encode-simple-query, encode-parse,
-  encode-bind, encode-describe-portal, encode-execute, encode-sync, encode-copy-data, encode-copy-done,
-  encode-copy-binary-header, encode-copy-binary-tuple, encode-copy-binary-trailer,
-  decode-copy-binary-rows, decode-backend-frame, data-row-to-row, parse-command-tag-rows)
-import relation/eq (Eq, (==), (/=))
+  BackendMsg, ChallengeCleartext, ChallengeOk, ChallengeSasl, ChallengeSaslContinue,
+  ChallengeSaslFinal, FieldDesc, MsgAuth, MsgBackendKey, MsgCommandComplete, MsgCopyData,
+  MsgCopyDone, MsgCopyInResponse, MsgCopyOutResponse, MsgDataRow, MsgErrorResponse,
+  MsgNegotiateVersion, MsgNoticeResponse, MsgNotification, MsgParamStatus, MsgReadyForQuery,
+  MsgRowDesc, Notification, data-row-to-row, decode-backend-frame, decode-copy-binary-rows,
+  encode-bind, encode-cancel-request, encode-copy-binary-header, encode-copy-binary-trailer,
+  encode-copy-binary-tuple, encode-copy-data, encode-copy-done, encode-describe-portal,
+  encode-execute, encode-parse, encode-password-cleartext, encode-sasl-initial,
+  encode-sasl-response, encode-simple-query, encode-ssl-request, encode-startup-v30,
+  encode-startup-v32, encode-sync, encode-terminate, parse-command-tag-rows
+)
+import postgres/wire as wire
+import relation/eq (Eq, (/=), (==))
 import relation/ord ((<), (<=), (>), (>=))
 
 export Endpoint, TcpEndpoint, UnixEndpoint, MemoryEndpoint
@@ -65,7 +71,8 @@ export ConnectConfig (..), default-pg-config
 export ExecMeta (..), PipelineOp (..), RawConn (..)
 export connect-pg-raw, raw-close-conn
 export raw-conn-tx-phase, raw-conn-is-broken, raw-conn-is-dirty
-export parse-pg-server-version, raw-negotiated-minor, raw-server-param, raw-server-version-num, raw-is-hot-standby, raw-is-default-read-only
+export parse-pg-server-version, raw-negotiated-minor, raw-server-param, raw-server-version-num,
+  raw-is-hot-standby, raw-is-default-read-only
 export raw-simple-exec, raw-extended-query, raw-extended-exec, raw-pipeline-batch
 export raw-copy-in-binary, raw-copy-out-binary
 export raw-listen, raw-notify, raw-drain-notifications
@@ -333,7 +340,6 @@ raw-conn-is-dirty: forall (r: Region). RawConn r -> [STM] Bool
 raw-conn-is-dirty conn = do
   st <- tvar-read-io conn.kstate
   st.dirty-listen || st.dirty-guc
-
 
 -- | Read the negotiated PostgreSQL wire protocol minor version (`0` for Wire v3.0, `2` for PG18/19 Wire v3.2).
 raw-negotiated-minor: forall (r: Region). RawConn r -> [STM] I32

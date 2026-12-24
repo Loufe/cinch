@@ -6,24 +6,29 @@
 -- edited workspace again and compares symbol sequences, so an edit that
 -- changes what a name refers to is an error rather than a broken build.
 
-import data/hash-map as hash-map
 import algebra/semigroup ((<>))
 import cinch/library
 import cinch/refactor/scope
 import cinch/refactor/sites
 import cinch/refactor/sweep
+import cinch/refactor/types (QualifyOp)
 import data/bool as bool
 import data/hash-map (HashMap, empty, to-list)
+import data/hash-map as hash-map
 import data/list as list
 import data/machine (wrapping-sub-u64)
-import data/string as string
 import data/string (concat-all)
+import data/string as string
 import text/lex/token (Span, span-col, span-end, span-start)
 import text/lex/token as token
-import text/scan (join, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip, string-take)
+import text/scan (
+  join, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip,
+  string-take
+)
 import text/show (nat-to-string)
 
-export PlanContext (..), plan-file, check-identities
+export PlanContext (..), Item (..), plan-file, check-identities, split-items, delete-items,
+  tokens-in, drop-through, but-last, item-name, old-export
 
 data PlanContext = {
   pc-renames: Renames,
@@ -108,16 +113,28 @@ choose-qualified ctx scope aliases symbol =
          None -> case provider of
            None -> Err ("`" <> name <> "` from `" <> home <> "` is not exported where this file can import it")
            Some (path, n) ->
-             let alias = alias-of scope path aliases.al-used
+             let alias = alias-of ctx scope path aliases.al-used
              in Ok (Aliases ((path, alias) : aliases.al-added) (alias : aliases.al-used), alias <> "/" <> n)
 
--- A second import of the same module may share its existing alias.
-alias-of: FileScope -> String -> list/List String -> String
-alias-of scope path used =
-  let base = last-segment path
+requested-qualify-alias: PlanContext -> String -> Option String
+requested-qualify-alias ctx path =
+  list/find-map (\q ->
+    if (q: QualifyOp).qualify-module == path && q.qualify-alias /= ""
+    then Some q.qualify-alias
+    else None) (ctx.pc-renames).rn-qualifies
+
+-- A second import of the same module may share its existing alias, and an
+-- explicit `QualifyOp` alias wins when free.
+alias-of: PlanContext -> FileScope -> String -> list/List String -> String
+alias-of ctx scope path used =
+  let base = case requested-qualify-alias ctx path of
+        Some req -> req
+        None -> last-segment path
       others = list/filter-map (\p -> if ((p: ImportPlan).ip-view).import-path == path then None else Some p.ip-qualifier) scope.fs-plans
       reused = list/any (\p -> ((p: ImportPlan).ip-view).import-path == path && p.ip-qualifier == base) scope.fs-plans
-  in if reused && bool/not (list/elem base others) then base else free-alias path used
+  in if reused && bool/not (list/elem base others) then base
+     else if bool/not (list/elem base others) && bool/not (list/elem base used) then base
+     else free-alias path used
 
 -- ---------------------------------------------------------------- references
 
@@ -285,12 +302,15 @@ import-edits ctx scope facade tokens bare aliases p =
       fresh-lost = list/nub (list/map (\r -> (r: Row).row-new) (still-exported ctx v.import-path p.ip-lost))
   in case (v.import-members, p.ip-lost) of
     (_ : _, _) ->
-      let gone? = \it -> list/elem (item-local it) lost-names
+      let still-bare? = \it -> case old-export ctx v.import-path (item-name it) of
+            Some sym -> in-set? sym bare && fresh-name ctx.pc-renames (item-name it) sym == item-name it
+            None -> False
+          gone? = \it -> list/elem (item-local it) lost-names && bool/not (still-bare? it)
           renamed = rename-items ctx v.import-path (list/filter (\it -> bool/not (gone? it)) listed)
       in if list/all gone? listed then
            -- Nothing is left to select, so the statement becomes the
            -- qualified import its references now use.
-           (let base = if v.import-alias /= "" then v.import-alias else (case list/lookup v.import-path aliases.al-added of Some a -> a; None -> alias-of scope v.import-path aliases.al-used)
+           (let base = if v.import-alias /= "" then v.import-alias else (case list/lookup v.import-path aliases.al-added of Some a -> a; None -> alias-of ctx scope v.import-path aliases.al-used)
                 rest = list/filter (\(path, alias) -> bool/not (path == v.import-path && alias == base)) aliases.al-added
             in (Aliases rest (base : aliases.al-used), [ReplaceSpan v.import-span ("import " <> v.import-path <> " as " <> base)]))
          else (aliases, renamed <> delete-items gone? listed None)
@@ -308,13 +328,14 @@ import-edits ctx scope facade tokens bare aliases p =
                else [InsertAt (wrapping-sub-u64 (span-end v.import-span) 1) (", " <> join ", " (list/map render-name fresh-lost))]))
       else
         -- An open import that now collides selects just what the file uses.
-        let used = list/filter (\r -> in-set? (r: Row).row-symbol bare) p.ip-rows
+        let kept-unresolved = list/filter (\r -> (r: Row).row-old == r.row-new && in-set? r.row-symbol bare) p.ip-lost
+            used = list/filter (\r -> in-set? (r: Row).row-symbol bare) (p.ip-rows <> kept-unresolved)
             names = list/nub (list/map (\r -> render-name (r: Row).row-new) used)
         in case names of
           [] -> case list/lookup v.import-path aliases.al-added of
             Some alias ->
               (Aliases (list/filter (\(path, a) -> path /= v.import-path) aliases.al-added) aliases.al-used, [ReplaceSpan v.import-span ("import " <> v.import-path <> " as " <> alias)])
-            None -> (aliases, [ReplaceSpan v.import-span ("import " <> v.import-path <> " as " <> alias-of scope v.import-path aliases.al-used)])
+            None -> (aliases, [ReplaceSpan v.import-span ("import " <> v.import-path <> " as " <> alias-of ctx scope v.import-path aliases.al-used)])
           _ -> (aliases, [ReplaceSpan v.import-span (wrap-names (import-head v <> " (") names)])
 
 still-exported: PlanContext -> String -> list/List Row -> list/List Row
@@ -347,7 +368,7 @@ surviving-names ctx m path =
       rows = case module-identity ctx.pc-index path of Some source -> source.mi-surface; None -> []
       rn = ctx.pc-renames
       kept = list/filter (\n -> bool/not (in-set? (n: NamedSymbol).ns-symbol mine.sf-dropped)) rows
-      full-types = fully-exported ctx path [] 
+      full-types = fully-exported ctx path []
       heads = list/foldl (\acc n -> if in-set? (n: NamedSymbol).ns-symbol full-types then hash-map/insert n.ns-symbol True acc else acc) empty kept
   in list/filter-map (\n ->
     let symbol = (n: NamedSymbol).ns-symbol

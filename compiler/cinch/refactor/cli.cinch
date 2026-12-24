@@ -7,32 +7,42 @@
 --     [--kind value|type|class|constructor|field] [--owner <Type>]
 --     [--root <dir>] [--dry-run|--write]
 
-import data/list as list
 import algebra/semigroup ((<>))
 import cinch/library
 import cinch/refactor/apply
 import cinch/refactor/rules
 import cinch/refactor/types
 import data/bool (not)
-import data/bytes (bytes-data, len-i64)
-import data/list (List, Nil, Cons, reverse)
-import data/option (Option, None, Some)
-import data/result (Result, Ok, Err)
-import data/string (to-bytes, concat, concat-all)
-import text/scan (string-drop, string-starts-with, join, string-split-on)
+import data/bytes (len-i64)
+import data/list (Cons, List, Nil, reverse)
+import data/list as list
+import data/machine (wrapping-add-i64, wrapping-sub-i64)
+import data/option (None, Option, Some)
+import data/result (Err, Ok, Result)
+import data/string (concat, concat-all, to-bytes)
+import prim/sys as sys
+import text/scan (join, string-drop, string-split-on, string-starts-with)
 import text/show (nat-to-string)
 
-export run-codemod-cli, run-refactor-cli
+export run-codemod-cli, run-refactor-cli, run-fix-rename-cli, run-fix-qualify-cli,
+  run-fix-imports-cli, run-fix-codemod-cli
 
-foreign import ccall "write" c-write-fd: I32 -> I64 -> I64 -> [IO] I64
+#[diverges]
+write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
+write-fd-loop fd buf i =
+  let len = len-i64 buf in
+  if i >= len then ()
+  else case sys/write fd buf i (wrapping-sub-i64 len i) of
+    Err _ -> ()
+    Ok 0 -> ()
+    Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
 
-write-str: forall r. String -> [IO r] Unit
+write-str: String -> [IO] Unit
 write-str s = case ioWrite (to-bytes s) of _ -> ()
 
-write-err: forall r. String -> [IO r] Int
+write-err: String -> [IO] Int
 write-err msg = do
-  let bs = to-bytes (msg <> "\n")
-  _ <- c-write-fd 2 (bytes-data bs) (len-i64 bs)
+  _ <- write-fd-loop 2 (to-bytes (msg <> "\n")) 0
   1
 
 codemod-usage: String
@@ -53,6 +63,9 @@ data CodemodArgs = {
 
 default-codemod-args: CodemodArgs
 default-codemod-args = CodemodArgs None "." False False []
+
+default-fix-codemod-args: CodemodArgs
+default-fix-codemod-args = CodemodArgs None "." True False []
 
 take-next: List String -> Option (String, List String)
 take-next args = case args of
@@ -126,8 +139,8 @@ run-codemod-with cfg ws rf = case with-cli-plugins ws rf cfg.ca-plugins of
       _ <- write-str (summary-line cfg.ca-write summary)
       0
 
-run-codemod-cli: forall r. List String -> [IO r] Int
-run-codemod-cli args = case parse-codemod-args args default-codemod-args of
+run-codemod-cli-with: forall r. CodemodArgs -> List String -> [IO r] Int
+run-codemod-cli-with init-cfg args = case parse-codemod-args args init-cfg of
   Err msg -> write-err msg
   Ok cfg ->
     if cfg.ca-rule-file == None && cfg.ca-plugins == [] && not cfg.ca-list-plugins then
@@ -147,6 +160,12 @@ run-codemod-cli args = case parse-codemod-args args default-codemod-args of
             Some rule-path -> case load-rule-file rule-path of
               Err e -> write-err e
               Ok rule-file -> run-codemod-with cfg ws rule-file
+
+run-codemod-cli: forall r. List String -> [IO r] Int
+run-codemod-cli args = run-codemod-cli-with default-codemod-args args
+
+run-fix-codemod-cli: forall r. List String -> [IO r] Int
+run-fix-codemod-cli args = run-codemod-cli-with default-fix-codemod-args args
 
 data RenameArgs = {
   ra-module: String,
@@ -192,24 +211,130 @@ parse-rename-args args cfg = case args of
       parse-rename-args rest (RenameArgs cfg.ra-module cfg.ra-from cfg.ra-to cfg.ra-kind cfg.ra-owner (string-drop 7 w) cfg.ra-write)
     else Err ("cinch refactor: unknown option `" <> w <> "`\n" <> refactor-usage)
 
-run-rename-cli: forall r. List String -> [IO r] Int
-run-rename-cli args = case parse-rename-args args default-rename-args of
+run-rename-cli-with: forall r. String -> RenameArgs -> List String -> [IO r] Int
+run-rename-cli-with label init-cfg args = case parse-rename-args args init-cfg of
   Err msg -> write-err msg
   Ok cfg -> do
     ws-res <- load-workspace cfg.ra-root
     case ws-res of
-      Err e -> write-err ("cinch refactor: " <> library-error-text e)
+      Err e -> write-err (label <> ": " <> library-error-text e)
       Ok ws ->
         let op = RenameOperation (RenameOp cfg.ra-module cfg.ra-kind cfg.ra-from cfg.ra-to cfg.ra-owner)
             rules = RuleFile 1 [op] [] [] False False
         in case apply-rule-file cfg.ra-write ws rules of
-          Err e -> write-err ("cinch refactor: " <> e)
+          Err e -> write-err (label <> ": " <> e)
           Ok summary -> do
-            _ <- write-str ("cinch refactor: " <> nat-to-string summary.summary-edits <> " edit(s) across " <> nat-to-string summary.summary-files <> " file(s) (" <> (if cfg.ra-write then "write" else "dry-run") <> ")\n")
+            _ <- write-str (label <> ": " <> nat-to-string summary.summary-edits <> " edit(s) across " <> nat-to-string summary.summary-files <> " file(s) (" <> (if cfg.ra-write then "write" else "dry-run") <> ")\n")
             0
+
+run-rename-cli: forall r. List String -> [IO r] Int
+run-rename-cli args = run-rename-cli-with "cinch refactor" default-rename-args args
+
+run-fix-rename-cli: forall r. List String -> [IO r] Int
+run-fix-rename-cli args = run-rename-cli-with "cinch fix rename" (RenameArgs "" "" "" "value" "" "." True) args
+
+qualify-usage: String
+qualify-usage =
+  "usage: cinch fix qualify --module <module> [--alias <alias>] [paths...] [--root <dir>] [--dry-run|--write]\n"
+
+imports-usage: String
+imports-usage =
+  "usage: cinch fix imports [paths...] [--root <dir>] [--dry-run|--write]\n"
+
+data QualifyArgs = {
+  qa-module: String,
+  qa-alias: String,
+  qa-files: List String,
+  qa-root: String,
+  qa-write: Bool,
+}
+
+last-mod-seg: String -> String
+last-mod-seg m = case list/last (string-split-on "/" m) of
+  Some s -> s
+  None -> m
+
+#[diverges]
+parse-qualify-args: List String -> QualifyArgs -> Result String QualifyArgs
+parse-qualify-args args cfg = case args of
+  [] ->
+    if cfg.qa-module == "" then Err qualify-usage
+    else
+      let chosen = if cfg.qa-alias == "" then last-mod-seg cfg.qa-module else cfg.qa-alias
+      in Ok (QualifyArgs cfg.qa-module chosen (reverse cfg.qa-files) cfg.qa-root cfg.qa-write)
+  "--module" : rest -> case take-next rest of
+    Some (v, more) -> parse-qualify-args more (QualifyArgs v cfg.qa-alias cfg.qa-files cfg.qa-root cfg.qa-write)
+    None -> Err qualify-usage
+  "--alias" : rest -> case take-next rest of
+    Some (v, more) -> parse-qualify-args more (QualifyArgs cfg.qa-module v cfg.qa-files cfg.qa-root cfg.qa-write)
+    None -> Err qualify-usage
+  "--root" : rest -> case take-next rest of
+    Some (v, more) -> parse-qualify-args more (QualifyArgs cfg.qa-module cfg.qa-alias cfg.qa-files v cfg.qa-write)
+    None -> Err qualify-usage
+  "--dry-run" : rest -> parse-qualify-args rest (QualifyArgs cfg.qa-module cfg.qa-alias cfg.qa-files cfg.qa-root False)
+  "--write" : rest -> parse-qualify-args rest (QualifyArgs cfg.qa-module cfg.qa-alias cfg.qa-files cfg.qa-root True)
+  w : rest ->
+    if string-starts-with "--module=" w then
+      parse-qualify-args rest (QualifyArgs (string-drop 9 w) cfg.qa-alias cfg.qa-files cfg.qa-root cfg.qa-write)
+    else if string-starts-with "--alias=" w then
+      parse-qualify-args rest (QualifyArgs cfg.qa-module (string-drop 8 w) cfg.qa-files cfg.qa-root cfg.qa-write)
+    else if string-starts-with "--root=" w then
+      parse-qualify-args rest (QualifyArgs cfg.qa-module cfg.qa-alias cfg.qa-files (string-drop 7 w) cfg.qa-write)
+    else if string-starts-with "-" w then
+      Err ("cinch fix qualify: unknown option `" <> w <> "`\n" <> qualify-usage)
+    else
+      parse-qualify-args rest (QualifyArgs cfg.qa-module cfg.qa-alias (w : cfg.qa-files) cfg.qa-root cfg.qa-write)
+
+run-fix-qualify-cli: forall r. List String -> [IO r] Int
+run-fix-qualify-cli args = case parse-qualify-args args (QualifyArgs "" "" [] "." True) of
+  Err msg -> write-err msg
+  Ok cfg -> do
+    ws-res <- load-workspace cfg.qa-root
+    case ws-res of
+      Err e -> write-err ("cinch fix qualify: " <> library-error-text e)
+      Ok ws ->
+        let op = QualifyOperation (QualifyOp cfg.qa-module cfg.qa-alias cfg.qa-files)
+            rules = RuleFile 1 [op] [] [] False False
+        in case apply-rule-file cfg.qa-write ws rules of
+          Err e -> write-err ("cinch fix qualify: " <> e)
+          Ok summary -> do
+            _ <- write-str ("cinch fix qualify: " <> nat-to-string summary.summary-edits <> " edit(s) across " <> nat-to-string summary.summary-files <> " file(s) (" <> (if cfg.qa-write then "write" else "dry-run") <> ")\n")
+            0
+
+#[diverges]
+parse-imports-args: List String -> String -> Bool -> List String -> Result String (String, Bool, List String)
+parse-imports-args args root should-write files = case args of
+  [] -> Ok (root, should-write, reverse files)
+  "--root" : rest -> case take-next rest of
+    Some (v, more) -> parse-imports-args more v should-write files
+    None -> Err imports-usage
+  "--dry-run" : rest -> parse-imports-args rest root False files
+  "--write" : rest -> parse-imports-args rest root True files
+  w : rest ->
+    if string-starts-with "--root=" w then
+      parse-imports-args rest (string-drop 7 w) should-write files
+    else if string-starts-with "-" w then
+      Err ("cinch fix imports: unknown option `" <> w <> "`\n" <> imports-usage)
+    else
+      parse-imports-args rest root should-write (w : files)
+
+run-fix-imports-cli: forall r. List String -> [IO r] Int
+run-fix-imports-cli args = case parse-imports-args args "." True [] of
+  Err msg -> write-err msg
+  Ok (root, should-write, files) -> do
+    ws-res <- load-workspace root
+    case ws-res of
+      Err e -> write-err ("cinch fix imports: " <> library-error-text e)
+      Ok ws -> case apply-import-cleanup should-write files ws of
+        Err e -> write-err ("cinch fix imports: " <> e)
+        Ok summary -> do
+          _ <- write-str ("cinch fix imports: " <> nat-to-string summary.summary-edits <> " edit(s) across " <> nat-to-string summary.summary-files <> " file(s) (" <> (if should-write then "write" else "dry-run") <> ")\n")
+          0
 
 run-refactor-cli: forall r. List String -> [IO r] Int
 run-refactor-cli args = case args of
   "rename" : rest -> run-rename-cli rest
+  "qualify" : rest -> run-fix-qualify-cli ("--dry-run" : rest)
+  "imports" : rest -> run-fix-imports-cli ("--dry-run" : rest)
   [] -> write-err refactor-usage
   other : rest -> write-err ("cinch refactor: unknown subcommand `" <> other <> "`\n" <> refactor-usage)

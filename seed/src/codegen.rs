@@ -21509,6 +21509,23 @@ int main(void) {{
     }
 
     #[test]
+    fn lent_worker_calls_a_tailcc_body_with_its_declared_convention() {
+        // A lending worker uses the C convention, even on targets where
+        // the cycle it calls uses tailcc. Both signatures are one word.
+        let forward = |id, dest| fndef(id, &["x"], app(g(dest), vec![v(0)]));
+        let mut prog = main_prog(
+            vec![forward("T.lend", "T.ping"), forward("T.ping", "T.pong"), forward("T.pong", "T.ping")],
+            app(g("T.lend"), vec![n(0)]),
+        );
+        prog.lent_entries.insert("T.lend".into(), crate::core::LentEntry::Local);
+        let ir = emit(&prog).expect("emit");
+        let body = ir.split("define i64 @\"T.lend#tail\"").nth(1)
+            .and_then(|r| r.split("\n}\n").next()).expect("C worker");
+        assert!(body.contains("call tailcc i64 @\"T.ping#cc\""), "{body}");
+        assert!(!body.contains("musttail"), "{body}");
+    }
+
+    #[test]
     fn a_tail_group_narrows_only_when_its_prototypes_agree() {
         // On a 32-bit target a `Nat`/`Int` or pointer position crosses at
         // `csize`. A mutual tail call is `musttail`, which needs the

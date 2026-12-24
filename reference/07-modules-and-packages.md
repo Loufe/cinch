@@ -40,6 +40,7 @@ Instantiation occurs at the `import` site, passing arguments in parentheses befo
 ```cinch
 import data/string as string
 import api
+import data/string as string
 import tally (step-up) as up
 import tally (step-down) as down
 
@@ -434,7 +435,6 @@ An equation immediately beneath a method's signature provides its default body. 
 <!-- cinch:project group=modules-default file=main.cinch exit=0 stdout="10" -->
 ```cinch
 import api (Label, label, level)
-import inst (Box)
 import data/nat
 import data/string as string
 

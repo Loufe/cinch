@@ -1393,7 +1393,7 @@ mod tests {
 
     #[test]
     fn native_list_and_higher_order_evaluation() {
-        let env = PromotedEnv::with_builtins();
+        let mut env = PromotedEnv::with_builtins();
         let list = PVal::from_list(vec![PVal::Nat(2), PVal::Nat(3), PVal::Nat(4)], None)
             .to_ty()
             .unwrap();
@@ -1408,13 +1408,28 @@ mod tests {
         let prod = env.eval_to_iterm("data/list.product", &[list.clone()]).unwrap();
         assert_eq!(prod, ITerm::Num("24".into()));
 
-        // Partial symbolic append: `data/list.append [2, 3] rest` -> `Cons 2 (Cons 3 rest)`
+        // Exercise the promoted ++ operator on a symbolic tail. Registering
+        // data/list.append as a builtin would also intercept the library's
+        // proofs about append and join-lists.
+        let ns = Ty::Adt(crate::known::LIST.into(), vec![Ty::Nat]);
+        env.register(PromotedFn {
+            identity: "Main.concat".into(),
+            type_params: vec![],
+            param_tys: vec![ns.clone(), ns.clone()],
+            ret_ty: ns,
+            returns_idx: false,
+            body: PromotedBody::Expr(Arc::new(PExpr::BinOp {
+                op: PBinOp::ListAppend,
+                lhs: Box::new(PExpr::Var(0)),
+                rhs: Box::new(PExpr::Var(1)),
+            })),
+        });
         let prefix = PVal::from_list(vec![PVal::Nat(2), PVal::Nat(3)], None)
             .to_ty()
             .unwrap();
         let rest = Ty::Param("rest".into());
         let app = env
-            .eval_to_ty("data/list.append", &[prefix, rest.clone()])
+            .eval_to_ty("Main.concat", &[prefix, rest.clone()])
             .unwrap();
         let expected_app = PVal::from_list(vec![PVal::Nat(2), PVal::Nat(3)], Some(PVal::Neutral(rest)))
             .to_ty()

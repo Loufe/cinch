@@ -9,90 +9,94 @@
 -- deterministic end-to-end testing of Producer, Consumer, Group, AdminClient,
 -- Transaction, SASL, and Kafka Streams with zero external broker dependencies.
 
-import data/mutable/var as var
-import kafka/errors as errors
-import kafka/protocol/wire as wire
-import data/list as list
-import data/string as string
 import data/bool
 import data/bytes hiding (get-u8)
 import data/bytes/build as build
 import data/core
-import data/list hiding (Nil, Cons, List)
+import data/list hiding (Cons, List, Nil)
+import data/list as list
 import data/machine
-import data/mutable/var (Var, read, write, modify)
+import data/mutable/var (Var, modify, read, write)
+import data/mutable/var as var
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
-import kafka/common (TopicPartition, topic-partition-eq, list-append)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, get-u8-at, length, load-le64-at,
+  load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import kafka/client/kernel (idem-accept-commit, idem-advance-seq, idem-broker-check)
+import kafka/common (TopicPartition, list-append, topic-partition-eq)
 import kafka/errors (NetworkError, UnknownError, mk-kafka-error)
-import kafka/protocol/primitives
-import kafka/protocol/wire (put-i16-be, put-i32-be, run-put, get-i16-be, get-raw-bytes)
-import kafka/protocol/message
-import kafka/protocol/api-versions
-import kafka/protocol/record-batch (
-  Attributes, default-attributes, Record, mk-record, RecordBatch, mk-record-batch, Abort, Commit,
-  encode-control-record-key, encode-record-batch, decode-record-batch)
-import kafka/client/kernel (idem-accept-commit, idem-broker-check, idem-advance-seq)
+import kafka/errors as errors
 import kafka/network/frame-parser
 import kafka/network/transport
-import kafka/protocol/generated/request-header as ReqHdr
-import kafka/protocol/generated/response-header as RespHdr
+import kafka/protocol/api-versions
+import kafka/protocol/generated/add-offsets-to-txn-request as AotReq
+import kafka/protocol/generated/add-offsets-to-txn-response as AotResp
+import kafka/protocol/generated/add-partitions-to-txn-request as AptReq
+import kafka/protocol/generated/add-partitions-to-txn-response as AptResp
 import kafka/protocol/generated/api-versions-response as AvResp
-import kafka/protocol/generated/metadata-request as MReq
-import kafka/protocol/generated/metadata-response as MResp
-import kafka/protocol/generated/produce-request as PReq
-import kafka/protocol/generated/produce-response as PResp
+import kafka/protocol/generated/consumer-group-heartbeat-request as CghReq
+import kafka/protocol/generated/consumer-group-heartbeat-response as CghResp
+import kafka/protocol/generated/create-partitions-request as CpReq
+import kafka/protocol/generated/create-partitions-response as CpResp
+import kafka/protocol/generated/create-topics-request as CtReq
+import kafka/protocol/generated/create-topics-response as CtResp
+import kafka/protocol/generated/delete-groups-request as DelGReq
+import kafka/protocol/generated/delete-groups-response as DelGResp
+import kafka/protocol/generated/delete-topics-request as DtReq
+import kafka/protocol/generated/delete-topics-response as DtResp
+import kafka/protocol/generated/describe-cluster-response as DcResp
+import kafka/protocol/generated/describe-configs-request as DcfgReq
+import kafka/protocol/generated/describe-configs-response as DcfgResp
+import kafka/protocol/generated/describe-groups-request as DgReq
+import kafka/protocol/generated/describe-groups-response as DgResp
+import kafka/protocol/generated/end-txn-request as EtReq
+import kafka/protocol/generated/end-txn-response as EtResp
 import kafka/protocol/generated/fetch-request as FReq
 import kafka/protocol/generated/fetch-response as FResp
+import kafka/protocol/generated/find-coordinator-request as FcReq
+import kafka/protocol/generated/find-coordinator-response as FcResp
+import kafka/protocol/generated/heartbeat-request as HbReq
+import kafka/protocol/generated/heartbeat-response as HbResp
+import kafka/protocol/generated/init-producer-id-request as IpiReq
+import kafka/protocol/generated/init-producer-id-response as IpiResp
+import kafka/protocol/generated/join-group-request as JgReq
+import kafka/protocol/generated/join-group-response as JgResp
+import kafka/protocol/generated/leave-group-request as LgReq
+import kafka/protocol/generated/leave-group-response as LgResp
+import kafka/protocol/generated/list-groups-response as ListGResp
 import kafka/protocol/generated/list-offsets-request as LoReq
 import kafka/protocol/generated/list-offsets-response as LoResp
+import kafka/protocol/generated/metadata-request as MReq
+import kafka/protocol/generated/metadata-response as MResp
 import kafka/protocol/generated/offset-commit-request as OcReq
 import kafka/protocol/generated/offset-commit-response as OcResp
 import kafka/protocol/generated/offset-fetch-request as OfReq
 import kafka/protocol/generated/offset-fetch-response as OfResp
-import kafka/protocol/generated/find-coordinator-request as FcReq
-import kafka/protocol/generated/find-coordinator-response as FcResp
-import kafka/protocol/generated/join-group-request as JgReq
-import kafka/protocol/generated/join-group-response as JgResp
-import kafka/protocol/generated/sync-group-request as SgReq
-import kafka/protocol/generated/sync-group-response as SgResp
-import kafka/protocol/generated/heartbeat-request as HbReq
-import kafka/protocol/generated/heartbeat-response as HbResp
-import kafka/protocol/generated/leave-group-request as LgReq
-import kafka/protocol/generated/leave-group-response as LgResp
-import kafka/protocol/generated/describe-groups-request as DgReq
-import kafka/protocol/generated/describe-groups-response as DgResp
-import kafka/protocol/generated/list-groups-response as ListGResp
-import kafka/protocol/generated/delete-groups-request as DelGReq
-import kafka/protocol/generated/delete-groups-response as DelGResp
-import kafka/protocol/generated/create-topics-request as CtReq
-import kafka/protocol/generated/create-topics-response as CtResp
-import kafka/protocol/generated/delete-topics-request as DtReq
-import kafka/protocol/generated/delete-topics-response as DtResp
-import kafka/protocol/generated/create-partitions-request as CpReq
-import kafka/protocol/generated/create-partitions-response as CpResp
-import kafka/protocol/generated/init-producer-id-request as IpiReq
-import kafka/protocol/generated/init-producer-id-response as IpiResp
-import kafka/protocol/generated/add-partitions-to-txn-request as AptReq
-import kafka/protocol/generated/add-partitions-to-txn-response as AptResp
-import kafka/protocol/generated/add-offsets-to-txn-request as AotReq
-import kafka/protocol/generated/add-offsets-to-txn-response as AotResp
-import kafka/protocol/generated/end-txn-request as EtReq
-import kafka/protocol/generated/end-txn-response as EtResp
-import kafka/protocol/generated/txn-offset-commit-request as TocReq
-import kafka/protocol/generated/txn-offset-commit-response as TocResp
-import kafka/protocol/generated/sasl-handshake-request as ShReq
-import kafka/protocol/generated/sasl-handshake-response as ShResp
+import kafka/protocol/generated/produce-request as PReq
+import kafka/protocol/generated/produce-response as PResp
+import kafka/protocol/generated/request-header as ReqHdr
+import kafka/protocol/generated/response-header as RespHdr
 import kafka/protocol/generated/sasl-authenticate-request as SaReq
 import kafka/protocol/generated/sasl-authenticate-response as SaResp
-import kafka/protocol/generated/describe-cluster-response as DcResp
-import kafka/protocol/generated/consumer-group-heartbeat-request as CghReq
-import kafka/protocol/generated/consumer-group-heartbeat-response as CghResp
+import kafka/protocol/generated/sasl-handshake-request as ShReq
+import kafka/protocol/generated/sasl-handshake-response as ShResp
 import kafka/protocol/generated/share-group-heartbeat-request as SghReq
 import kafka/protocol/generated/share-group-heartbeat-response as SghResp
-import kafka/protocol/generated/describe-configs-request as DcfgReq
-import kafka/protocol/generated/describe-configs-response as DcfgResp
+import kafka/protocol/generated/sync-group-request as SgReq
+import kafka/protocol/generated/sync-group-response as SgResp
+import kafka/protocol/generated/txn-offset-commit-request as TocReq
+import kafka/protocol/generated/txn-offset-commit-response as TocResp
+import kafka/protocol/message
+import kafka/protocol/primitives
+import kafka/protocol/record-batch (
+  Abort, Attributes, Commit, Record, RecordBatch, decode-record-batch, default-attributes,
+  encode-control-record-key, encode-record-batch, mk-record, mk-record-batch
+)
+import kafka/protocol/wire (get-i16-be, get-raw-bytes, put-i16-be, put-i32-be, run-put)
+import kafka/protocol/wire as wire
 
 export PartitionLog (..), TopicState (..), GroupState (..), Fault (..)
 export ClusterState (..), Cluster
@@ -107,27 +111,23 @@ data PartitionLog = {
   batches: list/List RecordBatch,
   next-offset: I64,
   log-start-offset: I64,
-
 }
 data TopicState = {
   name: String,
   partitions: list/List PartitionLog,
   configs: list/List (String, KafkaString),
-
 }
 data MockCommittedOffset = {
   group-id: String,
   tp: TopicPartition,
   offset: I64,
   metadata: String,
-
 }
 data MockGroupMember = {
   group-instance-id: KafkaString,
   member-id: String,
   protocol-metadata: Bytes,
   assignment: Bytes,
-
 }
 data GroupState = {
   group-id: String,
@@ -136,20 +136,17 @@ data GroupState = {
   protocol-name: String,
   leader-id: String,
   members: list/List MockGroupMember,
-
 }
 data Fault = {
   api-key: I16,
   error-code: I16,
   remaining: I32,
-
 }
 -- Transactional records remain in the log. Open ranges hold back the LSO;
 -- resolved abort ranges are sent to read_committed consumers with markers.
 data MockTxnPartition = {
   tp: TopicPartition,
   first-offset: I64,
-
 }
 data MockTransaction = {
   transactional-id: String,
@@ -159,14 +156,12 @@ data MockTransaction = {
   partitions: list/List MockTxnPartition,
   groups: list/List String,
   pending-offsets: list/List MockCommittedOffset,
-
 }
 data MockAbortedTxn = {
   tp: TopicPartition,
   producer-id: I64,
   first-offset: I64,
   last-offset: I64,
-
 }
 data ClusterState = {
   cluster-id: String,
@@ -181,7 +176,6 @@ data ClusterState = {
   transactions: list/List MockTransaction,
   aborted-transactions: list/List MockAbortedTxn,
   sasl-plain-user: Option (String, String),
-
 }
 data Cluster (r: Region)
   | MkMockCluster: Var r ClusterState -> Cluster r
@@ -1305,7 +1299,6 @@ handle-describe-configs ver body st = case DcfgReq/decode ver body of
     case DcfgResp/encode ver resp of
       Err we -> Err (mk-kafka-error NetworkError (wire/error-message we))
       Ok encoded -> Ok (st, encoded)
-
 
 remove-topic: String -> list/List TopicState -> list/List TopicState
 remove-topic name xs = case xs of

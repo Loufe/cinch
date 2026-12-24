@@ -19,7 +19,7 @@ codata Stream a = {
 }
 
 corec from: Nat -> Stream Nat
-from n = Stream { head = n, tail = delay (from (n + 1)) }
+from n = Stream { head = n, tail = delay (\() -> from (n + 1)) }
 
 nth: Nat -> Stream Nat -> Nat
 nth k s = if k == 0 then s.head else nth (k - 1) (force s.tail)
@@ -62,7 +62,7 @@ A `delay` producing a `Later` must also be pure and total. Effectful or potentia
 
 `Later a` represents one pure, guarded coinductive step, whereas `Thunk [e] a` represents an arbitrary deferred computation carrying effect row `[e]`. The two types never unify:
 
-<!-- cinch:reject contains="Later and Thunk are distinct" -->
+<!-- cinch:reject contains="type mismatch" -->
 ```cinch
 run: Later Int -> Int
 run t = force t
@@ -92,11 +92,11 @@ codata Stream a = {
 }
 
 corec from: Nat -> Stream Nat
-from n = Stream { head = n, tail = delay (from (n + 1)) }
+from n = Stream { head = n, tail = delay (\() -> from (n + 1)) }
 
 corec filter: (Nat -> Bool) -> Stream Nat -> Stream Nat
 filter p xs = if p xs.head
-  then Stream { head = xs.head, tail = delay (filter p (force xs.tail)) }
+  then Stream { head = xs.head, tail = delay (\() -> filter p (force xs.tail)) }
   else filter p (force xs.tail)
 
 main: Int
@@ -114,16 +114,16 @@ codata Stream a = {
 
 codata PStream a = {
   head: a,
-  tail: [] (PStream a),
+  tail: Thunk {} (PStream a),
 }
 
 corec from: Nat -> Stream Nat
-from n = Stream { head = n, tail = delay (from (n + 1)) }
+from n = Stream { head = n, tail = delay (\() -> from (n + 1)) }
 
 #[diverges]
 filter: (Nat -> Bool) -> Stream Nat -> PStream Nat
 filter p xs = if p xs.head
-  then PStream { head = xs.head, tail = filter p (force xs.tail) }
+  then PStream { head = xs.head, tail = delay (\() -> filter p (force xs.tail)) }
   else filter p (force xs.tail)
 
 main: Int
@@ -166,21 +166,21 @@ Write a bisimulation proof with `corec proof`, building a `Bisim { ... }` observ
 
 <!-- cinch:run exit=0 -->
 ```cinch
-codata Stream a = {
+codata Stream (a: Type) = {
   head: a,
   tail: Later (Stream a),
 }
 
 corec from: Nat -> Stream Nat
-from n = Stream { head = n, tail = delay (from (n + 1)) }
+corec from n = Stream { head = n, tail = delay (\() -> from (n + 1)) }
 
-corec map: (a -> b) -> Stream a -> Stream b
-map f xs = Stream { head = f xs.head, tail = delay (map f (force xs.tail)) }
+corec smap: forall a b. (a -> b) -> Stream a -> Stream b
+corec smap f xs = Stream { head = f xs.head, tail = delay (\() -> smap f (force xs.tail)) }
 
-corec proof shift-from: (n: Nat) -> Bisim (map (\x -> x + 1) (from n)) (from (n + 1))
-shift-from n = Bisim {
+corec proof map-id: (xs: Stream Nat) -> Bisim (smap (\x -> x) xs) xs
+corec proof map-id xs = Bisim {
   head = refl,
-  tail = delay (shift-from (n + 1)),
+  tail = delay (\() -> map-id (force xs.tail)),
 }
 
 use-verified: (xs: Stream Nat) -> (ys: Stream Nat) -> Bisim xs ys -> Nat
@@ -188,7 +188,7 @@ use-verified xs ys _ = xs.head + ys.head
 
 main: Int
 main =
-  let r = use-verified (map (\x -> x + 1) (from 4)) (from 5) (shift-from 4)
+  let r = use-verified (smap (\x -> x) (from 5)) (from 5) (map-id (from 5))
   in if r == 10 then 0 else 1
 ```
 

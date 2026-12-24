@@ -34,6 +34,10 @@ Architecture and design documents for the Cinch language, compilers (`seed/` and
 ### Safety, verification & ecosystem
 - [**Safety, no-faults & verification**](safety-and-verification.md) — Bulletproof/no-faults execution model, resource exhaustion boundaries, compile-time safety assertions (JPL profile), verified primitives, and formal verification roadmap.
 - [**Negative testing, property testing & mutation testing**](testing-and-mutation.md) — Compile-time `#[compile_fail]`, automatic vacuity checks, `Effect.Test.Property` (`Sample` / `MutateValue` / algebraic laws), Core-level `cinch mutate`, and language-level pure-Cinch `#[mutator]` plugins.
+- [**Linting, architectural deslopping & AI-slop guardrails**](lint-and-deslop.md) — `cinch lint` and `cinch fix` bridging relational `meta` queries with exactprint/identity-verified codemods, Ousterhoutian `DiagPicture` diagrams, and subset-monotone `.cinch-lint.baseline` ratchets.
+- [**Wholesale HLint & production rule catalog**](hlint-catalog.md) — Full mapping of upstream HLint (`src/Hint/*.hs` + `data/hlint.yaml`) and production boundary/SQL/test rules with strictness, effect, `%1` linearity, and `NaN` guards.
+- [**Conventional code formatter (`cinch fmt`)**](formatter.md) — Zero-config Draft 0.3 Wadler-Lindig formatter over `ConcreteFile` + `TriviaMap` with mandatory lexical-tightness & AST roundtrip verification.
+- [**Consolidated CLI hierarchy**](cli-hierarchy.md) — Two-level verb/noun CLI tree (`fmt` / `lint` / `fix`, `verify`, `emit`, `meta`, `pkg`, `doc`, `daemon`) and `-C` / `-V` / `-W,-D,-A` / `-Z` option namespaces.
 - [**Package management & registry**](package-management.md) — Content-addressed release identity (`package_id`), checked interface compatibility, lockfiles, base-library package split, official packages, registry protocol, and SLSA provenance.
 - [**Standard library architecture**](stdlib-architecture.md) — Arrays, mutable containers, datetime, JSON representation, and Go standard-library parity tracking (`stdlib-surface.json`).
 - [**Roadmap & open decisions**](roadmap.md) — Active engineering priorities and unsettled design questions.

@@ -1,88 +1,169 @@
-
-import data/hash-map as hash-map
-import data/list as list
-import cinch/nominal (GlobalSymbol)
 import algebra/semigroup
-import cinch/core/syntax (CorePattern, CPVar, CPWild, CPAs, CPConstructor, CPInt, CPProof, CPErasedValue, CoreTerm, CUse, CLocal, CInt, CApply, CApplyEff, CLet, CIf, CCase, CAlternative, CAlternativesEnd, CPrimitive, CArgument, CArgumentsEnd, CMethod, CProved, CRefine, CForget, CCast, CRequire, CDischarge, CPolyElim, CoreData, CoreConstructor, ValueField, ValueData, NicheData, NicheCtor, NicheNullary, core-data-name, core-data-layout, core-data-constructors, core-type)
-import cinch/core/ops (CoreDefinition, CoreClause)
-import cinch/core/syntax (DataLayout, UniformData, TransparentData, UnboxedData, UnpackedRecord, CStructData, PolyNicheData, RecordSlot, OrdinarySlot, ProductSlot, PackedField, NichePayload, NichePtr, NicheShifted, NicheNanF64, NichePacked, core-data-kind, core-data-params, runtime-term-children)
-import cinch/core/syntax (CLambda, CTuple)
+import cinch/body-contract (
+  ForeignPrimitiveBody, InlinePrimitiveBody, PrimitiveFragment, RuntimePrimVariant,
+  RuntimePrimitive, binding-function
+)
+import cinch/body-scope (BodyScope, body-scope-from-list, body-slot, push-body-slot)
+import cinch/builtin (mvar-plan, scalar-intrinsic)
+import cinch/core (
+  CoreSourceEvent, core-event-implementation, core-event-profile, core-event-scheme
+)
+import cinch/core-body (dense-definition-document)
+import cinch/core/bytes (core-sources-data, core-sources-definitions)
 import cinch/core/contract-ops (checked-core-method-body)
 import cinch/core/grind/simplex (core-sources-profile, indexed-source-definition)
-import cinch/core/bytes (core-sources-data, core-sources-definitions)
-import cinch/core (CoreSourceEvent, core-event-scheme, core-event-implementation, core-event-profile)
-import cinch/body-contract (RuntimePrimitive, InlinePrimitiveBody, ForeignPrimitiveBody, PrimitiveFragment, RuntimePrimVariant, binding-function)
-import cinch/target (isa-llvm-features)
-import cinch/core-body (dense-definition-document)
-import cinch/type/syntax (Quant, carrier-tree, kind-tree)
-import cinch/runtime-abi (runtime-abi-int)
-import cinch/runtime-artifact (selected-runtime-binding-hash, RuntimeBuiltinOperation, RuntimeNatAdd, RuntimeNatSub, RuntimeNatCmp, RuntimeNatFromI64, RuntimeNatToI64, RuntimeBytesLen, RuntimeBytesLenI64, RuntimeBytesGet, RuntimeBytesSet, RuntimeBytesGetU8At, RuntimeBytesSetU8At, runtime-builtin-operation, runtime-builtin-operation-parameters, runtime-builtin-operation-result)
-import cinch/builtin (scalar-intrinsic, mvar-plan)
-import cinch/source-natural-witness (NaturalWitnessStep, NaturalRoot, NaturalLiteral, NaturalAdd, NaturalSub, NaturalMul, NaturalFromI64, NaturalFromUnsignedWord, NaturalChoice)
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast,
+  CDischarge, CForget, CIf, CInt, CLet, CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPInt,
+  CPProof, CPVar, CPWild, CPolyElim, CPrimitive, CProved, CRefine, CRequire, CUse, CoreConstructor,
+  CoreData, CorePattern, CoreTerm, NicheCtor, NicheData, NicheNullary, ValueData, ValueField,
+  core-data-constructors, core-data-layout, core-data-name, core-type
+)
+import cinch/core/syntax (
+  CStructData, DataLayout, NicheNanF64, NichePacked, NichePayload, NichePtr, NicheShifted,
+  OrdinarySlot, PackedField, PolyNicheData, ProductSlot, RecordSlot, TransparentData, UnboxedData,
+  UniformData, UnpackedRecord, core-data-kind, core-data-params, runtime-term-children
+)
+import cinch/core/syntax (CLambda, CTuple)
 import cinch/document
 import cinch/interface (sha256-hex)
-import cinch/total (TotalFunction, TotalGraph, TotalTerm, TotalArguments, term-node, argument-node, total-term, total-graph-term, total-function-graph, total-function-document, total-parameters, LocalTerm, NumberTerm, BoolTerm, PrimitiveTerm, CallTerm, LetTerm, IfTerm, NoArguments, NextArgument)
-import cinch/body-scope (BodyScope, body-scope-from-list, body-slot, push-body-slot)
-import cinch/type/syntax (UType, UCon, UFun, UFunEff, UPi, URefine)
-import cinch/type/subst (refinement-view)
-import cinch/type (scheme-body, scheme-params)
-import data/bool
-import data/int
-import data/list (reverse)
-import data/machine
-import data/hash-map (HashMap, empty)
-import data/nat (saturating-sub)
-import data/option (Option, None, Some)
-import data/result (Result, Ok, Err)
-import data/string (concat, concat-all)
-import text/scan (string-split-on, string-starts-with, string-words)
-import text/show (nat-to-string, int-to-string)
-import cinch/prim-verify/types (MkSemPair, MkSemVal)
+import cinch/nominal (GlobalSymbol)
+import cinch/prim-verify (tv-vector-kernel-receipts)
 import cinch/prim-verify/sat (BitvectorCountermodel)
+import cinch/prim-verify/sat (SourceNaturalCountermodel, SourcePhysicalCountermodel)
+import cinch/prim-verify/sat (run-obligations-cached, run-obligations-cached-with-model)
+import cinch/prim-verify/sat (tv-natural-new-roots)
+import cinch/prim-verify/sem-graph (last-nonempty)
+import cinch/prim-verify/types (MkSemPair, MkSemVal)
 import cinch/prim-verify/types (NBoolConst, NEqBool)
 import cinch/prim-verify/types (OutcomeAssumed, OutcomeOpen, OutcomeVerified)
 import cinch/prim-verify/types (SBool, SBv, SemGraph, SemVal)
-import cinch/prim-verify/sat (SourceNaturalCountermodel, SourcePhysicalCountermodel)
 import cinch/prim-verify/types (TrustReceipt, VerifyOutcome, empty-sem-graph, env-lookup)
 import cinch/prim-verify/types (g-and, g-bool, g-bv, g-bv-bin, g-bv-cast, g-bv-cmp)
 import cinch/prim-verify/types (g-bv-extract, g-bv-pair, g-implies, g-intern, g-not, g-or, g-var)
 import cinch/prim-verify/types (graph-node)
-import cinch/prim-verify/sem-graph (last-nonempty)
 import cinch/prim-verify/types (nat-u64, parse-ir-u128)
 import cinch/prim-verify/types (parse-llvm-type, parse-nat-str)
-import cinch/prim-verify/sat (run-obligations-cached, run-obligations-cached-with-model)
 import cinch/prim-verify/types (strip-module-prefix, sv-poison, sv-type, sv-val)
-import cinch/prim-verify/sat (tv-natural-new-roots)
-import cinch/prim-verify (tv-vector-kernel-receipts)
-import cinch/tv/memory (ActualSourceExecutionContext, MkTvSlotLayout, SourceExecutionContext, SourceResourceModel)
-import cinch/tv/memory (TvAtomicBirth, TvBytes, TvBytesBirth, TvBytesOrigin, TvChoice, TvClosure, TvConstruct, TvFunction)
-import cinch/tv/memory (TvLlvmCallOrigins, TvMemory, TvMemoryEffect, TvNatural, TvNaturalOrigin, TvNaturalStep, TvPod)
-import cinch/tv/memory (TvPrimitive, TvPrimitiveScope, TvRuntimeIsa, TvScalar, TvSourceCursor, TvSourceObservation, TvStack)
-import cinch/tv/memory (TvValue, source-execution-resource-model, source-resource-name, tv-byte-count, tv-coerce-bv)
-import cinch/tv/memory (tv-display-name, tv-field-width, tv-memory-address, tv-memory-congruence, tv-memory-load)
-import cinch/tv/memory (tv-memory-source-context, tv-memory-world-laws, tv-rich-is-dma, tv-rich-widen, tv-source-atomic)
-import cinch/tv/memory (tv-source-bind-abi, tv-source-bytes-type, tv-source-call-cursor, tv-source-child, tv-source-dma-call)
-import cinch/tv/memory (tv-source-event, tv-source-event-signature, tv-source-is-context, tv-source-natural-type)
-import cinch/tv/memory (tv-source-recursive, tv-source-root, tv-source-signature, tv-source-with-induction, tv-strip-prefix)
+import cinch/runtime-abi (runtime-abi-int)
+import cinch/runtime-artifact (
+  RuntimeBuiltinOperation, RuntimeBytesGet, RuntimeBytesGetU8At, RuntimeBytesLen,
+  RuntimeBytesLenI64, RuntimeBytesSet, RuntimeBytesSetU8At, RuntimeNatAdd, RuntimeNatCmp,
+  RuntimeNatFromI64, RuntimeNatSub, RuntimeNatToI64, runtime-builtin-operation,
+  runtime-builtin-operation-parameters, runtime-builtin-operation-result,
+  selected-runtime-binding-hash
+)
+import cinch/source-natural-witness (
+  NaturalAdd, NaturalChoice, NaturalFromI64, NaturalFromUnsignedWord, NaturalLiteral, NaturalMul,
+  NaturalRoot, NaturalSub, NaturalWitnessStep
+)
+import cinch/target (isa-llvm-features)
+import cinch/total (
+  BoolTerm, CallTerm, IfTerm, LetTerm, LocalTerm, NextArgument, NoArguments, NumberTerm,
+  PrimitiveTerm, TotalArguments, TotalFunction, TotalGraph, TotalTerm, argument-node, term-node,
+  total-function-document, total-function-graph, total-graph-term, total-parameters, total-term
+)
+import cinch/tv/llvm (
+  tv-arrow-count, tv-assert-docs, tv-assert-exact-def, tv-assert-natural, tv-assert-node
+)
+import cinch/tv/llvm (
+  tv-call-arity, tv-constructor-data, tv-find-core-def, tv-lower-core-binop, tv-lower-core-term
+)
+import cinch/tv/llvm (
+  tv-memory-equal, tv-memory-initial, tv-memory-with-source, tv-nullary, tv-only-nullaries
+)
+import cinch/tv/llvm (
+  tv-prim-args-list, tv-rich-argument-choices, tv-rich-bind, tv-rich-bind-params, tv-rich-choice
+)
+import cinch/tv/llvm (
+  tv-rich-construct-fields, tv-rich-last-enum-pattern, tv-rich-local, tv-rich-pattern-cond
+)
+import cinch/tv/llvm (
+  tv-rich-patterns-cond, tv-rich-scalar-call, tv-rich-scalars, tv-source-assert-receipts
+)
+import cinch/tv/llvm (
+  tv-source-clause, tv-source-event-document, tv-source-foreign-call, tv-source-has-self-call
+)
+import cinch/tv/llvm (
+  tv-source-induction, tv-source-loop-arguments, tv-source-loop-auxiliary-safe,
+  tv-source-loop-key128
+)
+import cinch/tv/llvm (
+  tv-source-loop-shape, tv-source-mask-effect, tv-source-profile-document, tv-source-raw-vector
+)
+import cinch/tv/llvm (
+  tv-source-reference-clauses, tv-source-run-lines, tv-source-runtime-arguments,
+  tv-source-runtime-pure
+)
+import cinch/tv/llvm (
+  tv-source-runtime-sort, tv-split-values, tv-stack-allocate, tv-type-data, tv-value-count
+)
+import cinch/tv/memory (
+  ActualSourceExecutionContext, MkTvSlotLayout, SourceExecutionContext, SourceResourceModel
+)
+import cinch/tv/memory (
+  TvAtomicBirth, TvBytes, TvBytesBirth, TvBytesOrigin, TvChoice, TvClosure, TvConstruct, TvFunction
+)
+import cinch/tv/memory (
+  TvLlvmCallOrigins, TvMemory, TvMemoryEffect, TvNatural, TvNaturalOrigin, TvNaturalStep, TvPod
+)
+import cinch/tv/memory (
+  TvPrimitive, TvPrimitiveScope, TvRuntimeIsa, TvScalar, TvSourceCursor, TvSourceObservation,
+  TvStack
+)
+import cinch/tv/memory (
+  TvValue, source-execution-resource-model, source-resource-name, tv-byte-count, tv-coerce-bv
+)
+import cinch/tv/memory (
+  tv-display-name, tv-field-width, tv-memory-address, tv-memory-congruence, tv-memory-load
+)
+import cinch/tv/memory (
+  tv-memory-source-context, tv-memory-world-laws, tv-rich-is-dma, tv-rich-widen, tv-source-atomic
+)
+import cinch/tv/memory (
+  tv-source-bind-abi, tv-source-bytes-type, tv-source-call-cursor, tv-source-child,
+  tv-source-dma-call
+)
+import cinch/tv/memory (
+  tv-source-event, tv-source-event-signature, tv-source-is-context, tv-source-natural-type
+)
+import cinch/tv/memory (
+  tv-source-recursive, tv-source-root, tv-source-signature, tv-source-with-induction,
+  tv-strip-prefix
+)
 import cinch/tv/memory (tv-word-ty-for, tv-world-reach)
-import cinch/tv/source (tv-call-value, tv-memory-safe, tv-memory-store, tv-natural-result, tv-scalar-suffix)
-import cinch/tv/source (tv-source-byte-get, tv-source-byte-set, tv-source-natural-binary, tv-source-natural-from-i64)
-import cinch/tv/source (tv-source-natural-new, tv-source-natural-to-i64, tv-source-unsigned-natural, tv-stack-add-pointer)
+import cinch/tv/source (
+  tv-call-value, tv-memory-safe, tv-memory-store, tv-natural-result, tv-scalar-suffix
+)
+import cinch/tv/source (
+  tv-source-byte-get, tv-source-byte-set, tv-source-natural-binary, tv-source-natural-from-i64
+)
+import cinch/tv/source (
+  tv-source-natural-new, tv-source-natural-to-i64, tv-source-unsigned-natural, tv-stack-add-pointer
+)
 import cinch/tv/source (tv-stack-load)
-import cinch/tv/llvm (tv-arrow-count, tv-assert-docs, tv-assert-exact-def, tv-assert-natural, tv-assert-node)
-import cinch/tv/llvm (tv-call-arity, tv-constructor-data, tv-find-core-def, tv-lower-core-binop, tv-lower-core-term)
-import cinch/tv/llvm (tv-memory-equal, tv-memory-initial, tv-memory-with-source, tv-nullary, tv-only-nullaries)
-import cinch/tv/llvm (tv-prim-args-list, tv-rich-argument-choices, tv-rich-bind, tv-rich-bind-params, tv-rich-choice)
-import cinch/tv/llvm (tv-rich-construct-fields, tv-rich-last-enum-pattern, tv-rich-local, tv-rich-pattern-cond)
-import cinch/tv/llvm (tv-rich-patterns-cond, tv-rich-scalar-call, tv-rich-scalars, tv-source-assert-receipts)
-import cinch/tv/llvm (tv-source-clause, tv-source-event-document, tv-source-foreign-call, tv-source-has-self-call)
-import cinch/tv/llvm (tv-source-induction, tv-source-loop-arguments, tv-source-loop-auxiliary-safe, tv-source-loop-key128)
-import cinch/tv/llvm (tv-source-loop-shape, tv-source-mask-effect, tv-source-profile-document, tv-source-raw-vector)
-import cinch/tv/llvm (tv-source-reference-clauses, tv-source-run-lines, tv-source-runtime-arguments, tv-source-runtime-pure)
-import cinch/tv/llvm (tv-source-runtime-sort, tv-split-values, tv-stack-allocate, tv-type-data, tv-value-count)
+import cinch/type (scheme-body, scheme-params)
+import cinch/type/subst (refinement-view)
+import cinch/type/syntax (Quant, carrier-tree, kind-tree)
+import cinch/type/syntax (UCon, UFun, UFunEff, UPi, URefine, UType)
+import data/bool
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/int
+import data/list (reverse)
+import data/list as list
+import data/machine
+import data/nat (saturating-sub)
+import data/option (None, Option, Some)
+import data/result (Err, Ok, Result)
+import data/string (concat, concat-all)
+import text/scan (string-split-on, string-starts-with, string-words)
+import text/show (int-to-string, nat-to-string)
 
 export run-source-comparison-mode, tv-natural-same-meaning, tv-rich-abi-domain, tv-rich-domain
-export tv-rich-equality-fields, tv-rich-fields-from-stack, tv-rich-init, tv-rich-term, tv-source-closure
+export tv-rich-equality-fields, tv-rich-fields-from-stack, tv-rich-init, tv-rich-term,
+  tv-source-closure
 export tv-verify-core-assertion, verify-core-assertion-cached-with-context
 export verify-core-assertion-with-context, verify-core-memory-equivalence-with-context
 

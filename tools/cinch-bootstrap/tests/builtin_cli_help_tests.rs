@@ -37,12 +37,13 @@ fn bare_invocation_and_unknown_flag_print_usage_and_exit_one() {
     let s = Suite::new();
     let bare = bare_run(&s.compiler, s.temp.path(), &[]);
     bare.code(1);
-    bare.has("Usage:");
-    bare.has("--help");
+    assert!(bare.stdout.is_empty(), "{}", bare.stdout);
+    assert!(bare.stderr.contains("Usage:") && bare.stderr.contains("--help"), "{}", bare.stderr);
 
     let bad = bare_run(&s.compiler, s.temp.path(), &["--definitely-unknown-flag"]);
     bad.code(1);
-    bad.has("--help");
+    assert!(bad.stdout.is_empty(), "{}", bad.stdout);
+    assert!(bad.stderr.contains("--help"), "{}", bad.stderr);
 }
 
 #[test]
@@ -107,4 +108,24 @@ fn missing_source_fails_before_loading_interfaces() {
         ],
     );
     p_invalid.code(7);
+}
+
+#[test]
+fn native_help_and_first_program_use_the_same_stage_inputs() {
+    let s = Suite::new();
+    let chapter = fs::read_to_string(s.root.join("learn/01-first-program.md")).unwrap();
+    let example = chapter.split_once("```cinch\n").unwrap().1.split_once("```").unwrap().0;
+    let src = s.source("main.cinch", example);
+    bare_run(&s.compiler, s.temp.path(), &["--check", "main.cinch", "check"]).code(0);
+    for command in ["build", "run"] {
+        for args in [[command, "--help"], ["help", command]] {
+            let help = bare_run(&s.compiler, s.temp.path(), &args);
+            help.code(0);
+            help.has(&format!("--objects CONFIG {command}"));
+            help.has("libcinchruntime.a");
+            help.has("PREFIX.exe");
+        }
+        s.run(&[], command, &["--clang", &clang()], &src, "answer").code(0);
+        assert!(Command::new(s.path("answer.exe")).status().unwrap().success());
+    }
 }

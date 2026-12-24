@@ -1,13 +1,53 @@
-
-import text/lex as lex
-import cinch/ast as ast
-import data/string as string
-import cinch/soa/index (u64-to-nat-clamped)
+import algebra/semigroup
 import cinch/ast
-import cinch/parse/witness (witness-path, witness-suffix, witness-list, witness-value, witness-throw)
+import cinch/ast as ast
+import cinch/parse/island (try-parse-syntax-island)
+import cinch/parse/pattern (
+  ByBuiltIn, ByMacro, ByTacticStep, ByTerm, ByTodo, after-have-assert-body, apply-by-args,
+  expect-colon-t
+)
+import cinch/parse/pattern (
+  expect-punct-t, expect-word-t, finish-app, fold-by-terms, forget-atom-types, forget-token-groups
+)
+import cinch/parse/pattern (
+  group-opens, handler-returns, infix-expression, is-any-tree-close, is-builtin-tactic-name
+)
+import cinch/parse/pattern (
+  is-param-builtin-tactic-name, join-strings-with, let-patterns, local-spine, lower-by-steps
+)
+import cinch/parse/pattern (
+  mark-step-alt, name-atom, parse-macro-call, parse-pat, parse-pats, parse-tactic-arg-groups
+)
+import cinch/parse/pattern (
+  parse-pat-no-tail, parse-tactic-head-path, parse-tactic-lemma-list, parse-tick-symbol-tail,
+  parse-token-tree, parse-value-name
+)
+import cinch/parse/pattern (
+  record-expr-spine, record-field-label, simple-do-group, split-before-by, split-calc-rel,
+  stage-word-t
+)
+import cinch/parse/pattern (
+  starts-atom, starts-by-tactic, starts-layout-tactic-tok, strict-locals, tactic-groups-to-str
+)
+import cinch/parse/quote (is-quote-block-name, parse-quote-block)
+import cinch/parse/token (
+  Fix, LocalFunction, LocalMemo, LocalSignature, LocalStrict, LocalSyntax, clause-stop
+)
+import cinch/parse/token (
+  is-eof-t, is-word-t, list-start-span, lookup-fix, op-expr-of, slice-src, take-region
+)
+import cinch/parse/token (recover-decl)
+import cinch/parse/type (
+  PBad, POk, Ps, bytes-to-string, is-colon-t, is-proj-dot-t, is-punct-t, is-qual-slash-t,
+  op-name-of, token-budget
+)
+import cinch/parse/type (parse-type, parse-type-app, parse-type-atom)
+import cinch/parse/type (sp-of)
+import cinch/parse/witness (
+  witness-list, witness-path, witness-suffix, witness-throw, witness-value
+)
 import cinch/report
-import text/lex (span-start, span-end, span-col, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPrimFrag, TPunct, TLArrowOpt, TOpticDot, TEOF, LToken, lt-virtual, lt-token)
-import text/lex/token (Span)
+import cinch/soa/index (u64-to-nat-clamped)
 import data/array as array
 import data/bool
 import data/bytes
@@ -15,26 +55,19 @@ import data/char
 import data/list
 import data/machine (eq-u64, gt-u64)
 import data/nat hiding (sub)
-import data/option (Option, None, Some)
-import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import text/show (nat-to-string, char-string)
-import algebra/semigroup
-import cinch/parse/type (token-budget, is-colon-t, is-proj-dot-t, is-qual-slash-t, PBad, POk, Ps, bytes-to-string, is-punct-t, op-name-of)
-import cinch/parse/type (parse-type, parse-type-app, parse-type-atom)
-import cinch/parse/type (sp-of)
-import cinch/parse/token (Fix, LocalFunction, LocalMemo, LocalSignature, LocalStrict, LocalSyntax, clause-stop)
-import cinch/parse/token (is-eof-t, take-region, is-word-t, list-start-span, lookup-fix, op-expr-of, slice-src)
-import cinch/parse/token (recover-decl)
-import cinch/parse/pattern (expect-colon-t, ByBuiltIn, ByMacro, ByTacticStep, ByTerm, ByTodo, after-have-assert-body, apply-by-args)
-import cinch/parse/pattern (expect-punct-t, expect-word-t, finish-app, fold-by-terms, forget-atom-types, forget-token-groups)
-import cinch/parse/pattern (group-opens, handler-returns, infix-expression, is-any-tree-close, is-builtin-tactic-name)
-import cinch/parse/pattern (is-param-builtin-tactic-name, join-strings-with, let-patterns, local-spine, lower-by-steps)
-import cinch/parse/pattern (mark-step-alt, name-atom, parse-macro-call, parse-pat, parse-pats, parse-tactic-arg-groups)
-import cinch/parse/pattern (parse-tactic-head-path, parse-tactic-lemma-list, parse-tick-symbol-tail, parse-token-tree, parse-value-name, parse-pat-no-tail)
-import cinch/parse/pattern (record-expr-spine, record-field-label, simple-do-group, split-before-by, split-calc-rel, stage-word-t)
-import cinch/parse/pattern (starts-atom, starts-by-tactic, starts-layout-tactic-tok, strict-locals, tactic-groups-to-str)
-import cinch/parse/island (try-parse-syntax-island)
-import cinch/parse/quote (is-quote-block-name, parse-quote-block)
+import data/option (None, Option, Some)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import text/lex (
+  LToken, TChar, TCon, TEOF, TFloat, TInt, TLArrowOpt, TOp, TOpticDot, TPrimFrag, TPunct, TStr,
+  TTickName, TTickType, TVar, TWord, Token, lt-token, lt-virtual, span-col, span-end, span-start
+)
+import text/lex as lex
+import text/lex/token (Span)
+import text/show (char-string, nat-to-string)
 
 export MachineDraft, MkMachineDraft, at-boundary, dedup-strs, empty-machine-draft, encode-fair-lists
 export finish-machine, parse-atom, parse-bindings, parse-ctor-name, parse-do-statement, parse-expr
@@ -1802,7 +1835,6 @@ parse-alt fuel toks src fix =
 -- ------------------------------------------------------------------
 -- Types.
 -- ------------------------------------------------------------------
-
 
 -- `@T` or `@_`: the explicit type argument of a call. The type is an
 -- atom, so `f @List Int` applies `f` at `List` and then `Int` as a term.

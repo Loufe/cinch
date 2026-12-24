@@ -1,53 +1,76 @@
 -- | cinch/infer/decision: executable decision-predicate elaboration.
 
-import data/list as list
-import data/string as string
-import data/bool as bool
-import cinch/ast
-import cinch/type/syntax (KFun, KType, Kind, Store, UApp, UCompare, UCon, UError, UMeta, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, URefine, UType, add-error)
-import cinch/type/pretty (fresh-id)
-import cinch/type (mono)
-import cinch/type/subst (ascii-carrier, float-carrier, fresh-meta, length-carrier, normalize, ordered-carrier, refinement-view, unify)
-import data/machine (wrapping-i64-to-u64)
-import data/nat (checked-to-i64, saturating-sub)
-import text/scan (string-drop, string-ends-with, string-starts-with, string-take)
-import cinch/promote
-import cinch/index
-import cinch/total
-import cinch/body-contract
-import cinch/guarded
-import cinch/core/syntax (CAlternative, CorePattern, CAlternativesEnd, CArgument, CArgumentsEnd, CCase, CDecision, CError, CForget, CIf, CInt, CLet, CLocal, CPrimitive, CProved, CoreTerm, core-type)
-import cinch/core/ops (normalize-term-types)
-import cinch/core/grind/simplex (decision-type)
-import cinch/core/reduce (scoped-decision-valid)
-import cinch/core/bytes (scoped-prove-subtraction)
-import cinch/instance
-import cinch/nominal (global-data-core-cons, global-data-core-err, global-data-core-nil, global-data-core-none, global-data-core-ok, global-data-core-option, global-data-core-result, global-data-core-some)
-import cinch/document
-import text/lex/token (Span)
 import algebra/semigroup
-import data/array as array
+import cinch/ast
+import cinch/body-contract
+import cinch/core/bytes (scoped-prove-subtraction)
+import cinch/core/grind/simplex (decision-type)
+import cinch/core/ops (normalize-term-types)
+import cinch/core/reduce (scoped-decision-valid)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CArgument, CArgumentsEnd, CCase, CDecision, CError, CForget, CIf,
+  CInt, CLet, CLocal, CPrimitive, CProved, CorePattern, CoreTerm, core-type
+)
+import cinch/document
 import cinch/elaboration (CheckedBinding, ConstructorFamilies)
 import cinch/elaboration (MkLocalBinding)
 import cinch/elaboration (MkValueBinding)
+import cinch/guarded
+import cinch/index
+import cinch/instance
+import cinch/nominal (
+  global-data-core-cons, global-data-core-err, global-data-core-nil, global-data-core-none,
+  global-data-core-ok, global-data-core-option, global-data-core-result, global-data-core-some
+)
+import cinch/promote
+import cinch/total
+import cinch/type (mono)
+import cinch/type/pretty (fresh-id)
+import cinch/type/subst (
+  ascii-carrier, float-carrier, fresh-meta, length-carrier, normalize, ordered-carrier,
+  refinement-view, unify
+)
+import cinch/type/syntax (
+  KFun, KType, Kind, Store, UApp, UCompare, UCon, UError, UMeta, UPropAnd, UPropAscii, UPropFinite,
+  UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropNotNull, UPropOr,
+  UPropOrdered, UPropPositive, URefine, UType, add-error
+)
+import data/array as array
+import data/bool as bool
 import data/list (elem, foldl)
-import effect/state (gets, modify, run, state)
+import data/list as list
+import data/machine (wrapping-i64-to-u64)
 import data/mutable/var (Var)
+import data/nat (checked-to-i64, saturating-sub)
+import data/string as string
+import effect/state (gets, modify, run, state)
+import text/lex/token (Span)
+import text/scan (string-drop, string-ends-with, string-starts-with, string-take)
 
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (primitive-type, same-type)
-import cinch/infer/context (TypeContext, byte-length-binding, context-total-observation, expect-type, math-carrier, predicate-base-carrier, proof-context, string-length-binding)
+import cinch/infer/context (
+  TypeContext, byte-length-binding, context-total-observation, expect-type, math-carrier,
+  predicate-base-carrier, proof-context, string-length-binding
+)
+import cinch/infer/imports (
+  bind-pattern, checked-literal, indexed, proof-branch, proof-facts, reify-argument, term-error,
+  value-locals
+)
 import cinch/infer/promoted (convert)
-import cinch/infer/imports (bind-pattern, checked-literal, indexed, proof-branch, proof-facts, reify-argument, term-error, value-locals)
+import cinch/infer/record (
+  collection-list, decision-boolean, decision-call-name, decision-carrier, decision-copy-out,
+  decision-failure, decision-index, decision-local, decision-math-operator,
+  decision-operand-timeout, decision-operator, negate-float-text, project-comparison
+)
 import cinch/infer/singleton (checked-float-literal)
-import cinch/infer/record (collection-list, decision-boolean, decision-call-name, decision-carrier, decision-copy-out, decision-failure, decision-index, decision-local, decision-math-operator, decision-operand-timeout, decision-operator, negate-float-text, project-comparison)
 
-export DecisionHooks (..), check-try-bind, decision-unary, infer-decision-with, infer-decision-expected-with
+export DecisionHooks (..), check-try-bind, decision-unary, infer-decision-with,
+  infer-decision-expected-with
 
 data DecisionHooks = {
   hook-infer: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> Store -> (CoreTerm, Store),
   hook-check: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store),
-
 }
 #[diverges]
 decision-value: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> UType -> Expr -> Store -> (CoreTerm, Store)
@@ -307,4 +330,3 @@ try-branch cell hooks classes kinds families env locals pat scrutinee body expec
     (scope, core) -> do
       checked <- state cell (hooks.hook-check classes kinds families scope locals body expected)
       TryBranch { pattern = core, body = checked }
-

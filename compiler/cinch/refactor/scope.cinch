@@ -6,16 +6,21 @@
 -- spelling. A facade drops all sides of a collision it re-exports; a file
 -- keeps the binding whose spelling did not change and qualifies the rest.
 
-import data/hash-map as hash-map
 import algebra/semigroup ((<>))
 import cinch/library
 import cinch/refactor/sites
+import cinch/refactor/types (QualifyOp)
 import data/bool as bool
 import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
 import data/list as list
+import data/string as string
+import text/scan (string-ends-with)
 
 export Renames (..), Row (..), Surface (..), ImportPlan (..), FileScope (..)
-export fresh-name, fresh-symbol, home-of, in-set?, build-surfaces, surface-of, file-scope, old-layers, scope-layers
+export fresh-name, fresh-symbol, home-of, in-set?, build-surfaces, surface-of, file-scope,
+  old-layers, scope-layers
+export lowercase-value-name?, matches-qualify-file?
 
 data Renames = {
   rn-symbols: HashMap String String,
@@ -23,6 +28,7 @@ data Renames = {
   rn-owners: HashMap String (String, String),
   rn-bundles: HashMap String String,
   rn-primitives: HashMap String String,
+  rn-qualifies: list/List QualifyOp,
 }
 
 data Row = {
@@ -159,11 +165,11 @@ old-qualified s = prefixed s.scope-qualifier s.scope-selected <> prefixed s.scop
 -- The scope the resolver used, before any rename.
 old-layers: HashMap String String -> ModuleIdentity -> list/List (HashMap String String)
 old-layers prelude m =
-  [ name-table (m.mi-declared <> prefixed m.mi-name m.mi-declared)
+  [name-table (m.mi-declared <> prefixed m.mi-name m.mi-declared)
   , name-table (list/concat-map (\s -> if (s: ImportScope).scope-only then [] else s.scope-selected) m.mi-imports)
   , name-table m.mi-implicit
   , name-table (list/concat-map old-qualified m.mi-imports)
-  , if m.mi-prelude then prelude else empty ]
+  , if m.mi-prelude then prelude else empty]
 
 scope-layers: FileScope -> list/List (HashMap String String)
 scope-layers fs = [fs.fs-declared, fs.fs-bare, fs.fs-implicit, fs.fs-qualified, fs.fs-prelude]
@@ -171,11 +177,27 @@ scope-layers fs = [fs.fs-declared, fs.fs-bare, fs.fs-implicit, fs.fs-qualified, 
 differs?: Option String -> String -> Bool
 differs? found symbol = case found of Some other -> other /= symbol; None -> False
 
-plan-import: Renames -> HashMap String Surface -> (Row -> Bool) -> (ImportView, ImportScope) -> ImportPlan
-plan-import rn surfaces clashes (view, scoped) =
+lowercase-value-name?: String -> Bool
+lowercase-value-name? name = case string/char-at name 0 of
+  Some c -> c == '_' || c >= 'a' && c <= 'z'
+  None -> False
+
+matches-qualify-file?: ModuleIdentity -> QualifyOp -> Bool
+matches-qualify-file? m q = case q.qualify-files of
+  [] -> True
+  files ->
+    let p = (m.mi-file).workspace-module-path
+    in list/any (\f -> f == p || f == m.mi-name || string-ends-with ("/" <> f) p) files
+
+plan-import: Renames -> HashMap String Surface -> list/List QualifyOp -> (Row -> Bool) -> (ImportView, ImportScope) -> ImportPlan
+plan-import rn surfaces qualifies clashes (view, scoped) =
   let rows = list/map (row-of rn) scoped.scope-selected
       dropped = (surface-of surfaces scoped.scope-path).sf-dropped
-      lost? = \r -> in-set? (r: Row).row-symbol dropped || bool/not scoped.scope-only && clashes r
+      forced-qualify? = \r ->
+        bool/not scoped.scope-only
+          && lowercase-value-name? (r: Row).row-new
+          && list/any (\q -> (q: QualifyOp).qualify-module == scoped.scope-path) qualifies
+      lost? = \r -> in-set? (r: Row).row-symbol dropped || forced-qualify? r || bool/not scoped.scope-only && clashes r
       (lost, kept) = list/partition lost? rows
   in ImportPlan view scoped.scope-qualifier scoped.scope-only kept lost
 
@@ -208,7 +230,8 @@ file-scope rn surfaces m =
           || differs? (hash-map/lookup r.row-new rn.rn-primitives) r.row-target)
       clashes = \r -> (r: Row).row-new /= r.row-old
         && (contested? table r || differs? (hash-map/lookup r.row-new declared) r.row-target || bool/not facade && taken-here? r)
-      plans = list/map (plan-import rn surfaces clashes) pairs
+      qualifies-here = if facade then [] else list/filter (matches-qualify-file? m) rn.rn-qualifies
+      plans = list/map (plan-import rn surfaces qualifies-here clashes) pairs
       bare = rows-table (list/concat-map (\p -> if (p: ImportPlan).ip-only then [] else p.ip-rows) plans)
       -- Constructors arrive with their type only while the type itself is
       -- still selected by name.

@@ -4,28 +4,62 @@
 -- constructors, pattern field extraction, and dictionary slots observe
 -- reduced concrete word classes (`Col ctx a -> I32`, etc.).
 
-import data/hash-map as hash-map
-import data/list as list
-import data/option as option
-import cinch/nominal (GlobalSymbol)
-import text/lex/token (Span)
 import algebra/semigroup
 import category/foldable (any, elem)
-import data/hash-map (HashMap, empty)
-import text/scan (string-split-on, string-starts-with)
-import data/string (byte-length, slice)
-import data/list (drop, take)
-import cinch/soa/table (lookup-or)
+import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel,
+  CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle,
+  CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope,
+  CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString,
+  CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef,
+  CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse,
+  CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine,
+  CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith,
+  CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm,
+  core-constructor-fields, core-data-constructors, core-data-name, core-type, map-evidences,
+  term-children
+)
+import cinch/index (
+  IAdd, IApply, IBound, ICodata, ICodataField, IDelay, IForce, ILambda, IMeta, IMultiply, IProj,
+  IRigid, ISubtract, IndexTerm
+)
+import cinch/instance (
+  CoreClass, CoreClassMethod, CoreDictionaryField, CoreInstance, class-method-name,
+  class-method-slot, find-class
+)
+import cinch/nominal (GlobalSymbol)
 import cinch/promote (PromotedFn, is-promoted-fn-name)
-import cinch/instance (CoreClass, CoreClassMethod, CoreDictionaryField, CoreInstance, class-method-name, class-method-slot, find-class)
-import cinch/index (IAdd, IApply, IBound, ICodata, ICodataField, IDelay, IForce, ILambda, IMeta, IMultiply, IProj, IRigid, ISubtract, IndexTerm)
-import cinch/type/syntax (KFun, KValue, Kind, Quant, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, quants-list, type-free-bound, type-text)
+import cinch/runtime-ir/plan (
+  cat, display-global-name, erased-kind, ev-string-hash, list-non-empty, list-null
+)
+import cinch/soa/table (lookup-or)
+import cinch/type (
+  Requirement, Scheme, map-kind-types, map-requirements, map-scheme-types, qualified, scheme-body,
+  scheme-params, scheme-requirements, substitute-bound, with-families-and-promoted
+)
 import cinch/type/pretty (empty-store, lookup-type-family)
 import cinch/type/subst (normalize, substitute-rigid-types)
-import cinch/type (Requirement, Scheme, map-kind-types, map-requirements, map-scheme-types, qualified, scheme-body, scheme-params, scheme-requirements, substitute-bound, with-families-and-promoted)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, core-type, map-evidences, term-children)
-import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
-import cinch/runtime-ir/plan (cat, display-global-name, erased-kind, ev-string-hash, list-non-empty, list-null)
+import cinch/type/syntax (
+  KFun, KValue, Kind, Quant, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd,
+  UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall,
+  UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote,
+  UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp,
+  UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit,
+  UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr,
+  UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire,
+  URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, quants-list, type-free-bound,
+  type-text
+)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (drop, take)
+import data/list as list
+import data/option as option
+import data/string (byte-length, slice)
+import text/lex/token (Span)
+import text/scan (string-split-on, string-starts-with)
 
 export family-layout-errors, specialize-family-layout, type-is-closed
 

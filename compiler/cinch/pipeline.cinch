@@ -1,100 +1,169 @@
-
-import effect/fs as fs
-import effect/process as process
-import data/hash-map as hash-map
-import data/path as path
-import data/list as list
-import cinch/ast (Program, Module, module-decls, module-name-index, decl-spine, Decl, DFun, DTestAttr, TestSpec, TestCaseKind)
-import cinch/check (check-and-retain-with-interfaces-tuned, check-and-retain-with-admitted-interfaces-tuned)
-import cinch/elaboration (CheckedProgram)
-import cinch/core/ops (CoreDefinition)
-import cinch/elaboration (elaboration-core, elaboration-method-scope)
-import cinch/type/syntax (Quant, KType, KFun)
-import cinch/type (scheme-params)
-import cinch/runtime-ir (runtime-library-unit-roots)
-import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned, discover-tests, emit-runtime-test-harness-for-profile-tuned, discover-benchmarks, emit-runtime-bench-harness-for-profile-tuned)
-import cinch/runtime-ir/discovery (DiscoveredTest)
-import cinch/instantiate (emit-with-on-demand-instantiation, library-roots-requested)
-import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned-with-source, library-partial-facts)
-import cinch/parallel (Throughput, CompileTuning, default-tuning, tuning-with-strategy, tuning-is-latency, tuning-is-release)
-import cinch/test-runner (TestCliConfig, parse-test-cli-args, run-mutation-suite, list-tests-output, run-test-suite)
-import cinch/bench-runner (BenchCliConfig, list-benchmarks-output, run-benchmark-suite)
-import cinch/object (RuntimeObject, read-object-unit-roots, object-has-unit-symbol)
-import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files)
-import cinch/object/admission (read-object-runtime-artifact)
-import cinch/runtime-artifact (SelectedRuntimeArtifact)
-import cinch/package-write (PreparedPackage, encode-object-package, finish-package, prepare-package)
-import cinch/parse (parse-program-with-index-tuned)
-import cinch/load (LoadedInterface, ValidatedInterfaces, canonical-interface-validation)
-import cinch/inputs (InterfaceInputs, read-validated-interfaces, read-interface-inputs, interface-package-file)
-import cinch/epoch (compiler-epoch)
-import cinch/object/admission (PackedClient, read-packed-client, packed-client-key, admit-packed-client)
-import cinch/contracts (interface-fixity-headers)
-import cinch/resolve (resolve-program-with, resolve-admitted-signature-overlays)
-import cinch/report (Diagnostic, render-diagnostics, render-source-diagnostics)
-import cinch/export (export-object-interfaces, interface-hash)
-import cinch/interface (fnv-source-hash, sha256-hex)
-import cinch/target (TargetProfile, target-view-program, host-profile)
-import cinch/tv/memory (SourceUnboundedResources, source-execution-context, source-execution-context-with-resource-model, source-execution-resource-assumption)
-import cinch/tv/llvm (TvReport, source-execution-context-with-emission)
-import cinch/tv (validate-program-codegen-with-context, render-tv-reports)
-import cinch/mutate (extract-compile-fail-program, collect-cli-mutation-entries, collect-program-mutants, strip-mutate-and-cf-attrs, check-one-mutant-verify, GeneratedMutant, MutantVerdict, build-schemata-program, render-mutation-json, render-mutation-human)
-import cinch/mutate (prepare-mutation-baseline)
 import algebra/semigroup
-import effect/clock (monotonic-ns)
-import effect/process (command)
+import cinch/ast (
+  DFun, DTestAttr, Decl, Module, Program, TestCaseKind, TestSpec, decl-spine, module-decls,
+  module-name-index
+)
+import cinch/bench-runner (BenchCliConfig, list-benchmarks-output, run-benchmark-suite)
+import cinch/check (
+  check-and-retain-with-admitted-interfaces-tuned, check-and-retain-with-interfaces-tuned
+)
+import cinch/contracts (interface-fixity-headers)
+import cinch/core/ops (CoreDefinition)
 import cinch/document
+import cinch/elaboration (CheckedProgram)
+import cinch/elaboration (elaboration-core, elaboration-method-scope)
+import cinch/epoch (compiler-epoch)
+import cinch/export (export-object-interfaces, interface-hash)
+import cinch/inputs (
+  InterfaceInputs, interface-package-file, read-interface-inputs, read-validated-interfaces
+)
+import cinch/instantiate (emit-with-on-demand-instantiation, library-roots-requested)
+import cinch/interface (fnv-source-hash, sha256-hex)
+import cinch/load (LoadedInterface, ValidatedInterfaces, canonical-interface-validation)
+import cinch/mutate (
+  GeneratedMutant, MutantVerdict, build-schemata-program, check-one-mutant-verify,
+  collect-cli-mutation-entries, collect-program-mutants, extract-compile-fail-program,
+  render-mutation-human, render-mutation-json, strip-mutate-and-cf-attrs
+)
+import cinch/mutate (prepare-mutation-baseline)
+import cinch/object (RuntimeObject, object-has-unit-symbol, read-object-unit-roots)
+import cinch/object/admission (
+  PackedClient, admit-packed-client, packed-client-key, read-packed-client
+)
+import cinch/object/admission (
+  RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files
+)
+import cinch/object/admission (read-object-runtime-artifact)
+import cinch/package-write (PreparedPackage, encode-object-package, finish-package, prepare-package)
+import cinch/parallel (
+  CompileTuning, Throughput, default-tuning, tuning-is-latency, tuning-is-release,
+  tuning-with-strategy
+)
+import cinch/parse (parse-program-with-index-tuned)
+import cinch/pipeline/cli (
+  EmitOnly, ObjectOnly, load-object-client, load-object-view, manifest-target, object-field,
+  object-input-overlaps, object-package-row
+)
+import cinch/pipeline/cli (
+  IrOnly, PipelineMode, RuntimeOutput, ServeEnv, after-check-artifacts-tuned, after-check-tuned
+)
+import cinch/pipeline/cli (
+  after-object-client-tuned, after-parse-tuned, after-parse-with-tuned, after-resolve-tuned,
+  arena-leave, arena-new
+)
+import cinch/pipeline/cli (
+  check-expanded-source, check-expanded-source-raw, check-object-client-tuned, prepare-object-client
+)
+import cinch/pipeline/cli (
+  checked-admitted-source-tuned, checked-object-bytes, checked-source-tuned, target-and-meta-view-io
+)
+import cinch/pipeline/cli (
+  compile-source-interfaces-tuned, complete-build-interfaces-hashed, effective-inlining
+)
+import cinch/pipeline/cli (
+  emit-object-client-query-cached, emit-object-client-tuned, emit-source-interfaces-tuned,
+  emit-target-program-tuned, failure-output
+)
+import cinch/pipeline/cli (
+  object-path-member, object-paths-distinct, object-set, overlay-interface-index, parse-for-tuning
+)
+import cinch/pipeline/cli (
+  phase-arena-first-chunk, pipeline-bad-args, pipeline-check-refused, pipeline-emit-refused,
+  pipeline-roots-requested
+)
+import cinch/pipeline/cli (
+  pipeline-interface-failed, pipeline-ok, pipeline-parse-failed, pipeline-read-failed
+)
+import cinch/pipeline/cli (
+  pipeline-write-failed, profile-tuning, provider-matches-profile, query-cache-config-epoch,
+  refresh-resident-file, refusal-path
+)
+import cinch/pipeline/cli (
+  replace-object-package, retain-resolved-source, serialize-exported-hashed
+)
+import cinch/pipeline/cli (write-build-artifacts-hashed, write-failure, write-runtime-output)
+import cinch/report (Diagnostic, render-diagnostics, render-source-diagnostics)
+import cinch/resolve (resolve-admitted-signature-overlays, resolve-program-with)
+import cinch/runtime-artifact (SelectedRuntimeArtifact)
+import cinch/runtime-ir (
+  discover-benchmarks, discover-tests, emit-runtime-bench-harness-for-profile-tuned,
+  emit-runtime-library-artifact-for-profile-tuned, emit-runtime-test-harness-for-profile-tuned
+)
+import cinch/runtime-ir (
+  emit-runtime-library-artifact-for-profile-tuned-with-source, library-partial-facts
+)
+import cinch/runtime-ir (runtime-library-unit-roots)
+import cinch/runtime-ir/discovery (DiscoveredTest)
+import cinch/target (TargetProfile, host-profile, target-view-program)
+import cinch/test-runner (
+  TestCliConfig, list-tests-output, parse-test-cli-args, run-mutation-suite, run-test-suite
+)
+import cinch/tv (render-tv-reports, validate-program-codegen-with-context)
+import cinch/tv/llvm (TvReport, source-execution-context-with-emission)
+import cinch/tv/memory (
+  SourceUnboundedResources, source-execution-context, source-execution-context-with-resource-model,
+  source-execution-resource-assumption
+)
+import cinch/type (scheme-params)
+import cinch/type/syntax (KFun, KType, Quant)
 import data/bytes (compare, len)
 import data/hash-map (HashMap, empty)
-import data/list (map, reverse, all, any, filter, zip, filter-map, lookup, foldl)
-import data/option (from)
+import data/hash-map as hash-map
 import data/int (from-i64)
+import data/list (all, any, filter, filter-map, foldl, lookup, map, reverse, zip)
+import data/list as list
 import data/machine (div-u64, eq-u64, saturating-sub-u64, wrapping-u64-to-i64)
-import data/nat (to-int, checked-from-i64)
-import data/path (Path, from-string, to-string, is-absolute, normalize, dirname)
+import data/nat (checked-from-i64, to-int)
+import data/option (from)
+import data/path (Path, dirname, from-string, is-absolute, normalize, to-string)
+import data/path as path
 import data/string (from-bytes, from-u64, to-bytes)
+import effect/clock (monotonic-ns)
 import effect/fs (file-meta-size, read, write)
-import text/scan (string-contains, string-starts-with, string-drop)
+import effect/fs as fs
+import effect/process (command)
+import effect/process as process
 import text/lex (bytes-slice)
 import text/parse (Bundle, Failed, Outcome, Parsed, render-bundle)
+import text/scan (string-contains, string-drop, string-starts-with)
 import text/show (nat-to-string)
-import cinch/pipeline/cli (IrOnly, PipelineMode, RuntimeOutput, ServeEnv, after-check-artifacts-tuned, after-check-tuned)
-import cinch/pipeline/cli (after-object-client-tuned, after-parse-tuned, after-parse-with-tuned, after-resolve-tuned, arena-leave, arena-new)
-import cinch/pipeline/cli (check-expanded-source, check-expanded-source-raw, check-object-client-tuned, prepare-object-client)
-import cinch/pipeline/cli (checked-admitted-source-tuned, checked-object-bytes, checked-source-tuned, target-and-meta-view-io)
-import cinch/pipeline/cli (compile-source-interfaces-tuned, complete-build-interfaces-hashed, effective-inlining)
-import cinch/pipeline/cli (emit-object-client-query-cached, emit-object-client-tuned, emit-source-interfaces-tuned, emit-target-program-tuned, failure-output)
-import cinch/pipeline/cli (load-object-client, load-object-view, ObjectOnly, EmitOnly, manifest-target, object-field, object-input-overlaps, object-package-row)
-import cinch/pipeline/cli (object-path-member, object-paths-distinct, object-set, overlay-interface-index, parse-for-tuning)
-import cinch/pipeline/cli (phase-arena-first-chunk, pipeline-bad-args, pipeline-check-refused, pipeline-emit-refused, pipeline-roots-requested)
-import cinch/pipeline/cli (pipeline-interface-failed, pipeline-ok, pipeline-parse-failed, pipeline-read-failed)
-import cinch/pipeline/cli (pipeline-write-failed, profile-tuning, provider-matches-profile, query-cache-config-epoch, refresh-resident-file, refusal-path)
-import cinch/pipeline/cli (replace-object-package, retain-resolved-source, serialize-exported-hashed)
-import cinch/pipeline/cli (write-build-artifacts-hashed, write-failure, write-runtime-output)
 
 export add-object-interfaces, after-check, after-check-artifacts, after-object-client, after-parse
 export after-parse-with, after-resolve, apply-mutation-results, assemble-library-object
-export bench-source-standalone-tuned, bench-source-with-object-tuned, cached-native-ir, check-object-client
-export checked-admitted-source, checked-prepared-source, cleanup-mutation-files, collect-surviving-mutants
-export compile-requested-library-object, compile-requested-library-object-tuned, compile-source-interfaces
+export bench-source-standalone-tuned, bench-source-with-object-tuned, cached-native-ir,
+  check-object-client
+export checked-admitted-source, checked-prepared-source, cleanup-mutation-files,
+  collect-surviving-mutants
+export compile-requested-library-object, compile-requested-library-object-tuned,
+  compile-source-interfaces
 export compile-source-library-object, compile-source-library-object-at
 export compile-source-library-object-at-tuned, compile-source-library-object-roots
 export compile-source-library-object-roots-tuned, complete-build-interfaces, dead-strip-flags
-export emit-source-interfaces, emit-target-program, emit-served-library-object-tuned, ensure-mutation-tests, expand-object-interfaces
-export filter-surviving-verdicts, find-first-existing-file, finish-native-build, finish-native-build-tuned
-export index-object-output-units, initial-verdicts-for-mutants, keep-old-families, latest-family-rows
-export link-object-client, link-object-client-tuned, link-source-with-object, link-source-with-object-tuned
-export link-uncached-client, link-uncached-client-tuned, maybe-bundle-benchmark-lib, mutate-source-tuned
-export mutate-source-with-library, mutation-decls-have-test, mutation-main-test, mutation-result-status
-export mutation-test-declared, mutation-test-modules, mutation-unresolved, native-ir-receipt, object-append
+export emit-source-interfaces, emit-target-program, emit-served-library-object-tuned,
+  ensure-mutation-tests, expand-object-interfaces
+export filter-surviving-verdicts, find-first-existing-file, finish-native-build,
+  finish-native-build-tuned
+export index-object-output-units, initial-verdicts-for-mutants, keep-old-families,
+  latest-family-rows
+export link-object-client, link-object-client-tuned, link-source-with-object,
+  link-source-with-object-tuned
+export link-uncached-client, link-uncached-client-tuned, maybe-bundle-benchmark-lib,
+  mutate-source-tuned
+export mutate-source-with-library, mutation-decls-have-test, mutation-main-test,
+  mutation-result-status
+export mutation-test-declared, mutation-test-modules, mutation-unresolved, native-ir-receipt,
+  object-append
 export object-conditional-methods, object-delete, object-instance-methods, object-interface-closure
 export object-interface-hashes, object-interface-row, object-manifest, object-merge-families
 export object-merge-fields, object-method-field, object-method-fields, object-package-closure
 export object-provider-closure, object-refs, overlay-build-interface-names, prepare-library-object
-export prepare-library-object-tuned, prepare-packed-build, prepare-packed-build-tuned, prepend-new-families
+export prepare-library-object-tuned, prepare-packed-build, prepare-packed-build-tuned,
+  prepend-new-families
 export private-object-contract, publish-library-package, report-bench-failure, report-test-failure
-export resolve-mutate-runtime, run-checked-bench-harness, run-checked-test-harness, run-mutate-parsed
-export run-mutation-artifact, run-source-with-object, run-source-with-object-at, run-verify-codegen-checked
+export resolve-mutate-runtime, run-checked-bench-harness, run-checked-test-harness,
+  run-mutate-parsed
+export run-mutation-artifact, run-source-with-object, run-source-with-object-at,
+  run-verify-codegen-checked
 export runtime-module-output, serialize-exported, test-source-standalone-tuned
 export test-source-with-object-tuned, try-read-first, verify-codegen-all-verified
 export verify-codegen-monomorphic, verify-codegen-reports-failed, verify-codegen-roots
@@ -841,7 +910,7 @@ maybe-bundle-benchmark-lib source src =
       if string-contains "effect/benchmark" text && not (string-contains "module Effect.Benchmark where" text) then
         let src-dir = from-string (dirname (from-string source)) in
         let candidates =
-              [ path/join src-dir (from-string "Effect.Benchmark.cinch")
+              [path/join src-dir (from-string "Effect.Benchmark.cinch")
               , path/join src-dir (from-string "Effect/Benchmark.cinch")
               , from-string "packages/stdlib/Effect/Benchmark.cinch"
               ] in
@@ -1124,7 +1193,7 @@ resolve-mutate-runtime: Option String -> [IO] Option String
 resolve-mutate-runtime explicit = case explicit of
   Some p -> Some p
   None -> find-first-existing-file
-    [ "build/bootstrap/runtime.a"
+    ["build/bootstrap/runtime.a"
     , "seed/runtime/target/release/libcinchruntime.a"
     , "seed/runtime/target/debug/libcinchruntime.a"
     ]

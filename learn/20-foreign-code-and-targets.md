@@ -100,8 +100,11 @@ Borrowing that misaligned field fails immediately with the exact offset and alig
 #[repr(packed)]
 data Packet = { a: U8, b: U32 }
 
-borrow-b: Packet -> Ref region U32
-borrow-b r = borrow r.b
+take-ref: Ref g U32 -> U32
+take-ref x = copyOut x
+
+borrow-b: Packet -> U32
+borrow-b r = take-ref (borrow r.b)
 
 main: Int
 main = 0

@@ -86,7 +86,9 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | `#[derive(C, ...)]` | `data` declaration | Same as a `deriving (C, ...)` clause: one `compiler/DeriveRequest` row per class | No (the derived instances are) |
 | `#[json(option, ...)]` | `data` declaration | Options of the built-in `ToJSON`/`FromJSON` derivers (`field_label`, `sum`, `omit_nothing`, ...), also the request's `options`; an unknown option is an error | No (the derived instances are) |
 | `#[json(flatten)]` | Record field | Marks the field flattened for a JSON deriver; it reads the attribute from `meta/fields.attrs` | No |
-| `#[allow(...)]`, `#[deny(...)]` | Module or declaration | Suppresses or escalates diagnostic codes via `compiler/AllowLint`/`DenyLint` | No |
+| `#[allow(...)]`, `#[deny(...)]` | Module or declaration | Suppresses or escalates lints and diagnostics (non-suppressible safety lints reject `#[allow(...)]`) | No |
+| `#[fmt-skip]` | Declaration | Leaves formatting untouched for the annotated declaration when running `cinch fmt` | No |
+| `#![module-scc("...")]` | Module (inner) | Groups mutually dependent modules under one shared layer name when checking module-boundary lints | No |
 
 ## Relational `meta` tables and lattices
 
@@ -143,9 +145,9 @@ Attributes may sit on the line immediately above their target; layout separators
 
 | Position | Placement | Admitted compiler-owned names |
 | --- | --- | --- |
-| Module (inner) | At top of file (implicit root module) or start of nested `module` block | `meta`, `profile`, `deny-warnings`, `global-allocator`, `no-alloc`, `allow`, `deny` |
+| Module (inner) | At top of file (implicit root module) or start of nested `module` block | `meta`, `profile`, `deny-warnings`, `global-allocator`, `no-alloc`, `allow`, `deny`, `module-scc` |
 | Nested module (outer) | Before `module name` | `meta`, `when` |
-| Declaration | Before signature or declaration | `meta` (any); `when` (top-level); `repr`, `capability`, `delegate` (`data`); `inline`, `noinline`, `unroll`, `cold`, safety assertions, `diverges`, `decreases`, `wrappable`, `allow-wrap`, `no-instrument`, `constant-time` (functions); `invariant`, `liveness`, `recurrence`, `refines` (top-level contract or projection functions naming their target); `byval`, `sret` (`foreign`); `trust-contract` (`foreign import`); `rewrite` (rewrite rules) |
+| Declaration | Before signature or declaration | `meta` (any); `when` (top-level); `fmt-skip`, `allow`, `deny` (any); `repr`, `capability`, `delegate` (`data`); `inline`, `noinline`, `unroll`, `cold`, safety assertions, `diverges`, `decreases`, `wrappable`, `allow-wrap`, `no-instrument`, `constant-time` (functions); `invariant`, `liveness`, `recurrence`, `refines` (top-level contract or projection functions naming their target); `byval`, `sret` (`foreign`); `trust-contract` (`foreign import`); `rewrite` (rewrite rules) |
 | Machine property | Inside `machine` block before property | `invariant`, `liveness`, `refines`, `meta` |
 | Meta declaration | Before `meta table`, `meta lattice`, or `meta rule` | `key`, `check`, `foreign-key`, `private`, `check-conflicts`, `widen-after`, `meta-limit`, `materialize`, `unchecked-lattice`, `lsp-badge`, `allow(meta-cartesian)` |
 | Constructor | Before a `data` constructor | `meta` |

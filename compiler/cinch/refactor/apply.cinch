@@ -4,9 +4,9 @@
 -- are parsed and resolved again before anything reaches disk, and selected
 -- plugins then see that tree. Any error leaves every file untouched.
 
-import data/hash-map as hash-map
 import algebra/semigroup ((<>))
 import cinch/library
+import cinch/refactor/imports (plan-import-cleanup)
 import cinch/refactor/plan
 import cinch/refactor/scope
 import cinch/refactor/sites (name-table)
@@ -14,6 +14,7 @@ import cinch/refactor/sweep
 import cinch/refactor/types
 import data/bool as bool
 import data/hash-map (HashMap, empty, to-list)
+import data/hash-map as hash-map
 import data/list as list
 import data/path (from-string)
 import data/string (from-bytes, to-bytes)
@@ -21,7 +22,7 @@ import effect/fs (rename, write)
 import text/scan (join)
 import text/show (nat-to-string)
 
-export apply-rule-file, library-error-text
+export apply-rule-file, apply-import-cleanup, library-error-text
 
 -- A workspace with edits applied, and what changed to get there.
 data Edited = {
@@ -35,7 +36,10 @@ library-error-text: LibraryError -> String
 library-error-text e = render-library-error e
 
 renames-of: list/List CodemodOp -> list/List RenameOp
-renames-of ops = list/filter-map (\op -> case op of RenameOperation r -> Some r; QualifyOperation q -> None) ops
+renames-of ops = list/filter-map (\op -> case op of RenameOperation r -> Some r; QualifyOperation _ -> None) ops
+
+qualifies-of: list/List CodemodOp -> list/List QualifyOp
+qualifies-of ops = list/filter-map (\op -> case op of RenameOperation _ -> None; QualifyOperation q -> Some q) ops
 
 field-op?: RenameOp -> Bool
 field-op? r = r.rename-kind == "field"
@@ -162,13 +166,18 @@ rule-edits ctx acc m = case plan-file ctx m of
 run-rules: Workspace -> list/List CodemodOp -> Result String (Workspace, Edited)
 run-rules ws operations =
   let ops = renames-of operations
+      qualifies = qualifies-of operations
       index = index-identities ws
       facts = census index ops
-  in case first-error (list/filter-map (check-op facts) ops <> check-fields index ops) of
+      known-mods = list/foldl (\acc m -> hash-map/insert (m: ModuleIdentity).mi-name True acc) empty index.ii-modules
+      qualify-errs = list/filter-map (\q ->
+        if in-set? (q: QualifyOp).qualify-module known-mods then None
+        else Some ("module not found: " <> q.qualify-module)) qualifies
+  in case first-error (list/filter-map (check-op facts) ops <> check-fields index ops <> qualify-errs) of
     Err e -> Err e
     Ok _ ->
       let bundles = list/foldl (\acc m -> list/foldl (\seen (ctor, owner) -> hash-map/insert ctor owner seen) acc (m: ModuleIdentity).mi-bundles) empty index.ii-modules
-          renames = Renames (symbol-table ops) (field-table ops) index.ii-owners bundles (name-table index.ii-primitives)
+          renames = Renames (symbol-table ops) (field-table ops) index.ii-owners bundles (name-table index.ii-primitives) qualifies
           ctx = PlanContext renames index (build-surfaces renames index) (name-table index.ii-prelude) (sweep-table True False ops)
           planned = list/foldl (rule-edits ctx) (Edited [] empty 0 []) index.ii-modules
       in case first-error (list/reverse planned.ed-errors) of
@@ -229,7 +238,7 @@ apply-rule-file: Bool -> Workspace -> RuleFile -> [IO r] Result String CodemodSu
 apply-rule-file should-write ws rules = case resolve-plugin-list ws rules.rule-plugins [] of
   Err e -> Err e
   Ok plugins ->
-    let ruled = case renames-of rules.rule-operations of
+    let ruled = case rules.rule-operations of
           [] -> Ok (ws, Edited [] empty 0 [])
           _ -> run-rules ws rules.rule-operations
     in case ruled of
@@ -248,3 +257,25 @@ apply-rule-file should-write ws rules = case resolve-plugin-list ws rules.rule-p
             let summary = \files -> CodemodSummary files edits (list/length-nat plugins)
             if should-write then (case write-changed changed 0 of Err e -> Err e; Ok files -> Ok (summary files))
                else Ok (summary (list/length-nat changed))
+
+apply-import-cleanup: Bool -> list/List String -> Workspace -> [IO r] Result String CodemodSummary
+apply-import-cleanup should-write filter-paths ws =
+  let index = index-identities ws
+      bundles = list/foldl (\acc m -> list/foldl (\seen (ctor, owner) -> hash-map/insert ctor owner seen) acc (m: ModuleIdentity).mi-bundles) empty index.ii-modules
+      renames = Renames empty empty index.ii-owners bundles (name-table index.ii-primitives) []
+      ctx = PlanContext renames index (build-surfaces renames index) (name-table index.ii-prelude) (sweep-table False False [])
+      step = \acc m ->
+        let edits = plan-import-cleanup ctx filter-paths m
+        in record-change acc (m: ModuleIdentity).mi-file (m.mi-parsed).parse-result-concrete edits
+      planned = list/foldl step (Edited [] empty 0 []) index.ii-modules
+  in case first-error (list/reverse planned.ed-errors) of
+    Err e -> Err e
+    Ok _ ->
+      let next = Workspace ws.workspace-root (list/map (apply-change planned.ed-changed) ws.workspace-files) ws.workspace-manifests
+      in case first-error (check-identities renames index (index-identities next)) of
+        Err e -> Err ("import cleanup would change symbol resolution:\n  " <> e)
+        Ok _ ->
+          let changed = to-list planned.ed-changed
+              summary = \files -> CodemodSummary files planned.ed-edits 0
+          in if should-write then (case write-changed changed 0 of Err e -> Err e; Ok files -> Ok (summary files))
+             else Ok (summary (list/length-nat changed))

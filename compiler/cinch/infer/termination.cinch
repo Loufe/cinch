@@ -2,36 +2,61 @@
 -- arithmetic/shift/div/branch measures, local letrec SCCs), JPL profile
 -- divergence refusal, and post-SCC `redundant-diverges` warning analysis.
 
-import data/hash-map as hash-map
-import data/list as list
-import cinch/nominal (GlobalSymbol, dotted-owner)
 import algebra/semigroup
+import cinch/ast (
+  DCorec, DForeign, DInlineHint, DModuleProfile, DPrim, DProof, DSpec, Decl, decl-name
+)
+import cinch/core/ops (
+  CoreClause, CoreDefinition, core-def-index, scheme-concludes-prop, total-core-has
+)
+import cinch/core/syntax (
+  CAlternative, CApply, CApplyEff, CArgument, CCase, CErasedApply, CGuard, CIf, CLambda, CLet,
+  CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPTuple, CPVar, CPolyElim,
+  CPolyIntro, CPrimitive, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding,
+  CRecursiveBindingsEnd, CRecursiveFunctions, CUse, CWith, CoreData, CoreGiven, CorePattern,
+  CoreTerm, core-type, term-children
+)
+import cinch/document (JArr, JNull, JObj, JStr, Json)
+import cinch/export-type (defining-name)
+import cinch/index (fold-graph-components, graph-neighbors, graph-walk, reverse-graph-edges)
+import cinch/infer/termination/arith (
+  MArrayLen, MBytesLen, MListLen, MStringLen, MVar, MVectorLen, MeasureExpr, TermEnv,
+  arg-arith-with-facts, arith-var, bind-given, bind-let-facts, case-arm-facts, cond-branch-facts,
+  empty-term-env, eval-measure-at, guard-measures-in-term, has-diverge-effect, lookup-let-rhs,
+  parse-decreases-measures, pattern-entry-facts, prove-omega, prove-unsat, refinement-prop,
+  resolve-local-id, scheme-binder-facts, scheme-param-facts, short-global-name, term-arith,
+  type-bounds-for-var, unwrap-app, unwrap-wrappers, with-helpers, with-hyp
+)
+import cinch/logical (check-local-sct, check-runtime-sct-reason, check-runtime-sct-scc-reason)
+import cinch/nominal (GlobalSymbol, dotted-owner)
+import cinch/nominal (interface-global)
+import cinch/parallel (CompileTuning)
+import cinch/proof (
+  AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast,
+  AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth,
+  Proposition, arithmetic-equal
+)
+import cinch/type (Scheme, mono, scheme-body)
+import cinch/type/syntax (Store, UError, UType, add-error)
 import data/bool
 import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
 import data/list (all, any, concat-map, filter, filter-map, length-nat, map, reverse, take)
+import data/list as list
 import data/nat (to-int)
-import data/option (Option, Some, None)
-import data/result (Result, Ok, Err)
+import data/option (None, Option, Some)
+import data/result (Err, Ok, Result)
+import data/string (concat-all, length, pack, unpack)
 import effect/sequencing (OptionSequencing)
-import data/string (pack, length, concat-all, unpack)
 import text/lex/token (Span)
-import text/scan (string-contains, string-drop, string-ends-with, string-index-of, string-split-on, string-starts-with, string-strip)
+import text/scan (
+  string-contains, string-drop, string-ends-with, string-index-of, string-split-on,
+  string-starts-with, string-strip
+)
 import text/show (nat-to-string)
-import cinch/ast (Decl, DCorec, DForeign, DInlineHint, DModuleProfile, DPrim, DProof, DSpec, decl-name)
-import cinch/index (fold-graph-components, graph-walk, graph-neighbors, reverse-graph-edges)
-import cinch/document (Json, JArr, JNull, JObj, JStr)
-import cinch/nominal (interface-global)
-import cinch/proof (ACall, AArgument, AArgumentsEnd, arithmetic-equal, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition)
-import cinch/type/syntax (Store, UError, UType, add-error)
-import cinch/type (Scheme, mono, scheme-body)
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CErasedApply, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CUse, CoreData, CorePattern, CoreTerm, core-type, term-children, CWith, CoreGiven)
-import cinch/core/ops (CoreClause, CoreDefinition, core-def-index, scheme-concludes-prop, total-core-has)
-import cinch/logical (check-local-sct, check-runtime-sct-reason, check-runtime-sct-scc-reason)
-import cinch/parallel (CompileTuning)
-import cinch/export-type (defining-name)
-import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-helpers, with-hyp, bind-given, prove-omega, prove-unsat, arith-var, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, scheme-binder-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
 
-export check-termination-and-redundant-diverges, collect-initial-div, def-owner-mod, imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
+export check-termination-and-redundant-diverges, collect-initial-div, def-owner-mod,
+  imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
 
 data CallSite = {
   cs-callee: String,

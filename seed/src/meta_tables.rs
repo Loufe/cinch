@@ -2806,6 +2806,40 @@ impl TableRegistry {
             &["site_id"],
             false,
         );
+        add_set(
+            &mut r,
+            "meta/files",
+            TableStep::Step1Parse,
+            PopulationMode::DemandDriven,
+            vec![
+                col("path", MetaColType::String, 0, true),
+                col("module", MetaColType::ModulePath, 1, true),
+                col("line_count", MetaColType::Nat, 2, false),
+                col("byte_count", MetaColType::Nat, 3, false),
+                col("dir_path", MetaColType::String, 4, true),
+                col("dir_sibling_count", MetaColType::Nat, 5, false),
+            ],
+            &["path"],
+            false,
+        );
+        add_set(
+            &mut r,
+            "meta/cst-nodes",
+            TableStep::Step1Parse,
+            PopulationMode::DemandDriven,
+            vec![
+                col("module", MetaColType::ModulePath, 0, true),
+                col("node_id", MetaColType::Nat, 1, true),
+                col("parent_id", MetaColType::Nat, 2, true),
+                col("kind", MetaColType::String, 3, true),
+                col("name", MetaColType::String, 4, false),
+                col("line_count", MetaColType::Nat, 5, false),
+                col("span", MetaColType::Span, 6, false),
+                col("text", MetaColType::String, 7, false),
+            ],
+            &["module", "node_id"],
+            false,
+        );
 
         // --- Step 2 `meta/*` (Eager) ---
         let type_cols = || {
@@ -4157,6 +4191,8 @@ mod tests {
             "meta/target",
             "meta/source-decls",
             "meta/syntax-islands",
+            "meta/files",
+            "meta/cst-nodes",
             "meta/source-types",
             "meta/types",
             "meta/fields",

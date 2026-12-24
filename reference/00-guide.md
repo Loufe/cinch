@@ -19,7 +19,7 @@ For a complete program, see [Reading a signature in the editor](27-language-serv
 # Chapters
 
 ## Toolchain and workflow
-- [01 · Using the compiler](01-using-the-compiler.md): CLI commands, flags, Core dumps, cross-compilation, and build artifacts
+- [01 · Using the compiler](01-using-the-compiler.md): CLI commands, formatting and linting, compiler flags, cross-compilation, and build artifacts
 - [18 · Artifacts, interfaces, and stores](18-artifacts-and-incremental.md): `.cpk` packed interfaces, manifests, package store, and incremental APIs
 - [19 · Targets, platform proofs, SIMD, and Wasm](19-targets-and-components.md): target triples, capability proofs, SIMD dispatch, and Wasm/WIT
 - [21 · Editors and diagnostics](21-editors-and-diagnostics.md): reading diagnostics by compiler phase and analysis APIs

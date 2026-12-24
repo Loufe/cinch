@@ -160,7 +160,7 @@ Fragment:
 
 Misaligning items inside a block breaks the layout. Here `result` is indented fewer spaces than `base`, which closes the `let` block early before `in` appears:
 
-<!-- cinch:reject contains="expected `in`" -->
+<!-- cinch:reject contains="has no matching implicit `let` block" -->
 ```cinch
 main: Int
 main =

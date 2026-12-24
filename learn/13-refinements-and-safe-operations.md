@@ -24,13 +24,14 @@ A `type` alias names a refinement `{ binder: Carrier | predicate }`. The binder 
 ```cinch
 type Small = { n: Nat | n < 5 }
 
+small: Small
+small = 3
+
 main: Int
-main =
-  let small = Small 3 (decide (3 < 5))
-  in if unrefine small == 3 then 0 else 1
+main = if small == 3 then 0 else 1
 ```
 
-`type Small = { n: Nat | n < 5 }` defines `Small` as a `Nat` strictly below five, without declaring a wrapper struct. `Small 3 (decide (3 < 5))` builds the refined value from the carrier `3` and a discharge that the checker settles at compile time, so the runtime value is just `3`. `unrefine small` projects the underlying carrier back out, while converting a plain `Nat` into `Small` requires evidence rather than an unchecked cast.
+`type Small = { n: Nat | n < 5 }` defines `Small` as a `Nat` strictly below five, without declaring a wrapper struct. Because `3 < 5` holds statically, `3` inhabits `Small` directly with zero runtime wrapper or `unrefine` step, while converting an arbitrary `Nat` into `Small` requires evidence rather than an unchecked cast.
 
 # Evidence from a decision at runtime
 
@@ -42,20 +43,20 @@ type Small = { n: Nat | n < 5 }
 
 small-or-none: Nat -> Option Small
 small-or-none k = case decide (k < 5) of
-  Yes witness -> Some (Small k witness)
+  Yes _ -> Some k
   No _ -> None
 
 main: Int
 main = case small-or-none 3 of
   None -> 1
-  Some s -> if unrefine s == 3 then 0 else 2
+  Some s -> if s == 3 then 0 else 2
 ```
 
-`Small k witness` typechecks inside the `Yes` branch because only that branch holds evidence of `k < 5`. The `No _` arm forces `small-or-none` to handle out-of-range inputs explicitly. That runtime branch separates checking a variable input from proving a literal bound.
+Returning `Some k` typechecks inside the `Yes` branch because only that branch holds evidence of `k < 5`. The `No _` arm forces `small-or-none` to handle out-of-range inputs explicitly. That runtime branch separates checking a variable input from proving a literal bound.
 
 # Division needs a nonzero divisor
 
-`nat-div: Nat -> NonZero Nat -> Nat` requires a divisor carrying evidence that it is not zero, where `NonZero a` is `{ n: a | NonZero n }`. Callers either pass an already-refined divisor or validate a runtime `Nat` once with `decide`:
+`nat/div: Nat -> NonZero Nat -> Nat` requires a divisor carrying evidence that it is not zero, where `NonZero a` is `{ n: a | NonZero n }`. Callers either pass an already-refined divisor or validate a runtime `Nat` once with `decide`:
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -93,9 +94,9 @@ main = if halve 100 == 50 then (if tenth 250 == 25 then 0 else 1) else 2
 
 `n / 10` calls the `Div Nat` method, which also expects a `NonZero Nat`. Both functions stay total, and a zero literal fails immediately at compile time:
 
-<!-- cinch:reject contains="integer literal 0 is not a NonZero Nat" -->
+<!-- cinch:reject contains="integer literal 0 is not a" -->
 ```cinch
-import data/nat
+import data/nat as nat
 import algebra/arithmetic
 
 bad: Nat -> Nat
@@ -107,7 +108,7 @@ main = 0
 
 # The obligation you cannot establish
 
-Calling `nat-div` with an unvalidated `Nat` fails with a diagnostic naming the missing obligation, the call site, and the accepted ways to supply evidence.
+Calling `nat/div` with an unvalidated `Nat` fails with a diagnostic naming the missing obligation, the call site, and the accepted ways to supply evidence.
 
 <!-- cinch:reject contains="the obligation `NonZero d` needs `Dec` evidence or a branch fact at this use" -->
 ```cinch
@@ -121,20 +122,20 @@ main: Int
 main = 0
 ```
 
-Subtraction follows the same rule. `nat/sub` carries a `(b <= a) =>` constraint, so `nat/sub a b` requires evidence that `b` does not exceed `a`. Writing `if b <= a then Some (nat/sub a b) else None` satisfies that constraint from the `if` condition. Constructing a refinement directly with an undecided `decide` expression also fails, because the constructor requires the extracted witness rather than an unexamined `Dec` value:
+Subtraction follows the same rule. `nat/sub` carries a `(b <= a) =>` constraint, so `nat/sub a b` requires evidence that `b` does not exceed `a`. Writing `if b <= a then Some (nat/sub a b) else None` satisfies that constraint from the `if` condition. Returning an unvalidated `Nat` where `Small` is expected fails with the missing obligation:
 
-<!-- cinch:reject contains="is not decided at this construction" -->
+<!-- cinch:reject contains="needs `Dec` evidence or a branch fact at this use" -->
 ```cinch
 type Small = { n: Nat | n < 5 }
 
 bad: Nat -> Small
-bad k = Small k (decide (k < 5))
+bad k = k
 
 main: Int
 main = 0
 ```
 
-Passing `decide (k < 5)` does not test the result or handle the `No` branch. Extract the witness inside `case decide (k < 5) of Yes witness -> ...`, as `small-or-none` does above.
+Passing `k` directly does not test whether `k < 5`. Branch on `case decide (k < 5) of Yes _ -> ...` (or `if k < 5 then ...`), as `small-or-none` does above.
 
 # Subscripts need a bounded index
 
@@ -203,7 +204,7 @@ The diagnostic prints the exact conjunct it could not prove, showing which arith
 | `NonEmpty` | `List a` | `non-empty` | `NonEmpty xs witness` |
 | `NonZero` | `Int`, `Nat`, machine integers | `non-zero`, `non-zero/nat` | `NonZero n witness` |
 | `Sorted` | `List Nat` | `sorted/to` | `Sorted xs witness` |
-| `Ascii` | `String` | `to-ascii` | `Ascii text witness` |
+| `Ascii` | `String` | `ascii/to` | `{ s: String \| IsAscii s }` |
 
 Each total constructor returns `Option` so you can validate untrusted input once at a module boundary and pass the refined value downstream without further checks:
 

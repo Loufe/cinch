@@ -13,29 +13,33 @@
 -- returned `CodemodEdit` values into exactprint edits. Missing capabilities
 -- reject the run before any write.
 
-import text/lex as lex
 import algebra/semigroup ((<>))
-import cinch/ast (Decl, DMeta, EApp, EVar, MetaFnEq, MetaFnSig, Module, Program, module-decls)
+import cinch/ast (DMeta, Decl, EApp, EVar, MetaFnEq, MetaFnSig, Module, Program, module-decls)
 import cinch/exactprint/format (format-replacement)
-import cinch/exactprint/types (ExactEdit, ReplaceSpan, InsertAt, DeleteSpan, NodeEntry)
+import cinch/exactprint/types (DeleteSpan, ExactEdit, InsertAt, NodeEntry, ReplaceSpan)
 import cinch/library/syntax (parse-module, tokens-of-module)
 import cinch/library/types
 import cinch/library/workspace (workspace-module-for-name)
 import cinch/meta/eval (MetaEvalState, build-fn-env, eval-meta-expr)
-import cinch/meta/types (MetaVal, MVCon, MVDeclAst, MVExprAst, MVList, MVNat, MVRecord, MVSpan, MVString, MVTypeDeclAst, MVTypeExpr, MVValueDeclAst, MetaSiteCtx, empty-table-store)
+import cinch/meta/types (
+  MVCon, MVDeclAst, MVExprAst, MVList, MVNat, MVRecord, MVSpan, MVString, MVTypeDeclAst, MVTypeExpr,
+  MVValueDeclAst, MetaSiteCtx, MetaTableStore, MetaVal, empty-table-store
+)
 import data/bool (not)
-import data/list (List, Nil, Cons, map, reverse, elem)
+import data/list (Cons, List, Nil, elem, map, reverse)
 import data/machine (checked-u64-to-i64, gt-u64)
 import data/nat (from-i64)
-import data/option (Option, None, Some)
-import data/result (Result, Ok, Err)
+import data/option (None, Option, Some)
+import data/result (Err, Ok, Result)
 import data/string (concat, from-bytes, length, slice)
-import text/lex (span-start, span-end, span-col)
+import text/lex (span-col, span-end, span-start)
+import text/lex as lex
 import text/lex/token (Span)
 import text/scan (string-contains, string-split-on, string-starts-with, string-strip)
 
 export registered-plugins, find-registered-plugin, resolve-selected-plugin, all-selected-plugins
-export run-plugin-module, run-plugins-module, has-meta-entry
+export run-plugin-module, run-plugins-module, run-plugin-module-with-store,
+  run-plugins-module-with-store, has-meta-entry
 
 -- ---------------------------------------------------------------- manifests
 
@@ -154,7 +158,7 @@ u64-nat u = case checked-u64-to-i64 u of
 node-to-meta: Nat -> List NodeEntry -> NodeEntry -> MetaVal
 node-to-meta fuel all-nodes n =
   if fuel == 0 then MVRecord
-    [ ("id", MVNat n.node-id)
+    [("id", MVNat n.node-id)
     , ("module", MVString n.node-module)
     , ("kind", MVString n.node-kind)
     , ("name", MVString n.node-name)
@@ -167,7 +171,7 @@ node-to-meta fuel all-nodes n =
     let children = direct-children n.node-id all-nodes
         child-vals = map (\c -> node-to-meta (fuel - 1) all-nodes c) children
     in MVRecord
-      [ ("id", MVNat n.node-id)
+      [("id", MVNat n.node-id)
       , ("module", MVString n.node-module)
       , ("kind", MVString n.node-kind)
       , ("name", MVString n.node-name)
@@ -294,7 +298,10 @@ run-nodes st entry allow wm all-nodes nodes acc = case nodes of
       other -> Err ("plugin `" <> entry <> "` did not return a list of edits")
 
 run-plugin-module: Workspace -> SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
-run-plugin-module ws sel wm =
+run-plugin-module ws sel wm = run-plugin-module-with-store empty-table-store ws sel wm
+
+run-plugin-module-with-store: MetaTableStore -> Workspace -> SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
+run-plugin-module-with-store store ws sel wm =
   case workspace-module-for-name ws sel.selected-module of
     None -> Err ("plugin module not found: " <> sel.selected-module)
     Some plugin-wm -> case parse-module plugin-wm of
@@ -306,16 +313,19 @@ run-plugin-module ws sel wm =
           Err e -> Err ("cannot parse plugin target " <> wm.workspace-module-path)
           Ok target ->
             let fn-env = build-fn-env parsed.parse-result-program
-                st = MetaEvalState fn-env empty-table-store (MetaSiteCtx sel.selected-module (Span 0 0 1 1))
+                st = MetaEvalState fn-env store (MetaSiteCtx sel.selected-module (Span 0 0 1 1))
                 nodes = target.parse-result-concrete.concrete-nodes
             in run-nodes st sel.selected-entry sel.selected-allow wm nodes nodes []
 
 run-plugins-module: Workspace -> List SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
-run-plugins-module ws plugins wm = run-plugins-loop ws plugins wm []
+run-plugins-module ws plugins wm = run-plugins-module-with-store empty-table-store ws plugins wm
 
-run-plugins-loop: Workspace -> List SelectedPlugin -> WorkspaceModule -> List ExactEdit -> Result String (List ExactEdit)
-run-plugins-loop ws plugins wm acc = case plugins of
+run-plugins-module-with-store: MetaTableStore -> Workspace -> List SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
+run-plugins-module-with-store store ws plugins wm = run-plugins-loop store ws plugins wm []
+
+run-plugins-loop: MetaTableStore -> Workspace -> List SelectedPlugin -> WorkspaceModule -> List ExactEdit -> Result String (List ExactEdit)
+run-plugins-loop store ws plugins wm acc = case plugins of
   [] -> Ok acc
-  sel : rest -> case run-plugin-module ws sel wm of
+  sel : rest -> case run-plugin-module-with-store store ws sel wm of
     Err e -> Err e
-    Ok edits -> run-plugins-loop ws rest wm (acc <> edits)
+    Ok edits -> run-plugins-loop store ws rest wm (acc <> edits)
