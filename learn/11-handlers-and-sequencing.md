@@ -2,7 +2,7 @@
 
 An effect row names what a computation may perform. An `effect` declaration defines the operations, and a `handle ... with` expression supplies their implementation. Unlike a read-only capability, a handler receives each operation's arguments plus a resumption representing the rest of the computation, so it can resume normally, resume with a modified value, or abort early. This chapter defines custom effects, writes inline handlers, and covers short-circuiting with `<-?` and local `do (...)`.
 
-Check and run each complete program with `cinch check main.cinch` and `cinch run main.cinch`.
+Use [chapter 1’s shell functions](01-first-program.md#short-commands-for-the-rest-of-the-tutorial) to check and run each complete program with `cinch_check main.cinch` and `cinch_run main.cinch`.
 
 # Before you start
 
@@ -43,7 +43,7 @@ Nullary operations such as `ask: [Ask] Int` are first-class suspended computatio
 
 # Write a handler
 
-`handle expr with EffectName` interprets `EffectName` inline:
+For this example, keep only the `ask` operation in `Ask`. The handler supplies a number whenever the computation requests one.
 
 Fragment:
 
@@ -53,10 +53,13 @@ answer = ask
 
 handled: Int
 handled = handle answer with Ask
+  return v -> v
   ask resume k -> k 20
 ```
 
-Each operation clause lists its operation arguments (none here for `ask`), followed by `resume k`, where `k` is the rest of the computation. `k 20` resumes `answer` with `20`. An optional `return v -> v` clause transforms the final normal result when no operation aborted; when you want to return the normal value unchanged, omit `return` completely.
+The expression `ask * 2` in the next example cannot multiply until someone supplies the value of `ask`. At that point execution pauses and the handler receives a function `k` for the work still to do. Calling `k 21` supplies the missing number, so the multiplication produces `42`. Returning a number directly from the operation clause skips the multiplication.
+
+In `handled` above, `return v -> v` passes the normal result through unchanged. Omitting that line gives the same behavior. The operation clause starts with the operation's arguments (none for `ask`) and names the resumption after `resume`.
 
 Because `handle ... with Ask` discharges `Ask`, `handled` has type `Int` with an empty effect row.
 
@@ -130,9 +133,9 @@ main = handle ask with Ask
 
 This prints `served` and exits `41`. Handling `Ask` removes only `Ask`; any `IO r` performed by the clauses stays in `main`'s effect row.
 
-# The three sequencing providers
+# Two ways to handle a failed step
 
-Plain `do` always executes statements directly (`x <- expr` or `let x = expr`). To short-circuit `Result` or `Option` without cluttering function signatures with extra constraints, Cinch gives you two tools from [effect/sequencing](../library/effect/sequencing.md):
+Plain `do` executes statements in order. When a step can fail, choose how to handle the failure. Both forms below use [effect/sequencing](../library/effect/sequencing.md).
 
 1. **`<-?` inside any `do` block:** `value <-? positive n` unwraps `Ok`/`Some` and immediately returns `Err`/`None` to the enclosing function, compiling to flat `case` branches with zero closures.
 2. **Local `do (Provider)` blocks:** `do (Result)`, `do (Option)`, or `do (Stm)` locally uses `Result`, `Option`, or STM sequencing for every `<-` inside that block, without leaking into the function signature.
@@ -158,7 +161,7 @@ main = case compute 4 of
   Err _ -> 3
 ```
 
-`compute 4` returns `Ok 5` and `compute 0` returns `Err BadCount`, exiting `0`. Notice `compute`'s signature stays `Int -> Result Problem Int` with no sequencing constraint.
+`compute 4` returns `Ok 5` and `compute 0` returns `Err BadCount`, exiting `0`. The result type `Result Problem Int` describes both outcomes. The choice to stop at the first `Err` is local to the function body, so callers supply only the integer.
 
 # One provider per definition
 

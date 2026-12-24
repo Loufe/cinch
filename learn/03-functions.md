@@ -3,9 +3,11 @@
 A function computes a result from its inputs, and its type states what arguments it takes and what it produces. This chapter builds a program with a two-argument function, partial application, a higher-order function, recursion, and a local helper. Run the examples with `main.cinch`:
 
 ```sh
-cinch check main.cinch
-cinch run main.cinch
+cinch_check main.cinch
+cinch_run main.cinch
 ```
+
+These are the [shell functions from chapter 1](01-first-program.md#short-commands-for-the-rest-of-the-tutorial).
 
 Prerequisites: [chapter 1](01-first-program.md) and [chapter 2](02-values-and-layout.md) for module layout, signatures, and `let`.
 
@@ -13,7 +15,9 @@ Prerequisites: [chapter 1](01-first-program.md) and [chapter 2](02-values-and-la
 
 `Int -> Int -> Int` means `Int -> (Int -> Int)`. Arrows group to the right, so a two-argument function is a one-argument function that returns another function. Parentheses on the left of an arrow, such as `(Int -> Int) -> Int -> Int`, accept a function as an argument.
 
-Type variables like `a` in `identity: a -> a` are polymorphic: the compiler generalizes unbound lowercase type variables automatically from left to right, so the caller picks `a` at each call site. Because `identity` knows nothing about `a`, it can only return the argument it received. You only need an explicit `forall` when a function takes a polymorphic argument like `(forall a. a -> a) -> Int`, or when you want to reorder type parameters for explicit `@T` application.
+Type variables like `a` in `identity: a -> a` are polymorphic: the compiler generalizes unbound lowercase type variables automatically from left to right, so the caller picks `a` at each call site. Because `identity` knows nothing about `a`, it can only return the argument it received. The longer spelling `identity: forall a. a -> a` reads “for every type `a`, take an `a` and return an `a`.” In `identity @Int 42`, the caller chooses `Int` explicitly. Usually `identity 42` gives the compiler enough information.
+
+In `(forall a. a -> a) -> Int`, the parentheses put that promise on the argument. A function passed here must work for every type, so an `Int -> Int` function alone will not do. See [types and kinds](../reference/04-types-and-kinds.md) for the rules on type arguments.
 
 Every top-level definition requires a type signature. The compiler rejects a definition without one:
 

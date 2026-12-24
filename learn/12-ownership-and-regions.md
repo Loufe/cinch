@@ -2,7 +2,7 @@
 
 An effect row states what a computation may do; a multiplicity states how many times it may use a value. This prevents protocol mistakes such as joining a task twice, dropping an open resource, or aliasing a mutable buffer. This chapter reads multiplicity annotations, consumes linear resources exactly once, borrows safely with `Ref` and `Mut`, and explains how reference counting reclaims memory.
 
-Check and run each complete program with `cinch check main.cinch` and `cinch run main.cinch`.
+Use [chapter 1’s shell functions](01-first-program.md#short-commands-for-the-rest-of-the-tutorial) to check and run each complete program with `cinch_check main.cinch` and `cinch_run main.cinch`.
 
 # Before you start
 
@@ -177,6 +177,8 @@ main = do
   observed <- wrote (mutBorrow 41)
   if observed == 42 then 0 else 1
 ```
+
+`refSet cell 42` updates the borrowed location. The function promises to return an `Int`, while `cell` is still a borrow tied to the caller. Since `Int` implements `Copy`, `copyOut cell` returns the current number by value. The caller keeps the original location.
 
 Two live `Mut` borrows of the same region, or a `Ref` and `Mut` of the same region in one signature, are rejected because a shared read and an exclusive write cannot coexist.
 

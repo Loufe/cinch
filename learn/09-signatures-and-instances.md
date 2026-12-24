@@ -2,7 +2,7 @@
 
 A polymorphic function cannot add or compare arbitrary values unless its type states which operations those values support. In Cinch, a `signature` declares a reusable interface, an `instance` implements it for a specific type, and a `=>` constraint requires it on a function's type. This chapter writes a custom signature and instance, resolves standard library instances, and enforces explicit constraints.
 
-Check and run each complete program with `cinch check main.cinch` and `cinch run main.cinch`.
+Use [chapter 1’s shell functions](01-first-program.md#short-commands-for-the-rest-of-the-tutorial) to check and run each complete program with `cinch_check main.cinch` and `cinch_run main.cinch`.
 
 # Before you start
 
@@ -23,7 +23,7 @@ The indented lines under `signature` belong to its body. `Score a` declares a di
 
 # Write an instance
 
-An `instance` supplies the method definitions for a concrete type:
+If you know Rust, think of a `signature` as a trait and an `instance` as an implementation for a particular type. Here the implementation tells `score` how to extract a number from a ticket.
 
 Fragment:
 

@@ -2,7 +2,7 @@
 
 An optimization is a claim about meaning: the faster program must compute the same result, in the same effect order, with the same ownership guarantees. Cinch makes that claim explicit. A `signature` states an algebraic law, a `#[rewrite]` lemma proves an equation the optimizer may substitute, and the build manifest records per site whether each rule fired or hit a barrier. You verify optimizations from the emitted IR and build manifest rather than guessing.
 
-Prerequisites: [signatures and instances](09-signatures-and-instances.md) for typeclasses and laws, [recursion and collections](05-recursion-and-collections.md) for `List`, and [modules](08-modules.md) for imports. Run complete examples with `cinch run main.cinch` or `cinch build main.cinch --out example`.
+Prerequisites: [signatures and instances](09-signatures-and-instances.md) for typeclasses and laws, [recursion and collections](05-recursion-and-collections.md) for `List`, and [modules](08-modules.md) for imports. Use [chapter 1’s shell functions](01-first-program.md#short-commands-for-the-rest-of-the-tutorial) to run `cinch_run main.cinch` or `cinch_build example main.cinch`.
 
 # A law is an equation you can cite
 
@@ -167,8 +167,8 @@ Attributes such as `#[inline(always)]` and `#[unlikely]` guide code generation w
 Always verify output and exit status before timing, and pass dynamic inputs so constant folding cannot skip the work you meant to measure. Two runtime switches show exact heap behavior:
 
 ```sh
-cinch build main.cinch --out example && \
-  CINCH_ALLOC_STATS=1 ./example
+cinch_build example main.cinch && \
+  CINCH_ALLOC_STATS=1 ./example.exe
 ```
 
 ```text

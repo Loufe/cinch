@@ -60,6 +60,26 @@ echo "$?"
 
 `answer` is the output prefix. The compiler writes `answer.ll` and `answer.exe`. The program prints nothing and exits 0 when the comparison succeeds. The final command builds and runs it in one step. Use `--clang PATH` immediately after `build` or `run` to select a specific Clang executable.
 
+# Short commands for the rest of the tutorial
+
+After setting `stage`, `objects` and `runtime` above, paste these shell functions into the same terminal. They use the local toolchain for examples that import library modules. If you open a new terminal, set the three variables and define the functions again.
+
+```sh
+cinch_check() {
+  "$stage/cinch" --check-types --interfaces "$stage/base.cpk" "$1" check
+}
+cinch_build() {
+  "$stage/cinch" --interfaces "$stage/base.cpk" --objects "$objects" build "$runtime" "$1" "$2"
+}
+cinch_run() (
+  source_file=$1
+  shift
+  "$stage/cinch" --interfaces "$stage/base.cpk" --objects "$objects" run "$runtime" answer "$source_file" -- "$@"
+)
+```
+
+Use `cinch_check main.cinch` to check types. On failure, read `check.diagnostics`. Use `cinch_build example main.cinch` to write `example.exe`, or `cinch_run main.cinch` to build and run in one step. Extra arguments after the filename go to the program. Each run replaces the files with the `answer` prefix in the current directory.
+
 # Read the program in source order
 
 A Cinch file gets its module name from its file path (`main.cinch` defines module `main`), so top-level declarations start at column 1 with no `module` header.

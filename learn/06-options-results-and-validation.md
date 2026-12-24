@@ -3,9 +3,11 @@
 A map lookup can miss, a count can be out of range, and a divisor can be zero. None of those is a reason to crash, and none can be caught by types alone. This chapter uses `Option a` for values that may be absent and `Result e a` for operations that fail with an error value of type `e`, then validates inputs at the boundary. Run the examples in `main.cinch`:
 
 ```sh
-cinch check main.cinch
-cinch run main.cinch
+cinch_check main.cinch
+cinch_run main.cinch
 ```
+
+These are the [shell functions from chapter 1](01-first-program.md#short-commands-for-the-rest-of-the-tutorial).
 
 **Prerequisites.** [Chapter 4](04-data-and-matching.md) for `data` and `case`, and [chapter 5](05-recursion-and-collections.md) for `List`, `nth`, and `Nat`. `Option` and `Result` are in the implicit `prelude`.
 

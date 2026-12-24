@@ -23,7 +23,7 @@ Cinch suits programs where you want to model valid states with data types, keep 
 
 For an on-device music library, a useful first project is matching tracks from existing fingerprints. Represent a match as unique, ambiguous or missing, and test that ambiguous candidates stay separate. Keep file scanning and audio decoding at the [I/O boundary](reference/09-effects-and-capabilities.md). A type can enforce that a fingerprint has the expected length. Deciding whether two recordings are the same still needs real examples and a tested matching policy.
 
-Check the [support matrix](reference/16-support-and-roadmap.md) and build on your target device before committing to a port. If you already have reliable Rust or Zig decoders, keep them behind a [foreign interface](reference/15-ffi-layout-and-attributes.md). For an array-heavy fingerprinting kernel, benchmark the same workload in a specialized array language such as Futhark. Measure scan time, peak memory and latency on the target hardware.
+Check the [support matrix](reference/16-support-and-roadmap.md) and build on your target device before committing to a port. If you already have reliable Rust or Zig decoders, keep them behind a [foreign interface](reference/15-ffi-layout-and-attributes.md). If the team already uses Rust, compare the code for ambiguous matches, the diagnostics for invalid states, and the work of packaging both builds. Rust has a broader choice of audio libraries. Cinch lets you state constraints such as fingerprint length at the function boundary and track I/O in the result type. For an array-heavy fingerprinting kernel, benchmark the same workload in a specialized array language such as Futhark. Measure scan time, peak memory and latency on the target hardware.
 
 ## Highlights
 
@@ -63,28 +63,31 @@ This verifies the SHA-256 checksum, installs `cinch` to `~/.local/bin/cinch`, an
 
 ### Build from source
 
-To build the self-hosted Stage 3 compiler from source, you need Rust with Cargo and `clang` 19 or newer (`devenv shell` supplies these along with LLVM, Tree-sitter, and Node 24):
+The following source build uses Rust with Cargo, Python 3 to read the runtime path, and `clang` 19 or newer (`devenv shell` supplies these along with LLVM, Tree-sitter, and Node 24):
 
 ```sh
 devenv shell
 
 # Builds the self-hosted compiler at build/bootstrap/stage3/cinch:
 tooling/bootstrap.sh build --stage 3
-export PATH="$PWD/build/bootstrap/stage3:$PATH"
+stage="$PWD/build/bootstrap/stage3"
+export PATH="$stage:$PATH"
+objects="$stage/base-objects.json"
+runtime=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["runtime_archive"])' "$objects")
 
 cinch check examples/compiler/fib.cinch
-cinch run examples/compiler/fib.cinch
+cinch --interfaces "$stage/base.cpk" --objects "$objects" run "$runtime" fib examples/compiler/fib.cinch
 ```
 
 If the toolchain is already installed, skip `devenv shell`. To also run the full fixed-point verification check, use `tooling/bootstrap.sh check` (see [tooling/README.md](tooling/README.md) for caching and build options). Note that the Rust compiler in `seed/` is only an internal bootstrap seed for building the self-hosted compiler from scratch and is not intended for direct user consumption. Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
 
-Common commands:
+The native commands below use the matching compiler, interfaces, objects and runtime from the source build above. The standalone nightly can check a self-contained file without these artifacts.
 
 | Task | Command |
 | --- | --- |
 | Check a program | `cinch check main.cinch` (add `--lint` or `-w` to re-check on save) |
-| Run a program | `cinch run main.cinch` |
-| Build an executable | `cinch build main.cinch -o main` |
+| Run a program | `cinch --interfaces "$stage/base.cpk" --objects "$objects" run "$runtime" answer main.cinch` |
+| Build an executable | `cinch --interfaces "$stage/base.cpk" --objects "$objects" build "$runtime" answer main.cinch` (writes `answer.exe`) |
 | Format source files | `cinch fmt` (use `--check` in CI) |
 | Lint source files | `cinch lint` |
 | Apply safe automated fixes | `cinch fix` (add `--dry-run` to preview) |

@@ -3,9 +3,11 @@
 A list is either empty (`Nil`) or an element followed by a shorter list (`Cons`), so recursive functions mirror that structure directly. This chapter moves from explicit list recursion to tail accumulators and library folds, introduces core collection helpers and `Nat` subtraction bounds, and covers ordered `Map` values. Run the examples in `main.cinch` with:
 
 ```sh
-cinch check main.cinch
-cinch run main.cinch
+cinch_check main.cinch
+cinch_run main.cinch
 ```
+
+These are the [shell functions from chapter 1](01-first-program.md#short-commands-for-the-rest-of-the-tutorial).
 
 **Prerequisites.** [Chapter 4](04-data-and-matching.md) for `data` and `case`, and [chapter 3](03-functions.md) for lambdas and totality.
 

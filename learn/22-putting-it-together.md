@@ -104,14 +104,15 @@ main = do
   if good && bad then 0 else 1
 ```
 
-Build and run both files together as one project:
+Use the [shell functions from chapter 1](01-first-program.md#short-commands-for-the-rest-of-the-tutorial) and [the bundle function from chapter 8](08-modules.md#run-a-project-with-local-modules) in the same terminal.
 
 ```sh
-cinch build main.cinch -o example && \
-  ./example
+cinch_bundle main.cinch orders.cinch > program.cinch &&
+  cinch_build example program.cinch &&
+  ./example.exe
 ```
 
-`cinch build` resolves `import orders` to the sibling `orders.cinch` file automatically.
+The bundle includes the `orders.cinch` section that satisfies `import orders`. The program exits 1 because the second order fails validation.
 
 # Walk through the calculation
 
@@ -129,7 +130,7 @@ cinch build main.cinch -o example && \
 - `Positive` values require witness evidence extracted from `decide (n > 0)`.
 - `case` matches on `OrderError` are checked for exhaustiveness across all exported variants.
 - `ioWrite` requires `[IO r]` in `report`'s signature, supplied by the host boundary `main: [IO r] Int`.
-- `cinch build main.cinch` resolves `import orders` from `orders.cinch` automatically.
+- A bundle missing the `orders.cinch` section fails to resolve `import orders`.
 
 # Diagnostics you will meet
 
@@ -188,10 +189,11 @@ Leaving `total-of`'s `Nil -> Ok 0` untouched lets the recursion terminate cleanl
 Import `effect/process` and call `process/args: [IO r] Result process/Error (List String)` inside `main`. Match `Err process/InvalidArgument` at the input boundary, parse each argument string into a `Nat` with a distinct parse error before calling `orders/order-total`, and run with:
 
 ```sh
-cinch run main.cinch -- 7 2 8 3
+cinch_bundle main.cinch orders.cinch > program.cinch &&
+  cinch_run program.cinch 7 2 8 3
 ```
 
-The `--` separates compiler flags from your program's arguments.
+The `cinch_run` function passes the four numbers through to your program after the compiler’s `--` separator.
 
 </details>
 
