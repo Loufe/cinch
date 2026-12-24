@@ -46,7 +46,7 @@ import cinch/proof (
   AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth,
   Proposition, Unequal
 )
-import cinch/soa/index (nat-to-u64-clamped)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/total
 import cinch/type (
   Requirement, Scheme, arrow-shape, erased-value-arrow, mono, open-pi, open-qualified, pi-dependent,
@@ -73,9 +73,9 @@ import data/list (any, elem, find, map)
 import data/list as list
 import data/nat (to-int)
 import data/option as option
-import data/string (byte-length, slice, unpack, utf8-first)
+import data/string (byte-length, from-u64, slice, unpack, utf8-first)
 import data/string as string
-import text/lex/token (Span)
+import text/lex/token (Span, span-col, span-line)
 import text/scan (
   join, string-drop, string-ends-with, string-split-on, string-starts-with, string-strip,
   string-take, string-words
@@ -1159,11 +1159,11 @@ data RecordFieldError
 record-field-error: list/List String -> list/List String -> list/List String -> Option String
 record-field-error allowed labels seen = option/map render-field-error (find-field-error allowed labels seen)
 
-record-construction-error: list/List String -> list/List String -> Option String
-record-construction-error declared labels = case find-field-error declared labels [] of
+record-construction-error: Span -> list/List String -> list/List String -> Expr -> Option (Span, String)
+record-construction-error sp declared labels fields = case find-field-error declared labels [] of
   Some (UnknownField name) ->
     let message = render-field-error (UnknownField name) in
-    Some (case unpack name of
+    Some (sp, case unpack name of
       a : b : rest -> case nearby-fields 3 (a : b : rest) labels declared of
         [] -> message
         [candidate] -> message <> " (did you mean `" <> candidate <> "`?)"
@@ -1171,8 +1171,35 @@ record-construction-error declared labels = case find-field-error declared label
           let quoted = map (\candidate -> "`" <> candidate <> "`") candidates in
           message <> " (did you mean one of " <> join ", " quoted <> "?)"
       _ -> message)
-  Some error -> Some (render-field-error error)
+  Some (DuplicateField name) ->
+    Some (duplicate-initializer name fields None (sp, render-field-error (DuplicateField name)))
+  Some error -> Some (sp, render-field-error error)
   None -> None
+
+-- Like rustc E0062, report the duplicate and the original initializer.
+-- https://rust.googlesource.com/rust/+/a09204ad18ddc8e2b5548b96c3294e2558a21801/compiler/rustc_hir_typeck/src/errors.rs#67
+duplicate-initializer: String -> Expr -> Option Span -> (Span, String) -> (Span, String)
+duplicate-initializer name fields first fallback = case fields of
+  ERecordField at label _ rest | label == name -> case first of
+    Some origin -> (at, "duplicate record field " <> name <> " (first initialized " <>
+      initializer-position origin at <> ")")
+    None -> duplicate-initializer name rest (Some at) fallback
+  ERecordField _ _ _ rest -> duplicate-initializer name rest first fallback
+  other -> fallback
+
+-- Project bundles shift both lines by the same amount. A relative line
+-- keeps this reference valid after the primary location is mapped to a file.
+initializer-position: Span -> Span -> String
+initializer-position origin duplicate =
+  let
+    first = u64-to-nat-clamped (span-line origin)
+    repeated = u64-to-nat-clamped (span-line duplicate)
+    column = from-u64 (span-col origin)
+  in if repeated < first then "at " <> nat-to-string first <> ":" <> column
+  else case repeated - first of
+    0 -> "at column " <> column
+    1 -> "1 line above, column " <> column
+    lines -> nat-to-string lines <> " lines above, column " <> column
 
 -- Equally close fields appear in declaration order. Stop at the display limit.
 nearby-fields: Nat -> list/List Char -> list/List String -> list/List String -> list/List String

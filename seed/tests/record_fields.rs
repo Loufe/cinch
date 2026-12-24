@@ -133,3 +133,20 @@ fn construction_suggests_up_to_three_unwritten_fields_one_edit_away() {
     }
     assert_eq!(common::source_frontend::run_source(source("field_typo_corrected")), Ok(0));
 }
+
+#[test]
+fn duplicate_initializers_point_to_both_field_labels() {
+    for (case, field, first, repeated) in [
+        ("duplicate_multiline", "count", "2 lines above, column 5", "10:5"),
+        ("duplicate_pun", "count", "at column 19", "7:26"),
+        ("duplicate_nested", "value", "1 line above, column 25", "10:25"),
+    ] {
+        let source = common::cinch_corpus::source("record_fields", case);
+        let diagnostic = common::source_frontend::check_sources(source, "Main.cinch").unwrap_err();
+        let message = format!("duplicate record field {field} (first initialized {first})");
+        assert!(
+            diagnostic.lines().any(|line| line.contains(repeated) && line.contains(&message)),
+            "{case}: expected {repeated} primary and {first} original:\n{diagnostic}"
+        );
+    }
+}
