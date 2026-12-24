@@ -12,8 +12,9 @@ import cinch/core/syntax (
   CQualIntro, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire,
   CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, NicheCtor,
   NicheData, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted,
-  PackedField, TransparentData, UnboxedData, ValueData, ValueField, core-data-layout, core-effects,
-  core-type, map-recursive-functions, recursive-functions, recursive-member-use
+  PackedField, TransparentData, UnboxedData, UniformData, UnpackedRecord, ValueData, ValueField,
+  core-constructor-fields, core-data-layout, core-effects, core-type, map-recursive-functions,
+  recursive-functions, recursive-member-use
 )
 import cinch/document
 import cinch/elaboration (checked-scheme)
@@ -40,8 +41,9 @@ import cinch/runtime-ir/llvm (
   field-slot-words, fields-are-dead, gep-i64-slot, is-single-ctor-data, load-word,
   local-function-value, local-in-recursive-functions, niche-ctor-lookup, niche-nullary-sentinels,
   niche-word-literal, ordinary-call-type, pattern-binds, pattern-is-dead, payload-words,
-  program-foreign-binding, program-ptr-bytes, request-shape-for, rewrap-scoped-let-chain,
-  runtime-number, runtime-source-bindings, runtime-source-closure, runtime-source-constant,
+  prepare-match, program-foreign-binding, program-ptr-bytes, regular-constructor, request-shape-for,
+  rewrap-scoped-let-chain, runtime-number, runtime-source-bindings, runtime-source-closure,
+  runtime-source-constant,
   scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias,
   scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name,
   scoped-prefix-lets, scoped-prefix-values, shape-description, static-aggregate, static-block,
@@ -51,9 +53,9 @@ import cinch/runtime-ir/llvm (
 )
 import cinch/runtime-ir/loop-captures (load-capture)
 import cinch/runtime-ir/ownership (
-  borrowed-local-word, bounds-fit-imm, bounds-mul-safe, deferred-let, foreign-marshal-one,
-  foreign-null-message, inline-immediates-width-cond, inline-runtime, is-immortal-borrow-arg,
-  program-imported-borrows
+  borrowed-local-word, bounds-fit-imm, bounds-mul-safe, deferred-let, erased-constructor-call,
+  foreign-marshal-one, foreign-null-message, inline-immediates-width-cond, inline-runtime,
+  is-immortal-borrow-arg, program-imported-borrows
 )
 import cinch/runtime-ir/plan (
   GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes,
@@ -61,8 +63,9 @@ import cinch/runtime-ir/plan (
   decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry,
   erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, imm-word-bound,
   immediate-literal, insn-parts, insn2, insn3, insn5, insn6, inttoptr-word, is-value-type, line,
-  line-label, list-null, named, number, pattern-type, program-wasm, program-wasm32, raw-integer,
-  record-imm-bound, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported,
+  line-label, list-null, local, named, number, pattern-type, program-wasm, program-wasm32,
+  raw-integer, record-imm-bound, refuse, row-guarded, runtime-source-set-trace,
+  runtime-source-slots, scheme-supported,
   source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align,
   value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage,
   writer-program
@@ -83,6 +86,7 @@ import data/bytes as bytes
 import data/hash-map as hash-map
 import data/list (all, any, filter-map, reverse)
 import data/list as list
+import data/option (is-some)
 import data/machine (le-u64, lt-u64, wrapping-sub-u64)
 import data/string (compare, from-u64, join, to-bytes)
 import data/string as string
@@ -93,7 +97,8 @@ import text/scan (string-split-on)
 import text/show (int-to-string, nat-to-string)
 
 export ExprHooks (..), allocate, allocate-typed, allocate-typed-fields, borrowed-operand,
-  bundled-let, captures-from-patterns, closure, closure-with, concrete-ctor-descriptor, decimal,
+  borrowed-projected-field-root, borrowed-projected-field-word, bundled-let, captures-from-patterns,
+  closure, closure-with, concrete-ctor-descriptor, decimal,
   demand-worker, emit-load-at, emit-memcmp-eq, emit-store-at, eval-borrow-args,
   foreign-pointer-check, foreign-result-word, fresh-scoped, fuse-scoped-arity, fuse-scoped-call,
   given-uses, inline-int-mul, inline-nat-mul, match-fields-for, match-parameters-for,
@@ -627,8 +632,13 @@ scalar-worker-shift w code source count result value amount =
   else unsupported w (Span 0 0 1 1) "scalar shift has no supported positive integer width"
 borrowed-closure-env-word: list/List Local -> Writer -> CoreTerm -> Option (Writer, String)
 borrowed-closure-env-word locals w term = case term of
-  CForget sp ty inner -> borrowed-closure-env-word locals w inner
-  CCast sp ty inner -> borrowed-closure-env-word locals w inner
+  CForget _ _ inner -> borrowed-closure-env-word locals w inner
+  CCast _ _ inner -> borrowed-closure-env-word locals w inner
+  CRequire _ _ inner -> borrowed-closure-env-word locals w inner
+  CProved _ _ _ inner -> borrowed-closure-env-word locals w inner
+  CRefine _ _ _ inner -> borrowed-closure-env-word locals w inner
+  CRefineProof _ _ _ inner -> borrowed-closure-env-word locals w inner
+  CDischarge _ _ _ _ inner -> borrowed-closure-env-word locals w inner
   CPrimitive sp ty op (CArgument _ clo (CArgument _ (CInt _ _ slot-text) (CArgumentsEnd _))) | op == "#closure-env" ->
     if wide-type (w.context) ty || is-value-type (w.context) ty then None
     else case borrowed-local-word locals clo of
@@ -641,15 +651,226 @@ borrowed-closure-env-word locals w term = case term of
         Some cw -> let (w1, pr) = fresh w "%mrp" in (case load-word (insn5 w1 "  " pr " = inttoptr i64 " cw " to ptr") pr "0" of (w2, fw) -> Some (w2, fw))
         None -> None
   other -> None
+
+unwrap-projected-term: CoreTerm -> CoreTerm
+unwrap-projected-term term = case term of
+  CForget _ _ inner -> unwrap-projected-term inner
+  CCast _ _ inner -> unwrap-projected-term inner
+  CRequire _ _ inner -> unwrap-projected-term inner
+  CProved _ _ _ inner -> unwrap-projected-term inner
+  CRefine _ _ _ inner -> unwrap-projected-term inner
+  CRefineProof _ _ _ inner -> unwrap-projected-term inner
+  CDischarge _ _ _ _ inner -> unwrap-projected-term inner
+  CPrimitive _ _ "auto-borrow-ref" (CArgument _ inner (CArgumentsEnd _)) -> unwrap-projected-term inner
+  other -> other
+
+unwrap-projected-local-id: CoreTerm -> Option Nat
+unwrap-projected-local-id term = case unwrap-projected-term term of
+  CLocal _ _ id _ [] -> Some id
+  _ -> None
+
+irrefutable-tail-fields: Nat -> CorePattern -> Bool
+irrefutable-tail-fields target-id fields = case fields of
+  CPDone _ -> True
+  CPField _ (CPProof _ _ _ _) rest -> irrefutable-tail-fields target-id rest
+  CPField _ (CPWild _ _) rest -> irrefutable-tail-fields target-id rest
+  CPField _ (CPVar _ _ pid _) rest -> pid /= target-id && irrefutable-tail-fields target-id rest
+  CPField _ (CPAs _ _ pid _ (CPWild _ _)) rest -> pid /= target-id && irrefutable-tail-fields target-id rest
+  _ -> False
+
+find-projected-field-slot: RuntimeContext -> Nat -> CorePattern -> Nat -> Option Nat
+find-projected-field-slot ctx target-id fields idx = case fields of
+  CPDone _ -> None
+  CPField _ (CPProof _ _ _ _) rest -> find-projected-field-slot ctx target-id rest idx
+  CPField _ (CPWild _ wty) rest -> find-projected-field-slot ctx target-id rest (idx + field-slot-words ctx wty)
+  CPField _ (CPVar _ pty pid _) rest ->
+    if pid == target-id then
+      if word-type ctx pty && not (wide-type ctx pty) && not (is-value-type ctx pty) && value-llvm ctx pty == "i64" && irrefutable-tail-fields target-id rest then Some idx
+      else None
+    else find-projected-field-slot ctx target-id rest (idx + field-slot-words ctx pty)
+  CPField _ (CPAs _ pty pid _ (CPWild _ _)) rest ->
+    if pid == target-id then
+      if word-type ctx pty && not (wide-type ctx pty) && not (is-value-type ctx pty) && value-llvm ctx pty == "i64" && irrefutable-tail-fields target-id rest then Some idx
+      else None
+    else find-projected-field-slot ctx target-id rest (idx + field-slot-words ctx pty)
+  _ -> None
+
+unboxed-projected-field: Nat -> CorePattern -> Bool
+unboxed-projected-field target-id fields = case fields of
+  CPField _ (CPProof _ _ _ _) rest -> unboxed-projected-field target-id rest
+  CPField _ (CPVar _ _ pid _) rest -> pid == target-id && irrefutable-tail-fields target-id rest
+  _ -> False
+
+count-non-proof-fields: CorePattern -> Nat
+count-non-proof-fields fields = case fields of
+  CPDone _ -> 0
+  CPField _ (CPProof _ _ _ _) rest -> count-non-proof-fields rest
+  CPField _ _ rest -> 1 + count-non-proof-fields rest
+  _ -> 0
+
+select-reboxed-arg: Nat -> CorePattern -> list/List CoreTerm -> Option CoreTerm
+select-reboxed-arg target-id fields args = case (fields, args) of
+  (CPField _ (CPProof _ _ _ _) rest, _) -> select-reboxed-arg target-id rest args
+  (CPField _ (CPWild _ _) rest, _ : more) -> select-reboxed-arg target-id rest more
+  (CPField _ (CPVar _ _ pid _) rest, arg : more) ->
+    if pid == target-id then
+      if irrefutable-tail-fields target-id rest && length-nat more == count-non-proof-fields rest then Some arg else None
+    else select-reboxed-arg target-id rest more
+  _ -> None
+
+resolve-reboxed-term: Nat -> CoreTerm -> CoreTerm
+resolve-reboxed-term fuel term =
+  if fuel == 0 then term
+  else case unwrap-projected-term term of
+    CLet _ _ lid _ _ rhs body ->
+      (case unwrap-projected-local-id body of
+        Some bid | bid == lid -> resolve-reboxed-term (fuel - 1) rhs
+        _ -> term)
+    other -> other
+
+collapse-unpacked-chain: list/List Local -> Writer -> CoreTerm -> CorePattern -> Nat -> Option (Writer, CoreTerm, CorePattern, Nat)
+collapse-unpacked-chain locals w scrut outer-phys-pat target-id =
+  case outer-phys-pat of
+    CPConstructor _ _ outer-ctor _ _ outer-fields ->
+      (case unwrap-projected-term scrut of
+        CCase _ _ inner-scrut (CAlternative _ inner-pat inner-body (CAlternativesEnd _)) | not (row-guarded inner-body) ->
+          (case prepare-match [inner-pat] inner-body locals w of
+            ([inner-phys-pat], inner-phys-body, w1) ->
+              (case erased-constructor-call (resolve-reboxed-term 4 inner-phys-body) [] of
+                Some (reboxed-ctor, _, reboxed-args)
+                  | reboxed-ctor == outer-ctor && all (\a -> is-some (unwrap-projected-local-id a)) reboxed-args ->
+                  (case select-reboxed-arg target-id outer-fields reboxed-args of
+                    Some selected ->
+                      (case unwrap-projected-local-id selected of
+                        Some selected-id -> Some (w1, inner-scrut, inner-phys-pat, selected-id)
+                        None -> None)
+                    None -> None)
+                _ -> None)
+            _ -> None)
+        _ -> None)
+    _ -> None
+
+borrowed-projected-base: Nat -> list/List Local -> Writer -> CoreTerm -> Option (Writer, String, String)
+borrowed-projected-base depth locals w scrut =
+  let sty = core-type scrut
+      ctx = w.context
+  in if not (word-type ctx sty) || wide-type ctx sty || is-value-type ctx sty || value-llvm ctx sty /= "i64" then None
+  else case unwrap-projected-local-id scrut of
+    Some rid -> (case local rid locals of
+      Some (_, rword) -> Some (w, rword, rword)
+      None -> None)
+    None -> if depth == 0 then None else borrowed-projected-field-depth (depth - 1) locals w scrut
+
+-- Zero-copy borrowed field projection out of a live immutable tuple or
+-- single-constructor record/product local (Perceus / Lean 4 borrowed field
+-- access, Ullrich & de Moura IFL 2019). Because the root local stays alive
+-- with `rc >= 1` across the borrowing operation, its immutable payload slot
+-- can be loaded directly without emitting `dup` or a post-call `drop` (and
+-- chained projections through inline `UnpackedRecord` sub-records collapse
+-- directly to the physical slot without temporary heap re-boxing).
+project-loaded-field: Nat -> list/List Local -> Writer -> CoreTerm -> CorePattern -> Nat -> Option (Writer, String, String)
+project-loaded-field depth locals w0 scrut phys-pat target-id =
+  case borrowed-projected-base depth locals w0 scrut of
+    None -> None
+    Some (w1, base-word, root-word) ->
+      case phys-pat of
+        CPTuple _ _ fields ->
+          (case find-projected-field-slot (w1.context) target-id fields 0 of
+            None -> None
+            Some slot-idx ->
+              let (w2, ptr) = inttoptr-word w1 base-word in
+              case load-word w2 ptr (nat-to-string slot-idx) of
+                (w3, fword) -> Some (w3, fword, root-word))
+        CPConstructor _ pty cname _ _ fields ->
+          let carrier = shared-pattern-carrier pty in
+          if decision-word-type carrier || named carrier "Bool" || cname == "Refl" then None
+          else (case constructor cname (writer-program w1) of
+            Some (owner, tag, c) | tag < 16777216 ->
+              (case data-declaration owner (writer-program w1) of
+                Some d | is-single-ctor-data d && regular-constructor d c ->
+                  let pat-classes = (case arg-word-classes (w1.context) (type-arg-list (base carrier) []) of Some cs -> cs; None -> []) in
+                  (case active-niche-layout d pat-classes of
+                    Some _ -> None
+                    None -> case core-data-layout d of
+                      UnboxedData _ _ _ _ ->
+                        if unboxed-projected-field target-id fields then Some (w1, base-word, root-word) else None
+                      UniformData ->
+                        (case find-projected-field-slot (w1.context) target-id fields 0 of
+                          None -> None
+                          Some slot-idx ->
+                            let (w2, ptr) = inttoptr-word w1 base-word in
+                            case load-word w2 ptr (nat-to-string slot-idx) of
+                              (w3, fword) -> Some (w3, fword, root-word))
+                      UnpackedRecord _ ->
+                        (case find-projected-field-slot (w1.context) target-id fields 0 of
+                          None -> None
+                          Some slot-idx ->
+                            let (w2, ptr) = inttoptr-word w1 base-word in
+                            case load-word w2 ptr (nat-to-string slot-idx) of
+                              (w3, fword) -> Some (w3, fword, root-word))
+                      _ -> None)
+                _ -> None)
+            _ -> None)
+        _ -> None
+
+borrowed-projected-field-depth: Nat -> list/List Local -> Writer -> CoreTerm -> Option (Writer, String, String)
+borrowed-projected-field-depth depth locals w term =
+  if is-some (w.globals.source-trace) then None
+  else case unwrap-projected-term term of
+    CCase _ fty scrut (CAlternative _ pat body (CAlternativesEnd _)) ->
+      let ctx = w.context in
+      if row-guarded body || not (word-type ctx fty) || wide-type ctx fty || is-value-type ctx fty || value-llvm ctx fty /= "i64" then None
+      else case prepare-match [pat] body locals w of
+        ([phys-pat], phys-body, w0) ->
+          (case unwrap-projected-local-id phys-body of
+            None -> None
+            Some target-id ->
+              if depth > 0 then
+                (case collapse-unpacked-chain locals w0 scrut phys-pat target-id of
+                  Some (w-col, inner-scrut, inner-phys-pat, selected-id) ->
+                    project-loaded-field (depth - 1) locals w-col inner-scrut inner-phys-pat selected-id
+                  None -> project-loaded-field depth locals w0 scrut phys-pat target-id)
+              else project-loaded-field depth locals w0 scrut phys-pat target-id)
+        _ -> None
+    inner ->
+      if depth == 0 then None
+      else case erased-constructor-call inner [] of
+        Some (cname, actuals, [payload]) ->
+          let ctx = w.context
+              fty = core-type inner
+          in if not (word-type ctx fty) || wide-type ctx fty || is-value-type ctx fty || value-llvm ctx fty /= "i64" then None
+          else (case constructor cname (writer-program w) of
+            Some (owner, _, c) | length-nat (core-constructor-fields c) == 1 ->
+              (case data-declaration owner (writer-program w) of
+                Some d | is-single-ctor-data d && regular-constructor d c ->
+                  (case source-scheme-classes ctx (scheme-params (c.constructor-scheme)) actuals of
+                    Some classes -> (case (active-niche-layout d classes, core-data-layout d) of
+                      (None, UnboxedData _ _ _ _) -> borrowed-projected-base (depth - 1) locals w payload
+                      _ -> None)
+                    None -> None)
+                _ -> None)
+            _ -> None)
+        _ -> None
+
+borrowed-projected-field-root: list/List Local -> Writer -> CoreTerm -> Option (Writer, String, String)
+borrowed-projected-field-root locals w term = borrowed-projected-field-depth 8 locals w term
+
+borrowed-projected-field-word: list/List Local -> Writer -> CoreTerm -> Option (Writer, String)
+borrowed-projected-field-word locals w term = case borrowed-projected-field-root locals w term of
+  Some (w1, fword, _) -> Some (w1, fword)
+  None -> None
+
 -- redundant dup/drop pair around borrowing inline operations.
 borrowed-operand: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> (Writer, String, Bool)
 borrowed-operand hooks definitions locals w term = case borrowed-local-word locals term of
   Some word -> (w, word, False)
   None -> case borrowed-closure-env-word locals w term of
     Some (w1, word) -> (w1, word, False)
-    None -> case term of
-      CString _ _ _ -> case hooks.hook-expr definitions locals w term of (w1, word) -> (w1, word, False)
-      other -> case hooks.hook-expr definitions locals w term of (w1, word) -> (w1, word, True)
+    None -> case borrowed-projected-field-word locals w term of
+      Some (w1, word) -> (w1, word, False)
+      None -> case term of
+        CString _ _ _ -> case hooks.hook-expr definitions locals w term of (w1, word) -> (w1, word, False)
+        other -> case hooks.hook-expr definitions locals w term of (w1, word) -> (w1, word, True)
 inline-nat-mul: Writer -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-nat-mul w left drop-l right drop-r =
   let fast-bounds = case (imm-word-bound w left, imm-word-bound w right) of
@@ -777,11 +998,14 @@ eval-borrow-args hooks definitions locals w args mask = case args of
       None -> case borrowed-closure-env-word locals w arg of
         Some (w1, word) -> case (eval-borrow-args hooks) definitions locals w1 rest more of
           (done, vals, drops) -> (done, word : vals, drops)
-        None -> case hooks.hook-expr definitions locals w arg of
-          (ready, val) -> case (eval-borrow-args hooks) definitions locals ready rest more of
-            (done, vals, drops) ->
-              let next-drops = if is-immortal-borrow-arg arg then drops else (Discard (core-type arg) val) : drops in
-              (done, val : vals, next-drops)
+        None -> case borrowed-projected-field-word locals w arg of
+          Some (w1, word) -> case (eval-borrow-args hooks) definitions locals w1 rest more of
+            (done, vals, drops) -> (done, word : vals, drops)
+          None -> case hooks.hook-expr definitions locals w arg of
+            (ready, val) -> case (eval-borrow-args hooks) definitions locals ready rest more of
+              (done, vals, drops) ->
+                let next-drops = if is-immortal-borrow-arg arg then drops else (Discard (core-type arg) val) : drops in
+                (done, val : vals, next-drops)
     False : more -> case hooks.hook-expr definitions locals w arg of
       (ready, val) -> case (eval-borrow-args hooks) definitions locals ready rest more of
         (done, vals, drops) -> (done, val : vals, drops)

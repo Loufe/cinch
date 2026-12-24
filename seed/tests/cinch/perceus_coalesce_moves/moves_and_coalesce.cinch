@@ -1,0 +1,231 @@
+-- expect: run 0
+import data/list as list
+
+data Tree
+  | Leaf: Int -> Tree
+  | Node: Tree -> Tree -> Tree
+
+data TripleTree
+  | Triple: Tree -> Tree -> Tree -> TripleTree
+
+-- 3-constructor recursive ADT (not unboxed by 2-arm #csr) to test recursive
+-- `compute-returns-unique` static `@cinch.typed.rc.unique` elision directly.
+data RTree
+  | RLeaf: Int -> RTree
+  | RUnary: RTree -> RTree
+  | RNode: RTree -> RTree -> RTree
+
+-- Linear (%1) non-nullary ADT to verify `try-frame-let` never stack-allocates
+-- a `mode == 2` frame cell that an owned callee's unchecked reuse returns.
+data %1 LinPair
+  | LinPair: Int -> Int -> LinPair
+
+data InnerRec = {
+  right: Tree,
+  extra: Int,
+}
+
+data TreeRec = {
+  left: Tree,
+  nested: InnerRec,
+  tag-tree: Option Tree,
+}
+
+sum-tree: Tree -> Int
+sum-tree t = case t of
+  Leaf n -> n
+  Node l r -> sum-tree l + sum-tree r
+
+build-tree: Int -> Tree
+build-tree n =
+  if n <= 0 then Leaf 1
+  else
+    let sub1 = build-tree (n - 1)
+        sub2 = build-tree (n - 1)
+    in Node sub1 sub2
+
+flip-tree: Tree -> Tree
+flip-tree t = case t of
+  Leaf n -> Leaf (n + 1)
+  Node l r -> Node (flip-tree r) (flip-tree l)
+
+pass-through: Tree -> Tree -> Tree
+pass-through a b =
+  let c = flip-tree a
+  in Node c b
+
+wrap-pair: list/List Int -> list/List Int -> (list/List Int, list/List Int)
+wrap-pair xs ys =
+  let zs = list/map (\x -> x + 1) xs
+  in (zs, ys)
+
+triple-let: Int -> TripleTree
+triple-let n =
+  let a = build-tree n
+      b = build-tree n
+      c = build-tree n
+  in Triple a b c
+
+sum-triple: TripleTree -> Int
+sum-triple tr = case tr of
+  Triple a b c -> sum-tree a + sum-tree b + sum-tree c
+
+-- Mixed borrowed (#b) + nested constructor move: `s` moves into `Leaf s`
+-- inside `Node (Leaf s) owned-t` with 0 total RC ops.
+borrow-then-move: Tree -> Tree -> Tree
+borrow-then-move borrowed-t owned-t =
+  let s = sum-tree borrowed-t
+  in Node (Leaf s) owned-t
+
+-- Batched multi-increment (`@cinch.typed.rc.dup.obj.n(i64 %arg0, i64 2)`).
+#[noinline]
+share-three-ways: Tree -> TripleTree
+share-three-ways t = Triple t t t
+
+-- Perceus `if`-branch ownership pushdown: `t` moves into `flip-tree t` at
+-- `rc == 1` on `True` (0 dups) and drops immediately at entry on `False`.
+#[noinline]
+branch-pushdown-reuse: Bool -> Int -> Tree
+branch-pushdown-reuse flag n =
+  let t = build-tree n
+  in if flag then flip-tree t else Leaf 0
+
+-- Perceus field ownership moves on `#csr` unboxed sum returns.
+#[noinline]
+consume-built: Int -> Tree
+consume-built n =
+  let t = build-tree n
+  in case t of
+    Leaf v -> Leaf (v + 1)
+    Node l r -> Node (flip-tree r) (flip-tree l)
+
+build-rtree: Int -> RTree
+build-rtree n =
+  if n <= 0 then RLeaf 2
+  else if n == 1 then RUnary (build-rtree 0)
+  else RNode (build-rtree (n - 1)) (build-rtree (n - 2))
+
+sum-rtree: RTree -> Int
+sum-rtree rt = case rt of
+  RLeaf x -> x
+  RUnary sub -> sum-rtree sub
+  RNode a b -> sum-rtree a + sum-rtree b
+
+#[noinline]
+reuse-unique-rtree: Int -> RTree
+reuse-unique-rtree n =
+  let r = build-rtree n
+  in case r of
+    RLeaf x -> RLeaf (x + 10)
+    RUnary sub -> RUnary sub
+    RNode a b -> RNode b a
+
+#[noinline]
+flip-lin: LinPair %1 -> LinPair
+flip-lin p = case p of
+  LinPair a b -> LinPair b a
+
+#[noinline]
+make-and-flip-lin: Int -> LinPair
+make-and-flip-lin x =
+  let p = LinPair (x + 10) (x + 20)
+  in flip-lin p
+
+-- Frame-allocated constructor whose word is only borrowed (RC_FRAME header).
+frame-borrowed-sum: Int -> Int
+frame-borrowed-sum n =
+  let local-leaf = Leaf (n + 7)
+      local-node = Node local-leaf (Leaf 3)
+  in sum-tree local-node
+
+sum-list: list/List Int -> Int
+sum-list xs = list/foldl (\acc x -> acc + x) 0 xs
+
+-- Wave 3: Zero-copy borrowed record field projections, chained projections,
+-- and borrowed `case r.tag-tree of` scrutinee matching (0 .obj dup / 0 .obj drop).
+#[noinline]
+sum-record-fields: TreeRec -> Int
+sum-record-fields rec =
+  let a = sum-tree (rec.left)
+      b = sum-tree (rec.nested.right)
+      c = case rec.tag-tree of
+            Some t -> sum-tree t
+            None -> 0
+  in a + b + c
+
+-- Wave 3: Heap-allocated `let` closure moves directly into an owned callback
+-- parameter without `dup.obj` + `drop.obj`.
+#[noinline]
+consume-callback: (Tree -> Int) -> Tree -> Int
+consume-callback cb t =
+  let pair = (cb, 1)
+  in case pair of
+    (f, k) -> f t + k
+
+#[noinline]
+run-let-closure: Tree -> Tree -> Int
+run-let-closure captured arg =
+  let cb = \t -> sum-tree captured + sum-tree t
+  in consume-callback cb arg
+
+-- Wave 3b: Genuine heap-allocated closure (`list/map` takes an owned first-class
+-- closure in `cinch-base`) moves directly into `list/map` without `dup.obj`+`drop.obj`.
+#[noinline]
+map-let-closure: Tree -> list/List Tree -> list/List Int
+map-let-closure captured xs =
+  let cb = \t -> sum-tree captured + sum-tree t
+  in list/map cb xs
+
+-- Wave 3: Local `KnownWorker` helper does not block last-use ownership moves
+-- of uncaptured bindings (`t` and `flipped`).
+#[noinline]
+move-past-helper: Int -> Tree -> Tree
+move-past-helper bias t =
+  let helper x = x + bias
+      flipped = flip-tree t
+  in Node flipped (Leaf (helper 2))
+
+main: Int
+main =
+  let t1 = build-tree 4
+      t2 = flip-tree t1
+      t3 = pass-through t2 (Leaf 5)
+      s3 = sum-tree t3
+      p = wrap-pair [1, 2, 3] [4, 5, 6]
+      sp = case p of (a, b) -> sum-list a + sum-list b
+      tr = triple-let 2
+      str = sum-triple tr
+      bm = borrow-then-move (Leaf 10) (build-tree 2)
+      sbm = sum-tree bm
+      sf = frame-borrowed-sum 5
+      st3 = sum-triple (share-three-ways (Leaf 7))
+      bp1 = sum-tree (branch-pushdown-reuse True 3)
+      bp0 = sum-tree (branch-pushdown-reuse False 3)
+      cb = sum-tree (consume-built 3)
+      ru = sum-rtree (reuse-unique-rtree 3)
+      lp = make-and-flip-lin 5
+      clobber = sum-tree (build-tree 4)
+      slp = case lp of LinPair a b -> a * 100 + b
+      rec = TreeRec (Leaf 10) (InnerRec (Leaf 20) 3) (Some (Leaf 30))
+      srec = sum-record-fields rec + sum-record-fields rec
+      sclo = run-let-closure (Leaf 8) (Leaf 9)
+      mclo = sum-list (map-let-closure (Leaf 4) [Leaf 5, Leaf 6])
+      mph = sum-tree (move-past-helper 5 (build-tree 2))
+  in
+    if s3 /= 53 then 1
+    else if sp /= 24 then 2
+    else if str /= 12 then 3
+    else if sbm /= 14 then 4
+    else if sf /= 15 then 5
+    else if st3 /= 21 then 6
+    else if bp1 /= 16 then 7
+    else if bp0 /= 0 then 8
+    else if cb /= 16 then 9
+    else if ru /= 6 then 10
+    else if clobber /= 16 then 11
+    else if slp /= 2515 then 12
+    else if srec /= 120 then 13
+    else if sclo /= 18 then 14
+    else if mph /= 15 then 15
+    else if mclo /= 19 then 16
+    else 0

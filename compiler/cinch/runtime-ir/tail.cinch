@@ -19,9 +19,9 @@ import cinch/partial-eval/closed-loop (remove-tail-alias)
 import cinch/report
 import cinch/runtime-ir/accumulator (accumulator-loop)
 import cinch/runtime-ir/alloc (
-  allocate-typed, bundled-let, closure-with, demand-worker, emit-memcmp-eq, fuse-scoped-arity,
-  fuse-scoped-call, match-fields-for, register-site, request-demand, simple-word-let,
-  specialize-local
+  allocate-typed, borrowed-projected-field-root, borrowed-projected-field-word, bundled-let,
+  closure-with, demand-worker, emit-memcmp-eq, fuse-scoped-arity, fuse-scoped-call, match-fields-for,
+  register-site, request-demand, simple-word-let, specialize-local
 )
 import cinch/runtime-ir/array (
   TrmcStep, allocate-trmc-slots, allocate-typed-loop-args, args-have-frame-borrowed, call-fastcc,
@@ -370,7 +370,7 @@ self-loop-result definitions self classes param-llvms result locals roots w fail
       (case expression definitions inputs w rhs of
         (ready, value) ->
           let bound = Local id (scheme-body sc) value in
-          let scoped = bound : locals in
+          let scoped = bound : inputs in
           let owned = (Discard (scheme-body sc) value) : remaining in
           let (one, cleanup) = fresh ready "tailcleanup" in
           let emitted = self-loop-result definitions self classes param-llvms result scoped owned one cleanup body
@@ -489,8 +489,11 @@ csr-result definitions self-name plan self agg-ty locals roots w failed input = 
       Some (word, remaining) -> csr-case-chain definitions self-name plan self agg-ty locals remaining w (core-type value) word True alts
       None -> case borrowed-local-word locals value of
         Some word -> csr-case-chain definitions self-name plan self agg-ty locals roots w (core-type value) word False alts
-        None -> case expression definitions locals w value of
-          (ready, word) -> csr-case-chain definitions self-name plan self agg-ty locals roots ready (core-type value) word True alts
+        None -> case borrowed-projected-field-root locals w value of
+          Some (w1, word, rword) | not (root-word-in-roots rword roots) ->
+            csr-case-chain definitions self-name plan self agg-ty locals roots w1 (core-type value) word False alts
+          _ -> case expression definitions locals w value of
+            (ready, word) -> csr-case-chain definitions self-name plan self agg-ty locals roots ready (core-type value) word True alts
   CGuard sp ty condition body -> if core-alternative-covers term then
     csr-result definitions self-name plan self agg-ty locals roots w failed body
     else (case expression definitions locals w condition of
@@ -650,8 +653,11 @@ cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term
     Some (word, remaining) -> cpr-case-chain definitions ctor fllvms agg-ty locals remaining w (core-type value) word True alts
     None -> case borrowed-local-word locals value of
       Some word -> cpr-case-chain definitions ctor fllvms agg-ty locals roots w (core-type value) word False alts
-      None -> case expression definitions locals w value of
-        (ready, word) -> cpr-case-chain definitions ctor fllvms agg-ty locals roots ready (core-type value) word True alts
+      None -> case borrowed-projected-field-root locals w value of
+        Some (w1, word, rword) | not (root-word-in-roots rword roots) ->
+          cpr-case-chain definitions ctor fllvms agg-ty locals roots w1 (core-type value) word False alts
+        _ -> case expression definitions locals w value of
+          (ready, word) -> cpr-case-chain definitions ctor fllvms agg-ty locals roots ready (core-type value) word True alts
   CGuard sp ty condition body -> if core-alternative-covers term then
     cpr-result definitions ctor fllvms agg-ty locals roots w failed body
     else (case expression definitions locals w condition of
@@ -918,6 +924,12 @@ tail-operands definitions locals roots saved w args = case args of
     other -> case expression definitions locals w arg of
       (ready, value) -> case tail-operands definitions locals roots saved ready rest of
         (done, values, remaining) -> (done, value : values, remaining)
+root-word-in-roots: String -> list/List Local -> Bool
+root-word-in-roots word roots = any (\r -> case r of
+  Discard _ rw -> rw == word
+  DiscardCounted rw -> rw == word
+  _ -> False) roots
+
 tail-borrow-operands: list/List CoreDefinition -> list/List CoreTerm -> list/List Local -> list/List Local -> Writer -> list/List CoreTerm -> list/List Bool -> (Writer, list/List String, list/List Local)
 tail-borrow-operands definitions before locals roots w args mask = case args of
   [] -> (w, [], roots)
@@ -925,9 +937,13 @@ tail-borrow-operands definitions before locals roots w args mask = case args of
     True : more -> case borrowed-local-word locals arg of
       Some word -> case tail-borrow-operands definitions (arg : before) locals roots w rest more of
         (done, values, remaining) -> (done, word : values, remaining)
-      None -> case expression definitions locals w arg of
-        (ready, value) -> case tail-borrow-operands definitions (arg : before) locals roots ready rest more of
-          (done, values, remaining) -> (done, value : values, remaining)
+      None -> case borrowed-projected-field-root locals w arg of
+        Some (w1, word, rword) | not (root-word-in-roots rword roots) ->
+          case tail-borrow-operands definitions (arg : before) locals roots w1 rest more of
+            (done, values, remaining) -> (done, word : values, remaining)
+        _ -> case expression definitions locals w arg of
+          (ready, value) -> case tail-borrow-operands definitions (arg : before) locals roots ready rest more of
+            (done, values, remaining) -> (done, value : values, remaining)
     False : more -> case arg of
       CLocal sp ty id name [] -> case local id locals of
         Some (decl, word) -> if word-aliases-unused word locals rest then
@@ -1092,12 +1108,15 @@ tail-result definitions locals roots context w failed input = let term = remove-
       Some (word, remaining) -> tail-rows definitions locals remaining context w failed (core-type value) word True alternatives
       None -> case borrowed-local-word locals value of
         Some word -> tail-rows definitions locals roots context w failed (core-type value) word False alternatives
-        None -> case tuple-input locals w value alternatives of
-          Some input -> tail-chain-input input definitions locals roots context w alternatives
-          None ->
-            let (locals2, roots2) = move-case-scrut-locals locals roots w value alternatives in
-            case expression definitions locals2 w value of
-              (ready, word) -> tail-rows definitions locals2 roots2 context ready failed (core-type value) word True alternatives
+        None -> case borrowed-projected-field-root locals w value of
+          Some (w1, word, rword) | not (root-word-in-roots rword roots) ->
+            tail-rows definitions locals roots context w1 failed (core-type value) word False alternatives
+          _ -> case tuple-input locals w value alternatives of
+            Some input -> tail-chain-input input definitions locals roots context w alternatives
+            None ->
+              let (locals2, roots2) = move-case-scrut-locals locals roots w value alternatives in
+              case expression definitions locals2 w value of
+                (ready, word) -> tail-rows definitions locals2 roots2 context ready failed (core-type value) word True alternatives
   CGuard sp ty condition body -> if core-alternative-covers term then
     tail-result definitions locals roots context w failed body
     else (case expression definitions locals w condition of
@@ -1117,7 +1136,7 @@ tail-result definitions locals roots context w failed input = let term = remove-
             (case expression definitions inputs w rhs of
               (ready, value) ->
                 let bound = Local id (scheme-body sc) value in
-                tail-binding definitions locals pending context ready failed bound (scheme-body sc) value body)
+                tail-binding definitions inputs pending context ready failed bound (scheme-body sc) value body)
             else tail-return-ctx definitions locals roots context w failed term
           other -> if local-function-value rhs && (case scheme-requirements sc of [] -> True; other -> False) then
             tail-result definitions locals roots context w failed (specialize-local id sc rhs body)
@@ -1269,7 +1288,9 @@ tail-sink-trmc-arm definitions locals flat roots context w ty value pointer old-
         sty = core-type scrut
     in (case (case borrowed-local-word eval-locals scrut of
             Some bword -> (w, bword, False)
-            None -> case expression definitions eval-locals w scrut of (ready, sword) -> (ready, sword, True)) of
+            None -> case borrowed-projected-field-word eval-locals w scrut of
+              Some (w1, bword) -> (w1, bword, False)
+              None -> case expression definitions eval-locals w scrut of (ready, sword) -> (ready, sword, True)) of
       (w0, sval, sowned) ->
         (case (if count-boxed-ctor-arms w0 alts >= 2 then
                 (case constructor-tag-for w0 sty sval of (loaded, tag) -> (loaded, Some tag))

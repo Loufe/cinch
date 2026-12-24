@@ -9,7 +9,7 @@ import cinch/core/syntax (
   CPField, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim,
   CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine,
   CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreEvidence, CorePattern, CoreTerm,
-  UniformData, core-constructor-fields, core-data-layout, core-type, handler-abort-mask,
+  UnboxedData, UniformData, core-constructor-fields, core-data-layout, core-type, handler-abort-mask,
   handler-capture-mask, handler-operation-class, handler-parts, map-recursive-functions
 )
 import cinch/document
@@ -24,8 +24,8 @@ import cinch/runtime-artifact (
 )
 import cinch/runtime-ir/alloc (
   ExprHooks, allocate-typed, captures-from-patterns, closure, closure-with,
-  concrete-ctor-descriptor, demand-worker, fresh-scoped, materialize-value-ptr, request-demand,
-  store-typed-slots, trace-site
+  concrete-ctor-descriptor, demand-worker, fresh-scoped, fuse-scoped-call, materialize-value-ptr,
+  request-demand, store-typed-slots, trace-site
 )
 import cinch/runtime-ir/array (
   capture-pairs, capture-types, capture-values, ev-apply-words, ev-unpack-args, pattern-types,
@@ -39,26 +39,29 @@ import cinch/runtime-ir/foreign (
   subst-given-evs
 )
 import cinch/runtime-ir/llvm (
-  all-i64-llvms, apply-ret-needs-sret, class-vector, closure-word-classes, constructor-context,
-  constructor-tag, count-op, data-descriptor, description-escaped, description-field, final-result,
+  all-i64-llvms, apply-ret-needs-sret, branch-direct-cmp, branch-unwrap-not, class-vector,
+  closure-word-classes, constructor-context, constructor-tag, count-op, data-descriptor,
+  description-escaped, description-field, final-result, immortal-word, is-immortal-enum-type,
   load-word, payload-words, request-data, request-shape-for, runtime-source-closure,
   shape-description, store-fields, store-typed, typed-words, unsupported, val-code, wide-code
 )
 import cinch/runtime-ir/ownership (
   alloc-last-type, alloc-unbox-handle, apply-one, arena-err-helper, arena-helper-symbol,
-  arena-ok-helper, bool-at-slot, case-scrutinee-only, count-line, deferred-value, emit-bubble-walk,
-  emit-yield-guard, ev-label-hash, field-words, in-loop-locals, program-imported-borrows,
-  reader-run-action, reader-unbox, request-layout, runtime-source-let, single-direct-move-slot,
-  term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-values,
-  unwrap-let-var
+  arena-ok-helper, bool-at-slot, case-scrutinee-only, count-line, deferred-let, deferred-value,
+  emit-bubble-walk, emit-yield-guard, erased-constructor-call, ev-label-hash, field-words,
+  in-loop-locals, program-imported-borrows, reader-run-action, reader-unbox, request-layout,
+  runtime-source-let, single-direct-move-slot, term-fields, term-has-val-auto-mut, term-types,
+  typed-arguments, typed-call, typed-values, unwrap-let-var, writer-type-is-non-nullary-unique
 )
 import cinch/runtime-ir/plan (
-  RuntimeContext, WorkerBinding, Writer, arguments, arity, call, cat, constructor, data-declaration,
-  definition-parameters, entry, ev-in-ev-function, fresh, head, insn-parts, insn2, insn3, insn4,
-  insn5, insn6, is-value-type, join, line, line-label, list-null, named, program-borrow-modes,
-  program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters, scheme-supported,
-  source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm,
-  value-llvms, wide-type, with-representations, word-class, word-type, worker-binding,
+  RuntimeContext, WorkerBinding, Writer, active-niche-layout, arguments, arity, call, cat,
+  constructor, data-declaration,
+  definition-parameters, entry, ev-in-ev-function, fresh, head, imm-word-bound, insn-parts, insn2,
+  insn3, insn4, insn5, insn6, is-val-class, is-value-type, join, line, line-label, list-null, named,
+  number, program-borrow-modes, program-returns-unique, proof-stage-arities, row-can-yield,
+  runtime-parameters, scheme-supported, source-scheme-classes, specialized-name, symbol,
+  term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations,
+  word-class, word-type, worker-binding,
   worker-definition, worker-linkage, worker-open, writer-program
 )
 import cinch/runtime-ir/resume (prepare-resumptions)
@@ -71,7 +74,9 @@ import data/array as data-array
 import data/hash-map as hash-map
 import data/list (all, elem)
 import data/list as list
+import data/option (is-some)
 import text/lex/token (Span)
+import text/scan (string-starts-with)
 import text/show (nat-to-string)
 
 export ev-let-yielding, arena-helper-worker, emit-let, ev-catch-dispatch-worker, ev-dispatch-worker,
@@ -212,7 +217,7 @@ try-frame-let hooks definitions locals w sp id ty rhs body =
   case word-class (w.context) ty of
     Some 1 ->
       let mode = activation-mode w id body
-      in if mode == 0 then None
+      in if mode == 0 || (mode == 2 && writer-type-is-non-nullary-unique w ty) then None
       else (case frame-rhs-shape w rhs of
         None -> (try-frame-partial-closure hooks) definitions locals w sp id ty rhs body mode
         Some (planned, desc, args) ->
@@ -252,7 +257,7 @@ eval-args-moving hooks definitions locals w target-idx moved-word idx args = cas
 try-move-into-alloc: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Nat -> UType -> String -> CoreTerm -> Option (Writer, String)
 try-move-into-alloc hooks definitions locals w id ty value body =
   if not (value-llvm (w.context) ty == "i64") then None
-  else case body of
+  else case unwrap-move-ev-term body of
     CTuple sp tty fields -> (case term-fields fields of
       Some actual ->
         if length-nat actual > 16 || not (field-words (w.context) actual) || term-uses-ev body then None
@@ -264,12 +269,12 @@ try-move-into-alloc hooks definitions locals w id ty value body =
                 Some (allocate-typed planned descriptor (typed-values (value-llvms (planned.context) (term-types actual)) values)))
           None -> None)
       None -> None)
-    other -> case head body of
+    ubody -> case head ubody of
       CUse at cty (GlobalSymbol cname) role actuals | (role == "constructor") ->
-        let args = arguments body [] in
+        let args = arguments ubody [] in
         (case single-direct-move-slot id args 0 of
           None -> None
-          Some slot -> if term-uses-ev body then None else (case constructor cname (writer-program w) of
+          Some slot -> if term-uses-ev ubody then None else (case constructor cname (writer-program w) of
             Some (owner, tag, c) | length-nat args == length-nat (core-constructor-fields c) ->
               (case data-declaration owner (writer-program w) of
                 Some d -> (case core-data-layout d of
@@ -302,54 +307,227 @@ eval-let-body-inner hooks definitions locals w id ty value is-uniq body =
   if not (term-uses-id id body) then
     hooks.hook-expr definitions locals (count-op False ty value w) body
   else (eval-let-body-live-inner hooks) definitions locals w id ty value is-uniq body
+try-move-via-inputs: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Nat -> UType -> String -> CoreTerm -> Option (Writer, String)
+try-move-via-inputs hooks definitions locals w id ty value body =
+  if term-uses-ev body then None
+  else case move-call-inputs (Local id ty value : locals) [Discard ty value] w body [] of
+    (moved, []) -> case moved-local id moved of
+      Some _ -> Some (hooks.hook-expr definitions moved w body)
+      None -> None
+    _ -> None
+
 try-move-into-call: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Nat -> UType -> String -> CoreTerm -> Option (Writer, String)
 try-move-into-call hooks definitions locals w id ty value body =
   if not (value-llvm (w.context) ty == "i64") then None
-  else case head body of
-    CUse at cty (GlobalSymbol cname) role actuals | role /= "constructor" ->
-      let args = arguments body [] in
-      (case single-direct-move-slot id args 0 of
-        None ->
-          -- Reuse the worker argument analysis for nested calls. Only
-          -- this binding owns a cleanup here, so require its exact move.
-          (case move-call-inputs (Local id ty value : locals) [Discard ty value] w body [] of
-            (moved, []) -> (case moved-local id moved of
-              Some _ -> Some (hooks.hook-expr definitions moved w body)
-              None -> None)
-            _ -> None)
-        Some slot ->
-          if term-uses-ev body then None
-          else case worker-definition cname w of
-            None -> None
-            Some d ->
-              let count = length-nat (runtime-parameters (definition-parameters d)) in
-              if length-nat args /= count || length-nat (proof-stage-arities (definition-parameters d) 0) /= 1 then None
-              else
-                let is-borrowed = (case hash-map/lookup (d.name) (program-borrow-modes (writer-program w)) of
-                      Some mask -> length-nat mask == count && any-borrowed mask && bool-at-slot slot mask
-                      None -> False) in
-                if is-borrowed then None
-                else Some (hooks.hook-expr definitions ((MovedLocal id ty value) : locals) w body))
-    other -> None
+  else case body of
+    CTuple _ _ _ -> (try-move-via-inputs hooks) definitions locals w id ty value body
+    _ -> case head body of
+      CUse _ _ (GlobalSymbol cname) role _ ->
+        if role == "constructor" then
+          (try-move-via-inputs hooks) definitions locals w id ty value body
+        else
+          let args = arguments body [] in
+          (case single-direct-move-slot id args 0 of
+            None -> (try-move-via-inputs hooks) definitions locals w id ty value body
+            Some slot ->
+              if term-uses-ev body then None
+              else case worker-definition cname w of
+                None -> (try-move-via-inputs hooks) definitions locals w id ty value body
+                Some d ->
+                  let count = length-nat (runtime-parameters (definition-parameters d)) in
+                  if length-nat args > count || length-nat (proof-stage-arities (definition-parameters d) 0) /= 1 then None
+                  else if length-nat args < count then
+                    (try-move-via-inputs hooks) definitions locals w id ty value body
+                  else
+                    let is-borrowed = (case hash-map/lookup (d.name) (program-borrow-modes (writer-program w)) of
+                          Some mask -> length-nat mask == count && any-borrowed mask && bool-at-slot slot mask
+                          None -> False) in
+                    if is-borrowed then None
+                    else Some (hooks.hook-expr definitions ((MovedLocal id ty value) : locals) w body))
+      other -> None
+unwrap-move-ev-term: CoreTerm -> CoreTerm
+unwrap-move-ev-term term = case term of
+  CForget _ _ body -> unwrap-move-ev-term body
+  CCast _ _ body -> unwrap-move-ev-term body
+  CProved _ _ _ body -> unwrap-move-ev-term body
+  CRefine _ _ _ body -> unwrap-move-ev-term body
+  CRefineProof _ _ _ body -> unwrap-move-ev-term body
+  CRequire _ _ body -> unwrap-move-ev-term body
+  CDischarge _ _ _ _ body -> unwrap-move-ev-term body
+  other -> term
+
+rhs-uses-frame-slot: Writer -> CoreTerm -> Bool
+rhs-uses-frame-slot w rhs = case frame-rhs-shape w rhs of
+  Some _ -> True
+  None ->
+    let inner = unwrap-rhs-casts rhs in
+    case head inner of
+      CUse _ _ (GlobalSymbol fn) "value" _ -> (case worker-definition fn w of
+        Some d -> length-nat (arguments inner []) < length-nat (definition-parameters d)
+        None -> False)
+      other -> False
+
+plain-word-let-parts: list/List CoreDefinition -> Writer -> CoreTerm -> Option (Span, Nat, UType, CoreTerm, CoreTerm)
+plain-word-let-parts definitions w term = case term of
+  CLet sp _ id _ sc rhs body ->
+    if list-null (scheme-params sc) && list-null (scheme-requirements sc)
+      && word-type (w.context) (scheme-body sc)
+      && not (term-can-yield rhs) && not (term-uses-ev body)
+      && not (deferred-let w id sc rhs body)
+      && (case fuse-scoped-call definitions w term of Some _ -> False; None -> True)
+      && (case unwrap-rhs-casts rhs of CLambda _ _ _ _ -> False; _ -> True)
+      && (activation-mode w id body == 0 || not (rhs-uses-frame-slot w rhs))
+    then Some (sp, id, scheme-body sc, rhs, body)
+    else None
+  other -> None
+
+can-move-into-ctor: Writer -> Nat -> CoreTerm -> Bool
+can-move-into-ctor w needle u = case head u of
+  CUse _ _ (GlobalSymbol cname) "constructor" actuals ->
+    let args = arguments u [] in
+    if term-uses-ev u then False else case single-direct-move-slot needle args 0 of
+      None -> False
+      Some _ -> case constructor cname (writer-program w) of
+        Some (owner, _, c) | length-nat args == length-nat (core-constructor-fields c) ->
+          (case data-declaration owner (writer-program w) of
+            Some d -> (case core-data-layout d of
+              UniformData -> (case source-scheme-classes (w.context) (scheme-params (c.constructor-scheme)) actuals of
+                Some classes -> (case constructor-context d classes w of
+                  Some ctx -> all-i64-llvms (value-llvms ctx (core-constructor-fields c))
+                  None -> False)
+                None -> False)
+              other -> False)
+            None -> False)
+        other -> False
+  other -> False
+
+can-move-via-inputs: list/List Local -> Writer -> Nat -> UType -> String -> CoreTerm -> Bool
+can-move-via-inputs locals w needle ty value u =
+  if term-uses-ev u then False
+  else case move-call-inputs (Local needle ty value : locals) [Discard ty value] w u [] of
+    (moved, []) -> is-some (moved-local needle moved)
+    other -> False
+
+can-move-directly-into: list/List Local -> Writer -> Nat -> UType -> String -> CoreTerm -> Bool
+can-move-directly-into locals w needle ty value term =
+  if not (value-llvm (w.context) ty == "i64") then False
+  else let u = unwrap-move-ev-term term in
+    case unwrap-let-var u of
+      Some lid -> lid == needle
+      None -> case u of
+        CTuple _ _ fields ->
+          (case term-fields fields of
+            Some actual ->
+              (length-nat actual <= 16 && field-words (w.context) actual && not (term-uses-ev u)
+                && is-some (single-direct-move-slot needle actual 0))
+                || can-move-via-inputs locals w needle ty value u
+            None -> False)
+        other -> case head u of
+          CUse _ _ (GlobalSymbol _) role _ | role == "constructor" ->
+            can-move-into-ctor w needle u || can-move-via-inputs locals w needle ty value u
+          CUse _ _ (GlobalSymbol _) _ _ ->
+            can-move-via-inputs locals w needle ty value u
+          other -> False
+
+#[diverges]
+can-move-across-lets: list/List CoreDefinition -> list/List Local -> Writer -> Nat -> UType -> String -> CoreTerm -> Bool
+can-move-across-lets definitions locals w needle ty value term =
+  let u = unwrap-move-ev-term term in
+  if can-move-directly-into locals w needle ty value u then True
+  else case plain-word-let-parts definitions w u of
+    Some (_, id2, _, rhs2, body2) | id2 /= needle && not (term-uses-id needle rhs2) ->
+      can-move-across-lets definitions locals w needle ty value body2
+    other -> False
+
+arm-consumes-let-id: list/List CoreDefinition -> list/List Local -> Writer -> Nat -> UType -> String -> CoreTerm -> Bool
+arm-consumes-let-id definitions locals w id ty value arm =
+  let u = unwrap-move-ev-term arm in
+  can-move-across-lets definitions locals w id ty value u
+    || (case u of
+          CCase _ _ scrut alts ->
+            (case unwrap-let-var scrut of Some sid -> sid == id; None -> False) && not (term-uses-id id alts)
+          other -> False)
+
+should-pushdown-if: list/List CoreDefinition -> list/List Local -> Writer -> Nat -> UType -> String -> CoreTerm -> CoreTerm -> Bool
+should-pushdown-if definitions locals w id ty value yes no =
+  case word-class (w.context) ty of
+    Some 1 ->
+      not (immortal-word value)
+        && not (is-immortal-enum-type (w.context) ty)
+        && (not (term-uses-id id yes)
+            || not (term-uses-id id no)
+            || arm-consumes-let-id definitions locals w id ty value yes
+            || arm-consumes-let-id definitions locals w id ty value no)
+    _ -> False
+
+-- | Perceus control-flow ownership pushdown (Ullrich & de Moura, IFL 2019;
+-- Reinking et al., PLDI 2021): when an owned counted `let` binding `id` is
+-- followed by `if cond then yes else no` (with `id` not in `cond`), push
+-- `id`'s ownership into each branch so single-use branches consume `id` at
+-- `rc == 1` (preserving in-place reuse!) and unused branches drop `id`
+-- immediately on branch entry before new allocations.
+#[diverges]
+eval-let-body-if: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Nat -> UType -> String -> Bool -> UType -> CoreTerm -> CoreTerm -> CoreTerm -> (Writer, String)
+eval-let-body-if hooks definitions locals w id ty value is-uniq cty cond yes no =
+  case branch-unwrap-not cond of
+    Some inner -> (eval-let-body-if hooks) definitions locals w id ty value is-uniq cty inner no yes
+    None ->
+      let (tested, pred) = (case branch-direct-cmp cond of
+            Some (cmp-op, a, b) ->
+              (case hooks.hook-exprs definitions locals w [a, b] of
+                (ready, [left, right]) ->
+                  let (w1, p) = fresh ready "%v" in
+                  (insn-parts w1 ["  ", p, " = icmp ", cmp-op, " i64 ", left, ", ", right], p)
+                (ready, _) ->
+                  let (w1, p) = fresh ready "%v" in
+                  (insn3 w1 "  " p " = icmp ne i64 0, 0", p))
+            None ->
+              let (ready, cond-word) = hooks.hook-expr definitions locals w cond
+                  (w1, p) = fresh ready "%v"
+              in (insn5 w1 "  " p " = icmp ne i64 " cond-word ", 0", p))
+          (w2, left-l) = fresh tested "yes"
+          (w3, right-l) = fresh w2 "no"
+          (w4, end-l) = fresh w3 "join"
+          split = insn6 w4 "  br i1 " pred ", label %" left-l ", label %" right-l
+          (first, a) = (eval-let-body-u hooks) definitions locals (line-label split left-l) id ty value is-uniq yes
+          left-pred = first.block
+          middle = line-label (insn2 first "  br label %" end-l) right-l
+          (second, b) = (eval-let-body-u hooks) definitions locals middle id ty value is-uniq no
+          right-pred = second.block
+          joined = line-label (insn2 second "  br label %" end-l) end-l
+          (ready, result) = fresh joined "%v"
+      in (insn-parts ready ["  ", result, " = phi ", value-llvm (ready.context) cty, " [ ", a, ", %", left-pred, " ], [ ", b, ", %", right-pred, " ]"], result)
+
 #[diverges]
 eval-let-body-live-inner: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Nat -> UType -> String -> Bool -> CoreTerm -> (Writer, String)
 eval-let-body-live-inner hooks definitions locals w id ty value is-uniq body =
-  case unwrap-let-var body of
+  let ubody = unwrap-move-ev-term body in
+  case unwrap-let-var ubody of
     Some lid | lid == id -> (w, value)
-    other -> case hooks.hook-simple-word-let definitions w body of
-      Some (sp2, id2, ty2, rhs2, body2) | id2 /= id && term-uses-id id rhs2 && not (term-uses-id id body2) ->
-        (let uniq2 = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs2 in
-         case (eval-let-body-u hooks) definitions locals w id ty value is-uniq rhs2 of
-          (ready, val2) -> (eval-let-body-u hooks) definitions locals ready id2 ty2 val2 uniq2 body2)
-      other -> case body of
-        CCase sp2 cty scrut alts | (case unwrap-let-var scrut of Some sid -> sid == id; None -> False) && not (term-uses-id id alts) ->
-          hooks.hook-case-value-mode-u definitions locals w ty value True is-uniq alts
-        other -> case (try-move-into-alloc hooks) definitions locals w id ty value body of
-          Some moved -> moved
-          None -> case (try-move-into-call hooks) definitions locals w id ty value body of
+    other ->
+      let next-let = case hooks.hook-simple-word-let definitions w ubody of
+            Some parts -> Some parts
+            None -> plain-word-let-parts definitions w ubody
+      in case next-let of
+        Some (sp2, id2, ty2, rhs2, body2) | id2 /= id && term-uses-id id rhs2 && not (term-uses-id id body2) ->
+          (let uniq2 = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs2 in
+           case (eval-let-body-u hooks) definitions locals w id ty value is-uniq rhs2 of
+            (ready, val2) -> (eval-let-body-u hooks) definitions locals ready id2 ty2 val2 uniq2 body2)
+        Some (sp2, id2, ty2, rhs2, body2) | id2 /= id && not (term-uses-id id rhs2) && term-uses-id id body2 && can-move-across-lets definitions locals w id ty value body2 ->
+          (let uniq2 = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs2 in
+           case hooks.hook-expr definitions locals w rhs2 of
+            (ready, val2) -> (eval-let-body-u hooks) definitions ((MovedLocal id ty value) : locals) ready id2 ty2 val2 uniq2 body2)
+        other -> case ubody of
+          CCase sp2 cty scrut alts | (case unwrap-let-var scrut of Some sid -> sid == id; None -> False) && not (term-uses-id id alts) ->
+            hooks.hook-case-value-mode-u definitions locals w ty value True is-uniq alts
+          CIf _ cty cond yes no | not (term-uses-id id cond) && not (term-can-yield cond) && not (term-uses-ev ubody) && word-type (w.context) cty && should-pushdown-if definitions locals w id ty value yes no ->
+            (eval-let-body-if hooks) definitions locals w id ty value is-uniq cty cond yes no
+          other -> case (try-move-into-alloc hooks) definitions locals w id ty value ubody of
             Some moved -> moved
-            None -> case hooks.hook-expr definitions ((Local id ty value) : locals) w body of
-              (done, result) -> (count-op False ty value done, result)
+            None -> case (try-move-into-call hooks) definitions locals w id ty value ubody of
+              Some moved -> moved
+              None -> case hooks.hook-expr definitions ((Local id ty value) : locals) w ubody of
+                (done, result) -> (count-op False ty value done, result)
 
 ev-pat-binds-id: Nat -> CorePattern -> Bool
 ev-pat-binds-id needle pat = case pat of
@@ -492,8 +670,8 @@ try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
                       Some done -> Some done
                       None ->
                         (case closure-with lsp name classes ret-class cap-tys cap-vals captured of
-                          (ready, clo-word) -> case hooks.hook-expr definitions (kw : (Local id ty clo-word) : locals) ready body of
-                            (done, result) -> Some (count-op False ty clo-word done, result))))))
+                          (ready, clo-word) ->
+                            Some ((eval-let-body-live hooks) definitions (kw : locals) ready id ty clo-word True body))))))
   other -> None
 -- A literal handler creates its own prompt. Even a captured continuation
 -- inside it cannot suspend the enclosing strict binding when neither
@@ -597,6 +775,50 @@ try-narrow-frame-let hooks definitions locals w sp id ty rhs body =
             let out-uniq = term-is-unique-alloc (program-returns-unique (framed-w.context.info)) [] inner-prefix
             in Some ((eval-let-body-u hooks) definitions locals framed-w out-id out-ty out-val out-uniq out-body)
 
+lookup-borrowed-only: Nat -> list/List Local -> Option String
+lookup-borrowed-only wanted locals = case locals of
+  [] -> None
+  (Borrowed key _ value) : rest -> if key == wanted then Some value else lookup-borrowed-only wanted rest
+  (Local key _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  (MovedLocal key _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  (KnotLocal key _ _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  (StackCell key _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  (DeferredConstructor key _ _ _ _) : rest -> if key == wanted then None else lookup-borrowed-only wanted rest
+  _ : rest -> lookup-borrowed-only wanted rest
+
+strictly-borrowed-alias-depth: Nat -> Writer -> list/List Local -> CoreTerm -> Option String
+strictly-borrowed-alias-depth fuel w locals rhs =
+  let inner = unwrap-move-ev-term rhs in
+  case inner of
+    CLocal _ _ id _ [] -> lookup-borrowed-only id locals
+    _ -> if fuel == 0 then None
+      else case erased-constructor-call inner [] of
+        Some (cname, actuals, [payload]) ->
+          (case constructor cname (writer-program w) of
+            Some (owner, _, c) | length-nat (core-constructor-fields c) == 1 ->
+              (case data-declaration owner (writer-program w) of
+                Some d -> (case source-scheme-classes (w.context) (scheme-params (c.constructor-scheme)) actuals of
+                  Some classes -> (case (active-niche-layout d classes, core-data-layout d) of
+                    (None, UnboxedData _ _ _ _) -> strictly-borrowed-alias-depth (fuel - 1) w locals payload
+                    _ -> None)
+                  None -> None)
+                None -> None)
+            _ -> None)
+        _ -> None
+
+strictly-borrowed-alias-word: Writer -> list/List Local -> CoreTerm -> Option String
+strictly-borrowed-alias-word w locals rhs = strictly-borrowed-alias-depth 4 w locals rhs
+
+borrowed-alias-ok: Writer -> Nat -> String -> CoreTerm -> Bool
+borrowed-alias-ok w id alias-word body =
+  if string-starts-with "%fword" alias-word then activation-mode w id body == 1
+  else
+    let info = writer-program w in
+    (info.reclaim)
+      && not (term-uses-ev body)
+      && not (term-can-yield body)
+      && frame-let-mode id body (program-borrow-modes info) hash-map/empty (program-imported-borrows info) False == 1
+
 emit-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 emit-let hooks definitions locals w sp id ty rhs body =
   if ev-in-ev-function locals && term-can-yield rhs && not (contained-handler rhs) then
@@ -609,15 +831,18 @@ emit-let hooks definitions locals w sp id ty rhs body =
     None ->
       case (try-let-lambda hooks) definitions locals w sp id ty rhs body of
         Some lowered -> lowered
-        None -> case (try-frame-let hooks) definitions locals w sp id ty rhs body of
-          Some framed -> framed
-          None ->
-            let is-uniq = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs in
-            (case hooks.hook-expr definitions locals w rhs of
-              (bound, value) ->
-                if is-value-type (bound.context) ty && term-has-val-auto-mut id body then
-                  case materialize-value-ptr bound ty value of (w1, buf) -> hooks.hook-expr definitions ((StackCell id ty buf) : locals) w1 body
-                else (eval-let-body-live hooks) definitions locals bound id ty value is-uniq body)
+        None -> case (if not (is-some (w.globals.source-trace)) && not (is-value-type (w.context) ty) && not (wide-type (w.context) ty) then strictly-borrowed-alias-word w locals rhs else None) of
+          Some alias-word | borrowed-alias-ok w id alias-word body ->
+            hooks.hook-expr definitions ((Borrowed id ty alias-word) : locals) w body
+          _ -> case (try-frame-let hooks) definitions locals w sp id ty rhs body of
+            Some framed -> framed
+            None ->
+              let is-uniq = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs in
+              (case hooks.hook-expr definitions locals w rhs of
+                (bound, value) ->
+                  if is-value-type (bound.context) ty && term-has-val-auto-mut id body then
+                    case materialize-value-ptr bound ty value of (w1, buf) -> hooks.hook-expr definitions ((StackCell id ty buf) : locals) w1 body
+                  else (eval-let-body-live hooks) definitions locals bound id ty value is-uniq body)
 ev-pack-args: Writer -> Span -> list/List UType -> list/List String -> (Writer, String)
 ev-pack-args w sp tys words = case words of
   [] -> (w, "0")
