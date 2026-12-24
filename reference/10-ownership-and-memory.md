@@ -136,9 +136,35 @@ The compiler enforces signature honesty and shape-derived sharing:
 
 A generic function taking `a %1 -> ...` must handle a linear instantiation of `a`. Renaming the argument, returning it from a branch, or extracting it from a wrapper preserves its use requirement. An affine parameter permits dropping its argument, so it cannot receive a linear value. An unrestricted parameter can duplicate its argument, so it cannot receive either a linear or an affine value.
 
-Supply all the arguments of a function or constructor when a partial application would retain a linear or affine value. For example, if `finish` takes a ticket and a number, `let f = finish ticket` would put the ticket in a reusable closure. Write `finish ticket n` instead. A function that consumes the ticket and returns an independent function can still return that function.
+## Partial applications
 
-If computing `n` can abort, compute it before transferring the ticket. An abort during a later argument, tuple component, or record initializer can leave an earlier linear value without a consumer. Likewise, after moving part of a guarded record, consume the remaining linear fields before an operation that can abort. The whole-record cleanup would no longer have all its fields.
+A local partial application inherits the strongest use requirement of the values it captures. If it holds a linear value, call it exactly once on every path. If it holds only affine and unrestricted values, call it at most once. A closure with only unrestricted captures is reusable. These rules also apply to partially applied constructors.
+
+In this example, `f` owns the ticket. Binding `g = f` moves that obligation to `g`. Each branch calls `g` once. The argument to `g` remains an ordinary `Int`.
+
+<!-- cinch:run exit=0 -->
+```cinch
+data %1 Ticket
+  | Ticket: Int -> Ticket
+
+add: Ticket %1 -> Int -> Int
+add (Ticket n) x = n + x
+
+choose: Bool -> Ticket %1 -> Int
+choose b t =
+  let f = add t
+      g = f
+  in if b then g 1 else g 2
+
+main: Int
+main = choose True (Ticket 3) + choose False (Ticket 2) - 8
+```
+
+Replacing the conditional with `g 1 + g 2` would consume the same ticket twice. Applying another argument while the call is still partial carries the obligation forward. When an `if` supplies the closure, its local binding inherits the stricter requirement of the two branches.
+
+The compiler tracks these captures through strict local bindings. An ordinary function type cannot express the capture restriction, so the checker rejects returning the restricted closure, storing it in a tuple, or passing it as an ordinary callback. A fully applied function can consume the ticket and return an independent reusable function.
+
+If computing the next argument can abort, compute it before transferring the ticket. An abort during a later argument, tuple component, or record initializer can leave an earlier linear value without a consumer. Likewise, after moving part of a guarded record, consume the remaining linear fields before an operation that can abort. The whole-record cleanup would no longer have all its fields.
 
 <!-- cinch:run exit=0 -->
 ```cinch

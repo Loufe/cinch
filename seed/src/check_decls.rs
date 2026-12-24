@@ -20574,6 +20574,7 @@ impl Checker {
         let saved_tparams = std::mem::take(&mut self.body_tparams);
         let saved_usage = std::mem::take(&mut self.param_usage);
         let saved_pending = self.pending_linear_argument.take();
+        let saved_partials = std::mem::take(&mut self.partials);
         // Folding a literal can check an imported method on demand. Restore
         // the enclosing definition's representation parameters before lowering
         // resumes (e.g. FromList_List.from-list inside a polymorphic record).
@@ -20601,6 +20602,7 @@ impl Checker {
         let result = self.check_equations_inner(name, id, scheme, eqs, extra_dicts, annotation_aliases);
         self.param_usage = saved_usage;
         self.pending_linear_argument = saved_pending;
+        self.partials = saved_partials;
         trace_checker_phase(self.declaration_trace, "declaration", "body.end", Some(&id.symbol()));
         self.checking_definitions.pop();
         self.uni.set_defer_stuck_families(saved_defer_families);

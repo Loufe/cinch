@@ -8598,6 +8598,9 @@ struct Checker {
     using_guards: Vec<UsingGuard>,
     /// Depth of the evaluation waiting to deliver a linear argument.
     pending_linear_argument: Option<usize>,
+    /// A partial application's use is independent of its next parameter's
+    /// arrow. Keep this local evidence out of reusable function schemes.
+    partials: HashMap<LocalId, PartialCapture>,
     /// Abstract payloads which may be instantiated with restricted types
     /// at a call to the current polymorphic definition.
     param_usage: HashMap<String, Mult>,
@@ -9834,6 +9837,7 @@ impl Checker {
             obligations: HashMap::new(),
             using_guards: Vec::new(),
             pending_linear_argument: None,
+            partials: HashMap::new(),
             param_usage: HashMap::new(),
             using_resources: HashSet::new(),
             lam_depth: 0,
@@ -10840,6 +10844,7 @@ impl Checker {
         self.active_exact_labels.clear();
         self.app_expected = None;
         self.obligations.clear();
+        self.partials.clear();
         self.using_guards.clear();
         self.using_resources.clear();
         self.ev_writes.clear();
@@ -14001,6 +14006,7 @@ impl Checker {
         span: ast::Span,
     ) {
         self.note_local_ty(l, &ty);
+        let mult = self.partials.get(&l).map(|capture| capture.usage).or(mult);
         if !self.obligations.contains_key(&l) {
             self.obligations.insert(
                 l,
@@ -14426,6 +14432,13 @@ impl Checker {
                     _ => default_mult(&t).join_runtime(intrinsic),
                 }
             };
+            if self.partials.contains_key(l) && (c.max > 1 || (mult == Mult::One && c.min != 1)) {
+                let bound = if mult == Mult::One { "exactly once" } else { "at most once" };
+                return Err(Error::at(ob.span, format!(
+                    "multiplicity {mult}: partial application {} must be used {bound} on every path, but is {}",
+                    ob.name, c.describe()
+                )));
+            }
             if self.using_resources.contains(l) {
                 if c.max > 1 {
                     return Err(Error::at(
