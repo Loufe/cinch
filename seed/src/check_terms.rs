@@ -2642,6 +2642,15 @@ impl Checker {
                         }
                     }
                 }
+                // Only an actual entry boundary can discharge a captured
+                // argument. A function result alone does not tell us if
+                // this is a partial application or a returned function.
+                let visible_arity = match &core {
+                    ECore::Global(id, _) => self.top_visible_arity.get(id.as_str()).copied(),
+                    ECore::Lam { params, .. } => Some(params.len()),
+                    _ => None,
+                };
+                let mut pending = Mult::Many;
                 let defer_entry_writes = self.checked_runtime_entry(&core, &ty, args.len());
                 let mut entry_writes = Vec::new();
                 // A callee that writes memory at an unknown target (a
@@ -2722,6 +2731,10 @@ impl Checker {
                     let formal_reads_start = self.ev_formal_reads.borrow().len();
                     let writes_start = self.ev_writes.len();
                     let mut skip_formal_read: Option<usize> = None;
+                    let outer_pending = self.pending_linear_argument;
+                    if pending == Mult::One {
+                        self.pending_linear_argument = Some(self.lam_depth);
+                    }
                     let checked: Result<(Option<ECore>, Ty, Ty, EffRow)> = (|| match ty {
                         Ty::Fun(dom, m, eff, cod) => {
                             self.check_performed_blocking(&eff, *span)?;
@@ -2944,10 +2957,28 @@ impl Checker {
                             ))
                         }
                     })();
+                    self.pending_linear_argument = outer_pending;
                     if transferred {
                         self.oneshot_frames.pop();
                     }
                     let (arg_core, arg_dom, cod, effects) = checked?;
+                    let resolved_eff = self.uni.resolve_row(&effects);
+                    // Effectful arrows run before the next argument. An
+                    // exactly saturated pure entry can also return a function.
+                    if visible_arity == Some(position + 1) || !resolved_eff.is_pure() {
+                        pending = Mult::Many;
+                    } else {
+                        let last = position + 1 == args.len();
+                        let escapes = last && matches!(self.uni.zonk(&cod), Ty::Fun(..) | Ty::Pi { .. });
+                        if !apply_erased && (!last || escapes) {
+                            pending = pending.join_runtime(self.type_mult(&arg_dom));
+                        }
+                        if escapes && matches!(pending, Mult::One | Mult::Aff) {
+                            return Err(Error::at(*span, format!(
+                                "multiplicity {pending}: partial application cannot retain a restricted argument in a reusable function"
+                            )));
+                        }
+                    }
                     evidence_windows.push((uses_start, self.ev_uses.borrow().len(), arg_dom.clone(), writes_start, self.ev_writes.len()));
                     let mut arg_formals: Vec<usize> = Vec::new();
                     if let Some(ref ac) = arg_core {
@@ -2982,7 +3013,6 @@ impl Checker {
                             }
                         }
                     }
-                    let resolved_eff = self.uni.resolve_row(&effects);
                     let stage_yields = row_can_yield(&resolved_eff);
                     if apply_erased {
                         core = app_spine(ECore::Prim(PrimOp::ApplyErased), vec![core]);
@@ -3752,13 +3782,17 @@ impl Checker {
                 let mut cores = Vec::new();
                 let mut tys = Vec::new();
                 let mut field_heads = Vec::new();
+                let mut pending = false;
                 for (i, it) in items.iter().enumerate() {
                     // Check each component against a fresh variable, so a
                     // literal component picks up its type from the tuple's
                     // expected type (primitive types specification,
                     // section 7).
                     let t = self.uni.fresh();
-                    let c = self.check(env, it, &t)?;
+                    let c = self.check_next_field(env, it, &t, pending)?;
+                    if i + 1 < items.len() {
+                        pending |= self.type_mult(&t) == Mult::One;
+                    }
                     if let Some(h) = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&c)) {
                         field_heads.push((i, h));
                     }
@@ -3972,6 +4006,12 @@ impl Checker {
                 let mut live_footprints: Vec<String> = Vec::new();
                 let mut evaluated: HashMap<&str, ECore> = HashMap::new();
                 let mut evaluated_heads: HashMap<&str, (GlobalId, usize, bool)> = HashMap::new();
+                // Initializers run in source order, whereas the constructor
+                // takes its arguments in declaration order. Preserve the order
+                // in which we check for aborts even when fields are permuted.
+                let reordered = simple_fields.iter().zip(&names).any(|((n, _), f)| n.text != *f);
+                let mut initializers = Vec::new();
+                let mut pending = false;
                 for (n, t) in &simple_fields {
                     let dom = doms
                         .iter()
@@ -4014,7 +4054,8 @@ impl Checker {
                         let observation = ECore::Lam { params: vec![unit], body: Box::new(c) };
                         self.capture_ev_closure(observation, env, uses_start, unit)
                     } else {
-                        let field = self.check(env, t, &dom)?;
+                        let field = self.check_next_field(env, t, &dom, pending)?;
+                        pending |= self.type_mult(&dom) == Mult::One;
                         let dom_z = self.uni.zonk(&dom);
                         if matches!(dom_z, Ty::Prp(_)) {
                             let fp = self.ty_evidence_footprint(&dom_z, env);
@@ -4029,7 +4070,14 @@ impl Checker {
                         if let Some(h) = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&field)) {
                             evaluated_heads.insert(n.text.as_str(), h);
                         }
-                        field
+                        if reordered && !matches!(dom_z, Ty::Prp(_) | Ty::Sort(_)) {
+                            let local = self.fresh_local();
+                            self.note_local_ty(local, &dom);
+                            initializers.push((local, field));
+                            ECore::Var(local)
+                        } else {
+                            field
+                        }
                     };
                     evaluated.insert(n.text.as_str(), c);
                 }
@@ -4062,6 +4110,7 @@ impl Checker {
                 } else {
                     app_spine(ctor_core, arg_cores)
                 };
+                let core = wrap_lets(initializers, core);
                 let core = if carries_live_evidence {
                     self.capture_ev_carrier_at_footprint(core, *span, first_field_epoch, live_footprints)
                 } else {
@@ -5070,7 +5119,7 @@ impl Checker {
                         )
                     })?;
                     let cod = cod.subst_idx(&var, &idx);
-                    let c1 = self.check(env, &items[1], &cod)?;
+                    let c1 = self.check_next_field(env, &items[1], &cod, self.type_mult(&dom) == Mult::One)?;
                     self.record_ev_value_use(&c1, &cod, items[1].span());
                     let h1 = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&c1));
                     let mut field_heads = Vec::new();
@@ -5093,8 +5142,12 @@ impl Checker {
                         let gid = self.tuple_ctor(items.len(), *span)?;
                         let mut cores = Vec::with_capacity(items.len());
                         let mut field_heads = Vec::new();
+                        let mut pending = false;
                         for (i, (it, want)) in items.iter().zip(wanted.iter()).enumerate() {
-                            let c = self.check(env, it, want)?;
+                            let c = self.check_next_field(env, it, want, pending)?;
+                            if i + 1 < items.len() {
+                                pending |= self.type_mult(want) == Mult::One;
+                            }
                             if let Some(h) = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&c)) {
                                 field_heads.push((i, h));
                             }
@@ -8996,6 +9049,24 @@ impl Checker {
         }
     }
 
+    /// Constructors and tuples have their own argument elaborators.
+    /// A later component must still respect earlier, undelivered owners.
+    fn check_next_field(
+        &mut self,
+        env: &mut Env,
+        term: &ast::Term,
+        ty: &Ty,
+        pending: bool,
+    ) -> Result<ECore> {
+        let saved = self.pending_linear_argument;
+        if pending {
+            self.pending_linear_argument = Some(self.lam_depth);
+        }
+        let result = self.check(env, term, ty);
+        self.pending_linear_argument = saved;
+        result
+    }
+
     #[crate::grows_stack]
     fn ctor_app_with_insts(
         &mut self,
@@ -9092,6 +9163,12 @@ impl Checker {
                     };
                     self.perform(&eff)?;
                     let ac = self.check(env, a, &dom)?;
+                    let mult = self.type_mult(&dom);
+                    if matches!(mult, Mult::One | Mult::Aff) {
+                        return Err(Error::at(a.span(), format!(
+                            "multiplicity {mult}: partial application cannot retain a restricted argument in a reusable function"
+                        )));
+                    }
                     core = app_spine(core, vec![ac]);
                     ty = *cod;
                 }
@@ -9171,6 +9248,7 @@ impl Checker {
         // later field that writes (`PBox w (refSet m 0)`) leaves the value
         // stale. The origin is captured before any field runs.
         let first_field_epoch = self.ev_writes.len();
+        let mut pending = false;
         for (i, a) in args.iter().enumerate() {
             let (mid, dom, mult, eff) = &fields[i];
             self.perform(eff)?;
@@ -9240,8 +9318,11 @@ impl Checker {
                 }
                 core
             } else {
-                let field = self.check(env, a, dom)?;
+                let field = self.check_next_field(env, a, dom, pending)?;
                 let dom_z = self.uni.zonk(dom);
+                if !field_erased[i] && i + 1 < args.len() {
+                    pending |= self.type_mult(&dom_z) == Mult::One;
+                }
                 if field_erased[i] || matches!(dom_z, Ty::Prp(_)) {
                     let fp = self.ty_evidence_footprint(&dom_z, env);
                     if !fp.is_empty() {
@@ -16567,6 +16648,15 @@ impl Checker {
             ));
         }
         self.check_misaligned_place(env, &args[0], is_mut)?;
+        // A projected local must go through place borrowing. Checking it
+        // as a constructed temporary would silently move its owner.
+        if !is_mut {
+            if let Some((_, root, path, _)) = self.inspect_local_place(env, &args[0]) {
+                if !path.is_empty() && !self.is_unboxed_value_ty(&root) {
+                    return Err(Error::at(span, "interior sub-borrow requires a `#[repr(value)]` record"));
+                }
+            }
+        }
         let value = self.check(env, &args[0], &inner)?;
         if is_mut { self.make_mutable_cell(value, inner, span) } else { Ok(value) }
     }
@@ -17762,10 +17852,7 @@ impl Checker {
                     // discipline. Otherwise `let y = x` launders a %1/%aff
                     // parameter into an unrestricted local (also observable
                     // through syntax templates that introduce temporaries).
-                    let mult = match &core {
-                        ECore::Var(source) => self.effective_mult(*source),
-                        _ => None,
-                    };
+                    let mult = self.transferred_mult(&core);
                     self.bind_syntax_local(env, &name, l, scheme, mult, name.span)?;
                     if let Some(fact) = equation { self.bind_facts(env, &[fact], self.ev_writes.len(), *span)?; }
                     if pats.is_empty() {
@@ -17820,10 +17907,7 @@ impl Checker {
                             let scheme = self.generalize_local(env, l, &bt, def);
                             let equation = self.checked_nat_let_fact(env, &n.text, l, &bc, &bt);
                             self.note_value_alias(l, &bc);
-                            let mult = match &bc {
-                                ECore::Var(source) => self.effective_mult(*source),
-                                _ => None,
-                            };
+                            let mult = self.transferred_mult(&bc);
                             self.bind_syntax_local(env, &n, l, scheme, mult, n.span)?;
                             if let Some(fact) = equation { self.bind_facts(env, &[fact], self.ev_writes.len(), *span)?; }
                             if let Some(ffact) = self.float_let_fact(env, &n.text, l, &bc, body, *span) {
@@ -17840,12 +17924,9 @@ impl Checker {
                             if !is_ignore_discard(body) {
                                 self.check_must_use_discard(&bt, *span)?;
                             }
-                            if matches!(form, LocalForm::DoStmt { .. }) {
-                                // The discarded value keeps its
-                                // multiplicity obligation (a linear value
-                                // is never dropped silently).
-                                self.register_obligation(l, "_", None, bt, *span);
-                            }
+                            // Expression and statement lets both discard the payload.
+                            let mult = self.transferred_mult(&bc);
+                            self.register_obligation(l, "_", mult, bt, *span);
                         }
                         ast::Pat::Unit(_)
                         | ast::Pat::Tuple(_, _)
@@ -18557,8 +18638,18 @@ impl Checker {
                 let scheme = self.generalize_local(env, l, ty, def.as_ref());
                 self.bind_syntax_local(env, &n, l, scheme, None, n.span)?;
             }
-            ast::Pat::Wild(_) | ast::Pat::Unit(_) => {}
+            ast::Pat::Wild(at) => self.register_obligation(l, "_", None, ty.clone(), *at),
+            ast::Pat::Unit(_) => {}
             ast::Pat::As(n, inner, _) => {
+                if !matches!(&**inner, ast::Pat::Wild(_)) {
+                    let mult = self.type_mult(ty);
+                    if matches!(mult, Mult::One | Mult::Aff) {
+                        return Err(Error::at(
+                            n.span,
+                            format!("multiplicity {mult}: a restricted value cannot be aliased with `@` while destructuring"),
+                        ));
+                    }
+                }
                 let scheme = self.generalize_local(env, l, ty, def.as_ref());
                 self.bind_syntax_local(env, &n, l, scheme, None, n.span)?;
                 self.destructure_bind(env, inner, l, ty, def, out)?;
@@ -18794,6 +18885,26 @@ impl Checker {
         }
     }
 
+    /// A branch which returns an owner directly still transfers the
+    /// binder's declared restriction, even when its type is unrestricted.
+    #[crate::grows_stack]
+    fn transferred_mult(&self, value: &ECore) -> Option<Mult> {
+        match value {
+            ECore::Var(source) => self.effective_mult(*source),
+            ECore::At(_, inner)
+            | ECore::EffCheck(inner, _)
+            | ECore::Let(_, _, inner)
+            | ECore::WithRepr { body: inner, .. } => self.transferred_mult(inner),
+            ECore::If(_, yes, no) => {
+                let left = self.transferred_mult(&yes.body).unwrap_or(Mult::Many);
+                let right = self.transferred_mult(&no.body).unwrap_or(Mult::Many);
+                let joined = left.join_runtime(right);
+                matches!(joined, Mult::One | Mult::Aff).then_some(joined)
+            }
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------ pattern matching
 
     #[crate::grows_stack]
@@ -18878,6 +18989,13 @@ impl Checker {
         } else {
             Some(scrut_core)
         };
+        // An identity pattern is a move to a new name. Constructor
+        // patterns instead transfer ownership to the individual fields.
+        if rows.iter().all(|r| matches!(r.pats[0], ast::Pat::Var(..) | ast::Pat::Wild(_))) {
+            if let Some(mult @ (Mult::One | Mult::Aff)) = scrut_core.as_ref().and_then(|v| self.transferred_mult(v)) {
+                self.register_obligation(sloc, "case scrutinee", Some(mult), scrut_ty.clone(), span);
+            }
+        }
         let scrut_ty_check = scrut_ty.clone();
         self.pattern_reached_stack.push(HashSet::new());
         let core = self.compile_rows(
@@ -24753,10 +24871,7 @@ impl Checker {
                         Some(n) => {
                             let equation = self.checked_nat_let_fact(&env2, &n.text, l, &stmt_core, &payload);
                             self.note_value_alias(l, &stmt_core);
-                            let mult = match &stmt_core {
-                                ECore::Var(source) => self.effective_mult(*source),
-                                _ => None,
-                            };
+                            let mult = self.transferred_mult(&stmt_core);
                             self.bind_syntax_local(&mut env2, n, l, Scheme::mono(payload), mult, sspan)?;
                             if let Some(fact) = equation {
                                 self.bind_facts(&mut env2, &[fact], self.ev_writes.len(), sspan)?;
@@ -24802,10 +24917,7 @@ impl Checker {
                         Some(n) => {
                             let equation = self.checked_nat_let_fact(&env2, &n.text, l, &stmt_core, &payload);
                             self.note_value_alias(l, &stmt_core);
-                            let mult = match &stmt_core {
-                                ECore::Var(source) => self.effective_mult(*source),
-                                _ => None,
-                            };
+                            let mult = self.transferred_mult(&stmt_core);
                             self.bind_syntax_local(&mut env2, n, l, Scheme::mono(payload), mult, sspan)?;
                             if let Some(fact) = equation {
                                 self.bind_facts(&mut env2, &[fact], self.ev_writes.len(), sspan)?;
@@ -26521,6 +26633,10 @@ impl Checker {
     }
 
     fn check_no_live_linear_across_abort(&mut self, env: &Env, span: ast::Span) -> Result<()> {
+        if self.pending_linear_argument == Some(self.lam_depth) {
+            return Err(Error::at(span,
+                "multiplicity %1: an earlier linear argument cannot stay live across an aborting argument. Evaluate the fallible argument first"));
+        }
         let locals: Vec<LocalId> = env.locals.iter().map(|(_, l, _)| *l).collect();
         for l in locals {
             let Some(ob) = self.obligations.get(&l) else {
@@ -26530,7 +26646,19 @@ impl Checker {
                 continue;
             }
             let ob_name = ob.name.clone();
-            if self.effective_mult(l) == Some(Mult::One) && !self.is_local_consumed_so_far(l) {
+            if self.effective_mult(l) == Some(Mult::One) {
+                if self.is_local_consumed_so_far(l) {
+                    // A split counts once at the root, but an abort can
+                    // strand a linear sibling before its eventual move.
+                    let mut moved = UseNode::default();
+                    for frame in self.uses_stack.iter().chain(std::iter::once(&self.uses)) {
+                        if let Some(node) = frame.get(&l) {
+                            moved.seq_add(node);
+                        }
+                    }
+                    self.check_record_linear_fields(&moved, &ob.ty, &ob_name, span)?;
+                    continue;
+                }
                 if self
                     .using_guards
                     .iter()

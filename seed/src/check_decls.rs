@@ -20572,6 +20572,8 @@ impl Checker {
             self.stage_definition_scopes.insert(id.to_string(), (scheme.clone(), Scheme::mono(Ty::Unit)));
         }
         let saved_tparams = std::mem::take(&mut self.body_tparams);
+        let saved_usage = std::mem::take(&mut self.param_usage);
+        let saved_pending = self.pending_linear_argument.take();
         // Folding a literal can check an imported method on demand. Restore
         // the enclosing definition's representation parameters before lowering
         // resumes (e.g. FromList_List.from-list inside a polymorphic record).
@@ -20597,6 +20599,8 @@ impl Checker {
         self.checking_definitions.push(id.clone());
         trace_checker_phase(self.declaration_trace, "declaration", "body.begin", Some(&id.symbol()));
         let result = self.check_equations_inner(name, id, scheme, eqs, extra_dicts, annotation_aliases);
+        self.param_usage = saved_usage;
+        self.pending_linear_argument = saved_pending;
         trace_checker_phase(self.declaration_trace, "declaration", "body.end", Some(&id.symbol()));
         self.checking_definitions.pop();
         self.uni.set_defer_stuck_families(saved_defer_families);
@@ -20942,6 +20946,13 @@ impl Checker {
         let erased_suffix = source_params.iter().position(Option::is_none)
             .map(|first| &source_params[first..]);
         let erased_stages = erased_suffix.map_or(0, erased_parameter_stage_count);
+        // Check a polymorphic body under the restrictions its callers
+        // may supply. Borrowed and deferred arguments are not owned payloads.
+        for (dom, mult) in doms.iter().zip(&mults) {
+            if matches!(mult, Mult::One | Mult::Aff) {
+                self.restrict_payload_params(dom, *mult);
+            }
+        }
         // Usage obligations for the parameters: the arrow's declared
         // multiplicity, with the parameter's source name for diagnostics
         // (ownership and usage design, section 2).

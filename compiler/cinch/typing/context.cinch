@@ -103,6 +103,7 @@ export typing-ptr-pointee, usage-detail, use-count, use-count-after, wf, with-co
 export mutation-copyable, with-typing-core-sources, with-typing-rules
 export data-is-structurally-share, append-typing-forwarders
 export pattern-usage-error-after, use-count-choice, use-count-sequence
+export interrupts-usage
 export alias-usage-error, context-has-type-mults, context-type-is-restricted, context-type-is-unique, context-type-mult, local-use-count, record-linear-fields-error, use-count-fits
 
 data TypingContext = {
@@ -118,9 +119,16 @@ data TypingContext = {
   proof-lemmas: list/List (String, Bool, Scheme),
   data-map: HashMap String CoreData,
   signature-owners: HashMap String Nat,
+  arities: HashMap String Nat,
+  param-usage: list/List (Nat, ArrowUsage),
   base-proof-scope: ProofScope,
   type-reduction: TypeReduction,
 }
+add-equation-arity: HashMap String Nat -> CoreDefinition -> HashMap String Nat
+add-equation-arity acc d = case d.clauses of
+  [] -> acc
+  (CoreClause _ patterns _) : _ -> hash-map/insert (d.name) (length-nat patterns) acc
+
 build-data-map: list/List CoreData -> HashMap String CoreData
 build-data-map datas = case datas of
   [] -> empty
@@ -168,11 +176,13 @@ typing-definition-contracts-closed context definition =
 context-task-forwarder: TypingContext -> String -> Bool
 context-task-forwarder context name = has name (context.forwarders)
 context-has-type-mults: TypingContext -> Bool
-context-has-type-mults context = usage-has-type-mults (context.usage)
+context-has-type-mults context = case context.param-usage of
+  [] -> usage-has-type-mults (context.usage)
+  _ -> True
 context-type-mult: TypingContext -> UType -> ArrowUsage
-context-type-mult context ty = structural-type-mult (context.data-map) (context.usage) [] 64 ty
+context-type-mult context ty = structural-type-mult (context.data-map) (context.usage) (context.param-usage) 64 ty
 context-type-is-restricted: TypingContext -> UType -> Bool
-context-type-is-restricted context ty = structural-type-is-restricted (context.data-map) (context.usage) ty
+context-type-is-restricted context ty = structural-type-is-restricted (context.data-map) (context.usage) (context.param-usage) ty
 context-type-is-unique: TypingContext -> UType -> Bool
 context-type-is-unique context ty = structural-type-is-unique-resource (context.data-map) (context.usage) ty
 -- Only checked nominal Copy dictionaries introduce an assumption. Keep it
@@ -405,7 +415,7 @@ close-typing-context-using kinds declarations effects datas definitions usage re
         Some globals ->
           let certified-owners = annotate-usage-restriction-certificate datas usage owners in
           Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) empty)
-            (global-proof-scope globals) (prepare-reduction [] []))
+            (foldl add-equation-arity empty definitions) [] (global-proof-scope globals) (prepare-reduction [] []))
         None -> None)
       other -> None)
   else None
@@ -1457,11 +1467,28 @@ copies-place id value = case value of
   CCase sp ty source (CAlternative at pattern (CLocal field-sp field-ty key name []) (CAlternativesEnd end)) ->
     string-starts-with "#record-field:" name && task-id-present key (task-pattern-ids pattern) && copies-place id source
   other -> False
+-- An owner returned unchanged by either arm still needs a use after the join.
+returns-local: Nat -> CoreTerm -> Bool
+returns-local id value = case value of
+  CLocal _ _ key _ _ -> key == id
+  CIf _ _ _ yes no -> returns-local id yes || returns-local id no
+  CLet _ _ key _ _ _ body -> id /= key && returns-local id body
+  CCast _ _ inner -> returns-local id inner
+  CForget _ _ inner -> returns-local id inner
+  _ -> False
+
 -- A strict alias moves the value and inherits the original use obligation.
 #[diverges]
 alias-usage-error: TypingContext -> ArrowUsage -> Nat -> CoreTerm -> Option (Span, String)
 alias-usage-error context usage id term = case term of
-  CLet sp ty key name sc (CLocal at carrier original display []) body | id == original ->
+  CCase sp ty source (CAlternative at (CPWild site carrier) body (CAlternativesEnd end)) | returns-local id source ->
+    if use-count-fits usage (Some (0, 0)) then None
+    else Some (site, usage-message usage <> " (never used)")
+  CCase sp ty source (CAlternative at (CPVar site carrier key name) body (CAlternativesEnd end)) | returns-local id source ->
+    let count = local-use-count context key body in
+    if use-count-fits usage count then alias-usage-error context usage key body
+    else Some (site, usage-message usage <> usage-detail count)
+  CLet sp ty key name sc value body | returns-local id value ->
     let count = local-use-count context key body in
     if not (use-count-fits usage count) then Some (sp, usage-message usage <> usage-detail count)
     else (case alias-usage-error context usage key body of

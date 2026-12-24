@@ -126,10 +126,16 @@ fn erased_use_is_rejected_and_non_use_is_accepted() {
 #[test]
 fn erased_argument_has_no_worker_word() {
     let src = common::cinch_corpus::source("ownership", "erased_argument_has_no_worker_word");
-    let program = cinch::driver::check_sources(src, "<test>").expect("check erased worker");
-    let ir = cinch::codegen::emit(&program).expect("emit erased worker");
-    assert!(ir.lines().any(|line| line.starts_with(r#"define i64 @"Main.discard-word"()"#)));
-    assert!(ir.lines().any(|line| line.contains("@__apply(i64 %p0, i64 0,")));
+    let ir = common::source_frontend::emit_ir(src).expect("emit erased worker");
+    // The self-hosted frontend escapes the hyphen and names SSA values
+    // differently. Both must emit a nullary worker and a zero-argument call.
+    assert!(ir.lines().any(|line| {
+        line.starts_with("define ") && (line.contains(r#".discard-word"()"#)
+            || line.contains(r#".discard$2dword"()"#))
+    }), "discard-word must have no runtime parameters");
+    assert!(ir.lines().any(|line| {
+        line.contains("call i64 @__apply(i64 %") && line.contains(", i64 0, ptr ")
+    }), "erased application must pass zero arguments");
     assert!(!ir.contains("928374615"));
     expect_ok("zero-word-worker", src, 7);
 }
@@ -218,7 +224,7 @@ fn copy_dictionaries_follow_the_carrier_through_polymorphic_calls() {
     let duplicate = common::cinch_corpus::source("ownership", "copy_dictionaries_follow_the_carrier_through_polymorphic_calls");
     expect_ok(
         "tuple-copy-dictionary",
-        &format!("{duplicate}  main :: Int\n  main = case duplicate ((42 :: Int), True) of ((x,b),(y,c)) -> if b && c && x == y then 0 else 1\n"),
+        common::cinch_corpus::source("ownership", "copy_dictionaries_follow_the_carrier_through_polymorphic_calls_5"),
         0,
     );
     for (name, declaration) in [
@@ -453,21 +459,21 @@ fn linear_thunk_forced_once_per_branch_is_accepted() {
 
 #[test]
 fn annotated_linear_lambda_owns_its_parameter_inside_its_body() {
-    for expression in [
-        r"((\token -> case token of { Token value -> value }) :: Token %1 -> Int) (Token 42)",
-        r"((\(Token value) -> value) :: Token %1 -> Int) (Token 42)",
+    for case in [
+        "annotated_linear_lambda_owns_its_parameter_inside_its_body",
+        "annotated_linear_lambda_owns_its_parameter_inside_its_body_2",
     ] {
-        expect_ok("linear-lambda-parameter", &common::cinch_corpus::fill(&common::cinch_corpus::source("ownership", "annotated_linear_lambda_owns_its_parameter_inside_its_body"), &[("_n_expression", &(expression).to_string())]), 42);
+        expect_ok(case, common::cinch_corpus::source("ownership", case), 42);
     }
 }
 
 #[test]
 fn linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped() {
-    for expression in [
-        r"((\token -> (\u -> case token of { Token value -> value }) ()) :: Token %1 -> Int) (Token 42)",
-        r"((\token -> let first = (case token of { Token value -> value }) in case token of { Token value -> first + value }) :: Token %1 -> Int) (Token 42)",
-        r"((\token -> 0) :: Token %1 -> Int) (Token 42)",
+    for case in [
+        "linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped",
+        "linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped_2",
+        "linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped_3",
     ] {
-        expect_err("linear-lambda-parameter-misuse", &common::cinch_corpus::fill(&common::cinch_corpus::source("ownership", "linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped"), &[("_n_expression", &(expression).to_string())]), &["multiplicity %1"]);
+        expect_err(case, common::cinch_corpus::source("ownership", case), &["multiplicity %1"]);
     }
 }

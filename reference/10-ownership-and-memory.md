@@ -134,6 +134,12 @@ The compiler enforces signature honesty and shape-derived sharing:
 - **Pattern transfer:** A `%1` scrutinee is consumed once; a branch that binds no payload introduces no obligation, while `Some tx` binds `tx` at `%1`. Wildcards cannot silently drop linear fields.
 - **No `Copy` or `Share` on linear/affine types:** `%1` and `%aff` types never satisfy `Copy` or `Share`. They can move into one task or channel as a unique transfer, but sharing the same value across two tasks is rejected.
 
+A generic function taking `a %1 -> ...` must handle a linear instantiation of `a`. Renaming the argument, returning it from a branch, or extracting it from a wrapper preserves its use requirement. An affine parameter permits dropping its argument, so it cannot receive a linear value. An unrestricted parameter can duplicate its argument, so it cannot receive either a linear or an affine value.
+
+Supply all the arguments of a function or constructor when a partial application would retain a linear or affine value. For example, if `finish` takes a ticket and a number, `let f = finish ticket` would put the ticket in a reusable closure. Write `finish ticket n` instead. A function that consumes the ticket and returns an independent function can still return that function.
+
+If computing `n` can abort, compute it before transferring the ticket. An abort during a later argument, tuple component, or record initializer can leave an earlier linear value without a consumer. Likewise, after moving part of a guarded record, consume the remaining linear fields before an operation that can abort. The whole-record cleanup would no longer have all its fields.
+
 <!-- cinch:run exit=0 -->
 ```cinch
 import data/option

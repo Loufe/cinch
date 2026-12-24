@@ -112,6 +112,7 @@ import cinch/typing/context (
   typing-fixed-array-elem, typing-ptr-decays, typing-ptr-pointee, usage-detail, use-count
 )
 import cinch/typing/context (use-count-sequence, wf, with-copy-givens, with-typing-core-sources)
+import cinch/typing/transfer as transfer
 import cinch/typing/loans (loans-definition-error)
 import cinch/typing/mult (signature-honesty-call-error, signature-honesty-def-error)
 import data/hash-map as hash-map
@@ -649,7 +650,7 @@ binding-bound-error context sp id name ty body =
   if string-starts-with "#using:" name then
     let binder = string-drop 7 name
         count = local-use-count context id body
-    in if use-count-fits UsageOne count then None else
+    in if use-count-fits UsageOne count then record-linear-fields-error context sp id ty body else
       (case count of
         Some (_, high) | high > 1 -> Some (sp, concat-all ["using resource ", binder, " must be used at most once, but is used ", usage-detail count])
         other -> Some (sp, concat-all ["using resource ", binder, " is consumed on some continuing paths but not others; consume it on every continuing path or none"]))
@@ -985,8 +986,12 @@ task-trace context env scopes consuming term =
       let failure = first-task-error usage (first-task-error (initialized.trace-error)
         (first-task-error (result.trace-error) escaped)) in
       TaskTrace failure (result.trace-regions) (result.trace-shared)
-    CApply sp ty f x -> task-call-trace context env scopes sp ty f x
-    CApplyEff sp ty row f x -> task-call-trace context env scopes sp ty f x
+    CTuple sp ty fields | context-has-type-mults context ->
+      let checked = task-trace context env scopes False fields
+          failure = first-task-error (checked.trace-error) (transfer/tuple-error context False fields)
+      in task-result-trace context ty (TaskTrace failure (checked.trace-regions) (checked.trace-shared))
+    CApply sp ty f x -> task-call-trace context env scopes sp True ty f x
+    CApplyEff sp ty row f x -> task-call-trace context env scopes sp False ty f x
     CErasedApply sp ty row f witness -> task-result-trace context ty (task-trace context env scopes False f)
     CIf sp ty condition yes no -> let test = task-trace context env scopes False condition in
       let result = task-traces-merge (task-trace context env scopes consuming yes) (task-trace context env scopes consuming no) in
@@ -1092,10 +1097,12 @@ task-spawn-trace context env scopes sp token callback = let scope-value = task-t
       failure = first-task-error (scope-value.trace-error) (first-task-error crossing (inside.trace-error))
   in TaskTrace failure (inside.trace-regions) True
 #[diverges]
-task-call-trace: TypingContext -> list/List TaskLocal -> list/List UType -> Span -> UType -> CoreTerm -> CoreTerm -> TaskTrace
-task-call-trace context env scopes sp result f x = case task-forwarded-scope context f of
+task-call-trace: TypingContext -> list/List TaskLocal -> list/List UType -> Span -> Bool -> UType -> CoreTerm -> CoreTerm -> TaskTrace
+task-call-trace context env scopes sp escaping result f x = case task-forwarded-scope context f of
   Some token -> task-spawn-trace context env scopes sp token x
-  None -> let function = task-trace context env scopes False f in
+  None -> let function = (case f of
+          CApply at ty head arg -> task-call-trace context env scopes at False ty head arg
+          _ -> task-trace context env scopes False f) in
     let input = task-trace context env scopes False x
         is-ctor = task-constructor-call f
         skip-honesty = is-ctor || is-oneshot-resume-call env f
@@ -1104,10 +1111,11 @@ task-call-trace context env scopes sp result f x = case task-forwarded-scope con
           else if metadata-pack f && (type-holds-borrow (core-type x) || escaping-k-captures-region (task-free [] x)) then
             Some (sp, "meta cannot capture a borrow")
           else if throw-argument-valid context f x then
-            signature-honesty-call-error (context.data-map) (context.usage) sp skip-honesty (core-type f) x
+            signature-honesty-call-error (context.data-map) (context.usage) (context.param-usage) sp skip-honesty (core-type f) x
           else if metadata-pack f then Some (sp, "meta requires a %many value type")
           else Some (sp, "throw requires a %many value type; throwing a linear or affine value would smuggle an open resource through an error")
-        escapes = if is-ctor then None else knot-escape sp (input.trace-regions)
+        transfer-error = if context-has-type-mults context then transfer/call-error context sp escaping result f x else None
+        escapes = first-task-error transfer-error (if is-ctor then None else knot-escape sp (input.trace-regions))
         failure = first-task-error (function.trace-error) (first-task-error (input.trace-error) (first-task-error honesty escapes))
     in task-result-trace context result (TaskTrace failure
       (function.trace-regions <> input.trace-regions <> task-regions (core-type x))
@@ -1196,11 +1204,12 @@ def-is-constructor context name = case hash-map/lookup name ((context.globals).i
 task-definition-safe: TypingContext -> CoreDefinition -> Bool
 task-definition-safe context d = case task-definition-error context d of None -> True; Some error -> False
 task-definition-error: TypingContext -> CoreDefinition -> Option (Span, String)
-task-definition-error context d =
+task-definition-error outer d =
   let declared = scheme-body (d.scheme)
-      has-mults = context-has-type-mults context
+      has-mults = context-has-type-mults outer
       annotated = has-annotated-parameter declared
       opened = if annotated || has-mults then substitute-bound (d.openings) declared else UError
+      context = if annotated then TypingContext { ..outer, param-usage = transfer/restrictions opened } else outer
       clauses = d.clauses
       honesty = signature-honesty-def-error (context.data-map) (context.usage) (def-is-constructor context (d.name)) d
   in case honesty of

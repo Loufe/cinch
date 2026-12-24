@@ -8596,6 +8596,11 @@ struct Checker {
     obligations: HashMap<LocalId, Obligation>,
     /// Active `using` guards in acquisition order.
     using_guards: Vec<UsingGuard>,
+    /// Depth of the evaluation waiting to deliver a linear argument.
+    pending_linear_argument: Option<usize>,
+    /// Abstract payloads which may be instantiated with restricted types
+    /// at a call to the current polymorphic definition.
+    param_usage: HashMap<String, Mult>,
     /// Locals introduced by `using` binders; their cleanup consumes them on
     /// exits where the body leaves them live.
     using_resources: HashSet<LocalId>,
@@ -9828,6 +9833,8 @@ impl Checker {
             app_expected: None,
             obligations: HashMap::new(),
             using_guards: Vec::new(),
+            pending_linear_argument: None,
+            param_usage: HashMap::new(),
             using_resources: HashSet::new(),
             lam_depth: 0,
             memo_depth: 0,
@@ -14937,11 +14944,13 @@ impl Checker {
                 ),
             ));
         }
-        if self.type_mult(&t) == Mult::One {
+        let required = self.type_mult(&t);
+        if !m.at_least_as_strict_as(required) {
+            let kind = if required == Mult::One { "linear" } else { "affine" };
             return Err(Error::at(
                 span,
                 format!(
-                    "multiplicity %1: linear value of type `{t}` cannot be passed to a {m} parameter (declare the parameter `%1`, or borrow with `Ref` / `Mut`)"
+                    "multiplicity {required}: {kind} value of type `{t}` cannot be passed to a {m} parameter (declare the parameter `{required}`, or borrow with `Ref` / `Mut`)"
                 ),
             ));
         }
@@ -14961,6 +14970,23 @@ impl Checker {
             Some(m) if m != Mult::Flex => m.join_runtime(intrinsic),
             _ => intrinsic,
         })
+    }
+
+    #[crate::grows_stack]
+    fn restrict_payload_params(&mut self, ty: &Ty, mult: Mult) {
+        match ty {
+            Ty::Param(name) => {
+                let current = self.param_usage.entry(name.to_string()).or_insert(Mult::Many);
+                *current = current.join_runtime(mult);
+            }
+            Ty::Adt(_, args) | Ty::Tuple(args) => {
+                for arg in args {
+                    self.restrict_payload_params(arg, mult);
+                }
+            }
+            Ty::Via(inner, _) => self.restrict_payload_params(inner, mult),
+            _ => {}
+        }
     }
 
     /// Structural intrinsic runtime multiplicity `type_mult(τ)` over the
@@ -14993,13 +15019,16 @@ impl Checker {
             | Ty::Sort(_) => return Mult::Many,
             _ => {}
         }
-        self.type_mult_walk(ty, &mut Vec::new(), 64)
+        self.type_mult_walk(ty, &mut Vec::new(), 64, Mult::One)
     }
 
     #[crate::grows_stack]
-    fn type_mult_walk(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> Mult {
+    fn type_mult_walk(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize, unknown: Mult) -> Mult {
+        // Exhaustion neither licenses unrestricted use nor proves uniqueness.
+        // Spend fuel only expanding parameterised definitions. Moving to a
+        // proper subterm or following a closed nominal cannot grow a type.
         if fuel == 0 {
-            return default_mult(ty);
+            return unknown;
         }
         let ty = self.uni.zonk(ty);
         match &ty {
@@ -15023,9 +15052,12 @@ impl Checker {
             | Ty::Sort(_)
             | Ty::Thunk { .. }
             | Ty::Later { clock: Some(_), .. } => return Mult::Many,
-            Ty::Via(inner, _) => return self.type_mult_walk(inner, seen, fuel - 1),
+            Ty::Param(name) if unknown == Mult::One => {
+                return self.param_usage.get(name.as_str()).copied().unwrap_or(Mult::Many);
+            }
+            Ty::Via(inner, _) => return self.type_mult_walk(inner, seen, fuel, unknown),
             Ty::Later { clock: None, inner } => {
-                return Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel - 1));
+                return Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel, unknown));
             }
             _ => {}
         }
@@ -15037,15 +15069,15 @@ impl Checker {
                 if acc == Mult::One {
                     Mult::One
                 } else {
-                    acc.join_runtime(self.type_mult_walk(item, seen, fuel - 1))
+                    acc.join_runtime(self.type_mult_walk(item, seen, fuel, unknown))
                 }
             }),
             Ty::Sigma { dom, cod, .. } => {
-                let d = self.type_mult_walk(dom, seen, fuel - 1);
+                let d = self.type_mult_walk(dom, seen, fuel, unknown);
                 if d == Mult::One {
                     Mult::One
                 } else {
-                    d.join_runtime(self.type_mult_walk(cod, seen, fuel - 1))
+                    d.join_runtime(self.type_mult_walk(cod, seen, fuel, unknown))
                 }
             }
             Ty::Adt(name, args) => {
@@ -15078,16 +15110,18 @@ impl Checker {
                         if acc == Mult::One {
                             Mult::One
                         } else {
-                            acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                            acc.join_runtime(self.type_mult_walk(arg, seen, fuel, unknown))
                         }
                     });
                 }
                 let Ok(info) = self.lookup_known_type(name) else {
                     return args.iter().fold(default_mult(&ty), |acc, arg| {
-                        acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                        acc.join_runtime(self.type_mult_walk(arg, seen, fuel, unknown))
                     });
                 };
-                let cache_key = if args.is_empty() && seen.is_empty() {
+                let cache_key = if unknown != Mult::One {
+                    None
+                } else if args.is_empty() && seen.is_empty() {
                     let epoch = (self.types.len(), self.type_mults.len());
                     let mut guard = self.type_mult_0ary_cache.borrow_mut();
                     if (guard.0, guard.1) != epoch {
@@ -15123,13 +15157,13 @@ impl Checker {
                             .zip(args.iter().cloned())
                             .collect();
                         let base = Self::subst_ty(&r.base, &map);
-                        m = m.join_runtime(self.type_mult_walk(&base, seen, fuel - 1));
+                        m = m.join_runtime(self.type_mult_walk(&base, seen, fuel - 1, unknown));
                     } else if self.codata_types.contains(&(info.module.clone(), info.name.clone()))
                         || info.ctors.is_empty()
                     {
                         for (i, arg) in args.iter().enumerate() {
                             if info.param_kinds.get(i).is_none_or(|k| matches!(k, ParamKind::Type)) {
-                                m = m.join_runtime(self.type_mult_walk(arg, seen, fuel - 1));
+                                m = m.join_runtime(self.type_mult_walk(arg, seen, fuel, unknown));
                                 if m == Mult::One {
                                     break;
                                 }
@@ -15141,7 +15175,8 @@ impl Checker {
                             let Ok(parts) = self.ctor_parts(&ctor, args) else { continue };
                             for (_, field, erased) in &parts.fields {
                                 if !*erased {
-                                    m = m.join_runtime(self.type_mult_walk(field, seen, fuel - 1));
+                                    let next = if args.is_empty() || args.contains(field) { fuel } else { fuel - 1 };
+                                    m = m.join_runtime(self.type_mult_walk(field, seen, next, unknown));
                                     if m == Mult::One {
                                         break 'ctors;
                                     }
@@ -15173,7 +15208,7 @@ impl Checker {
     pub(crate) fn is_unique_ty(&self, ty: &Ty) -> bool {
         let ty = self.uni.zonk(ty);
         !matches!(ty, Ty::Thunk { .. } | Ty::Later { .. } | Ty::Ref(..) | Ty::Mut(..))
-            && matches!(self.type_mult(&ty), Mult::One | Mult::Aff)
+            && matches!(self.type_mult_walk(&ty, &mut Vec::new(), 64, Mult::Many), Mult::One | Mult::Aff)
     }
 
     /// True when `ty` is `DeepUnique` (§7): statically unique (`%1` or `%aff`)
