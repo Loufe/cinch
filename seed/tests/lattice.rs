@@ -375,7 +375,7 @@ fn incomparable_heads_at_a_common_refinement_are_a_coherence_error() {
 
 #[test]
 fn using_obligations_discharge_through_the_dec_evidence_path() {
-    // An instance with `using (Sorted ...)` is callable when the caller
+    // An instance with `(Ordered xs) =>` is callable when the caller
     // supplies `Dec` evidence in scope.
     expect_checks(
         "oblig-with-evidence",
@@ -419,7 +419,7 @@ fn a_long_collection_fills_dictionary_holes_on_the_cli_stack() {
 
 #[test]
 fn signature_obligations_constrain_callers_identically() {
-    // A signature's `using (Sorted xs, Sorted ys)` obligations bind its
+    // A signature's `(Ordered xs, Ordered ys) =>` obligations bind its
     // dependent arguments and constrain callers exactly like the
     // instance form: callable with evidence, refused without it.
     expect_checks(
