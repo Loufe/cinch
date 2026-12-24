@@ -438,10 +438,13 @@ csr-clauses definitions self-name plan self agg-ty prefix roots clauses w = case
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nextcsreq" in
-    case match-clause patterns body prefix 0 failed one of
-      (matched, bindings, rebuilt) ->
-        let done = csr-result definitions self-name plan self agg-ty (bindings <> prefix) roots matched failed rebuilt in
-        csr-clauses definitions self-name plan self agg-ty prefix roots rest (line-label done failed)
+    case match-clause-info patterns body prefix 0 failed one of
+      (matched, bindings, rebuilt, irref) ->
+        let eff-failed = case rest of [] | irref -> ""; _ -> failed
+            done = csr-result definitions self-name plan self agg-ty (bindings <> prefix) roots matched eff-failed rebuilt
+        in case rest of
+          [] | irref -> done
+          _ -> csr-clauses definitions self-name plan self agg-ty prefix roots rest (line-label done failed)
 csr-fold-csr-case: list/List CoreDefinition -> String -> CsrPlan -> String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> CoreTerm -> Option Writer
 csr-fold-csr-case definitions self-name plan self agg-ty locals roots w failed value alternatives =
   case call-spine value [] of
@@ -500,15 +503,19 @@ csr-result definitions self-name plan self agg-ty locals roots w failed input = 
       (ready, value) -> csr-result definitions self-name plan self agg-ty locals roots (continue-if ready value failed) failed body)
   CLet sp ty id name sc rhs body -> case scheme-params sc of
     [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-      (case expression definitions locals w rhs of
+      let (inputs, pending) = move-result-inputs locals roots w term in
+      (case expression definitions inputs w rhs of
         (ready, value) ->
-          let bound = Local id (scheme-body sc) value in
-          let scoped = bound : locals in
-          let owned = (Discard (scheme-body sc) value) : roots in
-          let (one, cleanup) = fresh ready "csrcleanup" in
-          let emitted = csr-result definitions self-name plan self agg-ty scoped owned one cleanup body
-              released = count-op False (scheme-body sc) value (line-label emitted cleanup)
-          in insn2 released "  br label %" failed)
+          let bound = Local id (scheme-body sc) value
+              scoped = bound : inputs
+              owned = (Discard (scheme-body sc) value) : pending
+          in if failed == "" || not (row-guarded body) then
+            csr-result definitions self-name plan self agg-ty scoped owned ready failed body
+          else
+            let (one, cleanup) = fresh ready "csrcleanup"
+                emitted = csr-result definitions self-name plan self agg-ty scoped owned one cleanup body
+                released = count-op False (scheme-body sc) value (line-label emitted cleanup)
+            in insn2 released "  br label %" failed)
       else line (refuse w sp "CSR worker let needs monomorphic representation") "  unreachable"
     other -> line (refuse w sp "CSR worker let cannot be polymorphic") "  unreachable"
   CRequire sp ty body -> csr-result definitions self-name plan self agg-ty locals roots w failed body
@@ -520,8 +527,10 @@ csr-result definitions self-name plan self agg-ty locals roots w failed input = 
   CCast sp ty body -> csr-result definitions self-name plan self agg-ty locals roots w failed body
   other -> case erased-constructor-call term [] of
     Some (cname, actuals, args) -> case csr-match-arm plan cname of
-      Some arm -> case expressions definitions locals w args of
-        (evaluated, vals) -> csr-emit-return (drop-locals roots evaluated) plan agg-ty term cname args (arm.csr-tag) vals
+      Some arm ->
+        let (inputs, remaining) = move-result-inputs locals roots w term in
+        case expressions definitions inputs w args of
+          (evaluated, vals) -> csr-emit-return (drop-locals remaining evaluated) plan agg-ty term cname args (arm.csr-tag) vals
       None -> line (refuse w (Span 0 0 1 1) "CSR worker leaf disagrees with sum constructor") "  unreachable"
     None -> case term of
       CUse sp ty (GlobalSymbol cname) role actuals | role == "constructor" -> case csr-match-arm plan cname of
@@ -636,10 +645,13 @@ cpr-clauses definitions ctor fllvms agg-ty prefix roots clauses w = case clauses
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nextcpreq" in
-    case match-clause patterns body prefix 0 failed one of
-      (matched, bindings, rebuilt) ->
-        let done = cpr-result definitions ctor fllvms agg-ty (bindings <> prefix) roots matched failed rebuilt in
-        cpr-clauses definitions ctor fllvms agg-ty prefix roots rest (line-label done failed)
+    case match-clause-info patterns body prefix 0 failed one of
+      (matched, bindings, rebuilt, irref) ->
+        let eff-failed = case rest of [] | irref -> ""; _ -> failed
+            done = cpr-result definitions ctor fllvms agg-ty (bindings <> prefix) roots matched eff-failed rebuilt
+        in case rest of
+          [] | irref -> done
+          _ -> cpr-clauses definitions ctor fllvms agg-ty prefix roots rest (line-label done failed)
 #[diverges]
 cpr-result: list/List CoreDefinition -> String -> list/List String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
 cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term = remove-tail-alias (late-case locals w input) in case term of
@@ -664,15 +676,19 @@ cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term
       (ready, value) -> cpr-result definitions ctor fllvms agg-ty locals roots (continue-if ready value failed) failed body)
   CLet sp ty id name sc rhs body -> case scheme-params sc of
     [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-      (case expression definitions locals w rhs of
+      let (inputs, pending) = move-result-inputs locals roots w term in
+      (case expression definitions inputs w rhs of
         (ready, value) ->
-          let bound = Local id (scheme-body sc) value in
-          let scoped = bound : locals in
-          let owned = (Discard (scheme-body sc) value) : roots in
-          let (one, cleanup) = fresh ready "cprcleanup" in
-          let emitted = cpr-result definitions ctor fllvms agg-ty scoped owned one cleanup body
-              released = count-op False (scheme-body sc) value (line-label emitted cleanup)
-          in insn2 released "  br label %" failed)
+          let bound = Local id (scheme-body sc) value
+              scoped = bound : inputs
+              owned = (Discard (scheme-body sc) value) : pending
+          in if failed == "" || not (row-guarded body) then
+            cpr-result definitions ctor fllvms agg-ty scoped owned ready failed body
+          else
+            let (one, cleanup) = fresh ready "cprcleanup"
+                emitted = cpr-result definitions ctor fllvms agg-ty scoped owned one cleanup body
+                released = count-op False (scheme-body sc) value (line-label emitted cleanup)
+            in insn2 released "  br label %" failed)
       else line (refuse w sp "CPR worker let needs monomorphic representation") "  unreachable"
     other -> line (refuse w sp "CPR worker let cannot be polymorphic") "  unreachable"
   CRequire sp ty body -> cpr-result definitions ctor fllvms agg-ty locals roots w failed body
@@ -683,15 +699,18 @@ cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term
   CForget sp ty body -> cpr-result definitions ctor fllvms agg-ty locals roots w failed body
   CCast sp ty body -> cpr-result definitions ctor fllvms agg-ty locals roots w failed body
   CTuple sp ty fields | ctor == "#tuple" -> case term-fields fields of
-    Some args -> case expressions definitions locals w args of
-      (evaluated, vals) -> case cpr-emit-insert (drop-locals roots evaluated) agg-ty "poison" (typed-values fllvms vals) 0 of
-        (built, agg) -> insn4 built "  ret " agg-ty " " agg
+    Some args ->
+      let (inputs, remaining) = move-result-inputs locals roots w term in
+      case expressions definitions inputs w args of
+        (evaluated, vals) -> case cpr-emit-insert (drop-locals remaining evaluated) agg-ty "poison" (typed-values fllvms vals) 0 of
+          (built, agg) -> insn4 built "  ret " agg-ty " " agg
     None -> refuse w sp "malformed tuple in CPR worker"
   other -> case erased-constructor-call term [] of
     Some (cname, actuals, args) | (cname == ctor) ->
-      case expressions definitions locals w args of
+      let (inputs, remaining) = move-result-inputs locals roots w term in
+      case expressions definitions inputs w args of
         (evaluated, vals) ->
-          let dropped = drop-locals roots evaluated in
+          let dropped = drop-locals remaining evaluated in
           case cpr-emit-insert dropped agg-ty "poison" (typed-values fllvms vals) 0 of
             (built, agg) -> insn4 (runtime-source-result built term cname agg-ty agg None args vals) "  ret " agg-ty " " agg
     other -> line (refuse w (Span 0 0 1 1) "CPR worker leaf disagrees with product constructor") "  unreachable"
