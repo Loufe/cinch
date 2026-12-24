@@ -10,7 +10,7 @@ import cinch/core/syntax (
   core-data-params, core-type
 )
 import cinch/type (
-  clocked-later-parts, deferral-parts, later-parts, scheme-body, strip-via, substitute-bound,
+  clocked-later-parts, closure-arrow, closure-parts, qualified-closure, deferral-parts, later-parts, scheme-body, strip-via, substitute-bound,
   thunk-parts
 )
 import cinch/type/subst (borrow-type-parts, refinement-view)
@@ -28,7 +28,7 @@ import data/list as list
 import text/lex/token (Span)
 import text/scan (string-starts-with)
 
-export join-runtime-usage, usage-at-least-as-strict
+export join-runtime-usage, usage-at-least-as-strict, contains-closure
 export usage-has-type-mults, annotate-usage-restriction-certificate, declared-nominal-mult,
   structural-type-mult
 export structural-type-is-restricted, structural-type-is-unique-resource,
@@ -49,6 +49,25 @@ usage-at-least-as-strict declared intrinsic = case (declared, intrinsic) of
   (_, UsageZero) -> True
   (UsageOne, _) -> True
   (UsageAffine, UsageAffine) -> True
+  _ -> False
+
+-- A prefix can occur even when the program has no multiplicity-bearing
+-- nominal declarations. The nominal fast path cannot bypass these uses.
+#[diverges]
+contains-closure: UType -> Bool
+contains-closure ty = case ty of
+  UApp f x -> qualified-closure ty || contains-closure f || contains-closure x
+  UUsageArrow _ arrow -> contains-closure arrow
+  UFun a b -> contains-closure a || contains-closure b
+  UFunEff a _ b -> contains-closure a || contains-closure b
+  UPi _ _ a _ b -> contains-closure a || contains-closure b
+  USigma _ _ a b -> contains-closure a || contains-closure b
+  UTuple fields -> contains-closure fields
+  UArg a b -> contains-closure a || contains-closure b
+  URequire _ body -> contains-closure body
+  UForall _ body -> contains-closure body
+  UQual _ body -> contains-closure body
+  UVia body _ -> contains-closure body
   _ -> False
 
 usage-has-type-mults: HashMap String UsageShape -> Bool
@@ -138,6 +157,7 @@ syntactic-only-type-mult raw-ty =
     (_, _, Some inner, _) -> join-runtime-usage UsageAffine (syntactic-only-type-mult inner)
     (_, _, _, Some _) -> UsageMany
     (None, None, None, None) -> case base of
+      _ | qualified-closure base -> (case closure-parts base of Some (usage, _) -> usage; None -> UsageMany)
       UFun _ _ -> UsageMany
       UFunEff _ _ _ -> UsageMany
       UPi _ _ _ _ _ -> UsageMany
@@ -257,6 +277,10 @@ structural-type-mult-step walk visited fuel raw-ty =
         (join-runtime-usage UsageAffine mi, v1)
       (_, _, _, Some _) -> (UsageMany, visited)
       (None, None, None, None) -> case base of
+        -- A call bound gives no evidence of heap uniqueness.
+        _ | qualified-closure base -> (case (walk.unknown, closure-parts base) of
+          (UsageOne, Some (bound, _)) -> (bound, visited)
+          _ -> (UsageMany, visited))
         UFun _ _ -> (UsageMany, visited)
         UFunEff _ _ _ -> (UsageMany, visited)
         UPi _ _ _ _ _ -> (UsageMany, visited)
@@ -464,19 +488,20 @@ is-generated-def-name name =
 
 signature-honesty-def-error: HashMap String CoreData -> HashMap String UsageShape -> Bool -> CoreDefinition -> Option (Span, String)
 signature-honesty-def-error datas usage is-ctor d =
-  if is-ctor || is-generated-def-name (d.name) || bool/not (usage-has-type-mults usage) then None
+  if is-ctor || is-generated-def-name (d.name)
+    || bool/not (usage-has-type-mults usage || contains-closure (scheme-body (d.scheme))) then None
   else check-honesty-arrows datas usage (def-first-span d) (scheme-body (d.scheme))
 
 #[diverges]
 callee-arrow-usage: UType -> ArrowUsage
-callee-arrow-usage ty = case mult-base-type ty of
+callee-arrow-usage ty = case closure-arrow (mult-base-type ty) of
   UUsageArrow u _ -> u
   UProofFun _ _ rest -> callee-arrow-usage rest
   _ -> UsageMany
 
 signature-honesty-call-error: HashMap String CoreData -> HashMap String UsageShape -> list/List (Nat, ArrowUsage) -> Span -> Bool -> UType -> CoreTerm -> Option (Span, String)
 signature-honesty-call-error datas usage params sp is-ctor fn-ty arg =
-  if is-ctor || (case params of [] -> bool/not (usage-has-type-mults usage); _ -> False) then None
+  if is-ctor || (case params of [] -> bool/not (usage-has-type-mults usage || contains-closure (core-type arg)); _ -> False) then None
   else case callee-arrow-usage fn-ty of
     UsageZero -> None
     UsageOne -> None

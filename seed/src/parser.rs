@@ -7777,6 +7777,16 @@ impl<'a> Parser<'a> {
     #[crate::grows_stack]
     fn parse_type_atom_base(&mut self) -> Result<Type> {
         let span = self.peek().span;
+        // A prefix marker qualifies the function value. A suffix marker
+        // belongs to the domain and is consumed by parse_arrow_type.
+        if let Some(marker) = self.parse_mult_opt()? {
+            if !matches!(marker.text.as_str(), "%1" | "%aff") || !self.at(&Tok::LParen) {
+                return Err(Error::at(span, "a closure multiplicity requires `%1 (A -> B)` or `%aff (A -> B)`"));
+            }
+            let arrow = self.parse_type_atom_base()?;
+            let head = Type::Con(ConPath { segments: vec![marker] }, span);
+            return Ok(Type::App(Box::new(head), Box::new(arrow), span));
+        }
         if self.starts_slash_path() {
             match self.parse_slash_term_path()? {
                 SlashTail::Con(cpath) => return Ok(Type::Con(cpath, span)),

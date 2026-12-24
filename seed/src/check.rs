@@ -5541,7 +5541,7 @@ fn former_of(name: &str) -> Option<crate::types::Former> {
 pub(crate) fn intrinsic_type_spelling(name: &str) -> bool {
     former_of(name).is_some() || matches!(name,
         "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Type" | "Prop" | "Region" | "Row"
-        | "True" | "False" | "Not" | "CVoid" | "Thunk" | "Lazy" | "Later" | "Ref" | "Mut" | "RawPtr" | "Borrowed"
+        | "True" | "False" | "Not" | "CVoid" | "Thunk" | "Lazy" | "Later" | "%1" | "%aff" | "Ref" | "Mut" | "RawPtr" | "Borrowed"
         | "Retained" | "Owned" | "Out" | "MaybeNull" | "Sing" | "Same" | "Task" | "Scope" | "Runtime")
 }
 
@@ -6946,6 +6946,9 @@ impl<'a> CheckedLocalBinding<'a> {
 /// scope execution, so a use directly in it is a one-shot use of its
 /// captures, not an unbounded closure capture.
 struct OneshotFrame {
+    /// A qualified lambda can escape its creator. Affine closures may
+    /// also be discarded, so their captures must permit zero uses.
+    closure: Option<Mult>,
     /// The lambda depth inside the body (its uses have this depth).
     lam: usize,
     /// Whether this is a task body (the task capture rules apply) or a
@@ -14108,7 +14111,7 @@ impl Checker {
         let (lam, memo, created_cont) = (ob.lam, ob.memo, ob.cont);
         let crosses_lam = self.lam_depth > lam;
         // Every lambda layer between the binder and this use is a
-        // one-shot frame (a task body or a `withScope` body), so the use
+        // one-shot frame (task, scope or qualified closure), so the use
         // happens at most once per enclosing execution.
         let oneshot = crosses_lam
             && (lam + 1..=self.lam_depth)
@@ -14128,6 +14131,11 @@ impl Checker {
                 .filter(|f| f.task && f.lam > lam && f.lam <= self.lam_depth)
                 .map(|f| (f.scope.clone(), f.outer.clone()))
                 .collect();
+            if self.oneshot_frames.iter().any(|f| f.closure.is_some() && f.lam > lam && f.lam <= self.lam_depth) {
+                if let Some(region) = self.open_scope_region(&t) {
+                    return Err(Error::at(span, format!("region escape: {name} is captured by a closure that may outlive region {region}")));
+                }
+            }
             if !crossed.is_empty() {
                 let scopes: Vec<String> = self.scope_frames.iter().map(|f| f.region.clone()).collect();
                 for (scope, outer) in crossed {
@@ -14163,10 +14171,8 @@ impl Checker {
                 }
             } else {
                 // A callback cannot outlive a borrowed environment (core
-                // specification, section 7). Capture-based ownership
-                // transfer needs closure usage inference, which this slice
-                // does not have, so capturing a borrow or memo cell of a
-                // live region is rejected conservatively.
+                // specification, section 7). A call bound cannot extend
+                // the lifetime of a borrow or memo cell.
                 self.reject_live_region_capture(&t, &name, span)?;
                 // A task handle or scope value must not be captured by a
                 // lambda that may outlive its structured scope
@@ -14182,12 +14188,19 @@ impl Checker {
             }
         }
         let c = if oneshot && self.memo_depth == memo {
-            if self.cont_depth > created_cont {
-                // A one-shot body inside a continuation: the
-                // continuation's own discipline composes on top of it.
+            // A continuation can still resume more than once. An affine
+            // closure adds the path on which it is never called.
+            let count = if self.cont_depth > created_cont {
                 self.cont_use_count(l, span)?
             } else {
                 Count::ONE
+            };
+            if self.oneshot_frames.iter().any(|frame| {
+                frame.lam > lam && frame.lam <= self.lam_depth && frame.closure == Some(Mult::Aff)
+            }) {
+                count.join(Count::ZERO)
+            } else {
+                count
             }
         } else if crosses_lam {
             Count::UNBOUNDED
@@ -15044,6 +15057,11 @@ impl Checker {
             return unknown;
         }
         let ty = self.uni.zonk(ty);
+        if let Some((usage, _)) = ty.closure_parts() {
+            // A use bound never proves heap uniqueness. Even a global
+            // function can be passed as a one-shot callback.
+            return if unknown == Mult::One { usage } else { Mult::Many };
+        }
         match &ty {
             Ty::Int
             | Ty::Nat
@@ -15456,6 +15474,7 @@ impl Checker {
                             c.class == "Kernel" && c.args.iter().any(|a| a == ty)
                         }))
             }
+            Ty::Adt(..) if ty.closure_parts().is_some() => transferring,
             Ty::Pi { .. } | Ty::Handler { .. } => transferring,
             // A polymorphic value is a dictionary of closures: like a
             // function, it is not duplicable evidence.
@@ -19540,6 +19559,7 @@ impl Checker {
                 let _ = args;
                 ParamKind::Type
             }
+            Ty::Adt(..) if t.closure_parts().is_some() => ParamKind::Type,
             Ty::Adt(name, _) if name == "Sing" || name == "Same" => ParamKind::Type,
             Ty::Adt(name, _)
                 if name.starts_with(crate::promote::PROMOTED_FN_PREFIX)
@@ -23754,6 +23774,13 @@ impl Checker {
                         head_span,
                         "Thunk and Lazy must be fully applied as `Thunk {e} a` and `Lazy {e} r a`",
                     ));
+                }
+                ([marker @ ("%1" | "%aff")], [Arg::Ty(a)]) => {
+                    let arrow = self.conv_type(a, vars)?;
+                    if !matches!(arrow, Ty::Fun(..) | Ty::Pi { .. }) {
+                        return Err(Error::at(head_span, "a closure multiplicity requires a function type"));
+                    }
+                    return Ok(Ty::Adt((*marker).into(), vec![arrow]));
                 }
                 (["Later"], [Arg::Ty(a)]) => {
                     // `Later a`: unclocked guarded observation modality (core

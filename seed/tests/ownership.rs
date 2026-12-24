@@ -477,3 +477,63 @@ fn linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped() {
         expect_err(case, common::cinch_corpus::source("ownership", case), &["multiplicity %1"]);
     }
 }
+
+#[test]
+fn closure_usage_is_independent_of_argument_usage() {
+    for case in ["closure_once", "closure_domain", "closure_affine", "closure_lambda", "closure_tuple"] {
+        expect_ok(case, common::cinch_corpus::source("ownership", case), 0);
+    }
+}
+
+#[test]
+fn linear_closure_transfers_the_effectful_capture_once() {
+    let source = common::cinch_corpus::source("ownership", "closure_effect");
+    let (code, stdout) = run_source_io(source, b"").expect("run linear callback");
+    assert_eq!((code, stdout.as_str()), (0, "released\n"));
+}
+
+#[test]
+fn restricted_closures_reject_duplication_dropping_and_weakening() {
+    for (case, message) in [
+        ("closure_dropped", "multiplicity %1"),
+        ("closure_twice", "multiplicity %1"),
+        ("closure_affine_twice", "multiplicity %aff"),
+        ("closure_builtin_twice", "multiplicity %1"),
+        ("closure_weaken", "multiplicity %1"),
+        ("closure_lambda_weaken", "multiplicity %1"),
+        ("closure_invalid", "closure multiplicity"),
+    ] {
+        expect_err(case, common::cinch_corpus::source("ownership", case), &[message]);
+    }
+}
+
+#[test]
+fn closure_bounds_survive_separate_compilation() {
+    let check = |client| {
+        common::source_frontend::check_package_client(
+            common::cinch_corpus::source("ownership", "closure_package"),
+            "Actions",
+            common::cinch_corpus::source("ownership", client),
+        )
+    };
+    check("closure_client").expect("transfer an imported closure to a linear callback");
+    for (client, bound) in [
+        ("closure_client_twice", "multiplicity %1"),
+        ("closure_client_affine_twice", "multiplicity %aff"),
+    ] {
+        match check(client) {
+            Ok(_) => panic!("{client}: called a restricted imported closure twice"),
+            Err(error) => assert!(error.contains(bound), "{client}: {error}"),
+        }
+    }
+}
+
+#[test]
+fn curried_calls_transfer_each_new_capture() {
+    for case in ["closure_curried", "closure_curried_domain", "closure_new_capture_once"] {
+        expect_ok(case, common::cinch_corpus::source("ownership", case), 0);
+    }
+    for case in ["closure_curried_weaken", "closure_new_capture"] {
+        expect_err(case, common::cinch_corpus::source("ownership", case), &["multiplicity %1"]);
+    }
+}

@@ -51,7 +51,7 @@ import cinch/proof-goals (
 import cinch/report (Diagnostic)
 import cinch/total
 import cinch/type (
-  MkScheme, Requirement, Scheme, arrow-shape, erased-value-arrow, fresh-for-types, mono, open-pi,
+  MkScheme, Requirement, Scheme, arrow-shape, closure-arrow, qualified-closure, erased-value-arrow, fresh-for-types, mono, open-pi,
   open-scheme, pi-dependent, record-proof-goal, reduce-types, scheme-body, scheme-requirements,
   sing-type-parts, store-collect-goals, store-current-decl, substitute-bound, thunk-parts,
   thunk-type, uquals-list, with-families-and-promoted, with-let-depth
@@ -117,7 +117,7 @@ export CheckThunkHooks (..), PELater, PEObsFun, PEProp, ProofElim, RecordUpdateH
   RecursiveDefinition (..), RecursiveMember (..), active-fact-names, application-spine-spans,
   apply-unwrapped-sing-args, auto-force-thunk, auto-force-thunk-for, bisim-reflexive-eq,
   body-covers, check-auto-thunk, check-capability-escape, check-concurrent-forwarder-arity,
-  check-sing-value, clock-quant-pairs, collect-goal-context, core-value-binding,
+  check-sing-value, clock-quant-pairs, collect-goal-context, core-value-binding, curried-closure,
   delayed-observations, edges-from, ensure-match-coverage, expression-spine-valid, fixed-array-kind,
   goal-expr-label, goals-diff, guarded-field-names, has-projection-head, infer-conc-builtin,
   infer-record-update-with, inferred-lambda-effects, is-core-error, is-nil-list, join-field-path,
@@ -515,8 +515,28 @@ application-spine-spans expr args = case expr of
   other -> (expr, args)
 expression-spine-valid: Expr -> Bool
 expression-spine-valid fields = case fields of EArgsEnd sp -> True; EArg sp first rest -> expression-spine-valid rest; other -> False
+-- A nested prefix introduces a new bound at the next call. Check that
+-- step in its own lambda, just as at a written return site. A strict let
+-- evaluates the original partial application once, before the lambda.
+curried-closure: Expr -> UType -> Option Expr
+curried-closure expr expected = case expected of
+  UApp _ _ | qualified-closure expected -> (case arrow-shape expected of
+    UFun _ result | qualified-closure result ->
+      let sp = expr-span expr
+          partial = "#curried-function"
+          argument = "#curried-argument"
+          call = EApp sp (EVar sp partial) (EVar sp argument)
+          body = ELam sp [PVar sp argument] call
+      in Some (ELet sp (EBinding sp partial expr (EBindingsEnd sp)) body)
+    _ -> None)
+  _ -> None
+
 subsume-term: Span -> CoreTerm -> UType -> Store -> (CoreTerm, Store)
 subsume-term sp term expected st = case refinement-view (normalize st expected) of
+  goal | qualified-closure goal ->
+    let actual = normalize st (core-type term)
+    in if same-type actual goal then (term, st)
+       else (CForget sp goal term, unify sp (closure-arrow actual) (closure-arrow goal) st)
   URefine id name carrier predicate -> (term, unify sp (core-type term) expected st)
   UTuple wanted -> (case normalize st (core-type term) of
     UTuple actual -> (case project-tuple-fields wanted actual of

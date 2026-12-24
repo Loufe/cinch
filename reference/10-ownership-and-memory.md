@@ -121,7 +121,8 @@ Multiplicity propagates structurally through every type constructor:
 
 | Type `T` | Effective multiplicity `type_mult(T)` |
 | --- | --- |
-| Scalars, `Ref r a`, functions, ordinary closures | `%many` (closures follow captures) |
+| Scalars, `Ref r a`, ordinary function types | `%many` |
+| `%1 (A -> B)` and `%aff (A -> B)` | The prefix on the closure |
 | `Mut r a`, suspended `[E] a`, `Thunk [E] a` | `%aff` |
 | `data T ...` / `opaque data T ...` | `join` of `T`'s declared multiplicity and its non-erased fields |
 | `(a, b, ...)` / `Sigma` | `join` of the component multiplicities |
@@ -135,6 +136,29 @@ The compiler enforces signature honesty and shape-derived sharing:
 - **No `Copy` or `Share` on linear/affine types:** `%1` and `%aff` types never satisfy `Copy` or `Share`. They can move into one task or channel as a unique transfer, but sharing the same value across two tasks is rejected.
 
 A generic function taking `a %1 -> ...` must handle a linear instantiation of `a`. Renaming the argument, returning it from a branch, or extracting it from a wrapper preserves its use requirement. An affine parameter permits dropping its argument, so it cannot receive a linear value. An unrestricted parameter can duplicate its argument, so it cannot receive either a linear or an affine value.
+
+<!-- cinch:run exit=0 -->
+```cinch
+import data/option
+
+data %1 Tx
+  | MkTx: Int -> Tx
+
+commit: Tx %1 -> Int
+commit (MkTx n) = n
+
+consume-opt: Option Tx %1 -> Int
+consume-opt opt = case opt of
+  Some tx -> commit tx
+  None -> 0
+
+main: Int
+main =
+  if consume-opt (Some (MkTx 41)) + consume-opt None == 41
+  then 0 else 1
+```
+
+The checked interface records `%1` and `%aff` multiplicities; `%many` is omitted. Multiplicity annotations on a nominal type are separate from the `%1`/`%aff` arrow annotations on its constructors and methods.
 
 ## Partial applications
 
@@ -162,32 +186,59 @@ main = choose True (Ticket 3) + choose False (Ticket 2) - 8
 
 Replacing the conditional with `g 1 + g 2` would consume the same ticket twice. Applying another argument while the call is still partial carries the obligation forward. When an `if` supplies the closure, its local binding inherits the stricter requirement of the two branches.
 
-The compiler tracks these captures through strict local bindings. An ordinary function type cannot express the capture restriction, so the checker rejects returning the restricted closure, storing it in a tuple, or passing it as an ordinary callback. A fully applied function can consume the ticket and return an independent reusable function.
+The compiler infers these restrictions for strict local bindings. Returning a restricted partial application, putting it in a tuple, or passing it to a callback requires a type that preserves the restriction. A fully applied function can consume the ticket and return an independent reusable function.
 
 If computing the next argument can abort, compute it before transferring the ticket. An abort during a later argument, tuple component, or record initializer can leave an earlier linear value without a consumer. Likewise, after moving part of a guarded record, consume the remaining linear fields before an operation that can abort. The whole-record cleanup would no longer have all its fields.
 
+## Closure multiplicity
+
+Write `%1 (A -> B)` for a function value that must be used exactly once on each path. Write `%aff (A -> B)` if callers may also discard it. Calling the closure consumes it. Returning it or passing it on transfers the obligation to the recipient.
+
+Here `prepare` moves the ticket into a closure. The first `%1` in the signature of `run-once` describes the callback. The second promises that `run-once` uses that callback exactly once. The callback can use its `Int` argument freely.
+
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/option
+data %1 Ticket
+  | Ticket: Int -> Ticket
 
-data %1 Tx
-  | MkTx: Int -> Tx
+add: Ticket %1 -> Int -> Int
+add (Ticket n) x = n + x
 
-commit: Tx %1 -> Int
-commit (MkTx n) = n
+prepare: Ticket %1 -> %1 (Int -> Int)
+prepare t = add t
 
-consume-opt: Option Tx %1 -> Int
-consume-opt opt = case opt of
-  Some tx -> commit tx
-  None -> 0
+run-once: %1 (Int -> Int) %1 -> Int
+run-once f = f 40
 
 main: Int
-main =
-  if consume-opt (Some (MkTx 41)) + consume-opt None == 41
-  then 0 else 1
+main = run-once (prepare (Ticket 2)) - 42
 ```
 
-The checked interface records `%1` and `%aff` multiplicities; `%many` is omitted. Multiplicity annotations on a nominal type are separate from the `%1`/`%aff` arrow annotations on its constructors and methods.
+End the equation’s parameter list where the closure is returned. The same signature accepts `prepare t = \x -> add t x`. Changing the result to `%aff (Int -> Int)` would let a caller discard the ticket. An ordinary `Int -> Int` would also let a caller reuse it. Both changes fail checking.
+
+You can pass a reusable function to `run-once`, which promises to call it once. Closure bounds travel through exported signatures, aliases and fields. For example, a value with a `%1 (Int -> Int)` field must itself be consumed exactly once.
+
+Keep a prefix on each returned closure that still owns a restricted value. Here `make` captures the ticket. Applying the first `Int` returns another linear closure because `sum3` still needs its second `Int` before it consumes the ticket.
+
+<!-- cinch:run exit=0 -->
+```cinch
+data %1 Ticket
+  | Ticket: Int -> Ticket
+
+add: Ticket %1 -> Int -> Int
+add (Ticket n) x = n + x
+
+sum3: Ticket %1 -> Int -> Int -> Int
+sum3 t x y = add t (x + y)
+
+make: Ticket %1 -> %1 (Int -> %1 (Int -> Int))
+make t = sum3 t
+
+main: Int
+main = make (Ticket 1) 2 3 - 6
+```
+
+A plain function result is safe once the first call has consumed the resource. If that call captures a new restricted argument, the next closure inherits the new argument’s bound.
 
 # Path-sensitive usage and place projections
 

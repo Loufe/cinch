@@ -355,6 +355,7 @@ impl Checker {
                 let lam = matches!(&args[0], ast::Term::Lam(_, _, _));
                 if lam {
                     self.oneshot_frames.push(OneshotFrame {
+                        closure: None,
                         lam: self.lam_depth + 1,
                         task: false,
                         parallel: false,
@@ -466,6 +467,7 @@ impl Checker {
                     .unwrap_or_default();
                 if lam {
                     self.oneshot_frames.push(OneshotFrame {
+                        closure: None,
                         lam: self.lam_depth + 1,
                         task: true,
                         parallel: false,
@@ -598,6 +600,7 @@ impl Checker {
                 self.cur_reaches_uncancellable_diverges = false;
                 if fresh {
                     self.oneshot_frames.push(OneshotFrame {
+                        closure: None,
                         lam: self.lam_depth + 1,
                         task: true,
                         parallel: false,
@@ -678,6 +681,7 @@ impl Checker {
                 self.cur_reaches_uncancellable_diverges = false;
                 if fresh {
                     self.oneshot_frames.push(OneshotFrame {
+                        closure: None,
                         lam: self.lam_depth + 1,
                         task: true,
                         parallel: false,
@@ -755,6 +759,7 @@ impl Checker {
                     self.cur_reaches_uncancellable_diverges = false;
                     if fresh {
                         self.oneshot_frames.push(OneshotFrame {
+                            closure: None,
                             lam: self.lam_depth + 1,
                             task: true,
                             parallel: false,
@@ -1222,6 +1227,7 @@ impl Checker {
         let lam = matches!(arg, ast::Term::Lam(_, _, _));
         if lam {
             self.oneshot_frames.push(OneshotFrame {
+                closure: None,
                 lam: self.lam_depth + 1,
                 task: false,
                 parallel: true,
@@ -1646,6 +1652,71 @@ impl Checker {
             }).or_insert(PartialCapture { usage, remaining });
         }
         Ok(())
+    }
+
+    /// Recheck a curried result at each explicit closure boundary. The
+    /// strict binding keeps the original callee's evaluation at its site.
+    fn curried_closure(term: &ast::Term) -> ast::Term {
+        use ast::{LocalDecl, Name, Pat, Term, VarPath};
+        let span = term.span();
+        let partial = Name::new("#curried-function", span);
+        let argument = Name::new("#curried-argument", span);
+        let var = |name| Term::Var(VarPath { quals: Vec::new(), name });
+        let call = Term::App(Box::new(var(partial.clone())), vec![var(argument.clone())], span);
+        let body = Term::Lam(vec![Pat::Var(argument, span)], Box::new(call), span);
+        let binding = LocalDecl::Eq { name: partial, pats: Vec::new(), body: term.clone(), span };
+        Term::Let(vec![binding], Box::new(body), span)
+    }
+
+    /// Introduce a closure bound without changing the domain arrow. A
+    /// curried lambda's outer bound covers only its first application.
+    #[crate::grows_stack]
+    fn check_closure(
+        &mut self,
+        env: &mut Env,
+        term: &ast::Term,
+        usage: Mult,
+        arrow: &Ty,
+    ) -> Result<ECore> {
+        if let ast::Term::Lam(params, _, _) = term {
+            if params.len() != 1 {
+                return self.check_lam(env, term, arrow);
+            }
+            self.oneshot_frames.push(OneshotFrame {
+                closure: Some(usage),
+                lam: self.lam_depth + 1,
+                task: false,
+                parallel: false,
+                scope: String::new(),
+                outer: Vec::new(),
+            });
+            let checked = self.check_lam(env, term, arrow);
+            self.oneshot_frames.pop();
+            return checked;
+        }
+        // Collect the same capture that a strict local would inherit.
+        // Consume its obligation here instead of registering a new binder.
+        let destination = self.fresh_local();
+        let inferred = self.infer_into(env, term, Some(destination));
+        let capture = self.partials.remove(&destination);
+        let (core, actual) = inferred?;
+        let actual = self.uni.zonk(&actual);
+        let (required, underlying) = actual.closure_parts().unwrap_or((Mult::Many, &actual));
+        if capture.is_some_and(|c| c.remaining != Some(1))
+            && matches!(underlying, Ty::Fun(_, _, _, next) | Ty::Pi { cod: next, .. }
+                if matches!(&**next, Ty::Fun(..) | Ty::Pi { .. }))
+        {
+            return Err(Error::at(term.span(),
+                "a restricted partial application needs a qualified closure at every remaining step"));
+        }
+        let held = capture.map_or(required, |c| required.join_runtime(c.usage));
+        if !usage.at_least_as_strict_as(held) {
+            return Err(Error::at(term.span(), format!(
+                "multiplicity {held}: a closure that captures this value cannot be used as {usage}"
+            )));
+        }
+        self.check_subsume(env, term, underlying, arrow)?;
+        Ok(core)
     }
 
     fn capture_mult(&self, value: &ECore, ty: &Ty) -> Mult {
@@ -2755,6 +2826,15 @@ impl Checker {
                         core = c;
                         ty = t;
                     }
+                    // Opening a qualified closure consumes the value at
+                    // this application only. Its domain usage is unchanged.
+                    let qualified_call = if let Some((usage, arrow)) = ty.closure_parts() {
+                        pending = pending.join_runtime(usage);
+                        ty = arrow.clone();
+                        true
+                    } else {
+                        false
+                    };
                     // Only a direct global carries a temporal call-step identity.
                     // Do not copy an arbitrarily large partial application.
                     let write_core = matches!(&core, ECore::Global(..)).then(|| core.clone());
@@ -2776,6 +2856,7 @@ impl Checker {
                             task_scope = frame.map(|f| f.region.clone()).unwrap_or_default();
                             task_outer = frame.map(|f| f.outer.clone()).unwrap_or_default();
                             self.oneshot_frames.push(OneshotFrame {
+                                closure: None,
                                 lam: self.lam_depth + 1,
                                 task: true,
                                 parallel: false,
@@ -3022,7 +3103,12 @@ impl Checker {
                     let resolved_eff = self.uni.resolve_row(&effects);
                     // Effectful arrows run before the next argument. An
                     // exactly saturated pure entry can also return a function.
-                    if visible_arity == Some(position + 1) || !resolved_eff.is_pure() {
+                    // A qualified call consumes the old environment. Its
+                    // argument can still become a new partial capture.
+                    if qualified_call {
+                        pending = Mult::Many;
+                    }
+                    if (!qualified_call && visible_arity == Some(position + 1)) || !resolved_eff.is_pure() {
                         pending = Mult::Many;
                     } else {
                         let last = position + 1 == args.len();
@@ -4672,8 +4758,9 @@ impl Checker {
         }
         // A proposition is checked as an erased proof term (core
         // specification section 3).
-        if let Ty::Prp(p) = self.uni.zonk(expected) {
-            return self.check_proof(env, term, &p);
+        let resolved = self.uni.zonk(expected);
+        if let Ty::Prp(p) = &resolved {
+            return self.check_proof(env, term, p);
         }
         // A polytype is checked by generalisation
         // (design/rank-n-polymorphism.md section 3). Predicativity keeps
@@ -4683,6 +4770,22 @@ impl Checker {
         }
         if let Ty::Qual(ctx, inner) = expected {
             return self.check_qual_intro(env, term, ctx, inner);
+        }
+        // Let, case, if and do propagate the expected type to their
+        // result positions. Only a value can introduce a qualifier.
+        if let Some((usage, arrow)) = resolved.closure_parts() {
+            match term {
+                ast::Term::Lam(..) | ast::Term::Var(_) | ast::Term::App(..)
+                | ast::Term::Con(_) | ast::Term::TypeApp(..) | ast::Term::Proj(..) => {
+                    if !matches!(term, ast::Term::Lam(..))
+                        && matches!(arrow, Ty::Fun(_, _, row, next) if row.is_pure() && next.closure_parts().is_some())
+                    {
+                        return self.check(env, &Self::curried_closure(term), &resolved);
+                    }
+                    return self.check_closure(env, term, usage, arrow);
+                }
+                _ => {}
+            }
         }
         // Draft 0.3 bidirectional auto-thunking for first-class `[E] T` without double-thunking.
         if let Ty::Thunk { eff, inner } = self.uni.zonk(expected) {
@@ -5189,6 +5292,8 @@ impl Checker {
                     let gid = self.tuple_ctor(2, *span)?;
                     return Ok(app_spine(ECore::Ctor(gid, vec![(*dom).clone(), cod]), vec![c0, c1]));
                 }
+                // A partial application needs its field's closure bound
+                // before it can move into a tuple, including nested tuples.
                 // A component expected at a refinement is checked against
                 // it where it stands, with the facts in scope there: `(c, w)`
                 // at `(Char, { w: Nat | i + w <= bytes-len b })` asks that
@@ -5196,7 +5301,10 @@ impl Checker {
                 // type, and a pair has no refinement of its own to subsume.
                 if let Ty::Tuple(wanted) = self.uni.zonk(expected) {
                     if wanted.len() == items.len()
-                        && wanted.iter().any(|t| matches!(self.refine_view(t), Some(RefineView { base: Some(_), .. })))
+                        && wanted.iter().any(|t| {
+                            t.contains_closure_field()
+                                || matches!(self.refine_view(t), Some(RefineView { base: Some(_), .. }))
+                        })
                     {
                         let gid = self.tuple_ctor(items.len(), *span)?;
                         let mut cores = Vec::with_capacity(items.len());
@@ -5388,8 +5496,8 @@ impl Checker {
         // A polytype domain is checked by generalisation, never by
         // subsumption of an inferred (and so instantiated) argument.
         let expected_z = self.uni.zonk(expected);
-        if matches!(expected_z, Ty::Forall(_) | Ty::Qual(_, _)) {
-            return Ok((self.check(env, argument, expected)?, None));
+        if matches!(expected_z, Ty::Forall(_) | Ty::Qual(_, _)) || expected_z.closure_parts().is_some() {
+            return Ok((self.check(env, argument, &expected_z)?, None));
         }
         let (checked, refinement) = if !ordinary_app
             || matches!(expected_z, Ty::Prp(_) | Ty::Sort(_) | Ty::Thunk { .. })
@@ -10378,6 +10486,7 @@ impl Checker {
         let (scope, outer) = self.joined_child_scope();
         if fresh {
             self.oneshot_frames.push(OneshotFrame {
+                closure: None,
                 lam: self.lam_depth + 1,
                 task: true,
                 parallel: false,

@@ -17,6 +17,10 @@ When you read or write a function signature, you need to know whether an argumen
 | `A %1 -> B` | Linear argument: consumed exactly once on every execution path. |
 | `A %aff -> B` | Affine argument: consumed at most once on every execution path. |
 | `A %many -> B` | Unrestricted argument (default). |
+| `%1 (A -> B)` | A linear closure. Use the function value exactly once on every path. |
+| `%aff (A -> B)` | An affine closure. Use the function value at most once on every path. |
+
+A prefix applies to the whole parenthesized arrow. In `%1 (Ticket %1 -> Int)`, the first `%1` governs the closure and the second governs the ticket passed to it. In `%1 (Int -> Int) %1 -> Int`, the outer function takes a linear callback and promises to use it exactly once. See [closure multiplicity](10-ownership-and-memory.md#closure-multiplicity) for examples.
 
 Function arrows associate to the right (`A -> B -> C` means `A -> (B -> C)`), and effects attach to the arrow whose application runs them: `Int -> Int -> [Poke] Int` is pure when given one argument and performs `Poke` on the second. Suspended computations `[E] T` auto-thunk arguments passed to `[E] T` parameters and force automatically in value positions. Functions are total by default; opt into non-termination with `#[diverges]` rather than an effect label. See [effects and capabilities](09-effects-and-capabilities.md) for row properties and [ownership and memory](10-ownership-and-memory.md) for linearity and borrows.
 
