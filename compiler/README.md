@@ -68,9 +68,13 @@ final unified context; this does not add implicit floating-point conversions.
 - **Clang 19 or newer**, as `clang` on `PATH`. Older versions reject the generated LLVM IR with `error: expected type`.
 - **`llvm-profdata`** from the same LLVM version, for profile-guided optimization. Builds with `--no-pgo` don't need it.
 
-The bootstrap builds Stage 0 from a pinned earlier revision, so it needs the full Git history. In a shallow clone it stops with `git ls-tree failed`; run `git fetch --unshallow` first.
+The bootstrap builds Stage 0 and the base library from pinned earlier revisions. A shallow clone lacks them, and the bootstrap stops with `git ls-tree failed`. Fetch them first (this needs `jq`):
 
-A first build takes one to three hours, depending on single-core speed, and needs about 6 GiB of memory and 8 GB of disk.
+```sh
+git fetch --depth 1 origin $(jq -r .revision compiler/pins/{stage0,library-provider}.lock.json)
+```
+
+A first build takes from about half an hour to three hours, depending on single-core speed, and needs about 6 GiB of memory and 8 GB of disk.
 
 With Nix you can skip the first build: `tooling/dev-ladder.sh modules` downloads the checked build of `main` that your branch starts from (about 10 GB unpacked) and builds your compiler on top of it in a few minutes. It still needs Rust and Clang. See [Working against a checked main](../tooling/nix/README.md#working-against-a-checked-main).
 
