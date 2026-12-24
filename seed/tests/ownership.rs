@@ -385,6 +385,31 @@ fn exclusive_borrows_are_lexically_unique() {
 // ------------------------------------------------------------ records and places
 
 #[test]
+fn temporary_projection_preserves_linear_field_obligations() {
+    for case in [
+        "temporary_projection_direct",
+        "temporary_projection_let",
+        "temporary_projection_case",
+        "temporary_projection_if",
+        "temporary_projection_guard",
+        "temporary_projection_nested",
+        "temporary_projection_call",
+        "temporary_projection_deferred",
+    ] {
+        let source = common::cinch_corpus::source("ownership", case);
+        expect_err(case, source, &["multiplicity %1", "never used"]);
+    }
+    for case in [
+        "temporary_projection_split",
+        "temporary_projection_mixed",
+        "temporary_projection_borrow",
+    ] {
+        let source = common::cinch_corpus::source("ownership", case);
+        check_sources(source, "Main.cinch").unwrap_or_else(|e| panic!("{case}: {e}"));
+    }
+}
+
+#[test]
 fn linear_record_disjoint_projections_split_once() {
     // The shape of examples/source/06-counter-upgrade.cinch: `c.base` and
     // `c.delta` are disjoint places of the record, one split of a `%1`
