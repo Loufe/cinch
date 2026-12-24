@@ -45,6 +45,51 @@ fn expect_run(name: &str, src: &str, expected: i32) {
 }
 
 #[test]
+fn explicit_borrow_of_ref_is_not_identity() {
+    let source = common::cinch_corpus::source(
+        "region_elided_borrows",
+        "explicit_borrow_of_ref_is_not_identity",
+    );
+    expect_err("explicit_borrow_of_ref_is_not_identity", source, &["region escape"]);
+}
+
+#[test]
+fn explicit_shared_borrow_does_not_consume() {
+    let source = common::cinch_corpus::source(
+        "region_elided_borrows",
+        "explicit_shared_borrow_does_not_consume",
+    );
+    expect_err("explicit_shared_borrow_does_not_consume", source, &["never used"]);
+}
+
+#[test]
+fn explicit_shared_borrow_allows_later_consumption() {
+    let source = common::cinch_corpus::source(
+        "region_elided_borrows",
+        "explicit_shared_borrow_allows_later_consumption",
+    );
+    expect_run("explicit_shared_borrow_allows_later_consumption", source, 7);
+}
+
+#[test]
+fn borrowing_a_computed_value_preserves_input_consumption() {
+    let source = common::cinch_corpus::source(
+        "region_elided_borrows",
+        "borrowing_a_computed_value_preserves_input_consumption",
+    );
+    expect_run("borrowing_a_computed_value_preserves_input_consumption", source, 7);
+}
+
+#[test]
+fn explicit_shared_borrow_conflicts_with_mutable_access() {
+    let source = common::cinch_corpus::source(
+        "region_elided_borrows",
+        "explicit_shared_borrow_conflicts_with_mutable_access",
+    );
+    expect_err("explicit_shared_borrow_conflicts_with_mutable_access", source, &["conflicting"]);
+}
+
+#[test]
 fn elided_borrows_desugar_in_params_effects_and_signatures_and_reject_returns_and_data_fields() {
     expect_run(
         "elided-borrows-params-effects-signatures",

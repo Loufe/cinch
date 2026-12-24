@@ -36,6 +36,15 @@ fn run_program(tag: &str, source: &str) -> i32 {
 }
 
 #[test]
+fn using_releases_after_explicit_borrow() {
+    let source = common::cinch_corpus::source("using_resources", "using_releases_after_explicit_borrow");
+    let (exit, output) = common::source_frontend::run_project_source_io(source, &[], &[])
+        .expect("run borrowed resource program");
+    assert_eq!(exit, 0);
+    assert_eq!(output, "released\n");
+}
+
+#[test]
 fn using_runs_normal_cleanup_in_lifo_order() {
     let source = common::cinch_corpus::source("using_resources", "using_runs_normal_cleanup_in_lifo_order");
     assert_eq!(run_program("using-lifo", source), 1);

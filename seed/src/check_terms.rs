@@ -5010,6 +5010,11 @@ impl Checker {
                         && self.is_builtin_form(env, &p.name)
                     {
                         let is_mut = p.name.source_spelling() == "mutBorrow";
+                        if !is_mut && matches!(self.uni.zonk(expected), Ty::Ref(..)) {
+                            if let Some((loan, _, _)) = self.try_auto_borrow_place(env, term, expected, true)? {
+                                return Ok(loan);
+                            }
+                        }
                         return self.check_borrow_form(env, is_mut, args, *span, expected);
                     }
                     if p.quals.is_empty()

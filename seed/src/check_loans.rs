@@ -745,9 +745,24 @@ impl Checker {
             Ty::Mut(r, inner) => (true, r.to_string(), self.uni.zonk(inner)),
             _ => return Ok(None),
         };
+        // A written shared borrow of a place needs the same call lifetime and
+        // overlap checks as an implicit loan. Never unwrap a shadowing function
+        // or mutBorrow, which constructs a mutable cell.
+        let (term, explicit) = match term {
+            ast::Term::App(head, args, _) if !is_mut && args.len() == 1
+                && matches!(&**head, ast::Term::Var(p) if p.quals.is_empty()
+                    && p.name.source_spelling() == "borrow"
+                    && self.is_builtin_form(env, &p.name)) => (&args[0], true),
+            _ => (term, false),
+        };
         let Some((local, root_ty, path, field_names)) = self.inspect_local_place(env, term) else {
             return Ok(None);
         };
+        // Passing an existing Ref can be an identity operation. Explicitly
+        // borrowing the Ref itself still needs the ordinary carrier check.
+        if explicit && field_names.is_empty() && matches!(root_ty, Ty::Ref(..)) {
+            return Ok(None);
+        }
         let span = term.span();
         let access_kind = if is_mut {
             CallArgAccessKind::ExclusiveBorrow
