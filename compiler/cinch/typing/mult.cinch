@@ -10,13 +10,13 @@ import cinch/core/syntax (
   core-data-params, core-type
 )
 import cinch/type (
-  clocked-later-parts, deferral-parts, later-parts, scheme-body, strip-via, substitute-bound,
+  clocked-later-parts, closure-arrow, closure-parts, qualified-closure, deferral-parts, later-parts, scheme-body, strip-via, substitute-bound,
   thunk-parts
 )
 import cinch/type/subst (borrow-type-parts, refinement-view)
 import cinch/type/syntax (
-  ArrowUsage, KType, Quant, UApp, UArg, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQual,
-  URefine, URequire, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne,
+  ArrowUsage, KType, Quant, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQual,
+  URefine, URequire, URigid, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne,
   UsageZero, type-text
 )
 import cinch/usage (UsageShape, mult-usage-key, usage-fields-for)
@@ -28,7 +28,7 @@ import data/list as list
 import text/lex/token (Span)
 import text/scan (string-starts-with)
 
-export join-runtime-usage, usage-at-least-as-strict
+export join-runtime-usage, usage-at-least-as-strict, contains-closure
 export usage-has-type-mults, annotate-usage-restriction-certificate, declared-nominal-mult,
   structural-type-mult
 export structural-type-is-restricted, structural-type-is-unique-resource,
@@ -49,6 +49,25 @@ usage-at-least-as-strict declared intrinsic = case (declared, intrinsic) of
   (_, UsageZero) -> True
   (UsageOne, _) -> True
   (UsageAffine, UsageAffine) -> True
+  _ -> False
+
+-- A prefix can occur even when the program has no multiplicity-bearing
+-- nominal declarations. The nominal fast path cannot bypass these uses.
+#[diverges]
+contains-closure: UType -> Bool
+contains-closure ty = case ty of
+  UApp f x -> qualified-closure ty || contains-closure f || contains-closure x
+  UUsageArrow _ arrow -> contains-closure arrow
+  UFun a b -> contains-closure a || contains-closure b
+  UFunEff a _ b -> contains-closure a || contains-closure b
+  UPi _ _ a _ b -> contains-closure a || contains-closure b
+  USigma _ _ a b -> contains-closure a || contains-closure b
+  UTuple fields -> contains-closure fields
+  UArg a b -> contains-closure a || contains-closure b
+  URequire _ body -> contains-closure body
+  UForall _ body -> contains-closure body
+  UQual _ body -> contains-closure body
+  UVia body _ -> contains-closure body
   _ -> False
 
 usage-has-type-mults: HashMap String UsageShape -> Bool
@@ -138,6 +157,7 @@ syntactic-only-type-mult raw-ty =
     (_, _, Some inner, _) -> join-runtime-usage UsageAffine (syntactic-only-type-mult inner)
     (_, _, _, Some _) -> UsageMany
     (None, None, None, None) -> case base of
+      _ | qualified-closure base -> (case closure-parts base of Some (usage, _) -> usage; None -> UsageMany)
       UFun _ _ -> UsageMany
       UFunEff _ _ _ -> UsageMany
       UPi _ _ _ _ _ -> UsageMany
@@ -186,61 +206,81 @@ mult-visit-key base name args = case args of
   [] -> name
   _ -> type-text base
 
+-- An incomplete walk must not license either unrestricted use or an
+-- optimization that requires positive evidence of uniqueness.
+data Walk = {
+  datas: HashMap String CoreData,
+  usage: HashMap String UsageShape,
+  params: list/List (Nat, ArrowUsage),
+  unknown: ArrowUsage,
+}
+
 -- `join-runtime-usage` is associative, commutative, and idempotent over
 -- `UsageMany < UsageAffine < UsageOne`, so structural multiplicity is pure
 -- graph reachability. Threading a monotonic `visited` set visits each
 -- reachable nominal instantiation at most once in O(|V| + |E|) time.
 #[diverges]
-structural-tuple-mult-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> UType -> (ArrowUsage, HashMap String ())
-structural-tuple-mult-step datas usage visited fuel fields = case fields of
+structural-tuple-mult-step: Walk -> HashMap String () -> Nat -> UType -> (ArrowUsage, HashMap String ())
+structural-tuple-mult-step walk visited fuel fields = case fields of
   UEnd -> (UsageMany, visited)
   UArg first rest ->
-    let (m1, v1) = structural-type-mult-step datas usage visited fuel first in
+    let (m1, v1) = structural-type-mult-step walk visited fuel first in
     case m1 of
       UsageOne -> (UsageOne, v1)
       _ ->
-        let (m2, v2) = structural-tuple-mult-step datas usage v1 fuel rest in
+        let (m2, v2) = structural-tuple-mult-step walk v1 fuel rest in
         (join-runtime-usage m1 m2, v2)
   _ -> (UsageMany, visited)
 
 #[diverges]
-structural-list-mult-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> ArrowUsage -> list/List UType -> (ArrowUsage, HashMap String ())
-structural-list-mult-step datas usage visited fuel acc tys = case tys of
+structural-list-mult-step: Walk -> HashMap String () -> Nat -> ArrowUsage -> list/List UType -> (ArrowUsage, HashMap String ())
+structural-list-mult-step walk visited fuel acc tys = case tys of
   [] -> (acc, visited)
   t : rest ->
-    let (mt, v1) = structural-type-mult-step datas usage visited fuel t
+    let (mt, v1) = structural-type-mult-step walk visited fuel t
         next = join-runtime-usage acc mt
     in case next of
       UsageOne -> (UsageOne, v1)
-      _ -> structural-list-mult-step datas usage v1 fuel next rest
+      _ -> structural-list-mult-step walk v1 fuel next rest
 
 #[diverges]
-structural-ctors-mult-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> list/List (Nat, UType) -> ArrowUsage -> list/List CoreConstructor -> (ArrowUsage, HashMap String ())
-structural-ctors-mult-step datas usage visited fuel pairs acc ctors = case ctors of
+structural-ctors-mult-step: Walk -> HashMap String () -> Nat -> list/List (Nat, UType) -> ArrowUsage -> list/List CoreConstructor -> (ArrowUsage, HashMap String ())
+structural-ctors-mult-step walk visited fuel pairs acc ctors = case ctors of
   [] -> (acc, visited)
   c : rest ->
     let raw-fields = core-constructor-fields c
         ftys = case pairs of [] -> raw-fields; _ -> map (substitute-bound pairs) raw-fields
-        (next, v1) = structural-list-mult-step datas usage visited fuel acc ftys
+        -- Closed declarations are bounded by the visited set. A plain
+        -- parameter is already a subterm of the enclosing instantiation.
+        smaller = case pairs of
+          [] -> True
+          _ -> all (\field -> case field of UBound _ _ _ -> True; _ -> False) raw-fields
+        (next, v1) = structural-list-mult-step walk visited (if smaller then fuel else if fuel == 0 then 0 else fuel - 1) acc ftys
     in case next of
       UsageOne -> (UsageOne, v1)
-      _ -> structural-ctors-mult-step datas usage v1 fuel pairs next rest
+      _ -> structural-ctors-mult-step walk v1 fuel pairs next rest
 
 #[diverges]
-structural-type-mult-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> UType -> (ArrowUsage, HashMap String ())
-structural-type-mult-step datas usage visited fuel raw-ty =
-  if fuel == 0 then (UsageMany, visited)
+structural-type-mult-step: Walk -> HashMap String () -> Nat -> UType -> (ArrowUsage, HashMap String ())
+structural-type-mult-step walk visited fuel raw-ty =
+  -- Unknown payloads cannot justify duplication or disposal.
+  if fuel == 0 then (walk.unknown, visited)
   else
     let base = mult-base-type raw-ty
-        rem = fuel - 1
+        datas = walk.datas
+        usage = walk.usage
     in case (clocked-later-parts base, thunk-parts base, later-parts base, borrow-type-parts base) of
       (Some _, _, _, _) -> (UsageMany, visited)
       (_, Some _, _, _) -> (UsageMany, visited)
       (_, _, Some inner, _) ->
-        let (mi, v1) = structural-type-mult-step datas usage visited rem inner in
+        let (mi, v1) = structural-type-mult-step walk visited fuel inner in
         (join-runtime-usage UsageAffine mi, v1)
       (_, _, _, Some _) -> (UsageMany, visited)
       (None, None, None, None) -> case base of
+        -- A call bound gives no evidence of heap uniqueness.
+        _ | qualified-closure base -> (case (walk.unknown, closure-parts base) of
+          (UsageOne, Some (bound, _)) -> (bound, visited)
+          _ -> (UsageMany, visited))
         UFun _ _ -> (UsageMany, visited)
         UFunEff _ _ _ -> (UsageMany, visited)
         UPi _ _ _ _ _ -> (UsageMany, visited)
@@ -248,13 +288,16 @@ structural-type-mult-step datas usage visited fuel raw-ty =
         UProofFun _ _ _ -> (UsageMany, visited)
         UForall _ _ -> (UsageMany, visited)
         UQual _ _ -> (UsageMany, visited)
-        UTuple fields -> structural-tuple-mult-step datas usage visited rem fields
+        URigid id name level KType ->
+          let declared = foldl (\acc (key, u) -> if key == id then join-runtime-usage acc u else acc) UsageMany (walk.params)
+          in (declared, visited)
+        UTuple fields -> structural-tuple-mult-step walk visited fuel fields
         USigma _ _ dom body ->
-          let (m1, v1) = structural-type-mult-step datas usage visited rem dom in
+          let (m1, v1) = structural-type-mult-step walk visited fuel dom in
           case m1 of
             UsageOne -> (UsageOne, v1)
             _ ->
-              let (m2, v2) = structural-type-mult-step datas usage v1 rem body in
+              let (m2, v2) = structural-type-mult-step walk v1 fuel body in
               (join-runtime-usage m1 m2, v2)
         _ -> case mult-type-spine base [] of
           (UCon name _, args) ->
@@ -263,7 +306,7 @@ structural-type-mult-step datas usage visited fuel raw-ty =
             else if is-many-handle-head name then (UsageMany, visited)
             else if name == "b.Task" then (UsageOne, visited)
             else if array-type-name name || name == "FixedArray" then
-              structural-list-mult-step datas usage visited rem UsageMany args
+              structural-list-mult-step walk visited fuel UsageMany args
             else
               let key = mult-visit-key base name args in
               case hash-map/lookup key visited of
@@ -279,28 +322,28 @@ structural-type-mult-step datas usage visited fuel raw-ty =
                           case core-data-constructors d of
                             [] -> (case hash-map/lookup name usage of
                               Some shape -> (case usage-fields-for shape args of
-                                Some fields -> structural-list-mult-step datas usage v-here rem decl fields
+                                Some fields -> structural-list-mult-step walk v-here (fuel - 1) decl fields
                                 None -> (decl, v-here))
                               None -> (decl, v-here))
                             ctors ->
-                              structural-ctors-mult-step datas usage v-here rem (mult-actual-pairs (core-data-params d) args) decl ctors
+                              structural-ctors-mult-step walk v-here fuel (mult-actual-pairs (core-data-params d) args) decl ctors
                         else (decl, v-here)
                       None -> (case hash-map/lookup name usage of
                         Some shape -> (case usage-fields-for shape args of
-                          Some fields -> structural-list-mult-step datas usage v-here rem decl fields
+                          Some fields -> structural-list-mult-step walk v-here (fuel - 1) decl fields
                           None -> (decl, v-here))
                         None -> (decl, v-here))
-          (_, args) -> structural-list-mult-step datas usage visited rem UsageMany args
+          (_, args) -> structural-list-mult-step walk visited fuel UsageMany args
 
-structural-type-mult: HashMap String CoreData -> HashMap String UsageShape -> list/List UType -> Nat -> UType -> ArrowUsage
-structural-type-mult datas usage _ fuel raw-ty =
-  if usage-has-no-nominal-restrict usage then syntactic-only-type-mult raw-ty
+structural-type-mult: HashMap String CoreData -> HashMap String UsageShape -> list/List (Nat, ArrowUsage) -> Nat -> UType -> ArrowUsage
+structural-type-mult datas usage params fuel raw-ty =
+  if (case params of [] -> usage-has-no-nominal-restrict usage; _ -> False) then syntactic-only-type-mult raw-ty
   else
-    let (m, _) = structural-type-mult-step datas usage empty fuel raw-ty in m
+    let (m, _) = structural-type-mult-step (Walk datas usage params UsageOne) empty fuel raw-ty in m
 
-structural-type-is-restricted: HashMap String CoreData -> HashMap String UsageShape -> UType -> Bool
-structural-type-is-restricted datas usage ty =
-  case structural-type-mult datas usage [] 64 ty of
+structural-type-is-restricted: HashMap String CoreData -> HashMap String UsageShape -> list/List (Nat, ArrowUsage) -> UType -> Bool
+structural-type-is-restricted datas usage params ty =
+  case structural-type-mult datas usage params 64 ty of
     UsageOne -> True
     UsageAffine -> True
     _ -> False
@@ -314,7 +357,9 @@ structural-type-is-unique-resource datas usage ty =
     Some _ -> False
     None -> case borrow-type-parts base of
       Some _ -> False
-      None -> structural-type-is-restricted datas usage base
+      None ->
+        let (m, _) = structural-type-mult-step (Walk datas usage [] UsageMany) empty 64 base
+        in case m of UsageOne -> True; UsageAffine -> True; _ -> False
 
 is-uncounted-word-scalar: String -> Bool
 is-uncounted-word-scalar name =
@@ -443,24 +488,30 @@ is-generated-def-name name =
 
 signature-honesty-def-error: HashMap String CoreData -> HashMap String UsageShape -> Bool -> CoreDefinition -> Option (Span, String)
 signature-honesty-def-error datas usage is-ctor d =
-  if is-ctor || is-generated-def-name (d.name) || bool/not (usage-has-type-mults usage) then None
+  if is-ctor || is-generated-def-name (d.name)
+    || bool/not (usage-has-type-mults usage || contains-closure (scheme-body (d.scheme))) then None
   else check-honesty-arrows datas usage (def-first-span d) (scheme-body (d.scheme))
 
 #[diverges]
 callee-arrow-usage: UType -> ArrowUsage
-callee-arrow-usage ty = case mult-base-type ty of
+callee-arrow-usage ty = case closure-arrow (mult-base-type ty) of
   UUsageArrow u _ -> u
   UProofFun _ _ rest -> callee-arrow-usage rest
   _ -> UsageMany
 
-signature-honesty-call-error: HashMap String CoreData -> HashMap String UsageShape -> Span -> Bool -> UType -> CoreTerm -> Option (Span, String)
-signature-honesty-call-error datas usage sp is-ctor fn-ty arg =
-  if is-ctor || bool/not (usage-has-type-mults usage) then None
+signature-honesty-call-error: HashMap String CoreData -> HashMap String UsageShape -> list/List (Nat, ArrowUsage) -> Span -> Bool -> UType -> CoreTerm -> Option (Span, String)
+signature-honesty-call-error datas usage params sp is-ctor fn-ty arg =
+  if is-ctor || (case params of [] -> bool/not (usage-has-type-mults usage || contains-closure (core-type arg)); _ -> False) then None
   else case callee-arrow-usage fn-ty of
-    UsageMany ->
-      let arg-ty = core-type arg in
-      case structural-type-mult datas usage [] 64 arg-ty of
-        UsageOne ->
-          Some (sp, "signature honesty: cannot pass linear (`%1`) value of type `" <> type-text arg-ty <> "` to an unrestricted (`%many`) function parameter (annotate the parameter `%1 ->`)")
-        _ -> None
-    _ -> None
+    UsageZero -> None
+    UsageOne -> None
+    declared ->
+      let arg-ty = core-type arg
+          required = structural-type-mult datas usage params 64 arg-ty
+      in if usage-at-least-as-strict declared required then None
+        else case (required, declared) of
+          (UsageOne, UsageAffine) ->
+            Some (sp, "signature honesty: cannot pass linear (`%1`) value of type `" <> type-text arg-ty <> "` to an affine (`%aff`) parameter")
+          (UsageOne, _) ->
+            Some (sp, "signature honesty: cannot pass linear (`%1`) value of type `" <> type-text arg-ty <> "` to an unrestricted (`%many`) function parameter (annotate the parameter `%1 ->`)")
+          _ -> Some (sp, "signature honesty: cannot pass affine (`%aff`) value of type `" <> type-text arg-ty <> "` to an unrestricted (`%many`) parameter")

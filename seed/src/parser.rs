@@ -7297,7 +7297,11 @@ impl<'a> Parser<'a> {
         let first = if self.at(&Tok::LBracket) {
             let save = self.pos;
             if let Ok(row) = self.parse_effect_row() {
-                if self.starts_type_atom() {
+                // In `[IO] %1 (A -> B)` the marker starts the result.
+                // A marker followed by `->` still belongs to the domain.
+                let closure = matches!(self.peek_tok(), Tok::MultOne | Tok::MultAff)
+                    && matches!(self.peek_tok_at(1), Some(Tok::LParen));
+                if self.starts_type_atom() || closure {
                     let span = row.span;
                     let body = self.parse_infix_type()?;
                     return Ok(Type::Comp(row, Box::new(body), span));
@@ -7777,6 +7781,16 @@ impl<'a> Parser<'a> {
     #[crate::grows_stack]
     fn parse_type_atom_base(&mut self) -> Result<Type> {
         let span = self.peek().span;
+        // A prefix marker qualifies the function value. A suffix marker
+        // belongs to the domain and is consumed by parse_arrow_type.
+        if let Some(marker) = self.parse_mult_opt()? {
+            if !matches!(marker.text.as_str(), "%1" | "%aff") || !self.at(&Tok::LParen) {
+                return Err(Error::at(span, "a closure multiplicity requires `%1 (A -> B)` or `%aff (A -> B)`"));
+            }
+            let arrow = self.parse_type_atom_base()?;
+            let head = Type::Con(ConPath { segments: vec![marker] }, span);
+            return Ok(Type::App(Box::new(head), Box::new(arrow), span));
+        }
         if self.starts_slash_path() {
             match self.parse_slash_term_path()? {
                 SlashTail::Con(cpath) => return Ok(Type::Con(cpath, span)),

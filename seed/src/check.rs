@@ -5541,7 +5541,7 @@ fn former_of(name: &str) -> Option<crate::types::Former> {
 pub(crate) fn intrinsic_type_spelling(name: &str) -> bool {
     former_of(name).is_some() || matches!(name,
         "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Type" | "Prop" | "Region" | "Row"
-        | "True" | "False" | "Not" | "CVoid" | "Thunk" | "Lazy" | "Later" | "Ref" | "Mut" | "RawPtr" | "Borrowed"
+        | "True" | "False" | "Not" | "CVoid" | "Thunk" | "Lazy" | "Later" | "%1" | "%aff" | "Ref" | "Mut" | "RawPtr" | "Borrowed"
         | "Retained" | "Owned" | "Out" | "MaybeNull" | "Sing" | "Same" | "Task" | "Scope" | "Runtime")
 }
 
@@ -6946,6 +6946,9 @@ impl<'a> CheckedLocalBinding<'a> {
 /// scope execution, so a use directly in it is a one-shot use of its
 /// captures, not an unbounded closure capture.
 struct OneshotFrame {
+    /// A qualified lambda can escape its creator. Affine closures may
+    /// also be discarded, so their captures must permit zero uses.
+    closure: Option<Mult>,
     /// The lambda depth inside the body (its uses have this depth).
     lam: usize,
     /// Whether this is a task body (the task capture rules apply) or a
@@ -8596,6 +8599,14 @@ struct Checker {
     obligations: HashMap<LocalId, Obligation>,
     /// Active `using` guards in acquisition order.
     using_guards: Vec<UsingGuard>,
+    /// Depth of the evaluation waiting to deliver a linear argument.
+    pending_linear_argument: Option<usize>,
+    /// A partial application's use is independent of its next parameter's
+    /// arrow. Keep this local evidence out of reusable function schemes.
+    partials: HashMap<LocalId, PartialCapture>,
+    /// Abstract payloads which may be instantiated with restricted types
+    /// at a call to the current polymorphic definition.
+    param_usage: HashMap<String, Mult>,
     /// Locals introduced by `using` binders; their cleanup consumes them on
     /// exits where the body leaves them live.
     using_resources: HashSet<LocalId>,
@@ -9828,6 +9839,9 @@ impl Checker {
             app_expected: None,
             obligations: HashMap::new(),
             using_guards: Vec::new(),
+            pending_linear_argument: None,
+            partials: HashMap::new(),
+            param_usage: HashMap::new(),
             using_resources: HashSet::new(),
             lam_depth: 0,
             memo_depth: 0,
@@ -10833,6 +10847,7 @@ impl Checker {
         self.active_exact_labels.clear();
         self.app_expected = None;
         self.obligations.clear();
+        self.partials.clear();
         self.using_guards.clear();
         self.using_resources.clear();
         self.ev_writes.clear();
@@ -13994,6 +14009,7 @@ impl Checker {
         span: ast::Span,
     ) {
         self.note_local_ty(l, &ty);
+        let mult = self.partials.get(&l).map(|capture| capture.usage).or(mult);
         if !self.obligations.contains_key(&l) {
             self.obligations.insert(
                 l,
@@ -14095,7 +14111,7 @@ impl Checker {
         let (lam, memo, created_cont) = (ob.lam, ob.memo, ob.cont);
         let crosses_lam = self.lam_depth > lam;
         // Every lambda layer between the binder and this use is a
-        // one-shot frame (a task body or a `withScope` body), so the use
+        // one-shot frame (task, scope or qualified closure), so the use
         // happens at most once per enclosing execution.
         let oneshot = crosses_lam
             && (lam + 1..=self.lam_depth)
@@ -14115,6 +14131,11 @@ impl Checker {
                 .filter(|f| f.task && f.lam > lam && f.lam <= self.lam_depth)
                 .map(|f| (f.scope.clone(), f.outer.clone()))
                 .collect();
+            if self.oneshot_frames.iter().any(|f| f.closure.is_some() && f.lam > lam && f.lam <= self.lam_depth) {
+                if let Some(region) = self.open_scope_region(&t) {
+                    return Err(Error::at(span, format!("region escape: {name} is captured by a closure that may outlive region {region}")));
+                }
+            }
             if !crossed.is_empty() {
                 let scopes: Vec<String> = self.scope_frames.iter().map(|f| f.region.clone()).collect();
                 for (scope, outer) in crossed {
@@ -14150,10 +14171,8 @@ impl Checker {
                 }
             } else {
                 // A callback cannot outlive a borrowed environment (core
-                // specification, section 7). Capture-based ownership
-                // transfer needs closure usage inference, which this slice
-                // does not have, so capturing a borrow or memo cell of a
-                // live region is rejected conservatively.
+                // specification, section 7). A call bound cannot extend
+                // the lifetime of a borrow or memo cell.
                 self.reject_live_region_capture(&t, &name, span)?;
                 // A task handle or scope value must not be captured by a
                 // lambda that may outlive its structured scope
@@ -14169,12 +14188,19 @@ impl Checker {
             }
         }
         let c = if oneshot && self.memo_depth == memo {
-            if self.cont_depth > created_cont {
-                // A one-shot body inside a continuation: the
-                // continuation's own discipline composes on top of it.
+            // A continuation can still resume more than once. An affine
+            // closure adds the path on which it is never called.
+            let count = if self.cont_depth > created_cont {
                 self.cont_use_count(l, span)?
             } else {
                 Count::ONE
+            };
+            if self.oneshot_frames.iter().any(|frame| {
+                frame.lam > lam && frame.lam <= self.lam_depth && frame.closure == Some(Mult::Aff)
+            }) {
+                count.join(Count::ZERO)
+            } else {
+                count
             }
         } else if crosses_lam {
             Count::UNBOUNDED
@@ -14419,6 +14445,13 @@ impl Checker {
                     _ => default_mult(&t).join_runtime(intrinsic),
                 }
             };
+            if self.partials.contains_key(l) && (c.max > 1 || (mult == Mult::One && c.min != 1)) {
+                let bound = if mult == Mult::One { "exactly once" } else { "at most once" };
+                return Err(Error::at(ob.span, format!(
+                    "multiplicity {mult}: partial application {} must be used {bound} on every path, but is {}",
+                    ob.name, c.describe()
+                )));
+            }
             if self.using_resources.contains(l) {
                 if c.max > 1 {
                     return Err(Error::at(
@@ -14937,11 +14970,13 @@ impl Checker {
                 ),
             ));
         }
-        if self.type_mult(&t) == Mult::One {
+        let required = self.type_mult(&t);
+        if !m.at_least_as_strict_as(required) {
+            let kind = if required == Mult::One { "linear" } else { "affine" };
             return Err(Error::at(
                 span,
                 format!(
-                    "multiplicity %1: linear value of type `{t}` cannot be passed to a {m} parameter (declare the parameter `%1`, or borrow with `Ref` / `Mut`)"
+                    "multiplicity {required}: {kind} value of type `{t}` cannot be passed to a {m} parameter (declare the parameter `{required}`, or borrow with `Ref` / `Mut`)"
                 ),
             ));
         }
@@ -14961,6 +14996,23 @@ impl Checker {
             Some(m) if m != Mult::Flex => m.join_runtime(intrinsic),
             _ => intrinsic,
         })
+    }
+
+    #[crate::grows_stack]
+    fn restrict_payload_params(&mut self, ty: &Ty, mult: Mult) {
+        match ty {
+            Ty::Param(name) => {
+                let current = self.param_usage.entry(name.to_string()).or_insert(Mult::Many);
+                *current = current.join_runtime(mult);
+            }
+            Ty::Adt(_, args) | Ty::Tuple(args) => {
+                for arg in args {
+                    self.restrict_payload_params(arg, mult);
+                }
+            }
+            Ty::Via(inner, _) => self.restrict_payload_params(inner, mult),
+            _ => {}
+        }
     }
 
     /// Structural intrinsic runtime multiplicity `type_mult(τ)` over the
@@ -14993,15 +15045,23 @@ impl Checker {
             | Ty::Sort(_) => return Mult::Many,
             _ => {}
         }
-        self.type_mult_walk(ty, &mut Vec::new(), 64)
+        self.type_mult_walk(ty, &mut Vec::new(), 64, Mult::One)
     }
 
     #[crate::grows_stack]
-    fn type_mult_walk(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> Mult {
+    fn type_mult_walk(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize, unknown: Mult) -> Mult {
+        // Exhaustion neither licenses unrestricted use nor proves uniqueness.
+        // Spend fuel only expanding parameterised definitions. Moving to a
+        // proper subterm or following a closed nominal cannot grow a type.
         if fuel == 0 {
-            return default_mult(ty);
+            return unknown;
         }
         let ty = self.uni.zonk(ty);
+        if let Some((usage, _)) = ty.closure_parts() {
+            // A use bound never proves heap uniqueness. Even a global
+            // function can be passed as a one-shot callback.
+            return if unknown == Mult::One { usage } else { Mult::Many };
+        }
         match &ty {
             Ty::Int
             | Ty::Nat
@@ -15023,9 +15083,12 @@ impl Checker {
             | Ty::Sort(_)
             | Ty::Thunk { .. }
             | Ty::Later { clock: Some(_), .. } => return Mult::Many,
-            Ty::Via(inner, _) => return self.type_mult_walk(inner, seen, fuel - 1),
+            Ty::Param(name) if unknown == Mult::One => {
+                return self.param_usage.get(name.as_str()).copied().unwrap_or(Mult::Many);
+            }
+            Ty::Via(inner, _) => return self.type_mult_walk(inner, seen, fuel, unknown),
             Ty::Later { clock: None, inner } => {
-                return Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel - 1));
+                return Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel, unknown));
             }
             _ => {}
         }
@@ -15037,15 +15100,15 @@ impl Checker {
                 if acc == Mult::One {
                     Mult::One
                 } else {
-                    acc.join_runtime(self.type_mult_walk(item, seen, fuel - 1))
+                    acc.join_runtime(self.type_mult_walk(item, seen, fuel, unknown))
                 }
             }),
             Ty::Sigma { dom, cod, .. } => {
-                let d = self.type_mult_walk(dom, seen, fuel - 1);
+                let d = self.type_mult_walk(dom, seen, fuel, unknown);
                 if d == Mult::One {
                     Mult::One
                 } else {
-                    d.join_runtime(self.type_mult_walk(cod, seen, fuel - 1))
+                    d.join_runtime(self.type_mult_walk(cod, seen, fuel, unknown))
                 }
             }
             Ty::Adt(name, args) => {
@@ -15078,16 +15141,18 @@ impl Checker {
                         if acc == Mult::One {
                             Mult::One
                         } else {
-                            acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                            acc.join_runtime(self.type_mult_walk(arg, seen, fuel, unknown))
                         }
                     });
                 }
                 let Ok(info) = self.lookup_known_type(name) else {
                     return args.iter().fold(default_mult(&ty), |acc, arg| {
-                        acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                        acc.join_runtime(self.type_mult_walk(arg, seen, fuel, unknown))
                     });
                 };
-                let cache_key = if args.is_empty() && seen.is_empty() {
+                let cache_key = if unknown != Mult::One {
+                    None
+                } else if args.is_empty() && seen.is_empty() {
                     let epoch = (self.types.len(), self.type_mults.len());
                     let mut guard = self.type_mult_0ary_cache.borrow_mut();
                     if (guard.0, guard.1) != epoch {
@@ -15123,13 +15188,13 @@ impl Checker {
                             .zip(args.iter().cloned())
                             .collect();
                         let base = Self::subst_ty(&r.base, &map);
-                        m = m.join_runtime(self.type_mult_walk(&base, seen, fuel - 1));
+                        m = m.join_runtime(self.type_mult_walk(&base, seen, fuel - 1, unknown));
                     } else if self.codata_types.contains(&(info.module.clone(), info.name.clone()))
                         || info.ctors.is_empty()
                     {
                         for (i, arg) in args.iter().enumerate() {
                             if info.param_kinds.get(i).is_none_or(|k| matches!(k, ParamKind::Type)) {
-                                m = m.join_runtime(self.type_mult_walk(arg, seen, fuel - 1));
+                                m = m.join_runtime(self.type_mult_walk(arg, seen, fuel, unknown));
                                 if m == Mult::One {
                                     break;
                                 }
@@ -15141,7 +15206,8 @@ impl Checker {
                             let Ok(parts) = self.ctor_parts(&ctor, args) else { continue };
                             for (_, field, erased) in &parts.fields {
                                 if !*erased {
-                                    m = m.join_runtime(self.type_mult_walk(field, seen, fuel - 1));
+                                    let next = if args.is_empty() || args.contains(field) { fuel } else { fuel - 1 };
+                                    m = m.join_runtime(self.type_mult_walk(field, seen, next, unknown));
                                     if m == Mult::One {
                                         break 'ctors;
                                     }
@@ -15173,7 +15239,7 @@ impl Checker {
     pub(crate) fn is_unique_ty(&self, ty: &Ty) -> bool {
         let ty = self.uni.zonk(ty);
         !matches!(ty, Ty::Thunk { .. } | Ty::Later { .. } | Ty::Ref(..) | Ty::Mut(..))
-            && matches!(self.type_mult(&ty), Mult::One | Mult::Aff)
+            && matches!(self.type_mult_walk(&ty, &mut Vec::new(), 64, Mult::Many), Mult::One | Mult::Aff)
     }
 
     /// True when `ty` is `DeepUnique` (§7): statically unique (`%1` or `%aff`)
@@ -15408,6 +15474,7 @@ impl Checker {
                             c.class == "Kernel" && c.args.iter().any(|a| a == ty)
                         }))
             }
+            Ty::Adt(..) if ty.closure_parts().is_some() => transferring,
             Ty::Pi { .. } | Ty::Handler { .. } => transferring,
             // A polymorphic value is a dictionary of closures: like a
             // function, it is not duplicable evidence.
@@ -19492,6 +19559,7 @@ impl Checker {
                 let _ = args;
                 ParamKind::Type
             }
+            Ty::Adt(..) if t.closure_parts().is_some() => ParamKind::Type,
             Ty::Adt(name, _) if name == "Sing" || name == "Same" => ParamKind::Type,
             Ty::Adt(name, _)
                 if name.starts_with(crate::promote::PROMOTED_FN_PREFIX)
@@ -23706,6 +23774,13 @@ impl Checker {
                         head_span,
                         "Thunk and Lazy must be fully applied as `Thunk {e} a` and `Lazy {e} r a`",
                     ));
+                }
+                ([marker @ ("%1" | "%aff")], [Arg::Ty(a)]) => {
+                    let arrow = self.conv_type(a, vars)?;
+                    if !matches!(arrow, Ty::Fun(..) | Ty::Pi { .. }) {
+                        return Err(Error::at(head_span, "a closure multiplicity requires a function type"));
+                    }
+                    return Ok(Ty::Adt((*marker).into(), vec![arrow]));
                 }
                 (["Later"], [Arg::Ty(a)]) => {
                     // `Later a`: unclocked guarded observation modality (core

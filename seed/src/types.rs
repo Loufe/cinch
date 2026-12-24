@@ -4476,6 +4476,27 @@ impl Former {
 }
 
 impl Ty {
+    /// The two reserved type constructors cannot be named by a user ADT.
+    /// Keeping them outside the arrow preserves the parameter multiplicity
+    /// through substitution, generalisation and interface serialization.
+    pub(crate) fn closure_parts(&self) -> Option<(Mult, &Ty)> {
+        let Ty::Adt(head, args) = self else { return None };
+        let [arrow] = args.as_slice() else { return None };
+        match head.as_str() {
+            "%1" => Some((Mult::One, arrow)),
+            "%aff" => Some((Mult::Aff, arrow)),
+            _ => None,
+        }
+    }
+
+    #[crate::grows_stack]
+    pub(crate) fn contains_closure_field(&self) -> bool {
+        match self {
+            Ty::Tuple(items) => items.iter().any(Ty::contains_closure_field),
+            _ => self.closure_parts().is_some(),
+        }
+    }
+
     #[crate::grows_stack]
     pub fn has_declaration_pending(&self) -> bool {
         match self {

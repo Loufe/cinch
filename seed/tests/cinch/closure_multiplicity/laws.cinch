@@ -1,0 +1,109 @@
+import data/option
+import cinch/type/syntax (ArrowUsage, UsageZero, UsageOne, UsageAffine, UsageMany)
+import cinch/typing/mult (join-runtime-usage, usage-at-least-as-strict)
+import cinch/typing/context (use-count-choice, use-count-sequence, use-count-fits)
+
+-- Each capture intersects the allowed numbers of calls. One call is
+-- always legal. Zero and two distinguish the three runtime bounds.
+data Captures = { held: ArrowUsage, drop-ok: Bool, reuse-ok: Bool }
+
+capture: ArrowUsage -> Captures -> Captures
+capture usage s =
+  let held = join-runtime-usage (s.held) usage
+      drop-ok = case usage of UsageOne -> False; _ -> s.drop-ok
+      reuse-ok = case usage of UsageOne -> False; UsageAffine -> False; _ -> s.reuse-ok
+  in Captures { held = held, drop-ok = drop-ok, reuse-ok = reuse-ok }
+
+machine ClosureCaptures
+  state = Captures
+  init = Captures { held = UsageMany, drop-ok = True, reuse-ok = True }
+  actions = [capture]
+
+#[invariant(ClosureCaptures)]
+capture-sound: Captures -> Bool
+capture-sound s =
+  let held = s.held
+      exact = case held of
+        UsageZero -> False
+        UsageOne -> s.drop-ok == False && s.reuse-ok == False
+        UsageAffine -> s.drop-ok && s.reuse-ok == False
+        UsageMany -> s.drop-ok && s.reuse-ok
+  in exact && usage-at-least-as-strict UsageOne held
+     && (usage-at-least-as-strict UsageAffine held == s.drop-ok)
+     && (usage-at-least-as-strict UsageMany held == s.reuse-ok)
+
+-- Representatives for zero, one and two uses on each path, plus an
+-- unbounded capture. The checker adds intervals for sequencing and takes
+-- their hull for alternatives. The oracle below uses only which paths
+-- can drop, use or duplicate the callback.
+data Sample
+  | Unused: Sample
+  | Single: Sample
+  | Double: Sample
+  | Optional: Sample
+  | ZeroOrTwo: Sample
+  | OneOrTwo: Sample
+  | Escaping: Sample
+
+interval: Sample -> Option (Nat, Nat)
+interval sample = case sample of
+  Unused -> Some (0, 0)
+  Single -> Some (1, 1)
+  Double -> Some (2, 2)
+  Optional -> Some (0, 1)
+  ZeroOrTwo -> Some (0, 2)
+  OneOrTwo -> Some (1, 2)
+  Escaping -> None
+
+-- Use an independent description of the concrete paths as the oracle.
+data Observation = {
+  counts: Option (Nat, Nat),
+  unused: Bool,
+  linear: Bool,
+  affine: Bool
+}
+
+observe: Sample -> Observation
+observe sample =
+  let empty = case sample of Unused -> True; _ -> False
+      once = case sample of Single -> True; _ -> False
+      bounded = case sample of Optional -> True; _ -> empty || once
+  in Observation { counts = interval sample, unused = empty, linear = once, affine = bounded }
+
+data Paths = { left: Observation, right: Observation }
+
+left-path: Sample -> Paths -> Paths
+left-path a s = Paths { ..s, left = observe a }
+
+right-path: Sample -> Paths -> Paths
+right-path b s = Paths { ..s, right = observe b }
+
+machine ClosurePaths
+  state = Paths
+  init = Paths { left = observe Unused, right = observe Unused }
+  actions = [left-path, right-path]
+
+#[invariant(ClosurePaths)]
+branch-sound: Paths -> Bool
+branch-sound s =
+  let left = s.left
+      right = s.right
+      result = use-count-choice (left.counts) (right.counts)
+  in (use-count-fits UsageOne result == (left.linear && right.linear))
+     && (use-count-fits UsageAffine result == (left.affine && right.affine))
+
+-- Both sides of a sequence run. One side must never call the
+-- callback and the other must meet the specified bound.
+#[invariant(ClosurePaths)]
+sequence-sound: Paths -> Bool
+sequence-sound s =
+  let left = s.left
+      right = s.right
+      result = use-count-sequence (left.counts) (right.counts)
+      linear = (left.unused && right.linear) || (left.linear && right.unused)
+      affine = (left.unused && right.affine) || (left.affine && right.unused)
+  in (use-count-fits UsageOne result == linear)
+     && (use-count-fits UsageAffine result == affine)
+
+main: Int
+main = 0

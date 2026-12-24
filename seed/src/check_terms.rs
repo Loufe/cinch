@@ -2,6 +2,14 @@
 // pattern-match compiler, and local declarations. Kept separate for
 // readability only.
 
+/// Owned arguments stay in the closure until saturation. A known arity
+/// distinguishes saturation from another partial application.
+#[derive(Clone, Copy, Debug)]
+struct PartialCapture {
+    usage: Mult,
+    remaining: Option<usize>,
+}
+
 /// The status of a proof obligation (core specification section 4):
 /// checked static evidence may be used wherever its assumptions hold; a
 /// disproved obligation, unsupported reasoning, and a proof-search timeout
@@ -347,6 +355,7 @@ impl Checker {
                 let lam = matches!(&args[0], ast::Term::Lam(_, _, _));
                 if lam {
                     self.oneshot_frames.push(OneshotFrame {
+                        closure: None,
                         lam: self.lam_depth + 1,
                         task: false,
                         parallel: false,
@@ -458,6 +467,7 @@ impl Checker {
                     .unwrap_or_default();
                 if lam {
                     self.oneshot_frames.push(OneshotFrame {
+                        closure: None,
                         lam: self.lam_depth + 1,
                         task: true,
                         parallel: false,
@@ -590,6 +600,7 @@ impl Checker {
                 self.cur_reaches_uncancellable_diverges = false;
                 if fresh {
                     self.oneshot_frames.push(OneshotFrame {
+                        closure: None,
                         lam: self.lam_depth + 1,
                         task: true,
                         parallel: false,
@@ -670,6 +681,7 @@ impl Checker {
                 self.cur_reaches_uncancellable_diverges = false;
                 if fresh {
                     self.oneshot_frames.push(OneshotFrame {
+                        closure: None,
                         lam: self.lam_depth + 1,
                         task: true,
                         parallel: false,
@@ -747,6 +759,7 @@ impl Checker {
                     self.cur_reaches_uncancellable_diverges = false;
                     if fresh {
                         self.oneshot_frames.push(OneshotFrame {
+                            closure: None,
                             lam: self.lam_depth + 1,
                             task: true,
                             parallel: false,
@@ -1214,6 +1227,7 @@ impl Checker {
         let lam = matches!(arg, ast::Term::Lam(_, _, _));
         if lam {
             self.oneshot_frames.push(OneshotFrame {
+                closure: None,
                 lam: self.lam_depth + 1,
                 task: false,
                 parallel: true,
@@ -1613,14 +1627,104 @@ impl Checker {
         ))
     }
 
-    /// Direct calls receive preconditions from the exact instantiation that
-    /// produced their callee, including type, index, row and evidence bindings.
-    #[crate::grows_stack]
-    fn infer_variable(&mut self, env: &mut Env, p: &ast::VarPath, call_arity: usize)
-        -> Result<(ECore, Ty, Vec<PropOblig>, Option<SourceBuiltinIdentity>)> {
-        self.infer_variable_with_insts(env, p, &[], call_arity, p.span())
+    /// The binding target is passed only to the expression that supplies
+    /// the local, never to an arbitrary subexpression of that initializer.
+    fn bind_partial(
+        &mut self,
+        target: Option<LocalId>,
+        usage: Mult,
+        remaining: Option<usize>,
+        span: ast::Span,
+    ) -> Result<()> {
+        if matches!(usage, Mult::One | Mult::Aff) {
+            let Some(local) = target else {
+                return Err(Error::at(span, format!(
+                    "multiplicity {usage}: a restricted partial application cannot escape as a reusable function"
+                )));
+            };
+            // Either branch may supply the same local. Only discharge the
+            // capture at a known entry point if the alternatives agree.
+            self.partials.entry(local).and_modify(|held| {
+                held.usage = held.usage.join_runtime(usage);
+                if held.remaining != remaining {
+                    held.remaining = None;
+                }
+            }).or_insert(PartialCapture { usage, remaining });
+        }
+        Ok(())
     }
 
+    /// Recheck a curried result at each explicit closure boundary. The
+    /// strict binding keeps the original callee's evaluation at its site.
+    fn curried_closure(term: &ast::Term) -> ast::Term {
+        use ast::{LocalDecl, Name, Pat, Term, VarPath};
+        let span = term.span();
+        let partial = Name::new("#curried-function", span);
+        let argument = Name::new("#curried-argument", span);
+        let var = |name| Term::Var(VarPath { quals: Vec::new(), name });
+        let call = Term::App(Box::new(var(partial.clone())), vec![var(argument.clone())], span);
+        let body = Term::Lam(vec![Pat::Var(argument, span)], Box::new(call), span);
+        let binding = LocalDecl::Eq { name: partial, pats: Vec::new(), body: term.clone(), span };
+        Term::Let(vec![binding], Box::new(body), span)
+    }
+
+    /// Introduce a closure bound without changing the domain arrow. A
+    /// curried lambda's outer bound covers only its first application.
+    #[crate::grows_stack]
+    fn check_closure(
+        &mut self,
+        env: &mut Env,
+        term: &ast::Term,
+        usage: Mult,
+        arrow: &Ty,
+    ) -> Result<ECore> {
+        if let ast::Term::Lam(params, _, _) = term {
+            if params.len() != 1 {
+                return self.check_lam(env, term, arrow);
+            }
+            self.oneshot_frames.push(OneshotFrame {
+                closure: Some(usage),
+                lam: self.lam_depth + 1,
+                task: false,
+                parallel: false,
+                scope: String::new(),
+                outer: Vec::new(),
+            });
+            let checked = self.check_lam(env, term, arrow);
+            self.oneshot_frames.pop();
+            return checked;
+        }
+        // Collect the same capture that a strict local would inherit.
+        // Consume its obligation here instead of registering a new binder.
+        let destination = self.fresh_local();
+        let inferred = self.infer_into(env, term, Some(destination));
+        let capture = self.partials.remove(&destination);
+        let (core, actual) = inferred?;
+        let actual = self.uni.zonk(&actual);
+        let (required, underlying) = actual.closure_parts().unwrap_or((Mult::Many, &actual));
+        if capture.is_some_and(|c| c.remaining != Some(1))
+            && matches!(underlying, Ty::Fun(_, _, _, next) | Ty::Pi { cod: next, .. }
+                if matches!(&**next, Ty::Fun(..) | Ty::Pi { .. }))
+        {
+            return Err(Error::at(term.span(),
+                "a restricted partial application needs a qualified closure at every remaining step"));
+        }
+        let held = capture.map_or(required, |c| required.join_runtime(c.usage));
+        if !usage.at_least_as_strict_as(held) {
+            return Err(Error::at(term.span(), format!(
+                "multiplicity {held}: a closure that captures this value cannot be used as {usage}"
+            )));
+        }
+        self.check_subsume(env, term, underlying, arrow)?;
+        Ok(core)
+    }
+
+    fn capture_mult(&self, value: &ECore, ty: &Ty) -> Mult {
+        self.type_mult(ty).join_runtime(self.transferred_mult(value).unwrap_or(Mult::Many))
+    }
+
+    /// Direct calls receive preconditions from the exact instantiation that
+    /// produced their callee, including type, index, row and evidence bindings.
     #[crate::grows_stack]
     fn infer_variable_with_insts(
         &mut self,
@@ -1630,7 +1734,7 @@ impl Checker {
         call_arity: usize,
         full_span: ast::Span,
     ) -> Result<(ECore, Ty, Vec<PropOblig>, Option<SourceBuiltinIdentity>)> {
-        self.infer_variable_with_insts_caps(env, p, insts, call_arity, full_span, &HashMap::new())
+        self.infer_variable_with_insts_caps(env, p, insts, call_arity, full_span, &HashMap::new(), None)
     }
 
     #[crate::grows_stack]
@@ -1642,6 +1746,7 @@ impl Checker {
         call_arity: usize,
         full_span: ast::Span,
         pre_caps: &HashMap<(usize, String), (LocalId, Ty, ast::Span)>,
+        target: Option<LocalId>,
     ) -> Result<(ECore, Ty, Vec<PropOblig>, Option<SourceBuiltinIdentity>)> {
         if p.quals.is_empty()
             && self.is_builtin_form(env, &p.name)
@@ -1653,6 +1758,11 @@ impl Checker {
         }
         if p.quals.is_empty() {
             if let Some((l, s)) = env.lookup_name(&p.name) {
+                if call_arity == 0 {
+                    if let Some(capture) = self.partials.get(&l).copied() {
+                        self.bind_partial(target, capture.usage, capture.remaining, p.span())?;
+                    }
+                }
                 let (explicit_slots, _cap_supplies, consumed) =
                     self.resolve_scheme_insts(env, &s, insts, &p.name.text, full_span)?;
                 let (t, copy, obligations) = self.instantiate_local_with(l, &s, &explicit_slots);
@@ -2145,7 +2255,11 @@ impl Checker {
 
     #[crate::grows_stack]
     fn infer(&mut self, env: &mut Env, term: &ast::Term) -> Result<(ECore, Ty)> {
-        let (core, ty) = self.infer_raw(env, term)?;
+        self.infer_into(env, term, None)
+    }
+
+    fn infer_into(&mut self, env: &mut Env, term: &ast::Term, target: Option<LocalId>) -> Result<(ECore, Ty)> {
+        let (core, ty) = self.infer_raw_into(env, term, target)?;
         let preserve_thunk = matches!(term, ast::Term::Ann(..))
             || matches!(term, ast::Term::App(f, args, _) if {
                 let (base, insts) = peel_head_insts(f);
@@ -2171,10 +2285,14 @@ impl Checker {
 
     #[crate::grows_stack]
     fn infer_raw(&mut self, env: &mut Env, term: &ast::Term) -> Result<(ECore, Ty)> {
+        self.infer_raw_into(env, term, None)
+    }
+
+    fn infer_raw_into(&mut self, env: &mut Env, term: &ast::Term, target: Option<LocalId>) -> Result<(ECore, Ty)> {
         let prev_span = self.uni.set_family_eq_span(Some(term.span()));
         let scope = self.compile_time.then(|| self.code_quantifiers.clone());
         let res = (|| -> Result<(ECore, Ty)> {
-            let (core, ty) = self.infer_inner(env, term)?;
+            let (core, ty) = self.infer_inner_into(env, term, target)?;
             // A synthesized polytype is used at a type: instantiate it
             // (design/rank-n-polymorphism.md section 3). No metavariable is
             // ever bound to a polytype, so the unzonked type answers exactly
@@ -2226,6 +2344,10 @@ impl Checker {
 
     #[crate::grows_stack]
     fn infer_inner(&mut self, env: &mut Env, term: &ast::Term) -> Result<(ECore, Ty)> {
+        self.infer_inner_into(env, term, None)
+    }
+
+    fn infer_inner_into(&mut self, env: &mut Env, term: &ast::Term, target: Option<LocalId>) -> Result<(ECore, Ty)> {
         self.recent_call_head = None;
         self.recent_field_call_heads.clear();
         match term {
@@ -2381,7 +2503,9 @@ impl Checker {
                 let op = PrimOp::Ev { op: crate::core::EvOp::TakeTrace, class: Class::Obj };
                 Ok((ECore::App(Box::new(ECore::Prim(op)), vec![ECore::Int(0)]), ty))
             }
-            ast::Term::Var(p) => self.infer_variable(env, p, 0).map(|(core, ty, _, _)| (core, ty)),
+            ast::Term::Var(p) => self.infer_variable_with_insts_caps(
+                env, p, &[], 0, p.span(), &HashMap::new(), target,
+            ).map(|(core, ty, _, _)| (core, ty)),
             ast::Term::Con(p) => {
                 // A capitalized module parameter (`Seq :: OptionSequencing
                 // ConfigError`) is an ordinary binding of the module scope:
@@ -2514,7 +2638,7 @@ impl Checker {
                 let (base_f, f_insts) = peel_head_insts(f);
                 if let ast::Term::Con(p) = base_f {
                     let fresh = self.uni.fresh();
-                    return self.ctor_app_with_insts(env, p, &f_insts, args, &fresh, *span);
+                    return self.ctor_app_with_insts(env, p, &f_insts, args, &fresh, *span, target);
                 }
                 // Private argument witnesses belong only to this call.
                 let mut call_env = env.clone();
@@ -2642,6 +2766,19 @@ impl Checker {
                         }
                     }
                 }
+                // Only an actual entry boundary can discharge a captured
+                // argument. A function result alone does not tell us if
+                // this is a partial application or a returned function.
+                let inherited = match identity_let_value(&core) {
+                    ECore::Var(local) => self.partials.get(local).copied(),
+                    _ => None,
+                };
+                let visible_arity = match &core {
+                    ECore::Global(id, _) => self.top_visible_arity.get(id.as_str()).copied(),
+                    ECore::Lam { params, .. } => Some(params.len()),
+                    _ => inherited.and_then(|capture| capture.remaining),
+                };
+                let mut pending = inherited.map_or(Mult::Many, |capture| capture.usage);
                 let defer_entry_writes = self.checked_runtime_entry(&core, &ty, args.len());
                 let mut entry_writes = Vec::new();
                 // A callee that writes memory at an unknown target (a
@@ -2689,6 +2826,15 @@ impl Checker {
                         core = c;
                         ty = t;
                     }
+                    // Opening a qualified closure consumes the value at
+                    // this application only. Its domain usage is unchanged.
+                    let qualified_call = if let Some((usage, arrow)) = ty.closure_parts() {
+                        pending = pending.join_runtime(usage);
+                        ty = arrow.clone();
+                        true
+                    } else {
+                        false
+                    };
                     // Only a direct global carries a temporal call-step identity.
                     // Do not copy an arbitrarily large partial application.
                     let write_core = matches!(&core, ECore::Global(..)).then(|| core.clone());
@@ -2710,6 +2856,7 @@ impl Checker {
                             task_scope = frame.map(|f| f.region.clone()).unwrap_or_default();
                             task_outer = frame.map(|f| f.outer.clone()).unwrap_or_default();
                             self.oneshot_frames.push(OneshotFrame {
+                                closure: None,
                                 lam: self.lam_depth + 1,
                                 task: true,
                                 parallel: false,
@@ -2722,6 +2869,10 @@ impl Checker {
                     let formal_reads_start = self.ev_formal_reads.borrow().len();
                     let writes_start = self.ev_writes.len();
                     let mut skip_formal_read: Option<usize> = None;
+                    let outer_pending = self.pending_linear_argument;
+                    if pending == Mult::One {
+                        self.pending_linear_argument = Some(self.lam_depth);
+                    }
                     let checked: Result<(Option<ECore>, Ty, Ty, EffRow)> = (|| match ty {
                         Ty::Fun(dom, m, eff, cod) => {
                             self.check_performed_blocking(&eff, *span)?;
@@ -2944,10 +3095,34 @@ impl Checker {
                             ))
                         }
                     })();
+                    self.pending_linear_argument = outer_pending;
                     if transferred {
                         self.oneshot_frames.pop();
                     }
                     let (arg_core, arg_dom, cod, effects) = checked?;
+                    let resolved_eff = self.uni.resolve_row(&effects);
+                    // Effectful arrows run before the next argument. An
+                    // exactly saturated pure entry can also return a function.
+                    // A qualified call consumes the old environment. Its
+                    // argument can still become a new partial capture.
+                    if qualified_call {
+                        pending = Mult::Many;
+                    }
+                    if (!qualified_call && visible_arity == Some(position + 1)) || !resolved_eff.is_pure() {
+                        pending = Mult::Many;
+                    } else {
+                        let last = position + 1 == args.len();
+                        let escapes = last && matches!(self.uni.zonk(&cod), Ty::Fun(..) | Ty::Pi { .. });
+                        if !apply_erased && (!last || escapes) {
+                            if let Some(value) = &arg_core {
+                                pending = pending.join_runtime(self.capture_mult(value, &arg_dom));
+                            }
+                        }
+                        if escapes {
+                            let remaining = visible_arity.and_then(|n| n.checked_sub(args.len()));
+                            self.bind_partial(target, pending, remaining, *span)?;
+                        }
+                    }
                     evidence_windows.push((uses_start, self.ev_uses.borrow().len(), arg_dom.clone(), writes_start, self.ev_writes.len()));
                     let mut arg_formals: Vec<usize> = Vec::new();
                     if let Some(ref ac) = arg_core {
@@ -2982,7 +3157,6 @@ impl Checker {
                             }
                         }
                     }
-                    let resolved_eff = self.uni.resolve_row(&effects);
                     let stage_yields = row_can_yield(&resolved_eff);
                     if apply_erased {
                         core = app_spine(ECore::Prim(PrimOp::ApplyErased), vec![core]);
@@ -3412,7 +3586,7 @@ impl Checker {
                 let (ccore, reading) = self.cond_reading(env, cond)?;
                 let cspan = cond.span();
                 let ((tcore, tty), tm) = self.isolate(|s| {
-                    s.in_branch(env, &reading, &BranchKey::Bool(true), cspan, |s, env| s.infer(env, then))
+                    s.in_branch(env, &reading, &BranchKey::Bool(true), cspan, |s, env| s.infer_into(env, then, target))
                 })?;
                 // A branch's strict argument temporaries exist only in that
                 // branch. Their equations cannot constrain the other branch,
@@ -3469,7 +3643,8 @@ impl Checker {
                 let ((ecore, joined), em) = self.isolate(|s| {
                     s.in_branch(env, &reading, &BranchKey::Bool(false), cspan, |s, env| {
                         let Some(first) = &first_view else {
-                            return Ok((s.check(env, els, &tty)?, tty.clone()));
+                            let core = s.check_initializer(env, els, &tty, target)?;
+                            return Ok((core, tty.clone()));
                         };
                         let (core, actual) = s.infer(env, els)?;
                         let actual = s.uni.zonk(&actual);
@@ -3752,13 +3927,17 @@ impl Checker {
                 let mut cores = Vec::new();
                 let mut tys = Vec::new();
                 let mut field_heads = Vec::new();
+                let mut pending = false;
                 for (i, it) in items.iter().enumerate() {
                     // Check each component against a fresh variable, so a
                     // literal component picks up its type from the tuple's
                     // expected type (primitive types specification,
                     // section 7).
                     let t = self.uni.fresh();
-                    let c = self.check(env, it, &t)?;
+                    let c = self.check_next_field(env, it, &t, pending)?;
+                    if i + 1 < items.len() {
+                        pending |= self.type_mult(&t) == Mult::One;
+                    }
                     if let Some(h) = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&c)) {
                         field_heads.push((i, h));
                     }
@@ -3972,6 +4151,12 @@ impl Checker {
                 let mut live_footprints: Vec<String> = Vec::new();
                 let mut evaluated: HashMap<&str, ECore> = HashMap::new();
                 let mut evaluated_heads: HashMap<&str, (GlobalId, usize, bool)> = HashMap::new();
+                // Initializers run in source order, whereas the constructor
+                // takes its arguments in declaration order. Preserve the order
+                // in which we check for aborts even when fields are permuted.
+                let reordered = simple_fields.iter().zip(&names).any(|((n, _), f)| n.text != *f);
+                let mut initializers = Vec::new();
+                let mut pending = false;
                 for (n, t) in &simple_fields {
                     let dom = doms
                         .iter()
@@ -4014,7 +4199,8 @@ impl Checker {
                         let observation = ECore::Lam { params: vec![unit], body: Box::new(c) };
                         self.capture_ev_closure(observation, env, uses_start, unit)
                     } else {
-                        let field = self.check(env, t, &dom)?;
+                        let field = self.check_next_field(env, t, &dom, pending)?;
+                        pending |= self.type_mult(&dom) == Mult::One;
                         let dom_z = self.uni.zonk(&dom);
                         if matches!(dom_z, Ty::Prp(_)) {
                             let fp = self.ty_evidence_footprint(&dom_z, env);
@@ -4029,7 +4215,14 @@ impl Checker {
                         if let Some(h) = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&field)) {
                             evaluated_heads.insert(n.text.as_str(), h);
                         }
-                        field
+                        if reordered && !matches!(dom_z, Ty::Prp(_) | Ty::Sort(_)) {
+                            let local = self.fresh_local();
+                            self.note_local_ty(local, &dom);
+                            initializers.push((local, field));
+                            ECore::Var(local)
+                        } else {
+                            field
+                        }
                     };
                     evaluated.insert(n.text.as_str(), c);
                 }
@@ -4062,6 +4255,7 @@ impl Checker {
                 } else {
                     app_spine(ctor_core, arg_cores)
                 };
+                let core = wrap_lets(initializers, core);
                 let core = if carries_live_evidence {
                     self.capture_ev_carrier_at_footprint(core, *span, first_field_epoch, live_footprints)
                 } else {
@@ -4564,8 +4758,9 @@ impl Checker {
         }
         // A proposition is checked as an erased proof term (core
         // specification section 3).
-        if let Ty::Prp(p) = self.uni.zonk(expected) {
-            return self.check_proof(env, term, &p);
+        let resolved = self.uni.zonk(expected);
+        if let Ty::Prp(p) = &resolved {
+            return self.check_proof(env, term, p);
         }
         // A polytype is checked by generalisation
         // (design/rank-n-polymorphism.md section 3). Predicativity keeps
@@ -4575,6 +4770,22 @@ impl Checker {
         }
         if let Ty::Qual(ctx, inner) = expected {
             return self.check_qual_intro(env, term, ctx, inner);
+        }
+        // Let, case, if and do propagate the expected type to their
+        // result positions. Only a value can introduce a qualifier.
+        if let Some((usage, arrow)) = resolved.closure_parts() {
+            match term {
+                ast::Term::Lam(..) | ast::Term::Var(_) | ast::Term::App(..)
+                | ast::Term::Con(_) | ast::Term::TypeApp(..) | ast::Term::Proj(..) => {
+                    if !matches!(term, ast::Term::Lam(..))
+                        && matches!(arrow, Ty::Fun(_, _, row, next) if row.is_pure() && next.closure_parts().is_some())
+                    {
+                        return self.check(env, &Self::curried_closure(term), &resolved);
+                    }
+                    return self.check_closure(env, term, usage, arrow);
+                }
+                _ => {}
+            }
         }
         // Draft 0.3 bidirectional auto-thunking for first-class `[E] T` without double-thunking.
         if let Ty::Thunk { eff, inner } = self.uni.zonk(expected) {
@@ -4714,7 +4925,7 @@ impl Checker {
                         }
                     }
                     let want = self.uni.zonk(expected);
-                    let (core, ty) = self.ctor_app_with_insts(env, p, &term_insts, &[], &want, term.span())?;
+                    let (core, ty) = self.ctor_app_with_insts(env, p, &term_insts, &[], &want, term.span(), None)?;
                     self.uni
                         .unify(&ty, &want)
                         .map_err(|m| Error::at(term.span(), m))?;
@@ -4732,7 +4943,7 @@ impl Checker {
                 if let ast::Term::Con(p) = base_f {
                     let want = self.uni.zonk(expected);
                     if !matches!(&want, Ty::Adt(n, _) if n == "Sing") {
-                        let (core, ty) = self.ctor_app_with_insts(env, p, &f_insts, args, &want, *span)?;
+                        let (core, ty) = self.ctor_app_with_insts(env, p, &f_insts, args, &want, *span, None)?;
                         self.uni
                             .unify(&ty, &want)
                             .map_err(|m| Error::at(term.span(), m))?;
@@ -5070,7 +5281,7 @@ impl Checker {
                         )
                     })?;
                     let cod = cod.subst_idx(&var, &idx);
-                    let c1 = self.check(env, &items[1], &cod)?;
+                    let c1 = self.check_next_field(env, &items[1], &cod, self.type_mult(&dom) == Mult::One)?;
                     self.record_ev_value_use(&c1, &cod, items[1].span());
                     let h1 = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&c1));
                     let mut field_heads = Vec::new();
@@ -5081,6 +5292,8 @@ impl Checker {
                     let gid = self.tuple_ctor(2, *span)?;
                     return Ok(app_spine(ECore::Ctor(gid, vec![(*dom).clone(), cod]), vec![c0, c1]));
                 }
+                // A partial application needs its field's closure bound
+                // before it can move into a tuple, including nested tuples.
                 // A component expected at a refinement is checked against
                 // it where it stands, with the facts in scope there: `(c, w)`
                 // at `(Char, { w: Nat | i + w <= bytes-len b })` asks that
@@ -5088,13 +5301,20 @@ impl Checker {
                 // type, and a pair has no refinement of its own to subsume.
                 if let Ty::Tuple(wanted) = self.uni.zonk(expected) {
                     if wanted.len() == items.len()
-                        && wanted.iter().any(|t| matches!(self.refine_view(t), Some(RefineView { base: Some(_), .. })))
+                        && wanted.iter().any(|t| {
+                            t.contains_closure_field()
+                                || matches!(self.refine_view(t), Some(RefineView { base: Some(_), .. }))
+                        })
                     {
                         let gid = self.tuple_ctor(items.len(), *span)?;
                         let mut cores = Vec::with_capacity(items.len());
                         let mut field_heads = Vec::new();
+                        let mut pending = false;
                         for (i, (it, want)) in items.iter().zip(wanted.iter()).enumerate() {
-                            let c = self.check(env, it, want)?;
+                            let c = self.check_next_field(env, it, want, pending)?;
+                            if i + 1 < items.len() {
+                                pending |= self.type_mult(want) == Mult::One;
+                            }
                             if let Some(h) = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&c)) {
                                 field_heads.push((i, h));
                             }
@@ -5276,8 +5496,8 @@ impl Checker {
         // A polytype domain is checked by generalisation, never by
         // subsumption of an inferred (and so instantiated) argument.
         let expected_z = self.uni.zonk(expected);
-        if matches!(expected_z, Ty::Forall(_) | Ty::Qual(_, _)) {
-            return Ok((self.check(env, argument, expected)?, None));
+        if matches!(expected_z, Ty::Forall(_) | Ty::Qual(_, _)) || expected_z.closure_parts().is_some() {
+            return Ok((self.check(env, argument, &expected_z)?, None));
         }
         let (checked, refinement) = if !ordinary_app
             || matches!(expected_z, Ty::Prp(_) | Ty::Sort(_) | Ty::Thunk { .. })
@@ -8996,6 +9216,24 @@ impl Checker {
         }
     }
 
+    /// Constructors and tuples have their own argument elaborators.
+    /// A later component must still respect earlier, undelivered owners.
+    fn check_next_field(
+        &mut self,
+        env: &mut Env,
+        term: &ast::Term,
+        ty: &Ty,
+        pending: bool,
+    ) -> Result<ECore> {
+        let saved = self.pending_linear_argument;
+        if pending {
+            self.pending_linear_argument = Some(self.lam_depth);
+        }
+        let result = self.check(env, term, ty);
+        self.pending_linear_argument = saved;
+        result
+    }
+
     #[crate::grows_stack]
     fn ctor_app_with_insts(
         &mut self,
@@ -9005,6 +9243,7 @@ impl Checker {
         args: &[ast::Term],
         expected: &Ty,
         span: ast::Span,
+        target: Option<LocalId>,
     ) -> Result<(ECore, Ty)> {
         // A capitalized module parameter used bare (`Seq`) is the module
         // scope's binding, not a constructor (module parameters as module
@@ -9074,6 +9313,7 @@ impl Checker {
                 // A constructor without erased fields works under
                 // application through the apply stub.
                 let (mut core, mut ty, _) = self.value_use_with_insts(&v, insts, span, env)?;
+                let mut pending = Mult::Many;
                 for a in args {
                     ty = self.uni.zonk(&ty);
                     let (dom, cod, eff) = match ty {
@@ -9091,10 +9331,12 @@ impl Checker {
                         }
                     };
                     self.perform(&eff)?;
-                    let ac = self.check(env, a, &dom)?;
+                    let ac = self.check_next_field(env, a, &dom, pending == Mult::One)?;
+                    pending = pending.join_runtime(self.capture_mult(&ac, &dom));
                     core = app_spine(core, vec![ac]);
                     ty = *cod;
                 }
+                self.bind_partial(target, pending, Some(arity - args.len()), span)?;
                 return Ok((core, ty));
             }
             return Err(Error::at(
@@ -9171,6 +9413,7 @@ impl Checker {
         // later field that writes (`PBox w (refSet m 0)`) leaves the value
         // stale. The origin is captured before any field runs.
         let first_field_epoch = self.ev_writes.len();
+        let mut pending = false;
         for (i, a) in args.iter().enumerate() {
             let (mid, dom, mult, eff) = &fields[i];
             self.perform(eff)?;
@@ -9240,8 +9483,11 @@ impl Checker {
                 }
                 core
             } else {
-                let field = self.check(env, a, dom)?;
+                let field = self.check_next_field(env, a, dom, pending)?;
                 let dom_z = self.uni.zonk(dom);
+                if !field_erased[i] && i + 1 < args.len() {
+                    pending |= self.type_mult(&dom_z) == Mult::One;
+                }
                 if field_erased[i] || matches!(dom_z, Ty::Prp(_)) {
                     let fp = self.ty_evidence_footprint(&dom_z, env);
                     if !fp.is_empty() {
@@ -10240,6 +10486,7 @@ impl Checker {
         let (scope, outer) = self.joined_child_scope();
         if fresh {
             self.oneshot_frames.push(OneshotFrame {
+                closure: None,
                 lam: self.lam_depth + 1,
                 task: true,
                 parallel: false,
@@ -16567,6 +16814,15 @@ impl Checker {
             ));
         }
         self.check_misaligned_place(env, &args[0], is_mut)?;
+        // A projected local must go through place borrowing. Checking it
+        // as a constructed temporary would silently move its owner.
+        if !is_mut {
+            if let Some((_, root, path, _)) = self.inspect_local_place(env, &args[0]) {
+                if !path.is_empty() && !self.is_unboxed_value_ty(&root) {
+                    return Err(Error::at(span, "interior sub-borrow requires a `#[repr(value)]` record"));
+                }
+            }
+        }
         let value = self.check(env, &args[0], &inner)?;
         if is_mut { self.make_mutable_cell(value, inner, span) } else { Ok(value) }
     }
@@ -17443,11 +17699,32 @@ impl Checker {
 
     // ------------------------------------------------------------ local declarations
 
+    /// Keep a local destination through an expected arrow on a strict
+    /// binding or an if arm. Lambdas still require bidirectional checking.
+    fn check_initializer(
+        &mut self,
+        env: &mut Env,
+        body: &ast::Term,
+        expected: &Ty,
+        target: Option<LocalId>,
+    ) -> Result<ECore> {
+        if target.is_some()
+            && matches!(body, ast::Term::Var(_) | ast::Term::App(..) | ast::Term::If { .. })
+            && matches!(self.uni.zonk(expected), Ty::Fun(..) | Ty::Pi { .. })
+        {
+            let (core, actual) = self.infer_into(env, body, target)?;
+            self.check_subsume(env, body, &actual, expected)?;
+            Ok(core)
+        } else {
+            self.check(env, body, expected)
+        }
+    }
+
+    #[crate::grows_stack]
     /// Elaborate one strict local binding body. In a `do` statement's
     /// `let` group the body must be pure: the statement's interpretation
     /// does not sequence effects (the sequencing spec's `do` rules), so
     /// its value is computed strictly and out of band.
-    #[crate::grows_stack]
     fn elab_local_strict(
         &mut self,
         env: &mut Env,
@@ -17456,14 +17733,15 @@ impl Checker {
         sig: Option<Ty>,
         form: LocalForm,
         memo_group: Option<&MemoGroup>,
+        target: Option<LocalId>,
     ) -> Result<(ECore, Ty, Option<EffRow>)> {
         match form {
             LocalForm::Proof => {
                 let saved = memo_group.is_some().then(|| self.enter_perf());
                 let checked: Result<(ECore, Ty)> = (|| match sig {
-                    Some(t) => Ok((self.check(env, body, &t)?, t)),
+                    Some(t) => Ok((self.check_initializer(env, body, &t, target)?, t)),
                     None => {
-                        let (core, ty) = self.infer(env, body)?;
+                        let (core, ty) = self.infer_into(env, body, target)?;
                         if let Ty::Prp(prop) = self.uni.zonk(&ty) {
                             Ok((self.check_proof(env, body, &prop)?, ty))
                         } else {
@@ -17482,9 +17760,9 @@ impl Checker {
                 let writes_before = self.ev_writes.len();
                 let saved = self.enter_perf();
                 let checked: Result<(ECore, Ty)> = (|| match sig {
-                    Some(t) => Ok((self.check(env, body, &t)?, t)),
+                    Some(t) => Ok((self.check_initializer(env, body, &t, target)?, t)),
                     None => {
-                        let (core, ty) = self.infer(env, body)?;
+                        let (core, ty) = self.infer_into(env, body, target)?;
                         // Inference alone is not evidence admission.
                         if let Ty::Prp(prop) = self.uni.zonk(&ty) {
                             Ok((self.check_proof(env, body, &prop)?, ty))
@@ -17525,8 +17803,8 @@ impl Checker {
                 let writes_before = self.ev_writes.len();
                 let saved = self.enter_perf();
                 let checked = match sig {
-                    Some(t) => self.check(env, body, &t).map(|c| (c, t)),
-                    None => self.infer(env, body),
+                    Some(t) => self.check_initializer(env, body, &t, target).map(|c| (c, t)),
+                    None => self.infer_into(env, body, target),
                 };
                 let performed = self.exit_perf(saved);
                 let (core, ty) = checked?;
@@ -17725,9 +18003,10 @@ impl Checker {
                             sigs.get(&name.text).cloned(),
                             form,
                             group.as_ref(),
+                            Some(l),
                         )?;
-                        let eligible = is_syntactic_value(body)
-                            || self.shape_partial(body, &core, &ty, effects.as_ref());
+                        let eligible = !self.partials.contains_key(&l) && (is_syntactic_value(body)
+                            || self.shape_partial(body, &core, &ty, effects.as_ref()));
                         if let Some(row) = effects {
                             strict_effects.push((out.len(), *span, row));
                         }
@@ -17762,10 +18041,7 @@ impl Checker {
                     // discipline. Otherwise `let y = x` launders a %1/%aff
                     // parameter into an unrestricted local (also observable
                     // through syntax templates that introduce temporaries).
-                    let mult = match &core {
-                        ECore::Var(source) => self.effective_mult(*source),
-                        _ => None,
-                    };
+                    let mult = self.transferred_mult(&core);
                     self.bind_syntax_local(env, &name, l, scheme, mult, name.span)?;
                     if let Some(fact) = equation { self.bind_facts(env, &[fact], self.ev_writes.len(), *span)?; }
                     if pats.is_empty() {
@@ -17783,14 +18059,15 @@ impl Checker {
                     }
                 }
                 ast::LocalDecl::Bind { pat, body, span } => {
+                    let l = self.fresh_local();
+                    let target = matches!(pat, ast::Pat::Var(..) | ast::Pat::Wild(_)).then_some(l);
                     let (bc, bt, effects) =
-                        self.elab_local_strict(env, body, *span, None, form, group.as_ref())?;
-                    let eligible = is_syntactic_value(body)
-                        || self.shape_partial(body, &bc, &bt, effects.as_ref());
+                        self.elab_local_strict(env, body, *span, None, form, group.as_ref(), target)?;
+                    let eligible = !self.partials.contains_key(&l) && (is_syntactic_value(body)
+                        || self.shape_partial(body, &bc, &bt, effects.as_ref()));
                     if let Some(row) = effects {
                         strict_effects.push((out.len(), *span, row));
                     }
-                    let l = self.fresh_local();
                     self.note_local_ty(l, &bt);
                     if matches!(self.uni.zonk(&bt), Ty::Prp(_)) {
                         self.mark_native_proof_root(l, &bc);
@@ -17820,10 +18097,7 @@ impl Checker {
                             let scheme = self.generalize_local(env, l, &bt, def);
                             let equation = self.checked_nat_let_fact(env, &n.text, l, &bc, &bt);
                             self.note_value_alias(l, &bc);
-                            let mult = match &bc {
-                                ECore::Var(source) => self.effective_mult(*source),
-                                _ => None,
-                            };
+                            let mult = self.transferred_mult(&bc);
                             self.bind_syntax_local(env, &n, l, scheme, mult, n.span)?;
                             if let Some(fact) = equation { self.bind_facts(env, &[fact], self.ev_writes.len(), *span)?; }
                             if let Some(ffact) = self.float_let_fact(env, &n.text, l, &bc, body, *span) {
@@ -17840,12 +18114,9 @@ impl Checker {
                             if !is_ignore_discard(body) {
                                 self.check_must_use_discard(&bt, *span)?;
                             }
-                            if matches!(form, LocalForm::DoStmt { .. }) {
-                                // The discarded value keeps its
-                                // multiplicity obligation (a linear value
-                                // is never dropped silently).
-                                self.register_obligation(l, "_", None, bt, *span);
-                            }
+                            // Expression and statement lets both discard the payload.
+                            let mult = self.transferred_mult(&bc);
+                            self.register_obligation(l, "_", mult, bt, *span);
                         }
                         ast::Pat::Unit(_)
                         | ast::Pat::Tuple(_, _)
@@ -18557,8 +18828,18 @@ impl Checker {
                 let scheme = self.generalize_local(env, l, ty, def.as_ref());
                 self.bind_syntax_local(env, &n, l, scheme, None, n.span)?;
             }
-            ast::Pat::Wild(_) | ast::Pat::Unit(_) => {}
+            ast::Pat::Wild(at) => self.register_obligation(l, "_", None, ty.clone(), *at),
+            ast::Pat::Unit(_) => {}
             ast::Pat::As(n, inner, _) => {
+                if !matches!(&**inner, ast::Pat::Wild(_)) {
+                    let mult = self.type_mult(ty);
+                    if matches!(mult, Mult::One | Mult::Aff) {
+                        return Err(Error::at(
+                            n.span,
+                            format!("multiplicity {mult}: a restricted value cannot be aliased with `@` while destructuring"),
+                        ));
+                    }
+                }
                 let scheme = self.generalize_local(env, l, ty, def.as_ref());
                 self.bind_syntax_local(env, &n, l, scheme, None, n.span)?;
                 self.destructure_bind(env, inner, l, ty, def, out)?;
@@ -18794,6 +19075,26 @@ impl Checker {
         }
     }
 
+    /// A branch which returns an owner directly still transfers the
+    /// binder's declared restriction, even when its type is unrestricted.
+    #[crate::grows_stack]
+    fn transferred_mult(&self, value: &ECore) -> Option<Mult> {
+        match value {
+            ECore::Var(source) => self.effective_mult(*source),
+            ECore::At(_, inner)
+            | ECore::EffCheck(inner, _)
+            | ECore::Let(_, _, inner)
+            | ECore::WithRepr { body: inner, .. } => self.transferred_mult(inner),
+            ECore::If(_, yes, no) => {
+                let left = self.transferred_mult(&yes.body).unwrap_or(Mult::Many);
+                let right = self.transferred_mult(&no.body).unwrap_or(Mult::Many);
+                let joined = left.join_runtime(right);
+                matches!(joined, Mult::One | Mult::Aff).then_some(joined)
+            }
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------ pattern matching
 
     #[crate::grows_stack]
@@ -18878,6 +19179,13 @@ impl Checker {
         } else {
             Some(scrut_core)
         };
+        // An identity pattern is a move to a new name. Constructor
+        // patterns instead transfer ownership to the individual fields.
+        if rows.iter().all(|r| matches!(r.pats[0], ast::Pat::Var(..) | ast::Pat::Wild(_))) {
+            if let Some(mult @ (Mult::One | Mult::Aff)) = scrut_core.as_ref().and_then(|v| self.transferred_mult(v)) {
+                self.register_obligation(sloc, "case scrutinee", Some(mult), scrut_ty.clone(), span);
+            }
+        }
         let scrut_ty_check = scrut_ty.clone();
         self.pattern_reached_stack.push(HashSet::new());
         let core = self.compile_rows(
@@ -22618,6 +22926,7 @@ impl Checker {
                             0,
                             span,
                             &pre_caps,
+                            None,
                         )?;
                         if kv2.synth.is_none() && matches!(ty, Ty::Forall(_) | Ty::Qual(_, _)) {
                             (core, ty) = this.poly_elim_all(env, core, ty, span);
@@ -22749,6 +23058,7 @@ impl Checker {
                             call_arity,
                             f_span,
                             &pre_caps,
+                            None,
                         )?;
                         let (v_f, wrap_let) = match f_core {
                             ECore::Var(l) => (l, None),
@@ -24753,10 +25063,7 @@ impl Checker {
                         Some(n) => {
                             let equation = self.checked_nat_let_fact(&env2, &n.text, l, &stmt_core, &payload);
                             self.note_value_alias(l, &stmt_core);
-                            let mult = match &stmt_core {
-                                ECore::Var(source) => self.effective_mult(*source),
-                                _ => None,
-                            };
+                            let mult = self.transferred_mult(&stmt_core);
                             self.bind_syntax_local(&mut env2, n, l, Scheme::mono(payload), mult, sspan)?;
                             if let Some(fact) = equation {
                                 self.bind_facts(&mut env2, &[fact], self.ev_writes.len(), sspan)?;
@@ -24802,10 +25109,7 @@ impl Checker {
                         Some(n) => {
                             let equation = self.checked_nat_let_fact(&env2, &n.text, l, &stmt_core, &payload);
                             self.note_value_alias(l, &stmt_core);
-                            let mult = match &stmt_core {
-                                ECore::Var(source) => self.effective_mult(*source),
-                                _ => None,
-                            };
+                            let mult = self.transferred_mult(&stmt_core);
                             self.bind_syntax_local(&mut env2, n, l, Scheme::mono(payload), mult, sspan)?;
                             if let Some(fact) = equation {
                                 self.bind_facts(&mut env2, &[fact], self.ev_writes.len(), sspan)?;
@@ -26521,6 +26825,10 @@ impl Checker {
     }
 
     fn check_no_live_linear_across_abort(&mut self, env: &Env, span: ast::Span) -> Result<()> {
+        if self.pending_linear_argument == Some(self.lam_depth) {
+            return Err(Error::at(span,
+                "multiplicity %1: an earlier linear argument cannot stay live across an aborting argument. Evaluate the fallible argument first"));
+        }
         let locals: Vec<LocalId> = env.locals.iter().map(|(_, l, _)| *l).collect();
         for l in locals {
             let Some(ob) = self.obligations.get(&l) else {
@@ -26530,7 +26838,19 @@ impl Checker {
                 continue;
             }
             let ob_name = ob.name.clone();
-            if self.effective_mult(l) == Some(Mult::One) && !self.is_local_consumed_so_far(l) {
+            if self.effective_mult(l) == Some(Mult::One) {
+                if self.is_local_consumed_so_far(l) {
+                    // A split counts once at the root, but an abort can
+                    // strand a linear sibling before its eventual move.
+                    let mut moved = UseNode::default();
+                    for frame in self.uses_stack.iter().chain(std::iter::once(&self.uses)) {
+                        if let Some(node) = frame.get(&l) {
+                            moved.seq_add(node);
+                        }
+                    }
+                    self.check_record_linear_fields(&moved, &ob.ty, &ob_name, span)?;
+                    continue;
+                }
                 if self
                     .using_guards
                     .iter()

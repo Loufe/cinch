@@ -1,0 +1,220 @@
+-- Ownership across function boundaries. A restricted argument is pending
+-- until the receiving equation runs. Neither capturing it in an ordinary
+-- closure nor interrupting evaluation of a later argument is a transfer.
+import algebra/semigroup
+import cinch/core/syntax (
+  CApply, CArgument, CIf, CLocal, CPAs, CPVar, CPWild, CQualifiedUse, CUse, CorePattern, CoreTerm, core-effects, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/type (arrow-shape, closure-parts, deferral-parts, qualified-closure)
+import cinch/type/subst (borrow-type-parts)
+import cinch/type/syntax (
+  ArrowUsage, KType, UApp, UArg, UFun, UFunEff, UPi, UProofFun, URigid, UTuple,
+  UType, UUsageArrow, UsageAffine, UsageMany, UsageOne, arrow-usage-text
+)
+import cinch/typing/context (
+  ResumingContext, TypingContext, context-has-type-mults, context-type-mult, empty-row,
+  interrupts-usage, local-use-count, usage-detail, use-count-fits
+)
+import cinch/typing/mult (contains-closure, join-runtime-usage, usage-at-least-as-strict)
+import data/bool (not)
+import data/hash-map as hash-map
+import data/list as list
+import text/lex/token (Span)
+
+export track-captures, restrictions, call-error, tuple-error, bind-partial, escape-error, bind-parameter, closure-error
+
+-- The domain of a restricted arrow can carry abstract owned payloads.
+-- A type variable behind a borrow or a computation is not such a payload.
+#[diverges]
+payloads: ArrowUsage -> UType -> list/List (Nat, ArrowUsage)
+payloads usage ty = case (borrow-type-parts ty, deferral-parts ty) of
+  (None, None) -> case ty of
+    URigid id name level KType -> [(id, usage)]
+    UApp f x -> payloads usage f <> payloads usage x
+    UTuple fields -> payloads usage fields
+    UArg first rest -> payloads usage first <> payloads usage rest
+    _ -> []
+  _ -> []
+
+#[diverges]
+restrictions: UType -> list/List (Nat, ArrowUsage)
+restrictions ty =
+  let collect = \dom rest -> case ty of
+        UUsageArrow UsageOne _ -> payloads UsageOne dom <> restrictions rest
+        UUsageArrow UsageAffine _ -> payloads UsageAffine dom <> restrictions rest
+        _ -> restrictions rest
+  in case arrow-shape ty of
+    UFun dom rest -> collect dom rest
+    UFunEff dom row rest -> collect dom rest
+    UPi id name dom row rest -> collect dom rest
+    UProofFun prop row rest -> restrictions rest
+    _ -> []
+
+function-result: UType -> Bool
+function-result ty = if qualified-closure ty then False else case arrow-shape ty of
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  UPi _ _ _ _ _ -> True
+  _ -> False
+
+-- Scalar types are normally unrestricted, but a binder may promise
+-- exactly one use or at most one use of a particular scalar.
+with-binder: TypingContext -> Nat -> ArrowUsage -> TypingContext
+with-binder context id usage = case usage of
+  UsageOne -> TypingContext { ..context, capture-binders = (id, usage) : (context.capture-binders) }
+  UsageAffine -> TypingContext { ..context, capture-binders = (id, usage) : (context.capture-binders) }
+  _ -> context
+
+bind-parameter: TypingContext -> UType -> CorePattern -> TypingContext
+bind-parameter context function pat = case function of
+  UUsageArrow usage _ -> (case pat of
+    CPVar _ _ id _ -> with-binder context id usage
+    CPAs _ _ id _ (CPWild _ _) -> with-binder context id usage
+    _ -> context)
+  _ -> context
+
+binder-usage: Nat -> list/List (Nat, ArrowUsage) -> ArrowUsage
+binder-usage id bindings = case bindings of
+  [] -> UsageMany
+  (key, usage) : rest -> if id == key then usage else binder-usage id rest
+
+declared-usage: TypingContext -> CoreTerm -> ArrowUsage
+declared-usage context term = case term of
+  CLocal _ _ id _ _ -> binder-usage id (context.capture-binders)
+  CIf _ _ _ yes no -> join-runtime-usage (declared-usage context yes) (declared-usage context no)
+  _ -> UsageMany
+
+capture-usage: TypingContext -> CoreTerm -> ArrowUsage
+capture-usage context x = join-runtime-usage (declared-usage context x) (context-type-mult context (core-type x))
+
+-- A use restriction belongs to the closure value. The next arrow still
+-- describes the next argument. Moving a local transfers both the bound
+-- and how many arguments remain before the original equation runs.
+local-capture: Nat -> list/List (Nat, Option Nat, ArrowUsage) -> (Option Nat, ArrowUsage)
+local-capture id bindings = case bindings of
+  [] -> (None, UsageMany)
+  (key, left, usage) : rest -> if id == key then (left, usage) else local-capture id rest
+
+escape: Span -> ArrowUsage -> Option (Span, String)
+escape sp usage = case usage of
+  UsageMany -> None
+  _ -> Some (sp, "multiplicity " <> arrow-usage-text usage <> ": a restricted partial application cannot escape as a reusable function")
+
+escape-error: TypingContext -> Span -> Nat -> Option (Span, String)
+escape-error context sp id =
+  let (_, usage) = local-capture id (context.partials)
+  in escape sp usage
+
+-- An effectful arrow executes at that step. For pure calls the equation
+-- arity, when known, distinguishes a returned function from a partial call.
+#[diverges]
+pending: TypingContext -> CoreTerm -> (Option Nat, ArrowUsage)
+pending context term = case term of
+  _ | qualified-closure (core-type term) -> (case closure-parts (core-type term) of
+    Some (usage, _) -> (Some 1, usage)
+    None -> (None, UsageMany))
+  CLocal _ _ id _ _ -> local-capture id (context.partials)
+  CIf _ _ _ yes no ->
+    let (a, u) = pending context yes
+        (b, v) = pending context no
+        left = case (u, v) of
+          (UsageMany, _) -> b
+          (_, UsageMany) -> a
+          _ -> if a == b then a else None
+    in (left, join-runtime-usage u v)
+  CUse _ _ (GlobalSymbol name) _ _ -> (hash-map/lookup name (context.arities), UsageMany)
+  CQualifiedUse _ _ (GlobalSymbol name) _ _ _ -> (hash-map/lookup name (context.arities), UsageMany)
+  -- The call consumes f's environment, but can still leave x pending
+  -- in the next (ordinary) arrow if f was itself a partial application.
+  CApply _ _ f x | qualified-closure (core-type f) -> (None, capture-usage context x)
+  CApply _ _ f x ->
+    let (left, held) = pending context f
+        next = join-runtime-usage held (capture-usage context x)
+    in case left of
+      Some 1 -> (None, UsageMany)
+      Some n | n > 1 -> (Some (n - 1), next)
+      _ -> (None, next)
+  _ -> (None, UsageMany)
+
+-- A value can move to a stricter call bound. One application may
+-- discharge a capture only when it reaches the original equation.
+closure-error: TypingContext -> Span -> UType -> CoreTerm -> Option (Span, String)
+closure-error context sp ty value = case closure-parts ty of
+  Some (bound, _) ->
+    let (left, held) = pending context value
+        residual = case arrow-shape (core-type value) of
+          UFun _ result -> function-result result
+          UPi _ _ _ _ result -> function-result result
+          _ -> False
+    in if not (usage-at-least-as-strict bound held) then
+      Some (sp, "multiplicity " <> arrow-usage-text held <> ": a closure that captures this value cannot be used as " <> arrow-usage-text bound)
+    else (case (held, left) of
+      (UsageMany, _) -> None
+      (_, Some 1) -> None
+      _ | residual -> Some (sp, "a restricted partial application needs a qualified closure at every remaining step")
+      _ -> None)
+  None -> None
+
+-- Strict local bindings have a complete continuation, including
+-- exceptional exits, so they can infer a bound without an annotation.
+bind-partial: TypingContext -> Span -> Nat -> CoreTerm -> CoreTerm -> (TypingContext, Option (Span, String))
+bind-partial context sp id rhs body =
+  let alias = with-binder context id (declared-usage context rhs) in
+  if function-result (core-type rhs) && (track-captures context || captures-closure rhs) then
+    let (left, usage) = pending context rhs in
+    case usage of
+      UsageMany -> (alias, None)
+      _ ->
+        let bound = TypingContext { ..alias, partials = (id, left, usage) : (context.partials) }
+            count = local-use-count bound id body
+            limit = case usage of UsageOne -> "exactly once"; _ -> "at most once"
+            problem = if use-count-fits usage count then None else
+              Some (sp, "multiplicity " <> arrow-usage-text usage <> ": partial application must be used " <> limit <> " on every path" <> usage-detail count)
+        in (bound, problem)
+  else (alias, None)
+
+interrupted: Span -> Option (Span, String)
+interrupted sp = Some (sp, "multiplicity %1: an earlier linear argument cannot stay live across an aborting argument. Evaluate the fallible argument first")
+
+-- A tuple uses the same left-to-right evaluation as a constructor call.
+tuple-error: TypingContext -> Bool -> CoreTerm -> Option (Span, String)
+tuple-error context held terms = case terms of
+  CArgument sp value rest ->
+    if held && interrupts-usage (ResumingContext context empty-row) (core-effects value) then interrupted sp
+    else
+      let linear = case context-type-mult context (core-type value) of UsageOne -> True; _ -> False
+      in tuple-error context (held || linear) rest
+  _ -> None
+
+captures-closure: CoreTerm -> Bool
+captures-closure term = case term of
+  CApply _ _ f x -> contains-closure (core-type x) || captures-closure f
+  CIf _ _ _ a b -> captures-closure a || captures-closure b
+  _ -> False
+
+track-captures: TypingContext -> Bool
+track-captures context = case (context.capture-binders, context.partials) of
+  ([], []) -> context-has-type-mults context
+  _ -> True
+
+call-error: TypingContext -> Span -> Bool -> UType -> CoreTerm -> CoreTerm -> Option (Span, String)
+call-error context sp escaping result f x =
+  let capture = escaping && function-result result
+      interrupts = (case f of
+        CApply _ _ _ _ -> interrupts-usage (ResumingContext context empty-row) (core-effects x)
+        CIf _ _ _ _ _ -> interrupts-usage (ResumingContext context empty-row) (core-effects x)
+        _ | qualified-closure (core-type f) -> interrupts-usage (ResumingContext context empty-row) (core-effects x)
+        CLocal _ _ _ _ _ -> (case context.partials of
+          [] -> False
+          _ -> interrupts-usage (ResumingContext context empty-row) (core-effects x))
+        _ -> False)
+  in if capture || interrupts then
+    let (left, before) = pending context f in
+    case (before, left) of
+      (UsageOne, _) | interrupts -> interrupted sp
+      _ | capture && qualified-closure (core-type f) -> escape sp (capture-usage context x)
+      (_, Some 1) -> None
+      _ | capture -> escape sp (join-runtime-usage before (capture-usage context x))
+      _ -> None
+  else None

@@ -126,10 +126,16 @@ fn erased_use_is_rejected_and_non_use_is_accepted() {
 #[test]
 fn erased_argument_has_no_worker_word() {
     let src = common::cinch_corpus::source("ownership", "erased_argument_has_no_worker_word");
-    let program = cinch::driver::check_sources(src, "<test>").expect("check erased worker");
-    let ir = cinch::codegen::emit(&program).expect("emit erased worker");
-    assert!(ir.lines().any(|line| line.starts_with(r#"define i64 @"Main.discard-word"()"#)));
-    assert!(ir.lines().any(|line| line.contains("@__apply(i64 %p0, i64 0,")));
+    let ir = common::source_frontend::emit_ir(src).expect("emit erased worker");
+    // The self-hosted frontend escapes the hyphen and names SSA values
+    // differently. Both must emit a nullary worker and a zero-argument call.
+    assert!(ir.lines().any(|line| {
+        line.starts_with("define ") && (line.contains(r#".discard-word"()"#)
+            || line.contains(r#".discard$2dword"()"#))
+    }), "discard-word must have no runtime parameters");
+    assert!(ir.lines().any(|line| {
+        line.contains("call i64 @__apply(i64 %") && line.contains(", i64 0, ptr ")
+    }), "erased application must pass zero arguments");
     assert!(!ir.contains("928374615"));
     expect_ok("zero-word-worker", src, 7);
 }
@@ -218,7 +224,7 @@ fn copy_dictionaries_follow_the_carrier_through_polymorphic_calls() {
     let duplicate = common::cinch_corpus::source("ownership", "copy_dictionaries_follow_the_carrier_through_polymorphic_calls");
     expect_ok(
         "tuple-copy-dictionary",
-        &format!("{duplicate}  main :: Int\n  main = case duplicate ((42 :: Int), True) of ((x,b),(y,c)) -> if b && c && x == y then 0 else 1\n"),
+        common::cinch_corpus::source("ownership", "copy_dictionaries_follow_the_carrier_through_polymorphic_calls_5"),
         0,
     );
     for (name, declaration) in [
@@ -453,21 +459,90 @@ fn linear_thunk_forced_once_per_branch_is_accepted() {
 
 #[test]
 fn annotated_linear_lambda_owns_its_parameter_inside_its_body() {
-    for expression in [
-        r"((\token -> case token of { Token value -> value }) :: Token %1 -> Int) (Token 42)",
-        r"((\(Token value) -> value) :: Token %1 -> Int) (Token 42)",
+    for case in [
+        "annotated_linear_lambda_owns_its_parameter_inside_its_body",
+        "annotated_linear_lambda_owns_its_parameter_inside_its_body_2",
     ] {
-        expect_ok("linear-lambda-parameter", &common::cinch_corpus::fill(&common::cinch_corpus::source("ownership", "annotated_linear_lambda_owns_its_parameter_inside_its_body"), &[("_n_expression", &(expression).to_string())]), 42);
+        expect_ok(case, common::cinch_corpus::source("ownership", case), 42);
     }
 }
 
 #[test]
 fn linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped() {
-    for expression in [
-        r"((\token -> (\u -> case token of { Token value -> value }) ()) :: Token %1 -> Int) (Token 42)",
-        r"((\token -> let first = (case token of { Token value -> value }) in case token of { Token value -> first + value }) :: Token %1 -> Int) (Token 42)",
-        r"((\token -> 0) :: Token %1 -> Int) (Token 42)",
+    for case in [
+        "linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped",
+        "linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped_2",
+        "linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped_3",
     ] {
-        expect_err("linear-lambda-parameter-misuse", &common::cinch_corpus::fill(&common::cinch_corpus::source("ownership", "linear_lambda_parameter_still_cannot_be_captured_duplicated_or_dropped"), &[("_n_expression", &(expression).to_string())]), &["multiplicity %1"]);
+        expect_err(case, common::cinch_corpus::source("ownership", case), &["multiplicity %1"]);
+    }
+}
+
+#[test]
+fn closure_usage_is_independent_of_argument_usage() {
+    for case in ["closure_once", "closure_domain", "closure_affine", "closure_lambda", "closure_tuple"] {
+        expect_ok(case, common::cinch_corpus::source("ownership", case), 0);
+    }
+}
+
+#[test]
+fn linear_closure_transfers_the_effectful_capture_once() {
+    let source = common::cinch_corpus::source("ownership", "closure_effect");
+    let (code, stdout) = run_source_io(source, b"").expect("run linear callback");
+    assert_eq!((code, stdout.as_str()), (0, "released\n"));
+}
+
+#[test]
+fn effectful_calls_can_return_restricted_closures() {
+    let case = "closure_effect_result";
+    expect_ok(case, common::cinch_corpus::source("ownership", case), 0);
+    for case in ["closure_effect_result_twice", "closure_effect_result_weaken"] {
+        expect_err(case, common::cinch_corpus::source("ownership", case), &["multiplicity %1"]);
+    }
+}
+
+#[test]
+fn restricted_closures_reject_duplication_dropping_and_weakening() {
+    for (case, message) in [
+        ("closure_dropped", "multiplicity %1"),
+        ("closure_twice", "multiplicity %1"),
+        ("closure_affine_twice", "multiplicity %aff"),
+        ("closure_builtin_twice", "multiplicity %1"),
+        ("closure_weaken", "multiplicity %1"),
+        ("closure_lambda_weaken", "multiplicity %1"),
+        ("closure_invalid", "closure multiplicity"),
+    ] {
+        expect_err(case, common::cinch_corpus::source("ownership", case), &[message]);
+    }
+}
+
+#[test]
+fn closure_bounds_survive_separate_compilation() {
+    let check = |client| {
+        common::source_frontend::check_package_client(
+            common::cinch_corpus::source("ownership", "closure_package"),
+            "Actions",
+            common::cinch_corpus::source("ownership", client),
+        )
+    };
+    check("closure_client").expect("transfer an imported closure to a linear callback");
+    for (client, bound) in [
+        ("closure_client_twice", "multiplicity %1"),
+        ("closure_client_affine_twice", "multiplicity %aff"),
+    ] {
+        match check(client) {
+            Ok(_) => panic!("{client}: called a restricted imported closure twice"),
+            Err(error) => assert!(error.contains(bound), "{client}: {error}"),
+        }
+    }
+}
+
+#[test]
+fn curried_calls_transfer_each_new_capture() {
+    for case in ["closure_curried", "closure_curried_domain", "closure_new_capture_once"] {
+        expect_ok(case, common::cinch_corpus::source("ownership", case), 0);
+    }
+    for case in ["closure_curried_weaken", "closure_new_capture"] {
+        expect_err(case, common::cinch_corpus::source("ownership", case), &["multiplicity %1"]);
     }
 }
