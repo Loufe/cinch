@@ -1,0 +1,48 @@
+-- | Live TLS 1.3 / TLS 1.2 client endpoint sending the keep-alive obs-fold smuggling wire payload.
+import crypto/tls (
+  config-client-default, config-with-now, config-with-roots, config-with-server-name)
+import crypto/x509 (cert-pool-new, cert-pool-append-pem)
+import data/bool
+import data/bytes as bytes
+import data/option
+import data/result hiding (from, map)
+import data/string as string
+import effect/tls (dial, read, write, close)
+import text/http (resp-status, resp-body, parse-response)
+
+-- | Keep-alive POST /public request whose 76-byte body starts with SP and hides GET /private.
+smuggle-wire: Bytes
+smuggle-wire = string/to-bytes (string/concat-all [
+  "POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 76\r\n\r\n",
+  " x: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+  "GET /private HTTP/1.1\r\nHost: a\r\n\r\n"
+])
+
+-- | Entry point: send `smuggle-wire` over TLS, verify the single `/public` response, and close with `close_notify`.
+main: [IO] Int
+main =
+  let
+    pool = case cert-pool-append-pem cert-pool-new (string/to-bytes {{ec_root}}) of (p, _) -> p
+    cli-tls = config-with-now 1700003600
+      (config-with-roots pool
+        (config-with-server-name "ecdsa.test" config-client-default))
+  in
+  case dial "127.0.0.1" {{cli_port}} cli-tls of
+    Err _ -> 20
+    Ok conn0 ->
+      case write conn0 smuggle-wire of
+        Err _ -> do
+          _ <- ignore (close conn0)
+          21
+        Ok (_, conn1) ->
+          case read conn1 4096 of
+            Err _ -> do
+              _ <- ignore (close conn1)
+              22
+            Ok (resp-wire, conn2) -> do
+              _ <- ignore (close conn2)
+              case parse-response resp-wire of
+                Ok (resp, _) ->
+                  let txt = case string/from-bytes (resp-body resp) of Some s -> s; None -> "" in
+                  if resp-status resp == 200 && txt == "/public" then 0 else 23
+                Err _ -> 24

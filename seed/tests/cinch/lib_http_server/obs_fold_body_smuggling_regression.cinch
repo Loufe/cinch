@@ -1,0 +1,166 @@
+-- | Security regression suite for obs-fold / blank-line continuation smuggling across
+-- `Text.TextProto`, `Effect.TextProto`, `Text.Http`, and `Effect.Http.Server`.
+
+import data/bool as bool
+import data/bytes as bytes
+import data/list as list
+import data/nat
+import data/option
+import data/result hiding (from, map)
+import data/string as string
+import effect/http/server (
+  server-config-default, handler-pure, serve-bytes)
+import effect/stream (reader-from-bytes)
+import effect/text-proto (
+  tp-reader, tp-read-line, tp-read-continued-line, tp-read-mime-header)
+import text/http (
+  status-ok, ProtoBadHeader, ProtoTooLarge, ProtoUnsupportedTransferEncoding,
+  req-path, req-header, req-body, response-text, resp-status, resp-header, resp-body,
+  parse-request, parse-request-limit, parse-response, chunk-encode, chunk-decode)
+import text/text-proto (
+  MalformedHeader, header-keys, header-get, read-continued-line, read-mime-header)
+
+-- | Decode UTF-8 bytes or return empty text.
+as-text: Bytes -> String
+as-text b = case string/from-bytes b of
+  Some s -> s
+  None -> ""
+
+-- | Check the exact reported POST /public + hidden GET /private exploit for a given leading blank (`" "` or `"\t"`).
+check-reporter-smuggle: String -> [IO] Bool
+check-reporter-smuggle lead = do
+  let
+    head = "POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 76\r\n\r\n"
+    body = string/concat-all [
+      lead, "x: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      "GET /private HTTP/1.1\r\nHost: a\r\n\r\n"
+    ]
+    body-bytes = string/to-bytes body
+    input = string/to-bytes (string/concat head body)
+    app = handler-pure (\req ->
+      let
+        ok-path = req-path req == "/public"
+        ok-body = bytes/content-eq (req-body req) body-bytes
+        no-te = case req-header req "Transfer-Encoding" of None -> True; Some _ -> False
+        no-x = case req-header req "X" of None -> True; Some _ -> False
+        no-sp-x = case req-header req " x" of None -> True; Some _ -> False
+      in
+      if ok-path && ok-body && no-te && no-x && no-sp-x then
+        response-text status-ok (req-path req)
+      else response-text 500 "leaked")
+  case serve-bytes server-config-default input app of
+    Ok (wire-out, 1) ->
+      case parse-response wire-out of
+        Ok (resp, _) -> resp-status resp == 200 && as-text (resp-body resp) == "/public"
+        Err _ -> False
+    _ -> False
+
+-- | Check `Text.Http.parse-response` does not fold a space- or tab-prefixed response body into headers.
+check-response-blank-body: String -> Bool
+check-response-blank-body lead =
+  let
+    body = string/concat lead "x: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    body-bytes = string/to-bytes body
+    raw = string/to-bytes (string/concat "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n" body)
+  in
+  case parse-response raw of
+    Ok (resp, used) ->
+      used == bytes/len raw
+      && resp-status resp == 200
+      && bytes/content-eq (resp-body resp) body-bytes
+      && (case resp-header resp "Transfer-Encoding" of None -> True; Some _ -> False)
+    Err _ -> False
+
+-- | Check chunked trailer parsing halts at the trailer terminator blank line even when followed by leading blanks.
+check-chunk-trailer-boundary: Bool
+check-chunk-trailer-boundary =
+  let
+    prefix = "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Trail: 1\r\n\r\n"
+    suffix = " smuggled: nope\r\n\r\n"
+    wire = string/to-bytes (string/concat prefix suffix)
+  in
+  case parse-request wire of
+    Ok (req, used) ->
+      used == bytes/len (string/to-bytes prefix)
+      && as-text (req-body req) == "ok"
+    Err _ -> False
+
+-- | Check `Text.TextProto` and `Effect.TextProto` continuation and colon-folding boundaries directly.
+check-textproto-boundaries: [IO] Bool
+check-textproto-boundaries = do
+  let
+    c1 = (case read-continued-line (string/to-bytes "\r\n x: 1\r\n") 0 of
+      Ok (line, 2) -> bytes/len line == 0
+      _ -> False)
+    c2 = (case read-continued-line (string/to-bytes "\n\tx: 1\n") 0 of
+      Ok (line, 1) -> bytes/len line == 0
+      _ -> False)
+    c3 = (case read-continued-line (string/to-bytes "Subject: hello\r\n   \r\n  world\r\n\r\n body") 0 of
+      Ok (line, next1) ->
+        as-text line == "Subject: hello world"
+        && (case read-continued-line (string/to-bytes "Subject: hello\r\n   \r\n  world\r\n\r\n body") next1 of
+          Ok (blank, next2) -> bytes/len blank == 0 && next2 == 32
+          _ -> False)
+      _ -> False)
+    c4 = (case read-mime-header (string/to-bytes "\r\n x: 1\r\n\r\n") 0 of
+      Ok (hdr, 2) -> list/length-nat (header-keys hdr) == 0
+      _ -> False)
+    c5 = (case read-mime-header (string/to-bytes "NoColon\r\n : smuggled\r\n\r\n") 0 of
+      Err (MalformedHeader 0) -> True
+      _ -> False)
+    rdr0 = tp-reader (reader-from-bytes (string/to-bytes "Host: a\r\n\r\n x: 1\r\n"))
+  case tp-read-mime-header rdr0 of
+    (Ok hdr, rdr1) ->
+      let ok-host = (case header-get hdr (string/to-bytes "Host") of
+            Some v -> as-text v == "a"
+            None -> False) in
+      case tp-read-continued-line rdr1 of
+        (Ok body-line, _) ->
+          c1 && c2 && c3 && c4 && c5 && ok-host && as-text body-line == "x: 1"
+        _ -> False
+    _ -> False
+
+-- | Check `Text.Http` rejects space-before-colon, TE+CL, duplicate chunked, and non-final chunked.
+check-http-header-hardening: Bool
+check-http-header-hardening =
+  let
+    bad-sp-req = (case parse-request (string/to-bytes "POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\nhello") of
+      Err (ProtoBadHeader _) -> True
+      _ -> False)
+    bad-sp-resp = (case parse-response (string/to-bytes "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello") of
+      Err (ProtoBadHeader _) -> True
+      _ -> False)
+    bad-sp-trail = (case parse-request (string/to-bytes "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBad Key: 1\r\n\r\n") of
+      Err (ProtoBadHeader _) -> True
+      _ -> False)
+    bad-te-cl = (case parse-request (string/to-bytes "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") of
+      Err (ProtoBadHeader _) -> True
+      _ -> False)
+    bad-dup-te = (case parse-request (string/to-bytes "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n") of
+      Err (ProtoUnsupportedTransferEncoding _) -> True
+      _ -> False)
+    bad-gzip-te = (case parse-request (string/to-bytes "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n") of
+      Err (ProtoUnsupportedTransferEncoding _) -> True
+      _ -> False)
+    chunk-payload = string/to-bytes "alpha-beta-gamma-delta"
+    chunk-wire = chunk-encode chunk-payload 5
+    chunk-rt = (case chunk-decode chunk-wire 0 of
+      Ok (decoded, _, used) -> used == bytes/len chunk-wire && bytes/content-eq decoded chunk-payload
+      Err _ -> False)
+    chunk-req = string/to-bytes (string/concat "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" (as-text chunk-wire))
+    chunk-cap = (case parse-request-limit 4096 10 chunk-req of
+      Err (ProtoTooLarge 10) -> True
+      _ -> False)
+  in bad-sp-req && bad-sp-resp && bad-sp-trail && bad-te-cl && bad-dup-te && bad-gzip-te && chunk-rt && chunk-cap
+
+-- | Entry point: returns 0 when every smuggling regression check passes.
+main: [IO] Int
+main = do
+  ok-sp <- check-reporter-smuggle " "
+  ok-tab <- check-reporter-smuggle "\t"
+  ok-tp <- check-textproto-boundaries
+  let
+    ok-resp = check-response-blank-body " " && check-response-blank-body "\t"
+    ok-trail = check-chunk-trailer-boundary
+    ok-hdr = check-http-header-hardening
+  if ok-sp && ok-tab && ok-resp && ok-trail && ok-tp && ok-hdr then 0 else 1

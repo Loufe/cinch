@@ -1,0 +1,116 @@
+-- expect: run 0
+-- | End-to-end Stage 3 + Seed runtime regression suite for blank-line obs-fold continuation
+-- smuggling, continuation-colon smuggling, and zero-reverse-consing framing across
+-- `Text.TextProto` and `Effect.TextProto`.
+
+import data/bool
+import data/bytes as bytes
+import data/list as list
+import data/nat
+import data/option
+import data/result hiding (from, map)
+import data/string as string
+import effect/stream (reader-from-bytes)
+import effect/text-proto (
+  tp-reader, tp-read-line, tp-read-continued-line, tp-read-mime-header, tp-read-response,
+  tp-read-dot-bytes)
+import text/text-proto (
+  MalformedHeader, mime-header, header-add, header-keys, header-get, render-header,
+  read-line, read-continued-line, read-mime-header, read-response, read-dot-bytes, dot-encode)
+
+-- | Decode UTF-8 bytes or return empty text.
+as-text: Bytes -> String
+as-text b = case string/from-bytes b of
+  Some s -> s
+  None -> ""
+
+-- | Verify `read-mime-header` halts at `\r\n\r\n` even when the following body starts with SP or HTAB
+-- and contains `Transfer-Encoding: chunked` and a hidden `GET /private` request.
+check-raw-wire-boundary: String -> Bool
+check-raw-wire-boundary lead =
+  let
+    head = "Host: a\r\nContent-Length: 76\r\n\r\n"
+    body = string/concat-all [
+      lead, "x: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      "GET /private HTTP/1.1\r\nHost: a\r\n\r\n"
+    ]
+    wire = string/to-bytes (string/concat head body)
+    head-len = bytes/len (string/to-bytes head)
+  in
+  case read-mime-header wire 0 of
+    Ok (hdr, next) ->
+      next == head-len
+      && list/length-nat (header-keys hdr) == 2
+      && (case header-get hdr (string/to-bytes "Transfer-Encoding") of None -> True; Some _ -> False)
+      && (case header-get hdr (string/to-bytes "X") of None -> True; Some _ -> False)
+    Err _ -> False
+
+-- | Verify `read-continued-line`, `read-mime-header`, `read-response`, `dot-encode`, `read-dot-bytes`,
+-- `render-header`, and streaming `Effect.TextProto` adapters.
+check-framing-and-streaming: [IO] Bool
+check-framing-and-streaming = do
+  let
+    c1 = (case read-continued-line (string/to-bytes "\r\n x: 1\r\n") 0 of
+      Ok (line, 2) -> bytes/len line == 0
+      _ -> False)
+    c2 = (case read-continued-line (string/to-bytes "\n\tx: 1\n") 0 of
+      Ok (line, 1) -> bytes/len line == 0
+      _ -> False)
+    multi = string/to-bytes "Subject: hello\r\n   \r\n  world\r\n\r\n body"
+    c3 = (case read-continued-line multi 0 of
+      Ok (line, next1) ->
+        as-text line == "Subject: hello world"
+        && (case read-continued-line multi next1 of
+          Ok (blank, next2) -> bytes/len blank == 0 && next2 == 32
+          _ -> False)
+      _ -> False)
+    c4 = (case read-mime-header (string/to-bytes "\r\n x: 1\r\n\r\n") 0 of
+      Ok (hdr, 2) -> list/length-nat (header-keys hdr) == 0
+      _ -> False)
+    c5 = (case read-mime-header (string/to-bytes "NoColon\r\n : smuggled\r\n\r\n") 0 of
+      Err (MalformedHeader 0) -> True
+      _ -> False)
+    c6 = (case read-response (string/to-bytes "250-first\r\n250 second\r\n") 0 250 of
+      Ok (250, msg, _) -> as-text msg == "first\nsecond"
+      _ -> False)
+    dot-raw = string/to-bytes ".leading\nmid\r\n."
+    dot-wire = dot-encode dot-raw
+    c7 = (case read-dot-bytes dot-wire 0 of
+      Ok (decoded, used) -> used == bytes/len dot-wire && as-text decoded == ".leading\nmid\n.\n"
+      _ -> False)
+    rendered = render-header (header-add (header-add mime-header (string/to-bytes "x-a") (string/to-bytes "1")) (string/to-bytes "x-a") (string/to-bytes "2"))
+    c8 = as-text rendered == "X-A: 1\r\nX-A: 2\r\n\r\n"
+    stream-buf = string/to-bytes "Host: a\r\n\r\n x: 1\r\n\r\n\ty: 2\r\n250-hi\r\n250 ok\r\n..dot\r\n.\r\n"
+    rdr0 = tp-reader (reader-from-bytes stream-buf)
+  case tp-read-mime-header rdr0 of
+    (Ok hdr, rdr1) ->
+      let ok-host = (case header-get hdr (string/to-bytes "Host") of Some v -> as-text v == "a"; None -> False) in
+      case tp-read-continued-line rdr1 of
+        (Ok body1, rdr2) ->
+          case tp-read-continued-line rdr2 of
+            (Ok blank, rdr3) ->
+              case tp-read-line rdr3 of
+                (Ok body2, rdr4) ->
+                  case tp-read-response rdr4 250 of
+                    (Ok (250, rmsg), rdr5) ->
+                      case tp-read-dot-bytes rdr5 of
+                        (Ok dbytes, _) ->
+                          c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && ok-host
+                          && as-text body1 == "x: 1"
+                          && bytes/len blank == 0
+                          && as-text body2 == "\ty: 2"
+                          && as-text rmsg == "hi\nok"
+                          && as-text dbytes == ".dot\n"
+                        _ -> False
+                    _ -> False
+                _ -> False
+            _ -> False
+        _ -> False
+    _ -> False
+
+-- | Entry point returning 0 when all Stage 3 + Seed checks pass.
+main: [IO] Int
+main = do
+  ok-stream <- check-framing-and-streaming
+  let ok-wire = check-raw-wire-boundary " " && check-raw-wire-boundary "\t"
+  if ok-stream && ok-wire then 0 else 1

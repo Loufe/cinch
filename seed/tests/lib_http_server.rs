@@ -38,6 +38,7 @@ fn http_modules<'a>(main: &'a str) -> Vec<(&'a str, &'a str)> {
         ("text/zlib.cinch", include_str!("../../packages/stdlib/text/zlib.cinch")),
         ("text/gzip.cinch", include_str!("../../packages/stdlib/text/gzip.cinch")),
         ("text/text-proto.cinch", include_str!("../../packages/stdlib/text/text-proto.cinch")),
+        ("effect/text-proto.cinch", include_str!("../../packages/stdlib/effect/text-proto.cinch")),
         ("text/url.cinch", include_str!("../../packages/stdlib/text/url.cinch")),
         ("text/url/codec.cinch", include_str!("../../packages/stdlib/text/url/codec.cinch")),
         ("text/url/error.cinch", include_str!("../../packages/stdlib/text/url/error.cinch")),
@@ -626,6 +627,113 @@ fn http_test_recorders_cookies_and_pipelining() {
     let code = common::run(&dir, "Main.cinch");
     common::cleanup(&dir);
     assert_eq!(code, 200, "recorders/cookies/pipelining test failed with code {code}");
+}
+
+/// Regression test for blank-line obs-fold body smuggling (`POST /public` hiding `GET /private`
+/// after a space- or tab-prefixed body), response body blank-prefix isolation, chunked trailer
+/// terminator isolation, continuation-colon smuggling refusal, and RFC 9112 header hardening.
+#[test]
+fn obs_fold_body_smuggling_and_header_hardening() {
+    let main = common::cinch_corpus::source("lib_http_server", "obs_fold_body_smuggling_regression");
+    let dir = common::project("http_obs_fold_regression", &[("Main.cinch", main)]);
+    let code = common::run(&dir, "Main.cinch");
+    common::cleanup(&dir);
+    assert_eq!(code, 0, "obs-fold body smuggling regression suite failed with code {code}");
+}
+
+/// Live TLS 1.3 and TLS 1.2 keep-alive server (`Effect.Http.Server.serve-tls`) regression test
+/// verifying that a space-prefixed body hiding a pipelined `GET /private` request is treated
+/// strictly as body bytes and never executed as a second request on the TLS session.
+#[test]
+fn tls_obs_fold_body_smuggling_regression() {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("fixtures/tls-vectors.json")).expect("tls-vectors.json");
+    let ec = &fixtures["certs"][1];
+    let ec_root = lit(ec["root_pem"].as_str().unwrap());
+    let ec_chain = lit(ec["chain_pem"].as_str().unwrap());
+    let ec_key = lit(ec["key_pem"].as_str().unwrap());
+
+    for version in ["Tls13", "Tls12"] {
+        let srv_listener = TcpListener::bind("127.0.0.1:0").expect("bind tls bridge srv");
+        let srv_port = srv_listener.local_addr().unwrap().port();
+        let cli_listener = TcpListener::bind("127.0.0.1:0").expect("bind tls bridge cli");
+        let cli_port = cli_listener.local_addr().unwrap().port();
+
+        let srv_main = common::cinch_corpus::fill(
+            common::cinch_corpus::source("lib_http_server", "tls_obs_fold_server"),
+            &[
+                ("ec_chain", &ec_chain),
+                ("ec_key", &ec_key),
+                ("version", version),
+                ("srv_port", &srv_port.to_string()),
+            ],
+        );
+        let cli_main = common::cinch_corpus::fill(
+            common::cinch_corpus::source("lib_http_server", "tls_obs_fold_client"),
+            &[
+                ("ec_root", &ec_root),
+                ("cli_port", &cli_port.to_string()),
+            ],
+        );
+
+        let srv_dir =
+            common::project(&format!("tls_obs_srv_{version}"), &[("Main.cinch", &srv_main)]);
+        let cli_dir =
+            common::project(&format!("tls_obs_cli_{version}"), &[("Main.cinch", &cli_main)]);
+        let srv_bin = srv_dir.join("srv_bin");
+        let cli_bin = cli_dir.join("cli_bin");
+
+        common::drive(
+            cinch::driver::Mode::Build,
+            &srv_dir,
+            "Main.cinch",
+            Some(srv_bin.clone()),
+        )
+        .unwrap_or_else(|e| panic!("build tls_obs_fold_server ({version}) failed: {e}"));
+        common::drive(
+            cinch::driver::Mode::Build,
+            &cli_dir,
+            "Main.cinch",
+            Some(cli_bin.clone()),
+        )
+        .unwrap_or_else(|e| panic!("build tls_obs_fold_client ({version}) failed: {e}"));
+
+        let bridge = std::thread::spawn(move || {
+            if let (Ok((mut s_sock, _)), Ok((mut c_sock, _))) =
+                (srv_listener.accept(), cli_listener.accept())
+            {
+                let mut s_read = s_sock.try_clone().unwrap();
+                let mut c_write = c_sock.try_clone().unwrap();
+                let t1 = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut c_sock, &mut s_sock);
+                    let _ = s_sock.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut s_read, &mut c_write);
+                let _ = c_write.shutdown(std::net::Shutdown::Write);
+                let _ = t1.join();
+            }
+        });
+
+        let srv_thread = std::thread::spawn(move || {
+            std::process::Command::new(&srv_bin)
+                .status()
+                .expect("run tls_obs_fold_server")
+                .code()
+                .unwrap_or(-1)
+        });
+        let cli_code = std::process::Command::new(&cli_bin)
+            .status()
+            .expect("run tls_obs_fold_client")
+            .code()
+            .unwrap_or(-1);
+        let srv_code = srv_thread.join().expect("join tls_obs_fold_server");
+        let _ = bridge.join();
+
+        common::cleanup(&srv_dir);
+        common::cleanup(&cli_dir);
+        assert_eq!(cli_code, 0, "TLS ({version}) client smuggling check failed with {cli_code}");
+        assert_eq!(srv_code, 0, "TLS ({version}) server smuggling check failed with {srv_code}");
+    }
 }
 
 /// Cinch helpers compiled into Main for Go reference vector verification.
