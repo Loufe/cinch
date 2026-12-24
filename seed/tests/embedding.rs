@@ -79,3 +79,23 @@ fn recursive_products() {
         }
     }
 }
+
+#[test]
+fn let_aliased_and_nontail_growing_products_do_not_specialize_unboundedly() {
+    let src = source("embedding", "let_and_nontail");
+    let (exit, output, ir) = run_project_ir_at_scope(&[("Main.cinch", src)], true).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    let definitions: Vec<_> = ir.split("define ").skip(1).collect();
+    let has_pe = |needle: &str| {
+        definitions
+            .iter()
+            .filter(|d| d.lines().next().unwrap().contains(needle))
+            .any(|d| d.lines().next().unwrap().contains("$pe"))
+    };
+    assert!(!has_pe("grow$2dlet"), "let-aliased growing argument must not specialize");
+    assert!(!has_pe("grow$2dnontail"), "non-tail growing argument must not specialize");
+    assert!(has_pe("reset$2dlet"), "let-aliased non-growing constant shape should still specialize");
+}

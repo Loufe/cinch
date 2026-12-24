@@ -100,6 +100,7 @@ fn call(line: &str) -> Result<Option<(String, Option<Kind>)>, String> {
     {
         Some(Kind::Allocation)
     } else if name == "__apply"
+        || name.starts_with("__apply.")
         || name.starts_with("cinch.apply")
         || name.starts_with("cinch.typed.#apply.")
     {

@@ -49,7 +49,7 @@ fn check_consumer(body: &str, invoke: &str, short: &str, long: &str, case: &str)
             .unwrap()
             .0
             .trim_matches('"');
-        if callee == "__apply" {
+        if callee == "__apply" || callee.starts_with("__apply.") {
             indirect += 1;
         }
         if callee.starts_with('\\') {
@@ -153,8 +153,24 @@ fn relays(depth: usize, last: &str, reverse: bool) -> String {
     relays.concat()
 }
 
-// The export pass has an independent budget (24 rounds on seed, 8 on
-// Stage 3). A provider may omit its summary, but cannot promise just shift.
+fn zero_cap_relays(depth: usize) -> String {
+    let mut relays = Vec::new();
+    for index in 0..depth {
+        let next = if index + 1 == depth {
+            "dbl0".to_owned()
+        } else {
+            format!("zrelay{} n", index + 1)
+        };
+        relays.push(fill(
+            source("lambda_targets", "zero_cap_relay"),
+            &[("index", &index.to_string()), ("next", &next)],
+        ));
+    }
+    relays.concat()
+}
+
+// Both seed and Stage 3 run 24 export summary rounds (CT-001) and track
+// capture-source slot projections across `case` and `let` aliases (CT-091).
 #[test]
 fn late_exported_target() {
     let entry = format!(
@@ -182,11 +198,82 @@ fn late_exported_target() {
         .find(|row| row["symbol"] == "Main.choose")
         .unwrap();
     if unit["lss"]["ret_closed"] == true {
+        let targets = unit["lss"]["ret_targets"].as_array().unwrap();
+        assert_eq!(targets.len(), 2, "{unit}");
+        assert_eq!(targets[0][0], "Main.scale", "{unit}");
+        assert_eq!(targets[1][0], "Main.shift", "{unit}");
+    }
+    common::cleanup(&dir);
+
+    if common::external_frontend::configured().unwrap().is_some() {
+        // 15 relays (> old 8-round Stage 3 cap, <= 24-round cap) must converge
+        // and publish a closed export summary on Stage 3 (CT-001).
+        let entry15 = format!(
+            "{}\n{}",
+            source("lambda_targets", "zero_cap_provider"),
+            zero_cap_relays(15)
+        );
+        let dir15 = common::project("zero-cap-15-relay", &[("Main.cinch", &entry15)]);
+        let obj15 = dir15.join("provider.o");
+        assert_eq!(
+            common::drive(
+                cinch::driver::Mode::EmitObject,
+                &dir15,
+                "Main.cinch",
+                Some(obj15.clone())
+            )
+            .unwrap(),
+            0
+        );
+        let meta15: serde_json::Value =
+            serde_json::from_str(&common::object_metadata(&obj15)).unwrap();
+        let unit15 = meta15["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["symbol"] == "Main.choose0")
+            .unwrap();
+        assert_eq!(unit15["lss"]["ret_closed"], serde_json::json!(true), "{unit15}");
+        let targets15 = unit15["lss"]["ret_targets"].as_array().unwrap();
+        assert_eq!(targets15.len(), 2, "{unit15}");
+        assert_eq!(targets15[0][0], "Main.dbl0", "{unit15}");
+        assert_eq!(targets15[1][0], "Main.inc0", "{unit15}");
+        common::cleanup(&dir15);
+
+        let dir = common::project(
+            "case-alias-provider",
+            &[("Main.cinch", source("lambda_targets", "case_alias_provider"))],
+        );
+        let obj = dir.join("provider.o");
+        assert_eq!(
+            common::drive(
+                cinch::driver::Mode::EmitObject,
+                &dir,
+                "Main.cinch",
+                Some(obj.clone())
+            )
+            .unwrap(),
+            0
+        );
+        let metadata: serde_json::Value =
+            serde_json::from_str(&common::object_metadata(&obj)).unwrap();
+        let unit = metadata["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["symbol"] == "Main.choose-case")
+            .unwrap();
+        assert_eq!(unit["lss"]["ret_closed"], serde_json::json!(true), "{unit}");
         assert_eq!(
             unit["lss"]["ret_targets"],
             serde_json::json!([["Main.scale", 1, 2], ["Main.shift", 1, 2]]),
             "{unit}"
         );
+        assert_eq!(
+            unit["lss"]["ret_capture_params"],
+            serde_json::json!([[1], [1]]),
+            "expected capture slots [[1], [1]] in {unit}"
+        );
+        common::cleanup(&dir);
     }
-    common::cleanup(&dir);
 }

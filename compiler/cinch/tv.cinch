@@ -43,6 +43,10 @@ import cinch/tv/llvm (
 import cinch/tv/llvm (TvReport, tv-data, tv-find-core-def, tv-llvm-blocks, tv-lower-core-binop)
 import cinch/tv/llvm (tv-op-info, tv-parse-load-op, tv-parse-store-op, tv-prim-args-list)
 import cinch/tv/llvm (tv-source-emission-audit, tv-source-rejected, tv-stack-allocate, tv-type-data)
+import cinch/tv/handler (
+  HandlerTransition, compare-handler-transition-ir, handler-transitions-for-symbol,
+  validate-fn-handler-transitions, validate-module-handler-transitions
+)
 import cinch/tv/memory (
   ActualSourceExecutionContext, MkTvSlotLayout, SourceExecutionContext, TvBytes, TvDefinedExit,
   TvLlvm
@@ -88,8 +92,10 @@ import text/scan (
 )
 import text/show (int-to-string, nat-to-string)
 
+export HandlerTransition (..), compare-handler-transition-ir, handler-transitions-for-symbol
 export render-tv-reports, tv-reports-disproved
-export validate-fn-rc-safety, validate-llvm-memory-equiv, validate-module-rc-safety
+export validate-fn-handler-transitions, validate-fn-rc-safety, validate-llvm-memory-equiv
+export validate-module-handler-transitions, validate-module-rc-safety
 export validate-program-codegen-for-word-bits, validate-program-codegen-with-context
 export vector-raw-lemma-byte-expression, verify-core-assertion-cached-for-word-bits
 export verify-core-assertion-for-word-bits
@@ -101,8 +107,28 @@ validate-program-codegen-with-context context prefix ir = case context of
     Some profile ->
       let audit = case emission of None -> list/Nil; Some (actual, _) -> tv-source-emission-audit prefix actual ir in
       if tv-source-rejected audit then audit
-      else tv-validate-source-definitions context profile.word-size (core-sources-data sources)
-        (core-sources-definitions sources) prefix ir (core-sources-definitions sources) <> validate-module-rc-safety ir prefix <> audit
+      else
+        let def-reps = tv-validate-source-definitions context profile.word-size (core-sources-data sources)
+              (core-sources-definitions sources) prefix ir (core-sources-definitions sources)
+            h-reps = tv-filter-unreported-handlers def-reps (validate-module-handler-transitions ir prefix)
+        in def-reps <> validate-module-rc-safety ir prefix <> h-reps <> audit
+
+tv-filter-unreported-handlers: list/List TvReport -> list/List TvReport -> list/List TvReport
+tv-filter-unreported-handlers existing candidates = case candidates of
+  list/Nil -> list/Nil
+  list/Cons r rest ->
+    let already = any (\e -> e.fn == r.fn && e.stage == "handler-transition") existing
+        more = tv-filter-unreported-handlers existing rest
+    in if already then more else list/Cons r more
+
+tv-upgrade-skipped-with-handler: String -> String -> TvReport -> TvReport
+tv-upgrade-skipped-with-handler disp ir rep =
+  if rep.status == "skipped" then
+    case validate-fn-handler-transitions disp ir of
+      Some hrep -> hrep
+      None -> rep
+  else rep
+
 tv-validate-source-definitions: SourceExecutionContext -> Nat -> list/List CoreData -> list/List CoreDefinition -> String -> String -> list/List CoreDefinition -> list/List TvReport
 tv-validate-source-definitions context bits datas definitions prefix ir pending = case pending of
   list/Nil -> list/Nil
@@ -112,9 +138,9 @@ tv-validate-source-definitions context bits datas definitions prefix ir pending 
     in if not (string-starts-with prefix display) then more
     else case definition.clauses of
       list/Cons (CoreClause _ patterns body) list/Nil -> case tv-source-closure context [definition.name] empty list/Nil of
-        Err reason -> list/Cons (TvReport { fn = display, stage = "core->llvm", status = "skipped", details = reason }) more
-        Ok documents -> list/Cons (tv-validate-rich (tv-source-root context definition 0 [definition.name]) bits datas definitions ir display patterns body) more
-      other -> list/Cons (TvReport { fn = display, stage = "core->llvm", status = "skipped", details = "Source LLVM entry requires a single checked ABI clause" }) more
+        Err reason -> list/Cons (tv-upgrade-skipped-with-handler display ir (TvReport { fn = display, stage = "core->llvm", status = "skipped", details = reason })) more
+        Ok documents -> list/Cons (tv-upgrade-skipped-with-handler display ir (tv-validate-rich (tv-source-root context definition 0 [definition.name]) bits datas definitions ir display patterns body)) more
+      other -> list/Cons (tv-upgrade-skipped-with-handler display ir (TvReport { fn = display, stage = "core->llvm", status = "skipped", details = "Source LLVM entry requires a single checked ABI clause" })) more
 
 tv-world-exit-match: Nat -> list/List TvMemoryEffect -> Nat -> SemGraph -> (Nat, SemGraph)
 tv-world-exit-match code effects matches graph = case effects of
@@ -1396,8 +1422,8 @@ tv-validate-one-def-with-defs word-bits datas ir-text all-defs def =
         case tv-word-ty-for word-bits (core-type body) of
           Some (ret-sty, _) -> tv-validate-tail-loop word-bits ir-text all-defs disp pats body ret-sty
           None -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = "non-scalar loop-carried result" }
-      else tv-validate-rich tv-without-source word-bits datas all-defs ir-text disp pats body
-    other -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = "multi-clause function" }
+      else tv-upgrade-skipped-with-handler disp ir-text (tv-validate-rich tv-without-source word-bits datas all-defs ir-text disp pats body)
+    other -> tv-upgrade-skipped-with-handler disp ir-text (TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = "multi-clause function" })
 
 tv-validate-defs-loop: Nat -> list/List CoreData -> String -> list/List CoreDefinition -> String -> list/List CoreDefinition -> list/List TvReport
 tv-validate-defs-loop word-bits datas prefix all-defs ir-text defs = case defs of
@@ -1410,7 +1436,9 @@ tv-validate-defs-loop word-bits datas prefix all-defs ir-text defs = case defs o
 
 validate-program-codegen-for-word-bits: Nat -> String -> list/List CoreData -> list/List CoreDefinition -> String -> list/List TvReport
 validate-program-codegen-for-word-bits word-bits prefix datas defs ir-text =
-  tv-validate-defs-loop word-bits datas prefix defs ir-text defs <> validate-module-rc-safety ir-text prefix
+  let def-reps = tv-validate-defs-loop word-bits datas prefix defs ir-text defs
+      h-reps = tv-filter-unreported-handlers def-reps (validate-module-handler-transitions ir-text prefix)
+  in def-reps <> validate-module-rc-safety ir-text prefix <> h-reps
 
 -- Source assertions execute actual checked Core, with one shared byte heap.
 verify-core-assertion-for-word-bits: Nat -> list/List CoreData -> list/List CoreDefinition -> String -> VerifyOutcome

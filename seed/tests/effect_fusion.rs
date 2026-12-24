@@ -64,3 +64,28 @@ fn effectful_prefix() {
         }
     }
 }
+
+#[test]
+fn handled_effect_inside_consumer_loop_fuses_codata() {
+    let src = source("effect_fusion", "handled_obs");
+    let (exit, output, ir) =
+        common::source_frontend::run_project_files_with_ir(&[("Main.cinch", src)]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, "+++!"));
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    assert!(!ir.contains("count$2dfrom"), "codata producer should be fused away");
+    let worker = ir
+        .split("\ndefine ")
+        .filter_map(|s| s.split_once("\n}").map(|p| p.0))
+        .find(|body| {
+            let sig = body.lines().next().unwrap();
+            sig.contains(".drive$worker")
+                && !sig.contains(".lambda")
+                && !sig.contains(".evd")
+                && !sig.contains(".app")
+        })
+        .expect("residual drive worker");
+    assert!(!worker.contains("@__apply"), "{worker}");
+    assert!(!worker.contains("cinch_alloc_shaped"), "{worker}");
+}

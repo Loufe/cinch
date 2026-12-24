@@ -98,6 +98,8 @@ fn bounded_batch() {
             assert!(shared.0 >= manual.0);
             if common::external_frontend::configured().unwrap().is_some() {
                 assert_eq!(request.1, 3);
+                assert_eq!(shared.1, 2, "second and third dead before yield must stack-allocate");
+                assert!(shared.0 <= manual.0 + 16, "shared={} manual={}", shared.0, manual.0);
                 assert_eq!(manual.1, 0);
             }
         }

@@ -682,8 +682,24 @@ usage-marker: String -> Bool
 usage-marker name = name == "%0" || name == "%1"
   || name == "%aff" || name == "%many"
 
+starts-arrow-continue: List LToken -> Bool
+starts-arrow-continue toks = case toks of
+  t : rest -> case lt-token t of
+    TPunct p ->
+      if p == "->" then True
+      else if usage-marker p then (case rest of
+        arrow : _ -> is-punct-t (lt-token arrow) "->"
+        [] -> False)
+      else False
+    _ -> False
+  [] -> False
+
 -- `->{E}` is retired: the effect row is written `[E] T`, so an arrow
 -- followed by `{` is refused by name rather than read as a refinement.
+-- After `->`, `[E] T` is an effectful return (`TFunEff`) only when it is
+-- the final codomain; if followed by `->` or `%mult ->` (as in
+-- `Bool -> [] Bool -> Bool` or `U64 -> [IO] a %many -> [IO] Unit`), `[E] T`
+-- is the suspended `Thunk` domain of the next arrow.
 #[decreases(fuel)]
 arrow-after-f: TypeExpr -> List LToken -> Bytes -> Nat -> Ps TypeExpr
 arrow-after-f lhs toks src fuel =
@@ -700,8 +716,13 @@ arrow-after-f lhs toks src fuel =
         else if q == "[" && not (lt-virtual b) then
           case effect-row-items-f rest src [] [] (fuel - 1) of
             POk row (close : tail) | is-punct-t (lt-token close) "]" ->
-              case parse-type-using-f tail src (fuel - 1) of
-                POk rhs rest2 -> POk (TFunEff (span-join (type-expr-span lhs) (type-expr-span rhs)) lhs row rhs) rest2
+              let parsed-body = case tail of
+                    open2 : _ | is-punct-t (lt-token open2) "[" -> computation-type-f (sp-of open2) tail src (fuel - 1)
+                    _ -> parse-type-infix-f tail src 0 (fuel - 1) in
+              case parsed-body of
+                POk rhs rest2 ->
+                  if starts-arrow-continue rest2 then arrow-rhs-f lhs toks src (fuel - 1)
+                  else POk (TFunEff (span-join (type-expr-span lhs) (type-expr-span rhs)) lhs row rhs) rest2
                 PBad -> arrow-rhs-f lhs toks src (fuel - 1)
             other -> arrow-rhs-f lhs toks src (fuel - 1)
         else arrow-rhs-f lhs toks src (fuel - 1)

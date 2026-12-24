@@ -1,23 +1,35 @@
+-- Loop-header versioning and closed N-way dispatch unswitching (CT-099, CT-136).
+-- Unswitches a closed 2..4-target callback choice at a recursive worker's entry
+-- for arbitrary callback arity (unary, binary fold steps, etc.), keeping
+-- invariant back edges inside the current specialized version, transferring
+-- statically known callback changes directly to the target version, and
+-- re-entering the dispatcher on dynamic callback changes.
+import algebra/semigroup
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
-  CIf, CLocal, CPVar, CPWild, CQualifiedUse, CUnit, CUse, CorePattern, CoreTerm, core-type,
-  runtime-term-children
+  CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDischarge, CErasedApply, CForget,
+  CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CLocal, CMemoScope,
+  CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse,
+  CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRequire, CScope, CSpawn,
+  CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, core-type, runtime-term-children
 )
 import cinch/lambda-set/analysis (
   LssCtx, LssDefInfo, LssLam, LssLamKnown, LssState, LssVal, lss-build-closure-cond,
-  lss-targets-valid
+  lss-is-pure-spine, lss-targets-distinct-names, lss-targets-valid
 )
-import cinch/lambda-set/rewrite (lss-clauses-size, lss-freshen-clauses, lss-tie-self-clauses)
+import cinch/lambda-set/rewrite (lss-clauses-size, lss-freshen-clauses)
 import cinch/nominal (GlobalSymbol)
+import cinch/ownership (term-uses-id)
 import cinch/partial-eval/domain (pe-rebuild-spine, pe-spine)
 import cinch/partial-eval/spec (pe-in-string-set)
-import cinch/type/syntax (KType, UCon)
+import cinch/type/syntax (KType, UCon, UType)
 import data/hash-map (HashMap)
--- Unswitch a closed binary choice at a recursive worker's entry.
 import data/hash-map as hash-map
-import data/list (length-nat, reverse)
+import data/list (all, any, length-nat, reverse)
 import data/list as list
 import data/string as string
+import text/lex/token (Span)
+import text/show (nat-to-string)
 
 export split-dispatch
 
@@ -28,30 +40,55 @@ data Candidate = {
   binder: Nat,
 }
 
-same: Nat -> Nat -> list/List CoreTerm -> Bool
-same pos id args = case args of
-  [] -> False
-  a : rest -> if pos == 0 then (case a of
-    CLocal _ _ key _ [] -> key == id
-    _ -> False)
-    else same (pos - 1) id rest
+arg-at: Nat -> list/List CoreTerm -> Option CoreTerm
+arg-at pos args = case args of
+  [] -> None
+  a : rest -> if pos == 0 then Some a else arg-at (pos - 1) rest
 
--- Require a saturated use of the callback and at least one back edge.
--- An alias, partial self reference or replacement rejects the entire split.
+-- Require consistent saturated uses of the callback (`cb-arity >= 1`) and at
+-- least one invariant back edge. Non-invariant back edges may pass another
+-- callback expression as long as the old binder does not escape in arguments.
 #[diverges]
-scan: Candidate -> CoreTerm -> (Bool, Bool) -> Option (Bool, Bool)
-scan c t state = case pe-spine t [] of
-  (CUse _ _ (GlobalSymbol name) "value" [], args) | name == c.self ->
-    if length-nat args == c.arity && same (c.position) (c.binder) args then
-      (case state of (_, used) -> walk c args (True, used))
-    else None
-  (CQualifiedUse _ _ (GlobalSymbol name) _ _ _, _) | name == c.self -> None
-  (CLocal _ _ key _ [], [arg]) | key == c.binder -> case state of
-    (loop, _) -> scan c arg (loop, True)
-  _ -> walk c (runtime-term-children t) state
+scan: Candidate -> CoreTerm -> (Bool, Option Nat) -> Option (Bool, Option Nat)
+scan c t state = case t of
+  CLocal _ _ key _ _ ->
+    if key == c.binder then None else Some state
+  _ -> case pe-spine t [] of
+    (CUse _ _ (GlobalSymbol name) "value" [], args) | name == c.self ->
+      if length-nat args /= c.arity then None
+      else case arg-at c.position args of
+        None -> None
+        Some cb-arg ->
+          case cb-arg of
+            CLocal _ _ key _ [] | key == c.binder ->
+              case state of
+                (_, cb-ar) -> scan-other-args c 0 args (True, cb-ar)
+            _ ->
+              if term-uses-id c.binder cb-arg then None
+              else walk c args state
+    (CUse _ _ (GlobalSymbol name) _ _, _) | name == c.self -> None
+    (CQualifiedUse _ _ (GlobalSymbol name) _ _ _, _) | name == c.self -> None
+    (CLocal _ _ key _ [], cb-args) | key == c.binder ->
+      let n = length-nat cb-args in
+      if n == 0 || any (term-uses-id c.binder) cb-args then None
+      else case state of
+        (inv-loop, None) -> walk c cb-args (inv-loop, Some n)
+        (inv-loop, Some prev) ->
+          if prev == n then walk c cb-args (inv-loop, Some prev) else None
+    _ -> walk c (runtime-term-children t) state
 
 #[diverges]
-walk: Candidate -> list/List CoreTerm -> (Bool, Bool) -> Option (Bool, Bool)
+scan-other-args: Candidate -> Nat -> list/List CoreTerm -> (Bool, Option Nat) -> Option (Bool, Option Nat)
+scan-other-args c idx args state = case args of
+  [] -> Some state
+  a : rest ->
+    if idx == c.position then scan-other-args c (idx + 1) rest state
+    else case scan c a state of
+      None -> None
+      Some next -> scan-other-args c (idx + 1) rest next
+
+#[diverges]
+walk: Candidate -> list/List CoreTerm -> (Bool, Option Nat) -> Option (Bool, Option Nat)
 walk c terms state = case terms of
   [] -> Some state
   t : rest -> case scan c t state of
@@ -61,8 +98,6 @@ walk c terms state = case terms of
 variables: list/List CorePattern -> Option (list/List CoreTerm)
 variables pats = case pats of
   [] -> Some []
-  -- A specialized argument can leave an ignored Unit in the ABI. Its
-  -- actual expression has already run at entry. Rebuild only the value.
   CPWild sp (UCon "Unit" KType) : rest -> case variables rest of
     Some more -> Some (CUnit sp (UCon "Unit" KType) : more)
     None -> None
@@ -71,59 +106,204 @@ variables pats = case pats of
     None -> None
   _ -> None
 
-#[diverges]
-guard: LssCtx -> LssDefInfo -> CoreTerm -> Nat -> list/List CoreTerm -> list/List LssVal -> Option CoreTerm
-guard ctx info body pos args vals = case (args, vals) of
-  (a : rest, v : more) -> case (a, v.lams) of
-    (CLocal sp _ id _ [], LssLamKnown [x, y]) | x.fn-name /= y.fn-name && lss-targets-valid ctx [x, y] 1 2 True ->
-      case (hash-map/lookup (x.fn-name) (ctx.defs-info), scan (Candidate (info.def-name) (info.arity) pos id) body (False, False)) of
-        (Some target, Some (True, True)) ->
-          let fn = CUse sp (target.def-ty) (GlobalSymbol (x.fn-name)) "value" []
-          in Some (lss-build-closure-cond sp a fn x True)
-        _ -> None
-    _ -> guard ctx info body (pos + 1) rest more
+find-candidate: LssCtx -> LssDefInfo -> CoreTerm -> Nat -> list/List CoreTerm -> list/List LssVal -> Option (Nat, CoreTerm, Nat, list/List LssLam, Bool)
+find-candidate ctx info body pos args vals = case (args, vals) of
+  (a : rest, v : more) ->
+    let hit = case (a, v.lams) of
+          (CLocal _ _ id _ [], LssLamKnown targets) ->
+            let ntargets = length-nat targets in
+            if ntargets >= 2 && ntargets <= 4 then
+              case scan (Candidate (info.def-name) (info.arity) pos id) body (False, None) of
+                Some (True, Some cb-arity) | lss-targets-valid ctx targets cb-arity ntargets True ->
+                  Some (pos, a, id, targets, lss-targets-distinct-names targets [])
+                _ -> None
+            else None
+          _ -> None
+    in case hit of
+      Some found -> Some found
+      None -> find-candidate ctx info body (pos + 1) rest more
   _ -> None
+
+version-names: String -> Nat -> Nat -> list/List String
+version-names base idx total =
+  if idx >= total then []
+  else (base <> "$dispatch" <> nat-to-string idx) : version-names base (idx + 1) total
+
+zip-versions: list/List LssLam -> list/List String -> list/List (LssLam, String)
+zip-versions ts ns = case (ts, ns) of
+  (t : tr, n : nr) -> (t, n) : zip-versions tr nr
+  _ -> []
+
+match-static-version: CoreTerm -> list/List (LssLam, String) -> Option String
+match-static-version term table =
+  if not (lss-is-pure-spine term) then None
+  else case pe-spine term [] of
+    (CUse _ _ (GlobalSymbol fname) "value" [], cargs) ->
+      lookup-version fname (length-nat cargs) table
+    _ -> None
+
+lookup-version: String -> Nat -> list/List (LssLam, String) -> Option String
+lookup-version fname elen table = case table of
+  [] -> None
+  (LssLam fn el, vname) : rest ->
+    if fn == fname && el == elen then Some vname
+    else lookup-version fname elen rest
+
+-- Rewrite recursive calls inside specialized version `self-vname`:
+-- 1. Invariant callback (`CLocal == binder`) -> stay in `self-vname`.
+-- 2. Statically known callback in `table`    -> transfer directly to `$dispatch_j`.
+-- 3. Dynamic callback switch                 -> re-enter dispatcher `orig-name`.
+#[diverges]
+rewrite-version-term: String -> String -> UType -> Nat -> Nat -> Nat -> list/List (LssLam, String) -> CoreTerm -> CoreTerm
+rewrite-version-term orig-name self-vname def-ty arity pos binder table term =
+  let go = rewrite-version-term orig-name self-vname def-ty arity pos binder table in
+  case term of
+    CApply _ _ _ _ -> rewrite-version-app orig-name self-vname def-ty arity pos binder table term
+    CApplyEff _ _ _ _ _ -> rewrite-version-app orig-name self-vname def-ty arity pos binder table term
+    CLet sp ty id nm sc r b ->
+      CLet sp ty id nm sc (go r) (if id == binder then b else go b)
+    CLambda sp ty p b -> CLambda sp ty p (go b)
+    CIf sp ty c y n -> CIf sp ty (go c) (go y) (go n)
+    CCase sp ty s alts -> CCase sp ty (go s) (go alts)
+    CAlternative sp pat b rest -> CAlternative sp pat (go b) (go rest)
+    CGuard sp ty g b -> CGuard sp ty (go g) (go b)
+    CTuple sp ty fs -> CTuple sp ty (go fs)
+    CPrimitive sp ty op args -> CPrimitive sp ty op (go args)
+    CArgument sp a r -> CArgument sp (go a) (go r)
+    CProved sp ty ev b -> CProved sp ty ev (go b)
+    CRefine sp ty ev b -> CRefine sp ty ev (go b)
+    CForget sp ty b -> CForget sp ty (go b)
+    CCast sp ty b -> CCast sp ty (go b)
+    CRequire sp ty b -> CRequire sp ty (go b)
+    CDischarge sp ty ev fl b -> CDischarge sp ty ev fl (go b)
+    CWith sp ty g v b -> CWith sp ty g (go v) (go b)
+    CRecursiveFunctions sp ty ms b -> CRecursiveFunctions sp ty (rewrite-version-recs orig-name self-vname def-ty arity pos binder table ms) (go b)
+    CRecursiveValues sp ty reg ms b -> CRecursiveValues sp ty reg (rewrite-version-recs orig-name self-vname def-ty arity pos binder table ms) (go b)
+    CPolyIntro sp ty ids b -> CPolyIntro sp ty ids (go b)
+    CPolyElim sp ty b ts -> CPolyElim sp ty (go b) ts
+    CQualIntro sp ty gs b -> CQualIntro sp ty gs (go b)
+    CQualElim sp ty b evs -> CQualElim sp ty (go b) evs
+    CHandle sp ty lbl res b h -> CHandle sp ty lbl res (go b) (go h)
+    CHandler sp ty r ops -> CHandler sp ty (go r) (rewrite-version-hops orig-name self-vname def-ty arity pos binder table ops)
+    CScope sp ty reg ev cb -> CScope sp ty reg ev (go cb)
+    CMemoScope sp ty reg b -> CMemoScope sp ty reg (go b)
+    CSpawn sp ty t b -> CSpawn sp ty (go t) (go b)
+    CJoin sp ty t h -> CJoin sp ty (go t) (go h)
+    CErasedApply sp ty row f w -> CErasedApply sp ty row (go f) (go w)
+    _ -> term
+
+#[diverges]
+rewrite-version-recs: String -> String -> UType -> Nat -> Nat -> Nat -> list/List (LssLam, String) -> CoreTerm -> CoreTerm
+rewrite-version-recs orig-name self-vname def-ty arity pos binder table ms = case ms of
+  CRecursiveBinding id nm val rest ->
+    CRecursiveBinding id nm
+      (rewrite-version-term orig-name self-vname def-ty arity pos binder table val)
+      (rewrite-version-recs orig-name self-vname def-ty arity pos binder table rest)
+  _ -> ms
+
+#[diverges]
+rewrite-version-hops: String -> String -> UType -> Nat -> Nat -> Nat -> list/List (LssLam, String) -> CoreTerm -> CoreTerm
+rewrite-version-hops orig-name self-vname def-ty arity pos binder table ops = case ops of
+  CHandlerOperation sp slot openings row cl rest ->
+    CHandlerOperation sp slot openings row
+      (rewrite-version-term orig-name self-vname def-ty arity pos binder table cl)
+      (rewrite-version-hops orig-name self-vname def-ty arity pos binder table rest)
+  _ -> ops
+
+#[diverges]
+rewrite-version-list: String -> String -> UType -> Nat -> Nat -> Nat -> list/List (LssLam, String) -> list/List CoreTerm -> list/List CoreTerm
+rewrite-version-list orig-name self-vname def-ty arity pos binder table xs = case xs of
+  [] -> []
+  x : rest ->
+    rewrite-version-term orig-name self-vname def-ty arity pos binder table x
+      : rewrite-version-list orig-name self-vname def-ty arity pos binder table rest
+
+#[diverges]
+rewrite-version-app: String -> String -> UType -> Nat -> Nat -> Nat -> list/List (LssLam, String) -> CoreTerm -> CoreTerm
+rewrite-version-app orig-name self-vname def-ty arity pos binder table term =
+  case pe-spine term [] of
+    (CUse usp _ (GlobalSymbol gname) "value" [], args) | gname == orig-name && length-nat args == arity ->
+      let args1 = rewrite-version-list orig-name self-vname def-ty arity pos binder table args
+          dest = case arg-at pos args1 of
+            Some (CLocal _ _ key _ []) | key == binder -> self-vname
+            Some cb-arg ->
+              case match-static-version cb-arg table of
+                Some target-vname -> target-vname
+                None -> orig-name
+            None -> orig-name
+      in case pe-rebuild-spine usp (CUse usp def-ty (GlobalSymbol dest) "value" []) args1 of
+        Some rebuilt -> rebuilt
+        None -> term
+    _ ->
+      let go = rewrite-version-term orig-name self-vname def-ty arity pos binder table in
+      case term of
+        CApply sp ty f x -> CApply sp ty (go f) (go x)
+        CApplyEff sp ty row f x -> CApplyEff sp ty row (go f) (go x)
+        _ -> term
 
 copy: CoreDefinition -> String -> list/List CoreClause -> CoreDefinition
 copy d name clauses = CoreDefinition (d.s) name (d.scheme) (d.openings) (d.givens) (d.private-types) clauses
 
-clone: CoreDefinition -> String -> Nat -> Nat -> (CoreDefinition, Nat)
-clone d name arity nid =
-  let tied = lss-tie-self-clauses (d.name) name arity (d.clauses)
-  in case lss-freshen-clauses nid tied of
-    (cs, next) -> (copy d name cs, next)
+clone-versions: CoreDefinition -> UType -> Nat -> Nat -> Nat -> list/List (LssLam, String) -> list/List (LssLam, String) -> Nat -> (list/List CoreDefinition, Nat)
+clone-versions d def-ty arity pos binder full-table rem nid = case rem of
+  [] -> ([], nid)
+  (_, vname) : rest ->
+    let rewritten = list/map (\cl -> case cl of
+          CoreClause csp cpats cbody ->
+            CoreClause csp cpats (rewrite-version-term (d.name) vname def-ty arity pos binder full-table cbody)) (d.clauses)
+    in case lss-freshen-clauses nid rewritten of
+      (fresh-cls, nid1) ->
+        case clone-versions d def-ty arity pos binder full-table rest nid1 of
+          (more, nid2) -> (copy d vname fresh-cls : more, nid2)
+
+build-dispatch-cascade: LssCtx -> Span -> UType -> UType -> CoreTerm -> list/List CoreTerm -> Bool -> list/List (LssLam, String) -> Option CoreTerm
+build-dispatch-cascade ctx sp def-ty res-ty clo-var args distinct pairs = case pairs of
+  [] -> None
+  [(_, last-vname)] ->
+    pe-rebuild-spine sp (CUse sp def-ty (GlobalSymbol last-vname) "value" []) args
+  (lam, vname) : rest ->
+    case (hash-map/lookup (lam.fn-name) (ctx.defs-info),
+          pe-rebuild-spine sp (CUse sp def-ty (GlobalSymbol vname) "value" []) args,
+          build-dispatch-cascade ctx sp def-ty res-ty clo-var args distinct rest) of
+      (Some tinfo, Some yes-call, Some no-call) ->
+        let fn-use = CUse sp (tinfo.def-ty) (GlobalSymbol (lam.fn-name)) "value" []
+            cond = lss-build-closure-cond sp clo-var fn-use lam distinct
+        in Some (CIf sp res-ty cond yes-call no-call)
+      _ -> None
 
 #[diverges]
-split: LssCtx -> LssState -> CoreDefinition -> Nat -> Option (CoreDefinition, CoreDefinition, CoreDefinition, Nat)
+split: LssCtx -> LssState -> CoreDefinition -> Nat -> Option (CoreDefinition, list/List CoreDefinition, Nat)
 split ctx st d nid = case (hash-map/lookup (d.name) (ctx.defs-info), hash-map/lookup (d.name) (st.fn-params), d.clauses) of
   (Some info, Some vals, [CoreClause sp pats body]) | info.is-mono-plain && length-nat pats == info.arity ->
-    case variables pats of
-      Some args -> case guard ctx info body 0 args vals of
-        Some cond | lss-clauses-size (d.clauses) 0 96 <= 96 ->
-          let left = string/concat (d.name) "$dispatch0"
-              right = string/concat (d.name) "$dispatch1"
-              call = \name -> pe-rebuild-spine sp (CUse sp (info.def-ty) (GlobalSymbol name) "value" []) args
-          in case (hash-map/lookup left (ctx.defs-info), hash-map/lookup right (ctx.defs-info), call left, call right) of
-            (None, None, Some yes, Some no) ->
-              let entry = copy d (d.name) [CoreClause sp pats (CIf sp (core-type body) cond yes no)]
-                  (a, n) = clone d left (info.arity) nid
-                  (b, next) = clone d right (info.arity) n
-              in Some (entry, a, b, next)
-            _ -> None
-        _ -> None
+    if lss-clauses-size (d.clauses) 0 192 > 192 then None
+    else case variables pats of
+      Some args -> case find-candidate ctx info body 0 args vals of
+        Some (pos, clo-var, binder, targets, distinct) ->
+          let vnames = version-names (d.name) 0 (length-nat targets) in
+          if any (\vn -> case hash-map/lookup vn (ctx.defs-info) of Some _ -> True; None -> False) vnames then None
+          else
+            let table = zip-versions targets vnames in
+            case build-dispatch-cascade ctx sp (info.def-ty) (core-type body) clo-var args distinct table of
+              None -> None
+              Some dispatch-body ->
+                let entry = copy d (d.name) [CoreClause sp pats dispatch-body]
+                    (clones, next-nid) = clone-versions d (info.def-ty) (info.arity) pos binder table table nid
+                in Some (entry, clones, next-nid)
+        None -> None
       None -> None
   _ -> None
 
 #[diverges]
-collect: LssCtx -> LssState -> HashMap String Bool -> Nat -> Nat -> list/List CoreDefinition -> list/List CoreDefinition -> (list/List CoreDefinition, Nat)
-collect ctx st opaque-set nid count defs acc = case defs of
-  [] -> (reverse acc, count)
+collect: LssCtx -> LssState -> HashMap String Bool -> Nat -> Nat -> Nat -> list/List CoreDefinition -> list/List CoreDefinition -> (list/List CoreDefinition, Nat)
+collect ctx st opaque-set nid split-loops clone-total defs acc = case defs of
+  [] -> (reverse acc, clone-total)
   d : rest ->
-    let result = if count >= 8 || pe-in-string-set (d.name) opaque-set then None else split ctx st d nid
+    let result = if split-loops >= 12 || pe-in-string-set (d.name) opaque-set then None else split ctx st d nid
     in case result of
-      None -> collect ctx st opaque-set nid count rest (d : acc)
-      Some (entry, a, b, next) -> collect ctx st opaque-set next (count + 1) rest (b : a : entry : acc)
+      None -> collect ctx st opaque-set nid split-loops clone-total rest (d : acc)
+      Some (entry, clones, next) ->
+        collect ctx st opaque-set next (split-loops + 1) (clone-total + length-nat clones) rest (reverse clones <> (entry : acc))
 
 #[diverges]
 split-dispatch: LssCtx -> LssState -> HashMap String Bool -> Nat -> list/List CoreDefinition -> (list/List CoreDefinition, Nat)
-split-dispatch ctx st opaque-set nid defs = collect ctx st opaque-set nid 0 defs []
+split-dispatch ctx st opaque-set nid defs = collect ctx st opaque-set nid 0 0 defs []

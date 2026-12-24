@@ -2,9 +2,9 @@
 import data/hash-map as hash-map
 import data/list as list
 import cinch/nominal (GlobalSymbol)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPInt, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-type, CEBoxed, CECopy, CEKernel, CENonempty, CEProperty, CEShare)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPInt, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-type, CEBoxed, CECopy, CEKernel, CENonempty, CEProperty, CEShare)
 import cinch/core/grind/simplex (core-alternative-covers)
-import cinch/type/syntax (KType, Quant, UApp, UCon, UFun, URigid, UType)
+import cinch/type/syntax (KType, Quant, UApp, UCon, UFun, UFunEff, URigid, UType)
 import cinch/type/subst (same-shape, substitute-rigid-types)
 import text/scan (string-contains)
 import cinch/core/ops (CoreClause, CoreDefinition, map-term-types)
@@ -30,7 +30,7 @@ import cinch/partial-eval/domain (pe-is-scalar-const, pe-is-scalar-gvn-ty, pe-is
 import cinch/partial-eval/domain (pe-named, pe-parse-int, pe-parse-machine-divrem-global, pe-parse-machine-global, pe-raw-global-name)
 import cinch/partial-eval/domain (pe-rebuild-spine, pe-same-local-or-lit, pe-scalar-bits-by-name, pe-spine, pe-term-max-id)
 import cinch/partial-eval/domain (pe-term-nodes, pe-trunc-u64, pe-ty-scalar-bits, pe-type-closed, pe-type-tag, pe-types-closed)
-import cinch/partial-eval/domain (pe-u64-div, pe-u64-max, pe-unwrap-identity-term, pe-zero-for-ty)
+import cinch/partial-eval/domain (pe-u64-div, pe-u64-max, pe-unit-ty, pe-unwrap-identity-term, pe-zero-for-ty)
 import cinch/partial-eval/env (PeEnv, PeFactory, PeTables, PeWrapper, pe-branch-gvn-cmp, pe-dom-binop, pe-dom-conv, pe-dom-eval-cmp)
 import cinch/partial-eval/env (pe-dom-refine-bitmask, pe-dom-refine-cmp, pe-dom-unop, pe-empty-env, pe-env-resolve)
 import cinch/partial-eval/env (pe-fold-divrem-machine-op, pe-fold-prim, pe-gvn-atom, pe-gvn-key, pe-insert-doms, pe-insert-vals)
@@ -945,18 +945,25 @@ pe-term tables env fuel term =
       CTuple sp ty (pe-args tables env (fuel - 1) fields)
     CPrimitive sp ty op args ->
       let a = pe-args tables env (fuel - 1) args in
-      let rebuilt = case pe-arg-list a of
-            Some xs -> case pe-fold-prim (tables.ctors) sp ty op xs of
-              Some folded -> folded
-              None -> CPrimitive sp ty op a
-            None -> CPrimitive sp ty op a in
-      let (_, ae-folded) = pe-ae-loop tables env sp ty rebuilt in
-      let dom-folded = case pe-simplify-domain (tables.ctors) (env.vals) (env.domains) sp ty ae-folded of
-            Some dhit -> dhit
-            None -> ae-folded in
-      (case pe-gvn-lookup (env.gvn) (env.vals) True ty dom-folded of
-        Some hit -> hit
-        None -> dom-folded)
+      case (op, a) of
+        ("thunk-force", CArgument asp arg (CArgumentsEnd _)) ->
+          (case pe-env-resolve 8 (env.vals) arg of
+            CPrimitive _ _ "thunk-delay" (CArgument _ inner (CArgumentsEnd _)) ->
+              pe-term tables env (fuel - 1) (pe-apply-thunk-inner sp asp ty inner)
+            other -> CPrimitive sp ty op a)
+        other ->
+          let rebuilt = case pe-arg-list a of
+                Some xs -> case pe-fold-prim (tables.ctors) sp ty op xs of
+                  Some folded -> folded
+                  None -> CPrimitive sp ty op a
+                None -> CPrimitive sp ty op a in
+          let (_, ae-folded) = pe-ae-loop tables env sp ty rebuilt in
+          let dom-folded = case pe-simplify-domain (tables.ctors) (env.vals) (env.domains) sp ty ae-folded of
+                Some dhit -> dhit
+                None -> ae-folded in
+          (case pe-gvn-lookup (env.gvn) (env.vals) True ty dom-folded of
+            Some hit -> hit
+            None -> dom-folded)
     CWith sp ty given val body ->
       let v = pe-term tables env (fuel - 1) val in
       case v of
@@ -1070,6 +1077,14 @@ pe-subst-fresh-local target repl term =
     CDecision sp ty pred cond -> CDecision sp ty pred (go cond)
     other -> term
 
+pe-apply-thunk-inner: Span -> Span -> UType -> CoreTerm -> CoreTerm
+pe-apply-thunk-inner sp asp ty inner = case inner of
+  CLambda _ lty (CPWild _ _) rhs | not (pe-has-usage-arrow lty) -> rhs
+  other ->
+    let u = CUnit asp pe-unit-ty in
+    case arrow-shape (pe-base (core-type inner)) of
+      UFunEff _ row _ | not (pe-is-pure-row row) -> CApplyEff sp ty row inner u
+      other-arrow -> CApply sp ty inner u
 pe-bind-factory-args: Span -> Nat -> list/List (Nat, String, UType) -> list/List CoreTerm -> CoreTerm -> CoreTerm
 pe-bind-factory-args sp off params args body = case (params, args) of
   ([], []) -> body
@@ -1298,6 +1313,16 @@ pe-app tables env fuel sp ty row-opt f x =
             (case args of
               [xs] -> xs
               other2 -> rebuilt)
+          else if (uname == "i.data$2fbool$2e$26$26" || uname == "data/bool.&&") && length-nat args == 2 then
+            (case args of
+              [a, b] | pe-discardable-with (tables.ctors) (tables.arities) b && fuel > 0 ->
+                pe-term tables env (fuel - 1) (CIf sp ty a (CPrimitive sp ty "thunk-force" (CArgument sp b (CArgumentsEnd sp))) (pe-bool-term sp False))
+              other2 -> rebuilt)
+          else if (uname == "i.data$2fbool$2e$7c$7c" || uname == "data/bool.||") && length-nat args == 2 then
+            (case args of
+              [a, b] | pe-discardable-with (tables.ctors) (tables.arities) b && fuel > 0 ->
+                pe-term tables env (fuel - 1) (CIf sp ty a (pe-bool-term sp True) (CPrimitive sp ty "thunk-force" (CArgument sp b (CArgumentsEnd sp))))
+              other2 -> rebuilt)
           else
           -- 2. Constant fold pure primitive/builtin calls, aegraph rewrites, and KnownBits pruning.
           (case pe-fold-prim (tables.ctors) sp ty uname args of
@@ -1324,13 +1349,23 @@ pe-app tables env fuel sp ty row-opt f x =
                             Some saturated -> saturated
                             None -> rebuilt)
                         other3 ->
-                          -- 5. Unfold small pure closure/record factories (`make-hooks d`) and explicit-inline polymorphic helpers.
-                          case (row-opt, urole, uactuals, hash-map/lookup uname (tables.factories)) of
-                            (None, "value", [], Some (PeFactory fparams fbody)) | fuel > 8 && length-nat args == length-nat fparams ->
+                          -- 5. Unfold small pure closure/record factories, explicit-inline helpers, and monomorphic/polymorphic thunk consumers.
+                          case (row-opt, urole, hash-map/lookup uname (tables.factories)) of
+                            (None, "value", Some (PeFactory [] fparams fbody)) | length-nat uactuals == 0 && fuel > 8 && length-nat args == length-nat fparams ->
                               let off = pe-max-nat (pe-term-max-id rebuilt + 1) (pe-env-max-id env + 1)
                                   shifted = pe-shift-term off fbody
                                   unfolded = pe-bind-factory-args sp off fparams args shifted
                               in pe-term tables env (fuel - 8) unfolded
+                            (None, "value", Some (PeFactory fopenings fparams fbody)) | length-nat fopenings > 0 && length-nat uactuals == length-nat fopenings && pe-types-closed uactuals && fuel > 8 && length-nat args == length-nat fparams ->
+                              (case view-substitution fopenings uactuals of
+                                Some pairs ->
+                                  let subst = substitute-rigid-types pairs
+                                      concrete = map (\(id, name, ty) -> (id, name, subst ty)) fparams
+                                      off = pe-max-nat (pe-term-max-id rebuilt + 1) (pe-env-max-id env + 1)
+                                      shifted = pe-shift-term off (map-term-types subst fbody)
+                                      unfolded = pe-bind-factory-args sp off concrete args shifted
+                                  in pe-term tables env (fuel - 8) unfolded
+                                None -> rebuilt)
                             other4 ->
                               case (row-opt, urole, uactuals, hash-map/lookup uname (tables.views)) of
                                 (None, "value", _ : _, Some d) | fuel > 8 ->

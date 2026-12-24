@@ -1,9 +1,10 @@
 import algebra/semigroup
 import cinch/core/ops (CoreClause, CoreDefinition, rewrite-term-equal)
 import cinch/core/syntax (
-  CAlternative, CApply, CApplyEff, CCase, CChar, CDischarge, CForget, CIf, CInt, CLet, CLocal,
-  CMethod, CPConstructor, CPVar, CPrimitive, CProved, CQualifiedUse, CRefine, CRequire, CString,
-  CUnit, CUse, CorePattern, CoreTerm, contract-equal, core-type
+  CAlternative, CApply, CApplyEff, CCase, CCast, CChar, CDischarge, CForget, CHandle, CHandler, CIf,
+  CInt, CLambda, CLet, CLocal, CMethod, CPConstructor, CPVar, CPWild, CPrimitive, CProved,
+  CQualifiedUse, CRefine, CRefineProof, CRequire, CString, CTuple, CUnit, CUse, CorePattern,
+  CoreTerm, contract-equal, core-type
 )
 import cinch/nominal (GlobalSymbol)
 import cinch/partial-eval/domain (
@@ -33,6 +34,7 @@ data Observation
   | Again: list/List CoreTerm -> Observation
   | Invoke: CoreTerm -> Observation -> Observation
   | Choice: CoreTerm -> Observation -> Observation -> Observation
+  | Scoped: UType -> Observation -> Observation
 
 same-values: list/List CoreTerm -> list/List CoreTerm -> Bool
 same-values xs ys = case (xs, ys) of
@@ -40,7 +42,7 @@ same-values xs ys = case (xs, ys) of
   (x : more, y : rest) -> rewrite-term-equal [] x y && same-values more rest
   _ -> False
 
--- These four rules close the cut at a back edge only after comparing
+-- These rules close the cut at a back edge only after comparing
 -- the reconstructed source frame. Unknown never matches, even itself.
 proves: Observation -> Observation -> Bool
 proves p q = case (p, q) of
@@ -48,6 +50,7 @@ proves p q = case (p, q) of
   (Again xs, Again ys) -> same-values xs ys
   (Invoke x a, Invoke y b) -> rewrite-term-equal [] x y && proves a b
   (Choice x l r, Choice y a b) -> rewrite-term-equal [] x y && proves l a && proves r b
+  (Scoped l1 a, Scoped l2 b) -> contract-equal l1 l2 && proves a b
   _ -> False
 
 data Relation = {
@@ -125,19 +128,28 @@ bind env ps xs = case (ps, xs) of
   -- that produced it is still compared with its original contract.
   (CPVar _ t id _ : rest, x : more) | matches-type (pe-base t) (pe-base (core-type x)) ->
     bind (hash-map/insert id x env) rest more
+  (CPWild _ t : rest, x : more) | matches-type (pe-base t) (pe-base (core-type x)) ->
+    bind env rest more
   _ -> None
 
 -- Use a lexical environment, never a syntactic substitution. In
 -- particular the consumer's case variables cannot capture producer ids.
-match-arm: HashMap Nat CoreTerm -> String -> list/List CoreTerm -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
-match-arm env name fields arms = case arms of
+match-arm: HashMap Nat CoreTerm -> CoreTerm -> Option (String, list/List CoreTerm) -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
+match-arm env scrut ctor-opt arms = case arms of
+  CAlternative _ (CPWild _ t) body _ | matches-type (pe-base t) (pe-base (core-type scrut)) ->
+    Some (env, body)
+  CAlternative _ (CPVar _ t id _) body _ | matches-type (pe-base t) (pe-base (core-type scrut)) ->
+    Some (hash-map/insert id scrut env, body)
   CAlternative _ (CPConstructor _ _ ctor _ _ ps) body rest ->
-    if ctor /= name then match-arm env name fields rest else
-      (case pe-pat-fields-list ps of
-        Some pats -> case bind env pats fields of
-          Some local -> Some (local, body)
-          None -> None
-        None -> None)
+    case ctor-opt of
+      Some (name, fields) ->
+        if ctor /= name then match-arm env scrut ctor-opt rest else
+          (case pe-pat-fields-list ps of
+            Some pats -> case bind env pats fields of
+              Some local -> Some (local, body)
+              None -> None
+            None -> None)
+      None -> None
   _ -> None
 
 -- pe-static-view supplies type instantiation and strict argument lets.
@@ -236,11 +248,21 @@ evaluate rel tailpos env b term k =
       if remaining == 0 then Unknown else
         let child = Budget after.steps (remaining - 1) after.reply after.terminal in
         Choice c (evaluate rel tailpos env child yes k) (evaluate rel tailpos env child no k))
-    CCase _ _ value arms -> go value (\after x -> case pe-spine x [] of
-      (CUse _ _ (GlobalSymbol tag) "constructor" _, fields) -> case match-arm env tag fields arms of
+    CCase _ _ value arms -> go value (\after x ->
+      let ctor-opt = case pe-spine x [] of
+            (CUse _ _ (GlobalSymbol tag) "constructor" _, fields) -> Some (tag, fields)
+            _ -> None
+      in case match-arm env x ctor-opt arms of
         Some (local, body) -> evaluate rel tailpos local after body k
-        None -> Unknown
-      _ -> Unknown)
+        None -> Unknown)
+    CTuple sp t fields -> case pe-arg-list fields of
+      Some xs -> evaluate-list rel env next xs (\after values -> k after (CTuple sp t (pe-arg-spine sp values)))
+      None -> Unknown
+    CHandle _ _ label _ body (CHandler _ _ (CLambda _ _ ret-pat ret-body) _) ->
+      Scoped label (evaluate rel False env next body (\after v ->
+        case bind env [ret-pat] [v] of
+          Some local -> evaluate rel tailpos local after ret-body k
+          None -> Unknown))
     CPrimitive sp t op args -> case pe-arg-list args of
       Some xs -> evaluate-list rel env next xs (\after values -> observe after (CPrimitive sp t op (pe-arg-spine sp values)) k)
       None -> Unknown
@@ -248,7 +270,9 @@ evaluate rel tailpos env b term k =
     CRequire _ _ inner -> evaluate rel tailpos env next inner k
     CProved _ _ _ inner -> evaluate rel tailpos env next inner k
     CForget _ _ inner -> evaluate rel tailpos env next inner k
+    CCast _ _ inner -> evaluate rel tailpos env next inner k
     CRefine _ _ _ inner -> evaluate rel tailpos env next inner k
+    CRefineProof _ _ _ inner -> evaluate rel tailpos env next inner k
     CInt _ _ _ -> k next term
     CString _ _ _ -> k next term
     CChar _ _ _ -> k next term

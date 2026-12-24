@@ -250,3 +250,109 @@ fn issue_328_in_place_call_site_uniqueness_and_bounded_alloc() {
         0,
     );
 }
+
+#[test]
+fn issue_340_bounded_rejects_linear_param_and_fresh_outer_with_shared_tail() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    expect_err(
+        "issue-340-linear-param-in-bounded",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_340_linear_param_in_bounded"),
+        &["shared"],
+    );
+    expect_err(
+        "issue-340-fresh-outer-shared-tail",
+        common::cinch_corpus::source(
+            "alloc_fip_bounded",
+            "issue_340_fresh_outer_shared_tail_in_bounded",
+        ),
+        &["shared"],
+    );
+    expect_err(
+        "issue-340-let-fresh-outer-shared-tail",
+        common::cinch_corpus::source(
+            "alloc_fip_bounded",
+            "issue_340_let_fresh_outer_shared_tail_in_bounded",
+        ),
+        &["shared"],
+    );
+}
+
+#[test]
+fn issue_339_nested_call_moves_last_use_without_extra_dup() {
+    for case in ["issue_339_nested_call_param_move", "issue_339_nested_call_let_move"] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        if common::external_frontend::configured().unwrap().is_none() {
+            expect_ok(case, src, 0);
+            continue;
+        }
+        let dir = write_project(&[("Main.cinch", src)]);
+        let exe = dir.join("program");
+        assert_eq!(
+            common::build_executable_with_profile(
+                &dir,
+                "Main.cinch",
+                &exe,
+                &TargetProfile::native(),
+            )
+            .expect("build executable"),
+            0
+        );
+        let output = std::process::Command::new(&exe)
+            .env("CINCH_LEAK_CHECK", "1")
+            .env("CINCH_RC_DEBUG", "1")
+            .env("CINCH_ALLOC_STATS", "1")
+            .output()
+            .expect("run executable");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && log.contains("leaked=0"),
+            "{case}: unexpected exit or leak: {log}"
+        );
+        let blocks: usize = log
+            .split_once("header-blocks=")
+            .expect("header-blocks stat")
+            .1
+            .split_whitespace()
+            .next()
+            .expect("header-blocks count")
+            .parse()
+            .expect("parse header-blocks");
+        assert_eq!(
+            blocks, 1000,
+            "{case}: expected in-place reuse (1000 blocks), got {blocks} ({log})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// CT-197 (#265): path-sensitive `#[alloc("no-alloc-on-ok")]` and
+/// `#[alloc("bounded-on-ok(n)")]` contracts accept error-only allocations and
+/// zero-alloc tail loops, while rejecting shared-prefix allocations, reentrant
+/// self-calls, all-error functions, and unverified callees on the Ok path.
+#[test]
+fn ct197_path_sensitive_alloc_on_ok_contracts() {
+    let ok_src = common::cinch_corpus::source(
+        "alloc_fip_bounded",
+        "ct197_no_alloc_on_ok_accepts_err_alloc_and_loop",
+    );
+    expect_ok("ct197_ok", ok_src, 0);
+
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+
+    for (case, needle) in [
+        ("ct197_rejects_shared_prefix_alloc", "above the bound of 0"),
+        ("ct197_rejects_reentrant_self_call", "reentrant recursive call"),
+        ("ct197_rejects_all_error_function", "reachable non-error return path"),
+        ("ct197_rejects_unverified_callee_on_ok", "no verified allocation bound"),
+    ] {
+        expect_err(
+            case,
+            common::cinch_corpus::source("alloc_fip_bounded", case),
+            &[needle],
+        );
+    }
+}

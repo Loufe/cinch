@@ -55,13 +55,14 @@ import cinch/infer/driver (
   LawSampling, PreparedContracts, PreparedModule, check-data-closed, check-imported-instance-laws,
   check-law-instances, check-source-laws, check-source-rewrites, check-upgrade-declarations,
   codata-cycle-index, collect-instances-proof-todos, core-args-list, core-max-nat, ctor-list-has,
-  decl-callee-alloc-bound, ends-with-text, parse-alloc-bounded-hint, prepare-contract-usage,
-  prepare-module-with-goals, prepared-usage-read, projected-nominals, retain-mutation-laws,
-  source-native-proof-bounds, source-native-proof-type, unwrap-core-app
+  decl-callee-alloc-bound, ends-with-text, parse-alloc-bounded-hint, parse-alloc-bounded-on-ok-hint,
+  prepare-contract-usage, prepare-module-with-goals, prepared-usage-read, projected-nominals,
+  retain-mutation-laws, source-native-proof-bounds, source-native-proof-type, unwrap-core-app
 )
 import cinch/infer/expr (check, infer-closed-quotation)
 import cinch/infer/fip (
-  check-in-place-clauses, compute-in-place-reused-params, decl-is-in-place, eval-bounded-clauses
+  check-in-place-clauses, check-no-alloc-clauses, compute-in-place-reused-params, decl-is-in-place,
+  eval-bounded-clauses, eval-bounded-on-ok-clauses
 )
 import cinch/infer/imports (
   env-givens, env-inventory, indexed, is-corec-name, merge-mutation-state,
@@ -437,11 +438,9 @@ check-value-term def-sp word-bits no-alloc no-raw-ptr datas term st =
         other -> add-error sp "malformed val-static-addr" s0) in
       check-value-term sp word-bits no-alloc no-raw-ptr datas args s1
     CPrimitive sp ty "mut-borrow" args ->
-      let s1 = if no-alloc then add-error sp "heap allocation is forbidden in #[no-alloc] functions" s0 else s0 in
-      check-value-term sp word-bits no-alloc no-raw-ptr datas args s1
+      check-value-term sp word-bits no-alloc no-raw-ptr datas args s0
     CPrimitive sp ty "auto-borrow-mut-esc" args ->
-      let s1 = if no-alloc then add-error sp "heap allocation is forbidden in #[no-alloc] functions" s0 else s0 in
-      check-value-term sp word-bits no-alloc no-raw-ptr datas args s1
+      check-value-term sp word-bits no-alloc no-raw-ptr datas args s0
     CPrimitive sp ty "val-place-subborrow" (CArgument at place (CArgument bt (CString st2 sty path) (CArgumentsEnd end))) ->
       let dst-mut = case borrow-type-parts ty of Some (dm, _, _) -> dm; None -> False in
       let s1 = (case borrow-type-parts (core-type place) of
@@ -487,6 +486,11 @@ explicit-alloc-bound hints = foldl (\prior hint -> case parse-alloc-bounded-hint
   Some cap -> Some cap
   None -> prior) None hints
 
+explicit-alloc-bound-on-ok: list/List String -> Option (String, Nat)
+explicit-alloc-bound-on-ok hints = foldl (\prior hint -> case parse-alloc-bounded-on-ok-hint hint of
+  Some pair -> Some pair
+  None -> prior) None hints
+
 check-value-defs: Nat -> list/List Decl -> HashMap String (list/List String) -> list/List (String, list/List Nat) -> list/List CoreData -> list/List CoreDefinition -> Store -> Store
 check-value-defs word-bits ds indexed reused-map datas defs st = case defs of
   [] -> st
@@ -496,14 +500,19 @@ check-value-defs word-bits ds indexed reused-map datas defs st = case defs of
     let no-raw-ptr = elem "no-raw-ptr" hints in
     let s0 = if no-raw-ptr && type-has-raw-ptr (scheme-body sc) then add-error sp "`#[no-raw-ptr]` forbids raw pointers (`RawPtr`) in this function signature" st else st in
     let s1 = check-value-clauses word-bits no-alloc no-raw-ptr datas clauses s0 in
+    let s1b = if no-alloc then check-no-alloc-clauses name datas clauses s1 else s1 in
     let s2 = (case explicit-alloc-bound hints of
       Some cap ->
-        let (measured, sb) = eval-bounded-clauses name cap sc ds datas reused-map clauses s1 in
+        let (measured, sb) = eval-bounded-clauses name cap sc ds datas reused-map clauses s1b in
         if measured > cap then
           add-error sp ("`#[alloc \"bounded(" <> int-to-string (to-int cap) <> ")\"]` on " <> name <> " asserts bounded allocation: worst-case path allocates " <> int-to-string (to-int measured) <> " site(s), above the bound of " <> int-to-string (to-int cap)) sb
         else sb
-      None -> s1) in
-    let s3 = if elem "alloc=in-place" hints then check-in-place-clauses name sc ds datas reused-map clauses s2 else s2 in
+      None -> s1b) in
+    let s2b = (case explicit-alloc-bound-on-ok hints of
+      Some (label, cap) ->
+        eval-bounded-on-ok-clauses sp name label cap sc ds datas reused-map clauses s2
+      None -> s2) in
+    let s3 = if elem "alloc=in-place" hints then check-in-place-clauses name sc ds datas reused-map clauses s2b else s2b in
     check-value-defs word-bits ds indexed reused-map datas rest s3
 
 decl-is-foreign-import: String -> list/List Decl -> Bool

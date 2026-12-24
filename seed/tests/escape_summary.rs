@@ -12,7 +12,8 @@ fn run(case: &str, publish: bool, renamed: bool, rebuild: bool) {
                 .replace("relay ", "pass-on ")
                 .replace("relay:", "pass-on:")
                 .replace("export relay", "export pass-on")
-                .replace("add", "offset")
+                .replace("add ", "offset ")
+                .replace("add:", "offset:")
                 .replace("decide", "choose-step")
         } else {
             src.to_string()
@@ -123,8 +124,59 @@ fn separate_publication_edges() {
 fn local_alias_destinations() {
     let files =
         common::cinch_corpus::project_files("escape_summary", source("escape_summary", "local"));
-    let (exit, _, _) = common::source_frontend::run_project_ir_at_scope(&files, true).unwrap();
+    let (exit, _, ir) = common::source_frontend::run_project_ir_at_scope(&files, true).unwrap();
     assert_eq!(exit, 0);
+    if common::external_frontend::configured().unwrap().is_some() {
+        let direct = ir
+            .split("\ndefine ")
+            .find(|b| b.lines().next().unwrap_or("").contains(".direct"))
+            .expect("direct definition")
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(!direct.contains("@__apply"), "{direct}");
+        assert!(
+            !direct.contains("alloc.closure") && !direct.contains("cinch_alloc_shaped"),
+            "{direct}"
+        );
+    }
+}
+
+#[test]
+fn case_and_intervening_let_sink_partial_escape() {
+    let dir = common::project(
+        "escape_summary_case_sink",
+        &[("Main.cinch", source("escape_summary", "case_sink"))],
+    );
+    let exe = dir.join("program");
+    let profile = cinch::core::TargetProfile::native();
+    assert_eq!(
+        common::build_executable_with_profile(&dir, "Main.cinch", &exe, &profile).unwrap(),
+        0
+    );
+    let out = Command::new(&exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .env("CINCH_ALLOC_STATS", "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && log.contains("leaked=0"), "{log}");
+    if common::external_frontend::configured().unwrap().is_some() {
+        let ir = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+        let sink_ctor = ir
+            .split("\ndefine ")
+            .find(|b| b.lines().next().unwrap_or("").contains("sink$2dctor$2dcase"))
+            .expect("sink-ctor-case")
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            !sink_ctor.contains("alloc.ctor") && !sink_ctor.contains("cinch_alloc_shaped"),
+            "sunk constructor scrutinized in all using arms must not heap-allocate:\n{sink_ctor}"
+        );
+    }
+    common::cleanup(&dir);
 }
 
 #[test]

@@ -102,7 +102,7 @@ data LssDefInfo = {
   eligible-target: Bool,
   is-mono-plain: Bool,
   is-external: Bool,
-  forwarding-head: Option CoreTerm,
+  forwarding-head: Option (list/List CorePattern, CoreTerm, list/List CoreTerm),
 }
 data LssStats = {
   st-devirt-calls: Nat,
@@ -421,20 +421,72 @@ lss-index-instances instances (methods-map, method-set) = case instances of
         ) else (methods-map, method-set) in
     lss-index-instances rest next
 
--- Only positional forwarding is transparent. A local head consumes the
--- first formal, while a global head consumes no formals itself.
-positional: list/List CorePattern -> list/List CoreTerm -> Bool
-positional pats args = case (pats, args) of
-  ([], []) -> True
-  ((CPVar _ _ id _) : ps, (CLocal _ _ key _ []) : xs) -> id == key && positional ps xs
+-- Pure forwarding wrappers may pre-supply closed constants/globals, reorder or
+-- drop pure formals, or peel monomorphic local variable aliases, provided no
+-- formal is duplicated across the forwarded spine.
+is-formal-id: Nat -> list/List CorePattern -> Bool
+is-formal-id key pats = case pats of
+  [] -> False
+  CPVar _ _ id _ : rest -> id == key || is-formal-id key rest
+  _ : rest -> is-formal-id key rest
+
+count-formal-uses: Nat -> list/List CoreTerm -> Nat
+count-formal-uses key terms = case terms of
+  [] -> 0
+  CLocal _ _ id _ [] : rest -> (if id == key then 1 else 0) + count-formal-uses key rest
+  _ : rest -> count-formal-uses key rest
+
+formals-affine: list/List CorePattern -> list/List CoreTerm -> Bool
+formals-affine pats terms = case pats of
+  [] -> True
+  CPVar _ _ id _ : rest -> count-formal-uses id terms <= 1 && formals-affine rest terms
+  CPWild _ _ : rest -> formals-affine rest terms
   _ -> False
 
-detect-forwarder: list/List CorePattern -> CoreTerm -> Option CoreTerm
-detect-forwarder pats body = case pe-spine body [] of
-  (head, args) -> case head of
-    CLocal _ _ _ _ [] | positional pats (head : args) -> Some head
-    CUse _ _ _ _ [] | positional pats args -> Some head
-    _ -> None
+resolve-fwd-atom: HashMap Nat CoreTerm -> CoreTerm -> CoreTerm
+resolve-fwd-atom aliases term = case term of
+  CLocal _ _ id _ [] ->
+    case hash-map/lookup id aliases of
+      Some orig -> orig
+      None -> term
+  _ -> term
+
+valid-fwd-arg: list/List CorePattern -> CoreTerm -> Bool
+valid-fwd-arg pats term = case term of
+  CLocal _ _ id _ [] -> is-formal-id id pats
+  CUse _ _ _ role [] -> role == "value" || role == "external" || role == "constructor"
+  CInt _ _ _ -> True
+  CString _ _ _ -> True
+  CChar _ _ _ -> True
+  CSymbol _ _ _ -> True
+  CUnit _ _ -> True
+  _ -> False
+
+#[diverges]
+peel-fwd-lets: HashMap Nat CoreTerm -> CoreTerm -> (HashMap Nat CoreTerm, CoreTerm)
+peel-fwd-lets aliases term = case term of
+  CLet _ _ alias _ sc (CLocal sp ty src nm []) rest ->
+    case (scheme-params sc, scheme-requirements sc) of
+      ([], []) ->
+        let resolved = resolve-fwd-atom aliases (CLocal sp ty src nm [])
+        in peel-fwd-lets (hash-map/insert alias resolved aliases) rest
+      _ -> (aliases, term)
+  _ -> (aliases, term)
+
+detect-forwarder: list/List CorePattern -> CoreTerm -> Option (list/List CorePattern, CoreTerm, list/List CoreTerm)
+detect-forwarder pats body =
+  let (aliases, core) = peel-fwd-lets empty body
+  in case pe-spine core [] of
+    (raw-head, raw-args) ->
+      let head = resolve-fwd-atom aliases raw-head
+          args = map (resolve-fwd-atom aliases) raw-args
+          head-ok = case head of
+            CLocal _ _ id _ [] -> is-formal-id id pats
+            CUse _ _ _ role [] -> role == "value" || role == "external"
+            _ -> False
+      in if head-ok && all (valid-fwd-arg pats) args && formals-affine pats (head : args) then
+           Some (pats, head, args)
+         else None
 
 lss-index-defs-info: HashMap String Bool -> HashMap String Bool -> HashMap String Bool -> list/List CoreDefinition -> HashMap String LssDefInfo -> HashMap String LssDefInfo
 lss-index-defs-info non-words opaque-set inst-method-set defs acc = case defs of
@@ -852,13 +904,16 @@ first-callback st reason i args = case args of
     LssLamKnown (target : _) -> record-loss st (reason <> " arg=" <> nat-to-string i <> " target=" <> target.fn-name)
     _ -> first-callback st reason (i + 1) rest
 
-branch-result: LssState -> Nat -> LssVal -> LssVal -> (LssState, Nat, LssVal)
-branch-result st sid yes no =
+branch-result-at: String -> LssState -> Nat -> LssVal -> LssVal -> (LssState, Nat, LssVal)
+branch-result-at site st sid yes no =
   let joined = lss-join yes no
       next = case (st.first-loss, joined.lams, yes.lams, no.lams) of
-        (None, LssLamTop, LssLamKnown _, LssLamKnown _) -> record-loss st "budget at=if"
+        (None, LssLamTop, LssLamKnown _, LssLamKnown _) -> record-loss st ("budget at=" <> site)
         _ -> st
   in (next, sid, joined)
+
+branch-result: LssState -> Nat -> LssVal -> LssVal -> (LssState, Nat, LssVal)
+branch-result st sid yes no = branch-result-at "if" st sid yes no
 
 -- Abstract indirect call transfer
 lss-apply-indirect: LssCtx -> LssVal -> list/List LssVal -> LssState -> (LssState, LssVal)
@@ -1260,7 +1315,9 @@ lss-eval-alts ctx env gdicts scrut st sid alts acc = case alts of
               (st1, sid1, _) -> lss-eval ctx arm-env gdicts st1 sid1 inner
           other -> lss-eval ctx arm-env gdicts st sid body in
     case next of
-      (st1, sid1, bv) -> lss-eval-alts ctx env gdicts scrut st1 sid1 rest (lss-join acc bv)
+      (st1, sid1, bv) ->
+        case branch-result-at "case" st1 sid1 acc bv of
+          (st2, sid2, joined) -> lss-eval-alts ctx env gdicts scrut st2 sid2 rest joined
   other -> (st, sid, acc)
 
 lss-rec-env: CoreTerm -> HashMap Nat LssVal -> HashMap Nat LssVal

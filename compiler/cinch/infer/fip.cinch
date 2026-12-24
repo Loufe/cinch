@@ -2,11 +2,13 @@ import algebra/semigroup
 import cinch/ast (DInlineHint, Decl)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
-  CChar, CInt, CString, CSymbol, CUnit, CAlternative, CApply, CApplyEff, CCase, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs,
-  CPConstructor, CPField, CPTuple, CPVar, CPrimitive, CQualifiedUse, CRecursiveFunctions,
-  CRecursiveValues, CTuple, CUse, CoreData, CorePattern, CoreTerm, NicheData, PolyNicheData,
-  TransparentData, UnboxedData, ValueData, core-data-constructors, core-data-layout,
-  recursive-member-use, term-children
+  CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge,
+  CErasedApply, CForget, CGuard, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor,
+  CPField, CPTuple, CPVar, CPolyElim, CPrimitive, CProved, CQualElim, CQualifiedUse,
+  CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CString, CSymbol,
+  CTuple, CUnit, CUse, CoreData, CorePattern, CoreTerm, NicheData, PolyNicheData, TransparentData,
+  UnboxedData, ValueData, core-data-constructors, core-data-layout, recursive-member-use,
+  term-children
 )
 import cinch/export-type (defining-name)
 import cinch/infer/driver (
@@ -29,10 +31,10 @@ import text/lex/token (Span)
 import text/scan (string-starts-with)
 import text/show (int-to-string)
 
-export CallArgKind (..), check-in-place-clauses, compute-in-place-reused-params,
-  core-allocating-prim, core-cow-callback-index, core-cow-inplace-callee, core-zero-alloc-callee,
-  decl-is-in-place, decl-is-in-place-or-no-alloc, decl-is-no-alloc, eval-bounded-clauses,
-  is-elided-ctor-in-datas
+export CallArgKind (..), check-in-place-clauses, check-no-alloc-clauses,
+  compute-in-place-reused-params, core-allocating-prim, core-cow-callback-index,
+  core-cow-inplace-callee, core-zero-alloc-callee, decl-is-in-place, decl-is-in-place-or-no-alloc,
+  decl-is-no-alloc, eval-bounded-clauses, eval-bounded-on-ok-clauses, is-elided-ctor-in-datas
 
 -- Classification of a call-site argument for `#[alloc("in-place")]` and
 -- `#[alloc("bounded(n)")]` uniqueness checking (GitHub issue #328).
@@ -208,20 +210,60 @@ collect-local-uses-list terms acc = case terms of
 -- Reuse may descend into any child. Constructing just the outer cell
 -- gives no guarantee about the tail of a list or the fields of a tuple.
 #[diverges]
-is-fresh-unique-core: CoreTerm -> Bool
-is-fresh-unique-core term =
-  let (head, args) = unwrap-core-app term [] in
-  case head of
-    CUse _ _ _ "constructor" _ -> all is-fresh-unique-core args
-    CQualifiedUse _ _ _ "constructor" _ _ -> all is-fresh-unique-core args
-    other -> case term of
-      CTuple _ _ fields -> all is-fresh-unique-core (core-args-list fields)
-      CInt _ _ _ -> True
-      CChar _ _ _ -> True
-      CString _ _ _ -> True
-      CSymbol _ _ _ -> True
-      CUnit _ _ -> True
-      _ -> False
+are-deep-unique-args: Bool -> ArgEnv -> list/List CoreTerm -> list/List CoreTerm -> Nat -> Bool
+are-deep-unique-args allow-param env all-args rem idx = case rem of
+  [] -> True
+  first : rest ->
+    let sib-ids = foldl (\acc pair -> case pair of
+          (j, a) -> if j == idx then acc else collect-local-uses a acc) env.ae-later-used (indexed-terms 0 all-args)
+        env-sub = ArgEnv env.ae-used-before sib-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots
+        used1 = collect-local-uses first env.ae-used-before
+        env-next = ArgEnv used1 env.ae-later-used env.ae-unique-locals env.ae-param-info env.ae-var-roots
+    in is-deep-unique-core allow-param env-sub first
+      && are-deep-unique-args allow-param env-next all-args rest (idx + 1)
+
+#[diverges]
+is-deep-unique-core: Bool -> ArgEnv -> CoreTerm -> Bool
+is-deep-unique-core allow-param env term = case term of
+  CForget _ _ inner -> is-deep-unique-core allow-param env inner
+  CCast _ _ inner -> is-deep-unique-core allow-param env inner
+  CProved _ _ _ inner -> is-deep-unique-core allow-param env inner
+  CRefine _ _ _ inner -> is-deep-unique-core allow-param env inner
+  CRefineProof _ _ _ inner -> is-deep-unique-core allow-param env inner
+  CRequire _ _ inner -> is-deep-unique-core allow-param env inner
+  CDischarge _ _ _ _ inner -> is-deep-unique-core allow-param env inner
+  CTuple _ _ fields ->
+    let items = core-args-list fields in
+    are-deep-unique-args allow-param env items items 0
+  other ->
+    let (head, args) = unwrap-core-app term [] in
+    case head of
+      CUse _ _ _ "constructor" _ ->
+        are-deep-unique-args allow-param env args args 0
+      CQualifiedUse _ _ _ "constructor" _ _ ->
+        are-deep-unique-args allow-param env args args 0
+      other2 -> case args of
+        [] -> case term of
+          CLocal _ _ id _ _ ->
+            if elem id env.ae-used-before || elem id env.ae-later-used then False
+            else if elem id env.ae-unique-locals then True
+            else if allow-param then
+              (case hash-map/lookup id env.ae-param-info of
+                Some _ -> True
+                None -> case hash-map/lookup id env.ae-var-roots of Some _ -> True; None -> False)
+            else False
+          CPrimitive _ _ op pargs ->
+            let items = core-args-list pargs in
+            core-allocating-prim op && are-deep-unique-args allow-param env items items 0
+          CUse _ _ _ role _ -> role == "constructor"
+          CQualifiedUse _ _ _ role _ _ -> role == "constructor"
+          CInt _ _ _ -> True
+          CChar _ _ _ -> True
+          CString _ _ _ -> True
+          CSymbol _ _ _ -> True
+          CUnit _ _ -> True
+          _ -> False
+        _ -> False
 
 uses-in-other-args: Nat -> Nat -> list/List CoreTerm -> Nat -> Bool
 uses-in-other-args target self-idx args idx = case args of
@@ -231,10 +273,9 @@ uses-in-other-args target self-idx args idx = case args of
     else if recursive-member-use target first then True
     else uses-in-other-args target self-idx rest (idx + 1)
 
-classify-core-arg: ArgEnv -> CoreTerm -> Nat -> list/List CoreTerm -> CallArgKind
-classify-core-arg env arg arg-idx all-args =
-  if is-fresh-unique-core arg then ArgFreshUnique
-  else case arg of
+classify-core-arg: Bool -> ArgEnv -> CoreTerm -> Nat -> list/List CoreTerm -> CallArgKind
+classify-core-arg allow-param env arg arg-idx all-args =
+  case arg of
     CLocal _ _ id name _ ->
       let in-before = elem id env.ae-used-before
           in-later = elem id env.ae-later-used
@@ -249,11 +290,17 @@ classify-core-arg env arg arg-idx all-args =
             Some pidx -> ArgParam pidx name False
             None -> ArgSharedOrBorrowed name
     other ->
-      let (h, _) = unwrap-core-app arg [] in
-      case h of
-        CUse _ _ (GlobalSymbol callee) _ _ -> ArgCallResult callee
-        CQualifiedUse _ _ (GlobalSymbol callee) _ _ _ -> ArgCallResult callee
-        other2 -> ArgSharedOrBorrowed "<expr>"
+      let sib-ids = foldl (\acc pair -> case pair of
+            (j, a) -> if j == arg-idx then acc else collect-local-uses a acc) env.ae-later-used (indexed-terms 0 all-args)
+          env-arg = ArgEnv env.ae-used-before sib-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots
+      in
+      if is-deep-unique-core allow-param env-arg arg then ArgFreshUnique
+      else
+        let (h, _) = unwrap-core-app arg [] in
+        case h of
+          CUse _ _ (GlobalSymbol callee) role _ | role /= "constructor" -> ArgCallResult callee
+          CQualifiedUse _ _ (GlobalSymbol callee) role _ _ | role /= "constructor" -> ArgCallResult callee
+          other2 -> ArgSharedOrBorrowed "<expr>"
 
 arg-root-of: ArgEnv -> CoreTerm -> Option Nat
 arg-root-of env arg = case arg of
@@ -540,7 +587,7 @@ check-bounded-in-place-params sp def-name cap callee env args params st = case p
   pidx : rest ->
     let s1 = (case nth-term pidx args of
           Some arg ->
-            let kind = classify-core-arg env arg pidx args
+            let kind = classify-core-arg False env arg pidx args
             in check-bounded-reused-arg sp def-name cap callee pidx kind st
           None ->
             add-error sp ("`#[alloc \"bounded(" <> int-to-string (to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: partial call to `#[alloc(\"in-place\")]` callee `" <> callee <> "` cannot prove reused argument is unique") st)
@@ -550,7 +597,7 @@ check-bounded-in-place-all: Span -> String -> Nat -> String -> ArgEnv -> list/Li
 check-bounded-in-place-all sp def-name cap callee env args idx st = case args of
   [] -> st
   first : rest ->
-    let kind = classify-core-arg env first idx args
+    let kind = classify-core-arg False env first idx args
         s1 = check-bounded-reused-arg sp def-name cap callee idx kind st
     in check-bounded-in-place-all sp def-name cap callee env rest (idx + 1) s1
 
@@ -579,7 +626,7 @@ check-fip-in-place-params sp def-name ds callee env args params st = case params
   pidx : rest ->
     let s1 = (case nth-term pidx args of
           Some arg ->
-            let kind = classify-core-arg env arg pidx args
+            let kind = classify-core-arg True env arg pidx args
             in check-fip-reused-arg sp def-name ds callee pidx kind st
           None -> st)
     in check-fip-in-place-params sp def-name ds callee env args rest s1
@@ -588,7 +635,7 @@ check-fip-in-place-all: Span -> String -> list/List Decl -> String -> ArgEnv -> 
 check-fip-in-place-all sp def-name ds callee env args idx st = case args of
   [] -> st
   first : rest ->
-    let kind = classify-core-arg env first idx args
+    let kind = classify-core-arg True env first idx args
         s1 = check-fip-reused-arg sp def-name ds callee idx kind st
     in check-fip-in-place-all sp def-name ds callee env rest (idx + 1) s1
 
@@ -662,7 +709,7 @@ eval-bounded-term def-name cap ds datas reused-map env term st = case term of
     let env-rhs = ArgEnv env.ae-used-before body-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots in
     let (n1, env1, s1) = eval-bounded-term def-name cap ds datas reused-map env-rhs rhs st in
     let uniq1 =
-          if is-fresh-unique-core rhs then insert-nat-unique id env.ae-unique-locals
+          if is-deep-unique-core False env-rhs rhs then insert-nat-unique id env.ae-unique-locals
           else case rhs of
             CLocal _ _ rid _ _ ->
               if elem rid env.ae-unique-locals && bool/not (elem rid env.ae-used-before) && bool/not (elem rid body-ids)
@@ -889,7 +936,7 @@ check-in-place-term def-name ds datas reused-map env term credits st = case term
     let env-rhs = ArgEnv env.ae-used-before body-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots in
     let (c1, env1, s1) = check-in-place-term def-name ds datas reused-map env-rhs rhs credits s0 in
     let uniq1 =
-          if is-fresh-unique-core rhs then insert-nat-unique id env.ae-unique-locals
+          if is-deep-unique-core True env-rhs rhs then insert-nat-unique id env.ae-unique-locals
           else case rhs of
             CLocal _ _ rid _ _ ->
               if elem rid env.ae-unique-locals && bool/not (elem rid env.ae-used-before) && bool/not (elem rid body-ids)
@@ -983,3 +1030,381 @@ check-in-place-clauses-loop def-name lin-flags ds datas reused-map clauses st = 
     let env = init-param-env-from-pats 0 lin-flags ps empty-arg-env in
     let (_, _, s1) = check-in-place-term def-name ds datas reused-map env body earned st in
     check-in-place-clauses-loop def-name lin-flags ds datas reused-map rest s1
+
+-- ------------------------------------------------------------------
+-- `#[no-alloc]` (JPL Rule 3) heap-construction refusal on Stage 3
+-- ------------------------------------------------------------------
+
+is-arrow-utype: UType -> Bool
+is-arrow-utype ty = case ty of
+  UForall _ body -> is-arrow-utype body
+  UQual _ body -> is-arrow-utype body
+  UUsageArrow _ arrow -> is-arrow-utype arrow
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  UPi _ _ _ _ _ -> True
+  UProofFun _ _ body -> is-arrow-utype body
+  other -> False
+
+#[diverges]
+check-no-alloc-terms: String -> list/List CoreData -> list/List CoreTerm -> Store -> Store
+check-no-alloc-terms def-name datas terms st = case terms of
+  [] -> st
+  first : rest -> check-no-alloc-terms def-name datas rest (check-no-alloc-term def-name datas first st)
+
+#[diverges]
+check-no-alloc-alts: String -> list/List CoreData -> CoreTerm -> Store -> Store
+check-no-alloc-alts def-name datas alts st = case alts of
+  CAlternative _ _ body rest -> check-no-alloc-alts def-name datas rest (check-no-alloc-term def-name datas body st)
+  other -> st
+
+#[diverges]
+check-no-alloc-term: String -> list/List CoreData -> CoreTerm -> Store -> Store
+check-no-alloc-term def-name datas term st = case term of
+  CScope _ _ _ _ (CLambda _ _ _ body) ->
+    check-no-alloc-term def-name datas body st
+  CPrimitive _ _ "val-local-scope" (CArgument _ (CLambda _ _ _ body) (CArgumentsEnd _)) ->
+    check-no-alloc-term def-name datas body st
+  CPrimitive sp _ op args ->
+    let items = core-args-list args
+        s1 =
+          if core-allocating-prim op || op == "auto-borrow-mut-esc" then
+            add-error sp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): `" <> op <> "` allocates heap memory here") st
+          else st
+    in check-no-alloc-terms def-name datas items s1
+  CTuple sp _ fields ->
+    let items = core-args-list fields
+        s1 =
+          if length-nat items > 0 then
+            add-error sp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): tuple is constructed here") st
+          else st
+    in check-no-alloc-terms def-name datas items s1
+  CLambda sp _ _ body ->
+    check-no-alloc-term def-name datas body
+      (add-error sp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): closure is constructed here") st)
+  CRecursiveValues sp _ _ binds body ->
+    check-no-alloc-term def-name datas body
+      (check-no-alloc-term def-name datas binds
+        (add-error sp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): recursive value box is constructed here") st))
+  CRecursiveFunctions sp _ binds body ->
+    check-no-alloc-term def-name datas body
+      (check-no-alloc-term def-name datas binds
+        (add-error sp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): recursive closure is constructed here") st))
+  CCase _ _ scrut alts ->
+    check-no-alloc-alts def-name datas alts (check-no-alloc-term def-name datas scrut st)
+  CApply _ _ _ _ -> check-no-alloc-app def-name datas term st
+  CApplyEff _ _ _ _ _ -> check-no-alloc-app def-name datas term st
+  CUse sp ty (GlobalSymbol cname) "constructor" _ ->
+    if is-arrow-utype ty && bool/not (is-elided-ctor-in-datas datas cname) then
+      add-error sp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): `" <> cname <> "` is constructed here") st
+    else st
+  CQualifiedUse sp ty (GlobalSymbol cname) "constructor" _ _ ->
+    if is-arrow-utype ty && bool/not (is-elided-ctor-in-datas datas cname) then
+      add-error sp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): `" <> cname <> "` is constructed here") st
+    else st
+  other -> check-no-alloc-terms def-name datas (term-children other) st
+
+#[diverges]
+check-no-alloc-app: String -> list/List CoreData -> CoreTerm -> Store -> Store
+check-no-alloc-app def-name datas term st =
+  let (head, args) = unwrap-core-app term []
+      s1 = check-no-alloc-terms def-name datas args st
+  in case head of
+    CUse hsp _ (GlobalSymbol cname) "constructor" _ ->
+      if length-nat args > 0 && bool/not (is-elided-ctor-in-datas datas cname) then
+        add-error hsp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): `" <> cname <> "` is constructed here") s1
+      else s1
+    CQualifiedUse hsp _ (GlobalSymbol cname) "constructor" _ _ ->
+      if length-nat args > 0 && bool/not (is-elided-ctor-in-datas datas cname) then
+        add-error hsp ("`#[no-alloc]` on " <> def-name <> " asserts the no-allocation rule (JPL rule 3): `" <> cname <> "` is constructed here") s1
+      else s1
+    other -> check-no-alloc-term def-name datas head s1
+
+check-no-alloc-clauses: String -> list/List CoreData -> list/List CoreClause -> Store -> Store
+check-no-alloc-clauses def-name datas clauses st = case clauses of
+  [] -> st
+  (CoreClause _ _ body) : rest ->
+    check-no-alloc-clauses def-name datas rest (check-no-alloc-term def-name datas body st)
+
+-- ------------------------------------------------------------------
+-- `#[alloc("no-alloc-on-ok")]` and `#[alloc("bounded-on-ok(n)")]` (CT-197)
+-- ------------------------------------------------------------------
+
+is-self-callee: String -> String -> Bool
+is-self-callee def-name callee =
+  callee == def-name || ends-with-text callee ("." <> def-name) || ends-with-text def-name ("." <> callee)
+
+#[diverges]
+term-calls-self: String -> CoreTerm -> Bool
+term-calls-self def-name term = case term of
+  CUse _ _ (GlobalSymbol name) role _ -> role /= "constructor" && is-self-callee def-name name
+  CQualifiedUse _ _ (GlobalSymbol name) role _ _ -> role /= "constructor" && is-self-callee def-name name
+  CAlternative _ _ body rest -> term-calls-self def-name body || term-calls-self def-name rest
+  other -> any (term-calls-self def-name) (term-children other)
+
+is-err-ctor-name: String -> Bool
+is-err-ctor-name cname =
+  cname == "Err" || ends-with-text cname ".Err" || ends-with-text cname "/Err" || ends-with-text cname "$2eErr"
+
+is-abort-callee-name: String -> Bool
+is-abort-callee-name name =
+  name == "panic" || name == "abort" || name == "throw" || name == "fail"
+    || ends-with-text name ".panic" || ends-with-text name ".abort" || ends-with-text name ".throw" || ends-with-text name ".fail"
+    || ends-with-text name "/panic" || ends-with-text name "/abort" || ends-with-text name "/throw" || ends-with-text name "/fail"
+    || ends-with-text name "$2epanic" || ends-with-text name "$2eabort" || ends-with-text name "$2ethrow" || ends-with-text name "$2efail"
+
+#[diverges]
+are-all-alts-exceptional: String -> Bool -> CoreTerm -> Bool
+are-all-alts-exceptional def-name seen alts = case alts of
+  CAlternative _ _ body rest ->
+    is-exceptional-exit-term def-name body && are-all-alts-exceptional def-name True rest
+  other -> seen
+
+-- Least-fixed-point predecessor exemption: a tail subtree is exempt iff every
+-- outgoing path terminates exclusively in `Err` or `panic`/`abort`/`throw`,
+-- and no reentrant or cyclic call back into `def-name` occurs in the subtree.
+#[diverges]
+is-exceptional-exit-term: String -> CoreTerm -> Bool
+is-exceptional-exit-term def-name term =
+  if term-calls-self def-name term then False
+  else case term of
+    CForget _ _ inner -> is-exceptional-exit-term def-name inner
+    CCast _ _ inner -> is-exceptional-exit-term def-name inner
+    CProved _ _ _ inner -> is-exceptional-exit-term def-name inner
+    CRefine _ _ _ inner -> is-exceptional-exit-term def-name inner
+    CRefineProof _ _ _ inner -> is-exceptional-exit-term def-name inner
+    CRequire _ _ inner -> is-exceptional-exit-term def-name inner
+    CDischarge _ _ _ _ inner -> is-exceptional-exit-term def-name inner
+    CPolyElim _ _ inner _ -> is-exceptional-exit-term def-name inner
+    CQualElim _ _ inner _ -> is-exceptional-exit-term def-name inner
+    CErasedApply _ _ _ inner _ -> is-exceptional-exit-term def-name inner
+    CLet _ _ _ _ _ _ body -> is-exceptional-exit-term def-name body
+    CGuard _ _ _ body -> is-exceptional-exit-term def-name body
+    CIf _ _ _ t1 t2 -> is-exceptional-exit-term def-name t1 && is-exceptional-exit-term def-name t2
+    CCase _ _ _ alts -> are-all-alts-exceptional def-name False alts
+    CPrimitive _ _ op _ -> op == "panic" || op == "abort" || op == "unreachable"
+    other ->
+      let (head, _) = unwrap-core-app term [] in
+      case head of
+        CUse _ _ (GlobalSymbol cname) "constructor" _ -> is-err-ctor-name cname
+        CQualifiedUse _ _ (GlobalSymbol cname) "constructor" _ _ -> is-err-ctor-name cname
+        CUse _ _ (GlobalSymbol callee) _ _ -> is-abort-callee-name callee
+        CQualifiedUse _ _ (GlobalSymbol callee) _ _ _ -> is-abort-callee-name callee
+        CMethod _ _ mname _ _ _ _ -> is-abort-callee-name mname
+        other2 -> False
+
+#[diverges]
+check-non-tail-no-reentry: String -> String -> CoreTerm -> Store -> Store
+check-non-tail-no-reentry def-name label term st = case term of
+  CUse sp _ (GlobalSymbol name) role _ ->
+    if role /= "constructor" && is-self-callee def-name name then
+      add-error sp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " forbids reentrant recursive call to `" <> def-name <> "`") st
+    else st
+  CQualifiedUse sp _ (GlobalSymbol name) role _ _ ->
+    if role /= "constructor" && is-self-callee def-name name then
+      add-error sp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " forbids reentrant recursive call to `" <> def-name <> "`") st
+    else st
+  CAlternative _ _ body rest ->
+    check-non-tail-no-reentry def-name label rest (check-non-tail-no-reentry def-name label body st)
+  other ->
+    foldl (\acc child -> check-non-tail-no-reentry def-name label child acc) st (term-children other)
+
+#[diverges]
+eval-on-ok-non-tail-args: String -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> list/List CoreTerm -> list/List CoreTerm -> Nat -> Store -> (Nat, ArgEnv, Store)
+eval-on-ok-non-tail-args def-name label cap ds datas reused-map env all-args rem idx st = case rem of
+  [] -> (0, env, st)
+  first : rest ->
+    let sib-ids = foldl (\acc pair -> case pair of
+          (j, a) -> if j == idx then acc else collect-local-uses a acc) env.ae-later-used (indexed-terms 0 all-args)
+        env-sub = ArgEnv env.ae-used-before sib-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots
+        (n1, _, _, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env-sub first st
+        used1 = collect-local-uses first env.ae-used-before
+        env-next = ArgEnv used1 env.ae-later-used env.ae-unique-locals env.ae-param-info env.ae-var-roots
+        (n2, env-fin, s2) = eval-on-ok-non-tail-args def-name label cap ds datas reused-map env-next all-args rest (idx + 1) s1
+    in (n1 + n2, env-fin, s2)
+
+#[diverges]
+eval-on-ok-non-tail-terms: String -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> list/List CoreTerm -> Store -> (Nat, ArgEnv, Store)
+eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env terms st = case terms of
+  [] -> (0, env, st)
+  first : rest ->
+    let (n1, _, env1, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env first st
+        (n2, env2, s2) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env1 rest s1
+    in (n1 + n2, env2, s2)
+
+#[diverges]
+eval-on-ok-alts: Bool -> Nat -> String -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> CoreTerm -> Store -> (Nat, Bool, Store)
+eval-on-ok-alts in-tail prefix-cost def-name label cap ds datas reused-map env alts st = case alts of
+  CAlternative _ _ body rest ->
+    let (n1, ok1, _, s1) = eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env body st
+        (n2, ok2, s2) = eval-on-ok-alts in-tail prefix-cost def-name label cap ds datas reused-map env rest s1
+        best =
+          if ok1 && ok2 then core-max-nat n1 n2
+          else if ok1 then n1
+          else if ok2 then n2
+          else core-max-nat n1 n2
+    in (best, ok1 || ok2, s2)
+  other -> (0, False, st)
+
+#[diverges]
+eval-on-ok-term: Bool -> Nat -> String -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> CoreTerm -> Store -> (Nat, Bool, ArgEnv, Store)
+eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env term st =
+  if in-tail && is-exceptional-exit-term def-name term then
+    (0, False, env, st)
+  else case term of
+    CForget _ _ inner -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CCast _ _ inner -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CProved _ _ _ inner -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CRefine _ _ _ inner -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CRefineProof _ _ _ inner -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CRequire _ _ inner -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CDischarge _ _ _ _ inner -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CPolyElim _ _ inner _ -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CQualElim _ _ inner _ -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CErasedApply _ _ _ inner _ -> eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env inner st
+    CLocal _ _ id _ _ ->
+      (0, True, ArgEnv (insert-nat-unique id env.ae-used-before) env.ae-later-used env.ae-unique-locals env.ae-param-info env.ae-var-roots, st)
+    CApply sp _ _ _ -> eval-on-ok-app in-tail prefix-cost sp def-name label cap ds datas reused-map env term st
+    CApplyEff sp _ _ _ _ -> eval-on-ok-app in-tail prefix-cost sp def-name label cap ds datas reused-map env term st
+    CIf _ _ cond t1 t2 ->
+      let (nc, _, env1, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env cond st
+          p1 = prefix-cost + nc
+          (nt, okt, _, s2) = eval-on-ok-term in-tail p1 def-name label cap ds datas reused-map env1 t1 s1
+          (ne, oke, _, s3) = eval-on-ok-term in-tail p1 def-name label cap ds datas reused-map env1 t2 s2
+          branch-cost =
+            if okt && oke then core-max-nat nt ne
+            else if okt then nt
+            else if oke then ne
+            else core-max-nat nt ne
+      in (nc + branch-cost, okt || oke, env1, s3)
+    CCase _ _ scrut alts ->
+      let alt-ids = collect-local-uses alts env.ae-later-used
+          env-sc = ArgEnv env.ae-used-before alt-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots
+          (ns, _, env1, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env-sc scrut st
+          env-alt = ArgEnv env1.ae-used-before env.ae-later-used env.ae-unique-locals env.ae-param-info env.ae-var-roots
+          (na, oka, s2) = eval-on-ok-alts in-tail (prefix-cost + ns) def-name label cap ds datas reused-map env-alt alts s1
+      in (ns + na, oka, env-alt, s2)
+    CLet _ _ id _ _ rhs body ->
+      let body-ids = remove-id id (collect-local-uses body env.ae-later-used)
+          env-rhs = ArgEnv env.ae-used-before body-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots
+          (n1, _, env1, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env-rhs rhs st
+          uniq1 =
+            if is-deep-unique-core False env-rhs rhs then insert-nat-unique id env.ae-unique-locals
+            else case rhs of
+              CLocal _ _ rid _ _ ->
+                if elem rid env.ae-unique-locals && bool/not (elem rid env.ae-used-before) && bool/not (elem rid body-ids)
+                then insert-nat-unique id env.ae-unique-locals
+                else remove-id id env.ae-unique-locals
+              other -> remove-id id env.ae-unique-locals
+          env-body = ArgEnv (remove-id id env1.ae-used-before) env.ae-later-used uniq1 env.ae-param-info env.ae-var-roots
+          (n2, ok2, env2, s2) = eval-on-ok-term in-tail (prefix-cost + n1) def-name label cap ds datas reused-map env-body body s1
+      in (n1 + n2, ok2, env2, s2)
+    CGuard _ _ g body ->
+      let (n1, _, env1, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env g st
+          (n2, ok2, env2, s2) = eval-on-ok-term in-tail (prefix-cost + n1) def-name label cap ds datas reused-map env1 body s1
+      in (n1 + n2, ok2, env2, s2)
+    CTuple _ _ fields ->
+      let items = core-args-list fields
+          (n1, env1, s1) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env items st
+      in (n1 + (if length-nat items == 0 then 0 else 1), True, env1, s1)
+    CLambda sp _ _ body ->
+      let s0 = check-non-tail-no-reentry def-name label body st
+          (nb, env1, s1) = eval-bounded-term def-name cap ds datas reused-map env body s0
+      in if nb > 0 then
+        (1, True, env1, add-error sp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " asserts bounded allocation on success: allocating closure is forbidden") s1)
+      else (1, True, env1, s1)
+    CPrimitive _ _ op args ->
+      let items = core-args-list args
+          (na, env1, s1) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env items st
+      in (na + (if core-allocating-prim op then 1 else 0), True, env1, s1)
+    CRecursiveValues _ _ _ binds body ->
+      let (nb1, env1, s1) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env [binds] st
+          (nb2, ok2, env2, s2) = eval-on-ok-term in-tail (prefix-cost + nb1 + 1) def-name label cap ds datas reused-map env1 body s1
+      in (nb1 + nb2 + 1, ok2, env2, s2)
+    CRecursiveFunctions _ _ binds body ->
+      let (nb1, env1, s1) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env [binds] st
+          (nb2, ok2, env2, s2) = eval-on-ok-term in-tail (prefix-cost + nb1 + 1) def-name label cap ds datas reused-map env1 body s1
+      in (nb1 + nb2 + 1, ok2, env2, s2)
+    CUse sp _ (GlobalSymbol name) role _ ->
+      if role /= "constructor" && is-self-callee def-name name then
+        (0, False, env, add-error sp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " forbids reentrant reference to `" <> def-name <> "`") st)
+      else (0, True, env, st)
+    CQualifiedUse sp _ (GlobalSymbol name) role _ _ ->
+      if role /= "constructor" && is-self-callee def-name name then
+        (0, False, env, add-error sp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " forbids reentrant reference to `" <> def-name <> "`") st)
+      else (0, True, env, st)
+    other ->
+      let (n1, env1, s1) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env (term-children other) st
+      in (n1, True, env1, s1)
+
+#[diverges]
+eval-on-ok-app: Bool -> Nat -> Span -> String -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> CoreTerm -> Store -> (Nat, Bool, ArgEnv, Store)
+eval-on-ok-app in-tail prefix-cost sp def-name label cap ds datas reused-map env term st =
+  let (head, args) = unwrap-core-app term []
+      (na, env1, s1) = eval-on-ok-non-tail-args def-name label cap ds datas reused-map env args args 0 st
+  in case head of
+    CUse _ _ (GlobalSymbol cname) "constructor" _ ->
+      let cost = if length-nat args == 0 || is-elided-ctor-in-datas datas cname then 0 else 1
+      in (na + cost, True, env1, s1)
+    CQualifiedUse _ _ (GlobalSymbol cname) "constructor" _ _ ->
+      let cost = if length-nat args == 0 || is-elided-ctor-in-datas datas cname then 0 else 1
+      in (na + cost, True, env1, s1)
+    CUse hsp _ (GlobalSymbol callee) _ _ ->
+      eval-on-ok-callee in-tail prefix-cost hsp def-name label cap ds reused-map callee env env1 args na s1
+    CQualifiedUse hsp _ (GlobalSymbol callee) _ _ _ ->
+      eval-on-ok-callee in-tail prefix-cost hsp def-name label cap ds reused-map callee env env1 args na s1
+    CMethod hsp _ mname _ _ _ _ ->
+      if core-zero-alloc-callee mname then (na, True, env1, s1)
+      else case decl-callee-alloc-bound mname ds of
+        Some k -> (na + k, True, env1, s1)
+        None ->
+          if decl-is-in-place mname ds then
+            (na, True, env1, check-bounded-in-place-call hsp def-name cap ds reused-map mname env args s1)
+          else (na, True, env1, add-error hsp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " asserts bounded allocation on success: method `" <> mname <> "` has no verified allocation bound") s1)
+    CLocal hsp _ _ lname _ ->
+      (na, True, env1, add-error hsp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " asserts bounded allocation on success: indirect call to `" <> lname <> "` has no static allocation bound") s1)
+    other ->
+      let (nh, _, env2, s2) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env1 head s1
+      in (na + nh, True, env2, s2)
+
+eval-on-ok-callee: Bool -> Nat -> Span -> String -> String -> Nat -> list/List Decl -> list/List (String, list/List Nat) -> String -> ArgEnv -> ArgEnv -> list/List CoreTerm -> Nat -> Store -> (Nat, Bool, ArgEnv, Store)
+eval-on-ok-callee in-tail prefix-cost hsp def-name label cap ds reused-map callee env-before env-after args na st =
+  if is-self-callee def-name callee then
+    if bool/not in-tail then
+      (na, False, env-after, add-error hsp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " forbids reentrant recursive call to `" <> def-name <> "`") st)
+    else if prefix-cost + na > 0 then
+      (na, False, env-after, add-error hsp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " asserts bounded allocation on success: recursive loop step allocates " <> int-to-string (to-int (prefix-cost + na)) <> " site(s) per iteration") st)
+    else (0, False, env-after, st)
+  else case decl-callee-alloc-bound callee ds of
+    Some k -> (na + k, True, env-after, st)
+    None ->
+      if decl-is-in-place callee ds then
+        (na, True, env-after, check-bounded-in-place-call hsp def-name cap ds reused-map callee env-before args st)
+      else if core-zero-alloc-callee callee then (na, True, env-after, st)
+      else (na, True, env-after, add-error hsp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " asserts bounded allocation on success: callee `" <> callee <> "` has no verified allocation bound") st)
+
+eval-bounded-on-ok-clauses-loop: String -> String -> Nat -> list/List Bool -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> list/List CoreClause -> Store -> (Nat, Bool, Store)
+eval-bounded-on-ok-clauses-loop def-name label cap lin-flags ds datas reused-map clauses st = case clauses of
+  [] -> (0, False, st)
+  (CoreClause _ ps body) : rest ->
+    let env = init-param-env-from-pats 0 lin-flags ps empty-arg-env
+        (n1, ok1, _, s1) = eval-on-ok-term True 0 def-name label cap ds datas reused-map env body st
+        (n2, ok2, s2) = eval-bounded-on-ok-clauses-loop def-name label cap lin-flags ds datas reused-map rest s1
+        best =
+          if ok1 && ok2 then core-max-nat n1 n2
+          else if ok1 then n1
+          else if ok2 then n2
+          else core-max-nat n1 n2
+    in (best, ok1 || ok2, s2)
+
+eval-bounded-on-ok-clauses: Span -> String -> String -> Nat -> Scheme -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> list/List CoreClause -> Store -> Store
+eval-bounded-on-ok-clauses sp def-name label cap sc ds datas reused-map clauses st =
+  let lin-flags = extract-linear-params (scheme-body sc)
+      (measured, has-ok, s1) = eval-bounded-on-ok-clauses-loop def-name label cap lin-flags ds datas reused-map clauses st
+      s2 =
+        if bool/not has-ok then
+          add-error sp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " requires at least one reachable non-error return path") s1
+        else s1
+  in if has-ok && measured > cap then
+    add-error sp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " asserts bounded allocation on success: worst-case success path allocates " <> int-to-string (to-int measured) <> " site(s), above the bound of " <> int-to-string (to-int cap)) s2
+  else s2

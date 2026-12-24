@@ -1,45 +1,111 @@
-import cinch/core/syntax (CAlternative, CApply, CCase, CIf, CLet, CLocal, CTuple, CUse, CoreTerm)
+-- Symbolic homeomorphic embedding for a recursive slot (CT-067). The old
+-- tree is a formal variable. Seeing that variable (or an alias of it) below
+-- a nonempty constructor/tuple context on any tail or non-tail recursive call
+-- proves strict embedding for every substitution.
+import cinch/core/syntax (
+  CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CForget,
+  CGuard, CIf, CLet, CLocal, CPrimitive, CProved, CRefine, CRefineProof, CRequire, CTuple, CUse,
+  CoreTerm
+)
 import cinch/nominal (GlobalSymbol)
 import cinch/partial-eval/domain (pe-arg-list, pe-spine)
-import data/list (any)
--- Symbolic homeomorphic embedding for a single recursive slot. The old
--- tree is a formal variable. Seeing that same variable below a nonempty
--- constructor context proves strict embedding for *every* substitution.
+import data/list (any, elem)
 import data/list as list
 
 export grows
 
+remove-nat: Nat -> list/List Nat -> list/List Nat
+remove-nat target xs = case xs of
+  [] -> []
+  x : rest -> if x == target then remove-nat target rest else x : remove-nat target rest
+
+is-alias-local: list/List Nat -> CoreTerm -> Bool
+is-alias-local aliases term = case term of
+  CLocal _ _ id _ [] -> elem id aliases
+  CForget _ _ inner -> is-alias-local aliases inner
+  CCast _ _ inner -> is-alias-local aliases inner
+  CProved _ _ _ inner -> is-alias-local aliases inner
+  CRefine _ _ _ inner -> is-alias-local aliases inner
+  CRefineProof _ _ _ inner -> is-alias-local aliases inner
+  CRequire _ _ inner -> is-alias-local aliases inner
+  CDischarge _ _ _ _ inner -> is-alias-local aliases inner
+  _ -> False
+
 #[diverges]
-wraps: Nat -> CoreTerm -> Bool
-wraps pid term =
-  let contains = \field -> case field of
-        CLocal _ _ id _ [] -> id == pid
-        _ -> wraps pid field
+wraps: list/List Nat -> list/List Nat -> CoreTerm -> Bool
+wraps aliases wrapped term =
+  let contains = \field ->
+        is-alias-local aliases field
+          || is-alias-local wrapped field
+          || wraps aliases wrapped field
   in case term of
+    CLocal _ _ id _ [] -> elem id wrapped
+    CForget _ _ inner -> wraps aliases wrapped inner
+    CCast _ _ inner -> wraps aliases wrapped inner
+    CProved _ _ _ inner -> wraps aliases wrapped inner
+    CRefine _ _ _ inner -> wraps aliases wrapped inner
+    CRefineProof _ _ _ inner -> wraps aliases wrapped inner
+    CRequire _ _ inner -> wraps aliases wrapped inner
+    CDischarge _ _ _ _ inner -> wraps aliases wrapped inner
     CTuple _ _ fields -> case pe-arg-list fields of
       Some args -> any contains args
       None -> False
+    CPrimitive _ _ "thunk-delay" (CArgument _ inner (CArgumentsEnd _)) ->
+      contains inner
     CApply _ _ _ _ -> case pe-spine term [] of
-      (CUse _ _ _ "constructor" _, args) -> any contains args
+      (CUse _ _ _ role _, args) | role == "constructor" || role == "value" -> any contains args
       _ -> False
     _ -> False
 
-at-slot: Nat -> Nat -> list/List CoreTerm -> Bool
-at-slot pos pid args = case args of
+at-slot: Nat -> list/List Nat -> list/List Nat -> list/List CoreTerm -> Bool
+at-slot pos aliases wrapped args = case args of
   [] -> False
-  arg : rest -> if pos == 0 then wraps pid arg else at-slot (pos - 1) pid rest
+  arg : rest ->
+    if pos == 0 then wraps aliases wrapped arg
+    else at-slot (pos - 1) aliases wrapped rest
 
--- Only inspect tail transitions. Unknown calls, projections and rebuilding
--- from pieces give no witness. The usual depth and clone caps still apply.
+#[diverges]
+grows-list: String -> Nat -> list/List Nat -> list/List Nat -> list/List CoreTerm -> Bool
+grows-list name pos aliases wrapped terms =
+  any (grows-with name pos aliases wrapped) terms
+
+#[diverges]
+grows-with: String -> Nat -> list/List Nat -> list/List Nat -> CoreTerm -> Bool
+grows-with name pos aliases wrapped term =
+  let go = grows-with name pos aliases wrapped in
+  case term of
+    CLet _ _ id _ _ rhs body ->
+      go rhs || (
+        let aliases0 = remove-nat id aliases
+            wrapped0 = remove-nat id wrapped
+            aliases1 = if is-alias-local aliases rhs then id : aliases0 else aliases0
+            wrapped1 = if wraps aliases wrapped rhs then id : wrapped0 else wrapped0
+        in grows-with name pos aliases1 wrapped1 body)
+    CIf _ _ c y n -> go c || go y || go n
+    CCase _ _ scrut arms -> go scrut || go arms
+    CAlternative _ _ b rest -> go b || go rest
+    CGuard _ _ g b -> go g || go b
+    CTuple _ _ fields -> go fields
+    CPrimitive _ _ _ args -> go args
+    CArgument _ first rest -> go first || go rest
+    CForget _ _ inner -> go inner
+    CCast _ _ inner -> go inner
+    CProved _ _ _ inner -> go inner
+    CRefine _ _ _ inner -> go inner
+    CRefineProof _ _ _ inner -> go inner
+    CRequire _ _ inner -> go inner
+    CDischarge _ _ _ _ inner -> go inner
+    _ -> case pe-spine term [] of
+      (CUse _ _ (GlobalSymbol callee) "value" _, args) ->
+        (callee == name && at-slot pos aliases wrapped args)
+          || grows-list name pos aliases wrapped args
+      (_, _ : _) ->
+        case term of
+          CApply _ _ f x -> go f || go x
+          CApplyEff _ _ _ f x -> go f || go x
+          _ -> False
+      _ -> False
+
 #[diverges]
 grows: String -> Nat -> Nat -> CoreTerm -> Bool
-grows name pos pid term =
-  let go = grows name pos pid in
-  case term of
-    CLet _ _ _ _ _ _ b -> go b
-    CIf _ _ _ y n -> go y || go n
-    CCase _ _ _ arms -> go arms
-    CAlternative _ _ b rest -> go b || go rest
-    _ -> case pe-spine term [] of
-      (CUse _ _ (GlobalSymbol callee) "value" _, args) | callee == name -> at-slot pos pid args
-      _ -> False
+grows name pos pid term = grows-with name pos [pid] [] term

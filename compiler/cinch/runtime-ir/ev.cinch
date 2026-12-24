@@ -3,14 +3,14 @@ import cinch/borrow (any-borrowed)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/core/ops (CoreClause, CoreDefinition, handler-strip-evidence)
 import cinch/core/syntax (
-  CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDecision, CDischarge,
-  CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CJoin,
-  CLambda, CLet, CLocal, CMemoScope, CMethod, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive,
-  CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions,
-  CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith,
-  CoreEvidence, CoreTerm, UniformData, core-constructor-fields, core-data-layout, core-type,
-  handler-abort-mask, handler-capture-mask, handler-operation-class, handler-parts,
-  map-recursive-functions
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast,
+  CDecision, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd,
+  CHandlerOperation, CIf, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor,
+  CPField, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim,
+  CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine,
+  CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreEvidence, CorePattern, CoreTerm,
+  UniformData, core-constructor-fields, core-data-layout, core-type, handler-abort-mask,
+  handler-capture-mask, handler-operation-class, handler-parts, map-recursive-functions
 )
 import cinch/document
 import cinch/foreign
@@ -35,7 +35,8 @@ import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/runtime-ir/foreign (
   drop-typed-fields-rev, ev-lookup-op-slot, ev-op-sig, ev-row-first-label, frame-rhs-shape,
-  lambda-parameters, move-call-inputs, moved-local, program-frame-borrows, subst-given-ev, subst-given-evs
+  lambda-parameters, move-call-inputs, moved-local, program-frame-borrows, subst-given-ev,
+  subst-given-evs
 )
 import cinch/runtime-ir/llvm (
   all-i64-llvms, apply-ret-needs-sret, class-vector, closure-word-classes, constructor-context,
@@ -55,20 +56,20 @@ import cinch/runtime-ir/plan (
   RuntimeContext, WorkerBinding, Writer, arguments, arity, call, cat, constructor, data-declaration,
   definition-parameters, entry, ev-in-ev-function, fresh, head, insn-parts, insn2, insn3, insn4,
   insn5, insn6, is-value-type, join, line, line-label, list-null, named, program-borrow-modes,
-  program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters,
+  program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters, scheme-supported,
   source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm,
-  value-llvms, wide-type, with-representations, word-class, worker-binding, worker-definition,
-  worker-linkage, worker-open, writer-program
+  value-llvms, wide-type, with-representations, word-class, word-type, worker-binding,
+  worker-definition, worker-linkage, worker-open, writer-program
 )
 import cinch/runtime-ir/resume (prepare-resumptions)
 import cinch/source-emission
-import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements)
+import cinch/type (Scheme, mono, scheme-body, scheme-params, scheme-requirements)
 import cinch/type/syntax (
   KEffect, KFun, KType, UApp, UCon, UError, UFun, UFunEff, UPi, UProofFun, UType, UUsageArrow
 )
 import data/array as data-array
 import data/hash-map as hash-map
-import data/list (all)
+import data/list (all, elem)
 import data/list as list
 import text/lex/token (Span)
 import text/show (nat-to-string)
@@ -203,7 +204,7 @@ try-frame-partial-closure hooks definitions locals w sp id ty rhs body mode =
 activation-mode: Writer -> Nat -> CoreTerm -> Nat
 activation-mode w id body =
   let info = writer-program w in
-  if not (info.reclaim) || term-uses-ev body || term-can-yield body then 0
+  if not (info.reclaim) || term-uses-ev body || (term-can-yield body && not (term-cannot-yield-outward body)) then 0
   else frame-let-mode id body (program-frame-borrows info) (program-consumed-params info) (program-imported-borrows info) False
 
 try-frame-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> Option (Writer, String)
@@ -350,11 +351,66 @@ eval-let-body-live-inner hooks definitions locals w id ty value is-uniq body =
             None -> case hooks.hook-expr definitions ((Local id ty value) : locals) w body of
               (done, result) -> (count-op False ty value done, result)
 
+ev-pat-binds-id: Nat -> CorePattern -> Bool
+ev-pat-binds-id needle pat = case pat of
+  CPVar _ _ id _ -> id == needle
+  CPAs _ _ id _ inner -> id == needle || ev-pat-binds-id needle inner
+  CPConstructor _ _ _ _ _ fs -> ev-pat-binds-id needle fs
+  CPTuple _ _ fs -> ev-pat-binds-id needle fs
+  CPField _ a b -> ev-pat-binds-id needle a || ev-pat-binds-id needle b
+  _ -> False
+
+#[diverges]
+sink-partial-escape-alts: Span -> Nat -> String -> Scheme -> CoreTerm -> Nat -> Nat -> Bool -> Bool -> CoreTerm -> Option CoreTerm
+sink-partial-escape-alts sp id name sc rhs use-cnt esc-cnt saw-skip saw-scrut alts = case alts of
+  CAlternativesEnd _ ->
+    if use-cnt > 0 && use-cnt <= 4 && esc-cnt <= 1 && (saw-skip || saw-scrut) then Some alts else None
+  CAlternative asp pat body rest ->
+    if ev-pat-binds-id id pat then None
+    else if not (term-uses-id id body) then
+      case sink-partial-escape-alts sp id name sc rhs use-cnt esc-cnt True saw-scrut rest of
+        Some rest2 -> Some (CAlternative asp pat body rest2)
+        None -> None
+    else if use-cnt >= 4 then None
+    else
+      case body of
+        CGuard gsp gty g inner ->
+          if term-uses-id id g then None
+          else
+            let is-scrut = case-scrutinee-only id inner
+                next-esc = esc-cnt + (if is-scrut then 0 else 1)
+                wrapped = CGuard gsp gty g (CLet sp (core-type inner) id name sc rhs inner)
+            in if next-esc > 1 then None
+               else case sink-partial-escape-alts sp id name sc rhs (use-cnt + 1) next-esc saw-skip (saw-scrut || is-scrut) rest of
+                 Some rest2 -> Some (CAlternative asp pat wrapped rest2)
+                 None -> None
+        _ ->
+          let is-scrut = case-scrutinee-only id body
+              next-esc = esc-cnt + (if is-scrut then 0 else 1)
+              wrapped = CLet sp (core-type body) id name sc rhs body
+          in if next-esc > 1 then None
+             else case sink-partial-escape-alts sp id name sc rhs (use-cnt + 1) next-esc saw-skip (saw-scrut || is-scrut) rest of
+               Some rest2 -> Some (CAlternative asp pat wrapped rest2)
+               None -> None
+  _ -> None
+
+can-sink-into-branch: Nat -> CoreTerm -> Bool
+can-sink-into-branch id body = case body of
+  CIf _ _ cond yes no | not (term-uses-id id cond) ->
+    let in-yes = term-uses-id id yes
+        in-no = term-uses-id id no
+    in (in-yes && not in-no) || (not in-yes && in-no)
+       || (in-yes && in-no && (case-scrutinee-only id yes || case-scrutinee-only id no))
+  CCase _ _ scrut alts | not (term-uses-id id scrut) ->
+    case sink-partial-escape-alts (Span 0 0 1 1) id "" (mono (core-type scrut)) scrut 0 0 False False alts of
+      Some _ -> True
+      None -> False
+  _ -> False
+
 -- | Partial escape split: when a let-bound constructor with trivial arguments
--- sits above an `if` whose condition does not mention it, sink the `let` into
--- only the branch(es) that mention it (when either only one branch uses it,
--- or at least one branch only scrutinizes it so `deferred-let` eliminates
--- the allocation on that branch).
+-- sits above an `if` or `case` (optionally across an intervening pure `let`)
+-- whose scrutinee/condition does not mention it, sink the `let` into only the
+-- branch(es) that mention it.
 try-sink-partial-escape: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> String -> Scheme -> CoreTerm -> CoreTerm -> Option (Writer, String)
 try-sink-partial-escape hooks definitions locals w sp id name sc rhs body =
   case (scheme-params sc, scheme-requirements sc, deferred-value (writer-program w) rhs, body) of
@@ -364,7 +420,7 @@ try-sink-partial-escape hooks definitions locals w sp id name sc rhs body =
     ([], [], _, CCase at ty (CLocal _ _ key _ []) alternatives)
       | key == id && not (term-uses-id id alternatives) && not (term-can-yield rhs) ->
       Some (hooks.hook-expr definitions locals w (CCase at ty rhs alternatives))
-    ([], [], Some plan, CIf isp ity cond yes no) | not (term-uses-id id cond) && not (term-can-yield rhs) ->
+    ([], [], Some (_, _, _ : _), CIf isp ity cond yes no) | not (term-uses-id id cond) && not (term-can-yield rhs) ->
       let in-yes = term-uses-id id yes in
       let in-no = term-uses-id id no in
       let should-sink =
@@ -376,6 +432,21 @@ try-sink-partial-escape hooks definitions locals w sp id name sc rhs body =
             no2 = if in-no then CLet sp (core-type no) id name sc rhs no else no
         in Some (hooks.hook-branch definitions locals w isp cond yes2 no2)
       else None
+    ([], [], Some (_, _, _ : _), CCase csp cty scrut alts) | not (term-uses-id id scrut) && not (term-can-yield rhs) ->
+      case sink-partial-escape-alts sp id name sc rhs 0 0 False False alts of
+        Some alts2 -> Some (hooks.hook-expr definitions locals w (CCase csp cty scrut alts2))
+        None -> None
+    ([], [], Some (_, _, _ : _), CLet lsp lty lid lname lsc lrhs lbody)
+      | lid /= id
+        && not (term-uses-id id lrhs)
+        && not (term-uses-id lid rhs)
+        && not (term-can-yield rhs)
+        && not (term-can-yield lrhs)
+        && not (term-uses-ev lrhs)
+        && (case (scheme-params lsc, scheme-requirements lsc) of ([], []) -> True; _ -> False)
+        && (case deferred-value (writer-program w) lrhs of Some (_, _, _ : _) -> False; _ -> True)
+        && can-sink-into-branch id lbody ->
+      Some (hooks.hook-expr definitions locals w (CLet lsp lty lid lname lsc lrhs (CLet sp (core-type lbody) id name sc rhs lbody)))
     other -> None
 try-let-lambda: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> Option (Writer, String)
 try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
@@ -427,15 +498,104 @@ try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
 -- A literal handler creates its own prompt. Even a captured continuation
 -- inside it cannot suspend the enclosing strict binding when neither
 -- unhandled body effects nor handler clauses can yield to the caller.
--- Still emit the handler in place, including its own yield checks.
-contained-handler: CoreTerm -> Bool
-contained-handler term = case term of
-  CHandle _ _ _ residual _ (CHandler _ ty _ _) -> case (residual, handler-parts ty) of
-    (UError, _) -> False
-    (_, Some (_, _, _, UError)) -> False
-    (_, Some (_, _, _, row)) -> not (row-can-yield residual || row-can-yield row)
-    _ -> False
+-- Generalize recursively across compound strict `CLet`/`CIf`/`CCase`
+-- expressions whose yielding subterms are all enclosed by such handlers.
+#[diverges]
+alts-cannot-yield-outward: CoreTerm -> Bool
+alts-cannot-yield-outward alts = case alts of
+  CAlternativesEnd _ -> True
+  CAlternative _ _ body rest ->
+    term-cannot-yield-outward body && alts-cannot-yield-outward rest
   _ -> False
+
+#[diverges]
+term-cannot-yield-outward: CoreTerm -> Bool
+term-cannot-yield-outward term =
+  if not (term-can-yield term) then True
+  else case term of
+    CHandle _ _ _ residual _ (CHandler _ ty _ _) -> case (residual, handler-parts ty) of
+      (UError, _) -> False
+      (_, Some (_, _, _, UError)) -> False
+      (_, Some (_, _, _, row)) -> not (row-can-yield residual || row-can-yield row)
+      _ -> False
+    CLet _ _ _ _ _ rhs body ->
+      term-cannot-yield-outward rhs && term-cannot-yield-outward body
+    CIf _ _ cond yes no ->
+      term-cannot-yield-outward cond && term-cannot-yield-outward yes && term-cannot-yield-outward no
+    CCase _ _ scrut alts ->
+      term-cannot-yield-outward scrut && alts-cannot-yield-outward alts
+    CGuard _ _ g body ->
+      term-cannot-yield-outward g && term-cannot-yield-outward body
+    CProved _ _ _ body -> term-cannot-yield-outward body
+    CRefine _ _ _ body -> term-cannot-yield-outward body
+    CRefineProof _ _ witness body ->
+      term-cannot-yield-outward witness && term-cannot-yield-outward body
+    CForget _ _ body -> term-cannot-yield-outward body
+    CCast _ _ body -> term-cannot-yield-outward body
+    CRequire _ _ body -> term-cannot-yield-outward body
+    CDischarge _ _ _ _ body -> term-cannot-yield-outward body
+    _ -> False
+
+contained-handler: CoreTerm -> Bool
+contained-handler term = term-can-yield term && term-cannot-yield-outward term
+
+can-frame-candidate-rhs: Writer -> CoreTerm -> Bool
+can-frame-candidate-rhs w rhs = case rhs of
+  CLambda _ _ _ _ -> True
+  _ ->
+    case frame-rhs-shape w rhs of
+      Some _ -> True
+      None ->
+        case head (unwrap-rhs-casts rhs) of
+          CUse _ _ _ "value" _ -> True
+          _ -> False
+
+-- Reassociate `let id = rhs in let x1 = e1 in ... in let xk = ek in rest`
+-- into `let xk = (let id = rhs in let x1 = e1 in ... in ek) in rest` when
+-- `rest` can yield outward, `id` and `x1..x_{k-1}` are all dead before `rest`,
+-- `e1..ek` cannot yield outward, and `xk` is a word-typed binding (CT-038, CT-040).
+-- Lowers `(let id = rhs in ... in ek)` directly via `try-let-lambda`/`try-frame-let`
+-- without re-entering `hooks.hook-expr` on an outer AST `CLet`.
+#[diverges]
+narrow-non-yielding-prefix: Writer -> list/List Nat -> CoreTerm -> Option (Nat, UType, CoreTerm, CoreTerm)
+narrow-non-yielding-prefix w dead-ids term = case term of
+  CLet lsp _ lid lname lsc lrhs lbody ->
+    case (scheme-params lsc, scheme-requirements lsc) of
+      ([], []) | not (elem lid dead-ids)
+                 && scheme-supported (w.context) lsc
+                 && word-type (w.context) (scheme-body lsc)
+                 && not (term-uses-ev lrhs)
+                 && not (term-can-yield lrhs && not (term-cannot-yield-outward lrhs)) ->
+        if all (\did -> not (term-uses-id did lbody)) dead-ids then
+          Some (lid, scheme-body lsc, lbody, lrhs)
+        else
+          case narrow-non-yielding-prefix w (lid : dead-ids) lbody of
+            Some (out-id, out-ty, out-body, inner-prefix) ->
+              Some (out-id, out-ty, out-body, CLet lsp (core-type inner-prefix) lid lname lsc lrhs inner-prefix)
+            None -> None
+      _ -> None
+  _ -> None
+
+try-narrow-frame-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> Option (Writer, String)
+try-narrow-frame-let hooks definitions locals w sp id ty rhs body =
+  if not (term-can-yield body && not (term-cannot-yield-outward body))
+     || not (can-frame-candidate-rhs w rhs)
+     || term-uses-ev rhs
+     || (term-can-yield rhs && not (term-cannot-yield-outward rhs)) then None
+  else case narrow-non-yielding-prefix w [id] body of
+    None -> None
+    Some (out-id, out-ty, out-body, inner-prefix) ->
+      if activation-mode w id inner-prefix == 0 then None
+      else
+        let framed-opt =
+              case (try-let-lambda hooks) definitions locals w sp id ty rhs inner-prefix of
+                Some lowered -> Some lowered
+                None -> (try-frame-let hooks) definitions locals w sp id ty rhs inner-prefix
+        in case framed-opt of
+          None -> None
+          Some (framed-w, out-val) ->
+            let out-uniq = term-is-unique-alloc (program-returns-unique (framed-w.context.info)) [] inner-prefix
+            in Some ((eval-let-body-u hooks) definitions locals framed-w out-id out-ty out-val out-uniq out-body)
 
 emit-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 emit-let hooks definitions locals w sp id ty rhs body =
@@ -444,17 +604,20 @@ emit-let hooks definitions locals w sp id ty rhs body =
   else if not (term-uses-id id body) then
     (case hooks.hook-expr definitions locals w rhs of
       (bound, value) -> hooks.hook-expr definitions locals (count-op False ty value bound) body)
-  else case (try-let-lambda hooks) definitions locals w sp id ty rhs body of
-    Some lowered -> lowered
-    None -> case (try-frame-let hooks) definitions locals w sp id ty rhs body of
-      Some framed -> framed
-      None ->
-        let is-uniq = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs in
-        (case hooks.hook-expr definitions locals w rhs of
-          (bound, value) ->
-            if is-value-type (bound.context) ty && term-has-val-auto-mut id body then
-              case materialize-value-ptr bound ty value of (w1, buf) -> hooks.hook-expr definitions ((StackCell id ty buf) : locals) w1 body
-            else (eval-let-body-live hooks) definitions locals bound id ty value is-uniq body)
+  else case (try-narrow-frame-let hooks) definitions locals w sp id ty rhs body of
+    Some narrowed -> narrowed
+    None ->
+      case (try-let-lambda hooks) definitions locals w sp id ty rhs body of
+        Some lowered -> lowered
+        None -> case (try-frame-let hooks) definitions locals w sp id ty rhs body of
+          Some framed -> framed
+          None ->
+            let is-uniq = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs in
+            (case hooks.hook-expr definitions locals w rhs of
+              (bound, value) ->
+                if is-value-type (bound.context) ty && term-has-val-auto-mut id body then
+                  case materialize-value-ptr bound ty value of (w1, buf) -> hooks.hook-expr definitions ((StackCell id ty buf) : locals) w1 body
+                else (eval-let-body-live hooks) definitions locals bound id ty value is-uniq body)
 ev-pack-args: Writer -> Span -> list/List UType -> list/List String -> (Writer, String)
 ev-pack-args w sp tys words = case words of
   [] -> (w, "0")
