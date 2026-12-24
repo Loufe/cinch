@@ -43,8 +43,8 @@ import cinch/runtime-ir/llvm (
   typed-words, unsupported, val-code, value-live-in-body, wide-code
 )
 import cinch/runtime-ir/ownership (
-  apply-word-batch, call-spine, count-line, erased-constructor-call, field-words, inline-body-shape,
-  request-layout, term-fields, term-types, wide-refusal
+  apply-word-batch, call-spine, count-line, deferred-let, erased-constructor-call, field-words,
+  inline-body-shape, request-layout, term-fields, term-types, wide-refusal
 )
 import cinch/runtime-ir/plan (
   CallableBindings, ProgramInfo, RuntimeContext, Writer, arguments, arity, base, call, cat,
@@ -54,7 +54,7 @@ import cinch/runtime-ir/plan (
   exposed-worker, field-owner, fresh, global-parts, head, insn-parts, insn2, insn4, insn5, insn6,
   is-operation-head, is-value-type, join, line-label, list-non-empty, list-null, move-scope-safe,
   named, number, pattern-type, program-has-view-proxies, program-ownership, program-word-bits,
-  proof-stage-arities, raw-integer, refuse, row-can-yield, runtime-givens, runtime-parameters,
+  proof-stage-arities, raw-integer, refuse, row-can-yield, row-guarded, runtime-givens, runtime-parameters,
   scheme-supported, source-scheme-classes, strict-value-field, symbol, tail-move-call,
   tail-move-call-args, term-can-yield, term-local-use, term-uses-ev, type-head, value-llvms,
   wide-type, with-representations, word-class, word-type, worker-definition, writer-program
@@ -1439,27 +1439,47 @@ imported-call-mask w name actuals arity =
 
 -- Live includes siblings and continuations. Only the call being emitted
 -- receives the moved bindings. Its caller carries the reduced cleanup set.
+unwrap-move-term: CoreTerm -> CoreTerm
+unwrap-move-term term = case term of
+  CForget _ _ body -> unwrap-move-term body
+  CCast _ _ body -> unwrap-move-term body
+  CProved _ _ _ body -> unwrap-move-term body
+  CRefine _ _ _ body -> unwrap-move-term body
+  CRefineProof _ _ _ body -> unwrap-move-term body
+  CRequire _ _ body -> unwrap-move-term body
+  CDischarge _ _ _ _ body -> unwrap-move-term body
+  other -> term
+
 #[diverges]
 move-call-inputs: list/List Local -> list/List Local -> Writer -> CoreTerm -> list/List CoreTerm -> (list/List Local, list/List Local)
 move-call-inputs locals roots w call live =
-  let unchanged = (locals, roots) in
-  if list-null roots || not (move-scope-safe locals) || term-can-yield call || term-uses-ev call
+  let unchanged = (locals, roots)
+      u = unwrap-move-term call
+  in if list-null roots || not (move-scope-safe locals) || term-can-yield u || term-uses-ev u
     || any term-can-yield live || any term-uses-ev live then unchanged
-  else case head call of
-    CUse _ _ (GlobalSymbol name) role actuals | role == "value" || role == "external" || role == "constructor" ->
-      (case tail-move-call live locals roots w call of
-        Some (moved, remaining) ->
-          move-field-calls moved remaining w live (arguments call [])
-        None -> case worker-definition name w of
-          Some _ -> unchanged
-          None ->
-            let args = arguments call [] in
-            case imported-call-mask w name actuals (length-nat args) of
-              Some mask ->
-                let (moved, remaining) = tail-move-call-args locals roots (args <> live) args mask True 0 in
-                move-field-calls moved remaining w live args
-              None -> unchanged)
-    _ -> unchanged
+  else case u of
+    CTuple _ _ fields ->
+      (case term-fields fields of
+        Some args ->
+          (case tail-move-call live locals roots w u of
+            Some (moved, remaining) -> move-field-calls moved remaining w live args
+            None -> unchanged)
+        None -> unchanged)
+    _ -> (case head u of
+      CUse _ _ (GlobalSymbol name) role actuals | role == "value" || role == "external" || role == "constructor" ->
+        (case tail-move-call live locals roots w u of
+          Some (moved, remaining) ->
+            move-field-calls moved remaining w live (arguments u [])
+          None -> case worker-definition name w of
+            Some _ -> unchanged
+            None ->
+              let args = arguments u [] in
+              case imported-call-mask w name actuals (length-nat args) of
+                Some mask ->
+                  let (moved, remaining) = tail-move-call-args locals roots (args <> live) args mask True 0 in
+                  move-field-calls moved remaining w live args
+                None -> unchanged)
+      _ -> unchanged)
 
 -- A saturated call evaluates each argument even when its result is lent
 -- to the outer worker. Keep the continuation and every sibling live when
@@ -1474,15 +1494,27 @@ move-field-calls locals roots w before args = if list-null roots then (locals, r
 
 move-result-inputs: list/List Local -> list/List Local -> Writer -> CoreTerm -> (list/List Local, list/List Local)
 move-result-inputs locals roots w body =
+  move-result-inputs-with locals roots w [] body
+
+#[diverges]
+move-result-inputs-with: list/List Local -> list/List Local -> Writer -> list/List CoreTerm -> CoreTerm -> (list/List Local, list/List Local)
+move-result-inputs-with locals roots w live body =
   if list-null roots then (locals, roots)
-  else case body of
-    CLet _ _ _ _ sc rhs next | list-null (scheme-params sc) && core-alternative-covers next ->
+  else case unwrap-move-term body of
+    CLet _ _ _ _ sc rhs next | list-null (scheme-params sc) && row-guarded next && core-alternative-covers next && list-null live ->
       move-case-scrut-locals locals roots w rhs next
-    CCase _ _ value alts -> move-case-scrut-locals locals roots w value alts
-    _ -> case head body of
-      CUse _ _ (GlobalSymbol name) "constructor" actuals ->
-        move-field-calls locals roots w [] (arguments body [])
-      _ -> move-call-inputs locals roots w body []
+    CLet _ _ id _ sc rhs next
+      | list-null (scheme-params sc)
+        && list-null (scheme-requirements sc)
+        && not (row-guarded next)
+        && not (term-can-yield rhs)
+        && not (term-uses-ev rhs)
+        && not (term-uses-ev next) ->
+      let (moved1, rem1) = move-result-inputs-with locals roots w (rhs : live) next
+      in if deferred-let w id sc rhs next then (moved1, rem1)
+         else move-call-inputs moved1 rem1 w rhs (next : live)
+    CCase _ _ value alts | list-null live -> move-case-scrut-locals locals roots w value alts
+    unwrapped -> move-call-inputs locals roots w unwrapped live
 
 -- The product worker builds parameter-roots for every runtime argument.
 -- Its calling convention is independent of the public worker's lent mask.

@@ -13,8 +13,8 @@ import cinch/core/syntax (
   CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEffect,
   CoreGiven, CorePattern, CoreTerm, NicheCtor, NicheData, PolyNicheData, UnboxedData, UniformData,
   UnpackedRecord, ValueData, ValueField, any-term-child, core-constructor-fields,
-  core-data-constructors, core-data-layout, core-data-name, core-effects, handler-is-evidence,
-  handler-parts, recursive-functions, runtime-term-children, scope-kind
+  core-data-constructors, core-data-layout, core-data-name, core-effects, core-type,
+  handler-is-evidence, handler-parts, recursive-functions, runtime-term-children, scope-kind
 )
 import cinch/elaboration (CheckedBinding)
 import cinch/export-type (export-global)
@@ -1709,6 +1709,30 @@ replace-local-moved wanted-id mty mword locals = case locals of
   (Borrowed key ty value) : rest | key == wanted-id -> (MovedLocal key mty mword) : rest
   first : rest -> first : replace-local-moved wanted-id mty mword rest
 
+plan-unwrap-term: CoreTerm -> CoreTerm
+plan-unwrap-term term = case term of
+  CForget _ _ body -> plan-unwrap-term body
+  CCast _ _ body -> plan-unwrap-term body
+  CProved _ _ _ body -> plan-unwrap-term body
+  CRefine _ _ _ body -> plan-unwrap-term body
+  CRefineProof _ _ _ body -> plan-unwrap-term body
+  CRequire _ _ body -> plan-unwrap-term body
+  CDischarge _ _ _ _ body -> plan-unwrap-term body
+  other -> term
+
+plan-unwrap-local: CoreTerm -> Option Nat
+plan-unwrap-local term = case plan-unwrap-term term of
+  CLocal sp ty id name args2 | list-null args2 -> Some id
+  other -> None
+
+plan-tuple-fields: CoreTerm -> Option (list/List CoreTerm)
+plan-tuple-fields fields = case fields of
+  CArgumentsEnd _ -> Some []
+  CArgument _ first rest -> case plan-tuple-fields rest of
+    Some more -> Some (first : more)
+    None -> None
+  other -> None
+
 tail-move-call-args: list/List Local -> list/List Local -> list/List CoreTerm -> list/List CoreTerm -> list/List Bool -> Bool -> Nat -> (list/List Local, list/List Local)
 tail-move-call-args locals roots all-args cur-args mask has-borrow idx = case cur-args of
   [] -> (locals, roots)
@@ -1717,8 +1741,8 @@ tail-move-call-args locals roots all-args cur-args mask has-borrow idx = case cu
     let next-locals = (case next of (ls, _) -> ls) in
     let next-roots = (case next of (_, rs) -> rs) in
     if has-borrow && bool-at idx mask then next
-    else (case first of
-      CLocal sp ty id name args2 | list-null args2 ->
+    else (case plan-unwrap-local first of
+      Some id ->
         (case local id next-locals of
           Some (decl, word) ->
             let other-args = terms-skipping idx 0 all-args in
@@ -1728,7 +1752,7 @@ tail-move-call-args locals roots all-args cur-args mask has-borrow idx = case cu
                 None -> next)
             else next
           None -> next)
-      other -> next)
+      None -> next)
 
 -- Every ordinary worker has an EvFunction cleanup marker. A pure
 -- transfer cannot bubble to it. An active handler, deferred expression
@@ -1743,35 +1767,48 @@ move-scope-safe locals = case locals of
 
 tail-move-call: list/List CoreTerm -> list/List Local -> list/List Local -> Writer -> CoreTerm -> Option (list/List Local, list/List Local)
 tail-move-call live locals roots w term =
-  (case head term of
-    CUse sp ty (GlobalSymbol name) role actuals | role /= "foreign" && role /= "dictionary" && role /= "operation" ->
-      let args = arguments term []
-          arity = length-nat args
-      in if arity == 0 then None
-      else (case constructor name (writer-program w) of
-        Some (owner, tag, c) ->
-          if arity == length-nat (core-constructor-fields c) then
-            Some (tail-move-call-args locals roots (args <> live) args [] False 0)
-          else None
-        None -> (case worker-binding name w of
-          Some (WorkerBinding d uses-ev _) ->
-            if arity /= length-nat (definition-parameters d)
-              || bool/not (list-null (scheme-requirements (d.scheme)))
-              || bool/not (list-null (d.givens))
-              || bool/not (list-null (d.openings))
-              || bool/not (list-null (definition-value-dependencies w d))
-              || uses-ev then None
-            else (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
-              Some classes ->
-                -- A direct local is never flattened by the worker wrapper.
-                -- Deferred constructors are excluded by move-scope-safe.
-                  let (mask, has-borrow) = (case hash-map/lookup (d.name) (program-borrow-modes (writer-program w)) of
-                        Some m | length-nat m == arity && any-borrowed m -> (m, True)
-                        other -> ([], False)) in
-                  Some (tail-move-call-args locals roots (args <> live) args mask has-borrow 0)
-              None -> None)
-          None -> None))
-    other -> None)
+  let unwrapped = plan-unwrap-term term in
+  case unwrapped of
+    CTuple sp ty fields ->
+      (case plan-tuple-fields fields of
+        Some args | list-non-empty args && length-nat args <= 16 && all (\a -> word-type (w.context) (core-type a)) args ->
+          Some (tail-move-call-args locals roots (args <> live) args [] False 0)
+        other -> None)
+    _ -> (case head unwrapped of
+      CUse sp ty (GlobalSymbol name) role actuals | role /= "foreign" && role /= "dictionary" && role /= "operation" ->
+        let args = arguments unwrapped []
+            arity = length-nat args
+        in if arity == 0 then None
+        else (case constructor name (writer-program w) of
+          Some (owner, tag, c) ->
+            if arity == length-nat (core-constructor-fields c) then
+              (case data-declaration owner (writer-program w) of
+                Some d -> (case core-data-layout d of
+                  UniformData -> Some (tail-move-call-args locals roots (args <> live) args [] False 0)
+                  other -> None)
+                None -> None)
+            else None
+          None -> (case worker-binding name w of
+            Some (WorkerBinding d uses-ev has-val-ops) ->
+              if arity /= length-nat (definition-parameters d)
+                || bool/not (list-null (scheme-requirements (d.scheme)))
+                || bool/not (list-null (d.givens))
+                || bool/not (list-null (d.openings))
+                || bool/not (list-null (definition-value-dependencies w d))
+                || uses-ev then None
+              else (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
+                Some classes ->
+                  -- A direct local is never flattened by the worker wrapper.
+                  -- Deferred constructors are excluded by move-scope-safe.
+                  -- Functions with unboxed value-op ABIs skip `#b` borrow calls.
+                    let (mask, has-borrow) = (if has-val-ops then ([], False)
+                          else case hash-map/lookup (d.name) (program-borrow-modes (writer-program w)) of
+                            Some m | length-nat m == arity && any-borrowed m -> (m, True)
+                            other -> ([], False)) in
+                    Some (tail-move-call-args locals roots (args <> live) args mask has-borrow 0)
+                None -> None)
+            None -> None))
+      other -> None)
 
 allocate-loop-arguments: list/List String -> Writer -> Writer
 allocate-loop-arguments words w = case words of
