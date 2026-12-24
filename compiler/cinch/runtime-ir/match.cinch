@@ -78,7 +78,7 @@ import cinch/type (
 )
 import cinch/type/syntax (UForall, UType, cell, quants-list)
 import data/array as data-array
-import data/list (filter, foldl, map)
+import data/list (filter, foldl, map, reverse)
 import data/list as list
 import text/lex/token (Span)
 import text/show (nat-to-string)
@@ -256,9 +256,21 @@ fold-case-body: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writ
 fold-case-body hooks definitions locals w args fields body =
   case hooks.hook-exprs definitions locals w args of
     (evaluated, words) ->
-      let outer = if ev-in-ev-function locals then argument-roots args words locals else locals
-      in case hooks.hook-expr definitions (fold-field-locals fields words <> outer) evaluated body of
-        (done, result) -> (release-terms (term-types args) words done, result)
+      if term-can-yield body || term-uses-ev body || (case evaluated.globals.source-trace of Some _ -> True; None -> False) then
+        let outer = if ev-in-ev-function locals then argument-roots args words locals else locals
+        in case hooks.hook-expr definitions (fold-field-locals fields words <> outer) evaluated body of
+          (done, result) -> (release-terms (term-types args) words done, result)
+      else
+        let froots = reverse (argument-roots args words [])
+        in branch-arm hooks definitions (fold-field-locals fields words <> locals) froots evaluated body
+
+eval-folded-arm: ExprHooks -> list/List CoreDefinition -> list/List Local -> CorePattern -> list/List Nat -> list/List String -> Writer -> CoreTerm -> (Writer, String)
+eval-folded-arm hooks definitions locals fields classes words w body =
+  if term-can-yield body || term-uses-ev body || (case w.globals.source-trace of Some _ -> True; None -> False) then
+    case hooks.hook-expr definitions (folded-locals locals fields classes words) w body of
+      (done, result) -> (cpr-release-fields classes words done, result)
+  else
+    branch-arm hooks definitions (fold-field-locals fields words <> locals) (reverse (fold-field-roots fields classes words)) w body
 -- The binders of a folded alternative, in argument order, as borrowed
 -- reads of the evaluated arguments. Only reached after the field check
 -- admitted the spine, so the walk consumes every word that is there.
@@ -1354,8 +1366,8 @@ fold-cpr-case hooks definitions locals w value alternatives = case call-spine va
               (case hooks.hook-exprs definitions locals (request-demand demand w) call-args of
                 (evaluated, arg-words) -> case typed-call evaluated agg-ty cpr-sym (typed-values call-llvms arg-words) of
                   (called, agg) -> case cpr-emit-extract called agg-ty agg fllvms 0 of
-                    (extracted, fwords) -> case hooks.hook-expr definitions (folded-locals locals fields fclasses fwords) extracted body of
-                      (done, result) -> Some (cpr-release-fields fclasses fwords done, result))
+                    (extracted, fwords) ->
+                      Some ((eval-folded-arm hooks) definitions locals fields fclasses fwords extracted body))
             other -> None
           None -> (fold-csr-case hooks) definitions locals w name args classes None (csr-plan w d classes) alternatives
         None -> None)
@@ -1413,13 +1425,13 @@ fold-csr-case hooks definitions locals w name args classes imported plan alterna
                 let (w7, ljoin) = fresh w6 "csrjoin." in
                 let branched = (line-label (insn6 w7 "  br i1 " is0 ", label %" l0 ", label %" l1) l0) in
                 case csr-emit-extract-words branched agg-ty agg (length-nat (arm0.csr-classes)) 0 of
-                  (e0, w0s) -> case hooks.hook-expr definitions (folded-locals locals f0 (arm0.csr-classes) w0s) e0 b0 of
+                  (e0, w0s) -> case (eval-folded-arm hooks) definitions locals f0 (arm0.csr-classes) w0s e0 b0 of
                     (d0, r0) ->
-                      let r0rel = (line-label (insn2 (line-label (insn2 (cpr-release-fields (arm0.csr-classes) w0s d0) "  br label %" l0out) l0out) "  br label %" ljoin) l1) in
+                      let r0rel = (line-label (insn2 (line-label (insn2 d0 "  br label %" l0out) l0out) "  br label %" ljoin) l1) in
                       case csr-emit-extract-words r0rel agg-ty agg (length-nat (arm1.csr-classes)) 0 of
-                        (e1, w1s) -> case hooks.hook-expr definitions (folded-locals locals f1 (arm1.csr-classes) w1s) e1 b1 of
+                        (e1, w1s) -> case (eval-folded-arm hooks) definitions locals f1 (arm1.csr-classes) w1s e1 b1 of
                           (d1, r1) ->
-                            let r1rel = (line-label (insn2 (line-label (insn2 (cpr-release-fields (arm1.csr-classes) w1s d1) "  br label %" l1out) l1out) "  br label %" ljoin) ljoin) in
+                            let r1rel = (line-label (insn2 (line-label (insn2 d1 "  br label %" l1out) l1out) "  br label %" ljoin) ljoin) in
                             let (done, outv) = fresh r1rel "%v" in
                             Some (insn-parts done ["  ", outv, " = phi ", res-ty, " [ ", r0, ", %", l0out, " ], [ ", r1, ", %", l1out, " ]"], outv))
         other -> None

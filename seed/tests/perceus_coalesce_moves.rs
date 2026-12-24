@@ -43,14 +43,14 @@ fn count_obj_rc_ops(fn_ir: &str) -> (usize, usize) {
         .lines()
         .filter(|l| {
             let t = l.trim_start();
-            t.starts_with("call void @cinch.typed.rc.dup") && t.contains(".obj(")
+            t.starts_with("call void @cinch.typed.rc.dup") && t.contains(".obj")
         })
         .count();
     let drops = fn_ir
         .lines()
         .filter(|l| {
             let t = l.trim_start();
-            t.starts_with("call void @cinch.typed.rc.drop") && t.contains(".obj(")
+            t.starts_with("call void @cinch.typed.rc.drop") && t.contains(".obj")
         })
         .count();
     (dups, drops)
@@ -104,17 +104,64 @@ fn stage3_ir_eliminates_last_use_let_and_ctor_dups() {
         "triple-let should move all 3 subtree bindings directly with 0 .obj RC ops:\n{triple_let}"
     );
 
+    // Nested constructor let-move: `s` moves into `Leaf s` inside `Node (Leaf s) owned-t`
+    // with 0 total RC operations (neither `.obj` nor `.leaf`).
     let borrow_move = fn_block(&ir, "Main.borrow$2dthen$2dmove#b\"");
     assert_eq!(
-        count_obj_rc_ops(borrow_move),
+        count_rc_ops(borrow_move),
         (0, 0),
-        "borrow-then-move#b should move owned-t directly with 0 .obj RC ops:\n{borrow_move}"
+        "borrow-then-move#b should move both `s` (nested into Leaf) and `owned-t` with 0 total RC ops:\n{borrow_move}"
+    );
+
+    // Multi-increment batching (`CoalesceRC`): `Triple t t t` batches 2 retains into 1 `dup.obj.n(..., i64 2)`.
+    let share_three = fn_block(&ir, "Main.share$2dthree$2dways\"");
+    assert!(
+        share_three.contains("@cinch.typed.rc.dup.obj.n(i64 %arg0, i64 2)"),
+        "share-three-ways should batch two retains into one dup.obj.n(..., 2):\n{share_three}"
+    );
+    assert_eq!(
+        count_rc_ops(share_three),
+        (1, 0),
+        "share-three-ways should emit exactly 1 batched dup.obj.n and 0 drops:\n{share_three}"
+    );
+
+    // Perceus `if`-branch pushdown: `let t = build-tree n in if flag then flip-tree t else Leaf 0`
+    // moves `t` into `flip-tree` with 0 dups (preserving rc == 1 reuse) and drops `t` only on `False`.
+    let branch_push = fn_block(&ir, "Main.branch$2dpushdown$2dreuse\"");
+    let (bp_dups, bp_drops) = count_obj_rc_ops(branch_push);
+    assert_eq!(
+        (bp_dups, bp_drops),
+        (0, 1),
+        "branch-pushdown-reuse should emit 0 dups and 1 early else-branch drop:\n{branch_push}"
+    );
+
+    // Perceus field ownership moves on `#csr` unboxed sum returns.
+    let consume_built = fn_block(&ir, "Main.consume$2dbuilt\"");
+    assert_eq!(
+        count_obj_rc_ops(consume_built),
+        (0, 0),
+        "consume-built should move #csr-extracted subtrees directly into flip-tree with 0 .obj RC ops:\n{consume_built}"
+    );
+
+    // Recursive `compute-returns-unique`: `build-rtree` returns a statically unique 3-variant ADT,
+    // so `reuse-unique-rtree` elides `@cinch.typed.rc.unique` completely.
+    let reuse_rtree = fn_block(&ir, "Main.reuse$2dunique$2drtree\"");
+    assert!(
+        !reuse_rtree.contains("@cinch.typed.rc.unique("),
+        "reuse-unique-rtree should statically elide @cinch.typed.rc.unique via recursive returns-unique:\n{reuse_rtree}"
+    );
+
+    // Linear `%1` ADT non-escaping frame guard: `make-and-flip-lin` must not stack-allocate `%fslot`.
+    let make_lin = fn_block(&ir, "Main.make$2dand$2dflip$2dlin");
+    assert!(
+        !make_lin.contains("%fslot"),
+        "make-and-flip-lin must not stack-allocate %1 LinPair passed to an owned unchecked-reuse callee:\n{make_lin}"
     );
 
     let main_fn = fn_block(&ir, "@\"cinch.typed.main\"");
     let (main_dups, _) = count_rc_ops(main_fn);
     assert_eq!(
         main_dups, 0,
-        "main should move t1 and t2 linearly without bumping RC:\n{main_fn}"
+        "main should move linear bindings without bumping RC:\n{main_fn}"
     );
 }

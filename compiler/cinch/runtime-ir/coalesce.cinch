@@ -1,41 +1,54 @@
--- Intra-function LLVM IR RC coalescing pass (Lean 4 `CoalesceRC` style).
+-- Intra-function LLVM IR RC coalescing & multi-increment batching pass
+-- (Lean 4 `CoalesceRC` style + freelist-locality-aware drop placement).
 --
--- Grounded in Sebastian Ullrich & Leonardo de Moura,
--- "Counting Immutable Beans: Reference Counting Optimized for Purely
--- Functional Programming" (IFL 2019 / Lean 4 `CoalesceRC.lean`).
+-- Grounded in:
+--   * Sebastian Ullrich & Leonardo de Moura, "Counting Immutable Beans:
+--     Reference Counting Optimized for Purely Functional Programming"
+--     (IFL 2019 / Lean 4 `Compiler/IR/RC.lean` `CoalesceRC`).
+--   * Alex Reinking, Ningning Xie, Leonardo de Moura & Daan Leijen,
+--     "Perceus: Garbage Free Reference Counting with Reuse" (PLDI 2021).
 --
--- Within each straight-line barrier-free LLVM IR segment (between labels,
--- terminators, memory loads/stores, atomics, phi/alloca instructions, and
--- non-RC calls):
+-- Within each straight-line LLVM IR segment (including pure SSA operations,
+-- fresh `noalias` `@cinch.typed.alloc.*` allocations, and `!tbaa !12` payload
+-- field stores, stopping at labels, terminators, memory loads, header/frame
+-- stores, atomics, phi/alloca instructions, and general calls):
 --   1. Cancel balanced `(dup w, drop w)` pairs on non-frame registers (`w` not
---      derived from stack `alloca` / `RC_FRAME`, where `dup` is a no-op while
---      `drop` calls `@cinch_frame_release`).
---   2. Hoist remaining `dup w` operations past preceding non-defining pure
---      instructions (stopping at `w`'s definition and any `drop`), clustering
---      repeated `dup w` increments together.
---   3. Sink remaining `drop w` operations past subsequent pure instructions
---      that do not mention `w` (stopping before any `dup` or other `drop`).
+--      derived from stack `alloca` / `RC_FRAME`) whenever no `drop` (of any
+--      register, preserving alias soundness) intervenes.
+--   2. Hoist remaining `dup w` operations past preceding non-defining pure/alloc/
+--      field-store instructions (stopping at `w`'s definition and any `drop`),
+--      fusing $k >= 2$ increments on `w` into a single batched
+--      `@cinch.typed.rc.dup[.local][.obj].n(i64 w, i64 k)` header update.
+--   3. Sink remaining `drop w` operations past dead pure/field-store instructions
+--      that do not mention `w`, while stopping BEFORE `@cinch.typed.alloc.*` so
+--      freed small blocks stay hot on `Page.free` for the next allocation.
 
 import algebra/semigroup
 import data/bool as bool
+import data/char as char
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
 import data/list (any, elem, foldl, map, reverse)
 import data/list as list
-import data/string (byte-length, slice-bytes)
-import text/scan (string-contains, string-split-on, string-starts-with)
+import data/string (byte-length, char-at, slice-bytes)
+import text/scan (string-contains, string-ends-with, string-split-on, string-starts-with)
+import text/show (nat-to-string)
 
 export coalesce-fn-ir
 
 data SegItem
-  | SegDup: String -> String -> SegItem
+  | SegDup: String -> Bool -> Bool -> Nat -> String -> SegItem
   | SegDrop: String -> String -> SegItem
+  | SegAlloc: String -> String -> SegItem
+  | SegStore: String -> SegItem
   | SegPure: Option String -> String -> SegItem
 
 seg-item-line: SegItem -> String
 seg-item-line item = case item of
-  SegDup _ line -> line
+  SegDup _ _ _ _ line -> line
   SegDrop _ line -> line
+  SegAlloc _ line -> line
+  SegStore line -> line
   SegPure _ line -> line
 
 pure-ssa-opcodes: list/List String
@@ -48,20 +61,58 @@ pure-ssa-opcodes =
   , "getelementptr", "select", "extractvalue", "insertvalue", "freeze"
   ]
 
+is-ident-char: Char -> Bool
+is-ident-char c =
+  char/is-ascii-alpha-numeric c || c == '_' || c == '.' || c == '$'
+
+tail-ends-ident: String -> Bool
+tail-ends-ident s = case char-at s 0 of
+  None -> True
+  Some c -> bool/not (is-ident-char c)
+
+reg-mentioned: String -> String -> Bool
+reg-mentioned reg text =
+  if bool/not (string-contains reg text) then False
+  else case string-split-on reg text of
+    _ : tails -> any tail-ends-ident tails
+    [] -> False
+
 is-rc-call-line: String -> Bool
 is-rc-call-line line =
   string-starts-with "  call void @cinch.typed.rc." line
 
-parse-rc-op: String -> Option (Bool, String)
-parse-rc-op line =
-  let is-dup = string-starts-with "  call void @cinch.typed.rc.dup" line
-      is-drop = string-starts-with "  call void @cinch.typed.rc.drop" line
-  in if bool/not (is-dup || is-drop) then None
-  else case string-split-on "(i64 " line of
-    [_, tail] -> case string-split-on ")" tail of
-      reg : _ -> if string-starts-with "%" reg then Some (is-dup, reg) else None
-      _ -> None
+format-dup-line: String -> Bool -> Bool -> Nat -> String
+format-dup-line reg is-local is-obj k =
+  let loc-s = if is-local then ".local" else ""
+      obj-s = if is-obj then ".obj" else ""
+  in if k <= 1 then
+    "  call void @cinch.typed.rc.dup" <> loc-s <> obj-s <> "(i64 " <> reg <> ")"
+  else
+    "  call void @cinch.typed.rc.dup" <> loc-s <> obj-s <> ".n(i64 " <> reg <> ", i64 " <> nat-to-string k <> ")"
+
+extract-single-i64-reg: String -> Option String
+extract-single-i64-reg line = case string-split-on "(i64 " line of
+  [_, tail] -> case string-split-on ")" tail of
+    reg : _ ->
+      if string-starts-with "%" reg && bool/not (string-contains "," reg) then Some reg
+      else None
     _ -> None
+  _ -> None
+
+parse-rc-item: String -> Option SegItem
+parse-rc-item line =
+  if string-starts-with "  call void @cinch.typed.rc.dup" line then
+    case extract-single-i64-reg line of
+      None -> None
+      Some reg ->
+        let is-local = string-contains ".local" line
+            is-obj = string-contains ".obj(" line
+        in Some (SegDup reg is-local is-obj 1 line)
+  else if string-starts-with "  call void @cinch.typed.rc.drop" line then
+    case extract-single-i64-reg line of
+      Some reg -> Some (SegDrop reg line)
+      None -> None
+  else None
 
 parse-assign-parts: String -> Option (String, String)
 parse-assign-parts line =
@@ -104,31 +155,41 @@ step-frame-regs acc line = case parse-assign-parts line of
     in if op == "alloca" then hash-map/insert-str reg () acc
     else if op == "getelementptr" || op == "ptrtoint" || op == "bitcast" then
       let known = hash-map/keys acc
-      in if any (\k -> string-contains k rhs) known then hash-map/insert-str reg () acc
+      in if any (\k -> reg-mentioned k rhs) known then hash-map/insert-str reg () acc
       else acc
     else acc
 
 classify-seg-item: String -> Option SegItem
 classify-seg-item line =
   if bool/not (string-starts-with "  " line) || is-terminator-line line then None
-  else case parse-rc-op line of
-    Some (True, reg) -> Some (SegDup reg line)
-    Some (False, reg) -> Some (SegDrop reg line)
-    None -> case parse-assign-parts line of
-      Some (reg, rhs) ->
-        if elem (first-token rhs) pure-ssa-opcodes then Some (SegPure (Some reg) line)
-        else None
-      None -> None
+  else case parse-rc-item line of
+    Some item -> Some item
+    None ->
+      if string-starts-with "  store " line && string-ends-with ", !tbaa !12" line then
+        Some (SegStore line)
+      else case parse-assign-parts line of
+        Some (reg, rhs) ->
+          if string-starts-with "call ptr @cinch.typed.alloc." rhs then
+            Some (SegAlloc reg line)
+          else if elem (first-token rhs) pure-ssa-opcodes then
+            Some (SegPure (Some reg) line)
+          else None
+        None -> None
 
 -- | Match a `Drop(reg)` with the nearest preceding `Dup(reg)` in the same
--- barrier-free segment, stopping at any uncancelled `Drop(reg)` or definition
--- of `reg`.
+-- segment, stopping at ANY intervening `Drop` (for alias safety when two SSA
+-- values point to the same heap block) or the definition of `reg`.
 remove-matching-dup: String -> list/List SegItem -> Option (list/List SegItem)
 remove-matching-dup reg rev-items = case rev-items of
   [] -> None
   item : tail -> case item of
-    SegDrop r _ | r == reg -> None
-    SegDup r _ | r == reg -> Some tail
+    SegDrop _ _ -> None
+    SegDup r loc obj k _ | r == reg ->
+      if k <= 1 then Some tail
+      else
+        let k1 = k - 1
+        in Some (SegDup r loc obj k1 (format-dup-line r loc obj k1) : tail)
+    SegAlloc d _ | d == reg -> None
     SegPure (Some d) _ | d == reg -> None
     _ -> case remove-matching-dup reg tail of
       Some tail2 -> Some (item : tail2)
@@ -138,7 +199,7 @@ cancel-seg-pairs: HashMap String Unit -> list/List SegItem -> list/List SegItem 
 cancel-seg-pairs frame-regs items rev-acc = case items of
   [] -> reverse rev-acc
   item : rest -> case item of
-    SegDrop reg line ->
+    SegDrop reg _ ->
       if (case hash-map/lookup-str reg frame-regs of Some _ -> True; None -> False) then
         cancel-seg-pairs frame-regs rest (item : rev-acc)
       else case remove-matching-dup reg rev-acc of
@@ -146,30 +207,40 @@ cancel-seg-pairs frame-regs items rev-acc = case items of
         None -> cancel-seg-pairs frame-regs rest (item : rev-acc)
     _ -> cancel-seg-pairs frame-regs rest (item : rev-acc)
 
-insert-dup-hoisted: String -> String -> list/List SegItem -> list/List SegItem
-insert-dup-hoisted reg line rev-acc = case rev-acc of
-  [] -> [SegDup reg line]
+insert-dup-hoisted: String -> Bool -> Bool -> Nat -> String -> list/List SegItem -> list/List SegItem
+insert-dup-hoisted reg loc obj k line rev-acc = case rev-acc of
+  [] -> [SegDup reg loc obj k line]
   head : tail -> case head of
-    SegDrop _ _ -> SegDup reg line : rev-acc
-    SegPure (Some d) _ | d == reg -> SegDup reg line : rev-acc
-    SegDup r _ | r == reg -> SegDup reg line : rev-acc
-    _ -> head : insert-dup-hoisted reg line tail
+    SegDrop _ _ -> SegDup reg loc obj k line : rev-acc
+    SegAlloc d _ | d == reg -> SegDup reg loc obj k line : rev-acc
+    SegPure (Some d) _ | d == reg -> SegDup reg loc obj k line : rev-acc
+    SegDup r loc0 obj0 k0 _ | r == reg ->
+      let loc1 = loc0 && loc
+          obj1 = obj0 && obj
+          k1 = k0 + k
+      in SegDup reg loc1 obj1 k1 (format-dup-line reg loc1 obj1 k1) : tail
+    _ -> head : insert-dup-hoisted reg loc obj k line tail
 
 hoist-seg-dups: list/List SegItem -> list/List SegItem -> list/List SegItem
 hoist-seg-dups items rev-acc = case items of
   [] -> reverse rev-acc
   item : rest -> case item of
-    SegDup reg line -> hoist-seg-dups rest (insert-dup-hoisted reg line rev-acc)
+    SegDup reg loc obj k line ->
+      hoist-seg-dups rest (insert-dup-hoisted reg loc obj k line rev-acc)
     _ -> hoist-seg-dups rest (item : rev-acc)
 
 push-drop-sunk: String -> String -> list/List SegItem -> list/List SegItem
 push-drop-sunk reg line fwd-acc = case fwd-acc of
   [] -> [SegDrop reg line]
   head : tail -> case head of
-    SegDup _ _ -> SegDrop reg line : fwd-acc
+    SegDup _ _ _ _ _ -> SegDrop reg line : fwd-acc
     SegDrop _ _ -> SegDrop reg line : fwd-acc
+    SegAlloc _ _ -> SegDrop reg line : fwd-acc
+    SegStore sl ->
+      if reg-mentioned reg sl then SegDrop reg line : fwd-acc
+      else head : push-drop-sunk reg line tail
     SegPure _ pl ->
-      if string-contains reg pl then SegDrop reg line : fwd-acc
+      if reg-mentioned reg pl then SegDrop reg line : fwd-acc
       else head : push-drop-sunk reg line tail
 
 sink-seg-drops: list/List SegItem -> list/List SegItem -> list/List SegItem
