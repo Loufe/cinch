@@ -67,6 +67,7 @@ import cinch/runtime-ir/ownership (
   resolve-array-op, take-terms, term-types, typed-arguments, typed-call, typed-values, val-refusal,
   wide-refusal, writer-type-is-deep-unique, writer-type-is-non-nullary-unique
 )
+import cinch/runtime-ir/parallel-join (join-words)
 import cinch/runtime-ir/plan (
   Writer, argument-words, arguments, array-symbol, base, call, cat, constructor, data-declaration,
   decimal-bytes, definition-context, definition-parameters, fresh, global, global-parts, insn-parts,
@@ -1137,24 +1138,12 @@ primitive hooks definitions locals w sp ty op args =
 -- Every class here is an immediate baked into the body, so the emission
 -- depends only on the checked program, never on a schedule.
 par-both: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
-par-both hooks definitions locals w sp ty f g = case hooks.hook-exprs definitions locals w [f, g] of
-  (ready, f-word : ([g-word])) -> case pair-classes (w.context) ty of
-    None -> unsupported ready sp "parBoth result needs its checked pair representation"
-    Some classes ->
-      let (one, out) = fresh ready "%out" in
-      let (two, out-word) = fresh one "%v" in
-      let pointed = insn3 two "  " out " = alloca [2 x i64]"
-      in let addressed = insn5 pointed "  " out-word " = ptrtoint ptr " out " to i64"
-      in case call addressed (par-entry w "par_both") [f-word, g-word, out-word] of
-        (called, _) ->
-          -- The callbacks are borrowed: the caller keeps them alive across
-          -- the call and drops them afterwards (section 3.3).
-          let released = count-op False (core-type f) f-word (count-op False (core-type g) g-word called) in
-          case load-word released out "0" of
-            (first-loaded, first) -> case load-word first-loaded out "1" of
-              (second-loaded, second) -> case request-tuple-shape sp classes second-loaded of
-                (planned, descriptor) -> allocate planned descriptor [first, second]
-  (ready, other) -> unsupported ready sp "parBoth takes exactly two callbacks"
+par-both hooks definitions locals w sp ty f g = case pair-classes (w.context) ty of
+  None -> unsupported w sp "parBoth result needs its checked pair representation"
+  Some classes ->
+    let (joined, first, second) = join-words hooks definitions locals w sp f g
+        (planned, descriptor) = request-tuple-shape sp classes joined
+    in allocate planned descriptor [first, second]
 par-tabulate: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 par-tabulate hooks definitions locals w sp ty count callback = case hooks.hook-expr definitions locals w count of
   (counted, count-word) -> case hooks.hook-expr definitions locals counted callback of

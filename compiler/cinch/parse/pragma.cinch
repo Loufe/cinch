@@ -6,10 +6,10 @@ import cinch/parse/data (
   parse-optional-type-mult, parse-refinement-decl, parse-type-alias
 )
 import cinch/parse/expr (
-  MachineDraft, MkMachineDraft, at-boundary, dedup-strs, empty-machine-draft, encode-fair-lists
+  at-boundary, dedup-strs, encode-fair-lists
 )
 import cinch/parse/expr (
-  finish-machine, parse-atom, parse-bindings, parse-ctor-name, parse-expr, parse-field
+  parse-atom, parse-bindings, parse-ctor-name, parse-expr, parse-field
 )
 import cinch/parse/expr (parse-name-bracket-list, parse-when-atom, prim-word)
 import cinch/parse/pattern (
@@ -21,7 +21,7 @@ import cinch/parse/token (
   Fix, LocalSyntax, clause-stop, field-attribute-tail, is-eof-t, is-word-t, list-start-span,
   name-seen, take-region
 )
-import cinch/parse/token (recover-decl, slice-src, str-nat)
+import cinch/parse/token (recover-decl, slice-src)
 import cinch/parse/type (
   PBad, POk, Ps, bytes-to-string, is-colon-t, is-deriving-arg-start, is-punct-t, is-qual-slash-t,
   join-dots, token-budget
@@ -54,7 +54,7 @@ export is-represent-type-head, json-marker-owner, parse-contract, parse-csv-none
   parse-data-or-family
 export parse-effect, parse-emitted-value, parse-field-declaration, parse-fields,
   parse-fields-with-evidence
-export parse-foreign, parse-machine, parse-marked-decl, parse-named-sig-or-eq, parse-opaque,
+export parse-foreign, parse-marked-decl, parse-named-sig-or-eq, parse-opaque,
   parse-prop-decl
 export parse-record, parse-refines, parse-repr-justify, parse-rewrite, parse-sig-or-eq, parse-static
 export parse-type-or-family, parse-upgrade, parse-when-atoms, split-specialize-clause,
@@ -1056,21 +1056,25 @@ parse-leads-to-rhs sp name lhs toks src fix = case toks of
 
 -- The machine and clauses of `#[liveness(M, to = (Q), assume = (A), fair = [a])]`
 -- over the property `name`: `name ~> Q` when `to` is given, `eventually name`
--- otherwise. A clause the attribute does not understand is `None`, so a
--- misspelled `asssume = ...` cannot verify a weaker contract.
-liveness-attribute: Span -> String -> String -> List (String, Fix) -> Option (String, List ContractClause)
-liveness-attribute site name argument fix = case string-split-on "," argument of
-  [] -> None
-  [machine] -> Some (string-strip machine, [liveness-formula site name None])
-  machine : pieces ->
-    let source = to-bytes (join pieces ",") in
-    case lex/source source of
-      Tokens tokens -> case attribute-clauses (length-nat tokens + 1) (when-strip-root tokens) source fix [] of
-        POk clauses rest | when-at-end rest -> case liveness-clauses site name clauses None [] of
-          Some body -> Some (string-strip machine, body)
-          None -> None
-        _ -> None
-      _ -> None
+-- otherwise. Refuse malformed clauses rather than checking a weaker claim.
+liveness-attribute: String -> Span -> String -> String -> List (String, Fix) -> Result String (String, List ContractClause)
+liveness-attribute family site name argument fix =
+  let prefix = "`#[" <> family <> "(...)]`"
+      optional-to = if family == "liveness" then "`to`, " else ""
+      bad = prefix <> " names its machine, then the clauses " <> optional-to <> "`assume`, `fair`, `strong_fair`, `fair_each` and `strong_fair_each`"
+  in case string-split-on "," argument of
+    [] -> Err bad
+    [machine] -> Ok (string-strip machine, [liveness-formula site name None])
+    machine : pieces ->
+      let source = to-bytes (join pieces ",") in
+      case lex/source source of
+        Tokens tokens -> case attribute-clauses family (length-nat tokens + 1) (when-strip-root tokens) source fix [] [] of
+          Err "" -> Err bad
+          Err msg -> Err (prefix <> msg)
+          Ok clauses -> case liveness-clauses site name clauses None [] of
+            Some body -> Ok (string-strip machine, body)
+            None -> Err bad
+        _ -> Err bad
 
 liveness-formula: Span -> String -> Option Expr -> ContractClause
 liveness-formula site name target = case target of
@@ -1088,16 +1092,29 @@ liveness-clauses site name clauses target assumptions = case clauses of
     (ContractAssumeFair _ strong actions, _) -> liveness-clauses site name rest target (ContractAssumeFair site strong actions : assumptions)
     _ -> None
 
--- `<clause>, <clause>, ...` as written between an attribute's parentheses.
+-- Check the written keys before translating per-instance fairness to
+-- repeated action names. `fair` and `fair_each` may coexist, but a second
+-- `fair` must not turn a single obligation into a per-instance one.
 #[decreases(fuel)]
-attribute-clauses: Nat -> List LToken -> Bytes -> List (String, Fix) -> List ContractClause -> Ps (List ContractClause)
-attribute-clauses fuel toks src fix acc =
-  if fuel == 0 then PBad
-  else case attribute-clause toks src fix of
-    PBad -> PBad
-    POk clause rest -> case rest of
-      comma : more | is-punct-t (lt-token comma) "," -> attribute-clauses (fuel - 1) more src fix (clause : acc)
-      _ -> POk (reverse (clause : acc)) rest
+attribute-clauses: String -> Nat -> List LToken -> Bytes -> List (String, Fix) -> List String -> List ContractClause -> Result String (List ContractClause)
+attribute-clauses family fuel toks src fix seen acc =
+  if fuel == 0 then Err "" else case toks of
+    [] -> Err ""
+    first : _ ->
+      let key = case lt-token first of TVar name -> name; TWord name -> name; TCon name -> name; _ -> ""
+      in if key == "" then Err ""
+      else if key == "to" && family == "recurrence" then
+        Err " takes no `to` clause: its formula is `[]<> P` (P recurs on every fair run), not `P ~> Q` (use `#[liveness(M, to = Q)]` for leads-to)"
+      else if not (elem key ["to", "assume", "fair", "strong_fair", "fair_each", "strong_fair_each"]) then
+        Err (" does not understand the clause `" <> key <> "` (understood clauses are `to`, `assume`, `fair`, `strong_fair`, `fair_each`, `strong_fair_each`)")
+      else if elem key seen then Err (" states `" <> key <> "` twice")
+      else case attribute-clause toks src fix of
+        PBad -> Err ""
+        POk (ContractAssumeFair _ _ []) _ -> Err "'s fairness list has an empty action name"
+        POk clause rest -> case rest of
+          comma : more | is-punct-t (lt-token comma) "," ->
+            attribute-clauses family (fuel - 1) more src fix (key : seen) (clause : acc)
+          _ -> if when-at-end rest then Ok (reverse (clause : acc)) else Err ""
 
 -- `to` lexes as a word, so `to = (Q)` is read here rather than as a named clause.
 attribute-clause: List LToken -> Bytes -> List (String, Fix) -> Ps ContractClause
@@ -1113,88 +1130,6 @@ is-leads-to-arrow tok = case tok of
   TWord w -> w == "to"
   TVar w -> w == "to"
   other -> False
-
--- `[name1, name2, ...]` for `actions`, `fair`, `strong_fair`, `symmetry`.
-parse-machine: List LToken -> Bytes -> List (String, Fix) -> Ps Decl
-parse-machine toks src fix = case toks of
-  Cons kw after-kw -> case parse-ctor-name after-kw of
-    PBad -> PBad
-    POk name after-name ->
-      let after-where = case expect-word-t after-name "where" of POk _ after -> after; PBad -> after-name in
-      case expect-punct-t after-where "{" of
-        PBad -> PBad
-        POk _ opened -> case parse-machine-clauses (token-budget opened src + 1) opened src fix empty-machine-draft of
-          PBad -> PBad
-          POk draft closed -> finish-machine (sp-of kw) name draft closed
-  Nil -> PBad
-
-#[decreases(fuel)]
-parse-machine-clauses: Nat -> List LToken -> Bytes -> List (String, Fix) -> MachineDraft -> Ps MachineDraft
-parse-machine-clauses fuel toks src fix draft =
-  if fuel == 0 then PBad
-  else case toks of
-    Nil -> PBad
-    Cons t rest -> case lt-token t of
-      TPunct p -> case p of
-        ";" -> parse-machine-clauses (fuel - 1) rest src fix draft
-        "}" -> POk draft rest
-        _ -> PBad
-      TEOF -> POk draft toks
-      TVar field -> case expect-punct-t rest "=" of
-        PBad -> PBad
-        POk _ rhs -> parse-machine-field (fuel - 1) field rhs src fix draft
-      other -> PBad
-
-#[decreases(fuel)]
-parse-machine-field: Nat -> String -> List LToken -> Bytes -> List (String, Fix) -> MachineDraft -> Ps MachineDraft
-parse-machine-field fuel field rhs src fix draft =
-  if fuel == 0 then PBad
-  else case draft of
-    MkMachineDraft state-ty init-expr actions fair sf fair-each sf-each sym max-st obs ->
-      case field of
-        "state" ->
-          case parse-type rhs src of
-            POk ty tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft (Some ty) init-expr actions fair sf fair-each sf-each sym max-st obs)
-            PBad -> PBad
-        "init" ->
-          case parse-expr rhs src fix of
-            POk expr tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty (Some expr) actions fair sf fair-each sf-each sym max-st obs)
-            PBad -> PBad
-        "observe" ->
-          case parse-expr rhs src fix of
-            POk expr tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty init-expr actions fair sf fair-each sf-each sym max-st (Some expr))
-            PBad -> PBad
-        "actions" ->
-          case parse-name-bracket-list rhs of
-            POk names tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty init-expr (Some names) fair sf fair-each sf-each sym max-st obs)
-            PBad -> PBad
-        "fair" ->
-          case parse-name-bracket-list rhs of
-            POk names tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty init-expr actions (fair <> names) sf fair-each sf-each sym max-st obs)
-            PBad -> PBad
-        "strong_fair" ->
-          case parse-name-bracket-list rhs of
-            POk names tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty init-expr actions fair (sf <> names) fair-each sf-each sym max-st obs)
-            PBad -> PBad
-        "fair_each" ->
-          case parse-name-bracket-list rhs of
-            POk names tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty init-expr actions fair sf (fair-each <> names) sf-each sym max-st obs)
-            PBad -> PBad
-        "strong_fair_each" ->
-          case parse-name-bracket-list rhs of
-            POk names tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty init-expr actions fair sf fair-each (sf-each <> names) sym max-st obs)
-            PBad -> PBad
-        "symmetry" ->
-          case parse-name-bracket-list rhs of
-            POk names tail -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty init-expr actions fair sf fair-each sf-each (sym <> names) max-st obs)
-            PBad -> PBad
-        "max_states" ->
-          case rhs of
-            Cons tok tail -> case lt-token tok of
-              TInt digits -> parse-machine-clauses (fuel - 1) tail src fix (MkMachineDraft state-ty init-expr actions fair sf fair-each sf-each sym (Some (str-nat digits)) obs)
-              other -> PBad
-            Nil -> PBad
-        _ -> PBad
 
 -- `refines Concrete Abstract where { view = f; [measure = r] }`
 parse-refines: List LToken -> Bytes -> List (String, Fix) -> Ps Decl

@@ -1,0 +1,170 @@
+-- Coalesce runs of discharged byte accesses. The first store ends a read
+-- group. In particular we never assume that two different Bytes locals
+-- refer to disjoint storage.
+import cinch/core/ops (CoreDefinition)
+import cinch/core/syntax (CApply, CDischarge, CLet, CLocal, CUse, CoreTerm)
+import cinch/nominal (GlobalSymbol)
+import cinch/runtime-ir/byte-access (bytes-fast-path)
+import cinch/runtime-ir/cache (Local)
+import cinch/runtime-ir/expr (expressions)
+import cinch/runtime-ir/lanes (fresh-binder, gather, pack-lanes, scatter)
+import cinch/runtime-ir/llvm (program-concurrent, program-foreign-binding)
+import cinch/runtime-ir/plan (Writer, fresh, insn-parts, insn2, line-label, local, program-wasm, writer-program)
+import cinch/type (scheme-body, scheme-params, scheme-requirements)
+import cinch/type/syntax (UCon, UType)
+import data/list as list
+
+export pack-words
+
+data Access = {
+  buffer: String,
+  offset: String,
+  input: Option String,
+  binding: (Nat, UType),
+  original: CoreTerm,
+}
+
+access: Writer -> list/List Local -> (Nat, UType) -> CoreTerm -> CoreTerm -> Option String -> Option Access
+access w locals binding rhs call input = case call of
+  CApply _ _ (CApply _ _ (CUse _ _ (GlobalSymbol name) "intrinsic" []) (CLocal _ _ buf _ [])) (CLocal _ _ idx _ []) ->
+    (case (local buf locals, local idx locals, program-foreign-binding name (writer-program w)) of
+      (Some (UCon "Bytes" _, bytes), Some (UCon "I64" _, index), None) ->
+        (case (name, input, binding) of
+          ("cinch.runtime.bytesLoadLe32At", None, (_, UCon "U32" _)) -> Some (Access bytes index input binding rhs)
+          ("cinch.runtime.bytesStoreLe32At", Some _, (_, UCon "Unit" _)) -> Some (Access bytes index input binding rhs)
+          _ -> None)
+      _ -> None)
+  _ -> None
+
+read-access: Writer -> list/List Local -> (Nat, UType) -> CoreTerm -> CoreTerm -> Option Access
+read-access w locals binding rhs call = case call of
+  CApply _ _ f (CLocal _ _ id _ []) -> case local id locals of
+    Some (UCon "U32" _, value) -> access w locals binding rhs f (Some value)
+    Some (UCon "I64" _, _) -> access w locals binding rhs call None
+    _ -> None
+  _ -> None
+
+-- Each stream has four entries. Two interleaved streams share offsets.
+data Block
+  | Quad: Access -> Access -> Access -> Access -> Block
+
+data Streams
+  | Loads: Block -> Option Block -> Streams
+  | Stores: Block -> list/List String -> Streams
+
+same-buffer: Access -> Access -> Access -> Access -> Bool
+same-buffer a b c d = a.buffer == b.buffer && a.buffer == c.buffer && a.buffer == d.buffer
+
+loads: Access -> Access -> Access -> Access -> Bool
+loads a b c d = same-buffer a b c d && (case (a.input, b.input, c.input, d.input) of
+  (None, None, None, None) -> True
+  _ -> False)
+
+streams: list/List Access -> Option Streams
+streams entries = case entries of
+  [a, u, b, v, c, x, d, y]
+      | loads a b c d && loads u v x y && a.offset == u.offset && b.offset == v.offset
+        && c.offset == x.offset && d.offset == y.offset -> Some (Loads (Quad a b c d) (Some (Quad u v x y)))
+  [a, b, c, d] | same-buffer a b c d -> case (a.input, b.input, c.input, d.input) of
+    (None, None, None, None) -> Some (Loads (Quad a b c d) None)
+    (Some i, Some j, Some k, Some l) -> Some (Stores (Quad a b c d) [i, j, k, l])
+    _ -> None
+  _ -> None
+
+collect: Writer -> list/List Local -> Nat -> CoreTerm -> list/List Access -> list/List (Nat, UType) -> Option (Streams, list/List Access, CoreTerm)
+collect w locals fuel term rev ids = case (fuel, term) of
+  (0, _) -> let entries = list/reverse rev in case streams entries of
+    Some plan -> Some (plan, entries, term)
+    None -> None
+  (_, CLet _ _ id _ sc rhs@(CDischarge _ _ _ _ call) body) | fuel > 0 && fresh-binder id locals ids ->
+    (case (scheme-params sc, scheme-requirements sc) of
+      ([], []) -> let binding = (id, scheme-body sc) in case read-access w locals binding rhs call of
+        Some a -> collect w locals (fuel - 1) body (a : rev) (binding : ids)
+        None -> None
+      _ -> None)
+  _ -> None
+
+check-offset: Writer -> String -> String -> String -> (Writer, String)
+check-offset w start delta actual =
+  let (one, expected) = fresh w "%adj"
+      (two, eq) = fresh one "%ok"
+      step = insn-parts two ["  ", expected, " = add i64 ", start, ", ", delta]
+  in (insn-parts step ["  ", eq, " = icmp eq i64 ", expected, ", ", actual], eq)
+
+contiguous: Writer -> Access -> Access -> Access -> Access -> String -> Writer
+contiguous w a b c d slow =
+  let (one, x) = check-offset w (a.offset) "4" (b.offset)
+      (two, y) = check-offset one (a.offset) "8" (c.offset)
+      (three, z) = check-offset two (a.offset) "12" (d.offset)
+      (four, xy) = fresh three "%adj"
+      (five, all-ok) = fresh four "%adj"
+      (six, fast) = fresh five "adjacent"
+      pair = insn-parts six ["  ", xy, " = and i1 ", x, ", ", y]
+      test = insn-parts pair ["  ", all-ok, " = and i1 ", xy, ", ", z]
+  in line-label (insn-parts test ["  br i1 ", all-ok, ", label %", fast, ", label %", slow]) fast
+
+load-group: Writer -> list/List Local -> String -> Block -> (Writer, list/List Local)
+load-group w locals slow block = case block of
+  Quad a b c d ->
+    let (one, bits) = bytes-fast-path w "loadU128At" (a.buffer) (a.offset) "" slow
+        (two, words) = fresh one "%words"
+        ready = insn-parts two ["  ", words, " = bitcast i128 ", bits, " to <4 x i32>"]
+    in scatter ready locals words 0 (list/map (\item -> item.binding) [a, b, c, d])
+
+fast-path: Writer -> String -> Streams -> (Writer, list/List Local)
+fast-path w slow plan = case plan of
+  Loads first@(Quad a b c d) extra ->
+    let checked = contiguous w a b c d slow
+        (one, words) = load-group checked [] slow first
+    in case extra of
+      Some other -> load-group one words slow other
+      None -> (one, words)
+  Stores (Quad a b c d) values ->
+    let checked = contiguous w a b c d slow
+        (one, words) = gather checked "poison" 0 values
+        (two, bits) = fresh one "%bits"
+        ready = insn-parts two ["  ", bits, " = bitcast <4 x i32> ", words, " to i128"]
+        (done, _) = bytes-fast-path ready "storeU128At" (a.buffer) (a.offset) bits slow
+    in (done, [])
+
+-- Both exit blocks have fixed labels even when scalar emission itself
+-- introduced control flow. A successful store returns the unit word.
+merge: Writer -> list/List Local -> list/List Local -> String -> String -> list/List Access -> list/List String -> (Writer, list/List Local)
+merge w locals wide yes no entries values = case (entries, values) of
+  (item : rest, value : more) ->
+    let (id, ty) = item.binding
+        word = (case local id wide of Some (_, v) -> v; None -> "0")
+        (one, result) = fresh w "%lane"
+        ready = insn-parts one ["  ", result, " = phi i64 [ ", word, ", %", yes, " ], [ ", value, ", %", no, " ]"]
+    in merge ready (Local id ty result : locals) wide yes no rest more
+  _ -> (w, locals)
+
+branch: Writer -> String -> String -> Writer
+branch w target next = line-label (insn2 w "  br label %" target) next
+
+emit: list/List CoreDefinition -> Writer -> list/List Local -> Streams -> list/List Access -> (Writer, list/List Local)
+emit definitions w locals plan entries =
+  let (one, slow) = fresh w "separate"
+      (two, yes) = fresh one "wide"
+      (three, no) = fresh two "narrow"
+      (four, join) = fresh three "after"
+      (fast, wide) = fast-path four slow plan
+      fallback = branch (branch fast yes yes) join slow
+      (scalar, words) = expressions definitions locals fallback (list/map (\a -> a.original) entries)
+      ready = branch (branch scalar no no) join join
+  in merge ready locals wide yes no entries words
+
+pack-words: list/List CoreDefinition -> Writer -> list/List Local -> CoreTerm -> Option (Writer, list/List Local, CoreTerm)
+pack-words definitions w locals term = case term of
+  CLet _ _ _ _ _ (CDischarge _ _ _ _ _) _ -> case w.globals.source-trace of
+    None | not (program-concurrent (writer-program w)) && not (program-wasm (writer-program w)) ->
+      let found = (case collect w locals 8 term [] [] of
+            None -> collect w locals 4 term [] []
+            hit -> hit)
+      in case found of
+        Some (plan, entries, rest) ->
+          let (done, extended) = emit definitions w locals plan entries
+          in Some (done, extended, rest)
+        None -> None
+    _ -> None
+  _ -> pack-lanes w locals term

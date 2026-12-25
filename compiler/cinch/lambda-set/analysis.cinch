@@ -24,6 +24,8 @@ import cinch/core/syntax (
 )
 import cinch/core/syntax (CoreTerm, core-type, handler-abort-mask, handler-capture-mask)
 import cinch/instance (CoreDictionaryField, CoreInstance)
+import cinch/partial-eval/scalar (scalar-clause)
+import cinch/lambda-set/uniform (literal-result)
 import cinch/nominal (GlobalSymbol)
 import cinch/nominal (interface-global)
 import cinch/object (
@@ -102,6 +104,8 @@ data LssDefInfo = {
   eligible-target: Bool,
   is-mono-plain: Bool,
   is-external: Bool,
+  normal-result: Option CoreTerm,
+  predicate: Option CoreClause,
   forwarding-head: Option (list/List CorePattern, CoreTerm, list/List CoreTerm),
 }
 data LssStats = {
@@ -519,7 +523,9 @@ lss-index-defs-info non-words opaque-set inst-method-set defs acc = case defs of
                   && pe-is-word-type non-words rty in
             let forward = if elig && is-mono-plain && lss-is-fun-ty rty && lss-is-pure-spine body
                   then detect-forwarder pats body else None
-                info = LssDefInfo (d.name) (scheme-body (d.scheme)) ar ptys rty elig is-mono-plain False forward in
+                result = if elig && is-mono-plain then literal-result body else None
+                pred = if elig && is-mono-plain && pe-named rty "Bool" then scalar-clause d else None
+                info = LssDefInfo (d.name) (scheme-body (d.scheme)) ar ptys rty elig is-mono-plain False result pred forward in
             hash-map/insert (d.name) info acc in
     lss-index-defs-info non-words opaque-set inst-method-set rest next
 
@@ -566,7 +572,7 @@ lss-index-ext-units units acc = case units of
               let ptys = map lss-ext-synth-param-ty (u.params)
                   rty = lss-ext-synth-ret-ty (u.result)
                   fty = lss-fun-chain ptys rty
-              in hash-map/insert i-name (LssDefInfo i-name fty (length-nat (u.params)) ptys rty True False True None) acc
+              in hash-map/insert i-name (LssDefInfo i-name fty (length-nat (u.params)) ptys rty True False True None None None) acc
             else acc in
     lss-index-ext-units rest next
 
@@ -603,15 +609,19 @@ lss-is-indirect-head ctors defs-info head nargs = case head of
   other -> True
 
 #[diverges]
-lss-term-has-indirect: HashMap String Nat -> HashMap String LssDefInfo -> CoreTerm -> Bool
-lss-term-has-indirect ctors defs-info term = case term of
-  CApply _ _ _ _ ->
+application-has-indirect: HashMap String Nat -> HashMap String LssDefInfo -> CoreTerm -> Bool
+application-has-indirect ctors defs-info term =
     case pe-spine term [] of
       (head, args) ->
         lss-is-indirect-head ctors defs-info head (length-nat args)
           || lss-term-has-indirect ctors defs-info head
           || lss-list-has-indirect ctors defs-info args
-  CApplyEff _ _ _ f x -> lss-term-has-indirect ctors defs-info f || lss-term-has-indirect ctors defs-info x
+
+#[diverges]
+lss-term-has-indirect: HashMap String Nat -> HashMap String LssDefInfo -> CoreTerm -> Bool
+lss-term-has-indirect ctors defs-info term = case term of
+  CApply _ _ _ _ -> application-has-indirect ctors defs-info term
+  CApplyEff _ _ _ _ _ -> application-has-indirect ctors defs-info term
   CLet _ _ _ _ _ r b -> lss-term-has-indirect ctors defs-info r || lss-term-has-indirect ctors defs-info b
   CLambda _ _ _ b -> lss-term-has-indirect ctors defs-info b
   CIf _ _ c y n -> lss-term-has-indirect ctors defs-info c || lss-term-has-indirect ctors defs-info y || lss-term-has-indirect ctors defs-info n

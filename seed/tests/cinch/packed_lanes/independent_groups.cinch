@@ -1,0 +1,75 @@
+import data/bytes
+import data/string (to-bytes)
+import data/machine (eq-u32, wrapping-add-u32, wrapping-mul-u32, wrapping-sub-u32, wrapping-shl-u32)
+
+-- Two trips exercise both scattering the lanes and feeding them back
+-- through the loop header. The first input represents -2 modulo 2^32.
+#[noinline]
+#[diverges]
+independent: U32 -> U32 -> U32 -> U32 -> U32 -> Bool
+independent n a b c d =
+  if eq-u32 n 0 then eq-u32 a 4294967282 && eq-u32 b 26 && eq-u32 c 165 && eq-u32 d 394
+  else
+    let x = wrapping-add-u32 (wrapping-mul-u32 a 3) 1 in
+    let y = wrapping-add-u32 (wrapping-mul-u32 b 3) 2 in
+    let z = wrapping-add-u32 (wrapping-mul-u32 c 3) 3 in
+    let w = wrapping-add-u32 (wrapping-mul-u32 d 3) 4 in
+    independent (wrapping-sub-u32 n 1) x y z w
+
+-- The second lane uses the first result of this same trip.
+#[noinline]
+#[diverges]
+dependent: U32 -> U32 -> U32 -> U32 -> U32 -> Bool
+dependent n a b c d =
+  if eq-u32 n 0 then eq-u32 a 4294967282 && eq-u32 b 4294967256 && eq-u32 c 165 && eq-u32 d 394
+  else
+    let x = wrapping-add-u32 (wrapping-mul-u32 a 3) 1 in
+    let y = wrapping-add-u32 (wrapping-mul-u32 x 3) 2 in
+    let z = wrapping-add-u32 (wrapping-mul-u32 c 3) 3 in
+    let w = wrapping-add-u32 (wrapping-mul-u32 d 3) 4 in
+    dependent (wrapping-sub-u32 n 1) x y z w
+
+#[noinline]
+#[diverges]
+remainder: U32 -> U32 -> U32 -> U32 -> Bool
+remainder n a b c =
+  if eq-u32 n 0 then eq-u32 a 4294967282 && eq-u32 b 26 && eq-u32 c 165
+  else
+    let x = wrapping-add-u32 (wrapping-mul-u32 a 3) 1 in
+    let y = wrapping-add-u32 (wrapping-mul-u32 b 3) 2 in
+    let z = wrapping-add-u32 (wrapping-mul-u32 c 3) 3 in
+    remainder (wrapping-sub-u32 n 1) x y z
+
+-- Wrapping shifts mask their count. A plain LLVM vector shift does not.
+#[noinline]
+#[diverges]
+shifts: U32 -> U32 -> U32 -> U32 -> U32 -> Bool
+shifts n a b c d =
+  if eq-u32 n 0 then eq-u32 a 4294967288 && eq-u32 b 32 && eq-u32 c 1088 && eq-u32 d 10752
+  else
+    let x = wrapping-shl-u32 a 33 in
+    let y = wrapping-shl-u32 b 34 in
+    let z = wrapping-shl-u32 c 35 in
+    let w = wrapping-shl-u32 d 36 in
+    shifts (wrapping-sub-u32 n 1) x y z w
+
+#[noinline]
+#[diverges]
+observed: U32 -> U32 -> U32 -> U32 -> U32 -> [IO] Bool
+observed n a b c d =
+  if eq-u32 n 0 then eq-u32 a 4294967282 && eq-u32 b 26 && eq-u32 c 165 && eq-u32 d 394
+  else do
+    let x = wrapping-add-u32 (wrapping-mul-u32 a 3) 1
+    let y = wrapping-add-u32 (wrapping-mul-u32 b 3) 2
+    _mark <- ioWrite (to-bytes (if eq-u32 y 8 then "a" else "b"))
+    let z = wrapping-add-u32 (wrapping-mul-u32 c 3) 3
+    let w = wrapping-add-u32 (wrapping-mul-u32 d 3) 4
+    observed (wrapping-sub-u32 n 1) x y z w
+
+main: [IO] Int
+main = do
+  ok <- observed 2 4294967294 2 17 42
+  if ok && independent 2 4294967294 2 17 42
+    && dependent 2 4294967294 2 17 42
+    && remainder 2 4294967294 2 17
+    && shifts 2 4294967294 2 17 42 then 0 else 1

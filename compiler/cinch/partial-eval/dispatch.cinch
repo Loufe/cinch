@@ -1,0 +1,190 @@
+-- Eliminate a consumer's choice among already available functions.
+-- A tag, a closed product and the selected arm must all be visible.
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (
+  CAlternative, CApplyEff, CCase, CGuard, CRequire, CIf, CLet, CInt, CLocal, CPConstructor, CPDone, CPVar, CPWild,
+  CUse, CorePattern, CoreTerm, contract-equal, core-effects, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/partial-eval/domain (pe-discardable-with, pe-rebuild-spine, pe-spine, pe-term-nodes, pe-term-max-id, pe-is-word-int-ty, pe-max-nat, pe-type-closed)
+import cinch/partial-eval/env (PeTables, pe-mentions-global)
+import cinch/partial-eval/online (pe-pat-fields-list, pe-static-view)
+import cinch/type (mono)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list as list
+import algebra/semigroup
+import text/lex/token (Span)
+
+export dispatch, open-step
+
+tag: CoreTerm -> Bool
+tag x = case x of
+  CUse _ t _ "constructor" [] -> pe-type-closed t
+  _ -> False
+
+named: CoreTerm -> Bool
+named x = case x of
+  CUse _ t (GlobalSymbol _) "value" [] -> pe-type-closed t
+  _ -> False
+
+fields-of: HashMap Nat CoreTerm -> list/List CorePattern -> list/List CoreTerm -> Option (HashMap Nat CoreTerm)
+fields-of env ps xs = case (ps, xs) of
+  ([], []) -> Some env
+  (CPVar _ t id _ : rest, x : more) | contract-equal t (core-type x) ->
+    fields-of (hash-map/insert id x env) rest more
+  (CPWild _ t : rest, x : more) | contract-equal t (core-type x) -> fields-of env rest more
+  _ -> None
+
+bind: HashMap Nat CoreTerm -> list/List CorePattern -> list/List CoreTerm -> Option (HashMap Nat CoreTerm)
+bind env ps xs = case (ps, xs) of
+  ([], []) -> Some env
+  (CPVar _ t id _ : rest, x : more) | contract-equal t (core-type x) ->
+    bind (hash-map/insert id x env) rest more
+  (CPWild _ t : rest, x : more) | contract-equal t (core-type x) -> bind env rest more
+  (CPConstructor _ _ ctor _ _ fields : rest, x : more) -> case (pe-spine x [], pe-pat-fields-list fields) of
+    ((CUse _ _ (GlobalSymbol c) "constructor" _, entries@(_ : _ : _)), Some pats)
+        | c == ctor && list/all named entries -> case fields-of env pats entries of
+      Some next -> bind next rest more
+      None -> None
+    _ -> None
+  _ -> None
+
+operand: PeTables -> HashMap Nat CoreTerm -> CoreTerm -> Option CoreTerm
+operand tables env x = case x of
+  CLocal _ t id _ [] -> case hash-map/lookup id env of
+    Some v | contract-equal t (core-type v) -> Some v
+    _ -> None
+  CInt _ _ _ -> Some x
+  _ -> if entry tables x || tag x then Some x else None
+
+arguments: PeTables -> HashMap Nat CoreTerm -> list/List CoreTerm -> Option (list/List CoreTerm)
+arguments tables env xs = case xs of
+  [] -> Some []
+  x : rest -> case (operand tables env x, arguments tables env rest) of
+    (Some value, Some more) -> Some (value : more)
+    _ -> None
+
+choose: PeTables -> Span -> HashMap Nat CoreTerm -> String -> CoreTerm -> Option CoreTerm
+choose tables sp env ctor arms = case arms of
+  CAlternative _ (CPConstructor _ _ c _ _ (CPDone _)) arm rest ->
+    if c /= ctor then choose tables sp env ctor rest else
+      (case pe-spine arm [] of
+        (CLocal _ t id _ [], xs@(_ : _)) -> case (hash-map/lookup id env, arguments tables env xs) of
+          (Some entry, Some args) | named entry && contract-equal t (core-type entry) -> pe-rebuild-spine sp entry args
+          _ -> None
+        _ -> None)
+  _ -> None
+
+-- A known function reference is a value. A nullary global can run code,
+-- so require a positive arity for every offered entry point.
+entry: PeTables -> CoreTerm -> Bool
+entry tables x = case x of
+  CUse _ t (GlobalSymbol name) "value" [] | pe-type-closed t -> case hash-map/lookup name tables.arities of
+    Some n -> n > 0
+    None -> False
+  _ -> False
+
+bundle: PeTables -> CoreTerm -> Bool
+bundle tables x = case pe-spine x [] of
+  (CUse _ _ _ "constructor" _, entries@(_ : _ : _)) -> list/all (entry tables) entries
+  _ -> False
+
+available: PeTables -> CoreTerm -> Bool
+available tables x = case x of
+  CLocal _ _ _ _ [] -> True
+  CInt _ _ _ -> True
+  _ -> tag x || bundle tables x
+
+dispatch: PeTables -> HashMap String CoreDefinition -> Span -> String -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
+dispatch tables defs sp name args original =
+  if not (list/any tag args && list/any (bundle tables) args && list/all (available tables) args) then None
+  else case hash-map/lookup ("#adapter:" <> name) defs of
+    Some d -> case (d.openings, d.clauses) of
+      ([], [CoreClause _ pats (CCase _ _ (CLocal _ _ id _ []) arms)])
+          | list/all (pe-discardable-with tables.ctors tables.arities) args ->
+        (case bind empty pats args of
+          Some env -> case hash-map/lookup id env of
+            Some (CUse _ _ (GlobalSymbol ctor) "constructor" _) -> case choose tables sp env ctor arms of
+              Some direct | contract-equal (core-type original) (core-type direct)
+                && contract-equal (core-effects original) (core-effects direct) -> Some direct
+              _ -> None
+            _ -> None
+          None -> None)
+      _ -> None
+    None -> None
+
+-- Every producer field must still be evaluated, even for an unused
+-- payload, an ignored cursor or a consumer which immediately stops.
+word: CoreTerm -> Bool
+word x = case x of
+  CInt _ t _ -> pe-is-word-int-ty t
+  CLocal _ t _ _ [] -> pe-is-word-int-ty t
+  _ -> False
+
+fields: Nat -> list/List CorePattern -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
+fields fresh pats xs body = case (pats, xs) of
+  ([], []) -> Some body
+  (p : more, x : rest) | word x ->
+    (case fields (fresh + 1) more rest body of
+      Some inner -> case p of
+        CPVar sp t id name | contract-equal t (core-type x) -> Some (CLet sp (core-type inner) id name (mono t) x inner)
+        CPWild sp t | contract-equal t (core-type x) -> Some (CLet sp (core-type inner) fresh "#ignored" (mono t) x inner)
+        _ -> None
+      None -> None)
+  _ -> None
+
+guarded: CoreTerm -> Bool
+guarded body = case body of
+  CLet _ _ _ _ _ _ rest -> guarded rest
+  CRequire _ _ rest -> guarded rest
+  CGuard _ _ _ _ -> True
+  _ -> False
+
+arm-body: Nat -> String -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
+arm-body fresh name xs arms = case arms of
+  CAlternative _ (CPConstructor _ _ ctor _ _ ps) body rest ->
+    if ctor /= name then arm-body fresh name xs rest
+    else if guarded body then None else case pe-pat-fields-list ps of
+      Some pats -> fields fresh pats xs body
+      _ -> None
+  _ -> None
+
+-- Each constructor must occur once, so the transformation cannot copy
+-- consumer work. Retain all producer bindings and branch conditions.
+consume: Nat -> list/List String -> CoreTerm -> CoreTerm -> Option (list/List String, CoreTerm)
+consume fresh seen arms term = case term of
+  CLet sp _ id name sc rhs body -> case consume fresh seen arms body of
+    Some (tags, inner) -> Some (tags, CLet sp (core-type inner) id name sc rhs inner)
+    None -> None
+  CIf sp _ c y n -> case consume fresh seen arms y of
+    Some (tags, yes) -> case consume (pe-max-nat fresh (pe-term-max-id yes + 1)) tags arms n of
+      Some (all-tags, no) -> Some (all-tags, CIf sp (core-type yes) c yes no)
+      None -> None
+    None -> None
+  _ -> case pe-spine term [] of
+    (CUse _ _ (GlobalSymbol tag-name) "constructor" _, xs) | not (list/any (\s -> s == tag-name) seen) ->
+      (case arm-body fresh tag-name xs arms of
+        Some body -> Some (tag-name : seen, body)
+        None -> None)
+    _ -> None
+
+open-step: HashMap String CoreDefinition -> Nat -> String -> CoreTerm -> Option CoreTerm
+open-step defs off caller original = case original of
+  CCase _ _ value@(CApplyEff sp _ _ _ _) arms -> case pe-spine value [] of
+    (CUse _ _ (GlobalSymbol name) "value" [], args) -> case hash-map/lookup ("#adapter:" <> name) defs of
+      Some d -> case (d.openings, d.clauses) of
+        ([], [CoreClause _ pats body]) | list/length-nat pats == list/length-nat args
+            && pe-term-nodes body <= 48 && not (pe-mentions-global name body || pe-mentions-global caller body)
+            && list/all word args ->
+          (case pe-static-view sp off d [] [] args of
+            Some opened -> case consume (pe-max-nat off (pe-term-max-id opened + 1)) [] arms opened of
+              Some (_ : _ : _, result)
+                | contract-equal (core-type original) (core-type result)
+                && contract-equal (core-effects original) (core-effects result) -> Some result
+              _ -> None
+            None -> None)
+        _ -> None
+      None -> None
+    _ -> None
+  _ -> None

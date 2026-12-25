@@ -53,7 +53,7 @@ import cinch/runtime-ir/array (
   repeat-word-types, request-dictionary-shape, runtime-source-invocation, saved-dups,
   self-tail-present, self-value-word, static-method, store-one, strict-fields, take-types,
   typed-call-fastcc, value-field-types, value-param-llvms, value-sret-info, value-types,
-  ww-flatten-args, ww-param-llvms, zeros
+  ww-param-llvms, zeros
 )
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -71,6 +71,7 @@ import cinch/runtime-ir/foreign (
   static-with-instance, task-load-words, task-result-abi, task-result-types, task-stack-array,
   task-tuple-types, task-zero-words
 )
+import cinch/runtime-ir/join-frame (scoped-thunk)
 import cinch/runtime-ir/llvm (
   StaticBits, apply-ret-needs-sret, class-owner, class-vector, closure-word-classes,
   concrete-scheme, constant-word, count-op, data-descriptor, emit-gep-offset,
@@ -107,6 +108,8 @@ import cinch/runtime-ir/ownership (
   writer-capture-list-deep-unique, writer-type-is-deep-unique
 )
 import cinch/runtime-ir/ownership (emit-bubble-walk, emit-yield-guard-with)
+import cinch/runtime-ir/promotion (ww-inputs, ww-plan)
+import cinch/runtime-ir/phantom (direct-classes)
 import cinch/runtime-ir/plan (
   RuntimeContext, WorkerBinding, Writer, active-niche-layout, argument-words, arguments, arity,
   call, cat, char-word, class-bindings, constructor, data-declaration, decision-word-type,
@@ -120,7 +123,7 @@ import cinch/runtime-ir/plan (
   runtime-source-push, scheme-supported, source-scheme-classes, specialized-name,
   strict-value-field, symbol, term-can-yield, val-class-align, val-class-size, value-llvm,
   value-llvms, value-parameters, wide-scalar, with-representations, word-class, word-type,
-  worker-binding, worker-definition, worker-linkage, worker-open, writer-program, ww-plan
+  worker-binding, worker-definition, worker-linkage, worker-open, writer-program
 )
 import cinch/runtime-ir/prim (
   allocate-constructor-fields, array-call, builtin-call, flatten-unpacked-terms, fuse-array-case,
@@ -155,16 +158,25 @@ import text/scan (string-split-on, string-starts-with)
 import text/show (int-to-string, nat-to-string)
 
 export app-stub, apply-shape, apply-terms, apply-terms-class, dictionary-worker, evidences,
-  expr-hooks, expression, expressions, external-dict-worker, external-packed-worker,
+  expr-hooks, join-hooks, expression, expressions, external-dict-worker, external-packed-worker,
   external-word-worker, external-worker, recursive-locals, checked-binary
 
 -- Building the callbacks is finite; invoking them re-enters the emitter
 -- through an indirect call, outside the structural termination analysis.
 #[diverges]
 expr-hooks: Unit -> ExprHooks
-expr-hooks _ = ExprHooks {
+expr-hooks _ = make-hooks False
+
+-- The alternate list evaluator is confined to the two operands of a
+-- synchronous join. Nested expressions use ordinary escaping lambdas.
+join-hooks: Unit -> ExprHooks
+join-hooks _ = make-hooks True
+
+#[diverges]
+make-hooks: Bool -> ExprHooks
+make-hooks scoped = ExprHooks {
   hook-expr = \defs locals w term -> expression defs locals w term,
-  hook-exprs = \defs locals w terms -> expressions defs locals w terms,
+  hook-exprs = \defs locals w terms -> if scoped then join-arguments defs locals w terms else expressions defs locals w terms,
   hook-apply-terms = \defs locals w callee args -> apply-terms defs locals w callee args,
   hook-branch = \defs locals w sp cond yes no -> branch (expr-hooks ()) defs locals w sp cond yes no,
   hook-case-value-mode-u = \defs locals w ty val a b body -> case-value-mode-u (expr-hooks ()) defs locals w ty val a b body,
@@ -301,8 +313,8 @@ expression-inner definitions locals w input = let term = late-case locals w inpu
       Some folded -> folded
       None -> case (fuse-array-case (expr-hooks ())) definitions locals w sp value alternatives of
         Some fused -> fused
-        None -> case tuple-input locals w value alternatives of
-          Some input -> (case-input-value (expr-hooks ())) definitions locals w input alternatives
+        None -> case tuple-input (join-hooks ()) definitions locals w value alternatives of
+          Some (ready, input) -> (case-input-value (expr-hooks ())) definitions locals ready input alternatives
           None -> case borrowed-local-word locals value of
             Some word -> (case-value-mode (expr-hooks ())) definitions locals w (core-type value) word False alternatives
             None -> case borrowed-projected-field-word locals w value of
@@ -345,15 +357,16 @@ expression-inner definitions locals w input = let term = late-case locals w inpu
   CPrimitive sp ty op args | op == "using-cleanup" || op == "using-unwind" || op == "using-consumed" ->
     using-cleanup-expression definitions locals w sp ty op args
   CPrimitive sp ty op args ->
+    let hooks = if op == "par-both" then join-hooks () else expr-hooks () in
     if ev-in-ev-function locals && op /= "val-local-scope" && op /= "thunk-delay" then
       let fid = ev-fresh-id locals term in
       (case ev-lift-arg-spine fid args of
         Some (lifted, args2) -> expression definitions locals w (CLet sp ty fid "#evp" (mono (core-type lifted)) lifted (CPrimitive sp ty op args2))
-        None -> case (primitive (expr-hooks ())) definitions locals w sp ty op args of
+        None -> case (primitive hooks) definitions locals w sp ty op args of
           (ready, result) -> if op == "thunk-force" && term-can-yield term then
             emit-yield-guard locals ty result ready
             else (ready, result))
-    else (primitive (expr-hooks ())) definitions locals w sp ty op args
+    else (primitive hooks) definitions locals w sp ty op args
   CProved sp ty evidence body -> expression definitions locals w body
   CRefine sp ty evidence body -> expression definitions locals w body
   CRefineProof sp ty witness body -> expression definitions locals w body
@@ -698,7 +711,7 @@ call-name definitions locals w sp name actuals givens args = if (case program-fo
         Some binding -> case source-scheme-classes (w.context) (scheme-params (binding.worker.scheme)) actuals of
           Some classes -> case (inline-call (expr-hooks ())) definitions locals w sp binding classes givens args of
             Some copied -> copied
-            None -> worker-call definitions locals w sp binding actuals classes givens args
+            None -> worker-call definitions locals w sp binding actuals (direct-classes w binding (length-nat args) classes) givens args
           None -> unsupported w sp "function parameters need first-order or erased representation classes"
         None ->
           let dname = display-global-name name in
@@ -1618,7 +1631,18 @@ using-cleanup-expression definitions locals w sp ty op args =
     other -> unsupported w sp "using cleanup needs resource, close, and body arguments")
 
 lambda: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CorePattern -> CoreTerm -> (Writer, String)
-lambda definitions locals w sp parameter body =
+lambda definitions locals w sp parameter body = emit-lambda False locals w sp parameter body
+
+join-arguments: list/List CoreDefinition -> list/List Local -> Writer -> list/List CoreTerm -> (Writer, list/List String)
+join-arguments definitions locals w terms = case (w.globals.source-trace, terms) of
+  (None, [left@(CLambda sp _ p x), CLambda at _ q y]) ->
+    let (one, a) = emit-lambda True locals w sp p x
+        (two, b) = emit-lambda True (Discard (core-type left) a : locals) one at q y
+    in (two, [a, b])
+  _ -> expressions definitions locals w terms
+
+emit-lambda: Bool -> list/List Local -> Writer -> Span -> CorePattern -> CoreTerm -> (Writer, String)
+emit-lambda scoped locals w sp parameter body =
   let (peeled-pats, peeled-body) = if erased-pattern parameter then ([parameter], body) else lambda-parameters [parameter] body in
   let saved-peeled = captures-from-patterns peeled-pats peeled-body locals locals in
   let params-peeled = if erased-pattern parameter then [] else pattern-types peeled-pats in
@@ -1639,7 +1663,8 @@ lambda definitions locals w sp parameter body =
         RuntimeContext datas bounds rigids queue inlining ->
           let planned = request-demand (LambdaDemand name bounds rigids saved patterns actual-body) named in
           case capture-values saved planned of
-            (ready, values) -> closure-with sp name classes ret-class (capture-types saved) values ready)
+            (ready, values) -> if scoped then scoped-thunk sp name classes ret-class (capture-types saved) values ready
+              else closure-with sp name classes ret-class (capture-types saved) values ready)
 qual-intro: list/List CoreDefinition -> list/List Local -> Writer -> Span -> list/List CoreGiven -> CoreTerm -> (Writer, String)
 qual-intro definitions locals w sp givens body = case givens of
   [] -> expression definitions locals w body
@@ -1926,14 +1951,13 @@ try-ww-call definitions locals w d classes args =
   if args-have-frame-borrowed locals args then None
   else case ww-plan w d classes of
     None -> None
-    Some (wparams, _) -> case ww-flatten-args locals wparams args of
+    Some (wparams, _, _) -> case definition-context d classes w of
       None -> None
-      Some flat-args -> case definition-context d classes w of
+      Some ctx -> case ww-inputs (expr-hooks ()) definitions locals w wparams args of
         None -> None
-        Some ctx ->
+        Some (ready, values) ->
           let ww-sym = symbol (cat [specialized-name (d.name) classes, "#ww"])
-              planned = request-demand (WwDemand (d.name) classes) w
+              planned = request-demand (WwDemand (d.name) classes) ready
               res-llvm = definition-result-llvm ctx d
               fllvms = ww-param-llvms wparams
-          in (case expressions definitions locals planned flat-args of
-            (ready, values) -> Some (typed-call ready res-llvm ww-sym (typed-values fllvms values)))
+          in Some (typed-call planned res-llvm ww-sym (typed-values fllvms values))

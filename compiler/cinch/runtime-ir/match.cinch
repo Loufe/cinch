@@ -6,7 +6,7 @@ import cinch/core/scheme (scheme-equivalent)
 import cinch/core/syntax (
   CAlternative, CAlternativesEnd, CApply, CArgument, CArgumentsEnd, CCase, CCast, CDischarge,
   CForget, CGuard, CIf, CLet, CLocal, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar,
-  CPWild, CProved, CRecursiveBinding, CRecursiveBindingsEnd, CRefine, CRefineProof, CRequire,
+  CPWild, CPrimitive, CProved, CRecursiveBinding, CRecursiveBindingsEnd, CRefine, CRefineProof, CRequire,
   CTuple, CUse, CorePattern, CoreTerm, UniformData, core-constructor-fields, core-data-layout,
   core-type, recursive-box-slots
 )
@@ -32,9 +32,10 @@ import cinch/runtime-ir/array (
   cpr-agg-type, cpr-borrow-mask, cpr-plan, csr-borrow-mask, function-is-multiversion,
   inline-admitted, inline-depth, parameter-locals, parameter-value, pop-inline, push-inline,
   release-terms, repeat-word-types, runtime-source-position, runtime-source-restore, wide-knot,
-  ww-flatten-args, ww-param-llvms
+  pair-classes, ww-param-llvms
 )
 import cinch/runtime-ir/cache
+import cinch/runtime-ir/choice (transfer-choice)
 import cinch/runtime-ir/decision-tree (
   dtree-compile-expr, dtree-compile-expr-reuse, tuple-root-types
 )
@@ -66,6 +67,8 @@ import cinch/runtime-ir/ownership (
   stamp-reuse-header, store-reuse-words, switch-join, tag-group-switch-entries, term-fields,
   term-types, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-non-nullary-unique
 )
+import cinch/runtime-ir/promotion (ww-inputs, product-plan)
+import cinch/runtime-ir/parallel-join (join-words)
 import cinch/runtime-ir/plan (
   ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm,
   WorkerBinding, Writer, arguments, arity, arm-plan, base, call, case-dispatch, cat, constructor,
@@ -76,13 +79,13 @@ import cinch/runtime-ir/plan (
   resolve-view-proxy, row-guarded,
   scheme-supported, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev,
   type-arg-list, value-llvm, value-llvms, wide-type, with-representations, word-class, word-type,
-  worker-binding, worker-definition, writer-program, ww-plan
+  worker-binding, worker-definition, writer-program
 )
 import cinch/source-emission
 import cinch/type (
   Scheme, mono, scheme-body, scheme-params, scheme-requirements, shared-pattern-carrier
 )
-import cinch/type/syntax (UForall, UType, cell, quants-list)
+import cinch/type/syntax (UArg, UEnd, UTuple, UForall, UType, cell, quants-list)
 import data/array as data-array
 import data/list (filter, foldl, map, reverse)
 import data/list as list
@@ -559,7 +562,7 @@ case-value-mode-u-inner hooks definitions locals w ty value owned is-uniq altern
 -- failed row. A pattern binding the whole tuple still needs the object.
 data CaseInput
   | WordInput: Option String -> UType -> String -> Bool -> CaseInput
-  | TupleInput: list/List String -> CaseInput
+  | TupleInput: list/List String -> list/List Local -> CaseInput
 
 tuple-rows: CoreTerm -> Bool
 tuple-rows alternatives = case alternatives of
@@ -578,16 +581,27 @@ local-words locals w fields = case fields of
     other -> None
   other -> None
 
-tuple-input: list/List Local -> Writer -> CoreTerm -> CoreTerm -> Option CaseInput
-tuple-input locals w value alternatives = case value of
+-- A borrowed tuple of locals has no new roots. A parallel join transfers
+-- two independently owned words. Retain both across failed guards and
+-- release them on the selected exit, including an unused component.
+tuple-input: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> CoreTerm -> Option (Writer, CaseInput)
+tuple-input hooks definitions locals w value alternatives = case value of
   CTuple _ _ fields | tuple-rows alternatives -> (case local-words locals w fields of
-    Some words -> Some (TupleInput words)
+    Some words -> Some (w, TupleInput words [])
     None -> None)
-  other -> None
+  CPrimitive sp ty@(UTuple (UArg a (UArg b UEnd))) "par-both" (CArgument _ f (CArgument _ g (CArgumentsEnd _)))
+      | tuple-rows alternatives ->
+    (case pair-classes (w.context) ty of
+      Some classes | not (wide-code classes) && not (val-code classes) ->
+        (case join-words hooks definitions locals w sp f g of
+          (ready, x, y) -> Some (ready, TupleInput [x, y] [Discard a x, Discard b y]))
+      _ -> None)
+  _ -> None
 
 input-roots: CaseInput -> list/List Local -> list/List Local
 input-roots input roots = case input of
   WordInput _ ty value True -> Discard ty value : roots
+  TupleInput _ owned -> owned <> roots
   other -> roots
 
 match-words: CoreTerm -> CorePattern -> list/List String -> String -> Writer -> (Writer, list/List Local)
@@ -607,7 +621,7 @@ match-words body fields words failed w = case fields of
 match-input: CaseInput -> CorePattern -> CoreTerm -> list/List Local -> String -> Writer -> (Writer, list/List Local, CoreTerm)
 match-input input pat body locals failed w = case input of
   WordInput tag _ value _ -> match-alternative-with-tag tag pat body locals value failed w
-  TupleInput words -> case prepare-match [pat] body locals w of
+  TupleInput words _ -> case prepare-match [pat] body locals w of
     ([CPTuple _ _ fields], rebuilt, ready) -> (case match-words rebuilt fields words failed ready of
       (done, bindings) -> (runtime-source-bindings bindings done, bindings, rebuilt))
     ([unused], rebuilt, ready) | pattern-is-dead (Some rebuilt) unused -> (ready, [], rebuilt)
@@ -624,7 +638,7 @@ zip-root-types ts ws = case (ts, ws) of
 case-dtree-roots: CaseInput -> CoreTerm -> Option (Option String, list/List (UType, String))
 case-dtree-roots input alternatives = case input of
   WordInput hoisted ty value _ -> Some (hoisted, [(ty, value)])
-  TupleInput words -> case tuple-root-types alternatives of
+  TupleInput words _ -> case tuple-root-types alternatives of
     Some ts -> (case zip-root-types ts words of
       Some pairs -> Some (None, pairs)
       None -> None)
@@ -695,7 +709,7 @@ try-case-dtree hooks definitions locals w input result-ty alternatives =
           eval-arm = \arm-ls w0 fail-lbl body ->
             case (guarded-expression hooks) definitions arm-ls w0 fail-lbl body of
               (done, result) ->
-                let cleaned = case input of WordInput _ ty value True -> count-op False ty value done; other -> done
+                let cleaned = drop-locals (input-roots input []) done
                 in (cleaned, result)
       in dtree-compile-expr eval-arm locals w hoisted-tag roots leaf-locals result-ty alternatives
 
@@ -737,7 +751,7 @@ case-rows hooks input definitions locals w joined alternatives incoming = case a
         let arm-locals = bindings <> input-roots input locals in
         case (guarded-expression hooks) definitions arm-locals matched failed rebuilt of
         (done, result) ->
-          let cleaned = case input of WordInput _ ty value True -> count-op False ty value done; other -> done in
+          let cleaned = drop-locals (input-roots input []) done in
           let pred-blk = cleaned.block in
           let jumped = insn2 cleaned "  br label %" joined in
           let next-in = (result, pred-blk) : incoming in
@@ -1354,8 +1368,10 @@ worker-result hooks definitions locals roots w failed body =
       None -> (ordinary-worker-result hooks) definitions locals roots w failed body
 ordinary-worker-result: ExprHooks -> list/List CoreDefinition -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> (Writer, String)
 ordinary-worker-result hooks definitions locals roots w failed body =
-  let (inputs, remaining) = move-result-inputs locals roots w body in
-  case (guarded-expression hooks) definitions inputs w failed body of
+  let (ready, inputs, remaining, term) = (case transfer-choice hooks definitions locals roots w body of
+        Some transfer -> transfer
+        None -> let (ls, pending) = move-result-inputs locals roots w body in (w, ls, pending, body)) in
+  case (guarded-expression hooks) definitions inputs ready failed term of
     (done, word) -> (drop-locals remaining done, word)
 fold-cpr-case: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> CoreTerm -> Option (Writer, String)
 fold-cpr-case hooks definitions locals w value alternatives = case call-spine value [] of
@@ -1366,18 +1382,21 @@ fold-cpr-case hooks definitions locals w value alternatives = case call-spine va
           Some (ctor, fclasses, fllvms) -> case fold-alternatives alternatives ctor (length-nat fclasses) of
             FoldCase fields body -> if row-guarded body then None else
               let agg-ty = cpr-agg-type fllvms in
-              let (cpr-sym, demand, call-args, call-llvms, call-mask) = (case ww-plan w d classes of
-                    Some (wparams, _) -> (case ww-flatten-args locals wparams args of
-                      Some flat-args -> (symbol (cat [specialized-name name classes, "#cprww"]), CprWwDemand name classes, flat-args, ww-param-llvms wparams, [])
-                      None -> (symbol (cat [specialized-name name classes, "#cpr"]), CprDemand name classes, args, value-llvms (w.context) (term-types args), cpr-borrow-mask w d classes))
-                    None -> (symbol (cat [specialized-name name classes, "#cpr"]), CprDemand name classes, args, value-llvms (w.context) (term-types args), cpr-borrow-mask w d classes)) in
-              (case (eval-borrow-args hooks) definitions locals (request-demand demand w) call-args call-mask of
-                (evaluated, arg-words, arg-drops) -> case typed-call evaluated agg-ty cpr-sym (typed-values call-llvms arg-words) of
-                  (called0, agg) ->
-                    let called = drop-locals arg-drops called0 in
-                    case cpr-emit-extract called agg-ty agg fllvms 0 of
-                      (extracted, fwords) ->
-                        Some ((eval-folded-arm hooks) definitions locals fields fclasses fwords extracted body))
+              let promoted = (case product-plan w d classes of
+                    Some (wparams, _) -> (case ww-inputs hooks definitions locals w wparams args of
+                      Some (ready, values) -> Some (ready, values, ww-param-llvms wparams)
+                      None -> None)
+                    None -> None) in
+              let (cpr-sym, evaluated, arg-words, call-llvms, arg-drops) = (case promoted of
+                    Some (ready, values, types) ->
+                      (symbol (cat [specialized-name name classes, "#cprww"]), request-demand (CprWwDemand name classes) ready, values, types, [])
+                    None ->
+                      let (ready, values, drops) = (eval-borrow-args hooks) definitions locals (request-demand (CprDemand name classes) w) args (cpr-borrow-mask w d classes) in
+                      (symbol (cat [specialized-name name classes, "#cpr"]), ready, values, value-llvms (w.context) (term-types args), drops)) in
+              (case typed-call evaluated agg-ty cpr-sym (typed-values call-llvms arg-words) of
+                  (called, agg) -> case cpr-emit-extract (drop-locals arg-drops called) agg-ty agg fllvms 0 of
+                    (extracted, fwords) ->
+                      Some ((eval-folded-arm hooks) definitions locals fields fclasses fwords extracted body))
             other -> None
           None -> (fold-csr-case hooks) definitions locals w name args classes (csr-borrow-mask w d classes) None (csr-plan w d classes) alternatives
         None -> None)

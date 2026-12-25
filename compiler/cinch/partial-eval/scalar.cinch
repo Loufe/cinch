@@ -1,0 +1,38 @@
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (CPVar, CPWild, CorePattern, CoreTerm, core-type)
+import cinch/partial-eval/domain (pe-is-fixed-word-ty, pe-term-nodes)
+import cinch/type (scheme-body, scheme-params, scheme-requirements)
+import cinch/type/syntax (KType, UCon, UFun, UType)
+import data/list as list
+
+export machine-result, same-scalar, scalar-clause
+
+-- Compare concrete types without peeling refinements, usage or casts.
+same-scalar: UType -> CoreTerm -> Bool
+same-scalar ty value = case (ty, core-type value) of
+  (UCon a KType, UCon b KType) -> a == b
+  _ -> False
+
+machine-result: UType -> Bool
+machine-result ty = case ty of
+  UCon name KType -> name == "Bool" || pe-is-fixed-word-ty ty
+  _ -> False
+
+-- Check the full signature. Even an unused wildcard must consume a
+-- literal scalar through an ordinary pure arrow.
+scalar-signature: UType -> list/List CorePattern -> Bool
+scalar-signature ty pats = case (ty, pats) of
+  (UFun input rest, (CPVar _ _ _ _) : more) -> machine-result input && scalar-signature rest more
+  (UFun input rest, (CPWild _ _) : more) -> machine-result input && scalar-signature rest more
+  (_, []) -> machine-result ty
+  _ -> False
+
+scalar-clause: CoreDefinition -> Option CoreClause
+scalar-clause d = case (d.givens, d.openings, d.private-types, d.clauses) of
+  ([], [], [], [CoreClause sp pats body]) | machine-result (core-type body) ->
+    case (scheme-params (d.scheme), scheme-requirements (d.scheme)) of
+      -- Bound work at repeated literal sites once, when indexing the body.
+      ([], []) | scalar-signature (scheme-body (d.scheme)) pats && pe-term-nodes body <= 256 ->
+        Some (CoreClause sp pats body)
+      _ -> None
+  _ -> None

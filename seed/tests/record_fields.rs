@@ -58,28 +58,58 @@ fn a_lambda_parameter_takes_its_record_from_a_later_argument() {
     assert_eq!(common::source_frontend::run_source(main), Ok(0));
 }
 
-/// A function constrained by `HasField "name" r String` reads `.name` of
-/// its type parameter through the constraint; at each concrete call the
-/// compiler supplies the field, so the lowered caller projects directly:
-/// no dictionary, no closure.
+/// The seed solves HasField directly. Stage 3 does not yet support that
+/// built-in constraint, so exercise its generic helper with explicit Named
+/// instances. Both paths must specialize away dictionary and closure dispatch.
 #[test]
 fn a_has_field_helper_projects_directly_at_concrete_calls() {
-    let main = common::cinch_corpus::source("record_fields", "a_has_field_helper_projects_directly_at_concrete_calls");
-    let dir = project("helper", &[("Main.cinch", main)]);
-    let run = cinch(&dir).args(["run", "Main.cinch"]).output().unwrap();
-    assert_eq!(run.status.code(), Some(0), "run: {}", String::from_utf8_lossy(&run.stderr));
-    let emit = cinch(&dir).args(["core", "emit", "Main.cinch", "-o", "main.core"]).output().unwrap();
-    assert!(emit.status.success(), "core emit: {}", String::from_utf8_lossy(&emit.stderr));
-    let core = std::fs::read_to_string(dir.join("main.core")).unwrap();
-    let caller = core
-        .split("\nunit ")
-        .find(|unit| unit.starts_with("Main.main ::"))
-        .unwrap_or_else(|| panic!("no Main.main unit:\n{core}"));
-    assert!(caller.contains("(proj"), "the field is projected:\n{caller}");
-    for dispatch in ["(instdict", "(dictproj", "(lam", "(closure", "(mkclos"] {
-        assert!(!caller.contains(dispatch), "`{dispatch}` at a concrete call:\n{caller}");
+    if common::external_frontend::configured().unwrap().is_some() {
+        check_named_projection_ir();
+    } else {
+        check_has_field_core();
     }
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn check_has_field_core() {
+    use cinch::core::TargetProfile;
+    use cinch::coretext::{dump, Stage};
+
+    let main = common::cinch_corpus::source("record_fields", "a_has_field_helper_projects_directly_at_concrete_calls");
+    assert_eq!(common::source_frontend::run_source(main), Ok(0));
+    // The bootstrap executable has no `core emit` command. Use the same
+    // specialization and Core printer as the seed's golden-output tests.
+    let profile = TargetProfile::native();
+    let (checked, interfaces) = cinch::driver::check_sources_ifaces(main, "Main.cinch").unwrap();
+    let (program, _) = cinch::specialize::optimize(&checked, &profile).unwrap();
+    let core = dump(
+        &program, Stage::Lowered, &profile, &interfaces,
+        &["Main".to_string()].into_iter().collect(), &Default::default(), 2,
+    );
+    for (name, projections) in [("Main.main ::", 1), ("Main.pick ::", 2)] {
+        let caller = core.split("\nunit ").find(|unit| unit.starts_with(name))
+            .unwrap_or_else(|| panic!("missing {name} in {core}"));
+        assert_eq!(caller.matches("(proj").count(), projections, "{caller}");
+        for dispatch in ["(instdict", "(dictproj", "(lam", "(closure", "(mkclos"] {
+            assert!(!caller.contains(dispatch), "`{dispatch}` at a concrete call:\n{caller}");
+        }
+    }
+}
+
+fn check_named_projection_ir() {
+    let source = common::cinch_corpus::source("record_fields", "named_projection");
+    let (exit, _, ir) = common::source_frontend::run_project_with_ir(source).unwrap();
+    assert_eq!(exit, 0);
+    let pick = ir.split("\ndefine ").skip(1)
+        .find(|body| body.lines().next().unwrap().contains("@\"cinch.typed.m.Main.pick"))
+        .and_then(|body| body.split_once("\n}"))
+        .expect("missing concrete caller").0;
+    // The field lives at slot zero in Person, slot one in Pet. Only
+    // retaining the selected String may require a call in the caller.
+    assert_eq!(pick.matches("load i64").count(), 2, "{pick}");
+    assert!(pick.lines().any(|line| line.contains("getelementptr") && line.ends_with(", i64 1")), "{pick}");
+    for line in pick.lines().filter(|line| line.contains("call ")) {
+        assert!(line.contains("@cinch.typed.rc."), "unexpected dispatch in {pick}");
+    }
 }
 
 /// An access whose operand's type nothing fixes names the field and the

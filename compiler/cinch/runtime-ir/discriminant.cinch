@@ -1,0 +1,88 @@
+-- Cost model for the live columns of an ordered pattern matrix. The caller
+-- supplies only tests demanded by the first row. No rows move here.
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list as list
+
+export Column, Score, TestCost (..), empty-column, observe, score, choose-column
+
+data Column = {
+  frequencies: HashMap String Nat,
+  constrained: Nat,
+  distinct: Nat,
+  peak: Nat,
+}
+
+empty-column: Column
+empty-column = Column empty 0 0 0
+
+observe: Column -> Option String -> Column
+observe c key = case key of
+  None -> Column (c.frequencies) (c.constrained + 1) (c.distinct) (c.peak)
+  Some k ->
+    let (n, width) = case hash-map/lookup k (c.frequencies) of
+          None -> (1, c.distinct + 1)
+          Some prev -> (prev + 1, c.distinct)
+    in Column (hash-map/insert k n (c.frequencies)) (c.constrained + 1) width
+         (if n > c.peak then n else c.peak)
+
+-- A Boolean is already a predicate. Splitting first on an integer key
+-- can replicate it in every case without avoiding any conditional work.
+data TestCost | Predicate | Switch | OtherTest
+
+data Score = {
+  position: Nat,
+  needed: Nat,
+  closed: Bool,
+  width: Nat,
+  residual: Nat,
+  selective: Bool,
+  predicate: Bool,
+}
+
+-- Every wildcard can reach every branch. Charge it even if a later
+-- specialization ends in a shared node or an earlier row shadows it.
+-- Limit additional copies to two matrix widths. Count both the common
+-- final catch-all and an overlapping fallback even when their leaf bodies
+-- are shared. The independent graph budget still bounds the full tree.
+score: Nat -> Nat -> Nat -> TestCost -> Column -> Score
+score idx size total cost c =
+  let covered = c.constrained
+      width = c.distinct
+      wild = if size >= covered then size - covered else size
+      largest = wild + c.peak
+      closed = total > 0 && c.distinct == total
+      copies = if closed && width > 0 then width - 1 else width
+      multi = case cost of Switch -> True; _ -> False
+      predicate = case cost of Predicate -> closed; _ -> False
+      selective = multi && c.distinct >= 3 && c.constrained >= 4
+        && 3 * largest <= 2 * size && copies * wild <= 2 * size
+  in Score idx (c.constrained) closed (c.distinct) largest selective predicate
+
+-- Preserve the existing needed / coverage / fan-out ordering unless
+-- a real multiway test reduces the largest surviving partition.
+preferred: Score -> Score -> Bool
+preferred x y =
+  if x.needed /= y.needed then x.needed > y.needed
+  else if x.closed /= y.closed then x.closed
+  else x.width < y.width
+
+consider: Score -> Option Score -> Option Score
+consider x best = case best of
+  None -> Some x
+  Some y -> if x.residual < y.residual || (x.residual == y.residual && preferred x y)
+            then Some x else best
+
+select: list/List Score -> Score -> Option Score -> Nat
+select scores normal best = case scores of
+  [] -> case best of
+    Some x | not (normal.predicate) && x.residual < normal.residual -> x.position
+    _ -> normal.position
+  x : rest ->
+    select rest (if preferred x normal then x else normal)
+      (if x.selective then consider x best else best)
+
+choose-column: list/List Score -> Nat
+choose-column scores = case scores of
+  [] -> 0
+  x : _ -> select scores x None

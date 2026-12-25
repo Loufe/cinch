@@ -37,7 +37,10 @@ import cinch/lambda-set/analysis (
 )
 import cinch/lambda-set/analysis (lss-top, lss-ty-has-arrow)
 import cinch/lambda-set/local-escape (freshenable-term, split-destinations)
+import cinch/lambda-set/predicate (unique-predicate)
 import cinch/lambda-set/prefix (fuse-callback, fuse-prefix)
+import cinch/lambda-set/uniform (agree)
+import cinch/partial-eval/scalar (same-scalar)
 import cinch/nominal (GlobalSymbol)
 import cinch/ownership (term-uses-id)
 import cinch/partial-eval/domain (
@@ -73,6 +76,36 @@ lss-no-rw = LssRwTally False 0 0 0
 
 lss-join-rw: LssRwTally -> LssRwTally -> LssRwTally
 lss-join-rw a b = LssRwTally (a.rw-changed || b.rw-changed) (a.rw-devirt + b.rw-devirt) (a.rw-guarded + b.rw-guarded) (a.rw-dicts + b.rw-dicts)
+
+-- Use the entire settled set, never a filtered guard list. A prefix can
+-- yield a closure, and an overapplication can return an unrelated value.
+target-result: LssCtx -> Nat -> LssLam -> Option CoreTerm
+target-result ctx supplied target = case target of
+  LssLam name filled -> case hash-map/lookup name (ctx.defs-info) of
+    Some info | not (info.is-external) && filled + supplied == info.arity -> info.normal-result
+    _ -> None
+
+common-result: LssCtx -> Nat -> list/List LssLam -> Option CoreTerm
+common-result ctx supplied targets = case targets of
+  [] -> None
+  [one] -> target-result ctx supplied one
+  first : rest -> case target-result ctx supplied first of
+    None -> None
+    Some value -> agree (Some value) (common-result ctx supplied rest)
+
+-- Keep the call (including argument evaluation and dispatch) in a strict
+-- binding. Only the normal continuation gets the literal. Discardability
+-- remains a separate decision for the existing partial evaluator.
+retain-call: LssCtx -> LssLamSet -> Nat -> Span -> CoreTerm -> LssVal -> Nat -> Nat -> LssRwTally -> (CoreTerm, LssVal, Nat, Nat, LssRwTally)
+retain-call ctx choices supplied sp call result nid sid tally =
+  let unchanged = (call, result, nid, sid, tally) in
+  case choices of
+    LssLamKnown targets -> case common-result ctx supplied targets of
+      Some value | same-scalar (core-type call) value ->
+        let wrapped = pe-wrap-lets sp [(nid, "#uniform-call", core-type call, call)] value
+        in (wrapped, result, nid + 1, sid, lss-join-rw tally (LssRwTally True 0 0 0))
+      _ -> unchanged
+    _ -> unchanged
 
 lss-try-devirt: LssCtx -> HashMap Nat (String, list/List CoreTerm) -> Span -> UType -> CoreTerm -> list/List CoreTerm -> LssVal -> HashMap Nat (list/List (String, Option String)) -> Nat -> Option (CoreTerm, Nat, Bool)
 lss-try-devirt ctx known-envs sp res-ty head args hval excluded nid =
@@ -110,7 +143,10 @@ lss-try-devirt ctx known-envs sp res-ty head args hval excluded nid =
                   ([(nid, "#lss-clo", hty, head)], CLocal sp hty nid "#lss-clo" [], nid + 1, ke1) in
           case lss-bind-args-lr sp nid1 args of
             (arg-binds, arg-vars, nid2) ->
-              case lss-build-cascade ctx known-envs1 sp res-ty clo-var arg-vars targets exhaustive distinct-names of
+              let body-opt = case unique-predicate ctx sp res-ty clo-var arg-vars targets exhaustive distinct-names of
+                    Some test -> Some test
+                    None -> lss-build-cascade ctx known-envs1 sp res-ty clo-var arg-vars targets exhaustive distinct-names
+              in case body-opt of
                 Some body -> Some (pe-wrap-lets sp (head-binds <> arg-binds) body, nid2, not exhaustive)
                 None -> None
 
@@ -322,7 +358,12 @@ lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid term = case ter
                   None -> known-envs
             in case lss-rw-term ctx st env2 gdicts excluded2 known2 can-rw nid1 sid1 body of
               (b1, bv, nid2, sid2, rw2) ->
-                let binding = CLet sp ty id name sc r1 b1
+                -- Expose the result to ordinary let propagation. Only lift
+                -- a fresh binder allocated while rewriting this RHS.
+                let binding = case r1 of
+                      CLet at _ fresh "#uniform-call" scheme call value | mono && fresh >= nid && fresh < nid1 ->
+                        CLet at ty fresh "#uniform-call" scheme call (CLet sp ty id name sc value b1)
+                      _ -> CLet sp ty id name sc r1 b1
                     tally = lss-join-rw rw1 rw2
                     split = case prefix of
                       Some _ | can-rw -> split-return nid2 binding
@@ -562,18 +603,19 @@ lss-rw-app ctx st env gdicts excluded known-envs can-rw nid sid term = case pe-s
                 let res = lss-apply-indirect-ro ctx st hval avals
                     pure-sp = lss-is-pure-spine term
                     sub-rw = lss-join-rw rw1 rw2
-                in if can-rw && pure-sp then
-                  let sp = case term of CApply s _ _ _ -> s; other2 -> pe-span in
-                  (case lss-try-devirt ctx known-envs sp (core-type term) head1 args1 hval excluded nid2 of
-                    Some (devirt, nid3, is-guarded) ->
-                      let add-tally = LssRwTally True 1 (if is-guarded then 1 else 0) 0 in
-                      (devirt, res, nid3, sid2, lss-join-rw sub-rw add-tally)
-                    None ->
-                      let rebuilt = if sub-rw.rw-changed then lss-rebuild-app-fallback term head1 args1 else term in
-                      (rebuilt, res, nid2, sid2, sub-rw))
-                else
-                  let rebuilt = if sub-rw.rw-changed then lss-rebuild-app-fallback term head1 args1 else term in
-                  (rebuilt, res, nid2, sid2, sub-rw)
+                    sp = case term of CApply s _ _ _ -> s; CApplyEff s _ _ _ _ -> s; _ -> pe-span
+                    direct = if can-rw && pure-sp then
+                        lss-try-devirt ctx known-envs sp (core-type term) head1 args1 hval excluded nid2
+                      else None
+                    (call, next, tally) = case direct of
+                      Some (devirt, nid3, is-guarded) ->
+                        let add-tally = LssRwTally True 1 (if is-guarded then 1 else 0) 0 in
+                        (devirt, nid3, lss-join-rw sub-rw add-tally)
+                      None ->
+                        let rebuilt = if sub-rw.rw-changed then lss-rebuild-app-fallback term head1 args1 else term in
+                        (rebuilt, nid2, sub-rw)
+                in if can-rw then retain-call ctx (hval.lams) (length-nat args1) sp call res next sid2 tally
+                   else (call, res, next, sid2, tally)
 
 lss-rw-alts: LssCtx -> LssState -> HashMap Nat LssVal -> HashMap String LssDictSet -> HashMap Nat (list/List (String, Option String)) -> HashMap Nat (String, list/List CoreTerm) -> LssVal -> Bool -> Nat -> Nat -> CoreTerm -> LssVal -> (CoreTerm, LssVal, Nat, Nat, LssRwTally)
 lss-rw-alts ctx st env gdicts excluded known-envs scrut can-rw nid sid alts acc = case alts of

@@ -1,3 +1,4 @@
+import cinch/partial-eval/dispatch (dispatch, open-step)
 import data/hash-map as hash-map
 import data/list as list
 import cinch/partial-eval/growth (grows)
@@ -21,6 +22,7 @@ import cinch/partial-eval/domain (pe-arg-list, pe-arg-spine, pe-alias-prefix, pe
 import cinch/partial-eval/domain (pe-is-pure-row, pe-is-true, pe-max-nat, pe-max-per-callee, pe-max-shape-depth, pe-max-shape-free)
 import cinch/partial-eval/domain (pe-max-spec-nodes, pe-max-total-clones, pe-named, pe-pats-max-id, pe-rebuild-spine, pe-span, pe-spine)
 import cinch/partial-eval/domain (pe-term-max-id, pe-term-nodes, pe-type-closed, pe-type-tag, pe-types-closed, pe-unit-ty)
+import cinch/partial-eval/worker-check (LoopCut, WorkerReplay, admit-worker)
 import cinch/partial-eval/observations (fuse-observations)
 import cinch/partial-eval/env (PeEnv, PeTables, pe-build-method-tables, pe-build-tables, pe-build-tables-with-hints, pe-empty-env, pe-env-resolve, pe-evidences-no-given, pe-is-noinline-hint, pe-mentions-global, pe-term-simple-for-inline)
 import cinch/partial-eval/pipeline (adapter-candidate, fuse-pipeline, open-packet)
@@ -634,6 +636,8 @@ data PeCloneInfo = {
 }
 data PeSpecState = {
   deferred: HashMap String Bool,
+  cleanup-clause: Bool,
+  journal: Option (list/List WorkerReplay),
   memo: HashMap String PeCloneInfo,
   per-callee: HashMap String Nat,
   made: Nat,
@@ -644,7 +648,7 @@ data PeSpecState = {
 
 }
 pe-empty-spec-state: Nat -> PeSpecState
-pe-empty-spec-state start-id = PeSpecState empty empty empty 0 [] start-id None empty
+pe-empty-spec-state start-id = PeSpecState empty False None empty empty 0 [] start-id None empty
 
 pe-clauses-max-id: list/List CoreClause -> Nat
 pe-clauses-max-id clauses = case clauses of
@@ -822,6 +826,14 @@ pe-reused-formal def pos = case def.clauses of
     None -> False)
   _ -> False
 
+-- A successful redirect can remove the last use of a strict let. Queue
+-- one cleanup per clause. Once a new clone exists
+-- the round already ends with whole-program online reduction and DCE.
+pe-defer-cleanup: PeSpecState -> PeSpecState
+pe-defer-cleanup st = case st.clones of
+  [] -> if st.cleanup-clause then st else PeSpecState { ..st, cleanup-clause = True }
+  _ -> st
+
 pe-get-or-make-clone: PeTables -> HashMap String CoreDefinition -> CoreDefinition -> Nat -> PeShape -> PeSpecState -> (PeSpecState, Option PeCloneInfo)
 pe-get-or-make-clone tables eligible def pos shape st =
   let callee = def.name
@@ -840,8 +852,7 @@ pe-get-or-make-clone tables eligible def pos shape st =
       else if shape.kind == 0 && callee == base-callee && count + 2 >= pe-max-per-callee
           && not (pe-reused-formal def pos)
           && (case hash-map/lookup key st.deferred of None -> True; Some _ -> False) then
-        (PeSpecState (hash-map/insert key True st.deferred) st.memo st.per-callee
-          st.made st.clones st.next-id st.source-request st.shapes, None)
+        (PeSpecState { ..st, deferred = hash-map/insert key True st.deferred }, None)
       else case def.clauses of
         [CoreClause csp pats body] ->
           let arity = length-nat pats in
@@ -871,15 +882,17 @@ pe-get-or-make-clone tables eligible def pos shape st =
               let info = PeCloneInfo cname new-ty in
               let slot-key = base-callee <> "#" <> nat-to-string pos
                   prior-shapes = case hash-map/lookup slot-key (st.shapes) of Some xs -> xs; None -> []
-                  next-st = PeSpecState st.deferred
-                    (hash-map/insert key info (st.memo))
-                    (hash-map/insert base-callee (count + 1) (st.per-callee))
-                    (st.made + 1)
-                    (clone-def : (st.clones))
-                    (pe-max-nat (st.next-id) (pe-clauses-max-id (clone-def.clauses) + 1))
-                    (source-emission-specialize def clone-def pos pid (shape.template) (shape.free) (shape.free-ids)
-                      (source-emission-transform "partial-specialization" def clone-def [] [] (st.source-request)))
-                    (hash-map/insert slot-key (shape.template : prior-shapes) (st.shapes)) in
+                  next-st = PeSpecState {
+                    ..st,
+                    memo = hash-map/insert key info st.memo,
+                    per-callee = hash-map/insert base-callee (count + 1) st.per-callee,
+                    made = st.made + 1,
+                    clones = clone-def : st.clones,
+                    next-id = pe-max-nat st.next-id (pe-clauses-max-id clone-def.clauses + 1),
+                    source-request = source-emission-specialize def clone-def pos pid shape.template shape.free shape.free-ids
+                      (source-emission-transform "partial-specialization" def clone-def [] [] st.source-request),
+                    shapes = hash-map/insert slot-key (shape.template : prior-shapes) st.shapes
+                  } in
               (next-st, Some info)
             other -> (st, None))
         other -> (st, None)
@@ -1133,7 +1146,7 @@ pe-spec-term tables eligible caller env st term = case term of
                   (body2, nid1) ->
                     let yes-term = CLet sp ty id name sc yes body
                         no-term = CLet sp ty fresh-id name sc no body2
-                        st-next = PeSpecState st1.deferred (st1.memo) (st1.per-callee) (st1.made) (st1.clones) nid1 (st1.source-request) (st1.shapes)
+                        st-next = PeSpecState { ..st1, next-id = nid1 }
                     in Some (st-next, CIf sp ty cond yes-term no-term)
               other -> None in
         (case split-opt of
@@ -1154,7 +1167,9 @@ pe-spec-term tables eligible caller env st term = case term of
       Some result -> result
       None -> case pe-spec-term tables eligible caller env st v of
         (st1, v1) -> case pe-spec-alts tables eligible caller env st1 alts of
-          (st2, alts1) -> (st2, CCase sp ty v1 alts1)
+          (st2, alts1) -> case open-step eligible st2.next-id caller (CCase sp ty v1 alts1) of
+            Some direct -> (PeSpecState { ..st2, next-id = pe-max-nat st2.next-id (pe-term-max-id direct + 1) }, direct)
+            None -> (st2, CCase sp ty v1 alts1)
   CLambda sp ty p body ->
     case pe-spec-term tables eligible caller env st body of
       (st1, b1) -> (st1, CLambda sp ty p b1)
@@ -1189,24 +1204,43 @@ pe-spec-term tables eligible caller env st term = case term of
 pe-fused-call: PeTables -> HashMap String CoreDefinition -> PeSpecState -> Span -> CoreDefinition -> CoreDefinition -> list/List CoreTerm -> Nat -> Option (PeSpecState, CoreTerm)
 pe-fused-call tables eligible st sp original closed args count =
   let target = original.name <> "$worker" <> nat-to-string st.made
-      proposal = case fuse-pipeline eligible closed target st.next-id args of
-        None -> fuse-observations eligible closed target args
-        hit -> hit
-  in case proposal of
-    Some (worker, inputs) -> case worker.clauses of
-      [CoreClause loc ps rhs] ->
-        let body = pe-reduce-clause tables ps rhs in
-        case pe-freshen-term (pe-max-nat st.next-id (pe-pats-max-id ps + 1)) [] body of
-          (fresh, nid) ->
-            let name = worker.name
-                fused = CoreDefinition worker.s name worker.scheme [] [] [] [CoreClause loc ps fresh]
-            in case pe-rebuild-spine sp (CUse sp (scheme-body worker.scheme) (GlobalSymbol name) "value" []) inputs of
-              Some call -> Some (PeSpecState st.deferred st.memo (hash-map/insert original.name (count + 1) st.per-callee)
-                (st.made + 1) (fused : st.clones) nid
-                (source-emission-transform "close-loop" original fused [] [] st.source-request) st.shapes, call)
-              None -> None
-      _ -> None
-    None -> None
+  in case fuse-pipeline eligible closed target st.next-id args of
+    Some cut -> publish-fusion tables eligible st sp original count (Some cut) cut.proposal cut.inputs
+    None -> case fuse-observations eligible closed target args of
+      Some (worker, inputs) -> publish-fusion tables eligible st sp original count None worker inputs
+      None -> None
+
+-- Factory observations have a different entry relation and retain their
+-- existing lowering. Never treat one as a validated loop or retry a
+-- rejected residual via the factory path.
+publish-fusion: PeTables -> HashMap String CoreDefinition -> PeSpecState -> Span -> CoreDefinition -> Nat -> Option LoopCut -> CoreDefinition -> list/List CoreTerm -> Option (PeSpecState, CoreTerm)
+publish-fusion tables eligible st sp original count relation worker inputs = case worker.clauses of
+  [CoreClause loc ps rhs] ->
+    let body = pe-reduce-clause tables ps rhs
+        start = pe-max-nat st.next-id (pe-pats-max-id ps + 1)
+        callee = CUse sp (scheme-body worker.scheme) (GlobalSymbol worker.name) "value" []
+    in case pe-rebuild-spine sp callee inputs of
+      Some call ->
+        let attempt = \term -> case pe-freshen-term start [] term of
+              (fresh, nid) ->
+                let fused = CoreDefinition worker.s worker.name worker.scheme [] [] [] [CoreClause loc ps fresh] in
+                case relation of
+                  Some cut | not (admit-worker eligible sp cut fused call) -> None
+                  _ ->
+                    let journal = (case (st.journal, relation) of
+                          (Some prior, Some cut) -> Some (WorkerReplay eligible cut fused call : prior)
+                          _ -> st.journal)
+                    in Some (PeSpecState {
+                      ..st, journal = journal,
+                      per-callee = hash-map/insert original.name (count + 1) st.per-callee,
+                      made = st.made + 1, clones = fused : st.clones, next-id = nid,
+                      source-request = source-emission-transform "close-loop" original fused [] [] st.source-request
+                    }, call)
+        in case attempt body of
+          None -> attempt rhs
+          hit -> hit
+      None -> None
+  _ -> None
 
 pe-plain-loop: PeTables -> HashMap String CoreDefinition -> PeSpecState -> Span -> String -> list/List CoreTerm -> Option (PeSpecState, CoreTerm)
 pe-plain-loop tables eligible st sp name args =
@@ -1303,9 +1337,11 @@ pe-close-call tables eligible caller env st term sp ty name actuals evidence arg
           None ->
             (case pe-rebuild-spine sp (CUse sp ty (GlobalSymbol target) "value" []) args of
               Some call ->
-                let next = PeSpecState st.deferred st.memo (hash-map/insert name (count + 1) st.per-callee)
-                      (st.made + 1) (closed : st.clones) st.next-id
-                      (source-emission-transform "close-loop" d closed [] [] st.source-request) st.shapes
+                let next = PeSpecState {
+                      ..st, per-callee = hash-map/insert name (count + 1) st.per-callee,
+                      made = st.made + 1, clones = closed : st.clones,
+                      source-request = source-emission-transform "close-loop" d closed [] [] st.source-request
+                    }
                 in pe-spec-app tables (hash-map/insert target closed eligible) caller env next call
               None -> (st, term)))
 
@@ -1354,14 +1390,25 @@ pe-open-callback tables eligible off sp name actuals args =
 #[diverges]
 pe-spec-app: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (PeSpecState, CoreTerm)
 pe-spec-app tables eligible caller env st term =
-  case pe-spine term [] of
+  let spine = pe-spine term []
+  in case spine of
+    (CUse sp _ (GlobalSymbol name) "value" [], args) ->
+      (case dispatch tables eligible sp name args term of
+        Some direct -> pe-resolved-app tables eligible caller env st direct (pe-spine direct [])
+        None -> pe-resolved-app tables eligible caller env st term spine)
+    _ -> pe-resolved-app tables eligible caller env st term spine
+
+#[diverges]
+pe-resolved-app: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (CoreTerm, list/List CoreTerm) -> (PeSpecState, CoreTerm)
+pe-resolved-app tables eligible caller env st term spine =
+  case spine of
     (CQualifiedUse sp ty (GlobalSymbol name) "value" actuals evidence, args)
       | pe-types-closed actuals && any (\arg -> case pe-spine arg [] of (CUse _ _ _ "value" _, _) -> True; _ -> False) args ->
       pe-close-call tables eligible caller env st term sp ty name actuals evidence args
     (CUse sp ty (GlobalSymbol name) "value" actuals, args)
       | length-nat actuals > 0 && pe-types-closed actuals && any (\arg -> case pe-spine arg [] of (CUse _ _ _ "value" _, _) -> True; (CLambda _ _ _ _, []) -> True; _ -> False) args ->
       (case pe-open-callback tables eligible st.next-id sp name actuals args of
-        Some result -> (PeSpecState st.deferred st.memo st.per-callee st.made st.clones (pe-max-nat st.next-id (pe-term-max-id result + 1)) st.source-request st.shapes, result)
+        Some result -> (PeSpecState { ..st, next-id = pe-max-nat st.next-id (pe-term-max-id result + 1) }, result)
         None -> if any (\arg -> case pe-spine arg [] of (CUse _ _ _ "value" _, _) -> True; _ -> False) args
           then pe-close-call tables eligible caller env st term sp ty name actuals [] args
           else pe-spec-children tables eligible caller env st term)
@@ -1386,13 +1433,13 @@ pe-spec-app tables eligible caller env st term =
                               if needs-hoist then
                                 (case pe-build-hoisted-call usp (st2.next-id) pos head-use args1 (shape.free) of
                                   Some (rewritten, nid2) ->
-                                    let st3 = PeSpecState st2.deferred (st2.memo) (st2.per-callee) (st2.made) (st2.clones) nid2 (st2.source-request) (st2.shapes) in
-                                    (st3, rewritten)
+                                    let st3 = PeSpecState { ..st2, next-id = nid2 } in
+                                    (pe-defer-cleanup st3, rewritten)
                                   None -> (st2, term))
                               else
                                 let new-args = pe-clone-slots pos (scheme-body def.scheme) (length-nat shape.free == 0) (CUnit pe-span pe-unit-ty) args1 <> shape.free in
                                 (case pe-rebuild-spine usp head-use new-args of
-                                  Some rewritten -> (st2, rewritten)
+                                  Some rewritten -> (pe-defer-cleanup st2, rewritten)
                                   None -> (st2, term))
                             (st2, None) ->
                               (case pe-rebuild-spine usp (CUse usp uty (GlobalSymbol gname) "value" []) args1 of Some r -> (st2, r); None -> (st2, term)))
@@ -1409,7 +1456,7 @@ pe-spec-app tables eligible caller env st term =
                                     let head-use = CUse usp uty (GlobalSymbol gname) "value" [] in
                                     (case (pe-rebuild-spine usp head-use (p-vars <> [yes] <> suffix), pe-rebuild-spine usp head-use (p-vars <> [no] <> suffix)) of
                                       (Some call-y, Some call-n) ->
-                                        let st2 = PeSpecState st1.deferred (st1.memo) (st1.per-callee) (st1.made) (st1.clones) nid1 (st1.source-request) (st1.shapes)
+                                        let st2 = PeSpecState { ..st1, next-id = nid1 }
                                             split = pe-wrap-lets usp b1 (CIf usp (core-type term) cond call-y call-n)
                                         in pe-spec-term tables eligible caller env st2 split
                                       other2 -> case pe-rebuild-spine usp head-use args1 of Some r -> (st1, r); None -> (st1, term))
@@ -1476,8 +1523,14 @@ pe-spec-clauses tables eligible caller st clauses = case clauses of
   [] -> (st, [])
   (CoreClause sp pats body) : rest ->
     case pe-spec-term tables eligible caller empty st body of
-      (st1, b1) -> case pe-spec-clauses tables eligible caller st1 rest of
-        (st2, more) -> (st2, (CoreClause sp pats b1) : more)
+      (st1, b1) ->
+        let pending = st1.cleanup-clause
+            next = if pending then PeSpecState { ..st1, cleanup-clause = False } else st1
+            residual = case st1.clones of
+              [] | pending -> pe-dce-term tables b1
+              _ -> b1
+        in case pe-spec-clauses tables eligible caller next rest of
+          (st2, more) -> (st2, (CoreClause sp pats residual) : more)
 
 pe-spec-defs: PeTables -> HashMap String CoreDefinition -> PeSpecState -> list/List CoreDefinition -> (PeSpecState, list/List CoreDefinition)
 pe-spec-defs tables eligible st defs = case defs of
@@ -1506,7 +1559,7 @@ pe-specialize-online-round inline-hints datas init-st online =
       eligible = pe-index-eligible inline-hints online empty
       prev-made = init-st.made
       start-nid = pe-max-nat (init-st.next-id) (pe-defs-max-id online + 1)
-      round-st = PeSpecState empty (init-st.memo) (init-st.per-callee) prev-made [] start-nid (init-st.source-request) (init-st.shapes)
+      round-st = PeSpecState { ..init-st, deferred = empty, cleanup-clause = False, clones = [], next-id = start-nid }
   in case pe-spec-defs tables2 eligible round-st online of
     (st, rewritten) ->
       if st.made == prev-made then (st, rewritten)
@@ -1685,7 +1738,7 @@ pe-fv-present needle fvs = case fvs of
   (id, _, _) : rest -> id == needle || pe-fv-present needle rest
 
 pe-with-source: Option SourceEmissionRequest -> PeSpecState -> PeSpecState
-pe-with-source source (PeSpecState deferred memo per-callee made clones next-id previous shapes) = PeSpecState deferred memo per-callee made clones next-id source shapes
+pe-with-source source state = PeSpecState { ..state, source-request = source }
 pe-note-rewrite: String -> CoreDefinition -> CoreDefinition -> PeSpecState -> PeSpecState
 pe-note-rewrite kind before after state = case state.source-request of
   None -> state

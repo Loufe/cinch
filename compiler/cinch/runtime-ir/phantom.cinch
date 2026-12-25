@@ -1,0 +1,116 @@
+-- Canonicalize only complete direct calls. Preserve the vector positions
+-- consumed by class-bindings, and use Raw for a proven irrelevant position.
+import category/foldable (all, any, elem)
+import cinch/core/ops (CoreDefinition)
+import cinch/core/syntax (
+  CoreConstructor, CoreData, UniformData, core-constructor-fields, core-data-constructors,
+  core-data-layout, core-data-params
+)
+import cinch/runtime-ir/llvm (regular-constructor)
+import cinch/runtime-ir/observations (Observation, clauses-mention)
+import cinch/runtime-ir/plan (
+  ProgramInfo, WorkerBinding, Writer, data-declaration, definition-parameters, definition-all-parameters, field-owner, list-non-empty,
+  list-null, program-local-lowering, type-arg-list, type-head, writer-program
+)
+import cinch/type (scheme-body, scheme-params, scheme-requirements)
+import cinch/type/syntax (
+  KType, Quant, UApp, UBound, UCon, UEnd, UFun, UFunEff, URigid, URow, UType, type-free-bound
+)
+import data/list as list
+
+export direct-classes
+
+data Slot = { bound: Nat, rigid: Nat }
+
+is-slot: Slot -> UType -> Bool
+is-slot slot ty = case ty of
+  UBound id _ KType -> id == slot.bound
+  URigid id _ _ KType -> id == slot.rigid
+  _ -> False
+
+-- No field in any alternative can depend on the parameter. Require plain
+-- regular constructors so that the declaration and constructor slots align.
+independent: CoreData -> Nat -> CoreConstructor -> Bool
+independent d id c =
+  regular-constructor d c && list-null (scheme-requirements (c.constructor-scheme))
+  && not (any (\ty -> elem id (type-free-bound ty)) (core-constructor-fields c))
+
+safe-args: Slot -> CoreData -> list/List Quant -> list/List UType -> Bool
+safe-args slot d qs xs = case (qs, xs) of
+  ([], []) -> True
+  (q : rest, x : more) ->
+    (case q.kind of
+      KType -> (case x of
+        UCon _ KType -> True
+        UBound _ _ KType -> not (is-slot slot x) || all (independent d (q.id)) (core-data-constructors d)
+        URigid _ _ _ KType -> not (is-slot slot x) || all (independent d (q.id)) (core-data-constructors d)
+        _ -> False)
+      _ -> False)
+    && safe-args slot d rest more
+  _ -> False
+
+safe-application: ProgramInfo -> Slot -> UType -> list/List UType -> Bool
+safe-application info slot ty xs = case type-head ty of
+  UCon name _ -> (case data-declaration name info of
+    Some d -> (case core-data-layout d of
+      UniformData -> list-non-empty (core-data-constructors d) && safe-args slot d (core-data-params d) xs
+      _ -> False)
+    None -> False)
+  _ -> False
+
+-- Unknown syntax, families, nested type arguments, indices, special
+-- layouts and proof-directed uses retain the original class.
+observes: ProgramInfo -> Slot -> UType -> Bool
+observes info slot ty = case ty of
+  UCon _ _ -> False
+  UBound _ _ KType -> is-slot slot ty
+  URigid _ _ _ KType -> is-slot slot ty
+  UFun a b -> observes info slot a || observes info slot b
+  UFunEff a (URow UEnd) b -> observes info slot a || observes info slot b
+  UApp _ _ -> not (safe-application info slot ty (type-arg-list ty []))
+  _ -> True
+
+-- Passing this slot unchanged to the same worker is a cycle, not an
+-- observation. A permutation into another slot still counts as a use.
+self-observes: Slot -> list/List Quant -> list/List UType -> Bool
+self-observes slot qs xs = case (qs, xs) of
+  ([], []) -> False
+  (q : rest, x : more) ->
+    (case x of
+      URigid _ _ _ KType -> is-slot slot x /= (slot.bound == q.id)
+      UBound _ _ KType -> is-slot slot x /= (slot.bound == q.id)
+      _ -> True)
+    || self-observes slot rest more
+  _ -> True
+
+irrelevant: ProgramInfo -> CoreDefinition -> Quant -> Bool
+irrelevant info d q = case list/lookup (q.id) (d.openings) of
+  Some (URigid id _ _ KType) ->
+    let slot = Slot (q.id) id
+        live = observes info slot
+        actuals = (\name xs -> if name == d.name then self-observes slot (scheme-params (d.scheme)) xs else any live xs)
+        obs = Observation (\ty xs -> not (safe-application info slot ty xs)) actuals
+    in not (live (scheme-body (d.scheme)) || clauses-mention obs live (\_ -> True) (\_ -> False) (d.clauses))
+  _ -> False
+
+canonical: ProgramInfo -> CoreDefinition -> list/List Quant -> list/List Nat -> list/List Nat
+canonical info d qs classes = case (qs, classes) of
+  (q : rest, code : more) ->
+    let first = if (code == 1 || code == 2) && irrelevant info d q
+          && (case field-owner (d.name) (info.instances) of None -> True; _ -> False) then 0 else code in
+    first : canonical info d rest more
+  _ -> classes
+
+direct-classes: Writer -> WorkerBinding -> Nat -> list/List Nat -> list/List Nat
+direct-classes w binding argc classes =
+  if list-null classes || binding.uses-ev || binding.has-val-ops then classes else
+  let info = writer-program w
+      d = binding.worker
+      qs = scheme-params (d.scheme)
+  in if length-nat qs /= length-nat classes || list-non-empty (d.givens)
+        || list-non-empty (scheme-requirements (d.scheme)) || list-null (d.clauses)
+        || argc /= length-nat (definition-parameters d) || argc /= length-nat (definition-all-parameters d)
+        || program-local-lowering info
+        || (case info.source-emission of Some _ -> True; None -> False)
+        || any (\q -> case q.kind of KType -> False; _ -> True) qs
+     then classes else canonical info d qs classes

@@ -64,6 +64,7 @@ import cinch/infer/fip (
   check-in-place-clauses, check-no-alloc-clauses, compute-in-place-reused-params, decl-is-in-place,
   eval-bounded-clauses, eval-bounded-on-ok-clauses
 )
+import cinch/infer/potential (check-potential)
 import cinch/infer/imports (
   env-givens, env-inventory, indexed, is-corec-name, merge-mutation-state,
   normalized-intrinsic-origins
@@ -107,8 +108,8 @@ import cinch/temporal (
 )
 import cinch/temporal-check (
   Parameter, TemporalStep, TemporalVerdict, temporal-definition-parameters,
-  temporal-definition-steps, temporal-descent, temporal-proposition, temporal-recursive,
-  temporal-scope-sites, verdict-message, verdict-verified, verify-liveness, verify-recurrence,
+  temporal-definition-steps, temporal-proposition,
+  temporal-scope-sites, verdict-message, verdict-site, verdict-verified, verify-liveness, verify-recurrence,
   verify-safety, verify-stability
 )
 import cinch/temporal-mc (check-temporal-machines, inspect-temporal-machines)
@@ -513,7 +514,8 @@ check-value-defs word-bits ds indexed reused-map datas defs st = case defs of
         eval-bounded-on-ok-clauses sp name label cap sc ds datas reused-map clauses s2
       None -> s2) in
     let s3 = if elem "alloc=in-place" hints then check-in-place-clauses name sc ds datas reused-map clauses s2b else s2b in
-    check-value-defs word-bits ds indexed reused-map datas rest s3
+    let s4 = check-potential sp name hints sc datas clauses s3 in
+    check-value-defs word-bits ds indexed reused-map datas rest s4
 
 decl-is-foreign-import: String -> list/List Decl -> Bool
 decl-is-foreign-import wanted ds = any (\d -> case d of
@@ -1199,7 +1201,7 @@ elaborate-machine-formula: list/List (String, Kind) -> TypeContext -> Constructo
 elaborate-machine-formula classes kinds families env sp state-u clauses st = case clauses of
   list/Nil -> (None, add-error sp "machine contract is missing its temporal formula" st)
   list/Cons first rest -> case first of
-    ContractDeadlockFree at op -> (Some ("deadlock_free (True)", McDeadlockFree), st)
+    ContractDeadlockFree at op -> (Some ("deadlock_free (True)", McDeadlockFree None), st)
     ContractLeadsTo at op from-expr to-expr ->
       let pred-ty = UFun state-u (primitive-type "Bool") in
       case check classes kinds families env list/Nil from-expr pred-ty st of
@@ -1216,6 +1218,7 @@ elaborate-machine-formula classes kinds families env sp state-u clauses st = cas
           (p, s2) ->
             let txt = concat-all [op, " (", contract-renders-formula body, ")"] in
             if op == "always" then (Some (txt, McAlways p), s2)
+            else if op == "deadlock_free" then (Some (txt, McDeadlockFree (Some p)), s2)
             else if op == "eventually" then (Some (txt, McEventually p), s2)
             else if op == "recur" then (Some (txt, McRecur p), s2)
             else if op == "stable" then (Some (txt, McStable p), s2)
@@ -1308,9 +1311,8 @@ temporal-verdict st kind name display parameters prop steps definition assumed f
   Safety -> verify-safety name display parameters prop steps assumed
   Stability -> verify-stability name display parameters prop steps
   Recurrence ->
-    let recursive = temporal-recursive (definition.name) (definition.clauses) in
-    let has-descent = case check-runtime-sct-reason st definition of None -> True; Some _ -> False in
-    verify-recurrence name display parameters prop steps recursive has-descent
+    verify-recurrence name display formula parameters prop (definition.name) (definition.clauses)
+      (check-runtime-sct-reason st definition)
   Liveness -> verify-liveness name display (liveness-claim body) formula assumptions (temporal-scope-sites (definition-body (definition.clauses)))
 
 -- The locals a formula is checked in: the definition's parameters, bound
@@ -1372,7 +1374,7 @@ finish-temporal: CoreDefinition -> Span -> String -> ContractKind -> String -> l
 finish-temporal definition s name kind formula assumptions assumed verdict st =
   if verdict-verified verdict then
     (Some (TemporalRow (definition.name) name (contract-kind-keyword kind) formula assumptions (verdict-message verdict)), st)
-  else (None, add-error s (verdict-message verdict) st)
+  else (None, add-error (verdict-site s verdict) (verdict-message verdict) st)
 -- Check `upgrade Old to New where { ... }` declarations (runtime evolution
 -- specification sections 2-3, 10).
 check-native-source-headers: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List Decl -> Store -> Store

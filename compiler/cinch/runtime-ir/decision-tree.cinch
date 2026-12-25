@@ -40,6 +40,7 @@ import cinch/runtime-ir/alloc (
   symbol-literal
 )
 import cinch/runtime-ir/cache (Borrowed, Local, SymbolEquality)
+import cinch/runtime-ir/discriminant (Column, Score, Predicate, Switch, OtherTest, choose-column, empty-column, observe, score)
 import cinch/runtime-ir/llvm (
   check-niche-range, check-not-sentinels, constructor-tag-for-ptr, constructor-tag-inline,
   continue-if-cmp, count-op, emit-niche-unpack-field, emit-phi-join, external-binding,
@@ -556,49 +557,35 @@ pat-head-key pat = case pat of
   CPSymbol _ _ text -> Some ("sym:" <> text)
   other -> None
 
-scan-col: Writer -> Nat -> list/List DTRow -> Nat -> list/List String -> Nat -> (Nat, list/List String, Nat)
-scan-col w idx rs nw ks tot = case rs of
-  [] -> (nw, ks, tot)
+scan-col: Nat -> list/List DTRow -> Column -> Column
+scan-col idx rows hist = case rows of
+  [] -> hist
   r : rest -> case col-at idx (r.cols) of
-    Some (_, p) | not (is-wild-or-var p) ->
-      let tot1 = if tot > 0 then tot else case classify-col-pattern w p of
-            CDUniformBoxed _ n -> n
-            CDBool -> 2
-            CDNiche2 _ -> 2
-            other -> 0
-          ks1 = case pat-head-key p of
-            Some k -> if elem k ks then ks else k : ks
-            None -> ks
-      in scan-col w idx rest (nw + 1) ks1 tot1
-    other -> scan-col w idx rest nw ks tot
+    Some (_, p) | not (is-wild-or-var p) -> scan-col idx rest (observe hist (pat-head-key p))
+    _ -> scan-col idx rest hist
 
-score-col: Writer -> Nat -> list/List DTRow -> (Nat, Nat, Nat)
-score-col w idx rows =
-  let (nw, keys, total-ctors) = scan-col w idx rows 0 [] 0
-      distinct = length-nat keys
-      closed-bonus = if total-ctors > 0 && distinct == total-ctors then (1: Nat) else (0: Nat)
-  in (nw, closed-bonus, distinct)
-
-better-score: (Nat, Nat, Nat) -> (Nat, Nat, Nat) -> Bool
-better-score (nw1, cl1, d1) (nw2, cl2, d2) =
-  if nw1 /= nw2 then nw1 > nw2
-  else if cl1 /= cl2 then cl1 > cl2
-  else d1 < d2
-
-pick-best-col-in: Writer -> list/List (Nat, CorePattern) -> list/List DTRow -> Nat -> Option (Nat, (Nat, Nat, Nat)) -> Nat
-pick-best-col-in w cols rows idx best = case cols of
-  [] -> case best of Some (bi, _) -> bi; None -> 0
+score-cols: Writer -> list/List (Nat, CorePattern) -> list/List DTRow -> Nat -> Nat -> list/List Score
+score-cols w cols rows size idx = case cols of
+  [] -> []
   (_, p) : rest ->
-    if is-wild-or-var p then pick-best-col-in w rest rows (idx + 1) best
-    else
-      let sc = score-col w idx rows
-          next-best = case best of
-            None -> Some (idx, sc)
-            Some (_, bsc) -> if better-score sc bsc then Some (idx, sc) else best
-      in pick-best-col-in w rest rows (idx + 1) next-best
+    let more = score-cols w rest rows size (idx + 1)
+    in if is-wild-or-var p then more
+       else
+         let (total, cost) = case classify-col-pattern w p of
+               CDUniformBoxed _ n -> (n, if all-col-ctors-boxed w idx rows then Switch else OtherTest)
+               CDBool -> (2, Predicate)
+               CDNiche2 _ -> (2, OtherTest)
+               CDImmLit -> (0, if all-col-imms idx rows then Switch else OtherTest)
+               _ -> (0, OtherTest)
+         in score idx size total cost (scan-col idx rows empty-column) : more
 
-pick-best-col: Writer -> DTRow -> list/List DTRow -> Nat -> Option (Nat, (Nat, Nat, Nat)) -> Nat
-pick-best-col w row0 rows _ best = pick-best-col-in w (row0.cols) rows 0 best
+-- Most recursive submatrices have only one demanded test. Avoid building
+-- a histogram when no choice is possible.
+pick-best-col: Writer -> DTRow -> list/List DTRow -> Nat -> Nat
+pick-best-col w row0 rows first =
+  case first-non-wild-col (list/drop (first + 1) (row0.cols)) (first + 1) of
+    None -> first
+    Some _ -> choose-column (score-cols w (row0.cols) rows (length-nat rows) 0)
 
 unpack-rows: Writer -> Nat -> Nat -> CorePattern -> list/List DTRow -> OccTable -> (list/List DTRow, OccTable)
 unpack-rows w col-idx occ template-pat rows tab =
@@ -819,13 +806,13 @@ build-dtree w raw-rows tab dag budget =
                 let (nid, d2) = intern-dtree (DTGuard (row0.arm-idx) final-binds fb-id) d1
                 in Some (nid, t1, d2, b1)
               None -> None
-          Some _ ->
+          Some first ->
             case find-unpack-col w (row0.cols) 0 of
               Some (ucol, uocc, upat) ->
                 let (unpacked-rows, next-tab) = unpack-rows w ucol uocc upat rows tab
                 in build-dtree w unpacked-rows next-tab dag budget
               None ->
-                let best-idx = pick-best-col w row0 rows 0 None
+                let best-idx = pick-best-col w row0 rows first
                 in case col-at best-idx (row0.cols) of
                   None -> None
                   Some (occ, p0) -> split-col w best-idx occ p0 rows tab dag (budget - 1)

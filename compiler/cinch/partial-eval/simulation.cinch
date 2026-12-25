@@ -1,30 +1,32 @@
 import algebra/semigroup
 import cinch/core/ops (CoreClause, CoreDefinition, rewrite-term-equal)
 import cinch/core/syntax (
-  CAlternative, CApply, CApplyEff, CCase, CCast, CChar, CDischarge, CForget, CHandle, CHandler, CIf,
+  CAlternative, CApply, CApplyEff, CCase, CCast, CChar, CDischarge, CForget, CHandle, CHandler, CHandlerEnd,
+  CHandlerOperation, CIf,
   CInt, CLambda, CLet, CLocal, CMethod, CPConstructor, CPVar, CPWild, CPrimitive, CProved,
   CQualifiedUse, CRefine, CRefineProof, CRequire, CString, CTuple, CUnit, CUse, CorePattern,
-  CoreTerm, contract-equal, core-type
+  CoreTerm, contract-equal, core-type, term-children
 )
 import cinch/nominal (GlobalSymbol)
 import cinch/partial-eval/domain (
   pe-arg-list, pe-arg-spine, pe-base, pe-is-pure-row, pe-rebuild-spine, pe-spine, pe-term-nodes
 )
 import cinch/partial-eval/env (pe-mentions-global)
-import cinch/partial-eval/online (pe-pat-fields-list, pe-static-view)
+import cinch/partial-eval/online (pe-pat-fields-list, pe-static-clause)
 import cinch/type (scheme-body)
 import cinch/type/subst (same-shape)
-import cinch/type/syntax (UFun, UFunEff, UType)
+import cinch/type/syntax (UFun, UFunEff, UType, type-text)
 import data/hash-map (HashMap, empty)
 -- Translation validation for a single recursive entry. This evaluator
 -- has no access to the optimizer's substitutions, decision stack or
 -- selected arms. Both executions start with arbitrary worker arguments.
 import data/hash-map as hash-map
-import data/list (all, length-nat, reverse)
+import data/list (all, elem, length-nat, reverse)
 import data/list as list
+import data/string (byte-length, concat-all, from-nat, slice-bytes)
 import text/lex/token (Span)
 
-export validate-worker
+export validate-worker, derive-worker, replay-worker
 
 -- Calls whose bodies are unavailable stay observable, even for pure
 -- functions. Bind each reply to the same fresh symbol on the two paths.
@@ -34,7 +36,9 @@ data Observation
   | Again: list/List CoreTerm -> Observation
   | Invoke: CoreTerm -> Observation -> Observation
   | Choice: CoreTerm -> Observation -> Observation -> Observation
-  | Scoped: UType -> Observation -> Observation
+  | Scoped: UType -> UType -> UType -> CoreTerm -> Observation -> Observation
+  | Leave: Observation -> Observation
+  | TerminalStep: String -> Observation -> Observation
 
 same-values: list/List CoreTerm -> list/List CoreTerm -> Bool
 same-values xs ys = case (xs, ys) of
@@ -42,16 +46,135 @@ same-values xs ys = case (xs, ys) of
   (x : more, y : rest) -> rewrite-term-equal [] x y && same-values more rest
   _ -> False
 
--- These rules close the cut at a back edge only after comparing
--- the reconstructed source frame. Unknown never matches, even itself.
-proves: Observation -> Observation -> Bool
-proves p q = case (p, q) of
-  (Finish x, Finish y) -> rewrite-term-equal [] x y
-  (Again xs, Again ys) -> same-values xs ys
-  (Invoke x a, Invoke y b) -> rewrite-term-equal [] x y && proves a b
-  (Choice x l r, Choice y a b) -> rewrite-term-equal [] x y && proves l a && proves r b
-  (Scoped l1 a, Scoped l2 b) -> contract-equal l1 l2 && proves a b
+-- LS1 is a preorder derivation. A branch has exactly two children,
+-- a return or back edge none, and all other observation rules one.
+-- The same rule walk can discard the trace, collect chunks in reverse
+-- or consume supplied bytes. No length or branch instruction supplied
+-- by a certificate controls evaluation, allocation or the proof budget.
+data Trail
+  | Silent: Trail
+  | Collect: list/List String -> Trail
+  | Cursor: String -> Nat -> Trail
+  | Invalid: Trail
+
+emit: Trail -> String -> Trail
+emit trail token = case trail of
+  Collect chunks -> Collect (token : chunks)
+  Cursor text pos ->
+    let end = pos + byte-length token in
+    if end <= byte-length text && slice-bytes text pos end == token
+    then Cursor text end else Invalid
+  other -> trail
+
+field: String -> String
+field text = from-nat (byte-length text) <> ":" <> text
+
+number: Nat -> String
+number n = from-nat n <> ";"
+
+-- These descriptors identify the observation and its immediate operands.
+-- Never recursively print a symbolic value: shared constructor trees may
+-- have exponentially many occurrences. The actual premise is checked by
+-- typed equality on the two executions, not by descriptor comparison.
+atom: CoreTerm -> String
+atom term = case term of
+  CLocal _ _ id _ _ -> "v" <> number id
+  CUse _ _ (GlobalSymbol name) "constructor" _ -> "k" <> field name
+  CUse _ _ (GlobalSymbol name) role _ -> "g" <> field name <> field role
+  CQualifiedUse _ _ (GlobalSymbol name) role _ _ -> "q" <> field name <> field role
+  CMethod _ _ name owner slot _ _ -> "m" <> field owner <> field name <> number slot
+  CPrimitive _ _ op _ -> "p" <> field op
+  CInt _ _ text -> "n" <> field text
+  CChar _ _ text -> "c" <> field text
+  CString _ _ text -> "s" <> field text
+  CUnit _ _ -> "u"
+  CTuple _ _ _ -> "t"
+  CApply _ _ _ _ -> "a"
+  CApplyEff _ _ _ _ _ -> "e"
+  other -> "_"
+
+shallow: CoreTerm -> String
+shallow term = case pe-spine term [] of
+  (head, []) -> atom head
+  (head, args) -> atom term <> atom head <> number (length-nat args)
+
+operands: list/List CoreTerm -> String
+operands args = number (length-nat args) <> concat-all (list/map shallow args)
+
+value-code: CoreTerm -> String
+value-code term = case term of
+  CPrimitive _ _ _ fields -> atom term <> (case pe-arg-list fields of Some xs -> operands xs; None -> "?")
+  CTuple _ _ fields -> atom term <> (case pe-arg-list fields of Some xs -> operands xs; None -> "?")
+  other -> case pe-spine term [] of
+    (head, args) ->
+      let row = (case term of CApplyEff _ _ effects _ _ -> "!" <> field (type-text effects); other2 -> ".")
+      in atom head <> row <> operands args
+
+values-code: list/List CoreTerm -> String
+values-code xs = number (length-nat xs) <> concat-all (list/map value-code xs)
+
+event: Trail -> String -> CoreTerm -> Trail
+event trail rule term = case trail of
+  Silent -> Silent
+  other -> emit trail (rule <> value-code term)
+
+-- Equality of an operation clause with free locals would not establish
+-- equality of its captures under the two lexical environments. Only
+-- closed lambda tables without type openings are admitted here.
+#[diverges]
+closed-clause: list/List Nat -> CoreTerm -> Bool
+closed-clause bound term = case term of
+  CLocal _ _ id _ [] -> elem id bound
+  CLocal _ _ _ _ _ -> False
+  CQualifiedUse _ _ _ _ _ _ -> False
+  CMethod _ _ _ _ _ _ _ -> False
+  CLambda _ _ (CPVar _ _ id _) body -> closed-clause (id : bound) body
+  CLambda _ _ (CPWild _ _) body -> closed-clause bound body
+  CLambda _ _ _ _ -> False
+  other -> all (closed-clause bound) (term-children other)
+
+closed-operation: CoreTerm -> Bool
+closed-operation term = case term of
+  CLambda _ _ _ _ -> closed-clause [] term
   _ -> False
+
+same-operations: CoreTerm -> CoreTerm -> Bool
+same-operations xs ys = case (xs, ys) of
+  (CHandlerEnd _, CHandlerEnd _) -> True
+  (CHandlerOperation _ slot [] row x rest, CHandlerOperation _ key [] effects y more) ->
+    slot == key && contract-equal row effects && closed-operation x && closed-operation y
+      && rewrite-term-equal [] x y && same-operations rest more
+  other -> False
+
+operation-slots: CoreTerm -> list/List String
+operation-slots ops = case ops of
+  CHandlerOperation _ slot _ _ _ rest -> number slot : operation-slots rest
+  other -> ["."]
+
+-- Close the cut only after comparing the entire reconstructed frame.
+-- Unknown never matches, even itself. Terminal steps are unilateral
+-- unfold rules: either execution may reach the final constructor first.
+#[diverges]
+proves: Trail -> Observation -> Observation -> Trail
+proves trail p q = case trail of
+  Invalid -> Invalid
+  other -> case (p, q) of
+    (TerminalStep name a, _) -> proves (case trail of Silent -> Silent; _ -> emit trail ("L" <> field name)) a q
+    (_, TerminalStep name b) -> proves (case trail of Silent -> Silent; _ -> emit trail ("R" <> field name)) p b
+    (Finish x, Finish y) | rewrite-term-equal [] x y -> event trail "F" x
+    (Again xs, Again ys) | same-values xs ys ->
+      (case trail of Silent -> Silent; _ -> emit trail ("A" <> values-code xs))
+    (Invoke x a, Invoke y b) | rewrite-term-equal [] x y -> proves (event trail "I" x) a b
+    (Choice x l r, Choice y a b) | rewrite-term-equal [] x y ->
+      proves (proves (event trail "C" x) l a) r b
+    (Scoped label row ty ops a, Scoped label2 row2 ty2 ops2 b)
+      | contract-equal label label2 && contract-equal row row2 && contract-equal ty ty2 && same-operations ops ops2 ->
+      let next = (case trail of
+            Silent -> Silent
+            _ -> emit trail ("S" <> field (type-text label) <> field (type-text row) <> concat-all (operation-slots ops)))
+      in proves next a b
+    (Leave a, Leave b) -> proves (emit trail "X") a b
+    _ -> Invalid
 
 data Relation = {
   defs: HashMap String CoreDefinition,
@@ -87,11 +210,37 @@ closed-value defs x = case pe-spine x [] of
     None -> False
   _ -> False
 
+-- An empty effect row can also appear as a plain arrow after
+-- instantiation of a polymorphic callback.
+matches-type: UType -> UType -> Bool
+matches-type t u = case (t, u) of
+  (UFun a r, UFunEff b row s) -> pe-is-pure-row row && matches-type a b && matches-type r s
+  (UFunEff a row r, UFun b s) -> pe-is-pure-row row && matches-type a b && matches-type r s
+  (UFun a r, UFun b s) -> matches-type a b && matches-type r s
+  (UFunEff a x r, UFunEff b y s) -> contract-equal x y && matches-type a b && matches-type r s
+  _ -> same-shape t u
+
+-- pe-rebuild-spine synthesizes result types. It does not check the
+-- domains, saturation or purity of the supplied constructor telescope.
+-- Validate each reconstruction, including symbolic recursive edges.
+packet-fields: UType -> list/List CoreTerm -> Bool
+packet-fields ty fields = case (pe-base ty, fields) of
+  (UFun domain result, x : rest) ->
+    matches-type (pe-base domain) (pe-base (core-type x)) && packet-fields result rest
+  (UFunEff domain row result, x : rest) ->
+    pe-is-pure-row row && matches-type (pe-base domain) (pe-base (core-type x)) && packet-fields result rest
+  (UFun _ _, []) -> False
+  (UFunEff _ _ _, []) -> False
+  (_, []) -> True
+  _ -> False
+
 -- Reconstruct the source arguments from a worker call. The number of
 -- preserved arguments is determined by the source arity.
 pack: Span -> CoreTerm -> Nat -> list/List CoreTerm -> Option (list/List CoreTerm)
 pack sp tag count xs = if count == 0 then
-    (case pe-rebuild-spine sp tag xs of Some state -> Some [state]; None -> None)
+    (if packet-fields (core-type tag) xs then
+      (case pe-rebuild-spine sp tag xs of Some state -> Some [state]; None -> None)
+    else None)
   else case xs of
     x : rest -> case pack sp tag (count - 1) rest of
       Some more -> Some (x : more)
@@ -110,16 +259,6 @@ decode rel xs = case (rel.tag, rel.original.clauses) of
         None -> None)
     else None
   _ -> None
-
--- An empty effect row can also appear as a plain arrow after
--- instantiation of a polymorphic callback.
-matches-type: UType -> UType -> Bool
-matches-type t u = case (t, u) of
-  (UFun a r, UFunEff b row s) -> pe-is-pure-row row && matches-type a b && matches-type r s
-  (UFunEff a row r, UFun b s) -> pe-is-pure-row row && matches-type a b && matches-type r s
-  (UFun a r, UFun b s) -> matches-type a b && matches-type r s
-  (UFunEff a x r, UFunEff b y s) -> contract-equal x y && matches-type a b && matches-type r s
-  _ -> same-shape t u
 
 bind: HashMap Nat CoreTerm -> list/List CorePattern -> list/List CoreTerm -> Option (HashMap Nat CoreTerm)
 bind env ps xs = case (ps, xs) of
@@ -152,12 +291,13 @@ match-arm env scrut ctor-opt arms = case arms of
       None -> None
   _ -> None
 
--- pe-static-view supplies type instantiation and strict argument lets.
--- The arguments already denote evaluated values in this interpreter.
-open-body: HashMap Nat CoreTerm -> list/List CoreTerm -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
-open-body env xs term = case (xs, term) of
-  ([], _) -> Some (env, term)
-  (x : rest, CLet _ _ id _ _ _ body) -> open-body (hash-map/insert id x env) rest body
+-- A clause may begin with ordinary user lets. Never consume those as
+-- argument bindings. The arguments here already denote evaluated values.
+open-body: HashMap Nat CoreTerm -> list/List (Nat, String, UType) -> list/List CoreTerm -> Option (HashMap Nat CoreTerm)
+open-body env params xs = case (params, xs) of
+  ([], []) -> Some env
+  ((id, _, t) : more, x : rest) | matches-type (pe-base t) (pe-base (core-type x)) ->
+    open-body (hash-map/insert id x env) more rest
   _ -> None
 
 data Budget = {
@@ -193,16 +333,35 @@ execute rel b d args = case d.clauses of
     None -> Unknown
   _ -> Unknown
 
+-- A partial application is a function value, not a jump. Even two
+-- identical partial applications cannot close a recursive obligation.
+frontier: list/List CorePattern -> list/List CoreTerm -> Bool
+frontier ps xs = case (ps, xs) of
+  ([], []) -> True
+  (CPVar _ t _ _ : rest, x : more) ->
+    matches-type (pe-base t) (pe-base (core-type x)) && frontier rest more
+  (CPWild _ t : rest, x : more) ->
+    matches-type (pe-base t) (pe-base (core-type x)) && frontier rest more
+  _ -> False
+
+saturated: CoreDefinition -> list/List CoreTerm -> Bool
+saturated d xs = case d.clauses of
+  [CoreClause _ ps _] -> frontier ps xs
+  _ -> False
+
 -- A terminal constructor can account for one extra source iteration.
 -- No further recursion is permitted along that path.
 #[diverges]
 edge: Relation -> Budget -> String -> list/List CoreTerm -> Observation
 edge rel b name args =
   if b.terminal then Unknown else if name == rel.worker.name then
-    (case decode rel args of Some frame -> Again frame; None -> Unknown)
+    (if saturated rel.worker args then
+      (case decode rel args of Some frame -> Again frame; None -> Unknown)
+    else Unknown)
+  else if not (saturated rel.original args) then Unknown
   else case (rel.tag, reverse args) of
-    (Some _, CUse _ _ _ "constructor" _ : _) ->
-      execute rel (Budget b.steps b.splits b.reply True) rel.original args
+    (Some _, CUse _ _ (GlobalSymbol tag) "constructor" _ : _) ->
+      TerminalStep tag (execute rel (Budget b.steps b.splits b.reply True) rel.original args)
     _ -> Again args
 
 #[diverges]
@@ -221,9 +380,9 @@ apply-values rel tailpos b sp h xs k = case pe-rebuild-spine sp h xs of
           -- on symbolic inputs cannot establish the surrounding step.
           [CoreClause _ ps body] | length-nat ps == length-nat xs && pe-term-nodes body <= 96
               && not (pe-mentions-global name body) ->
-            (case pe-static-view sp 0 d ts [] xs of
-              Some view -> case open-body empty xs view of
-                Some (local, rhs) -> evaluate rel False local b rhs k
+            (case pe-static-clause d ts [] of
+              Some (params, rhs) -> case open-body empty params xs of
+                Some local -> evaluate rel False local b rhs k
                 None -> Unknown
               None -> observe b call k)
           _ -> observe b call k
@@ -258,10 +417,10 @@ evaluate rel tailpos env b term k =
     CTuple sp t fields -> case pe-arg-list fields of
       Some xs -> evaluate-list rel env next xs (\after values -> k after (CTuple sp t (pe-arg-spine sp values)))
       None -> Unknown
-    CHandle _ _ label _ body (CHandler _ _ (CLambda _ _ ret-pat ret-body) _) ->
-      Scoped label (evaluate rel False env next body (\after v ->
+    CHandle _ _ label row body (CHandler _ ty (CLambda _ _ ret-pat ret-body) ops) ->
+      Scoped label row ty ops (evaluate rel False env next body (\after v ->
         case bind env [ret-pat] [v] of
-          Some local -> evaluate rel tailpos local after ret-body k
+          Some local -> Leave (evaluate rel tailpos local after ret-body k)
           None -> Unknown))
     CPrimitive sp t op args -> case pe-arg-list args of
       Some xs -> evaluate-list rel env next xs (\after values -> observe after (CPrimitive sp t op (pe-arg-spine sp values)) k)
@@ -327,18 +486,16 @@ forwarded ids args template fields = case (template, fields) of
   _ -> False
 
 factory: list/List Nat -> list/List CoreTerm -> CoreTerm -> CoreTerm -> Bool
-factory rev args body expected = case body of
-  CLet _ _ id _ _ _ rest | length-nat rev < length-nat args -> factory (id : rev) args rest expected
-  _ -> case (pe-spine body [], pe-spine expected []) of
-    ((h, xs), (g, ys)) -> rewrite-term-equal [] h g && forwarded (reverse rev) args xs ys
+factory ids args body expected = case (pe-spine body [], pe-spine expected []) of
+  ((h, xs), (g, ys)) -> rewrite-term-equal [] h g && forwarded ids args xs ys
 
 entry: Relation -> list/List CoreTerm -> list/List CoreTerm -> Bool
 entry rel xs ys = case (xs, ys) of
   ([x], [y]) -> rewrite-term-equal [] x y || (case (pe-spine x [], pe-spine y []) of
     ((CUse sp _ (GlobalSymbol name) "value" ts, args), (CUse _ _ _ "constructor" _, _)) | pure-spine x ->
       (case definition rel.defs name of
-        Some d -> case pe-static-view sp 0 d ts [] args of
-          Some view -> factory [] args view y
+        Some d -> case pe-static-clause d ts [] of
+          Some (params, body) -> factory (list/map (\(id, _, _) -> id) params) args body y
           None -> False
         None -> False)
     _ -> False)
@@ -361,16 +518,59 @@ compatible rel args inputs =
     (Some (UFunEff _ a r), Some (UFunEff _ b s)) -> contract-equal a b && contract-equal r s
     _ -> False
 
-validate-worker: HashMap String CoreDefinition -> CoreDefinition -> CoreDefinition -> list/List CoreTerm -> Option CoreTerm -> list/List CoreTerm -> list/List CoreTerm -> Bool
-validate-worker defs original worker fixed tag args inputs = case worker.clauses of
+-- A split describes exactly the constructor fields replacing the last
+-- argument. A function, underfilled frame or nullary tag is not a split.
+valid-split: Relation -> Nat -> Bool
+valid-split rel count = case (rel.tag, rel.original.clauses) of
+  (None, _) -> True
+  (Some (CUse _ _ _ "constructor" _), [CoreClause _ ps _]) ->
+    let total = length-nat rel.fixed + count
+        arity = length-nat ps
+    in length-nat rel.fixed < arity && arity <= total && total < arity + 8
+  _ -> False
+
+header: Trail -> Relation -> list/List CoreTerm -> list/List CoreTerm -> list/List CoreTerm -> Trail
+header trail rel args inputs frame = case trail of
+  Silent -> Silent
+  other ->
+    let tag = (case rel.tag of None -> "-"; Some h -> "+" <> value-code h)
+    in emit trail (concat-all ["LS1E", field rel.original.name, field rel.worker.name,
+      "T", tag, "P", values-code rel.fixed, "O", values-code args,
+      "W", values-code inputs, "D", values-code frame])
+
+check-worker: Trail -> HashMap String CoreDefinition -> CoreDefinition -> CoreDefinition -> list/List CoreTerm -> Option CoreTerm -> list/List CoreTerm -> list/List CoreTerm -> Trail
+check-worker trail defs original worker fixed tag args inputs = case worker.clauses of
   [CoreClause sp ps _] ->
     let rel = Relation defs original worker fixed tag sp in
-    original.name /= worker.name && compatible rel args inputs && all (closed-value defs) fixed && (case (symbols sp 0 ps, decode rel inputs) of
-      (Some vars, Some initial) | entry rel args initial ->
-        (case decode rel vars of
-          Some frame ->
-            let start = Budget 768 9 (length-nat vars) False in
-            proves (execute rel start original frame) (execute rel start worker vars)
-          None -> False)
-      _ -> False)
-  _ -> False
+    if original.name /= worker.name && length-nat ps == length-nat inputs
+        && valid-split rel (length-nat inputs) && compatible rel args inputs && all (closed-value defs) fixed then
+      (case (symbols sp 0 ps, decode rel inputs) of
+        (Some vars, Some initial) | entry rel args initial ->
+          (case decode rel vars of
+            Some frame ->
+              let start = Budget 768 9 (length-nat vars) False in
+              case header trail rel args inputs frame of
+                Invalid -> Invalid
+                begun -> proves begun (execute rel start original frame) (execute rel start worker vars)
+            None -> Invalid)
+        _ -> Invalid)
+    else Invalid
+  _ -> Invalid
+
+validate-worker: HashMap String CoreDefinition -> CoreDefinition -> CoreDefinition -> list/List CoreTerm -> Option CoreTerm -> list/List CoreTerm -> list/List CoreTerm -> Bool
+validate-worker defs original worker fixed tag args inputs =
+  case check-worker Silent defs original worker fixed tag args inputs of
+    Silent -> True
+    _ -> False
+
+derive-worker: HashMap String CoreDefinition -> CoreDefinition -> CoreDefinition -> list/List CoreTerm -> Option CoreTerm -> list/List CoreTerm -> list/List CoreTerm -> Option String
+derive-worker defs original worker fixed tag args inputs =
+  case check-worker (Collect []) defs original worker fixed tag args inputs of
+    Collect chunks -> Some (concat-all (reverse chunks))
+    _ -> None
+
+replay-worker: HashMap String CoreDefinition -> CoreDefinition -> CoreDefinition -> list/List CoreTerm -> Option CoreTerm -> list/List CoreTerm -> list/List CoreTerm -> String -> Bool
+replay-worker defs original worker fixed tag args inputs trace =
+  case check-worker (Cursor trace 0) defs original worker fixed tag args inputs of
+    Cursor _ consumed -> consumed == byte-length trace
+    _ -> False

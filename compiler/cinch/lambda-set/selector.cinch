@@ -1,0 +1,72 @@
+-- Prefer the source selector's integer order for private closure tags.
+-- This is a layout hint only. The original conditions still run, including
+-- the default case when the selector lies outside the dense range.
+import cinch/core/syntax (CIf, CInt, CLocal, CUse, CoreTerm)
+import cinch/lambda-set/analysis (LssLam)
+import cinch/nominal (GlobalSymbol)
+import cinch/partial-eval/aegraph (pe-ae-decode-direct)
+import data/bool (not)
+import data/hash-map (HashMap, insert, lookup)
+import data/list as list
+import data/list (elem, length-nat, reverse)
+import text/show (nat-to-string)
+
+export record-selector, prefer-selector
+
+-- Only recognize tests of one local against 0, 1, ... . The use of a
+-- decoder shared with PE keeps the rule independent of library spelling.
+test-id: Nat -> CoreTerm -> Option Nat
+test-id index cond = case pe-ae-decode-direct cond of
+  Some ("eq", _, _, [CLocal _ _ key _ [], CInt _ _ text]) | text == nat-to-string index -> Some key
+  Some ("eq", _, _, [CInt _ _ text, CLocal _ _ key _ []]) | text == nat-to-string index -> Some key
+  _ -> None
+
+choices: Nat -> Nat -> list/List String -> CoreTerm -> Option (list/List String)
+choices key index acc term = case term of
+  CIf _ _ cond (CUse _ _ (GlobalSymbol name) "value" []) rest | index < 11 ->
+    case test-id index cond of
+      Some id | id == key && not (elem name acc) -> choices key (index + 1) (name : acc) rest
+      _ -> None
+  CUse _ _ (GlobalSymbol name) "value" [] | index >= 2 && not (elem name acc) ->
+    Some (reverse (name : acc))
+  _ -> None
+
+-- Store one-based ranks. A conflict at any site permanently poisons that
+-- rank (zero), so reversing the traversal cannot change the decision.
+record-ranks: Nat -> list/List String -> HashMap String Nat -> HashMap String Nat
+record-ranks rank names ranks = case names of
+  [] -> ranks
+  first : rest ->
+    let value = case lookup first ranks of
+          Some old | old /= rank -> 0
+          _ -> rank
+    in record-ranks (rank + 1) rest (insert first value ranks)
+
+record-selector: CoreTerm -> HashMap String Nat -> HashMap String Nat
+record-selector term ranks = case term of
+  CIf _ _ cond (CUse _ _ (GlobalSymbol name) "value" []) rest ->
+    case test-id 0 cond of
+      Some key -> case choices key 1 [name] rest of
+        Some names -> record-ranks 1 names ranks
+        None -> ranks
+      None -> ranks
+  _ -> ranks
+
+-- A complete permutation is required. Resolve each tag to an existing
+-- member of this component. Never introduce a name from another family.
+reorder: HashMap String Nat -> list/List LssLam -> Nat -> Nat -> list/List LssLam -> Option (list/List LssLam)
+reorder ranks lams rank remaining acc =
+  if remaining == 0 then Some (reverse acc)
+  else case list/filter (\lam -> case lookup (lam: LssLam).fn-name ranks of
+              Some r -> r == rank && (lam: LssLam).env-len == 0
+              None -> False) lams of
+    [single] -> reorder ranks lams (rank + 1) (remaining - 1) (single : acc)
+    _ -> None
+
+prefer-selector: HashMap String Nat -> list/List LssLam -> list/List LssLam
+prefer-selector ranks lams =
+  let n = length-nat lams in
+  if n < 3 || n > 12 then lams
+  else case reorder ranks lams 1 n [] of
+    Some ordered -> ordered
+    None -> lams

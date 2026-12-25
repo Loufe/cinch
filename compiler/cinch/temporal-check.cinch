@@ -27,7 +27,7 @@ import cinch/core/syntax (
   CPolyElim, CPolyIntro, CPrimitive, CProofRef, CProofRefl, CProofSearch, CProved, CQualElim,
   CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions,
   CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CTuple, CUnit, CUse,
-  CWith, CorePattern, CoreTerm, any-term-child, core-type, mutable-borrow, term-children
+  CWith, CorePattern, CoreTerm, any-term-child, core-term-children, core-type, mutable-borrow, term-children
 )
 import cinch/index (IRigid, IndexTerm, index-equal)
 import cinch/nominal (GlobalSymbol)
@@ -44,6 +44,7 @@ import data/char (digit-value, eq)
 import data/list (any, concat-map, elem, find, is-empty, length-nat)
 import data/list as list
 import data/nat (to-int)
+import data/result (Err, Ok, Result)
 import data/string (char-at, concat-all, from-u64, length, slice, unpack)
 import data/string as string
 import text/lex (span-col)
@@ -57,7 +58,7 @@ export TemporalStep, TemporalWrite, TemporalOpaque, TemporalDischarge, TemporalC
 export temporal-steps, temporal-parameters, temporal-reads, temporal-definition-steps,
   temporal-scope-sites
 export temporal-definition-parameters, temporal-recursive, temporal-descent
-export TemporalVerdict, TemporalVerified, TemporalRefused, verdict-verified, verdict-message
+export TemporalVerdict, TemporalVerified, TemporalRefused, verdict-verified, verdict-message, verdict-site
 export verify-safety, verify-stability, verify-recurrence, verify-liveness
 export temporal-proposition, temporal-proposition-text, temporal-substitute
 
@@ -128,9 +129,15 @@ temporal-recursive owner clauses = any (\c -> case c of CoreClause sp patterns b
 
 #[diverges]
 calls-name: String -> CoreTerm -> Bool
-calls-name owner term = case callee-name term of
-  Some callee -> callee == owner
-  None -> any-term-child (calls-name owner) term
+calls-name owner term = case term of
+  CApply _ _ f _ -> self-call owner f || any-term-child (calls-name owner) term
+  CApplyEff _ _ _ f _ -> self-call owner f || any-term-child (calls-name owner) term
+  other -> any-term-child (calls-name owner) other
+
+self-call: String -> CoreTerm -> Bool
+self-call owner f = case callee-name f of
+  Some name -> name == owner
+  None -> False
 
 -- Whether some argument of some self-call is a strict sub-pattern of the
 -- parameter at its own position: the structural descent a recurrence
@@ -525,16 +532,24 @@ borrow-read-name id = string/concat "#borrow-read:" (nat-to-string id)
 data TemporalVerdict
   | TemporalVerified: String -> TemporalVerdict
   | TemporalRefused: String -> TemporalVerdict
+  | TemporalRefusedAt: Span -> String -> TemporalVerdict
+
+verdict-site: Span -> TemporalVerdict -> Span
+verdict-site fallback verdict = case verdict of
+  TemporalRefusedAt sp _ -> sp
+  other -> fallback
 
 verdict-verified: TemporalVerdict -> Bool
 verdict-verified v = case v of
   TemporalVerified result -> True
   TemporalRefused message -> False
+  TemporalRefusedAt _ message -> False
 
 verdict-message: TemporalVerdict -> String
 verdict-message v = case v of
   TemporalVerified result -> result
   TemporalRefused message -> message
+  TemporalRefusedAt _ message -> message
 
 -- ---------------------------------------------------------------- safety
 
@@ -559,24 +574,26 @@ verify-safety claim-name display params prop steps assumed =
 -- borrow read of a parameter. A formula over immutable data names no
 -- transition, so an `always` claim about it is refused by name.
 reads-borrowed: Proposition -> list/List Parameter -> Bool
-reads-borrowed prop params = mentions-borrow-read prop
+reads-borrowed prop params = mentions-borrow-read None prop
 
-mentions-borrow-read: Proposition -> Bool
-mentions-borrow-read p = case p of
-  PCompare relation left right -> arithmetic-borrow-read left || arithmetic-borrow-read right
-  PBoth a b -> mentions-borrow-read a || mentions-borrow-read b
-  PEither a b -> mentions-borrow-read a || mentions-borrow-read b
-  PNegate a -> mentions-borrow-read a
+mentions-borrow-read: Option Nat -> Proposition -> Bool
+mentions-borrow-read subject p = case p of
+  PCompare relation left right -> arithmetic-borrow-read subject left || arithmetic-borrow-read subject right
+  PBoth a b -> mentions-borrow-read subject a || mentions-borrow-read subject b
+  PEither a b -> mentions-borrow-read subject a || mentions-borrow-read subject b
+  PNegate a -> mentions-borrow-read subject a
   other -> False
 
-arithmetic-borrow-read: Arithmetic -> Bool
-arithmetic-borrow-read a = case a of
-  AVariable name -> string-starts-with "#borrow-read:" name
-  APlus x y -> arithmetic-borrow-read x || arithmetic-borrow-read y
-  AMinus x y -> arithmetic-borrow-read x || arithmetic-borrow-read y
-  ATimes x y -> arithmetic-borrow-read x || arithmetic-borrow-read y
-  ACall name args -> arithmetic-borrow-read args
-  AArgument first rest -> arithmetic-borrow-read first || arithmetic-borrow-read rest
+arithmetic-borrow-read: Option Nat -> Arithmetic -> Bool
+arithmetic-borrow-read subject a = case a of
+  AVariable name -> case subject of
+    None -> string-starts-with "#borrow-read:" name
+    Some id -> name == borrow-read-name id
+  APlus x y -> arithmetic-borrow-read subject x || arithmetic-borrow-read subject y
+  AMinus x y -> arithmetic-borrow-read subject x || arithmetic-borrow-read subject y
+  ATimes x y -> arithmetic-borrow-read subject x || arithmetic-borrow-read subject y
+  ACall name args -> arithmetic-borrow-read subject args
+  AArgument first rest -> arithmetic-borrow-read subject first || arithmetic-borrow-read subject rest
   other -> False
 
 established: Proposition -> list/List Proposition -> Bool
@@ -597,7 +614,7 @@ safety-steps-with claim-name display formula params prop steps = case steps of
         None -> refused-undecidable sp params prop
         Some written -> case decide-step claim-name display formula sp subject written prop params of
           TemporalVerified result -> safety-steps-with claim-name display formula params prop rest
-          TemporalRefused message -> TemporalRefused message
+          refusal -> refusal
     TemporalDischarge sp -> safety-steps-with claim-name display formula params prop rest
     TemporalCall sp callee -> TemporalRefused (concat-all
       ["temporal safety: refused: the step at ", position sp, " (callee ", callee, ") is a call that may write the invariant's state and no contract discharges it (the checker discharges a step only from the definition's own recursion), and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
@@ -672,32 +689,113 @@ stability-steps claim-name display params prop steps = case steps of
 
 -- ------------------------------------------------------------ recurrence
 
--- `recurrence`: `recur (P)` at every cycle of the definition's recursion
--- (core specification section 10). The bound is the structural recursion,
--- which the totality machinery established for this definition before the
--- contract is verified, so `has-descent` is that answer. The witness is a
--- step re-establishing P on every cycle.
-verify-recurrence: String -> String -> list/List Parameter -> Proposition -> list/List TemporalStep -> Bool -> Bool -> TemporalVerdict
-verify-recurrence claim-name display params prop steps recursive has-descent =
-  if bool/not recursive then
-    TemporalRefused (concat-all
-      ["temporal recurrence: the contract `", claim-name, "` on `", display, "` has no cycle: the definition does not recurse (core specification section 10: a recurrence claim is over the cycles of a recursion)"])
-  else if bool/not has-descent then
-    TemporalRefused (concat-all
-      ["temporal recurrence: refused: the recursion of `", display, "` has no structural depth bound (no argument decreases structurally), and a recurrence claim's bound comes from structural recursion (core specification sections 8 and 10): refused, never trusted"])
-  else if bool/not (establishes params prop steps) then
-    TemporalRefused (concat-all
-      ["temporal recurrence: the contract `", claim-name, "` on `", display, "` is not witnessed: no step of the cycle re-establishes `recur (", temporal-proposition-text params prop, ")` (core specification section 10: a state recurs at every cycle)"])
-  else TemporalVerified "verified (the state recurs at every cycle of the structural recursion)"
+-- Each self-call ends a cycle. The result carries whether a qualifying
+-- write has occurred since the last call, or the first unwitnessed site.
+data Cycle = { owner: String, footprint: list/List (Nat, Nat), claim: Proposition }
 
--- Whether some step re-establishes the claim's state: a write whose
--- post-state still satisfies the formula.
-establishes: list/List Parameter -> Proposition -> list/List TemporalStep -> Bool
-establishes params prop steps = any (\step -> case step of
-  TemporalWrite sp written value -> (case (value, step-region-id written params) of
-    (Some amount, Some subject) -> proved (temporal-substitute (subject.id) amount prop)
-    other -> False)
-  other -> False) steps
+mutable-read: Proposition -> Parameter -> Bool
+mutable-read prop param = case mutable-borrow (param.ty) of
+  None -> False
+  Some _ -> mentions-borrow-read (Some (param.id)) prop
+
+-- A predicate is scoped at the first equation's parameters. Match each
+-- subsequent equation by argument position, never by source spelling.
+cycle-field: list/List Parameter -> (CorePattern, CorePattern) -> Option (Nat, Nat)
+cycle-field footprint pair = case pair of
+  (CPVar _ _ original _, CPVar _ _ current _) ->
+    if any (\param -> (param: Parameter).id == original) footprint then Some (current, original) else None
+  other -> None
+
+witness-write: Cycle -> CoreTerm -> Bool
+witness-write cycle args = case (place-identity args, args) of
+  (Some id, CArgument _ _ (CArgument _ value _)) ->
+    (case (find (\(local, _) -> local == id) (cycle.footprint), arithmetic-of value) of
+      (Some (_, original), Some amount) ->
+        let post = temporal-substitute original amount (cycle.claim)
+        in proposition-equal post (cycle.claim) || proved post
+      other -> False)
+  other -> False
+
+#[diverges]
+walk-cycle: Cycle -> Bool -> CoreTerm -> Result Span Bool
+walk-cycle cycle seen term = case term of
+  CIf _ _ test yes no -> case walk-cycle cycle seen test of
+    Err at -> Err at
+    Ok prior -> join-cycles cycle prior yes no
+  CAlternative _ _ body rest -> join-cycles cycle seen body rest
+  CAlternativesEnd _ -> Ok True
+  CLambda _ _ _ body -> fresh-cycle cycle seen body
+  CRecursiveBinding _ _ value rest -> case fresh-cycle cycle seen value of
+    Err at -> Err at
+    Ok prior -> walk-cycle cycle prior rest
+  CApply sp _ f x -> walk-call cycle seen sp f [x]
+  CApplyEff sp _ _ f x -> walk-call cycle seen sp f [x]
+  CPrimitive _ _ "ref-set" args -> case walk-cycle cycle seen args of
+    Err at -> Err at
+    Ok prior -> Ok (prior || witness-write cycle args)
+  other -> walk-sequence cycle seen (core-term-children other)
+
+-- A closure's body executes on a separate path. Its writes cannot supply
+-- evidence outside the closure or inherit evidence from its creation.
+#[diverges]
+fresh-cycle: Cycle -> Bool -> CoreTerm -> Result Span Bool
+fresh-cycle cycle seen body = case walk-cycle cycle False body of
+  Err at -> Err at
+  Ok _ -> Ok seen
+
+#[diverges]
+join-cycles: Cycle -> Bool -> CoreTerm -> CoreTerm -> Result Span Bool
+join-cycles cycle seen left right = case walk-cycle cycle seen left of
+  Err at -> Err at
+  Ok a -> case walk-cycle cycle seen right of
+    Err at -> Err at
+    Ok b -> Ok (a && b)
+
+#[diverges]
+walk-sequence: Cycle -> Bool -> list/List CoreTerm -> Result Span Bool
+walk-sequence cycle seen terms = case terms of
+  [] -> Ok seen
+  first : rest -> case walk-cycle cycle seen first of
+    Err at -> Err at
+    Ok prior -> walk-sequence cycle prior rest
+
+-- Consume a curried spine once, after its arguments have executed.
+#[diverges]
+walk-call: Cycle -> Bool -> Span -> CoreTerm -> list/List CoreTerm -> Result Span Bool
+walk-call cycle seen sp f args = case f of
+  CApply _ _ inner x -> walk-call cycle seen sp inner (x : args)
+  CApplyEff _ _ _ inner x -> walk-call cycle seen sp inner (x : args)
+  other -> case walk-sequence cycle seen (f : args) of
+    Err at -> Err at
+    Ok prior -> case callee-name f of
+      Some name | name == cycle.owner -> if prior then Ok False else Err sp
+      _ -> Ok prior
+
+missing-witness: String -> list/List Parameter -> Proposition -> list/List CoreClause -> Option Span
+missing-witness owner footprint prop clauses = case clauses of
+  [] -> None
+  CoreClause _ first _ : _ -> list/find-map (\clause -> case clause of
+    CoreClause _ patterns body ->
+      let fields = list/filter-map (cycle-field footprint) (list/zip first patterns)
+      in case walk-cycle (Cycle owner fields prop) False body of
+        Err at -> Some at
+        Ok _ -> None) clauses
+
+verify-recurrence: String -> String -> String -> list/List Parameter -> Proposition -> String -> list/List CoreClause -> Option String -> TemporalVerdict
+verify-recurrence claim-name display formula params prop owner clauses failure =
+  let footprint = list/filter (mutable-read prop) params
+      subject = concat-all ["temporal recurrence: the predicate `", claim-name, "` on `", display, "` "]
+  in if is-empty footprint then
+    TemporalRefused (subject <> "reads no mutable state: a recurrence claim is over a `Mut` location its cycles re-establish (core specification section 10)")
+  else if bool/not (temporal-recursive owner clauses) then
+    TemporalRefused (subject <> "has no cycle: the definition does not recurse (core specification section 10: a recurrence claim is over the cycles of a recursion)")
+  else case failure of
+    Some reason -> TemporalRefused (concat-all
+      ["temporal recurrence: refused: the recursion of `", display, "` has no structural depth bound (", if reason == "" then "no argument decreases structurally" else reason, "), and a recurrence claim's bound comes from structural recursion (core specification sections 8 and 10): refused, never trusted"])
+    None -> case missing-witness owner footprint prop clauses of
+      Some at -> TemporalRefusedAt at (concat-all
+        [subject, "is not witnessed at the recursive call at ", position at, ": no step of the cycle re-establishes `", formula, "` (core specification section 10: a state recurs at every cycle)"])
+      None -> TemporalVerified "verified (the state recurs at every cycle of the structural recursion)"
 
 -- -------------------------------------------------------------- liveness
 

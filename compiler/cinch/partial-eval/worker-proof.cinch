@@ -1,0 +1,150 @@
+-- Schema 1 binds an ordered journal of compiler-owned specialization
+-- choices. A document supplies evidence for each choice, never definitions
+-- to install in the evaluator or a cost ceiling to trust.
+import cinch/core-body (dense-claims, dense-claims-of-document, dense-claims-verified)
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (CoreTerm, core-type)
+import cinch/document (
+  JArr, JArrEnd, JBool, JNull, JNum, JObj, JObjEnd, JStr, Json, canonical-bytes
+)
+import cinch/partial-eval/residual-cost (ResidualCost, residual-cost, within-cost)
+import cinch/partial-eval/simulation (derive-worker, replay-worker, validate-worker)
+import cinch/partial-eval/worker-check (LoopCut, WorkerReplay, exact-entry)
+import cinch/type (mono)
+import data/bytes as bytes
+import data/list as list
+import data/nat (to-int)
+
+export proof-document, replay-document
+
+-- These five wrappers are transport records only. One clause per element
+-- preserves vector boundaries, order, repeated operands and an absent tag.
+-- Each body carries its own type. The common invocation result is only the
+-- wrapper scheme, and none of these records is installed as executable Core.
+vector: WorkerReplay -> String -> list/List CoreTerm -> CoreDefinition
+vector item name terms =
+  let sp = item.worker.s
+      clauses = list/map (\term -> CoreClause sp [] term) terms
+  in CoreDefinition sp name (mono (core-type item.invocation)) [] [] [] clauses
+
+claims-for: WorkerReplay -> list/List CoreDefinition
+claims-for item =
+  let cut = item.cut
+      tag = (case cut.tag of None -> []; Some value -> [value])
+  in [cut.source, cut.proposal, item.worker,
+      vector item "#invocation" [item.invocation],
+      vector item "#fixed" cut.fixed,
+      vector item "#tag" tag,
+      vector item "#arguments" cut.arguments,
+      vector item "#inputs" cut.inputs]
+
+-- Recheck the proposal before using its budget. The residual worker has
+-- a separate step proof, so passing the inventory alone never suffices.
+inventory: WorkerReplay -> Option (ResidualCost, ResidualCost)
+inventory item =
+  let cut = item.cut in
+  if cut.proposal.name == item.worker.name
+      && exact-entry item.worker.s item.worker cut.inputs item.invocation
+      && validate-worker item.definitions cut.source cut.proposal cut.fixed cut.tag cut.arguments cut.inputs then
+    (case (residual-cost cut.proposal, residual-cost item.worker) of
+      (Some limit, Some actual) | within-cost actual limit -> Some (limit, actual)
+      _ -> None)
+  else None
+
+cost-document: ResidualCost -> Json
+cost-document cost =
+  JObj "nodes" (JNum (to-int cost.nodes))
+    (JObj "constructors" (JNum (to-int cost.constructors))
+    (JObj "tuples" (JNum (to-int cost.tuples))
+    (JObj "closures" (JNum (to-int cost.closures))
+    (JObj "opaqueSites" (JNum (to-int cost.opaque-sites)) JObjEnd))))
+
+worker-document: WorkerReplay -> Json -> String -> ResidualCost -> ResidualCost -> Json
+worker-document item claims trace limit actual =
+  JObj "source" (JStr item.cut.source.name)
+    (JObj "worker" (JStr item.worker.name)
+    (JObj "claims" claims
+    (JObj "trace" (JStr trace)
+    (JObj "limit" (cost-document limit)
+    (JObj "actual" (cost-document actual) JObjEnd)))))
+
+derive-row: WorkerReplay -> Option Json
+derive-row item = case inventory item of
+  Some (limit, actual) ->
+    let cut = item.cut in
+    case derive-worker item.definitions cut.source item.worker cut.fixed cut.tag cut.arguments cut.inputs of
+      Some trace -> case dense-claims-verified (claims-for item) of
+        Some claims -> Some (worker-document item claims trace limit actual)
+        None -> None
+      None -> None
+  None -> None
+
+derive-rows: list/List WorkerReplay -> Option Json
+derive-rows journal = case journal of
+  [] -> Some JArrEnd
+  item : rest -> case derive-row item of
+    Some row -> case derive-rows rest of
+      Some rows -> Some (JArr row rows)
+      None -> None
+    None -> None
+
+proof-document: list/List WorkerReplay -> Option Json
+proof-document journal = case derive-rows journal of
+  Some rows -> Some (JObj "schema" (JNum 1) (JObj "workers" rows JObjEnd))
+  None -> None
+
+field: String -> Json -> Json
+field name doc = case doc of
+  JObj key value rest -> if key == name then value else field name rest
+  _ -> JNull
+
+-- The canonical printer can also render floats, embedded syntax and
+-- improper JSON spines. None is part of the proof language. Check them
+-- before comparing bytes, so e.g. a floating cost cannot stand for a Nat.
+#[diverges]
+plain: Json -> Bool
+plain doc = case doc of
+  JNull -> True
+  JNum _ -> True
+  JBool _ -> True
+  JStr _ -> True
+  JObj _ value rest -> plain value && (case rest of JObj _ _ _ -> plain rest; JObjEnd -> True; _ -> False)
+  JArr value rest -> plain value && (case rest of JArr _ _ -> plain rest; JArrEnd -> True; _ -> False)
+  JObjEnd -> True
+  JArrEnd -> True
+  _ -> False
+
+identical: Json -> Json -> Bool
+identical a b = bytes/compare (canonical-bytes a) (canonical-bytes b) == 0
+
+-- Reconstruct the complete row except for the derivation. Comparing
+-- canonical bytes binds all eight claims and both inventories and rejects
+-- duplicate, unrecognized or missing keys regardless of object key order.
+-- Only after that comparison may the dense reader see the supplied Core.
+-- A successful decode must also reproduce the supplied bytes. Execute
+-- the supplied derivation against the independent compiler-owned values.
+replay-row: WorkerReplay -> Json -> Bool
+replay-row item row = case field "trace" row of
+  JStr trace -> case inventory item of
+    Some (limit, actual) ->
+      let cut = item.cut
+          claims = field "claims" row
+          expected = worker-document item (dense-claims (claims-for item)) trace limit actual
+      in plain row && identical expected row && (case dense-claims-of-document claims of
+        Some decoded -> identical (dense-claims decoded) claims
+          && replay-worker item.definitions cut.source item.worker cut.fixed cut.tag cut.arguments cut.inputs trace
+        None -> False)
+    None -> False
+  _ -> False
+
+replay-rows: list/List WorkerReplay -> Json -> Bool
+replay-rows journal rows = case (journal, rows) of
+  ([], JArrEnd) -> True
+  (item : rest, JArr row more) -> replay-row item row && replay-rows rest more
+  _ -> False
+
+replay-document: list/List WorkerReplay -> Json -> Bool
+replay-document journal doc = case doc of
+  JObj "schema" (JNum 1) (JObj "workers" rows JObjEnd) -> replay-rows journal rows
+  JObj "workers" rows (JObj "schema" (JNum 1) JObjEnd) -> replay-rows journal rows
+  _ -> False

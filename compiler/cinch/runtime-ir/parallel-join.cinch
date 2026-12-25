@@ -1,0 +1,31 @@
+-- Common join boundary for materialized pairs and immediate destructuring.
+-- Only the checked primitive reaches this path. Scheduling and publication
+-- belong to the selected runtime, including its single-thread fallback.
+import cinch/core/ops (CoreDefinition)
+import cinch/core/syntax (CoreTerm, core-type)
+import cinch/runtime-ir/alloc (ExprHooks)
+import cinch/runtime-ir/array (par-entry)
+import cinch/runtime-ir/cache (Local)
+import cinch/runtime-ir/llvm (count-op, load-word)
+import cinch/runtime-ir/plan (Writer, call, fresh, insn3, insn5, refuse)
+import data/list as list
+import text/lex/token (Span)
+
+export join-words
+
+-- Both callbacks are borrowed until the join has drained both actions.
+-- The output buffer never escapes the call. Use a frame slot so a loop
+-- reuses the same two words no matter how many chunks it processes.
+join-words: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> (Writer, String, String)
+join-words hooks definitions locals w sp f g = case hooks.hook-exprs definitions locals w [f, g] of
+  (ready, [left, right]) ->
+    let (one, out) = fresh ready "%fslot.join"
+        (two, address) = fresh one "%v"
+        pointed = insn3 two "  " out " = alloca [2 x i64], align 8"
+        addressed = insn5 pointed "  " address " = ptrtoint ptr " out " to i64"
+        (called, _) = call addressed (par-entry w "par_both") [left, right, address]
+        released = count-op False (core-type f) left (count-op False (core-type g) right called)
+        (first, a) = load-word released out "0"
+        (done, b) = load-word first out "1"
+    in (done, a, b)
+  (ready, _) -> (refuse ready sp "parBoth takes exactly two callbacks", "0", "0")

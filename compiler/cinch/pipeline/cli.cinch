@@ -12,6 +12,7 @@ import cinch/core-body (dense-claims-verified)
 import cinch/core/ops (CoreDefinition)
 import cinch/core/text (render-core-text)
 import cinch/document
+import cinch/partial-eval/worker-proof (proof-document, replay-document)
 import cinch/driver (link-and-report, link-only-and-report)
 import cinch/elaboration (
   elaboration-class-context, elaboration-core, elaboration-instances, elaboration-proof-todos,
@@ -79,7 +80,7 @@ import cinch/resolve (
   unshadowed-interfaces
 )
 import cinch/runtime-ir (
-  LssStats, emit-runtime-program-for-profile-cached, emit-runtime-program-for-profile-tuned,
+  program-worker-journal, LssStats, emit-runtime-program-for-profile-cached, emit-runtime-program-for-profile-tuned,
   emit-runtime-program-for-profile-tuned-with-stats, lss-stats-summary
 )
 import cinch/runtime-ir/cache (empty-unit-ir-cache)
@@ -113,7 +114,7 @@ import text/scan (string-contains, string-drop, string-starts-with, string-strip
 import text/show (int-to-string, nat-to-string)
 import text/string-builder (sb-sink-push-str, with-string-sink-file)
 
-export BodiesOnly, CheckOnly, CompileAndRun, CompileOnly, EmitCore, EmitCoreAt, EmitOnly,
+export WorkerProofs, BodiesOnly, CheckOnly, CompileAndRun, CompileOnly, EmitCore, EmitCoreAt, EmitOnly,
   EmitWithInterfaces, Eq_PipelineMode
 export compile-source-with-query-cache, emit-object-client-query-cached, query-cache-config-epoch
 export compile-object-lss-stats-tuned, compile-project-object-ir-tuned,
@@ -182,6 +183,7 @@ foreign import ccall "cinch.runtime.fsRemove" remove-package-stage: Bytes -> Boo
 data PipelineMode
   | TypesOnly: PipelineMode
   | CheckOnly: PipelineMode
+  | WorkerProofs: Bool -> PipelineMode
   | BodiesOnly: PipelineMode
   | EmitCore: PipelineMode
   | EmitCoreAt: String -> PipelineMode
@@ -200,6 +202,7 @@ instance Eq_PipelineMode: Eq PipelineMode
   (==) a b = case (a, b) of
     (TypesOnly, TypesOnly) -> True
     (CheckOnly, CheckOnly) -> True
+    (WorkerProofs a, WorkerProofs b) -> a == b
     (BodiesOnly, BodiesOnly) -> True
     (EmitCore, EmitCore) -> True
     (EmitCoreAt a, EmitCoreAt b) -> a == b
@@ -362,7 +365,7 @@ compile-manifest-profile-mode-tuned tuning inlining reclaim selection mode manif
               Ok ready -> emit-source-interfaces-bytes-tuned tuning profile interfaces source src ir
     other -> case read-compiler-source (from-string source) "bootstrap.object: cannot read source" of
       Err (reason, code) -> write-failure ir reason code
-      Ok src -> case read-client-interfaces (mode == IrOnly || mode == TypesOnly || mode == BodiesOnly || mode == EmitCore) manifest of
+      Ok src -> case read-client-interfaces (mode == IrOnly || mode == TypesOnly || mode == WorkerProofs True || mode == WorkerProofs False || mode == BodiesOnly || mode == EmitCore) manifest of
         Err message -> write-failure ir (concat "bootstrap.interfaces: " message) pipeline-interface-failed
         Ok admitted ->
           let interfaces = admitted.interfaces-members in
@@ -1259,6 +1262,7 @@ checks-only: PipelineMode -> Bool
 checks-only mode = case mode of
   TypesOnly -> True
   CheckOnly -> True
+  WorkerProofs _ -> True
   BodiesOnly -> True
   EmitCore -> True
   EmitCoreAt _ -> True
@@ -1275,6 +1279,7 @@ after-check-artifacts-tuned tuning profile inlining reclaim mode name src interf
   (ObjectOnly, other) -> after-check-tuned tuning profile inlining reclaim mode src result ir exe report
   (IrOnly, other) -> after-check-tuned tuning profile inlining reclaim mode src result ir exe report
   (TypesOnly, other) -> after-check-tuned tuning profile inlining reclaim mode src result ir exe report
+  (WorkerProofs _, other) -> after-check-tuned tuning profile inlining reclaim mode src result ir exe report
   (BodiesOnly, other) -> after-check-tuned tuning profile inlining reclaim mode src result ir exe report
   (EmitCore, other) -> after-check-tuned tuning profile inlining reclaim mode src result ir exe report
   (EmitCoreAt _, other) -> after-check-tuned tuning profile inlining reclaim mode src result ir exe report
@@ -1532,6 +1537,19 @@ after-check-tuned tuning profile inlining reclaim mode src result ir exe report 
           EmitCoreAt stage -> case write ir (to-bytes (emit-core-summary stage profile src prog)) of
             Ok written -> pipeline-ok
             Err e -> pipeline-write-failed
+          WorkerProofs replay ->
+            let journal = program-worker-journal tuning profile reclaim prog in
+            if replay then
+              (case read exe of
+                Ok bs -> (case parse-json "worker-proofs" bs of
+                  Parsed doc [] | replay-document journal doc -> finish-check ir
+                  _ -> write-failure ir "worker proof replay failed" pipeline-emit-refused)
+                Err _ -> write-failure ir "worker proof replay failed" pipeline-emit-refused)
+            else (case proof-document journal of
+              Some doc -> case write ir (canonical-bytes doc) of
+                Ok _ -> finish-check ir
+                Err _ -> pipeline-write-failed
+              None -> write-failure ir "worker proof emission failed" pipeline-emit-refused)
           BodiesOnly -> case dense-bodies-document prog of
             Some doc -> (case write ir (canonical-bytes doc) of
               Ok written -> pipeline-ok
@@ -1697,6 +1715,7 @@ write-module mode ir text exe report = if bool/not (stream-ir-to-file ir text) t
     CompileAndRun -> link-and-report ir exe report
     TypesOnly -> pipeline-emit-refused
     CheckOnly -> pipeline-emit-refused
+    WorkerProofs _ -> pipeline-emit-refused
     BodiesOnly -> pipeline-emit-refused
     EmitCore -> pipeline-emit-refused
     EmitCoreAt _ -> pipeline-emit-refused

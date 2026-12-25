@@ -367,3 +367,76 @@ fn in_machine_property_can_be_a_signature_and_several_equations() {
         common::cinch_corpus::source("machine_clauses", "in_machine_property_can_be_a_signature_and_several_equations"),
     );
 }
+
+// A step out of a guarded region counts as enabled. The terminal state is
+// unguarded. Interleaving fields with the signature must preserve the guard
+// for the machine, its observation and the ordinary module-level caller.
+#[test]
+fn deadlock_predicates_guard_source_states_only() {
+    expect_ok(
+        "guarded deadlock",
+        common::cinch_corpus::source("machine_clauses", "guarded_deadlock"),
+    );
+}
+
+#[test]
+fn each_contract_on_a_shared_predicate_is_checked() {
+    use common::cinch_corpus::source;
+    let stacked = source("machine_clauses", "stacked_contracts");
+    expect_ok("three contracts", stacked);
+    let attr = stacked.lines().find(|line| line.contains("invariant")).unwrap();
+    let repeated = stacked.replacen(attr, &format!("{attr}\n{attr}"), 1);
+    expect_err("duplicate attribute", &repeated, &["two `invariant` attributes"]);
+    expect_err(
+        "second contract fails",
+        source("machine_clauses", "stacked_violation"),
+        &["deadlock", "active"],
+    );
+    expect_err(
+        "measure without refinement",
+        source("machine_clauses", "misplaced_measure"),
+        &["has no", "refines"],
+    );
+}
+
+#[test]
+fn recurrence_witness_must_be_reachable_under_the_assumption() {
+    expect_err(
+        "only witness is beyond an excluded state",
+        common::cinch_corpus::source("machine_clauses", "restricted_recurrence"),
+        &["vacuous temporal contract", "0 reachable states", "finished"],
+    );
+}
+
+#[test]
+fn machine_fields_cannot_silently_replace_the_checked_system() {
+    let source = common::cinch_corpus::source("machine_clauses", "guarded_deadlock");
+    for key in ["state", "init", "actions", "observe"] {
+        let line = source
+            .lines()
+            .find(|line| line.split_once('=').is_some_and(|(k, _)| k.trim() == key))
+            .unwrap();
+        let duplicate = source.replacen(line, &format!("{line}\n{line}"), 1);
+        expect_err(key, &duplicate, &[&format!("duplicate `{key}` clause")]);
+    }
+}
+
+#[test]
+fn temporal_keys_are_unique_before_fairness_encoding() {
+    use common::cinch_corpus::{fill, source};
+    expect_err(
+        "empty fairness list",
+        source("machine_clauses", "empty_fairness"),
+        &["empty action name"],
+    );
+    let template = source("machine_clauses", "duplicate_temporal_clause");
+    for clause in source("machine_clauses", "temporal_arguments").lines() {
+        let key = clause.split_once('=').unwrap().0.trim();
+        let contract = match key {
+            "to" | "fair" | "fair_each" => "liveness",
+            _ => "recurrence",
+        };
+        let duplicate = fill(template, &[("contract", contract), ("clause", clause)]);
+        expect_err(key, &duplicate, &[&format!("states `{key}` twice")]);
+    }
+}

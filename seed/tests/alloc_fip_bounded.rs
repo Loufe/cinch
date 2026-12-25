@@ -58,6 +58,15 @@ fn alloc_bounded_accepts_zero_sequential_branch_max_and_callee_composition() {
     expect_ok("alloc-bounded-ok", src, 0);
 }
 
+// Redirecting walk to a clone removes the last use of the fresh list.
+// Its construction can disappear, but the strict prefix must run once.
+#[test]
+fn ct215_memo_redirect_preserves_strict_prefix() {
+    let src = common::cinch_corpus::source("alloc_fip_bounded", "ct215_strict_prefix");
+    let (exit, trace) = common::source_frontend::run_project_source_io(src, b"", &[]).unwrap();
+    assert_eq!((exit, trace.as_str()), (0, "x"));
+}
+
 #[test]
 fn alloc_bounded_rejects_exceeding_bound_sequential_and_branch() {
     expect_err(
@@ -287,44 +296,48 @@ fn issue_339_nested_call_moves_last_use_without_extra_dup() {
             expect_ok(case, src, 0);
             continue;
         }
-        let dir = write_project(&[("Main.cinch", src)]);
-        let exe = dir.join("program");
-        assert_eq!(
-            common::build_executable_with_profile(
-                &dir,
-                "Main.cinch",
-                &exe,
-                &TargetProfile::native(),
-            )
-            .expect("build executable"),
-            0
-        );
-        let output = std::process::Command::new(&exe)
-            .env("CINCH_LEAK_CHECK", "1")
-            .env("CINCH_RC_DEBUG", "1")
-            .env("CINCH_ALLOC_STATS", "1")
-            .output()
-            .expect("run executable");
-        let log = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && log.contains("leaked=0"),
-            "{case}: unexpected exit or leak: {log}"
-        );
-        let blocks: usize = log
-            .split_once("header-blocks=")
-            .expect("header-blocks stat")
-            .1
-            .split_whitespace()
-            .next()
-            .expect("header-blocks count")
-            .parse()
-            .expect("parse header-blocks");
-        assert_eq!(
-            blocks, 1000,
-            "{case}: expected in-place reuse (1000 blocks), got {blocks} ({log})"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(header_blocks(case), 1000, "{case}");
     }
+}
+
+// Count live and subsequently freed blocks together. A replacement node
+// followed by a drop still spends the caller's allocation budget.
+fn header_blocks(case: &str) -> usize {
+    let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+    let dir = write_project(&[("Main.cinch", src)]);
+    let exe = dir.join("program");
+    assert_eq!(
+        common::build_executable_with_profile(
+            &dir,
+            "Main.cinch",
+            &exe,
+            &TargetProfile::native(),
+        )
+        .expect("build executable"),
+        0
+    );
+    let output = std::process::Command::new(&exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .env("CINCH_ALLOC_STATS", "1")
+        .output()
+        .expect("run executable");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && log.contains("leaked=0"),
+        "{case}: unexpected exit or leak: {log}"
+    );
+    let blocks: usize = log
+        .split_once("header-blocks=")
+        .expect("header-blocks stat")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("header-blocks count")
+        .parse()
+        .expect("parse header-blocks");
+    common::cleanup(&dir);
+    blocks
 }
 
 /// CT-197 (#265): path-sensitive `#[alloc("no-alloc-on-ok")]` and
@@ -354,5 +367,150 @@ fn ct197_path_sensitive_alloc_on_ok_contracts() {
             common::cinch_corpus::source("alloc_fip_bounded", case),
             &[needle],
         );
+    }
+}
+
+#[test]
+fn ct215_bounded_checks_every_alias_across_branches_and_calls() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    for case in [
+        "ct215_if_alias",
+        "ct215_case_alias",
+        "ct215_condition",
+        "ct215_tuple",
+        "ct215_bounded_on_ok",
+        "ct215_alias_helper",
+        "ct215_long_chain",
+        "ct215_rotating_arguments",
+    ] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        expect_err(case, src, &["in-place", "shared"]);
+    }
+}
+
+#[test]
+fn ct215_retained_aliases_cannot_pay_for_in_place_updates() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    for (case, diagnostic) in [
+        ("ct215_in_place", "aliased"),
+        ("ct215_as_pattern", "aliased"),
+        ("ct215_match_credit", "reuse credit"),
+        ("ct215_cow_alias", "aliased"),
+    ] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        expect_err(case, src, &["in-place", diagnostic]);
+    }
+}
+
+#[test]
+fn ct215_consuming_and_retained_inputs_have_different_costs() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // Both programs build 257 nodes. Keeping the original list live
+    // requires an additional node per element to preserve its old values.
+    assert_eq!(header_blocks("ct215_consume"), 257);
+    assert_eq!(header_blocks("ct215_retain"), 514);
+}
+
+#[test]
+fn ct215_exclusive_uses_respect_the_declared_bound_after_specialization() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // One new list cell and the result pair. Specializing the consumer
+    // must not materialize the list cell both at entry and inside a clone.
+    let blocks = header_blocks("ct215_exclusive");
+    assert!(blocks <= 2, "bounded(2) allocated {blocks} blocks");
+}
+
+#[test]
+fn ct215_fresh_choices_respect_the_declared_bound() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // Both arms are exercised once, each with a one-block budget.
+    let blocks = header_blocks("ct215_fresh_choices");
+    assert!(blocks <= 2, "two bounded(1) calls allocated {blocks} blocks");
+}
+
+#[test]
+fn ct215_only_the_selected_list_requires_ownership() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // The Boolean controls the choice and cannot alias a list cell.
+    let case = "ct215_select_shared";
+    let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+    expect_err(case, src, &["in-place", "argument 1", "shared"]);
+
+    // A nonempty result in ordinary and unboxed sum-result contexts,
+    // with an intervening empty result that must release the unused list.
+    let blocks = header_blocks("ct215_select_owner");
+    assert!(blocks <= 3, "three bounded(1) calls allocated {blocks} blocks");
+
+    // The local handoff must preserve a caller's separate reference.
+    let blocks = header_blocks("ct215_select_retained");
+    assert!(blocks <= 4, "two inputs and their copies allocated {blocks} blocks");
+}
+
+#[test]
+fn ct215_guard_failure_keeps_fallback_inputs_live_and_spends_budget() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    for (case, diagnostic) in [
+        ("ct215_guard_alias", "shared"),
+        ("ct215_guard_on_ok", "shared"),
+        ("ct215_guard_in_place", "aliased"),
+        ("ct215_guard_cost", "above the bound of 1"),
+        ("ct215_guard_clause", "aliased"),
+        ("ct215_guard_clause_cost", "above the bound of 2"),
+    ] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        expect_err(case, src, &[diagnostic]);
+    }
+
+    // Only the guard can fall through. After it succeeds, the selected
+    // body can consume the list that the fallback would have returned.
+    let blocks = header_blocks("ct215_guard_exclusive");
+    assert!(blocks <= 2, "two bounded(1) calls allocated {blocks} blocks");
+}
+
+#[test]
+fn ct215_selection_needs_a_proven_last_use_at_the_call() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    for case in [
+        "ct215_choice_live",
+        "ct215_choice_computed",
+        "ct215_choice_multiple",
+        "ct215_choice_tuple",
+    ] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        expect_err(case, src, &["in-place", "shared"]);
+    }
+}
+
+#[test]
+fn ct215_selected_consumers_reuse_the_tail_as_well_as_the_head() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // A one-node list hides a copied tail when the sum-result worker
+    // returns the head in registers. Two nodes expose that extra copy.
+    for case in [
+        "ct215_choice_integer_case",
+        "ct215_choice_local",
+        "ct215_choice_multiarg",
+        "ct215_choice_scrutinee",
+    ] {
+        let blocks = header_blocks(case);
+        assert!(blocks <= 2, "{case}: bounded(2) allocated {blocks} blocks");
     }
 }

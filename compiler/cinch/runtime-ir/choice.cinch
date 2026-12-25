@@ -1,0 +1,115 @@
+import cinch/core/ops (CoreDefinition)
+import cinch/core/choice (choice-call, choice-value, passive)
+import cinch/core/syntax (CApply, CCase, CIf, CLet, CLocal, CUse, CoreTerm, core-type)
+import cinch/nominal (GlobalSymbol)
+import cinch/ownership (term-uses-id)
+import cinch/runtime-ir/alloc (ExprHooks)
+import cinch/runtime-ir/cache (Borrowed, Discard, EvFunction, IsaScope, KnownSelf, Local, LoopMarker)
+import cinch/runtime-ir/foreign (ev-fresh-id, move-call-inputs)
+import cinch/runtime-ir/llvm (count-op)
+import cinch/runtime-ir/plan (
+  WorkerBinding, Writer, arguments, definition-parameters, head, list-null, term-can-yield,
+  term-uses-ev, word-aliases-unused, word-class, worker-binding
+)
+import cinch/type/syntax (UType)
+import data/list as list
+
+export transfer-choice
+
+raw: Writer -> UType -> Bool
+raw w ty = case word-class (w.context) ty of Some 0 -> True; other -> False
+
+-- A case continuation may use raw locals, but a projected field can be
+-- borrowed from the owner being released even if its SSA name differs.
+raw-continuation: Writer -> list/List Local -> CoreTerm -> Bool
+raw-continuation w locals body = case locals of
+  [] -> True
+  Local id ty _ : rest | term-uses-id id body -> (case word-class (w.context) ty of
+    Some 0 -> raw-continuation w rest body
+    other -> False)
+  Borrowed id ty _ : rest | term-uses-id id body -> (case word-class (w.context) ty of
+    Some 0 -> raw-continuation w rest body
+    other -> False)
+  _ : rest -> raw-continuation w rest body
+
+-- A hidden capture, previous move, stack address or pending cleanup can
+-- use a word outside the expression tree. Keep those scopes unchanged.
+choice-scope: list/List Local -> Bool
+choice-scope locals = case locals of
+  [] -> True
+  Local _ _ _ : rest -> choice-scope rest
+  Borrowed _ _ _ : rest -> choice-scope rest
+  EvFunction _ _ : rest -> choice-scope rest
+  IsaScope _ _ : rest -> choice-scope rest
+  KnownSelf _ _ _ _ : rest -> choice-scope rest
+  LoopMarker : rest -> choice-scope rest
+  other -> False
+
+-- Only a counted root actually used in the choice can be released here.
+-- Keep unrelated roots for their ordinary cleanup, including any borrowed
+-- fields whose enclosing owner is not itself an argument of the choice.
+choice-release: list/List Local -> CoreTerm -> list/List Local -> Writer -> (Writer, list/List Local)
+choice-release locals arg roots w = case roots of
+  [] -> (w, [])
+  first : rest ->
+    let (ready, pending) = choice-release locals arg rest w in
+    case first of
+      Discard ty word | (case word-class (w.context) ty of Some 1 -> True; other -> False)
+          && not (word-aliases-unused word locals [arg]) ->
+        (count-op False ty word ready, pending)
+      other -> (ready, first : pending)
+
+-- Avoid traversing an ordinary call body for fresh ids, effects or
+-- liveness before we know it contains a potentially movable choice.
+candidate: Writer -> CoreTerm -> Bool
+candidate w term = find-choice w False term
+
+find-choice: Writer -> Bool -> CoreTerm -> Bool
+find-choice w binding term = case term of
+  CLet _ _ _ _ _ rhs body -> choice-value rhs && find-choice w True body
+  CApply _ _ f x -> case x of
+    CIf _ _ _ _ _ -> True
+    CCase _ _ _ _ -> True
+    CLocal _ _ _ _ [] -> binding || (passive (raw w) x && find-choice w binding f)
+    other -> passive (raw w) x && find-choice w binding f
+  other -> False
+
+transfer-choice: ExprHooks -> list/List CoreDefinition -> list/List Local -> list/List Local -> Writer -> CoreTerm -> Option (Writer, list/List Local, list/List Local, CoreTerm)
+transfer-choice hooks definitions locals roots w term =
+  if list-null roots then None else case term of
+    CCase sp ty value alts | candidate w value && choice-scope locals && raw-continuation w locals alts
+        && not (term-can-yield term) && not (term-uses-ev term) ->
+      case prepare-choice hooks definitions locals roots w (ev-fresh-id locals term) value of
+        Some (ready, inputs, pending, call) -> Some (ready, inputs, pending, CCase sp ty call alts)
+        None -> None
+    other | candidate w term && choice-scope locals ->
+      prepare-choice hooks definitions locals roots w (ev-fresh-id locals term) term
+    other -> None
+
+prepare-choice: ExprHooks -> list/List CoreDefinition -> list/List Local -> list/List Local -> Writer -> Nat -> CoreTerm -> Option (Writer, list/List Local, list/List Local, CoreTerm)
+prepare-choice hooks definitions locals roots w id term =
+  case choice-call (raw w) id term of
+    Some (call, arg) -> case arg of
+      CLocal _ _ _ _ _ -> None
+      CUse _ _ _ _ _ -> None
+      other | worker-binding-for-choice call w && not (term-uses-ev term) && not (term-can-yield term) ->
+        (case (word-class (w.context) (core-type arg), w.globals.source-trace) of
+          (Some 1, None) ->
+            let arg-ty = core-type arg
+                (evaluated, value) = hooks.hook-expr definitions locals w arg
+                bound = Local id arg-ty value : locals
+            in case move-call-inputs bound [Discard arg-ty value] evaluated call [] of
+              (inputs, []) ->
+                let (ready, pending) = choice-release locals arg roots evaluated in
+                Some (ready, inputs, pending, call)
+              other2 -> None
+          other2 -> None)
+      other -> None
+    None -> None
+
+worker-binding-for-choice: CoreTerm -> Writer -> Bool
+worker-binding-for-choice term w = case head term of
+  CUse _ _ (GlobalSymbol name) "value" _ -> case worker-binding name w of
+    Some (WorkerBinding d False False) -> length-nat (definition-parameters d) == length-nat (arguments term [])
+    other -> False
+  other -> False

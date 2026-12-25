@@ -1,0 +1,94 @@
+-- expect: run 0
+-- modules: fixture/provider.cinch
+import fixture/provider
+import data/machine (eq-i64, gt-i64, wrapping-add-i64)
+import data/bytes
+import data/string (to-bytes)
+
+#[noinline]
+aboveeight: I64 -> Bool
+aboveeight x = gt-i64 x 8
+
+#[noinline]
+abovesix: I64 -> Bool
+abovesix x = gt-i64 x 6
+
+#[noinline]
+abovenine: I64 -> Bool
+abovenine x = gt-i64 x 9
+
+#[noinline]
+isone: I64 -> Bool
+isone x = eq-i64 x 1
+
+choose: I64 -> (I64 -> Bool)
+choose n =
+  if eq-i64 n 1 then aboveeight else
+  if eq-i64 n 2 then abovesix else
+  if eq-i64 n 3 then abovenine else isone
+
+-- Only the second target returns True.
+#[noinline]
+positive: (I64 -> Bool) -> I64 -> I64
+positive f n = if f 7 then wrapping-add-i64 n 10 else n
+
+-- Only the fourth target returns False.
+#[noinline]
+negative: (I64 -> Bool) -> I64 -> I64
+negative f n = if f 10 then wrapping-add-i64 n 10 else n
+
+-- A tie cannot be implemented by a single equality against one target.
+#[noinline]
+balanced: (I64 -> Bool) -> I64 -> I64
+balanced f n = if f 9 then wrapping-add-i64 n 10 else n
+
+#[noinline]
+single: I64 -> I64
+single n = positive (choose n) n
+
+#[noinline]
+inverse: I64 -> I64
+inverse n = negative (choose n) n
+
+#[noinline]
+pair: I64 -> I64
+pair n = balanced (choose n) n
+
+check: (I64 -> I64) -> I64 -> I64 -> I64 -> I64 -> Bool
+check f a b c d =
+  eq-i64 (drive f 1) a && eq-i64 (drive f 2) b &&
+  eq-i64 (drive f 3) c && eq-i64 (drive f 4) d
+
+-- An independently supplied target defeats an exhaustive local test.
+#[noinline]
+probe: (I64 -> Bool) -> I64 -> Bool
+probe other n =
+  let f = if eq-i64 n 0 then other else choose n in
+  f 17
+
+#[noinline]
+leftmark: I64 -> [IO] Bool
+leftmark x = do
+  _ <- ioWrite (to-bytes "L")
+  eq-i64 x 7
+
+#[noinline]
+rightmark: I64 -> [IO] Bool
+rightmark x = do
+  _ <- ioWrite (to-bytes "R")
+  eq-i64 x 9
+
+#[noinline]
+observe: (I64 -> [IO] Bool) -> [IO] Bool
+observe f = f 7
+
+main: [IO] Int
+main = do
+  one <- supply 1
+  two <- supply 2
+  a <- observe (if eq-i64 one 1 then leftmark else rightmark)
+  b <- observe (if eq-i64 two 1 then leftmark else rightmark)
+  _ <- ioWrite (to-bytes (if through probe 0 then "T" else "F"))
+  if a && not b && through probe 1 && not (through probe 4) &&
+     check single 1 12 3 4 && check inverse 11 12 13 4 && check pair 11 12 3 4
+     then 0 else 1

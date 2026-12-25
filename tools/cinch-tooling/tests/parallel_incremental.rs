@@ -578,3 +578,192 @@ fn ownership_analyses_single_threaded_and_rc_debug() {
 fn ownership_analyses_concurrent_par_both() {
     ownership(true);
 }
+
+fn check_projection_chain(ir: &str, projection: Option<(usize, i64)>) {
+    let worker = |name: &str| {
+        let prefix = format!("@\"cinch.typed.m.Main.{name}");
+        ir.split("\ndefine ").skip(1)
+            .find(|unit| unit.lines().next().unwrap().contains(&prefix))
+            .and_then(|body| body.split_once("\n}"))
+            .unwrap_or_else(|| panic!("missing {prefix}")).0
+    };
+    let outer = worker("outer");
+    let barrier = worker("barrier");
+    let (entry, arms) = barrier.split_once("br i1").expect(barrier);
+    assert!(!entry.contains("load i64"), "premature projection in {barrier}");
+    let Some((slot, value)) = projection else {
+        for name in ["score", "bridge", "lifted", "barrier"] {
+            assert!(!ir.contains(&format!(".Main.{name}#ww")), "stale {name} worker");
+        }
+        assert!(outer.contains(".Main.lifted") && arms.contains(".Main.lifted"), "{outer}\n{barrier}");
+        assert!(worker("lifted").contains(".Main.bridge"));
+        assert!(worker("bridge").contains(".Main.score"));
+        return;
+    };
+
+    // The projected wrapper must forward the same two scalars, without
+    // unpacking a box or allocating a replacement at either call site.
+    let lifted = worker("lifted#ww");
+    assert!(lifted.contains(".Main.bridge#ww\"(i64 %arg0, i64 %arg1)"), "{lifted}");
+    let bridge = worker("bridge#ww");
+    assert!(bridge.contains(".Main.score#ww\"(i64 %arg0, i64 %arg1)"), "{bridge}");
+    for unit in [bridge, lifted, outer] {
+        assert!(!unit.contains("load i64") && !unit.contains("@cinch.typed.alloc"), "{unit}");
+    }
+    assert!(outer.contains(&format!(".Main.lifted#ww\"(i64 %arg0, i64 {value})")), "{outer}");
+
+    // The other caller receives a live box. Project its current slots only
+    // in the true arm, even if the cached worker signature hasn't changed.
+    let (loads, _) = arms.split_once(".Main.lifted#ww\"(").expect(barrier);
+    assert_eq!(loads.matches("load i64").count(), 2, "{barrier}");
+    assert!(loads.lines().any(|line| {
+        line.contains("getelementptr") && line.ends_with(&format!(", i64 {slot}"))
+    }), "wrong slot in {barrier}");
+}
+
+/// CT-206: the selected fields are part of the caller's code, even when the
+/// promoted callee keeps the same name, scalar arity and operation.
+#[test]
+fn resident_projection_tracks_changed_slots_and_worker_removal() {
+    let stage = Stage::admitted();
+    let temp = sys::TempDir::new("cinch-incremental-projection-").unwrap();
+    let root = temp.path();
+    let source = root.join("Main.cinch");
+    let ir = root.join("stream.ll");
+    let cold = root.join("cold.ll");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../seed/tests/cinch/parallel_incremental");
+    let initial = fs::read_to_string(fixtures.join("projection.cinch")).unwrap();
+    let original = initial.lines().find(|line| line.starts_with("score ")).unwrap();
+    let edits = fs::read_to_string(fixtures.join("edits.cinch")).unwrap();
+    let mut edits = edits.lines();
+    let changed = edits.next().unwrap();
+    let all_fields = edits.next().unwrap();
+    fs::write(&source, &initial).unwrap();
+
+    // The latency profile uses local lowering, where caller and callee
+    // must keep the original ABI. Throughput enables module-wide lowering.
+    stage.emit("--latency", &source, &cold, root);
+    check_projection_chain(&fs::read_to_string(&cold).unwrap(), None);
+    let mut arguments = vec!["--throughput".into(), "--serve-stream".into(), "-j".into(), "2".into()];
+    arguments.extend(stage.provider());
+    arguments.extend([display(&source), display(&ir)]);
+    let mut stream = Process::spawn(stage.command(&arguments, root));
+    let ready = stream.event();
+    string(&ready, "event", "ready");
+    string(&ready, "lowering_scope", "module");
+
+    let config = cinch_tooling::read(&stage.objects).unwrap();
+    let base = config.get_str("object").unwrap();
+    let exe = root.join("program");
+    let mut first = String::new();
+    for (revision, replacement, projection, exit) in [
+        (1, original, Some((3, 31)), 0),
+        (2, changed, Some((2, 19)), 1),
+        (3, all_fields, None, 2),
+        (4, original, Some((3, 31)), 0),
+    ] {
+        fs::write(&source, initial.replacen(original, replacement, 1)).unwrap();
+        let (plan, done) = stream.rebuild();
+        string(&plan, "kind", if revision == 1 { "full" } else { "body-only" });
+        integer(&done, "status", 0);
+        if revision == 2 {
+            // Moving one slot keeps the ownership plan stable. Removing
+            // the worker later may legitimately invalidate the whole plan.
+            at_least(&done, "reused_units", 1);
+            at_least(&done, "emitted_units", 1);
+        }
+        let emitted = fs::read_to_string(&ir).unwrap();
+        check_projection_chain(&emitted, projection);
+        if revision == 4 {
+            assert!(emitted == first, "restoring the body changed the IR");
+            continue;
+        }
+        stage.emit("--throughput", &source, &cold, root);
+        assert!(emitted == fs::read_to_string(&cold).unwrap(), "stale IR at revision {revision}");
+        if revision == 1 {
+            first = emitted;
+        }
+        let mut link = Command::new(clang());
+        link.current_dir(root).arg("-O0").arg(&ir).arg(base).arg(&stage.runtime).arg("-o").arg(&exe);
+        if sys::host_system() == "Linux" { link.args(["-ldl", "-lpthread", "-lm"]); }
+        Process::spawn(link).wait(COMPILE_TIMEOUT).expect_code(0, "link resident IR");
+        let mut run = Command::new(&exe);
+        run.current_dir(root).env("CINCH_LEAK_CHECK", "1").env("CINCH_RC_DEBUG", "1");
+        let result = Process::spawn(run).wait(RUN_TIMEOUT);
+        result.expect_code(exit, "run resident IR");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("leaked=0"));
+    }
+    stream.wait(RUN_TIMEOUT).expect_code(0, "serve-stream shutdown");
+    stage.unchanged();
+}
+
+fn check_shared_family_worker(ir: &str) {
+    let definitions = || ir.split("\ndefine ").skip(1).map(|unit| unit.split_once("\n}").unwrap().0);
+    let prefix = "@\"cinch.typed.m.Main.pass";
+    let mut workers = definitions().filter_map(|unit| {
+        let header = unit.lines().next().unwrap();
+        let (_, suffix) = header.split_once(prefix)?;
+        Some(format!("{prefix}{}\"(", suffix.split_once('"').unwrap().0))
+    });
+    let target = workers.next().expect("missing family worker");
+    assert!(workers.next().is_none(), "multiple workers for the same family layout");
+    for name in ["first", "second"] {
+        let caller = format!("@\"cinch.typed.m.Main.{name}\"(");
+        let body = definitions().find(|unit| unit.lines().next().unwrap().contains(&caller)).expect(&caller);
+        assert!(body.contains(&format!("call i64 {target}")), "expected call to {target} in {body}");
+    }
+}
+
+/// CT-207/208: removing the first use of one family tag can change the
+/// shared symbol referenced from a caller whose own source never changed.
+#[test]
+fn resident_family_sharing_retargets_unchanged_caller() {
+    let stage = Stage::admitted();
+    let temp = sys::TempDir::new("cinch-incremental-family-").unwrap();
+    let root = temp.path();
+    let source = root.join("Main.cinch");
+    let ir = root.join("stream.ll");
+    let cold = root.join("cold.ll");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../seed/tests/cinch/parallel_incremental/family.cinch");
+    let initial = fs::read_to_string(fixture).unwrap();
+    let edited = initial.replacen("@Amber", "@Blue", 1);
+    assert_ne!(initial, edited);
+    fs::write(&source, &initial).unwrap();
+
+    let mut arguments = vec!["--throughput".into(), "--serve-stream".into(), "-j".into(), "2".into()];
+    arguments.extend(stage.provider());
+    arguments.extend([display(&source), display(&ir)]);
+    let mut stream = Process::spawn(stage.command(&arguments, root));
+    let ready = stream.event();
+    string(&ready, "event", "ready");
+    string(&ready, "lowering_scope", "module");
+
+    let mut original_ir = String::new();
+    for (revision, text) in [(1, &initial), (2, &edited), (3, &initial)] {
+        fs::write(&source, text).unwrap();
+        let (plan, done) = stream.rebuild();
+        string(&plan, "kind", if revision == 1 { "full" } else { "body-only" });
+        integer(&done, "status", 0);
+        if revision != 1 {
+            // The two callers, their shared worker and main must be
+            // reconsidered. The independent worker must stay reusable.
+            at_least(&done, "reused_units", 1);
+            at_least(&done, "emitted_units", 1);
+        }
+        let emitted = fs::read_to_string(&ir).unwrap();
+        check_shared_family_worker(&emitted);
+        if revision == 3 {
+            assert!(emitted == original_ir, "restoring the first tag changed the IR");
+        } else {
+            stage.emit("--throughput", &source, &cold, root);
+            assert!(emitted == fs::read_to_string(&cold).unwrap(), "stale IR at revision {revision}");
+            if revision == 1 {
+                original_ir = emitted;
+            }
+        }
+    }
+    stream.wait(RUN_TIMEOUT).expect_code(0, "serve-stream shutdown");
+    stage.unchanged();
+}

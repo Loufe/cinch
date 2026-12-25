@@ -174,6 +174,22 @@ fn host_module(directory: &Path) -> String {
     source
 }
 
+/// Supply optional standard library sources only when the selected library
+/// lacks them. Explicit fixture files (including overrides) stay unchanged.
+pub fn project_with_stdlib(tag: &str, files: &[(&str, &str)], deps: &[(&str, &str)]) -> PathBuf {
+    let supplied = match std::env::var_os("CINCH_TEST_INTERFACES") {
+        Some(path) => external_frontend::validate_interfaces(Path::new(&path))
+            .expect("selected fixture interfaces"),
+        None => cinch::driver::base_package().modules.iter().map(|m| m.name.clone()).collect(),
+    };
+    let mut sources = files.to_vec();
+    sources.extend(deps.iter().copied().filter(|(path, _)| {
+        let module = path.strip_suffix(".cinch").expect("standard library module path");
+        !supplied.contains(module) && !files.iter().any(|(name, _)| name == path)
+    }));
+    project(tag, &sources)
+}
+
 pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     use std::collections::HashSet;
     let dir = project_directory(tag);

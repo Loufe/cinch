@@ -28,7 +28,8 @@ import cinch/type/syntax (
   UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero,
   UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive,
   UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma,
-  UTuple, UType, UUsageArrow, UVia, promoted-ctor-name, promoted-str-name, quants-list
+  UTuple, UType, UUsageArrow, UVia, promoted-cons-name, promoted-ctor-name, promoted-nil-name,
+  promoted-str-name, quants-list, strip-ctor-prefix
 )
 import cinch/usage (usage-fields-json, usage-fields-json-with-nominals, usage-json-references)
 import data/bool as bool
@@ -166,7 +167,10 @@ effect-nominal identity eff = case export-parameters (eff.effect-params) of
 type-references: UType -> Result String (list/List String)
 type-references ty = case ty of
   UCon raw kind ->
-    if promoted-str-name raw || promoted-ctor-name raw || kind-equal kind KRegion then Ok []
+    if promoted-str-name raw || kind-equal kind KRegion then Ok []
+    else if promoted-ctor-name raw then
+      if raw == promoted-nil-name || raw == promoted-cons-name || raw == "ctor:True" || raw == "ctor:False"
+      then Ok [] else Ok [raw]
     else case export-global raw of
     Err error -> Err error
     Ok name -> if kernel-type-name name || name == "Io" || name == "Dec" || name == "Scope" || name == "Task" || name == "Represent" || ((raw == "#kernel.MVar" || raw == "#kernel.Channel" || raw == "#kernel.STM" || raw == "#kernel.ForeignIO") && kind-equal kind KEffect) || kernel-effect name kind then kind-references kind
@@ -241,12 +245,20 @@ sorted names result = case names of [] -> result; name : rest -> sorted rest (in
 -- Build the closure once per export pass. Keep the first contract for
 -- each qualified identity, in admission order. In each interface its
 -- resolved rows precede the defining header for a transparent refinement.
+-- Keep promoted constructor references separate from type names, including
+-- when the constructor and its parent share a spelling. A constructor
+-- occurrence requires the defining carrier's nominal contract.
+index-constructors: Json -> Json -> HashMap String Json -> HashMap String Json
+index-constructors row constructors index = case constructors of
+  JArr (JStr symbol) more -> index-constructors row more (hash-map/insert ("ctor:" <> symbol) row index)
+  other -> index
+
 index-nominal: HashMap String Json -> Json -> HashMap String Json
 index-nominal index row =
   let identity = text (field "identity" row) in
   case hash-map/lookup identity index of
     Some _ -> index
-    None -> hash-map/insert identity row index
+    None -> index-constructors row (field "constructors" row) (hash-map/insert identity row index)
 
 index-refinement-headers: String -> Json -> HashMap String Json -> HashMap String Json
 index-refinement-headers home rows index = case rows of
@@ -300,6 +312,14 @@ source-nominal allow-nominals name declarations datas classes effects = case dat
   declaration : rest -> case export-global (core-data-name declaration) of
     Ok identity -> if identity == name then data-nominal-with allow-nominals declarations declaration else source-nominal allow-nominals name declarations rest classes effects
     Err error -> Err error
+constructor-parent: String -> list/List CoreData -> Result String String
+constructor-parent symbol datas = case datas of
+  [] -> Err ("missing defining constructor contract: " <> symbol)
+  d : rest ->
+    if any (\c -> case export-global (c.constructor-name) of Ok name -> name == symbol; Err _ -> False) (core-data-constructors d)
+    then export-global (core-data-name d)
+    else constructor-parent symbol rest
+
 #[diverges]
 nominal-rows-closed: list/List String -> list/List String -> list/List Decl -> list/List CoreData -> list/List CoreClass -> list/List CoreEffect -> HashMap String Json -> Json -> Result String Json
 nominal-rows-closed queue seen declarations datas classes effects imported acc = case queue of
@@ -309,6 +329,10 @@ nominal-rows-closed queue seen declarations datas classes effects imported acc =
       Some row -> case insert-nominal row acc of
         Err error -> Err error
         Ok next -> nominal-rows-closed rest (name : seen) declarations datas classes effects imported next
+      None | promoted-ctor-name name ->
+        case constructor-parent (strip-ctor-prefix name) datas of
+          Err error -> Err error
+          Ok parent -> nominal-rows-closed (parent : rest) (name : seen) declarations datas classes effects imported acc
       None ->
         let is-helper = is-unexported-local-type name declarations in
         case source-nominal is-helper name declarations datas classes effects of

@@ -23,6 +23,7 @@ import cinch/source-emission (SourceEmissionRequest, source-emission-transform)
 import cinch/partial-eval/domain (pe-method-op, pe-spine)
 import cinch/partial-eval/env (PeTables, pe-build-tables, pe-build-tables-with-hints, pe-index-ctors)
 import cinch/partial-eval/dict-spec (pe-specialize-dicts)
+import cinch/partial-eval/worker-check (WorkerReplay)
 import cinch/partial-eval/spec (PeSpecState, pe-defs-max-id, pe-empty-spec-state, pe-index-non-word-datas, pe-index-string-set, pe-online-def, pe-online-defs, pe-specialize-round, pe-specialize-round-with-hints)
 import cinch/lambda-set/summary (lss-compute-export-summaries)
 import cinch/lowering-scope (LoweringScope, lowering-scope-allows-cross-def, lowering-scope-allows-cross-module)
@@ -31,7 +32,7 @@ import data/list (length-nat, foldr, foldl)
 import text/scan (string-starts-with)
 import algebra/semigroup
 
-export LssStats, lss-compute-export-summaries, lss-empty-stats, lss-stats-add, lss-stats-summary, partial-eval-program, partial-eval-program-with-instances, partial-eval-program-with-instances-and-datas
+export worker-journal, LssStats, lss-compute-export-summaries, lss-empty-stats, lss-stats-add, lss-stats-summary, partial-eval-program, partial-eval-program-with-instances, partial-eval-program-with-instances-and-datas
 export partial-eval-program-with-instances-and-source, partial-eval-program-with-instances-datas-and-source, partial-eval-program-with-instances-datas-stats-and-source, partial-eval-program-with-object-hints-stats-and-source, partial-eval-program-with-object-stats-and-source, partial-eval-program-with-roots, partial-eval-program-with-roots-and-source, partial-eval-program-with-scope
 export partial-eval-program-with-scope-object-hints-stats-and-source, partial-eval-program-with-scope-object-inline-hints-stats-and-source, partial-eval-program-with-source
 
@@ -310,7 +311,7 @@ partial-eval-program-with-instances-and-datas datas instances opaque-roots defin
     (extra-datas, out-defs, _, _) -> (extra-datas, out-defs)
 
 pe-with-source: Option SourceEmissionRequest -> PeSpecState -> PeSpecState
-pe-with-source source (PeSpecState deferred memo per-callee made clones next-id previous shapes) = PeSpecState deferred memo per-callee made clones next-id source shapes
+pe-with-source source state = PeSpecState { ..state, source-request = source }
 pe-note-rewrite: String -> CoreDefinition -> CoreDefinition -> PeSpecState -> PeSpecState
 pe-note-rewrite kind before after state = case state.source-request of
   None -> state
@@ -352,16 +353,29 @@ partial-eval-program-with-object-hints-stats-and-source: HashMap String Nat -> O
 partial-eval-program-with-object-hints-stats-and-source spec-depths provider source datas instances opaque-roots definitions =
   partial-eval-program-with-object-inline-hints-stats-and-source empty spec-depths provider source datas instances opaque-roots definitions
 
+-- Only explicit proof requests retain Core terms across rounds.
+specialization-rounds: Option (list/List WorkerReplay) -> HashMap String String -> list/List CoreData -> list/List CoreInstance -> HashMap String Bool -> list/List CoreDefinition -> (PeSpecState, list/List CoreDefinition)
+specialization-rounds journal inline-hints datas instances opaque-set definitions =
+  let dict-specd = pe-specialize-dicts definitions
+      lifted = pe-lift-lambdas-program datas opaque-set dict-specd
+      initial = pe-empty-spec-state (pe-defs-max-id lifted + 1)
+      start = PeSpecState { ..initial, journal = journal }
+  in case pe-specialize-round-with-hints inline-hints instances datas start lifted of
+    (st1, after1) -> pe-specialize-round-with-hints inline-hints instances datas st1 after1
+
+worker-journal: HashMap String String -> list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> list/List WorkerReplay
+worker-journal hints datas instances roots definitions =
+  case specialization-rounds (Some []) hints datas instances (pe-index-string-set roots empty) definitions of
+    (st, _) -> case st.journal of
+      Some entries -> list/reverse entries
+      None -> []
+
 partial-eval-program-with-object-inline-hints-stats-and-source: HashMap String String -> HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, LssStats, Option SourceEmissionRequest)
 partial-eval-program-with-object-inline-hints-stats-and-source inline-hints spec-depths provider source datas instances opaque-roots definitions = case source of
   None ->
-    let opaque-set = pe-index-string-set opaque-roots empty
-        dict-specd = pe-specialize-dicts definitions
-        lifted = pe-lift-lambdas-program datas opaque-set dict-specd
-        init-st = pe-empty-spec-state (pe-defs-max-id lifted + 1)
-    in case pe-specialize-round-with-hints inline-hints instances datas init-st lifted of
-      (st1, after1) -> case pe-specialize-round-with-hints inline-hints instances datas st1 after1 of
-        (st2, after2) ->
+    let opaque-set = pe-index-string-set opaque-roots empty in
+    case specialization-rounds None inline-hints datas instances opaque-set definitions of
+      (_, after2) ->
           case pe-devirt-closures-with-object-hints-datas-and-stats spec-depths provider datas opaque-set instances after2 of
             (extra-datas, after3, did-devirt, stats) ->
               let all-datas = datas <> extra-datas in
@@ -371,7 +385,7 @@ partial-eval-program-with-object-inline-hints-stats-and-source inline-hints spec
               ) else (extra-datas, after3, stats, None)
   Some request ->
     let start-id = pe-defs-max-id definitions + 1 in
-    case pe-specialize-round-with-hints inline-hints instances datas (PeSpecState empty empty empty 0 [] start-id source empty) definitions of
+    case pe-specialize-round-with-hints inline-hints instances datas (pe-with-source source (pe-empty-spec-state start-id)) definitions of
       (first, after-first) -> case pe-specialize-round-with-hints inline-hints instances datas first after-first of
         (second, after-second) -> ([], after-second, lss-empty-stats, second.source-request)
 

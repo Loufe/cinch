@@ -224,3 +224,65 @@ fn known_imm_arith_elides_boxed_add_and_mul_slow_paths() {
         }
     }
 }
+
+/// Inspect the first decision, not a nested switch after a tag load.
+/// Match both owned and borrowed workers, ignoring the order of the arms.
+fn root_keys(ir: &str, name: &str) -> Vec<i64> {
+    let owned = format!("@\"cinch.typed.m.Main.{name}\"(");
+    let borrowed = format!("@\"cinch.typed.m.Main.{name}#b\"(");
+    let body = ir
+        .split("\ndefine ")
+        .skip(1)
+        .find(|def| {
+            let header = def.lines().next().unwrap();
+            header.contains(&owned) || header.contains(&borrowed)
+        })
+        .unwrap_or_else(|| panic!("missing worker {name}"))
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    let (entry, switch) = body.split_once("switch i64 ").unwrap_or_else(|| {
+        panic!("missing word switch in {name}:\n{body}")
+    });
+    assert!(
+        !entry.contains("br i1 ") && !entry.contains("lshr i64 "),
+        "{name} inspected another column before the word switch:\n{entry}"
+    );
+    let (_, cases) = switch.split_once('[').unwrap();
+    let mut keys: Vec<i64> = cases
+        .split_once(']')
+        .unwrap()
+        .0
+        .split("i64 ")
+        .skip(1)
+        .map(|case| case.split_once(',').unwrap().0.trim().parse().unwrap())
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn selective_word_columns_preserve_guard_priority_and_alias_lifetimes() {
+    let src = common::cinch_corpus::source("decision_tree_patterns", "selective_matrix");
+    let dir = common::project("dtree_selective", &[("Main.cinch", src)]);
+    let exe = common::build_executable(&dir, "Main.cinch", "program").unwrap();
+    let output = std::process::Command::new(&exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && log.contains("leaked=0"), "{log}");
+    if common::external_frontend::configured().unwrap().is_some() {
+        let ir = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+        assert_eq!(
+            root_keys(&ir, "route"),
+            [3, 67, 65_539, 16_777_219, 2_147_483_651, 4_294_967_299]
+        );
+        assert_eq!(root_keys(&ir, "fanout"), [1, 2, 3]);
+        for name in ["priority", "mirrored"] {
+            assert_eq!(root_keys(&ir, name), [11, 12, 13, 14, 15, 16, 17], "{name}");
+        }
+    }
+    common::cleanup(&dir);
+}

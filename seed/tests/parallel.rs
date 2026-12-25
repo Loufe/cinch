@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const ARRAY_SOURCE: &str = include_str!("../../packages/stdlib/data/array.cinch");
+const ARRAY: &[(&str, &str)] = &[("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch"))];
 
 /// Participant configuration is a pure source hint with the ordinary Unit result.
 fn workers_program_src() -> &'static str {
@@ -98,19 +98,15 @@ fn par_workers_runs_with_checked_count_ownership() {
             .env("CINCH_RC_DEBUG", if poison { "1" } else { "0" }).output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "{error}");
-        assert!(error.contains("cinch-leak: live=0 immortal=0 leaked=0"), "{error}");
+        assert_no_leaks(&error, None);
     }
     common::cleanup(&directory);
 }
 
-/// `Data.Array` is a source module a program ships beside its entry (it is
-/// not in the embedded base package), and `parMap` lowers through its two
-/// conversions, so every program here carries it.
+/// parMap needs data/array conversions. Only supply a local copy for
+/// library profiles which omit that module.
 fn project(tag: &str, source: &str) -> PathBuf {
-    common::project(
-        tag,
-        &[("data/array.cinch", ARRAY_SOURCE), ("Main.cinch", source)],
-    )
+    common::project_with_stdlib(tag, &[("Main.cinch", source)], ARRAY)
 }
 
 fn build(tag: &str, source: &str) -> (PathBuf, PathBuf) {
@@ -124,6 +120,20 @@ struct Run {
     stdout: String,
     stderr: String,
     wall: Duration,
+}
+
+// A linked library may own immortal constants. The runtime excludes
+// them from leaked blocks while still reporting them as live.
+fn assert_no_leaks(stderr: &str, threads: Option<u32>) {
+    assert_eq!(
+        stderr.matches("cinch-leak:").count(),
+        1,
+        "expected exactly one leak report at {threads:?} participants, got: {stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line.starts_with("cinch-leak:") && line.ends_with(" leaked=0")),
+        "expected zero leaked blocks at {threads:?} participants, got: {stderr}"
+    );
 }
 
 /// Run the artifact with `threads` participants (unset: the runtime's
@@ -149,15 +159,7 @@ fn run(exe: &Path, threads: Option<u32>) -> Run {
         .expect("run the parallel program");
     let wall = started.elapsed();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert_eq!(
-        stderr.matches("cinch-leak:").count(),
-        1,
-        "expected exactly one leak report at {threads:?} participants, got: {stderr}"
-    );
-    assert!(
-        stderr.contains(" leaked=0"),
-        "expected zero leaked blocks at {threads:?} participants, got: {stderr}"
-    );
+    assert_no_leaks(&stderr, threads);
     Run {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -184,6 +186,40 @@ fn expect_err(name: &str, source: &str, needle: &str) {
         message.contains(needle),
         "{name}: refusal {message:?} does not contain {needle:?}"
     );
+    common::cleanup(&dir);
+}
+
+fn rounds_project(case: &str) -> PathBuf {
+    let source = common::cinch_corpus::source("parallel", case);
+    let scheduler = include_str!("../../packages/stdlib/effect/parallel.cinch");
+    common::project_with_stdlib(case, &[("Main.cinch", source)], &[("effect/parallel.cinch", scheduler)])
+}
+
+#[test]
+fn pure_rounds_commit_ordered_pairs_and_stop_at_the_last_checkpoint() {
+    let dir = rounds_project("pure_rounds");
+    let exe = common::build_executable(&dir, "Main.cinch", "rounds").unwrap();
+    // Launching a round past the terminal decision deliberately diverges.
+    // Bound each run so this failure cannot hang the whole suite.
+    for threads in ["1", "2", "4"] {
+        let mut command = Command::new(&exe);
+        command.env("CINCH_THREADS", threads)
+            .env("CINCH_RC_DEBUG", "1")
+            .env("CINCH_LEAK_CHECK", "1");
+        let mut child = common::kafka_broker::BoundedClient::spawn(command).unwrap();
+        child.close_input();
+        let out = child.wait(Duration::from_secs(10)).unwrap();
+        assert_eq!(out.status.code(), Some(0), "rounds with {threads} participants");
+    }
+    common::cleanup(&dir);
+}
+
+#[test]
+fn pure_rounds_reject_an_effectful_callback() {
+    let dir = rounds_project("effectful_rounds");
+    let error = common::check_diagnostics(&dir, "Main.cinch")
+        .expect_err("the paired callback must be pure");
+    assert!(error.contains("effect row") || error.contains("IO"), "{error}");
     common::cleanup(&dir);
 }
 
@@ -563,10 +599,9 @@ fn par_tabulate_over_sixty_four_expensive_items_scales() {
 /// lands.
 #[test]
 fn an_imported_adt_field_is_a_shareable_capture() {
-    let dir = common::project(
+    let dir = common::project_with_stdlib(
         "parallel-imported-adt-field",
         &[
-            ("data/array.cinch", ARRAY_SOURCE),
             (
                 "Lib.cinch",
                 common::cinch_corpus::source("parallel", "an_imported_adt_field_is_a_shareable_capture"),
@@ -576,6 +611,7 @@ fn an_imported_adt_field_is_a_shareable_capture() {
                 common::cinch_corpus::source("parallel", "an_imported_adt_field_is_a_shareable_capture_2"),
             ),
         ],
+        ARRAY,
     );
     let built = common::build(&dir, "Main.cinch", "program");
     assert!(
@@ -608,10 +644,9 @@ fn the_bootstrap_refusal_names_the_unreadable_type() {
         eprintln!("skipping: set CINCH_TEST_COMPILER to a bootstrap frontend to assert this");
         return;
     }
-    let dir = common::project(
+    let dir = common::project_with_stdlib(
         "parallel-capture-names-type",
         &[
-            ("data/array.cinch", ARRAY_SOURCE),
             (
                 "Lib.cinch",
                 common::cinch_corpus::source("parallel", "the_bootstrap_refusal_names_the_unreadable_type"),
@@ -621,6 +656,7 @@ fn the_bootstrap_refusal_names_the_unreadable_type() {
                 common::cinch_corpus::source("parallel", "the_bootstrap_refusal_names_the_unreadable_type_2"),
             ),
         ],
+        ARRAY,
     );
     let message = match common::build(&dir, "Main.cinch", "program") {
         Ok(_) => panic!("a Sealed capture built, but its Bytes field is not Share"),

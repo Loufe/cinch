@@ -102,6 +102,14 @@ fn vector_root_is_leaf_rrb_cow_and_persistence() {
 }
 
 #[test]
+fn vector_folds_preserve_order_across_branches() {
+    run_leak_checked(
+        "vector-fold-order",
+        common::cinch_corpus::source("cow_sequences", "vector_folds_preserve_order_across_branches"),
+    );
+}
+
+#[test]
 fn alloc_in_place_accepts_consuming_and_rejects_aliased_cow() {
     // Positive: consuming COW update inside #[alloc("in-place")] compiles and runs cleanly.
     run_leak_checked(

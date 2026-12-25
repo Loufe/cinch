@@ -1,0 +1,39 @@
+import data/bool
+import data/bytes (new, len-i64, bytes-data, load-le32-at, store-le32-at, load-u128-at, store-u128-at)
+import data/machine
+import data/nat
+{{imports}}
+import fixture/provider (extent)
+
+{{primitives}}foreign import ccall "lane_alias" alias-mode: [IO] I64
+foreign import ccall "lane_offset" offset: [IO] I64
+foreign import ccall "lane_init" initialize: I64 -> I64 -> I64 -> [IO] I64
+foreign import ccall "lane_start" start: [IO] I64
+foreign import ccall "lane_end" finish: I64 -> I64 -> I64 -> [IO] I64
+
+{{worker}}
+
+-- Keep all buffer handles live until the checker has inspected the data.
+#[noinline]
+after: Bytes -> Bytes -> Bytes -> I64 -> Int
+after x y out status =
+  if eq-i64 status 0 && ge-i64 (len-i64 x) 0 && ge-i64 (len-i64 y) 0 && ge-i64 (len-i64 out) 0
+  then 0 else 1
+
+main: [IO] Int
+main = do
+  n <- extent{{full_count}}
+  mode <- alias-mode
+  off <- offset
+  let end = wrapping-add-i64 off (wrapping-mul-i64 n 4)
+  let delta = if eq-i64 mode 3 then 4 else 0
+  let cap = wrapping-add-i64 end delta
+  if not (0 <= off && 0 <= end && 0 <= cap) then 1 else do
+    let x = new (from-i64 cap)
+    let y = if eq-i64 mode 1 then x else new (from-i64 end)
+    let out = if ge-i64 mode 2 then x else new (from-i64 end)
+    _init <- initialize (bytes-data x) (bytes-data y) (bytes-data out)
+    _start <- start
+    {{execute}}
+    status <- finish (bytes-data x) (bytes-data y) (bytes-data out)
+    after x y out (if eq-i64 pos end then status else 1)

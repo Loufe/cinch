@@ -1,0 +1,85 @@
+-- expect: run 0
+-- modules: fixture/provider.cinch
+import fixture/provider
+import data/machine (eq-i64, wrapping-add-i64)
+
+data Amber | Amber: I64 -> Amber
+data Blue | Blue: I64 -> Blue
+-- Its only field has a fixed layout even as the tag changes ownership class.
+data Gauge a | Gauge: I64 -> Gauge a
+
+make: forall a. I64 -> Gauge a
+make n = Gauge n
+
+-- The tag is phantom, but the payload controls field ownership.
+data Bundle tag a | Bundle: a -> a -> Bundle tag a
+
+bundle: forall tag a. a -> a -> Bundle tag a
+bundle x y = Bundle x y
+
+#[noinline]
+extract: forall tag a. Bundle tag a -> a
+extract (Bundle x _) = x
+
+-- Both closed inputs normalize to precisely the same type.
+type family F (tag: Type): Type {
+  F Amber = Int;
+  F Blue = Int;
+  F I64 = I64;
+  F String = String
+}
+
+#[noinline]
+pass: forall tag. F tag -> F tag
+pass x = x
+
+signature Scale a
+  weigh: a -> I64
+
+instance ScaleAmber: Scale Amber
+  weigh (Amber n) = wrapping-add-i64 n 10
+
+instance ScaleBlue: Scale Blue
+  weigh (Blue n) = wrapping-add-i64 n 20
+
+#[noinline]
+pick: forall a. Bool -> a -> a -> a
+pick flag x y = if flag then x else y
+
+#[noinline]
+measure: (s: Scale a) => a -> I64
+measure x = weigh x
+
+#[noinline]
+gauge: Gauge a -> I64
+gauge (Gauge n) = wrapping-add-i64 n 3
+
+#[noinline]
+unknown: (I64 -> I64) -> I64 -> I64
+unknown f n = (pick (eq-i64 n 7) f (\x -> x)) n
+
+main: [IO r] Int
+main = do
+  n <- supply 7
+  let flag = eq-i64 n 7
+  let a = pick flag (Amber n) (Amber 90)
+  let b = pick (not flag) (Blue 80) (Blue n)
+  let ga = make @Amber n
+  let gb = make @Blue 41
+  let gc = make @I64 50
+  let gd = make @Int 60
+  let x = extract (bundle @Amber @I64 n 70)
+  let y = extract (bundle @I64 @I64 11 n)
+  let z = extract (bundle @Amber @Blue b (Blue 50))
+  let w = extract (bundle @I64 @Amber a (Amber 60))
+  let word = pick flag n 70
+  let integer = pick @Int flag 123 567
+  let label = pick (not flag) "bad" (int-to-string 123)
+  _ <- observe (via unknown n)
+  pure (if eq-i64 (measure a) 17 && eq-i64 (measure b) 27 &&
+           eq-i64 (gauge ga) 10 && eq-i64 (gauge gb) 44 &&
+           eq-i64 (gauge gc) 53 && eq-i64 (gauge gd) 63 &&
+           eq-i64 x 7 && eq-i64 y 11 && eq-i64 (measure z) 27 && eq-i64 (measure w) 17 &&
+           pass @Amber 15 == 15 && pass @Blue 21 == 21 &&
+           eq-i64 (pass @I64 n) 7 && pass @String label == "123" &&
+           integer == 123 && eq-i64 word 7 && label == "123" then 0 else 1)

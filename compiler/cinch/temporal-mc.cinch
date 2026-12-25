@@ -677,14 +677,25 @@ check-machine-contract ctx explored-machine mc-contract = case (explored-machine
               Ok pmap -> case find-first-false-in 0 nstates env-reach pmap of
                 None -> Ok ok-row
                 Some bad-id ->
-                  let trace = reconstruct-trace rfields bad-id states parents in
-                  Err (mc-diag sp (concat-all ["temporal safety violation in contract `", cname, "` on machine `", mshort, "`:\n", trace])))
-          McDeadlockFree ->
-            (case find-deadlock-in-env env-nodes env-ok adj of
-              None -> Ok ok-row
-              Some dead-id ->
-                let trace = reconstruct-trace rfields dead-id states parents in
-                Err (mc-diag sp (concat-all ["temporal deadlock violation in contract `", cname, "` on machine `", mshort, "` (no enabled action):\n", trace])))
+                  -- Trace labels count steps along this witness. The BFS node
+                  -- number can be larger when another branch was explored.
+                  let steps = trace-back bad-id parents list/Nil
+                      trace = render-trace-steps rfields steps states None 0
+                      index = nat-to-string (length-nat (list/drop 1 steps))
+                  in Err (mc-diag sp (concat-all ["temporal safety violation in contract `", cname, "` on machine `", mshort, "`: `", form-text, "` is falsified at State ", index, ":\n", trace])))
+          McDeadlockFree predicate ->
+            -- Only source states are guarded. A step into a state where
+            -- the predicate is false still counts as an enabled action.
+            let relevant = case predicate of
+                  None -> Ok all-ok
+                  Some pred -> eval-pred-all ctx pred 0 nstates states empty
+            in (case relevant of
+              Err msg -> Err (mc-diag sp msg)
+              Ok pmap -> case find-deadlock-in-env (filter (\u -> flag-true u pmap) env-nodes) env-ok adj of
+                None -> Ok ok-row
+                Some dead-id ->
+                  let trace = reconstruct-trace rfields dead-id states parents in
+                  Err (mc-diag sp (concat-all ["temporal deadlock violation in contract `", cname, "` on machine `", mshort, "` (no enabled action):\n", trace])))
           McEventually q-pred ->
             (case eval-pred-all ctx q-pred 0 nstates states empty of
               Err msg -> Err (mc-diag sp msg)
@@ -719,6 +730,8 @@ check-machine-contract ctx explored-machine mc-contract = case (explored-machine
           McRecur q-pred ->
             (case eval-pred-all ctx q-pred 0 nstates states empty of
               Err msg -> Err (mc-diag sp msg)
+              Ok qmap | bool/not (any (\node -> flag-true node qmap) env-nodes) ->
+                Err (mc-diag sp (concat-all ["vacuous temporal contract `", cname, "` on machine `", mshort, "`: `recur` predicate is satisfied by 0 reachable states"]))
               Ok qmap ->
                 let not-q = and-bool-maps 0 nstates env-reach (invert-bool-map 0 nstates qmap empty) empty
                     not-q-nodes = filter-map-true 0 nstates not-q
@@ -727,7 +740,7 @@ check-machine-contract ctx explored-machine mc-contract = case (explored-machine
                   Some (entry, cyc) ->
                     let trace = reconstruct-trace rfields entry states parents
                         loop-text = render-cycle-steps rfields cyc states
-                    in Err (mc-diag sp (concat-all ["temporal liveness violation in contract `", cname, "` on machine `", mshort, "`: fair cycle violates `recur`:\n", trace, "\n  --- fair cycle ---", loop-text]))))
+                    in Err (mc-diag sp (concat-all ["temporal recurrence violation in contract `", cname, "` on machine `", mshort, "`: fair cycle violates `recur`:\n", trace, "\n  --- fair cycle ---", loop-text]))))
           -- `stable (P)` is `<>[] P`: it fails when `!P` recurs, which is a
           -- `!P` state with no step out, or a fair cycle inside a component
           -- that holds a `!P` state.

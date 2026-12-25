@@ -1,0 +1,89 @@
+-- expect: run 0
+-- modules: fixture/bridge.cinch
+import fixture/bridge
+import data/nat
+import data/bytes
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+
+emit-a: Nat -> [IO] Nat
+emit-a x = do
+  _ <- ioWrite (to-bytes (if x == 1 then "A" else "!"))
+  7
+
+emit-b: Nat -> [IO] Nat
+emit-b x = do
+  _ <- ioWrite (to-bytes (if x == 2 then "B" else "!"))
+  7
+
+emit-c: Nat -> [IO] Nat
+emit-c x = do
+  _ <- ioWrite (to-bytes "C")
+  if x == 1 then 7 else 8
+
+-- The report argument is constant, but the callback must still run once.
+#[noinline]
+uniform: (Nat -> [IO] Nat) -> Nat -> [IO] Nat
+uniform f x = do
+  r <- f x
+  report r
+
+-- One return path through one target disagrees.
+#[noinline]
+mixed: (Nat -> [IO] Nat) -> Nat -> [IO] Nat
+mixed f x = do
+  r <- f x
+  reportmixed r
+
+-- The separately compiled provider supplies an unknown callback.
+probe: (Nat -> [IO] Nat) -> Bool -> Nat -> [IO] Nat
+probe unknown flag x = do
+  let f = if flag then emit-a else unknown
+  r <- f x
+  reportunknown r
+
+-- Each leaf has a distinct effect even though all results agree.
+emit-left: Nat -> Nat -> [IO] Nat
+emit-left base n =
+  if base == 0 then do
+    _ <- ioWrite (to-bytes "L")
+    7
+  else
+    if n == base then do
+      _ <- ioWrite (to-bytes "M")
+      7
+    else do
+      _ <- ioWrite (to-bytes "N")
+      7
+
+emit-right: Nat -> Nat -> [IO] Nat
+emit-right base n = do
+  _ <- ioWrite (to-bytes (if n == base then "R" else "S"))
+  7
+
+-- Reuse both the first result and the partially applied callback. The
+-- second invocation must still see its original capture and a new argument.
+#[noinline]
+captured: (Nat -> [IO] Nat) -> Nat -> [IO] Nat
+captured f n = do
+  first <- f n
+  _ <- reportcaptured first
+  _ <- reportcaptured first
+  second <- f (n + 1)
+  reportcaptured second
+
+main: [IO] Int
+main = do
+  zero <- supply 0
+  one <- supply 1
+  two <- supply 2
+  a <- uniform (if one == 1 then emit-a else emit-b) one
+  b <- uniform (if two == 1 then emit-a else emit-b) two
+  c <- mixed (if one == 1 then emit-a else emit-c) one
+  d <- mixed (if two == 1 then emit-a else emit-c) one
+  e <- mixed (if two == 1 then emit-a else emit-c) two
+  f <- through probe True 1
+  _ <- captured (if zero == 0 then emit-left zero else emit-right zero) zero
+  _ <- captured (if one == 1 then emit-left one else emit-right one) one
+  _ <- captured (if two == 1 then emit-left two else emit-right two) two
+  _ <- through probe False 2
+  if a == 7 && b == 7 && c == 7 && d == 7 && e == 8 && f == 7 then 0 else 1

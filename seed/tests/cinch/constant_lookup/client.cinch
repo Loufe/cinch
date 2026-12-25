@@ -1,0 +1,64 @@
+-- expect: run 0
+-- modules: fixture/provider.cinch
+import fixture/provider
+import data/machine (eq-i64, wrapping-add-i64, wrapping-mul-i64)
+
+#[noinline]
+increase: I64 -> I64
+increase x = wrapping-add-i64 x 31
+
+#[noinline]
+scale: I64 -> I64
+scale x = wrapping-mul-i64 x 5
+
+-- Closed, fully applied and independent of the environment. Both
+-- results should be constants in this worker, selected by target.
+#[noinline]
+sample: (I64 -> I64) -> I64 -> I64
+sample f n = wrapping-add-i64 (f 17) n
+
+-- Passing this function to the provider keeps a stable entry even if the
+-- early simplifier moves the application out of the higher-order worker.
+#[noinline]
+dispatch: I64 -> I64
+dispatch x = sample (if eq-i64 x 1 then increase else scale) x
+
+-- Neither a target ID nor a filled count identifies a capture value.
+#[noinline]
+shifted: I64 -> I64 -> I64
+shifted offset x = wrapping-add-i64 offset x
+
+#[noinline]
+captured: (I64 -> I64) -> I64
+captured f = f 17
+
+-- The argument changes between calls even when the target does not.
+#[noinline]
+varying: (I64 -> I64) -> I64 -> I64
+varying f x = f x
+
+-- The provider can supply a function absent from the local definition set.
+#[noinline]
+probe: (I64 -> I64) -> Bool -> I64
+probe unknown flag =
+  let f = if flag then increase else unknown in
+  f 17
+
+main: [IO] Int
+main = do
+  one <- supply 1
+  two <- supply 2
+  let first = if eq-i64 one 1 then increase else scale
+  let second = if eq-i64 two 1 then increase else scale
+  let a = drive dispatch one
+  let b = drive dispatch two
+  let c = captured (if eq-i64 one 1 then shifted one else scale)
+  let d = captured (if eq-i64 two 2 then shifted two else scale)
+  let other = captured (if eq-i64 one 2 then shifted one else scale)
+  let e = varying first one
+  let f = varying first two
+  let g = varying second two
+  let h = through probe True
+  _ <- show-answer (through probe False)
+  if eq-i64 a 49 && eq-i64 b 87 && eq-i64 c 18 && eq-i64 d 19 && eq-i64 other 85 &&
+     eq-i64 e 32 && eq-i64 f 33 && eq-i64 g 10 && eq-i64 h 48 then 0 else 1

@@ -28,6 +28,7 @@ import cinch/parse/resolve-order (Ladder, expand-ladders)
 import cinch/parse/shapes (carrier-name)
 import cinch/parse/token (indexed-exported-fixities)
 import cinch/report (Diagnostic)
+import cinch/resolve/machines (MachineIndex, index-machines, machine-target)
 import cinch/resolve/scope (
   Binding, BindingRows, CallerScope, GlobalId, LexicalScope, NoCaller, PreparedDeclarations,
   QualifiedName, Scoped, Visible, binding-owner, binding-symbol, interface-id, qualified-name
@@ -91,6 +92,10 @@ export resolve-signature-overlays, shadows-admitted-interface, source-import-clo
 
 build-scope: HashMap String Bool -> Module -> HashMap String Scoped -> list/List Binding -> list/List (String, LexicalScope) -> list/List LoadedInterface -> (Scoped, list/List (String, LexicalScope), list/List Diagnostic)
 build-scope all-sources m done base earlier checked =
+  build-indexed-scope (index-machines [m]) all-sources m done base earlier checked
+
+build-indexed-scope: MachineIndex -> HashMap String Bool -> Module -> HashMap String Scoped -> list/List Binding -> list/List (String, LexicalScope) -> list/List LoadedInterface -> (Scoped, list/List (String, LexicalScope), list/List Diagnostic)
+build-indexed-scope machines all-sources m done base earlier checked =
   let home = m.name in
   let (declared, visible, views, visibility-errors) = module-visibility m done base checked in
   let indexed = binding-index visible in
@@ -101,7 +106,7 @@ build-scope all-sources m done base earlier checked =
   let has-macro = declares-macros (module-decls m) in
   let homes = (home, lexical) : earlier in
   let abstracts = imported-abstracts m visible done in
-  let (body, body-errors) = rename-decls home (Visible lexical homes NoCaller done abstracts) (module-decls m) in
+  let (body, body-errors) = rename-decls machines home (Visible lexical homes NoCaller done abstracts) (module-decls m) in
   (Scoped home (hide-mutation-selectors body surface) body visible (abstract-surface home (module-decls m) surface (export-exposure (module-decls m)) done), if has-macro then homes else earlier, visibility-errors <> export-errors <> body-errors)
 data MacroNamespaces = {
   field0: HashMap String (list/List Binding),
@@ -156,13 +161,13 @@ macro-site-binding (MacroNamespaces scopes) owner spelling = case hash-map/looku
   Some bindings -> lookup-binding spelling bindings
   None -> None
 
-resolve-ordered: HashMap String Bool -> list/List Module -> list/List Module -> list/List Scoped -> HashMap String Scoped -> list/List Binding -> list/List (String, LexicalScope) -> list/List LoadedInterface -> list/List Ladder -> (list/List Scoped, HashMap String Scoped, list/List Diagnostic)
-resolve-ordered all-sources modules blocked done indexed base homes checked ladders = case modules of
+resolve-ordered: MachineIndex -> HashMap String Bool -> list/List Module -> list/List Module -> list/List Scoped -> HashMap String Scoped -> list/List Binding -> list/List (String, LexicalScope) -> list/List LoadedInterface -> list/List Ladder -> (list/List Scoped, HashMap String Scoped, list/List Diagnostic)
+resolve-ordered machines all-sources modules blocked done indexed base homes checked ladders = case modules of
   [] -> (reverse done, indexed, case blocked of [] -> []; first : rest -> import-cycle first blocked)
-  m : pending -> case build-scope all-sources m indexed base homes checked of
+  m : pending -> case build-indexed-scope machines all-sources m indexed base homes checked of
     (scoped, more-homes, errors) -> case expand-ladders scoped ladders of
       Err (site, message) -> ([], indexed, errors <> fail site message)
-      Ok (ready, known) -> case resolve-ordered all-sources pending blocked (ready : done) (hash-map/insert (ready.name) ready indexed) base more-homes checked known of
+      Ok (ready, known) -> case resolve-ordered machines all-sources pending blocked (ready : done) (hash-map/insert (ready.name) ready indexed) base more-homes checked known of
         (ordered, scopes, more) -> (ordered, scopes, errors <> more)
 
 -- Every remaining module has an unresolved edge into the remaining
@@ -708,8 +713,8 @@ extend-generated bindings index = case bindings of
   entry : rest -> hash-map/insert (entry.name) entry (extend-generated rest index)
 
 #[diverges]
-rename-decl: String -> Visible -> list/List Decl -> HashMap String (list/List String) -> Decl -> (list/List Decl, list/List Diagnostic)
-rename-decl home visible declarations methods d = case d of
+rename-decl: MachineIndex -> String -> Visible -> list/List Decl -> HashMap String (list/List String) -> Decl -> (list/List Decl, list/List Diagnostic)
+rename-decl machines home visible declarations methods d = case d of
   DExternal s name category (Some ty) metadata | (home == stage-quotation-module) && category == "stage-primitive" ->
     ([DExternal s (global-name home name) category (Some (rename-type visible [] ty)) metadata], [])
   DSig s name ty -> ([DSig s (global-name home name) (rename-type visible [] ty)], [])
@@ -802,20 +807,20 @@ rename-decl home visible declarations methods d = case d of
   DFixity s assoc prec ops -> ([], [])
   DRewrite s name syntax -> case rename-rewrite visible syntax of
     (renamed, errors) -> ([DRewrite s (global-name home name) renamed], errors)
-  DProof s body -> case rename-decl home visible declarations methods body of
+  DProof s body -> case rename-decl machines home visible declarations methods body of
     ([checked], errors) -> ([DProof s checked], errors)
     (other, errors) -> ([], errors <> fail s "a proof requires one signature or equation")
-  DSpec s body -> case rename-decl home visible declarations methods body of
+  DSpec s body -> case rename-decl machines home visible declarations methods body of
     ([checked], errors) -> ([DSpec s checked], errors)
     (other, errors) -> ([], errors <> fail s "a spec requires one signature or equation")
-  DCorec s body -> case rename-decl home visible declarations methods body of
+  DCorec s body -> case rename-decl machines home visible declarations methods body of
     ([checked], errors) -> ([DCorec s checked], errors)
     (other, errors) -> ([], errors <> fail s "a corec declaration requires one signature or equation")
   DNamedDeclaration s hole body -> ([], fail s "a name splice is only meaningful inside a `quoteDecls` template")
   DGeneratedGroup s owner macro-name template ->
     if owner == "__cinch_mod_attr__" then ([], [])
     else if owner == "__cinch_meta_attr__" then
-      let (inner, errs) = rename-decls home visible (decls-of template) in
+      let (inner, errs) = rename-decls machines home visible (decls-of template) in
       if string-strip macro-name == "direct" then
         case inner of
           [DEffect es eff-name ps ops] ->
@@ -836,28 +841,25 @@ rename-decl home visible declarations methods d = case d of
             let combined = declared <> order <> ins-order
                 merged-index = extend-generated (declared <> order) ins-index
                 scoped = LexicalScope home False combined merged-index (aliases <> ins-aliases)
-            in rename-decls home (Visible scoped homes NoCaller scopes abstracts) group
+            in rename-decls machines home (Visible scoped homes NoCaller scopes abstracts) group
           else
             let scoped = LexicalScope origin captured (declared <> order) (extend-generated declared index) aliases in
-            rename-decls home (Visible scoped homes (CallerScope insertion [] caller) scopes abstracts) group)
+            rename-decls machines home (Visible scoped homes (CallerScope insertion [] caller) scopes abstracts) group)
   DMacroBinding s name -> ([], [])
   DMacro s body -> ([], fail s "a macro declaration requires compile-time expansion")
   DStage s body -> ([], fail s "a stage declaration requires compile-time checking")
   DGenerate s actions -> ([], fail s "a generate block requires compile-time expansion")
-  -- A temporal contract attaches to a definition of its own module (core
-  -- specification section 10). Its formulas are specification notation
-  -- over that definition's parameters, so the contract's clauses resolve
-  -- in the scope the definition's own first clause binds: the same names
-  -- the body uses, renamed the same way. The target keeps its bare
-  -- spelling (the checker looks the definition up by it), the contract's
-  -- own name is not a global (nothing refers to it), and a contract that
-  -- names no definition of this module is refused here rather than
-  -- silently dropped.
+  -- Definition contracts use their own parameters. Machine predicates
+  -- remain in the declaring module's lexical scope, but their subject
+  -- must be the same global symbol used by the target machine.
   DContract s keyword name subject clauses ->
-    if not (defines-value subject declarations || defines-machine subject declarations) then
-      ([], fail s (cat ["the temporal contract `", name, "` names no definition `", home, ".", subject, "`: a contract attaches to a definition or machine of its own module that the checker elaborates (core specification section 10)"]))
-    else case rename-contract-clauses visible (contract-scope subject declarations) clauses of
-      (renamed, errors) -> ([DContract s keyword name (global-name home subject) renamed], errors)
+    let target = if defines-value subject declarations || defines-machine subject declarations
+          then Ok (Some (global-name home subject)) else machine-target machines home subject in
+    (case target of
+      Err message -> ([], fail s message)
+      Ok None -> ([], fail s (cat ["E-MACHINE-NOT-FOUND: the temporal contract `", name, "` names no definition `", home, ".", subject, "` or machine explored in this build"]))
+      Ok (Some symbol) -> case rename-contract-clauses visible (contract-scope subject declarations) clauses of
+        (renamed, errors) -> ([DContract s keyword name symbol renamed], errors))
   DMachine s name (MkMachineSyntax state-ty init-expr actions fair sf sym max-st obs) ->
     let state-r = rename-type visible list/Nil state-ty in
     let (init-r, init-errs) = rename-expr visible list/Nil init-expr in
@@ -872,12 +874,15 @@ rename-decl home visible declarations methods d = case d of
       init-errs <> act-errs <> fair-errs <> sf-errs <> sym-errs <> obs-errs)
   DRefines s concrete (MkRefinesSyntax abstract view-expr measure-opt) ->
     let c-err = (if defines-machine concrete declarations then list/Nil else fail s (cat ["refinement names unknown concrete machine `", home, ".", concrete, "`"])) in
-    let a-err = (if defines-machine abstract declarations then list/Nil else fail s (cat ["refinement names unknown abstract machine `", home, ".", abstract, "`"])) in
+    let (abstract-symbol, a-err) = (case machine-target machines home abstract of
+          Ok (Some symbol) -> (symbol, [])
+          Err message -> (abstract, fail s message)
+          Ok None -> (abstract, fail s (cat ["E-MACHINE-NOT-FOUND: refinement names unknown abstract machine `", home, ".", abstract, "`"]))) in
     let (view-r, view-errs) = rename-expr visible list/Nil view-expr in
     let (measure-r, measure-errs) = (case measure-opt of
       None -> (None, list/Nil)
       Some expr -> (case rename-expr visible list/Nil expr of (e, errs) -> (Some e, errs))) in
-    ([DRefines s (global-name home concrete) (MkRefinesSyntax (global-name home abstract) view-r measure-r)],
+    ([DRefines s (global-name home concrete) (MkRefinesSyntax abstract-symbol view-r measure-r)],
       c-err <> a-err <> view-errs <> measure-errs)
   DUpgrade s (MkUpgradeSyntax old-name new-name mig-opt rb-opt rel-opt strat-opt) ->
     let (old-r, old-errs) = (case visible-lookup old-name visible of
@@ -925,9 +930,13 @@ rename-decl home visible declarations methods d = case d of
     Ok value ->
       if string-starts-with "recurrence:" value then
         let target = string-drop 11 value in
-        if not (defines-value target declarations || defines-machine target declarations) then
-          ([], fail s (cat ["E-RECURRENCE-NOT-FOUND: `#[recurrence(", target, ")]` on `", home, ".", name, "` names neither a machine nor a recursive definition checked in this build"]))
-        else ([DInlineHint s (global-name home name) (Ok ("recurrence:" <> global-name home target))], [])
+        if defines-value target declarations then
+          ([DInlineHint s (global-name home name) (Ok ("recurrence:" <> global-name home target))], [])
+        else (case machine-target machines home target of
+          Err message -> ([], fail s message)
+          Ok (Some symbol) ->
+            ([DContract s "recurrence" name symbol [ContractFormula s "recur" (EVar s (global-name home name))]], [])
+          Ok None -> ([], fail s (cat ["E-RECURRENCE-NOT-FOUND: `#[recurrence(", target, ")]` on `", home, ".", name, "` names neither a machine nor a recursive definition checked in this build"])))
       else ([DInlineHint s (global-name home name) hint], []))
   DUnrollHint s name hint -> (case hint of
     Err message -> ([], fail s message)
@@ -1144,14 +1153,14 @@ rename-law visible locals syntax = case syntax of
   LawProposition ty -> (LawProposition (rename-type visible locals ty), [])
 
 #[diverges]
-rename-decls: String -> Visible -> list/List Decl -> (list/List Decl, list/List Diagnostic)
-rename-decls home visible ds = rename-decls-with home visible ds (method-scopes ds) ds
+rename-decls: MachineIndex -> String -> Visible -> list/List Decl -> (list/List Decl, list/List Diagnostic)
+rename-decls machines home visible ds = rename-decls-with machines home visible ds (method-scopes ds) ds
 #[diverges]
-rename-decls-with: String -> Visible -> list/List Decl -> HashMap String (list/List String) -> list/List Decl -> (list/List Decl, list/List Diagnostic)
-rename-decls-with home visible all methods ds = case ds of
+rename-decls-with: MachineIndex -> String -> Visible -> list/List Decl -> HashMap String (list/List String) -> list/List Decl -> (list/List Decl, list/List Diagnostic)
+rename-decls-with machines home visible all methods ds = case ds of
   [] -> ([], [])
-  d : rest -> case rename-decl home visible all methods d of
-    (body, errors) -> case rename-decls-with home visible all methods rest of
+  d : rest -> case rename-decl machines home visible all methods d of
+    (body, errors) -> case rename-decls-with machines home visible all methods rest of
       (others, more) -> (body <> others, errors <> more)
 
 resolve-program: Program -> (Program, list/List Diagnostic)
@@ -1394,12 +1403,12 @@ resolve-context-with prepared p available base checked = case p of
           -- or Prelude. The ordered resolution result needs source rows
           -- alone, since the package declarations already have a separate index.
           finish-resolution p sp ordered sources prepared
-            (resolve-ordered sources ordered blocked [] scopes base [] checked []) [] base
+            (resolve-ordered (index-machines ordered) sources ordered blocked [] scopes base [] checked []) [] base
         ((ordered, blocked), None) ->
           let targets = import-target-index ordered (reference-index ["prelude", "prelude"]) in
           case interface-contexts empty targets available of
             (interfaces, headers) -> finish-resolution p sp ordered sources prepared
-              (resolve-ordered sources ordered blocked (reverse interfaces) (scope-index interfaces empty) base [] checked [])
+              (resolve-ordered (index-machines ordered) sources ordered blocked (reverse interfaces) (scope-index interfaces empty) base [] checked [])
               headers base
       errors -> (p, errors, False)
 

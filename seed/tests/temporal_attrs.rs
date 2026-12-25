@@ -18,7 +18,7 @@
 
 mod common;
 
-use cinch::driver::check_sources;
+use common::source_frontend::check_sources;
 
 /// The program must check (the contract verifies).
 fn expect_ok(name: &str, src: &str) {
@@ -225,6 +225,32 @@ fn recurrence_on_a_definition_fails_when_the_written_value_violates_it() {
 }
 
 #[test]
+fn recurrence_checks_each_branch_before_a_call() {
+    expect_err(
+        "one branch writes a value outside the recurrence predicate",
+        common::cinch_corpus::source("temporal_attrs", "recurrence_checks_each_branch_before_a_call"),
+        &["temporal recurrence", "not witnessed at the recursive call"],
+    );
+}
+
+#[test]
+fn recurrence_joins_two_witnesses_before_a_call() {
+    expect_ok(
+        "different writes establish the recurrence on both paths",
+        common::cinch_corpus::source("temporal_attrs", "recurrence_joins_two_witnesses_before_a_call"),
+    );
+}
+
+#[test]
+fn recurrence_resets_after_a_recursive_call() {
+    expect_err(
+        "a recursive call consumes the witness before its sibling call",
+        common::cinch_corpus::source("temporal_attrs", "recurrence_resets_after_a_recursive_call"),
+        &["temporal recurrence", "not witnessed at the recursive call"],
+    );
+}
+
+#[test]
 fn recurrence_on_a_definition_without_a_structural_bound_is_refused() {
     // The bound of a recurrence claim comes from structural recursion. A
     // recursion whose descent is unbounded (here `n + 1`) has no bound, and
@@ -350,5 +376,37 @@ fn a_qualified_machine_name_reaches_another_modules_machine() {
     expect_ok(
         "qualified foreign machine",
         &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal_attrs", "a_qualified_machine_name_reaches_another_modules_machine"), &[("_n_TWO_WALKS", &(two_walks_src()).to_string())]),
+    );
+}
+
+#[test]
+fn foreign_machine_target_is_checked_not_skipped() {
+    let template = common::cinch_corpus::source(
+        "temporal_attrs",
+        "foreign_machine_target_is_checked_not_skipped",
+    );
+    let program = |walks: &str, target: &str| {
+        common::cinch_corpus::fill(template, &[("walks", walks), ("target", target)])
+    };
+    // Module b reaches n = 1. Both qualified spellings must check its
+    // predicate, even though the attribute is in another module.
+    for target in ["b/Walk", "b.Walk"] {
+        expect_err(
+            target,
+            &program(two_walks_src(), target),
+            &["temporal safety violation", "tooSmall"],
+        );
+    }
+    // Rename a's machine and its attribute, leaving one bare Walk.
+    let unique = two_walks_src().replacen("Walk", "AnotherWalk", 2);
+    expect_err(
+        "unique foreign machine",
+        &program(&unique, "Walk"),
+        &["temporal safety violation", "tooSmall"],
+    );
+    expect_err(
+        "qualified miss never falls back to a bare name",
+        &program(&unique, "missing/Walk"),
+        &["E-MACHINE-NOT-FOUND", "missing/Walk"],
     );
 }

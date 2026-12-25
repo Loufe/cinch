@@ -1,0 +1,50 @@
+-- CT-201. A fact about normal returns only. This analysis deliberately
+-- says nothing about totality, effects, or the cost of producing the value.
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CCase, CChar, CGuard, CIf, CInt, CLet,
+  CUse, CoreTerm, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/partial-eval/domain (pe-is-word-int-ty)
+import cinch/partial-eval/scalar (same-scalar)
+import cinch/type/syntax (KType, UCon)
+
+export agree, literal-result
+
+agree: Option CoreTerm -> Option CoreTerm -> Option CoreTerm
+agree a b = case (a, b) of
+  (Some x, Some y) | same-scalar (core-type x) y ->
+    case (x, y) of
+      (CInt _ _ i, CInt _ _ j) | i == j -> a
+      (CChar _ _ i, CChar _ _ j) | i == j -> a
+      (CUse _ _ (GlobalSymbol i) "constructor" [], CUse _ _ (GlobalSymbol j) "constructor" []) | i == j -> a
+      _ -> None
+  _ -> None
+
+-- Only inspect tail positions. A failed guard continues with another arm.
+-- Require every arm, even those which appear unreachable, to agree.
+#[diverges]
+literal-result: CoreTerm -> Option CoreTerm
+literal-result term = case term of
+  CInt _ ty _ -> case ty of
+    UCon name KType | name == "Nat" || name == "Int" || pe-is-word-int-ty ty -> Some term
+    _ -> None
+  CChar _ (UCon "Char" KType) _ -> Some term
+  CUse _ (UCon "Bool" KType) (GlobalSymbol name) "constructor" []
+    | name == "True" || name == "False" -> Some term
+  CLet _ _ _ _ _ _ body -> literal-result body
+  CIf _ _ _ yes no -> agree (literal-result yes) (literal-result no)
+  CCase _ _ _ arms -> arm-results arms
+  _ -> None
+
+#[diverges]
+arm-results: CoreTerm -> Option CoreTerm
+arm-results arms = case arms of
+  CAlternative _ _ body rest ->
+    let result = case body of
+          CGuard _ _ _ inner -> literal-result inner
+          _ -> literal-result body
+    in case rest of
+      CAlternativesEnd _ -> result
+      _ -> agree result (arm-results rest)
+  _ -> None

@@ -1,0 +1,97 @@
+-- Shared fast path for scalar workers and grouped byte operations. The
+-- caller owns the buffer and supplies the continuation for failed checks.
+import cinch/runtime-ir/llvm (program-concurrent)
+import cinch/runtime-ir/plan (
+  Writer, fresh, insn-parts, insn2, insn3, insn4, insn5, insn6, line-label,
+  program-wasm32, writer-program
+)
+import text/show (nat-to-string)
+
+export bytes-fast-path
+
+bytes-fast-path: Writer -> String -> String -> String -> String -> String -> (Writer, String)
+bytes-fast-path w1 op buffer idx-word val-word slow-l =
+  let is-len = op == "len" || op == "lenI64" in
+  let is-write = (op == "set" || op == "setU8" || op == "setU8At"
+    || op == "storeLe32" || op == "storeLe32At"
+    || op == "storeLe64" || op == "storeLe64At"
+    || op == "storeU128" || op == "storeU128At") in
+  let width = (if is-len then (0: Nat)
+    else if op == "loadLe32" || op == "loadLe32At" || op == "storeLe32" || op == "storeLe32At" then 4
+    else if op == "loadLe64" || op == "loadLe64At" || op == "storeLe64" || op == "storeLe64At" then 8
+    else if op == "loadU128" || op == "loadU128At" || op == "storeU128" || op == "storeU128At" then 16
+    else 1) in
+  let check-kind = is-write || op == "len" || op == "get" in
+  let (w2, payload-l) = fresh w1 "bpay" in
+  let (w4, is-null) = fresh w2 "%v" in
+  let (w5, payload) = (if check-kind then
+    let (a0, hdr-l) = fresh w4 "bhdr" in let (a1, p) = fresh a0 "%ptr" in
+    let (a2, hp) = fresh a1 "%ptr" in let (a3, hdr) = fresh a2 "%v" in
+    let (a4, sh) = fresh a3 "%v" in let (a5, kind) = fresh a4 "%v" in
+    let base = (insn5 (insn5 (insn5 (insn5 (insn5 (line-label (insn-parts (insn5 a5 "  " is-null " = icmp eq i64 " buffer ", 0") ["  br i1 ", is-null, ", label %", slow-l, ", label %", hdr-l, ", !prof !7"]) hdr-l) "  " p " = inttoptr i64 " buffer " to ptr") "  " hp " = getelementptr i8, ptr " p ", i64 -8") "  " hdr (if program-concurrent (writer-program w4) then " = load atomic i64, ptr " else " = load i64, ptr ") hp (if program-concurrent (writer-program w4) then " monotonic, align 8" else ", align 8")) "  " sh " = lshr i64 " hdr ", 35") "  " kind " = and i64 " sh ", 31") in
+    if is-write then
+      let (b0, ok) = fresh base "%v" in
+      ((line-label (insn-parts (insn5 b0 "  " ok " = icmp eq i64 " kind ", 8") ["  br i1 ", ok, ", label %", payload-l, ", label %", slow-l, ", !prof !6"]) payload-l), p)
+    else
+      let (b0, d1) = fresh base "%v" in let (b1, ok1) = fresh b0 "%v" in
+      let (b2, d2) = fresh b1 "%v" in let (b3, ok2) = fresh b2 "%v" in let (b4, ok) = fresh b3 "%v" in
+      ((line-label (insn-parts (insn6 (insn5 (insn5 (insn5 (insn5 b4 "  " d1 " = sub i64 " kind ", 8") "  " ok1 " = icmp ule i64 " d1 ", 1") "  " d2 " = sub i64 " kind ", 19") "  " ok2 " = icmp ule i64 " d2 ", 1") "  " ok " = or i1 " ok1 ", " ok2) ["  br i1 ", ok, ", label %", payload-l, ", label %", slow-l, ", !prof !6"]) payload-l), p)
+  else
+    let (a0, p) = fresh w4 "%ptr" in
+    ((insn5 (line-label (insn-parts (insn5 a0 "  " is-null " = icmp eq i64 " buffer ", 0") ["  br i1 ", is-null, ", label %", slow-l, ", label %", payload-l, ", !prof !7"]) payload-l) "  " p " = inttoptr i64 " buffer " to ptr"), p)) in
+  let (w6, blen) = fresh w5 "%v" in
+  let w7 = insn5 w6 "  " blen " = load i64, ptr " payload ", align 8, !tbaa !3, !range !8" in
+  let w8 = (if is-len then w7 else
+    let (c0, access-l) = fresh w7 "bacc" in
+    let (c1, in-range) = (if width == 1 then
+      let (d0, cmp) = fresh c0 "%v" in
+      (insn6 d0 "  " cmp " = icmp ult i64 " idx-word ", " blen, cmp)
+    else
+      let
+        (d0, fits) = fresh c0 "%v"
+        (d1, end) = fresh d0 "%v"
+        (d2, le) = fresh d1 "%v"
+        (d3, both) = fresh d2 "%v"
+        nonnegative = insn5 d3 "  " fits " = icmp sge i64 " idx-word ", 0"
+        advanced = insn6 nonnegative "  " end " = add i64 " idx-word ", " (nat-to-string width)
+        bounded = insn6 advanced "  " le " = icmp ule i64 " end ", " blen
+      in (insn6 bounded "  " both " = and i1 " fits ", " le, both)) in
+    let (c2, valid) = (if op == "set" then
+      let (d0, bv) = fresh c1 "%v" in let (d1, both) = fresh d0 "%v" in
+      ((insn6 (insn5 d1 "  " bv " = icmp ule i64 " val-word ", 255") "  " both " = and i1 " in-range ", " bv), both)
+    else (c1, in-range)) in
+    (line-label (insn-parts c2 ["  br i1 ", valid, ", label %", access-l, ", label %", slow-l, ", !prof !6"]) access-l)) in
+  let (w9, result) = (if is-len then (w8, blen) else
+    let (e0, data-at) = fresh w8 "%ptr" in let (e1, dptr) = fresh e0 "%ptr" in let (e2, at) = fresh e1 "%ptr" in
+    let ptr-align = if program-wasm32 (writer-program e2) then "4" else "8"
+        loaded-ptr = (insn6 (insn-parts (insn5 e2 "  " data-at " = getelementptr i8, ptr " payload ", i64 8") ["  ", dptr, " = load ptr, ptr ", data-at, ", align ", ptr-align, ", !tbaa !3"]) "  " at " = getelementptr i8, ptr " dptr ", i64 " idx-word)
+    in if is-write then
+      if width == 1 then
+        let (f0, b8) = fresh loaded-ptr "%v" in
+        ((insn5 (insn5 f0 "  " b8 " = trunc i64 " val-word " to i8") "  store i8 " b8 ", ptr " at ", align 1, !tbaa !5"), "0")
+      else if width == 4 then
+        let (f0, b32) = fresh loaded-ptr "%v" in
+        ((insn5 (insn5 f0 "  " b32 " = trunc i64 " val-word " to i32") "  store i32 " b32 ", ptr " at ", align 1, !tbaa !5"), "0")
+      else if width == 8 then
+        (insn5 loaded-ptr "  store i64 " val-word ", ptr " at ", align 1, !tbaa !5", "0")
+      else
+        (insn5 loaded-ptr "  store i128 " val-word ", ptr " at ", align 1, !tbaa !5", "0")
+    else
+      if width == 1 then
+        let (f0, b8) = fresh loaded-ptr "%v" in let (f1, fr) = fresh f0 "%v" in let (f2, ext) = fresh f1 "%v" in
+        ((insn5 (insn4 (insn5 f2 "  " b8 " = load i8, ptr " at ", align 1, !tbaa !5") "  " fr " = freeze i8 " b8) "  " ext " = zext i8 " fr " to i64"), ext)
+      else if width == 4 then
+        let (f0, b32) = fresh loaded-ptr "%v" in let (f1, fr) = fresh f0 "%v" in let (f2, ext) = fresh f1 "%v" in
+        ((insn5 (insn4 (insn5 f2 "  " b32 " = load i32, ptr " at ", align 1, !tbaa !5") "  " fr " = freeze i32 " b32) "  " ext " = zext i32 " fr " to i64"), ext)
+      else if width == 8 then
+        let (f0, b64) = fresh loaded-ptr "%v" in let (f1, fr) = fresh f0 "%v" in
+        ((insn4 (insn5 f1 "  " b64 " = load i64, ptr " at ", align 1, !tbaa !5") "  " fr " = freeze i64 " b64), fr)
+      else
+        let
+          (f0, lanes) = fresh loaded-ptr "%v"
+          (f1, fr) = fresh f0 "%v"
+          (f2, word) = fresh f1 "%v"
+          loaded = insn5 f2 "  " lanes " = load <16 x i8>, ptr " at ", align 1, !tbaa !5"
+          frozen = insn4 loaded "  " fr " = freeze <16 x i8> " lanes
+        in (insn5 frozen "  " word " = bitcast <16 x i8> " fr " to i128", word)) in
+  (w9, result)

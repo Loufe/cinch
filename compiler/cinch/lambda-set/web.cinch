@@ -1,3 +1,5 @@
+import cinch/lambda-set/selector (record-selector)
+import cinch/lambda-set/predicate (opposite-literals)
 import algebra/semigroup
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
@@ -130,9 +132,10 @@ data LssWebGraph = {
   wg-env-stats: HashMap String (list/List LssEnvSlotStat),
   wg-env-dup: HashMap String (list/List (Option Nat)),
   wg-tainted-sites: HashMap Nat Nat,
+  wg-ranks: HashMap String Nat,
 }
 lss-wg-empty: LssWebGraph
-lss-wg-empty = LssWebGraph [] empty empty empty empty empty empty empty empty
+lss-wg-empty = LssWebGraph [] empty empty empty empty empty empty empty empty empty
 
 lss-same-const-term: CoreTerm -> CoreTerm -> Bool
 lss-same-const-term a b = case (a, b) of
@@ -206,7 +209,7 @@ lss-wg-record-env ctx k args wg =
   let merged-dups = case hash-map/lookup k (wg.wg-env-dup) of
         None -> fresh-dups
         Some prev -> if length-nat prev == length-nat fresh-dups then lss-join-dup-list prev fresh-dups else prev in
-  LssWebGraph (wg.wg-keys) (wg.wg-lam) (wg.wg-adj) (wg.wg-tainted) (wg.wg-create) (wg.wg-consume) (hash-map/insert k merged-stats (wg.wg-env-stats)) (hash-map/insert k merged-dups (wg.wg-env-dup)) (wg.wg-tainted-sites)
+  LssWebGraph { ..wg, wg-env-stats = hash-map/insert k merged-stats (wg.wg-env-stats), wg-env-dup = hash-map/insert k merged-dups (wg.wg-env-dup) }
 
 lss-wg-intern: LssLam -> LssWebGraph -> (String, LssWebGraph)
 lss-wg-intern lam wg =
@@ -214,7 +217,7 @@ lss-wg-intern lam wg =
   case hash-map/lookup k (wg.wg-lam) of
     Some _ -> (k, wg)
     None ->
-      let next = LssWebGraph (k : wg.wg-keys) (hash-map/insert k lam (wg.wg-lam)) (wg.wg-adj) (wg.wg-tainted) (wg.wg-create) (wg.wg-consume) (wg.wg-env-stats) (wg.wg-env-dup) (wg.wg-tainted-sites) in
+      let next = LssWebGraph { ..wg, wg-keys = k : wg.wg-keys, wg-lam = hash-map/insert k lam (wg.wg-lam) } in
       (k, next)
 
 lss-wg-add-edge1: String -> String -> HashMap String (list/List String) -> HashMap String (list/List String)
@@ -228,19 +231,19 @@ lss-wg-union a b wg =
   else
     let adj1 = lss-wg-add-edge1 a b (wg.wg-adj)
         adj2 = lss-wg-add-edge1 b a adj1
-    in LssWebGraph (wg.wg-keys) (wg.wg-lam) adj2 (wg.wg-tainted) (wg.wg-create) (wg.wg-consume) (wg.wg-env-stats) (wg.wg-env-dup) (wg.wg-tainted-sites)
+    in LssWebGraph { ..wg, wg-adj = adj2 }
 
 lss-wg-mark-taint: String -> LssWebGraph -> LssWebGraph
 lss-wg-mark-taint k wg =
-  LssWebGraph (wg.wg-keys) (wg.wg-lam) (wg.wg-adj) (hash-map/insert k True (wg.wg-tainted)) (wg.wg-create) (wg.wg-consume) (wg.wg-env-stats) (wg.wg-env-dup) (wg.wg-tainted-sites)
+  LssWebGraph { ..wg, wg-tainted = hash-map/insert k True (wg.wg-tainted) }
 
 lss-wg-mark-create: String -> LssWebGraph -> LssWebGraph
 lss-wg-mark-create k wg =
-  LssWebGraph (wg.wg-keys) (wg.wg-lam) (wg.wg-adj) (wg.wg-tainted) (hash-map/insert k True (wg.wg-create)) (wg.wg-consume) (wg.wg-env-stats) (wg.wg-env-dup) (wg.wg-tainted-sites)
+  LssWebGraph { ..wg, wg-create = hash-map/insert k True (wg.wg-create) }
 
 lss-wg-mark-consume: String -> LssWebGraph -> LssWebGraph
 lss-wg-mark-consume k wg =
-  LssWebGraph (wg.wg-keys) (wg.wg-lam) (wg.wg-adj) (wg.wg-tainted) (wg.wg-create) (hash-map/insert k True (wg.wg-consume)) (wg.wg-env-stats) (wg.wg-env-dup) (wg.wg-tainted-sites)
+  LssWebGraph { ..wg, wg-consume = hash-map/insert k True (wg.wg-consume) }
 
 lss-wg-absorb-lams: list/List LssLam -> Option String -> Bool -> LssWebGraph -> LssWebGraph
 lss-wg-absorb-lams lams first-opt taint wg = case lams of
@@ -284,7 +287,7 @@ lss-wg-taint-site-list st sids wg = case sids of
     case hash-map/lookup sid (wg.wg-tainted-sites) of
       Some _ -> lss-wg-taint-site-list st rest wg
       None ->
-        let wg1 = LssWebGraph (wg.wg-keys) (wg.wg-lam) (wg.wg-adj) (wg.wg-tainted) (wg.wg-create) (wg.wg-consume) (wg.wg-env-stats) (wg.wg-env-dup) (hash-map/insert sid 1 (wg.wg-tainted-sites)) in
+        let wg1 = LssWebGraph { ..wg, wg-tainted-sites = hash-map/insert sid 1 (wg.wg-tainted-sites) } in
         case hash-map/lookup sid (st.ctor-fields) of
           None -> lss-wg-taint-site-list st rest wg1
           Some fvals -> case lss-wg-taint-site-fields st fvals wg1 of
@@ -401,14 +404,11 @@ lss-collect-cascade-steps cid term acc = case term of
   other -> (acc, term, True)
 
 lss-count-matching-fn: String -> list/List LssLam -> Option LssLam
-lss-count-matching-fn fname ts = case ts of
-  [] -> None
-  first : rest ->
-    if first.fn-name == fname then
-      (case lss-count-matching-fn fname rest of
-        Some _ -> None
-        None -> Some first)
-    else lss-count-matching-fn fname rest
+-- A function-only guard identifies one closure shape only if there is
+-- exactly one matching filled count. An odd count above one is ambiguous.
+lss-count-matching-fn fname ts = case filter (\lam -> (lam: LssLam).fn-name == fname) ts of
+  [single] -> Some single
+  _ -> None
 
 lss-collect-cascade-steps-flex: Nat -> list/List LssLam -> CoreTerm -> list/List ((String, Nat), CoreTerm) -> (list/List ((String, Nat), CoreTerm), CoreTerm, Bool)
 lss-collect-cascade-steps-flex cid scrut-lams term acc = case term of
@@ -463,6 +463,11 @@ lss-match-cascade ctx env term = case term of
         (case (case hash-map/lookup cid env of Some v -> v.lams; None -> LssLamKnown []) of
           LssLamKnown ts ->
             case lss-collect-cascade-steps-flex cid ts term [] of
+              ([((fn, el), yes)], no, True) | opposite-literals yes no ->
+                let rest = lss-remaining-lams ts [(fn, el)]
+                in if length-nat rest + 1 == length-nat ts then
+                     Some (cid, (LssLam fn el, yes) : map (\lam -> (lam, no)) rest, ts)
+                   else None
               (pairs, else-term, True) ->
                 if lss-else-is-indirect-var cid else-term then None
                 else
@@ -552,10 +557,14 @@ lss-scan-web-term: LssCtx -> LssState -> String -> HashMap Nat LssVal -> HashMap
 lss-scan-web-term ctx st caller env gdicts in-tail skip-env term wg =
   let val = lss-eval-ro ctx st env gdicts term in
   let wg0 = lss-wg-absorb-val val wg in
-  let wg1 = if in-tail then (
+  let initial = if in-tail then (
         let ret-v = case hash-map/lookup caller (st.fn-ret) of Some rv -> rv; None -> lss-bot in
         lss-wg-taint-on-widen st val ret-v wg0
       ) else wg0 in
+  let wg1 = case (val.lams, term) of
+        (LssLamKnown (_ : _ : _ : _), CIf _ _ _ _ _) ->
+          LssWebGraph { ..initial, wg-ranks = record-selector term (initial.wg-ranks) }
+        _ -> initial in
   case term of
     CApply _ _ _ _ -> lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg1
     CApplyEff _ _ _ _ _ -> lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg1
