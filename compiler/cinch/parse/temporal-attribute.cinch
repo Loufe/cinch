@@ -1,0 +1,114 @@
+-- Temporal contract attributes on a definition, such as `#[invariant(M)]` for a
+-- machine `M`, and the contracts they state.
+--
+-- A property must never go unchecked because its attribute was ignored. So
+-- `unchecked-attributes` compares the source with the contracts found in it.
+
+import algebra/semigroup
+import cinch/ast
+import cinch/parse/pattern (inline-attribute)
+import cinch/parse/machine (machine-property, recurrence-hint)
+import cinch/parse/token (Fix, list-start-span, strip-attr-parens)
+import cinch/parse/type (sp-of)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import data/bool
+import data/list
+import data/nat
+import data/option (None, Option, Some)
+import data/result (Err, Ok)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import function/combinators (snd)
+import text/lex (LToken, TAttr, TPunct, lt-token, span-start)
+import text/lex/token (Span)
+import text/scan (
+  string-drop, string-index-of, string-starts-with, string-strip, string-take, string-take-while
+)
+
+export is-contract-attribute, machine-properties, unchecked-attributes
+
+-- Whether an attribute states a temporal contract, even if it is malformed.
+is-contract-attribute: String -> Bool
+is-contract-attribute attr = elem (attribute-family attr)
+  ["invariant", "deadlock-free", "stable", "liveness", "recurrence", "refines", "measure"]
+
+-- The name of an attribute: `invariant` for `invariant(M)` and `invariant=M`.
+attribute-family: String -> String
+attribute-family attr = string-take-while (\c -> not (elem c ['(', '=', '"', ' '])) (string-strip attr)
+
+-- The contracts that the attributes `attrs` state about the definition `d`. At
+-- least one of them is a temporal contract attribute.
+machine-properties: List (String, Fix) -> Span -> List String -> Decl -> List Decl -> List Decl
+machine-properties fix site attrs d declarations =
+  let ranks = filter (\attr -> attribute-family attr == "measure") attrs
+      families = map attribute-family attrs
+      repeated = find (\family -> length-nat (filter (\other -> other == family) families) > 1) families
+  in case (repeated, find (\attr -> not (is-contract-attribute attr)) attrs, d) of
+    (Some family, _, _) -> [DUnmodeled site (concat-all ["two `", family, "` attributes on one construct"])]
+    (_, Some other, _) -> [DUnmodeled site (concat-all ["`#[", other, "]` cannot stand beside a temporal contract attribute: state the contract on a function of its own"])]
+    (_, _, DSig _ name (TFun _ _ _)) ->
+      let attach = \attr -> case attribute-family attr of
+            "recurrence" -> case inline-attribute attr of
+              Some (_, Ok value) -> recurrence-hint fix site name value declarations
+              Some (_, Err message) -> DUnmodeled site message
+              None -> DUnmodeled site "malformed `#[recurrence(..)]`"
+            family -> case machine-property fix site attr (if family == "refines" then ranks else []) d declarations of
+              Some claim -> claim
+              None -> DUnmodeled site (concat-all
+                ["`#[", attr, "]` names no machine: write `#[", family, "(M)]`, or move the definition into the block of the machine"])
+      in if not (is-empty ranks) && not (elem "refines" families) then map attach ranks
+        else map attach (filter (\attr -> attribute-family attr /= "measure") attrs)
+    _ -> [DUnmodeled site "a temporal contract attribute belongs above the signature of a function on the state of a machine, such as `ok: State -> Bool`"]
+
+-- Errors for the runs of attributes in `toks` that hold more contract attributes
+-- than their declarations `ds` state contracts. A module that already has an error
+-- is refused as it is.
+unchecked-attributes: List LToken -> List Decl -> List Decl
+unchecked-attributes toks ds =
+  let sites = map span-start (concat-map contract-sites ds)
+      check = \run ->
+        let attrs = filter is-contract-attribute (filter-map attribute-text run)
+            stated = filter (\site -> any (\t -> span-start (sp-of t) == site) run) sites
+        in if length-nat stated >= length-nat attrs then None
+        else Some (DUnmodeled (list-start-span run) (concat-all
+          ["`#[", join attrs "]`, `#[", "]` would not be checked here: a temporal contract belongs directly above the signature of a function on the state of a machine, and `#[measure(..)]` belongs beside a `#[refines(..)]`"]))
+  in if any has-error ds then [] else filter-map check (attribute-runs toks)
+
+-- The attributes of `toks`, grouped by the declaration that they stand above.
+attribute-runs: List LToken -> List (List LToken)
+attribute-runs toks =
+  let step = \(run, runs) t -> case lt-token t of
+        TAttr _ -> (t : run, runs)
+        TPunct ";" -> (run, runs)
+        _ | is-empty run -> ([], runs)
+        _ -> ([], reverse run : runs)
+  in reverse (snd (foldl step ([], []) toks))
+
+attribute-text: LToken -> Option String
+attribute-text t = case lt-token t of
+  TAttr text -> Some text
+  _ -> None
+
+-- Whether parsing already found an error in `d`. One under `#[when(..)]` does not
+-- count, since the condition may be false.
+has-error: Decl -> Bool
+has-error d = case d of
+  DUnmodeled _ _ -> True
+  DGeneratedGroup _ _ _ inner -> has-error inner
+  DDecl _ first rest -> has-error first || has-error rest
+  _ -> False
+
+-- The place of each contract in `d`. A contract keeps the place of the first
+-- attribute of its run.
+contract-sites: Decl -> List Span
+contract-sites d = case d of
+  DContract site _ _ _ _ -> [site]
+  DRefines site _ (MkRefinesSyntax _ _ (Some _)) -> [site, site]
+  DRefines site _ _ -> [site]
+  DInlineHint site _ (Ok hint) | string-starts-with "recurrence:" hint -> [site]
+  DConditional _ _ inner -> contract-sites inner
+  DGeneratedGroup _ _ _ inner -> contract-sites inner
+  DDecl _ first rest -> contract-sites first <> contract-sites rest
+  _ -> []

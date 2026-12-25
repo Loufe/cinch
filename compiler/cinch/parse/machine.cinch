@@ -3,7 +3,7 @@
 -- same signature, contract and ordinary equations as the standalone form.
 import algebra/semigroup
 import cinch/ast (
-  ContractFormula, DContract, DFun, DInlineHint, DMachine,
+  ContractFormula, DConditional, DContract, DFun, DInlineHint, DMachine,
   DRefines, DSig, DUnmodeled, Decl, EVar, Expr, MkMachineSyntax, MkRefinesSyntax, TFun, TName,
   decl-spine
 )
@@ -18,7 +18,7 @@ import cinch/parse/token (
 )
 import cinch/parse/type (PBad, POk, Ps, parse-type, sp-of, token-budget)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
-import data/list (List, Nil, Cons, any, elem, filter-map, foldl, map, partition, reverse)
+import data/list (List, Nil, Cons, all, any, elem, filter-map, foldl, map, partition, reverse)
 import data/option (is-some)
 import text/lex (LToken, Span, TAttr, TEOF, TInt, TPunct, TVar, lt-token, lt-virtual)
 import text/scan (string-drop, string-index-of, string-starts-with, string-strip, string-take)
@@ -82,7 +82,7 @@ recurrence-hint fix site name value declarations =
       (target, argument) = case string-index-of "\n" written of
         Some cut -> (string-take cut written, string-drop (nat-to-u64-clamped (u64-to-nat-clamped cut + 1)) written)
         None -> (written, written)
-      names-machine = any (\item -> case item of DMachine _ declared _ -> declared == target; _ -> False) declarations
+      names-machine = any (\item -> case unwrap-machine item of DMachine _ declared _ -> declared == target; _ -> False) declarations
       names-definition = any (\item -> case item of DFun _ declared _ -> declared == target; _ -> False) declarations
       hint = DInlineHint site name (Ok ("recurrence:" <> target))
   -- Parse clauses before target lookup can discard them. Keep clauses
@@ -101,13 +101,18 @@ recurrence-contract fix site name argument =
     Ok (machine, clauses) -> DContract site "recurrence" name machine (recur clauses)
     Err msg -> DUnmodeled site msg
 
+unwrap-machine: Decl -> Decl
+unwrap-machine item = case item of
+  DConditional _ _ inner -> unwrap-machine inner
+  _ -> item
+
 machine-view: Span -> List Decl -> String -> String -> String -> Option Expr -> Decl
 machine-view site declarations state target name rank =
-  let matches = filter-map (\item -> case item of
+  let matches = filter-map (\item -> case unwrap-machine item of
         DMachine _ machine (MkMachineSyntax (TName _ ty) _ _ _ _ _ _ _) | ty == state -> Some machine
         _ -> None) declarations
   in case matches of
-    [machine] -> DRefines site machine (MkRefinesSyntax target (EVar site name) rank)
+    machine : others | all (\other -> other == machine) others -> DRefines site machine (MkRefinesSyntax target (EVar site name) rank)
     _ -> DUnmodeled site "a refinement view needs exactly one concrete machine with its domain type"
 
 -- Each field consumes its own right hand side. Only the block loop advances
@@ -287,7 +292,7 @@ items fuel block toks draft members =
       TAttr raw -> case attributes rest [(sp-of t, raw)] of
         (attrs, start) -> case parse-sig-or-eq start block.src block.fix of
           POk d tail -> items (fuel - 1) block tail draft (Signature attrs d : members)
-          PBad -> PBad
+          PBad -> reject block (sp-of t) "expected a name after this attribute: the property that it is about"
       TVar key | already-defined key draft ->
         reject block (sp-of t) ("duplicate `" <> key <> "` clause in machine declaration")
       TVar key | clause-name key -> case expect-punct-t rest "=" of
