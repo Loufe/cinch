@@ -1,0 +1,338 @@
+-- Congruence-closure propagation, linear-arithmetic equality sharing,
+-- and branch-and-split saturation loop for `grind`.
+
+import cinch/core/grind/graph (
+  GDEqs, GDUnsat, grind-collect-bin-classes, grind-collect-interesting, grind-la-hyps,
+  grind-la-proves-fast, grind-la-proves-omega, grind-prop-apps-tracked, grind-prop-polys,
+  grind-rewrite-prop, grind-window-outer
+)
+import cinch/core/grind/poly (
+  GSOverflow, GSSat, GSUnsat, grind-apply-diff-eqs, grind-check-tight-consts,
+  grind-collect-const-reps, grind-collect-hyps-reps, grind-collect-lin-list, grind-collect-valued,
+  grind-diff-scc, grind-fallback-outer, grind-flatten-hyps, grind-simplex-mbtc
+)
+import cinch/core/obligations (
+  grind-can-eval-apps, grind-const-args, grind-eval-promoted-sym, grind-sym-args
+)
+import cinch/core/ops (ProofScope)
+import cinch/core/proof-scope (
+  gbs-has, grind-arith-size-cap, grind-assert-facts, grind-cc-contradiction, grind-class-const,
+  grind-eval-cmp, grind-explain, grind-intern, grind-intern-facts, grind-intern-prop,
+  grind-lookup-term, grind-mark-unfolded, grind-match-fact, grind-prop-bins, grind-prop-ctors,
+  grind-prop-eval, grind-terms-equiv
+)
+import cinch/core/total (
+  GJEval, GJHyp, GNApp, GrindFact, GrindGraph, GrindNode, gbs-empty, gm-empty, grind-empty-graph,
+  grind-find, grind-flatten-fact, grind-merge, grind-norm-prop, grind-pick-split
+)
+import cinch/promote (PVBool, PVNat, PValList, PromotedFn, eval-promoted-call)
+import cinch/proof (
+  AInteger, AVariable, Arithmetic, AtLeast, AtMost, Equal, PBoth, PCompare, PEither, PFalsehood,
+  PNegate, PTruth, Proposition, Unequal, comparison-equal, proposition-equal
+)
+import cinch/type/syntax (UType)
+import data/list as list
+import data/string (byte-length, compare, slice)
+import prim/machine (ge-i64, lt-i64)
+
+export grind-entailed-goal, grind-no-loop, grind-propagate, grind-propagate-la, grind-solve
+
+grind-eval-promoted: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> ProofScope -> list/List PromotedFn -> String -> PValList UType -> Option Arithmetic
+grind-eval-promoted eval-core gamma proms name pvals =
+  if ge-i64 (compare name "#tf:fn:") 0 && lt-i64 (compare name "#tf:fn;") 0 then
+    let
+      fn-id = slice name 7 (byte-length name)
+      from-proms = case proms of
+        [] -> None
+        _ : _ -> case eval-promoted-call proms fn-id pvals of
+          Some (PVNat z) -> Some (AInteger z)
+          Some (PVBool True) -> Some (AVariable "#ctor:Bool|True")
+          Some (PVBool False) -> Some (AVariable "#ctor:Bool|False")
+          other -> None
+    in case from-proms of
+      Some res -> Some res
+      None -> eval-core gamma fn-id pvals
+  else None
+
+grind-prop-sym-app: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> ProofScope -> list/List PromotedFn -> Int -> String -> list/List Int -> list/List (Int, GrindNode) -> Bool -> GrindGraph -> (Bool, GrindGraph)
+grind-prop-sym-app eval-core gamma proms id name args rest changed gg =
+  if gbs-has id (gg.gg-unfolded) then grind-prop-eval-apps eval-core gamma proms rest changed gg
+  else
+    let g-mark = grind-mark-unfolded id gg in
+    case grind-sym-args g-mark args of
+      Some (pvals, pairs) -> case grind-eval-promoted-sym proms name pvals of
+        Some res | grind-arith-size-cap res 1 <= 48 ->
+          let
+            already = case grind-lookup-term g-mark res of
+              Some rid -> grind-find g-mark rid == grind-find g-mark id
+              None -> False
+          in
+            if already then grind-prop-eval-apps eval-core gamma proms rest changed g-mark
+            else
+              let
+                (rid, g1) = grind-intern res g-mark
+                (did, g2) = grind-merge id rid (GJEval pairs) g1
+              in grind-prop-eval-apps eval-core gamma proms rest (changed || did) g2
+        other -> grind-prop-eval-apps eval-core gamma proms rest changed g-mark
+      None -> grind-prop-eval-apps eval-core gamma proms rest changed g-mark
+
+grind-prop-eval-apps: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> ProofScope -> list/List PromotedFn -> list/List (Int, GrindNode) -> Bool -> GrindGraph -> (Bool, GrindGraph)
+grind-prop-eval-apps eval-core gamma proms nodes changed gg =
+  if not (grind-can-eval-apps gamma proms) then (changed, gg)
+  else case nodes of
+    [] -> (changed, gg)
+    (id, GNApp name args) : rest ->
+      case args of
+        [] -> grind-prop-eval-apps eval-core gamma proms rest changed gg
+        _ : _ ->
+          if gg.gg-count >= 255 then grind-prop-eval-apps eval-core gamma proms rest changed gg
+          else case grind-const-args gg args of
+            Some (pvals, pairs) -> case grind-eval-promoted eval-core gamma proms name pvals of
+              Some res ->
+                let
+                  already = case grind-lookup-term gg res of
+                    Some rid -> grind-find gg rid == grind-find gg id
+                    None -> False
+                in
+                  if already then grind-prop-eval-apps eval-core gamma proms rest changed gg
+                  else
+                    let
+                      (rid, g1) = grind-intern res gg
+                      (did, g2) = grind-merge id rid (GJEval pairs) g1
+                    in grind-prop-eval-apps eval-core gamma proms rest (changed || did) g2
+              None -> grind-prop-eval-apps eval-core gamma proms rest changed gg
+            None -> case proms of
+              [] -> grind-prop-eval-apps eval-core gamma proms rest changed gg
+              _ : _ -> grind-prop-sym-app eval-core gamma proms id name args rest changed gg
+    other : rest -> grind-prop-eval-apps eval-core gamma proms rest changed gg
+
+#[diverges]
+grind-propagate-loop: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> list/List GrindFact -> ProofScope -> list/List PromotedFn -> Int -> Bool -> GrindGraph -> GrindGraph
+grind-propagate-loop eval-core facts gamma proms rounds poly-dirty gg =
+  if rounds <= 0 then gg
+  else
+    let
+      snap = gg.gg-nodes
+      has-bin = gg.gg-has-bin
+      bin-reps =
+        if poly-dirty || not has-bin then gbs-empty
+        else grind-collect-bin-classes gg snap gbs-empty
+      (c0, poly-ctor, g0) = grind-prop-ctors snap bin-reps [] gm-empty False False gg
+      (c1, poly-app, g1) = grind-prop-apps-tracked snap bin-reps gm-empty c0 poly-ctor g0
+      (c2, g2) = if has-bin then grind-prop-bins snap gm-empty gm-empty c1 g1 else (c1, g1)
+      (c3, g3) = if has-bin then grind-prop-eval (g2.gg-nodes) c2 g2 else (c2, g2)
+      (c4, g4) = grind-prop-eval-apps eval-core gamma proms (g3.gg-nodes) c3 g3
+      need-poly = g4.gg-has-bin && (poly-dirty || poly-ctor || poly-app || c2 || c3 || c4)
+      (c5, g5) = if need-poly then grind-prop-polys facts c4 g4 else (c4, g4)
+    in if c5 then grind-propagate-loop eval-core facts gamma proms (rounds - 1) False g5 else g5
+
+grind-propagate: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> list/List GrindFact -> ProofScope -> list/List PromotedFn -> Int -> GrindGraph -> GrindGraph
+grind-propagate eval-core facts gamma proms rounds gg =
+  grind-propagate-loop eval-core facts gamma proms rounds True gg
+
+grind-cc-goal: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> ProofScope -> list/List PromotedFn -> GrindGraph -> list/List GrindFact -> Proposition -> Option (list/List Int)
+grind-cc-goal eval-core gamma proms gg facts goal = case goal of
+  PTruth -> Some []
+  PCompare Equal a b ->
+    case grind-terms-equiv gg a b of
+      Some u -> Some u
+      None -> grind-match-fact gg facts goal
+  PCompare Unequal a b ->
+    case grind-lookup-term gg a of
+      Some ia -> case grind-lookup-term gg b of
+        Some ib ->
+          let
+            ra = grind-find gg ia
+            rb = grind-find gg ib
+            const-res = case grind-class-const gg ra of
+              Some (ca, na) -> case grind-class-const gg rb of
+                Some (cb, nb) | ca /= cb ->
+                  Some (grind-explain gg ib nb (grind-explain gg ia na []))
+                other -> None
+              None -> None
+          in case const-res of
+            Some u -> Some u
+            None ->
+              if ra /= rb then
+                let
+                  (_, g1) = grind-merge ia ib (GJHyp (-1)) gg
+                  g2 = grind-propagate eval-core facts gamma proms 32 g1
+                in case grind-cc-contradiction g2 facts of
+                  Some u -> Some u
+                  None -> grind-match-fact gg facts goal
+              else grind-match-fact gg facts goal
+        None -> grind-match-fact gg facts goal
+      None -> grind-match-fact gg facts goal
+  PCompare op a b ->
+    case grind-lookup-term gg a of
+      Some ia -> case grind-lookup-term gg b of
+        Some ib ->
+          let
+            ra = grind-find gg ia
+            rb = grind-find gg ib
+            const-res = case grind-class-const gg ra of
+              Some (ca, na) -> case grind-class-const gg rb of
+                Some (cb, nb) | grind-eval-cmp op ca cb ->
+                  Some (grind-explain gg ib nb (grind-explain gg ia na []))
+                other -> None
+              None -> None
+          in case const-res of
+            Some u -> Some u
+            None ->
+              if (comparison-equal op AtMost || comparison-equal op AtLeast) && ra == rb then
+                Some (grind-explain gg ia ib [])
+              else grind-match-fact gg facts goal
+        None -> grind-match-fact gg facts goal
+      None -> grind-match-fact gg facts goal
+  other -> grind-match-fact gg facts goal
+
+grind-entailed-goal: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> ProofScope -> list/List PromotedFn -> GrindGraph -> list/List GrindFact -> Proposition -> Bool
+grind-entailed-goal eval-core gamma proms gg fs pp =
+  case grind-cc-goal eval-core gamma proms gg fs pp of
+    Some _ -> True
+    None ->
+      let
+        la = grind-la-hyps gg fs
+        r = grind-rewrite-prop gg pp
+      in grind-la-proves-fast la r || grind-la-proves-omega la r
+
+grind-propagate-la: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> list/List GrindFact -> ProofScope -> list/List PromotedFn -> GrindGraph -> list/List Proposition -> (Bool, GrindGraph)
+grind-propagate-la eval-core facts gamma proms gg la-hyps =
+  let cs = grind-collect-lin-list la-hyps [] in
+  case cs of
+    [] -> (False, gg)
+    _ : _ ->
+      let
+        (reps1, seen0) = grind-collect-hyps-reps gg la-hyps ([], gbs-empty)
+        (reps, _) = grind-collect-const-reps gg (gg.gg-consts) (reps1, seen0)
+        interesting = grind-collect-interesting gg (gg.gg-nodes) gbs-empty
+      in case grind-diff-scc cs of
+        GDUnsat -> (False, gg)
+        GDEqs diff-eqs ->
+          let
+            (p1, ob1, m1, g1) =
+              grind-apply-diff-eqs la-hyps interesting diff-eqs 512 64 False gg
+            (m2, g2) = case grind-simplex-mbtc cs of
+              GSUnsat -> (m1, g1)
+              GSSat model ->
+                let
+                  (p2, ob2, mt, gt) =
+                    grind-check-tight-consts la-hyps model interesting reps p1 ob1 m1 g1
+                  valued = grind-collect-valued gt model reps gbs-empty []
+                  (_, _, mw, gw) =
+                    grind-window-outer la-hyps interesting valued p2 ob2 mt gt
+                in (mw, gw)
+              GSOverflow ->
+                let
+                  fb-limit = if p1 < 256 then p1 else 256
+                  (_, _, mf, gf) =
+                    grind-fallback-outer la-hyps interesting reps fb-limit ob1 m1 g1
+                in (mf, gf)
+          in if m2 then (True, grind-propagate eval-core facts gamma proms 32 g2) else (False, g2)
+
+#[diverges]
+grind-no-loop: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> ProofScope -> list/List PromotedFn -> Int -> GrindGraph -> list/List GrindFact -> Proposition -> Bool
+grind-no-loop eval-core gamma proms rounds gg facts goal =
+  case grind-cc-contradiction gg facts of
+    Some _ -> True
+    None -> case grind-cc-goal eval-core gamma proms gg facts goal of
+      Some _ -> True
+      None ->
+        let
+          direct-or = case goal of
+            PEither a b -> case grind-cc-goal eval-core gamma proms gg facts a of
+              Some _ -> True
+              None -> case grind-cc-goal eval-core gamma proms gg facts b of
+                Some _ -> True
+                None -> False
+            other -> False
+        in
+          if direct-or then True
+          else
+            let
+              la-hyps = grind-la-hyps gg facts
+              rgoal = grind-rewrite-prop gg goal
+              fast-or = case goal of
+                PEither a b ->
+                  grind-la-proves-fast la-hyps (grind-rewrite-prop gg a)
+                    || grind-la-proves-fast la-hyps (grind-rewrite-prop gg b)
+                other -> False
+            in
+              if grind-la-proves-fast la-hyps rgoal
+                || (not (proposition-equal rgoal PFalsehood) && grind-la-proves-fast la-hyps PFalsehood)
+                || fast-or then True
+              else
+                let
+                  omega-or = case goal of
+                    PEither a b ->
+                      grind-la-proves-omega la-hyps (grind-rewrite-prop gg a)
+                        || grind-la-proves-omega la-hyps (grind-rewrite-prop gg b)
+                    other -> False
+                in
+                  if grind-la-proves-omega la-hyps rgoal
+                    || (not (proposition-equal rgoal PFalsehood) && grind-la-proves-omega la-hyps PFalsehood)
+                    || omega-or then True
+                  else if rounds <= 1 then False
+                  else
+                    let (merged, g1) = grind-propagate-la eval-core facts gamma proms gg la-hyps in
+                    if merged then grind-no-loop eval-core gamma proms (rounds - 1) g1 facts goal
+                    else False
+
+#[diverges]
+grind-solve-branch: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> ProofScope -> list/List PromotedFn -> Int -> Int -> list/List GrindFact -> Proposition -> (Bool, Int)
+grind-solve-branch eval-core gamma proms depth budget facts raw-goal =
+  let goal = grind-norm-prop raw-goal in
+  case goal of
+    PTruth -> (True, budget)
+    PBoth a b ->
+      let (ok1, b1) = grind-solve-branch eval-core gamma proms depth budget facts a in
+      if not ok1 then (False, b1)
+      else grind-solve-branch eval-core gamma proms depth b1 facts b
+    other ->
+      let
+        g0 = grind-intern-prop goal (grind-intern-facts facts grind-empty-graph)
+        g1 = grind-propagate eval-core facts gamma proms 32 (grind-assert-facts facts g0)
+      in
+        if grind-no-loop eval-core gamma proms 64 g1 facts goal then (True, budget)
+        else
+          let
+            (split-ok, b1) =
+              if depth > 0 && budget > 0 then
+                case grind-pick-split facts of
+                  None -> (False, budget)
+                  Some (hyp, left, right, base) ->
+                    let
+                      (ok1, b-left) =
+                        grind-solve-branch eval-core gamma proms (depth - 1) (budget - 1)
+                          (grind-flatten-fact hyp left base) goal
+                    in
+                      if not ok1 then (False, b-left)
+                      else
+                        grind-solve-branch eval-core gamma proms (depth - 1) b-left
+                          (grind-flatten-fact hyp right base) goal
+              else (False, budget)
+          in
+            if split-ok then (True, b1)
+            else
+              let
+                (neg-ok, b2) = case goal of
+                  PNegate inner | b1 > 0 ->
+                    let d = if depth < 2 then depth else 2 in
+                    grind-solve-branch eval-core gamma proms d (b1 - 1)
+                      (grind-flatten-fact (-1) inner facts) PFalsehood
+                  other -> (False, b1)
+              in
+                if neg-ok then (True, b2)
+                else case goal of
+                  PEither a b ->
+                    let (ok-a, b3) = grind-solve-branch eval-core gamma proms 0 b2 facts a in
+                    if ok-a then (True, b3)
+                    else grind-solve-branch eval-core gamma proms 0 b3 facts b
+                  other -> (False, b2)
+
+grind-solve: (ProofScope -> String -> PValList UType -> Option Arithmetic) -> ProofScope -> list/List PromotedFn -> list/List Proposition -> Proposition -> Bool
+grind-solve eval-core gamma proms hypotheses goal =
+  let
+    facts = grind-flatten-hyps 0 hypotheses
+    (ok, _) = grind-solve-branch eval-core gamma proms 4 32 facts goal
+  in ok

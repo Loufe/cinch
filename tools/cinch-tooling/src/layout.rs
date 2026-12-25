@@ -8,7 +8,7 @@ const SKIP:&[&str]=&[".git",".jj","node_modules","target","build","dist",".astro
 pub const DEFAULT_MODULE_MAX_LOC:usize=2000;
 const SPECIAL_MODULE_MAX_LOC:&[(&str,usize)]=&[
  // Irreducible mutual-recursion cores & pre-existing monoliths ratcheted at post-`cinch fmt` 100-col wrapped LOC:
- ("cinch/core/reduce",4390),
+ ("cinch/core/reduce",4180),
  ("cinch/infer/expr",2130),
  ("cinch/type/subst",2045),
  ("cinch/parse/decl",2035),
