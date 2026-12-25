@@ -1,0 +1,879 @@
+-- Validation of declaration, field, and module attributes after parsing and
+-- macro expansion.
+--
+-- Built-in pragmas handled directly by the parser (`#[inline]`, `#[test]`,
+-- `#[derive]`, temporal contracts, and their peers) are lowered during parsing;
+-- remaining attributes arrive wrapped in `__cinch_meta_attr__`,
+-- `__cinch_mod_attr__`, or `TAttrField` and are checked here against the
+-- language's built-in vocabulary and the program's `meta attr` declarations.
+
+import algebra/semigroup
+import cinch/ast
+import cinch/report (Diagnostic)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import data/bool
+import data/char (is-ascii-digit, is-ascii-hex-digit)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list
+import data/nat
+import data/option (None, Option, Some)
+import data/result (Err, Ok, Result)
+import data/string (concat-all, pack, unpack)
+import data/string as string
+import function/combinators (($))
+import text/lex/token (Span)
+import text/scan (
+  join, string-drop, string-ends-with, string-index-of, string-split-on, string-starts-with,
+  string-strip, string-take, string-take-while
+)
+import text/show (nat-to-string)
+
+export validate-program-attributes
+
+data AttrTarget
+  | TargetFunction: AttrTarget
+  | TargetType: AttrTarget
+  | TargetData: AttrTarget
+  | TargetRecord: AttrTarget
+  | TargetField: AttrTarget
+  | TargetCtor: AttrTarget
+  | TargetModule: AttrTarget
+  | TargetEffect: AttrTarget
+  | TargetSignature: AttrTarget
+  | TargetInstance: AttrTarget
+  | TargetAny: AttrTarget
+
+data DeclSite
+  | SiteFn: DeclSite
+  | SiteProof: DeclSite
+  | SiteData: DeclSite
+  | SiteRecord: DeclSite
+  | SiteField: DeclSite
+  | SiteModule: DeclSite
+  | SiteEffect: DeclSite
+  | SiteSignature: DeclSite
+  | SiteInstance: DeclSite
+  | SiteForeign: DeclSite
+  | SiteStatic: DeclSite
+  | SiteMeta: DeclSite
+  | SiteDecl: DeclSite
+
+data UserAttr = {
+  name: String,
+  params: List (String, Option TypeExpr),
+  payload: Option TypeExpr,
+  targets: List AttrTarget,
+}
+
+diag: Span -> String -> Diagnostic
+diag sp msg = Diagnostic "bootstrap.resolve" sp msg
+
+-- Validate all unlowered module, declaration, and field attributes in `modules`.
+validate-program-attributes: List Module -> List Diagnostic
+validate-program-attributes modules =
+  let (uattrs, rev-names) = foldl collect-module-user-attrs (empty, []) modules
+      unames = reverse rev-names
+  in concat-map (\m -> validate-decls uattrs unames (module-decls m)) modules
+
+collect-module-user-attrs: (HashMap String UserAttr, List String) -> Module -> (HashMap String UserAttr, List String)
+collect-module-user-attrs acc m = collect-decl-user-attrs acc (module-decls m)
+
+#[diverges]
+collect-decl-user-attrs: (HashMap String UserAttr, List String) -> List Decl -> (HashMap String UserAttr, List String)
+collect-decl-user-attrs acc ds = case ds of
+  [] -> acc
+  DMeta _ (MetaAttr _ aname ps payload raw-targets) : rest ->
+    let
+      (uattrs, names) = acc
+      parsed-targets = case filter-map parse-attr-target raw-targets of
+        [] -> [TargetAny]
+        ts -> ts
+      param-specs = map (\(TypeParam _ pname ann _) -> (pname, ann)) ps
+      entry = UserAttr { name = aname, params = param-specs, payload = payload, targets = parsed-targets }
+      next-names = if elem aname names then names else aname : names
+    in collect-decl-user-attrs (hash-map/insert aname entry uattrs, next-names) rest
+  DConditional _ _ inner : rest ->
+    collect-decl-user-attrs (collect-decl-user-attrs acc [inner]) rest
+  DGeneratedGroup _ _ _ inner : rest ->
+    collect-decl-user-attrs (collect-decl-user-attrs acc (decls-of inner)) rest
+  DDecl _ first tail : rest ->
+    collect-decl-user-attrs acc (first : tail : rest)
+  _ : rest -> collect-decl-user-attrs acc rest
+
+parse-attr-target: String -> Option AttrTarget
+parse-attr-target raw = case string-strip raw of
+  "Function" -> Some TargetFunction
+  "fn" -> Some TargetFunction
+  "Fn" -> Some TargetFunction
+  "Type" -> Some TargetType
+  "type" -> Some TargetType
+  "Data" -> Some TargetData
+  "data" -> Some TargetData
+  "Record" -> Some TargetRecord
+  "record" -> Some TargetRecord
+  "Field" -> Some TargetField
+  "field" -> Some TargetField
+  "Ctor" -> Some TargetCtor
+  "ctor" -> Some TargetCtor
+  "Module" -> Some TargetModule
+  "module" -> Some TargetModule
+  "Effect" -> Some TargetEffect
+  "effect" -> Some TargetEffect
+  "Signature" -> Some TargetSignature
+  "signature" -> Some TargetSignature
+  "Instance" -> Some TargetInstance
+  "instance" -> Some TargetInstance
+  "Decl" -> Some TargetAny
+  "decl" -> Some TargetAny
+  "Any" -> Some TargetAny
+  "any" -> Some TargetAny
+  _ -> None
+
+describe-target: AttrTarget -> String
+describe-target tgt = case tgt of
+  TargetFunction -> "a function"
+  TargetType -> "a `data` or `record` declaration"
+  TargetData -> "a `data` declaration"
+  TargetRecord -> "a `record` declaration"
+  TargetField -> "a record field"
+  TargetCtor -> "a constructor"
+  TargetModule -> "a module"
+  TargetEffect -> "an `effect` declaration"
+  TargetSignature -> "a `signature` declaration"
+  TargetInstance -> "an instance"
+  TargetAny -> "any declaration"
+
+site-matches-target: DeclSite -> AttrTarget -> Bool
+site-matches-target site tgt = case tgt of
+  TargetAny -> True
+  TargetFunction -> case site of SiteFn -> True; SiteProof -> True; _ -> False
+  TargetType -> case site of SiteData -> True; SiteRecord -> True; _ -> False
+  TargetData -> case site of SiteData -> True; SiteRecord -> True; _ -> False
+  TargetRecord -> case site of SiteRecord -> True; _ -> False
+  TargetField -> case site of SiteField -> True; _ -> False
+  TargetCtor -> False
+  TargetModule -> case site of SiteModule -> True; _ -> False
+  TargetEffect -> case site of SiteEffect -> True; _ -> False
+  TargetSignature -> case site of SiteSignature -> True; _ -> False
+  TargetInstance -> case site of SiteInstance -> True; _ -> False
+
+#[diverges]
+classify-decl-site: Decl -> DeclSite
+classify-decl-site d = case d of
+  DSig _ _ _ -> SiteFn
+  DFun _ _ _ -> SiteFn
+  DPrim _ _ _ _ _ -> SiteFn
+  DProof _ _ -> SiteProof
+  DSpec _ _ -> SiteFn
+  DCorec _ inner -> classify-decl-site inner
+  DData _ _ _ _ -> SiteData
+  DOpenData _ _ _ _ _ -> SiteData
+  DCodata _ _ _ _ -> SiteData
+  DOpaque _ _ _ _ -> SiteData
+  DRefine _ _ _ _ _ -> SiteData
+  DProp _ _ _ _ -> SiteData
+  DTypeFamily _ _ _ _ _ _ -> SiteData
+  DDataFamily _ _ _ -> SiteData
+  DDataInstance _ _ _ _ -> SiteData
+  DRecord _ _ _ _ -> SiteRecord
+  DEffect _ _ _ _ -> SiteEffect
+  DClass _ _ _ _ -> SiteSignature
+  DInstance _ _ _ _ _ _ -> SiteInstance
+  DForeign _ _ _ _ _ _ -> SiteForeign
+  DStatic _ _ _ _ _ -> SiteStatic
+  DMeta _ _ -> SiteMeta
+  DConditional _ _ inner -> classify-decl-site inner
+  DGeneratedGroup _ owner _ inner ->
+    if owner == "__cinch_submodule__" then SiteModule
+    else case decls-of inner of
+      first : _ -> classify-decl-site first
+      [] -> classify-decl-site inner
+  DDecl _ first _ -> classify-decl-site first
+  _ -> SiteDecl
+
+is-fn-like-site: DeclSite -> Bool
+is-fn-like-site site = case site of
+  SiteFn -> True
+  SiteProof -> True
+  _ -> False
+
+is-type-site: DeclSite -> Bool
+is-type-site site = case site of
+  SiteData -> True
+  SiteRecord -> True
+  _ -> False
+
+-- Split raw attribute text inside `#[...]` into `(name, optional-args)`.
+parse-raw-attr: String -> Result String (String, Option String)
+parse-raw-attr raw =
+  let
+    trimmed = string-strip raw
+    name = string-take-while (\c -> not (elem c ['(', '=', '"', ' ', '\t'])) trimmed
+    rest = string-strip $ string-drop (nat-to-u64-clamped (string/length name)) trimmed
+    rlen = string/length rest
+  in if name == "" then
+    Err $ concat-all ["malformed empty attribute `#[", trimmed, "]`"]
+  else if rest == "" then
+    Ok (name, None)
+  else if string-starts-with "(" rest then
+    if rlen >= 2 && string-ends-with ")" rest then
+      let inner = string-strip $ string-take (nat-to-u64-clamped (rlen - 2)) (string-drop 1 rest)
+      in Ok (name, Some inner)
+    else Err $ concat-all ["attribute `#[", trimmed, "]` has a `(` but does not end with `)`"]
+  else if string-starts-with "=" rest then
+    Ok (name, Some (string-strip (string-drop 1 rest)))
+  else
+    Ok (name, Some rest)
+
+has-nonempty-arg: Option String -> Bool
+has-nonempty-arg opt = case opt of
+  None -> False
+  Some s -> string-strip s /= ""
+
+is-paren-nonempty: String -> String -> Bool
+is-paren-nonempty raw family =
+  let trimmed = string-strip raw
+  in case string-index-of "(" trimmed of
+    None -> False
+    Some open-u ->
+      let
+        open = u64-to-nat-clamped open-u
+        end = string/length trimmed
+      in string-strip (string-take open-u trimmed) == family
+        && open + 2 <= end
+        && string-ends-with ")" trimmed
+        && string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed)) /= ""
+
+is-bare-or-paren: String -> String -> Bool
+is-bare-or-paren raw family =
+  let trimmed = string-strip raw
+  in trimmed == family || (string-starts-with (family <> "(") trimmed && string-ends-with ")" trimmed)
+
+-- Peel a nested stack of `__cinch_meta_attr__` wrappers on one declaration.
+peel-meta-attrs: Decl -> (List (Span, String), Decl)
+peel-meta-attrs d = case d of
+  DGeneratedGroup sp owner raw (DDecl _ inner (DDeclsEnd _)) | owner == "__cinch_meta_attr__" ->
+    let (more, base) = peel-meta-attrs inner
+    in ((sp, raw) : more, base)
+  _ -> ([], d)
+
+#[diverges]
+validate-decls: HashMap String UserAttr -> List String -> List Decl -> List Diagnostic
+validate-decls uattrs unames ds = case ds of
+  [] -> []
+  d : rest -> validate-one-decl uattrs unames d <> validate-decls uattrs unames rest
+
+#[diverges]
+validate-one-decl: HashMap String UserAttr -> List String -> Decl -> List Diagnostic
+validate-one-decl uattrs unames d = case d of
+  DGeneratedGroup sp owner raw _ | owner == "__cinch_mod_attr__" ->
+    validate-module-attr uattrs unames sp raw
+  DGeneratedGroup _ owner _ _ | owner == "__cinch_meta_attr__" ->
+    let
+      (attrs, target) = peel-meta-attrs d
+      site = classify-decl-site target
+      dup-errs = check-duplicate-attrs attrs []
+      attr-errs = concat-map (\(sp, raw) -> validate-decl-attr uattrs unames site sp raw) attrs
+    in dup-errs <> attr-errs <> validate-one-decl uattrs unames target
+  DGeneratedGroup _ owner _ inner ->
+    if owner == "__cinch_derive_req__" || owner == "__cinch_attr__" then []
+    else validate-decls uattrs unames (decls-of inner)
+  DConditional _ _ inner ->
+    validate-one-decl uattrs unames inner
+  DInstance _ _ _ _ _ body ->
+    validate-decls uattrs unames (decls-of body)
+  DClass _ _ _ body ->
+    validate-decls uattrs unames (decls-of body)
+  DRecord _ _ _ fields ->
+    concat-map (\(_, ty) -> validate-field-type-attrs uattrs unames ty) fields
+  DData _ _ _ ctors ->
+    concat-map (\(_, ty) -> validate-field-type-attrs uattrs unames ty) ctors
+  DOpenData _ _ _ _ ctors ->
+    concat-map (\(_, ty) -> validate-field-type-attrs uattrs unames ty) ctors
+  DExtend _ _ ctors ->
+    concat-map (\(_, ty) -> validate-field-type-attrs uattrs unames ty) ctors
+  DDecl _ first tail ->
+    validate-one-decl uattrs unames first <> validate-one-decl uattrs unames tail
+  _ -> []
+
+allows-duplicate-attr: String -> Bool
+allows-duplicate-attr name =
+  elem name ["tag", "json", "derive", "allow", "deny", "when"]
+
+check-duplicate-attrs: List (Span, String) -> List String -> List Diagnostic
+check-duplicate-attrs attrs seen = case attrs of
+  [] -> []
+  (sp, raw) : rest -> case parse-raw-attr raw of
+    Err _ -> check-duplicate-attrs rest seen
+    Ok (name, _) ->
+      if elem name seen && not (allows-duplicate-attr name) then
+        diag sp (concat-all ["two `", name, "` attributes on one construct: duplicate attribute names are an error"])
+          : check-duplicate-attrs rest seen
+      else check-duplicate-attrs rest (name : seen)
+
+#[diverges]
+validate-field-type-attrs: HashMap String UserAttr -> List String -> TypeExpr -> List Diagnostic
+validate-field-type-attrs uattrs unames ty = case ty of
+  TAttrField sp raw inner ->
+    validate-field-attr uattrs unames sp raw <> validate-field-type-attrs uattrs unames inner
+  TUnpackField _ _ inner ->
+    validate-field-type-attrs uattrs unames inner
+  TEvidenceField _ _ inner ->
+    validate-field-type-attrs uattrs unames inner
+  _ -> []
+
+builtin-module-attrs: List String
+builtin-module-attrs =
+  [ "meta"
+  , "hotpatch"
+  , "profile"
+  , "no-instrument"
+  , "no_instrument"
+  , "test-only"
+  , "test_only"
+  , "deny-warnings"
+  , "global-allocator"
+  , "allow"
+  , "deny"
+  , "no-macros"
+  , "module-scc"
+  ]
+
+builtin-decl-attr-names: List String
+builtin-decl-attr-names =
+  [ "meta"
+  , "weight"
+  , "likely"
+  , "unlikely"
+  , "cold"
+  , "inline"
+  , "noinline"
+  , "unroll"
+  , "multiversion"
+  , "specialize"
+  , "simp"
+  , "simplify"
+  , "pure"
+  , "safe"
+  , "no-alloc"
+  , "noalloc"
+  , "zero-assumptions"
+  , "reads-pii"
+  , "route"
+  , "codec"
+  , "critical"
+  , "test"
+  , "test_only"
+  , "bench"
+  , "bench_only"
+  , "cfg"
+  , "derive"
+  , "json"
+  , "direct"
+  , "diverges"
+  , "decreases"
+  , "hotpatch"
+  , "global-allocator"
+  , "compile_fail"
+  , "check_mutations"
+  , "skip_mutations"
+  , "mutator"
+  , "capability"
+  , "multishot"
+  , "reclaim"
+  , "repr"
+  , "packed"
+  , "align"
+  , "static_mut"
+  , "thread_local"
+  , "byval"
+  , "sret"
+  , "trust-contract"
+  , "trace"
+  , "redact"
+  , "when"
+  , "fip"
+  , "alloc"
+  , "key"
+  , "check"
+  , "foreign-key"
+  , "private"
+  , "lsp-badge"
+  , "widen-after"
+  , "check-conflicts"
+  , "unchecked-lattice"
+  , "allow"
+  , "deny"
+  , "materialize"
+  , "meta-limit"
+  , "profile"
+  , "deny-warnings"
+  , "stack"
+  , "recursion"
+  , "max-complexity"
+  , "max-lines"
+  , "assert-min"
+  , "checked-params"
+  , "no-macros"
+  , "no-raw-ptr"
+  , "no-instrument"
+  , "allow-wrap"
+  , "wrappable"
+  , "constant-time"
+  , "rewrite"
+  , "invariant"
+  , "deadlock-free"
+  , "stable"
+  , "liveness"
+  , "recurrence"
+  , "refines"
+  , "measure"
+  ]
+
+validate-module-attr: HashMap String UserAttr -> List String -> Span -> String -> List Diagnostic
+validate-module-attr uattrs unames sp raw = case parse-raw-attr raw of
+  Err msg -> [diag sp msg]
+  Ok (name, args-opt) ->
+    if elem name builtin-module-attrs then []
+    else case hash-map/lookup name uattrs of
+      Some uattr -> validate-user-attr uattr SiteModule sp args-opt
+      None ->
+        let suggestion = suggest-attr-typo name (builtin-module-attrs <> unames)
+        in [diag sp (concat-all
+          [ "unknown module attribute `", name, "`", suggestion
+          , ": a module header carries `#[profile \"jpl\"]`, `#[deny-warnings]`, `#[global-allocator(...)]`, `#[hotpatch(...)]`, `#[allow(...)]`, `#[deny(...)]`, `#[meta(...)]`, or an attribute declared with `meta attr ", name, " on Module`"
+          ])]
+
+validate-field-attr: HashMap String UserAttr -> List String -> Span -> String -> List Diagnostic
+validate-field-attr uattrs unames sp raw = case parse-raw-attr raw of
+  Err msg -> [diag sp msg]
+  Ok (name, args-opt) ->
+    if name == "redact" then
+      if has-nonempty-arg args-opt then [diag sp "`#[redact]` takes no arguments"] else []
+    else if elem name ["repr", "json", "meta", "allow", "deny", "key", "check", "foreign-key", "private", "fmt-skip", "fmt_skip"] then
+      []
+    else case hash-map/lookup name uattrs of
+      Some uattr -> validate-user-attr uattr SiteField sp args-opt
+      None ->
+        if elem name builtin-decl-attr-names then
+          [diag sp (concat-all ["`#[", name, "]` is not admitted on a record field"])]
+        else
+          [unknown-attr-diag unames sp name]
+
+unknown-attr-diag: List String -> Span -> String -> Diagnostic
+unknown-attr-diag unames sp name =
+  let suggestion = suggest-attr-typo name (builtin-decl-attr-names <> unames)
+  in diag sp $ concat-all
+    [ "unknown attribute `", name, "`", suggestion
+    , ": outside built-in attributes, an attribute name must be declared with `meta attr ", name
+    , " ...` or `macro name attributes (", name, ") :: ...`"
+    ]
+
+is-valid-repr-item: String -> Bool
+is-valid-repr-item raw =
+  let s = string-strip raw
+  in s == "C"
+    || s == "value"
+    || s == "packed"
+    || (string-starts-with "packed(" s && string-ends-with ")" s)
+    || (string-starts-with "align(" s && string-ends-with ")" s)
+
+is-valid-repr-arg: DeclSite -> Option String -> Bool
+is-valid-repr-arg site args-opt = case args-opt of
+  None -> False
+  Some raw ->
+    let trimmed = string-strip raw
+    in if trimmed == "" then False
+    else if trimmed == "unboxed" || trimmed == "transparent" then True
+    else if trimmed == "niche" then (case site of SiteData -> True; _ -> False)
+    else all is-valid-repr-item (string-split-on "," trimmed)
+
+require-no-arg: Span -> String -> Option String -> List Diagnostic
+require-no-arg sp name args-opt =
+  if has-nonempty-arg args-opt then [diag sp (concat-all ["`#[", name, "]` takes no arguments"])]
+  else []
+
+validate-decl-attr: HashMap String UserAttr -> List String -> DeclSite -> Span -> String -> List Diagnostic
+validate-decl-attr uattrs unames site sp raw = case parse-raw-attr raw of
+  Err msg -> [diag sp msg]
+  Ok (name, args-opt) -> case name of
+    "meta" -> []
+    "weight" -> [weight-placement-diag site sp name]
+    "likely" -> [weight-placement-diag site sp name]
+    "unlikely" -> [weight-placement-diag site sp name]
+    "profile" -> [diag sp "`#[profile \"jpl\"]` annotates a module header"]
+    "unpack" -> [diag sp "`#[unpack]` takes no arguments and applies to a record field"]
+    "nounpack" -> [diag sp "`#[nounpack]` takes no arguments and applies to a record field"]
+    "multishot" -> [diag sp "`#[multishot]` attaches only to an `effect` operation"]
+    "fip" -> [diag sp "unknown attribute `fip`: use `#[alloc(\"in-place\")]` instead"]
+    "direct" ->
+      if (case site of SiteEffect -> False; _ -> True) then
+        [diag sp "`#[direct]` attaches only to an `effect` declaration"]
+      else require-no-arg sp name args-opt
+    "repr" ->
+      if not (is-type-site site) then
+        [diag sp "`#[repr(...)]` attaches to a `data` or `record` declaration"]
+      else if is-paren-nonempty raw "repr" && is-valid-repr-arg site args-opt then []
+      else [diag sp (concat-all ["invalid `#[repr(...)]` attribute `#[", string-strip raw, "]`"])]
+    "derive" ->
+      if not (is-type-site site) then
+        [diag sp "`#[derive(...)]` attaches to a `data` or `record` declaration"]
+      else if is-paren-nonempty raw "derive" then []
+      else [diag sp "`#[derive(...)]` expects a parenthesized list of class names"]
+    "json" ->
+      if not (is-type-site site) then
+        [diag sp "`#[json(...)]` attaches to a `data` or `record` declaration or to a record field"]
+      else if is-paren-nonempty raw "json" then []
+      else [diag sp "`#[json(...)]` expects a parenthesized list of options"]
+    "capability" ->
+      if not (is-type-site site) then
+        [diag sp "`#[capability]` attaches to a `data` or `record` declaration"]
+      else require-no-arg sp name args-opt
+    "hotpatch" -> case site of
+      SiteFn -> []
+      SiteProof -> []
+      SiteRecord -> []
+      SiteModule -> []
+      _ -> [diag sp "`#[hotpatch]` attaches to a module header, record declaration, or function declaration"]
+    "static_mut" -> validate-static-site site sp name
+    "static-mut" -> validate-static-site site sp name
+    "thread_local" -> validate-static-site site sp name
+    "thread-local" -> validate-static-site site sp name
+    "align" -> validate-static-site site sp name
+    "recursion" -> validate-fn-safety-site site sp name
+    "stack" -> validate-fn-safety-site site sp name
+    "max-complexity" -> validate-fn-safety-site site sp name
+    "max-lines" -> validate-fn-safety-site site sp name
+    "assert-min" -> validate-fn-safety-site site sp name
+    "checked-params" -> validate-fn-safety-site site sp name
+    "no-macros" -> case site of
+      SiteFn -> require-no-arg sp name args-opt
+      SiteProof -> require-no-arg sp name args-opt
+      SiteModule -> require-no-arg sp name args-opt
+      _ -> [diag sp "`#[no-macros]` attaches to a module header or function definition"]
+    "trace" ->
+      if is-fn-like-site site then require-no-arg sp name args-opt
+      else [diag sp "`#[trace]` attaches to a function declaration"]
+    "redact" ->
+      if is-fn-like-site site || is-type-site site then require-no-arg sp name args-opt
+      else [diag sp "`#[redact]` attaches to a function, type, or record field"]
+    "no-instrument" -> require-no-arg sp name args-opt
+    "no_instrument" -> require-no-arg sp name args-opt
+    "allow-wrap" -> validate-fn-noarg site sp name args-opt
+    "allow_wrap" -> validate-fn-noarg site sp name args-opt
+    "wrappable" -> validate-fn-noarg site sp name args-opt
+    "constant-time" -> validate-fn-noarg site sp name args-opt
+    "constant_time" -> validate-fn-noarg site sp name args-opt
+    _ -> validate-decl-attr-tail uattrs unames site sp raw name args-opt
+
+validate-decl-attr-tail: HashMap String UserAttr -> List String -> DeclSite -> Span -> String -> String -> Option String -> List Diagnostic
+validate-decl-attr-tail uattrs unames site sp raw name args-opt =
+  if elem name ["noinline", "cold", "multiversion", "diverges", "no-alloc", "no-raw-ptr", "deny-warnings"] then
+    if is-fn-like-site site && string-strip raw == name then []
+    else if not (is-fn-like-site site) then [diag sp (concat-all ["`#[", name, "]` attaches to a function declaration"])]
+    else [diag sp (concat-all ["`#[", name, "]` takes no arguments"])]
+  else if name == "simp" || name == "simplify" then
+    case site of
+      SiteProof | string-strip raw == name -> []
+      SiteProof -> [diag sp (concat-all ["`#[", name, "]` takes no arguments"])]
+      _ -> [diag sp (concat-all ["`#[", name, "]` attaches only to a `proof` declaration"])]
+  else if name == "inline" then
+    if not (is-fn-like-site site) then [diag sp "`#[inline]` is a hint on a function declaration"]
+    else if is-bare-or-paren raw "inline" && (case args-opt of None -> True; Some "always" -> True; Some "never" -> True; _ -> False) then []
+    else [diag sp "`#[inline]` expects no arguments, `(always)`, or `(never)`"]
+  else if elem name ["unroll", "specialize", "decreases"] then
+    if not (is-fn-like-site site) then [diag sp (concat-all ["`#[", name, "]` attaches to a function declaration"])]
+    else if is-bare-or-paren raw name || string-strip raw == "unroll disable" then []
+    else [diag sp (concat-all ["malformed `#[", name, "]` attribute"])]
+  else if name == "alloc" then
+    if not (is-fn-like-site site) then [diag sp "`#[alloc]` attaches to a function declaration"]
+    else if has-nonempty-arg args-opt then []
+    else [diag sp "`#[alloc]` requires a quoted allocation bound"]
+  else if name == "global-allocator" then
+    case site of
+      SiteFn | has-nonempty-arg args-opt -> []
+      SiteForeign | has-nonempty-arg args-opt -> []
+      _ -> [diag sp "`#[global-allocator]` attaches to a module header, function, or `foreign import`"]
+  else if name == "byval" || name == "sret" then
+    case site of
+      SiteForeign -> require-no-arg sp name args-opt
+      _ -> [diag sp (concat-all ["`#[", name, "]` attaches to a `foreign` declaration"])]
+  else if name == "trust-contract" then
+    case site of
+      SiteForeign -> []
+      _ -> [diag sp "`#[trust-contract]` attaches only to a `foreign import` declaration"]
+  else if elem name ["test", "bench", "ignore", "should_fail", "timeout", "retries", "serial", "group", "warmup", "measurement", "samples", "throughput_bytes", "throughput_elements", "check_mutations", "skip_mutations", "mutator"] then
+    case hash-map/lookup name uattrs of
+      Some uattr -> validate-user-attr uattr site sp args-opt
+      None ->
+        if is-fn-like-site site then []
+        else [diag sp (concat-all ["`#[", name, "]` must annotate a function declaration"])]
+  else if name == "tag" then
+    case hash-map/lookup name uattrs of
+      Some uattr -> validate-user-attr uattr site sp args-opt
+      None ->
+        if is-fn-like-site site && has-nonempty-arg args-opt then []
+        else [diag sp "`#[tag(\"...\")]` must annotate a `#[test]` or `#[bench]` function"]
+  else if name == "test_only" || name == "bench_only" || name == "cfg" then
+    if is-fn-like-site site || is-type-site site then []
+    else [diag sp (concat-all ["`#[", name, "]` must annotate a function or type declaration"])]
+  else if name == "compile_fail" || name == "when" then
+    []
+  else if elem name ["route", "codec", "critical", "reads-pii", "rewrite"] then
+    case hash-map/lookup name uattrs of
+      Some uattr -> validate-user-attr uattr site sp args-opt
+      None -> []
+  else if elem name ["key", "check", "foreign-key", "private", "lsp-badge", "widen-after", "check-conflicts", "unchecked-lattice", "allow", "deny", "materialize", "meta-limit", "safe", "noalloc", "zero-assumptions", "fmt-skip", "fmt_skip"] then
+    []
+  else case hash-map/lookup name uattrs of
+    Some uattr -> validate-user-attr uattr site sp args-opt
+    None -> [unknown-attr-diag unames sp name]
+
+weight-placement-diag: DeclSite -> Span -> String -> Diagnostic
+weight-placement-diag site sp name =
+  if is-fn-like-site site then
+    diag sp $ concat-all
+      [ "`#[", name, "]` annotates one alternative of a decision point; a function declaration carries `#[inline]`, `#[noinline]`, `#[unroll(N)]` and `#[cold]`, and a weight on a clause is written between the name and its patterns"
+      ]
+  else
+    diag sp $ concat-all
+      ["`#[", name, "]` annotates a `case` alternative, a function clause, a guard, or an `if` branch"]
+
+validate-static-site: DeclSite -> Span -> String -> List Diagnostic
+validate-static-site site sp name = case site of
+  SiteStatic -> []
+  _ -> [diag sp (concat-all ["`#[", name, "]` attaches to a `static` declaration"])]
+
+validate-fn-safety-site: DeclSite -> Span -> String -> List Diagnostic
+validate-fn-safety-site site sp name =
+  if is-fn-like-site site then []
+  else [diag sp (concat-all ["`#[", name, "]` attaches to a function definition"])]
+
+validate-fn-noarg: DeclSite -> Span -> String -> Option String -> List Diagnostic
+validate-fn-noarg site sp name args-opt =
+  if not (is-fn-like-site site) then [diag sp (concat-all ["`#[", name, "]` attaches to a function declaration"])]
+  else require-no-arg sp name args-opt
+
+-- ---------------------------------------------------------------------------
+-- User-declared `meta attr` attachment & argument validation
+-- ---------------------------------------------------------------------------
+
+validate-user-attr: UserAttr -> DeclSite -> Span -> Option String -> List Diagnostic
+validate-user-attr uattr site sp args-opt =
+  let
+    raw-args = case args-opt of None -> ""; Some s -> string-strip s
+    no-params = is-empty uattr.params && (case uattr.payload of None -> True; Some _ -> False)
+    site-ok = is-empty uattr.targets || any (site-matches-target site) uattr.targets
+  in if not site-ok then
+    let
+      form = if no-params then concat-all ["#[", uattr.name, "]"] else concat-all ["#[", uattr.name, "(...)]"]
+      allowed = join " or to " (map describe-target uattr.targets)
+    in [diag sp (concat-all ["`", form, "` attaches to ", allowed])]
+  else if no-params then
+    if raw-args /= "" then [diag sp (concat-all ["`#[", uattr.name, "]` takes no arguments"])]
+    else []
+  else case uattr.payload of
+    Some payload-ty ->
+      if raw-args == "" && not (is-list-payload-type payload-ty) then
+        [diag sp (concat-all ["`#[", uattr.name, "]` requires a payload argument"])]
+      else validate-attr-scalar-type uattr.name sp payload-ty raw-args
+    None -> validate-user-attr-params uattr sp raw-args
+
+validate-user-attr-params: UserAttr -> Span -> String -> List Diagnostic
+validate-user-attr-params uattr sp raw-args =
+  let expected = length-nat uattr.params
+  in if raw-args == "" then
+    [diag sp (concat-all ["`#[", uattr.name, "]` requires ", nat-to-string expected, " parameter argument(s)"])]
+  else
+    let parts = if expected == 1 then [raw-args] else split-attr-args raw-args
+        actual = length-nat parts
+    in if actual /= expected then
+      [diag sp (concat-all
+        ["`#[", uattr.name, "]` requires ", nat-to-string expected, " parameter argument(s), found ", nat-to-string actual])]
+    else concat-map (validate-one-param uattr.name sp uattr.params) (zip uattr.params parts)
+
+validate-one-param: String -> Span -> List (String, Option TypeExpr) -> ((String, Option TypeExpr), String) -> List Diagnostic
+validate-one-param attr-name sp all-params ((pname, ann-opt), arg-raw) =
+  let (chosen-ann, val-text) = resolve-keyed-or-positional all-params ann-opt pname arg-raw
+  in case chosen-ann of
+    None -> []
+    Some ty -> validate-attr-scalar-type attr-name sp ty val-text
+
+resolve-keyed-or-positional: List (String, Option TypeExpr) -> Option TypeExpr -> String -> String -> (Option TypeExpr, String)
+resolve-keyed-or-positional all-params default-ann pname arg-raw =
+  let trimmed = string-strip arg-raw
+  in case split-top-keyed trimmed of
+    Some (k, v) ->
+      if k == pname then (default-ann, v)
+      else case lookup k all-params of
+        Some other-ann -> (other-ann, v)
+        None -> (default-ann, trimmed)
+    None -> (default-ann, trimmed)
+
+split-top-keyed: String -> Option (String, String)
+split-top-keyed s =
+  if string-starts-with "\"" s then None
+  else case string-index-of "=" s of
+    None -> None
+    Some eq-u ->
+      let key = string-strip (string-take eq-u s)
+          val = string-strip (string-drop (nat-to-u64-clamped (string/length (string-take eq-u s) + 1)) s)
+      in if key /= "" && all (\c -> not (elem c ['(', '"', ' ', '\t'])) (unpack key) then Some (key, val)
+      else None
+
+is-list-payload-type: TypeExpr -> Bool
+is-list-payload-type ty = case ty of
+  TList _ _ -> True
+  TApp _ (TName _ head) _ -> last-type-segment head == "List"
+  _ -> False
+
+last-type-segment: String -> String
+last-type-segment raw =
+  let slash-parts = string-split-on "/" raw
+      after-slash = last-string raw slash-parts
+  in last-string after-slash (string-split-on "." after-slash)
+
+last-string: String -> List String -> String
+last-string fallback xs = case xs of
+  [] -> fallback
+  [one] -> one
+  _ : rest -> last-string fallback rest
+
+unwrap-outer-parens: String -> String
+unwrap-outer-parens raw =
+  let s = string-strip raw
+      n = string/length s
+  in if n >= 2 && string-starts-with "(" s && string-ends-with ")" s then
+    string-strip $ string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 s)
+  else s
+
+validate-attr-scalar-type: String -> Span -> TypeExpr -> String -> List Diagnostic
+validate-attr-scalar-type attr-name sp ty raw =
+  let val = unwrap-outer-parens raw
+  in case ty of
+    TName _ raw-tname ->
+      let tname = last-type-segment raw-tname
+      in if tname == "String" then
+        if string/length val >= 2 && string-starts-with "\"" val && string-ends-with "\"" val then []
+        else [diag sp (concat-all ["`#[", attr-name, "]` expects a `String` literal argument, found `", val, "`"])]
+      else if elem tname ["Nat", "U8", "U16", "U32", "U64", "Usize"] then
+        if is-nat-literal val then []
+        else [diag sp (concat-all ["`#[", attr-name, "]` expects a `", tname, "` integer literal, found `", val, "`"])]
+      else if elem tname ["Int", "I8", "I16", "I32", "I64", "Isize"] then
+        if is-int-literal val then []
+        else [diag sp (concat-all ["`#[", attr-name, "]` expects an `", tname, "` integer literal, found `", val, "`"])]
+      else if tname == "Bool" then
+        if elem val ["True", "False", "true", "false"] then []
+        else [diag sp (concat-all ["`#[", attr-name, "]` expects `True` or `False`, found `", val, "`"])]
+      else []
+    _ -> []
+
+is-nat-literal: String -> Bool
+is-nat-literal raw =
+  let s = string-strip raw
+  in if s == "" then False
+  else if string-starts-with "0x" s || string-starts-with "0X" s then
+    let body = filter (\c -> c /= '_') (unpack (string-drop 2 s))
+    in not (is-empty body) && all is-ascii-hex-digit body
+  else
+    let body = filter (\c -> c /= '_') (unpack s)
+    in not (is-empty body) && all is-ascii-digit body
+
+is-int-literal: String -> Bool
+is-int-literal raw =
+  let s = string-strip raw
+  in if string-starts-with "-" s then is-nat-literal (string-drop 1 s)
+  else is-nat-literal s
+
+-- Split comma-separated attribute arguments respecting quotes and nested brackets.
+split-attr-args: String -> List String
+split-attr-args raw =
+  let trimmed = string-strip raw
+  in if trimmed == "" then []
+  else split-args-loop (unpack trimmed) False False 0 [] []
+
+split-args-loop: List Char -> Bool -> Bool -> Nat -> List Char -> List String -> List String
+split-args-loop cs in-str esc depth cur acc = case cs of
+  [] ->
+    let piece = string-strip (pack (reverse cur))
+    in reverse (if piece == "" then acc else piece : acc)
+  ch : rest ->
+    if in-str then
+      if esc then split-args-loop rest True False depth (ch : cur) acc
+      else if ch == '\\' then split-args-loop rest True True depth (ch : cur) acc
+      else if ch == '"' then split-args-loop rest False False depth (ch : cur) acc
+      else split-args-loop rest True False depth (ch : cur) acc
+    else if ch == '"' then
+      split-args-loop rest True False depth (ch : cur) acc
+    else if elem ch ['(', '[', '{'] then
+      split-args-loop rest False False (depth + 1) (ch : cur) acc
+    else if elem ch [')', ']', '}'] then
+      split-args-loop rest False False (saturating-sub depth 1) (ch : cur) acc
+    else if ch == ',' && depth == 0 then
+      let piece = string-strip (pack (reverse cur))
+      in split-args-loop rest False False 0 [] (if piece == "" then acc else piece : acc)
+    else
+      split-args-loop rest False False depth (ch : cur) acc
+
+-- ---------------------------------------------------------------------------
+-- Edit-distance typo suggestions (<= 2 edits)
+-- ---------------------------------------------------------------------------
+
+suggest-attr-typo: String -> List String -> String
+suggest-attr-typo unknown candidates =
+  case best-typo-match unknown candidates None of
+    Some (best, _) -> concat-all ["; did you mean `#[", best, "]`?"]
+    None -> ""
+
+best-typo-match: String -> List String -> Option (String, Nat) -> Option (String, Nat)
+best-typo-match unknown cands best = case cands of
+  [] -> best
+  cand : rest ->
+    if cand == unknown then best-typo-match unknown rest best
+    else
+      let d = edit-distance unknown cand
+          next =
+            if d > 2 then best
+            else case best of
+              None -> Some (cand, d)
+              Some (_, bd) -> if d < bd then Some (cand, d) else best
+      in best-typo-match unknown rest next
+
+min3: Nat -> Nat -> Nat -> Nat
+min3 a b c =
+  let ab = if a <= b then a else b
+  in if ab <= c then ab else c
+
+edit-distance: String -> String -> Nat
+edit-distance a b =
+  let s = unpack a
+      t = unpack b
+      init = iota-row (length-nat t) 0
+  in last-row-cell (lev-rows s t init 1)
+
+iota-row: Nat -> Nat -> List Nat
+iota-row limit cur =
+  if cur > limit then []
+  else cur : iota-row limit (cur + 1)
+
+last-row-cell: List Nat -> Nat
+last-row-cell xs = case xs of
+  [] -> 0
+  [x] -> x
+  _ : rest -> last-row-cell rest
+
+lev-rows: List Char -> List Char -> List Nat -> Nat -> List Nat
+lev-rows s t prev-row i = case s of
+  [] -> prev-row
+  sc : srest ->
+    let next-row = lev-cols sc t prev-row i i []
+    in lev-rows srest t next-row (i + 1)
+
+lev-cols: Char -> List Char -> List Nat -> Nat -> Nat -> List Nat -> List Nat
+lev-cols sc t prev-row prev-left first-cell rev = case (t, prev-row) of
+  (tc : trest, pdiag : ptop : prest) ->
+    let cost = if sc == tc then 0 else 1
+        cell = min3 (ptop + 1) (prev-left + 1) (pdiag + cost)
+    in lev-cols sc trest (ptop : prest) cell first-cell (cell : rev)
+  _ -> first-cell : reverse rev
