@@ -94,6 +94,15 @@ fn imported_polymorphic_and_conditional_instance_methods_call_directly() {
 }
 
 #[test]
+fn region_parameter_does_not_prevent_specialisation() {
+    let source = common::cinch_corpus::source("direct_apply_pe", "region_parameter_does_not_prevent_specialisation");
+    let opts = DriverOptions::default();
+    build_and_run("direct-region-run", source, &opts);
+    let text = ir("direct-region-ir", source, &opts);
+    assert_eq!(main_apply_count(&text), 0, "`add-scores` must call `Score_Bool.score` directly");
+}
+
+#[test]
 fn local_conditional_instance_and_self_method_call_directly() {
     let source = common::cinch_corpus::source("direct_apply_pe", "local_conditional_instance_and_self_method_call_directly");
     let opts = DriverOptions::default();

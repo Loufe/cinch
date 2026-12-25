@@ -2,8 +2,9 @@
 --
 -- Specializes constrained definitions (`forall c. (Cipher c) => ...`) called
 -- via `CQualifiedUse` with concrete types and static `CEInstance` evidence
--- trees into monomorphic `$dictN` clones (`openings = []`, `givens = []`),
--- turning recursive generic typeclass loops into direct register loops whose
+-- trees into `$dictN` clones without `givens`. Only the regions stay parameters:
+-- inside `run-mut` they are never concrete, and they don't exist at run time.
+-- This turns recursive generic typeclass loops into direct register loops whose
 -- inner `CMethod` calls carry static `CEInstance` dictionaries and unfold
 -- straight down to user or stdlib `prim` target-IR fragments.
 
@@ -12,26 +13,21 @@ import data/hash-map as hash-map
 import cinch/nominal (GlobalSymbol)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreEvidence, CoreGiven, CoreTerm)
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types, opening-value-types)
-import cinch/type/syntax (Quant, URigid, UType, type-text)
-import cinch/type/subst (substitute-rigid-types)
-import cinch/type (mono, scheme-body, scheme-params, substitute-bound)
+import cinch/type/syntax (KRegion, Quant, URigid, UType, type-text)
+import cinch/type/subst (kind-equal, substitute-rigid-types)
+import cinch/type (MkScheme, scheme-body, scheme-params, substitute-bound)
 import cinch/partial-eval/domain (pe-has-usage-arrow, pe-term-nodes, pe-types-closed)
 import cinch/partial-eval/online (pe-ev-is-instance, pe-ev-is-static, pe-subst-evidences-body)
 import data/hash-map (HashMap, empty)
-import data/list (all, any, is-empty, length-nat, lookup, map, reverse)
+import data/list (all, any, filter, is-empty, length-nat, lookup, map, partition, reverse, zip)
 import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with)
 import algebra/semigroup
 
 export pe-specialize-dicts
 
-data PeDictClone = {
-  clone-name: String,
-  clone-ty: UType,
-}
-
 data PeDictState = {
-  memo: HashMap String PeDictClone,
+  memo: HashMap String String,
   per-callee: HashMap String Nat,
   made: Nat,
   clones: list/List CoreDefinition,
@@ -71,6 +67,15 @@ pe-index-dict-eligible defs acc = case defs of
   d : rest ->
     let next = if pe-dict-eligible d then hash-map/insert (d.name) d acc else acc in
     pe-index-dict-eligible rest next
+
+pe-is-region-param: Quant -> Bool
+pe-is-region-param q = kind-equal (q.kind) KRegion
+
+-- The regions among the type arguments, and the types that a clone fixes.
+pe-split-regions: CoreDefinition -> list/List UType -> (list/List UType, list/List UType)
+pe-split-regions def actuals =
+  let (regions, fixed) = partition (\(q, _) -> pe-is-region-param q) (zip (scheme-params (def.scheme)) actuals)
+  in (map (\(_, ty) -> ty) regions, map (\(_, ty) -> ty) fixed)
 
 pe-types-key: list/List UType -> String
 pe-types-key tys = case tys of
@@ -113,13 +118,15 @@ pe-quant-subst-pairs qs openings actuals = case (qs, actuals) of
   other -> None
 
 #[diverges]
-pe-redirect-dict-self: String -> String -> String -> String -> UType -> CoreTerm -> CoreTerm
-pe-redirect-dict-self callee tkey ekey cname cty term =
-  let go = pe-redirect-dict-self callee tkey ekey cname cty in
+pe-redirect-dict-self: CoreDefinition -> String -> String -> String -> CoreTerm -> CoreTerm
+pe-redirect-dict-self def tkey ekey cname term =
+  let go = pe-redirect-dict-self def tkey ekey cname in
   case term of
-    CQualifiedUse sp _ (GlobalSymbol name) "value" actuals evs
-      | name == callee && pe-types-closed actuals && all pe-ev-is-static evs && pe-types-key actuals == tkey && pe-evs-key evs == ekey ->
-        CUse sp cty (GlobalSymbol cname) "value" []
+    CQualifiedUse sp ty (GlobalSymbol name) "value" actuals evs | name == def.name ->
+      let (regions, fixed) = pe-split-regions def actuals in
+      if pe-types-closed fixed && all pe-ev-is-static evs && pe-types-key fixed == tkey && pe-evs-key evs == ekey
+        then CUse sp ty (GlobalSymbol cname) "value" regions
+        else term
     CApply sp ty f x -> CApply sp ty (go f) (go x)
     CApplyEff sp ty row f x -> CApplyEff sp ty row (go f) (go x)
     CErasedApply sp ty row f w -> CErasedApply sp ty row (go f) (go w)
@@ -157,64 +164,66 @@ pe-redirect-dict-self callee tkey ekey cname cty term =
     CDecision sp ty pred c -> CDecision sp ty pred (go c)
     other -> term
 
-pe-instantiate-dict-clauses: (UType -> UType) -> list/List CoreGiven -> list/List CoreEvidence -> String -> String -> String -> String -> UType -> list/List CoreClause -> Option (list/List CoreClause)
-pe-instantiate-dict-clauses rsubst givens evidence callee tkey ekey cname cty clauses = case clauses of
+pe-instantiate-dict-clauses: (UType -> UType) -> CoreDefinition -> list/List CoreEvidence -> String -> String -> String -> list/List CoreClause -> Option (list/List CoreClause)
+pe-instantiate-dict-clauses rsubst def evidence tkey ekey cname clauses = case clauses of
   [] -> Some []
   (CoreClause csp pats body) : rest ->
     let pats1 = map (map-pattern-types rsubst) pats
         body1 = map-term-types rsubst body
-    in case (pe-subst-evidences-body givens evidence body1, pe-instantiate-dict-clauses rsubst givens evidence callee tkey ekey cname cty rest) of
+    in case (pe-subst-evidences-body (def.givens) evidence body1, pe-instantiate-dict-clauses rsubst def evidence tkey ekey cname rest) of
       (Some body2, Some more) ->
-        let body3 = pe-redirect-dict-self callee tkey ekey cname cty body2 in
+        let body3 = pe-redirect-dict-self def tkey ekey cname body2 in
         Some ((CoreClause csp pats1 body3) : more)
       other -> None
 
-pe-get-or-make-dict-clone: CoreDefinition -> list/List UType -> list/List CoreEvidence -> PeDictState -> (PeDictState, Option PeDictClone)
-pe-get-or-make-dict-clone def actuals evidence st =
+pe-get-or-make-dict-clone: CoreDefinition -> list/List UType -> list/List CoreEvidence -> PeDictState -> (PeDictState, Option String)
+pe-get-or-make-dict-clone def fixed evidence st =
   let callee = def.name
-      tkey = pe-types-key actuals
+      tkey = pe-types-key fixed
       ekey = pe-evs-key evidence
       key = callee <> "|" <> tkey <> "|" <> ekey
   in case hash-map/lookup key (st.memo) of
-    Some info -> (st, Some info)
+    Some cname -> (st, Some cname)
     None ->
       let base-callee = pe-dict-base-name callee
           count = case hash-map/lookup base-callee (st.per-callee) of Some n -> n; None -> 0
+          (region-params, params) = partition pe-is-region-param (scheme-params (def.scheme))
       in if st.made >= 96 || count >= 8 then (st, None)
-      else case pe-quant-subst-pairs (scheme-params (def.scheme)) (def.openings) actuals of
+      else case pe-quant-subst-pairs params (def.openings) fixed of
         None -> (st, None)
         Some (bpairs, rpairs) ->
           let cname = callee <> "$dict" <> nat-to-string (st.made)
-              concrete-ty = substitute-bound bpairs (scheme-body (def.scheme))
+              scheme = MkScheme region-params (substitute-bound bpairs (scheme-body (def.scheme)))
+              openings = filter (\(id, _) -> any (\q -> (q: Quant).id == id) region-params) (def.openings)
               rsubst = substitute-rigid-types rpairs
-          in case pe-instantiate-dict-clauses rsubst (def.givens) evidence callee tkey ekey cname concrete-ty (def.clauses) of
+          in case pe-instantiate-dict-clauses rsubst def evidence tkey ekey cname (def.clauses) of
             None -> (st, None)
             Some new-clauses ->
-              let clone-def = CoreDefinition (def.s) cname (mono concrete-ty) [] [] [] new-clauses
-                  info = PeDictClone cname concrete-ty
+              let clone-def = CoreDefinition (def.s) cname scheme openings [] [] new-clauses
                   next-st = PeDictState
-                    (hash-map/insert key info (st.memo))
+                    (hash-map/insert key cname (st.memo))
                     (hash-map/insert base-callee (count + 1) (st.per-callee))
                     (st.made + 1)
                     (clone-def : (st.clones))
                     True
-              in (next-st, Some info)
+              in (next-st, Some cname)
 
 #[diverges]
 pe-dict-rw-term: HashMap String CoreDefinition -> PeDictState -> CoreTerm -> (PeDictState, CoreTerm)
 pe-dict-rw-term eligible st term = case term of
-  CQualifiedUse sp _ (GlobalSymbol name) "value" actuals evidence ->
+  CQualifiedUse sp ty (GlobalSymbol name) "value" actuals evidence ->
     case hash-map/lookup name eligible of
       Some def | length-nat actuals == length-nat (scheme-params (def.scheme))
                  && length-nat evidence == length-nat (def.givens)
-                 && pe-types-closed actuals
                  && any pe-ev-is-instance evidence
                  && all pe-ev-is-static evidence ->
-        (case pe-get-or-make-dict-clone def actuals evidence st of
-          (st1, Some info) ->
+        let (regions, fixed) = pe-split-regions def actuals in
+        if not (pe-types-closed fixed) then (st, term)
+        else case pe-get-or-make-dict-clone def fixed evidence st of
+          (st1, Some cname) ->
             let st2 = PeDictState (st1.memo) (st1.per-callee) (st1.made) (st1.clones) True in
-            (st2, CUse sp (info.clone-ty) (GlobalSymbol (info.clone-name)) "value" [])
-          (st1, None) -> (st1, term))
+            (st2, CUse sp ty (GlobalSymbol cname) "value" regions)
+          (st1, None) -> (st1, term)
       other -> (st, term)
   CApply sp ty f x ->
     case pe-dict-rw-term eligible st f of
