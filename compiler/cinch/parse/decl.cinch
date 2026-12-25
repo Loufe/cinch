@@ -130,7 +130,7 @@ decls-loop-f fuel toks src fix acc =
           None -> case json-attribute text of
             Some jres -> derive-attr-decl (fuel - 1) (sp-of t) (Ok []) [(sp-of t, jres)] None False rest src fix acc
             None -> case hotpatch-attribute text of
-              Some hp -> hotpatch-decl (fuel - 1) (sp-of t) hp rest src fix acc
+              Some hp -> hotpatch-decl (fuel - 1) (sp-of t) hp [] rest src fix acc
               None -> case repr-arguments text of
                 Some args | (args == "unboxed") || args == "transparent" || args == "niche" -> wrapper-decl (fuel - 1) (sp-of t) args rest src fix acc
                 Some args | has-repr-item "unboxed" (string-split-on "," args) -> wrapper-decl (fuel - 1) (sp-of t) "unboxed" rest src fix
@@ -145,7 +145,7 @@ decls-loop-f fuel toks src fix acc =
                   Some parsed -> static-attr-decl (fuel - 1) (sp-of t) None None None parsed rest src fix acc
                   None -> (case inline-attribute text of
                     -- A stack of contracts is read as one, whichever comes first.
-                    Some ("recurrence", _) | contract-follows rest -> meta-attr-decl (fuel - 1) (sp-of t) [text] rest src fix acc
+                    Some ("recurrence", _) | contract-follows rest -> meta-attr-decl (fuel - 1) [(sp-of t, text)] rest src fix acc
                     Some (family, hint) -> function-hint-decl (fuel - 1) [(sp-of t, family, hint)] [] [] [] rest src fix acc
                     None -> (case test-attribute text of
                       Some item -> function-hint-decl (fuel - 1) [] [(sp-of t, item)] [] [] rest src fix acc
@@ -155,7 +155,7 @@ decls-loop-f fuel toks src fix acc =
                           Some ma -> function-hint-decl (fuel - 1) [] [] [] [(sp-of t, ma)] rest src fix acc
                           None -> case when-attribute (sp-of t) text of
                             Some wres -> when-attr-decl (fuel - 1) (sp-of t) wres rest src fix acc
-                            None -> meta-attr-decl (fuel - 1) (sp-of t) [text] rest src fix acc))))))
+                            None -> meta-attr-decl (fuel - 1) [(sp-of t, text)] rest src fix acc))))))
       TEOF -> POk (finish-declarations fix acc) toks
       _ -> decl-step (fuel - 1) toks src fix acc
     [] -> POk (finish-declarations fix acc) []
@@ -165,28 +165,30 @@ contract-follows toks = case field-attribute-tail toks of
   t : _ -> (case lt-token t of TAttr text -> is-contract-attribute text; _ -> False)
   [] -> False
 
-finalize-hotpatch-decl: Span -> Result String HotpatchSpec -> Decl -> List Decl -> List Decl
-finalize-hotpatch-decl site hp d acc = case hp of
-  Err msg -> d : (DHotpatch site (Err msg)) : acc
-  Ok (MkHotpatchSpec _ _ slot strat st-repr ver) -> case d of
-    DRecord _ name _ _ ->
-      let final-slot = if slot == "" then name else slot in
-      d : (DHotpatch site (Ok (MkHotpatchSpec "state" name final-slot strat st-repr ver))) : acc
-    DSig _ name _ ->
-      let final-slot = if slot == "" then name else slot in
-      d : (DInlineHint site name (Ok "noinline")) : (DHotpatch site (Ok (MkHotpatchSpec "fn" name final-slot strat st-repr ver))) : acc
-    DFun _ name _ ->
-      let final-slot = if slot == "" then name else slot in
-      d : (DInlineHint site name (Ok "noinline")) : (DHotpatch site (Ok (MkHotpatchSpec "fn" name final-slot strat st-repr ver))) : acc
-    other ->
-      d : (DHotpatch site (Err "`#[hotpatch]` attaches to a module header, record declaration, or function declaration")) : acc
+finalize-hotpatch-decl: Span -> Result String HotpatchSpec -> List (Span, String) -> Decl -> List Decl -> List Decl
+finalize-hotpatch-decl site hp extra d acc =
+  let wrapped = wrap-meta-attrs (reverse extra) d
+  in case hp of
+    Err msg -> wrapped : (DHotpatch site (Err msg)) : acc
+    Ok (MkHotpatchSpec _ _ slot strat st-repr ver) -> case d of
+      DRecord _ name _ _ ->
+        let final-slot = if slot == "" then name else slot in
+        wrapped : (DHotpatch site (Ok (MkHotpatchSpec "state" name final-slot strat st-repr ver))) : acc
+      DSig _ name _ ->
+        let final-slot = if slot == "" then name else slot in
+        wrapped : (DInlineHint site name (Ok "noinline")) : (DHotpatch site (Ok (MkHotpatchSpec "fn" name final-slot strat st-repr ver))) : acc
+      DFun _ name _ ->
+        let final-slot = if slot == "" then name else slot in
+        wrapped : (DInlineHint site name (Ok "noinline")) : (DHotpatch site (Ok (MkHotpatchSpec "fn" name final-slot strat st-repr ver))) : acc
+      other ->
+        wrapped : (DHotpatch site (Err "`#[hotpatch]` attaches to a module header, record declaration, or function declaration")) : acc
 
 #[decreases(fuel)]
-hotpatch-decl: Nat -> Span -> Result String HotpatchSpec -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
-hotpatch-decl fuel site hp toks src fix acc =
+hotpatch-decl: Nat -> Span -> Result String HotpatchSpec -> List (Span, String) -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
+hotpatch-decl fuel site hp extra toks src fix acc =
   if fuel == 0 then PBad
   else case toks of
-    t : rest -> if lt-virtual t && is-punct-t (lt-token t) ";" then hotpatch-decl (fuel - 1) site hp rest src fix acc
+    t : rest -> if lt-virtual t && is-punct-t (lt-token t) ";" then hotpatch-decl (fuel - 1) site hp extra rest src fix acc
       else case lt-token t of
         TAttr text -> case repr-arguments text of
           Some args -> case parse-decl-recover-f (fuel - 1) (field-attribute-tail rest) src fix of
@@ -195,11 +197,13 @@ hotpatch-decl fuel site hp toks src fix acc =
                     DRecord _ name _ fields -> (DWrapperLayout (sp-of t) name args (map fst fields)) : acc
                     DData _ name _ _ -> (DWrapperLayout (sp-of t) name args []) : acc
                     _ -> acc in
-              decls-loop-f (fuel - 1) tail src fix (finalize-hotpatch-decl site hp d with-repr)
+              decls-loop-f (fuel - 1) tail src fix (finalize-hotpatch-decl site hp extra d with-repr)
             PBad -> PBad
-          None -> hotpatch-decl (fuel - 1) site hp (field-attribute-tail rest) src fix acc
+          None ->
+            let next-extra = if is-contract-attribute text then extra else (sp-of t, text) : extra
+            in hotpatch-decl (fuel - 1) site hp next-extra (field-attribute-tail rest) src fix acc
         _ -> case parse-decl-recover-f (fuel - 1) toks src fix of
-          POk d tail -> decls-loop-f (fuel - 1) tail src fix (finalize-hotpatch-decl site hp d acc)
+          POk d tail -> decls-loop-f (fuel - 1) tail src fix (finalize-hotpatch-decl site hp extra d acc)
           PBad -> PBad
     [] -> PBad
 
@@ -259,22 +263,22 @@ nullary-foreign-import site abi symbol name row result written =
   , DSig site name written
   , DFun site name [([], EApp site (EVar site entry) (EUnit site))]]
 
-wrap-meta-attrs: Span -> List String -> Decl -> Decl
-wrap-meta-attrs site attrs d = case attrs of
+wrap-meta-attrs: List (Span, String) -> Decl -> Decl
+wrap-meta-attrs attrs d = case attrs of
   [] -> d
-  a : rest -> DGeneratedGroup site meta-attr-marker-owner a (decl-spine site [wrap-meta-attrs site rest d])
+  (site, a) : rest -> DGeneratedGroup site meta-attr-marker-owner a (decl-spine site [wrap-meta-attrs rest d])
 
 #[decreases(fuel)]
-meta-attr-decl: Nat -> Span -> List String -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
-meta-attr-decl fuel site attrs toks src fix acc =
+meta-attr-decl: Nat -> List (Span, String) -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
+meta-attr-decl fuel attrs toks src fix acc =
   if fuel == 0 then PBad
   else case toks of
     t : rest -> if lt-virtual t && is-punct-t (lt-token t) ";" then
-      meta-attr-decl (fuel - 1) site attrs rest src fix acc
+      meta-attr-decl (fuel - 1) attrs rest src fix acc
       else case lt-token t of
-        TAttr text -> meta-attr-decl (fuel - 1) site (text : attrs) rest src fix acc
+        TAttr text -> meta-attr-decl (fuel - 1) ((sp-of t, text) : attrs) rest src fix acc
         other -> case parse-decl-recover-f (fuel - 1) toks src fix of
-          POk d tail -> decls-loop-f (fuel - 1) tail src fix ((wrap-meta-attrs site (reverse attrs) d) : acc)
+          POk d tail -> decls-loop-f (fuel - 1) tail src fix ((wrap-meta-attrs (reverse attrs) d) : acc)
           PBad -> PBad
     [] -> PBad
 
