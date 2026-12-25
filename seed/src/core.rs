@@ -5389,11 +5389,6 @@ pub struct Program {
     /// generation emits branchless `Release` and unconditional `Reuse` for
     /// them (when not in `--rc-debug` mode and not receiving a frame block).
     pub unique_releases: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>>,
-    /// Per unit, local binder IDs whose intrinsic type multiplicity is `%1` or
-    /// `%aff` (`type_mult(τ) in {%1, %aff}`): every live heap block stored in
-    /// these locals is guaranteed to have `rc == 1`, including across module
-    /// boundaries and inside `Class::TObj` sum branches.
-    pub type_unique_locals: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>>,
     /// Function unit names whose return type has `type_mult(τ) in {%1, %aff}`
     /// (including imported external declarations), guaranteeing `rc == 1`.
     pub type_returns_unique: std::collections::BTreeSet<String>,
@@ -5570,7 +5565,6 @@ impl Program {
             odr_units: Vec::new(),
             value_layouts: Vec::new(),
             unique_releases: Default::default(),
-            type_unique_locals: Default::default(),
             type_returns_unique: Default::default(),
             deep_unique_spawn_closures: Default::default(),
             poly_niche: Default::default(),
@@ -5633,7 +5627,6 @@ impl Program {
             odr_units: self.odr_units.clone(),
             value_layouts: self.value_layouts.clone(),
             unique_releases: self.unique_releases.clone(),
-            type_unique_locals: self.type_unique_locals.clone(),
             type_returns_unique: self.type_returns_unique.clone(),
             deep_unique_spawn_closures: self.deep_unique_spawn_closures.clone(),
             poly_niche: self.poly_niche.clone(),
@@ -12674,7 +12667,6 @@ mod tests {
             private_modules: Vec::new(),
             odr_units: Vec::new(),
             unique_releases: Default::default(),
-            type_unique_locals: Default::default(),
             type_returns_unique: Default::default(),
             deep_unique_spawn_closures: Default::default(),
             poly_niche: Default::default(),
@@ -12756,7 +12748,6 @@ mod tests {
             private_modules: Vec::new(),
             odr_units: Vec::new(),
             unique_releases: Default::default(),
-            type_unique_locals: Default::default(),
             type_returns_unique: Default::default(),
             deep_unique_spawn_closures: Default::default(),
             poly_niche: Default::default(),

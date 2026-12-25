@@ -3604,20 +3604,13 @@ fn finalize_fn(
     };
     let body = lower(&body, cx);
     cx.finish()?;
-    {
-        let mut tu = std::collections::BTreeSet::new();
-        for (new_l, orig_l) in &cx.orig {
+    for (new_l, orig_l) in &cx.orig {
+        if new_l.0 < params.len() && !meta.unique_params.contains(&new_l.0) {
             if let Some(ty) = cx.ck.local_tys.get(orig_l) {
                 if cx.ck.is_unique_ty(ty) {
-                    if new_l.0 < params.len() && !meta.unique_params.contains(&new_l.0) {
-                        meta.unique_params.push(new_l.0);
-                    }
-                    tu.insert(new_l.0);
+                    meta.unique_params.push(new_l.0);
                 }
             }
-        }
-        if !tu.is_empty() {
-            cx.ck.type_unique_locals_acc.borrow_mut().insert(id.to_string(), tu);
         }
     }
     if let Some((def_sp, ref tree)) = span_tree {
@@ -8694,8 +8687,6 @@ struct Checker {
     opaque_data_ctors: HashSet<(String, String)>,
     /// Monomorphic single-constructor `%1`/`%aff` wrappers eligible for automatic headerless unboxing.
     auto_unbox_candidates: Vec<(String, String, ast::Span)>,
-    /// Per lowered unit, local IDs whose static type is `%1` or `%aff`.
-    type_unique_locals_acc: RefCell< std::collections::BTreeMap<String, std::collections::BTreeSet<usize>> >,
     /// Lifted `spawn` closure worker units whose counted captures are all `DeepUnique`.
     deep_unique_spawn_closures_acc: RefCell<std::collections::BTreeSet<String>>,
     /// Memoized 0-ary nominal `type_mult` results keyed by `(types.len(), type_mults.len())`.
@@ -9873,7 +9864,6 @@ impl Checker {
             opaque_data_modules: HashSet::new(),
             opaque_data_ctors: HashSet::new(),
             auto_unbox_candidates: Vec::new(),
-            type_unique_locals_acc: RefCell::new(Default::default()),
             deep_unique_spawn_closures_acc: RefCell::new(Default::default()),
             type_mult_0ary_cache: RefCell::new(Default::default()),
             effect_ops: HashMap::new(),

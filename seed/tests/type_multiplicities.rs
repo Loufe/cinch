@@ -267,6 +267,15 @@ fn copy_and_share_exclude_linear_and_affine_types_while_allowing_move_transfer()
 }
 
 #[test]
+fn a_shared_value_survives_a_call_that_also_takes_a_linear_token() {
+    expect_run(
+        "shared-value-beside-linear-token",
+        common::cinch_corpus::source("type_multiplicities", "a_shared_value_survives_a_call_that_also_takes_a_linear_token"),
+        0,
+    );
+}
+
+#[test]
 fn perceus_uniqueness_elides_rc_branches_and_unboxes_single_word_handles() {
     let dir = make_project_dir("perceus-bypass");
     std::fs::write(
