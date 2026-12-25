@@ -318,6 +318,15 @@ fn lint_perf_hlint_house_style_and_slop_packs() {
     ] {
         assert!(p_out.contains(rule), "missing `{rule}` in perf output:\n{p_out}");
     }
+    assert_eq!(
+        p_out.matches("perf/quadratic-nub").count(),
+        1,
+        "2-arg `nub hashed` in `dedup-good` must not trigger `perf/quadratic-nub`:\n{p_out}"
+    );
+    assert!(
+        p_out.contains("import data/distinct and use `nub hashed` or `nub ordered`"),
+        "expected `data/distinct` guidance on `perf/quadratic-nub`:\n{p_out}"
+    );
 
     // 2. HLint idiom pack + default house style (`application_chains = "preserve"`).
     // Hints exit 0 by default, and exit 1 when promoted to warnings via `-W idiom`.

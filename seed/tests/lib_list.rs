@@ -102,3 +102,9 @@ fn list_bounded_generators_and_subsequences() {
         common::cinch_corpus::source("lib_list", "list_bounded_generators_and_subsequences"),
     );
 }
+
+#[test]
+fn distinct_strategies_and_containers() {
+    let src = common::cinch_corpus::source("lib_list", "distinct_strategies_and_containers");
+    assert_eq!(run_source(src), Ok(0));
+}

@@ -1,0 +1,210 @@
+-- expect: run 0
+import algebra/semigroup ((<>))
+import category/filterable (
+  Filterable, compact, filter, filter-applicative, filter-map, partition-map, traverse-filter
+)
+import data/array-list (
+  ArrayList, arraylist-drop, arraylist-from-list, arraylist-take, arraylist-to-list
+)
+import data/hash (Hash)
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list (iterate)
+import data/list as list
+import data/map (Bin, Map, Tip)
+import data/map as ord-map
+import data/mutable (run-mut)
+import data/mutable/var as var
+import data/vector (Vector)
+import data/vector as vector
+
+-- A key type with NO `Eq`, `Ord`, or `Hash` instance, proving `Filterable (Map k)`
+-- and `Filterable (HashMap k)` transform structure with zero key constraints!
+data OpaqueKey
+  | OpaqueKey: Int -> OpaqueKey
+
+-- Key type with deliberate hash collisions to verify `Filterable (HashMap k)`
+-- handles `SBinMany` collision buckets accurately (including demoting 2->1->0).
+data CollKey
+  | CollKey: Int -> CollKey
+
+instance Eq_CollKey: Eq CollKey
+  (==) a b = case (a, b) of
+    (CollKey x, CollKey y) -> x == y
+  (/=) a b = if a == b then False else True
+
+instance Hash_CollKey: Hash CollKey
+  hash _ = 7
+
+even-int?: Int -> Bool
+even-int? x = (x / 2) * 2 == x
+
+half-even: Int -> Option Int
+half-even x = if even-int? x then Some (x / 2) else None
+
+classify-sign: Int -> Result Int Int
+classify-sign x = if x < 0 then Err (0 - x) else Ok (x * 10)
+
+checked-pos-even: Int -> Result String (Option Int)
+checked-pos-even x =
+  if x < 0 then Err ("neg:" <> int-to-string x)
+  else if even-int? x then Ok (Some (x / 2))
+  else Ok None
+
+checked-keep-small: Int -> Result String Bool
+checked-keep-small x =
+  if x > 100 then Err ("big:" <> int-to-string x)
+  else Ok (even-int? x)
+
+run-list-eff: (List Int, Int)
+run-list-eff = run-mut (do
+  acc <- var/new (0: Int)
+  kept <- filter-map
+    (\x -> do
+      prev <- var/read acc
+      var/write acc (prev * 10 + x)
+      half-even x)
+    [1, 2, 3, 4]
+  order <- var/read acc
+  (kept, order))
+
+run-map-eff: Map String Int -> (List (String, Int), Int)
+run-map-eff ord-m = run-mut (do
+  trace <- var/new (0: Int)
+  m1 <- filter
+    (\v -> do
+      t <- var/read trace
+      var/write trace (t * 10 + v)
+      even-int? v)
+    ord-m
+  t-final <- var/read trace
+  (ord-map/to-list m1, t-final))
+
+run-arraylist-eff: (List Int, Int)
+run-arraylist-eff = run-mut (do
+  seen <- var/new (0: Int)
+  out <- filter
+    (\x -> do
+      s <- var/read seen
+      var/write seen (s + x)
+      even-int? x)
+    (arraylist-from-list [1, 2, 3, 4])
+  total <- var/read seen
+  (arraylist-to-list out, total))
+
+check-list-and-option: Int
+check-list-and-option =
+  let
+    xs = [1, 2, 3, 4, 5, 6]
+    opts = [Some 10, None, Some 20, None, Some 30]
+    (negs, nonnegs) = partition-map classify-sign [-3, 2, -1, 0, 4]
+    eff-res = run-list-eff
+    ok =
+      filter even-int? xs == [2, 4, 6]
+        && filter-map half-even xs == [1, 2, 3]
+        && compact opts == [10, 20, 30]
+        && negs == [3, 1]
+        && nonnegs == [20, 0, 40]
+        && eff-res == ([1, 2], 1234)
+        && traverse-filter checked-pos-even [2, 3, 4] == Ok [1, 2]
+        && traverse-filter checked-pos-even [2, -5, 4, -9] == Err "neg:-5"
+        && filter-applicative checked-keep-small [1, 2, 3, 4] == Ok [2, 4]
+        && filter-applicative checked-keep-small [2, 200, 300] == Err "big:200"
+        && filter even-int? (Some 4) == Some 4
+        && filter even-int? (Some 3) == None
+        && filter even-int? (None: Option Int) == None
+        && compact (Some (Some 9)) == Some 9
+        && compact (Some (None: Option Int)) == None
+        && traverse-filter checked-pos-even (Some 6) == Ok (Some 3)
+        && traverse-filter checked-pos-even (Some (-2)) == Err "neg:-2"
+        && traverse-filter checked-pos-even (None: Option Int) == Ok None
+  in if ok then 0 else 1
+
+check-map-and-hashmap: Int
+check-map-and-hashmap =
+  let
+    -- Hand-built BST over `OpaqueKey` (which lacks `Ord` and `Eq`!)
+    raw-map =
+      Bin (OpaqueKey 2) (2: Int)
+        (Bin (OpaqueKey 1) 1 Tip Tip)
+        (Bin (OpaqueKey 3) 4 Tip Tip)
+    filtered-raw = filter even-int? raw-map
+    mapped-raw = filter-map half-even raw-map
+    ord-m = ord-map/from-pairs [("b", 2), ("a", 1), ("d", 4), ("c", 3)]
+    ord-eff = run-map-eff ord-m
+    -- `HashMap` with colliding keys in a single `SBinMany` bucket
+    hm =
+      hash-map/from-pairs
+        [ (CollKey 1, 1)
+        , (CollKey 2, 2)
+        , (CollKey 3, 3)
+        , (CollKey 4, 4)
+        ]
+    hm-even = filter even-int? hm
+    hm-single = filter (\v -> v == 4) hm
+    hm-none = filter (\_ -> False) hm
+    ok =
+      ord-map/values filtered-raw == [2, 4]
+        && ord-map/values mapped-raw == [1, 2]
+        && ord-eff == ([("b", 2), ("d", 4)], 1234)
+        && (case traverse-filter checked-pos-even ord-m of
+              Ok m2 -> ord-map/to-list m2 == [("b", 1), ("d", 2)]
+              Err _ -> False)
+        && (case traverse-filter checked-pos-even (ord-map/from-pairs [("a", -1), ("b", -2)]) of
+              Err msg -> msg == "neg:-1"
+              Ok _ -> False)
+        && hash-map/size hm-even == 2
+        && hash-map/lookup (CollKey 2) hm-even == Some 2
+        && hash-map/lookup (CollKey 4) hm-even == Some 4
+        && hash-map/lookup (CollKey 1) hm-even == None
+        && hash-map/size hm-single == 1
+        && hash-map/lookup (CollKey 4) hm-single == Some 4
+        && hash-map/is-empty hm-none
+        && (case traverse-filter checked-pos-even hm of
+              Ok hm2 -> hash-map/size hm2 == 2 && hash-map/lookup (CollKey 4) hm2 == Some 2
+              Err _ -> False)
+  in if ok then 0 else 2
+
+check-arraylist-and-vector: Int
+check-arraylist-and-vector =
+  let
+    al = arraylist-from-list [1, 2, 3, 4, 5, 6]
+    al-slice = arraylist-take 4 (arraylist-drop 1 al)
+    (al-neg, al-pos) = partition-map classify-sign (arraylist-from-list [-2, 3, -4, 5])
+    al-eff = run-arraylist-eff
+    -- Multi-level `Vector` (> 64 elements + front-prepended head buffer!)
+    base-ints = list/map to-int (iterate 70 (\n -> n + 1) 1)
+    v-big = vector/push-front (vector/push-front (vector/from-list base-ints) 0) (-2)
+    v-evens = filter even-int? v-big
+    v-halves = filter-map half-even (vector/from-list [1, 2, 3, 4, 5, 6])
+    ok =
+      arraylist-to-list (filter even-int? al) == [2, 4, 6]
+        && arraylist-to-list al == [1, 2, 3, 4, 5, 6]
+        && arraylist-to-list (filter even-int? al-slice) == [2, 4]
+        && arraylist-to-list (filter-map half-even al) == [1, 2, 3]
+        && arraylist-to-list (compact (arraylist-from-list [Some 7, None, Some 8])) == [7, 8]
+        && arraylist-to-list al-neg == [2, 4]
+        && arraylist-to-list al-pos == [30, 50]
+        && al-eff == ([2, 4], 10)
+        && (case traverse-filter checked-pos-even al of
+              Ok al2 -> arraylist-to-list al2 == [1, 2, 3]
+              Err _ -> False)
+        && traverse-filter checked-pos-even (arraylist-from-list [2, -3, -7]) == Err "neg:-3"
+        && vector/length v-evens == 37
+        && vector/first v-evens == Some (-2)
+        && vector/last v-evens == Some 70
+        && vector/to-list v-halves == [1, 2, 3]
+        && vector/to-list (compact (vector/from-list [None, Some 5, None, Some 9])) == [5, 9]
+        && (case traverse-filter checked-pos-even (vector/from-list [2, 3, 6]) of
+              Ok v2 -> vector/to-list v2 == [1, 3]
+              Err _ -> False)
+        && (case traverse-filter checked-pos-even (vector/from-list [4, -8, -9]) of
+              Err msg -> msg == "neg:-8"
+              Ok _ -> False)
+  in if ok then 0 else 4
+
+main: Int
+main =
+  check-list-and-option
+    + check-map-and-hashmap
+    + check-arraylist-and-vector

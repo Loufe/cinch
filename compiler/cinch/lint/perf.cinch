@@ -33,8 +33,47 @@ check-perf-pack ctx =
 
 check-unit-perf: LintContext -> LintUnit -> List LintFinding
 check-unit-perf ctx u =
-  let ds = module-decls u.lu-ast
-  in check-test-imports u ds <> check-decls-perf ctx u ds []
+  let
+    ds = module-decls u.lu-ast
+    nis = collect-nub-import-scope ds (NubImportScope False ["list", "data/list"] ["distinct", "data/distinct"])
+  in check-test-imports u ds <> check-decls-perf ctx u nis ds []
+
+data NubImportScope = {
+  nis-bare-is-distinct: Bool,
+  nis-list-quals: List String,
+  nis-distinct-quals: List String,
+}
+
+import-exposes-name?: Option String -> List (String, Option String) -> List String -> String -> Bool
+import-exposes-name? alias members hidden target =
+  case alias of
+    Some _ -> False
+    None ->
+      (members == [] && not (elem target hidden))
+        || any (\(m, ren) -> (case ren of Some r -> r; None -> m) == target || m == "Dedup") members
+
+#[diverges]
+collect-nub-import-scope: List Decl -> NubImportScope -> NubImportScope
+collect-nub-import-scope ds nis = case ds of
+  [] -> nis
+  DImport _ path _ alias members hidden _ : rest ->
+    let
+      next =
+        if path == "data/distinct" then
+          let
+            q = case alias of Some a -> a; None -> "distinct"
+            bare = if import-exposes-name? alias members hidden "nub" then True else nis.nis-bare-is-distinct
+          in NubImportScope bare nis.nis-list-quals (q : nis.nis-distinct-quals)
+        else if path == "data/list" then
+          let
+            q = case alias of Some a -> a; None -> "list"
+            bare = if import-exposes-name? alias members hidden "nub" then False else nis.nis-bare-is-distinct
+          in NubImportScope bare (q : nis.nis-list-quals) nis.nis-distinct-quals
+        else nis
+    in collect-nub-import-scope rest next
+  DGeneratedGroup _ _ _ inner : rest ->
+    collect-nub-import-scope (decls-of inner <> rest) nis
+  _ : rest -> collect-nub-import-scope rest nis
 
 check-test-imports: LintUnit -> List Decl -> List LintFinding
 check-test-imports u ds =
@@ -70,15 +109,15 @@ check-test-imports-loop u ds acc = case ds of
   _ : rest -> check-test-imports-loop u rest acc
 
 #[diverges]
-check-decls-perf: LintContext -> LintUnit -> List Decl -> List LintFinding -> List LintFinding
-check-decls-perf ctx u ds acc = case ds of
+check-decls-perf: LintContext -> LintUnit -> NubImportScope -> List Decl -> List LintFinding -> List LintFinding
+check-decls-perf ctx u nis ds acc = case ds of
   [] -> reverse acc
   DGeneratedGroup _ owner _ inner : rest ->
-    if owner == "__cinch_derive_req__" then check-decls-perf ctx u rest acc
-    else check-decls-perf ctx u (decls-of inner <> rest) acc
+    if owner == "__cinch_derive_req__" then check-decls-perf ctx u nis rest acc
+    else check-decls-perf ctx u nis (decls-of inner <> rest) acc
   DMeta sp (MetaTest _ tname body) : rest ->
     let f1 = check-test-clock ctx u tname body sp
-    in check-decls-perf ctx u rest (reverse f1 <> acc)
+    in check-decls-perf ctx u nis rest (reverse f1 <> acc)
   DFun sp fname clauses : rest ->
     let qual = u.lu-module <> "::" <> fname
         fattrs = case hash-map/lookup qual ctx.lctx-fn-map of Some fn -> fn.fs-attrs; None -> []
@@ -107,10 +146,11 @@ check-decls-perf ctx u ds acc = case ds of
               h-alloc = if is-hot then check-hot-allocs u fname body else []
               n1 = check-n-plus-one ctx u fname ps body
               qcat = check-quadratic-concat u fname ps body
+              qnub = check-quadratic-nub u nis fname body
               misc = check-expr-perf-hazards u fname body
-          in t-clk <> h-alloc <> n1 <> qcat <> misc) clauses
-    in check-decls-perf ctx u rest (reverse (f-focus <> clause-findings) <> acc)
-  _ : rest -> check-decls-perf ctx u rest acc
+          in t-clk <> h-alloc <> n1 <> qcat <> qnub <> misc) clauses
+    in check-decls-perf ctx u nis rest (reverse (f-focus <> clause-findings) <> acc)
+  _ : rest -> check-decls-perf ctx u nis rest acc
 
 check-test-clock: LintContext -> LintUnit -> String -> Expr -> Span -> List LintFinding
 check-test-clock ctx u fname body sp =
@@ -326,23 +366,6 @@ check-expr-perf-hazards u fname body =
         Some hname ->
           let short = last-seg hname
               sp = expr-span e
-              acc1 =
-                if (short == "nub" || hname == "list/nub" || hname == "data/list/nub") && not (list/is-empty args) then
-                  LintFinding
-                    { lf-code = "perf/quadratic-nub"
-                    , lf-pack = "perf"
-                    , lf-severity = SevWarning
-                    , lf-policy = Suggested
-                    , lf-file = u.lu-display-file
-                    , lf-module = u.lu-module
-                    , lf-span = sp
-                    , lf-key = u.lu-module <> "::" <> fname <> "::nub"
-                    , lf-message = "`list/nub` uses O(n^2) equality scans"
-                    , lf-guidance = "prefer O(n log n) `list/ord-nub` or O(n) `set/from-list`"
-                    , lf-picture = None
-                    , lf-fix = None
-                    } : acc
-                else acc
               is-scope = short == "transact" || short == "with-transaction" || short == "with-pool" || short == "with-conn" || short == "with-lock" || short == "with-file"
               acc2 =
                 if is-scope && (case reverse args of last-a : _ -> is-guarded-noop? last-a; _ -> False) then
@@ -359,8 +382,8 @@ check-expr-perf-hazards u fname body =
                     , lf-guidance = "hoist the pure `if`/`when` guard outside `" <> short <> "`"
                     , lf-picture = None
                     , lf-fix = None
-                    } : acc1
-                else acc1
+                    } : acc
+                else acc
               acc3 =
                 if (short == "is-some" || short == "is-none") && (case args of [inner] -> calls-db-fetch? inner; _ -> False) then
                   LintFinding
@@ -379,6 +402,80 @@ check-expr-perf-hazards u fname body =
                     } : acc2
                 else acc2
           in acc3) [] body)
+
+check-quadratic-nub: LintUnit -> NubImportScope -> String -> Expr -> List LintFinding
+check-quadratic-nub u nis fname body =
+  map
+    (\sp ->
+      LintFinding
+        { lf-code = "perf/quadratic-nub"
+        , lf-pack = "perf"
+        , lf-severity = SevWarning
+        , lf-policy = Suggested
+        , lf-file = u.lu-display-file
+        , lf-module = u.lu-module
+        , lf-span = sp
+        , lf-key = u.lu-module <> "::" <> fname <> "::nub"
+        , lf-message = "`list/nub` takes quadratic time"
+        , lf-guidance = "for long lists, import data/distinct and use `nub hashed` or `nub ordered`"
+        , lf-picture = None
+        , lf-fix = None
+        })
+    (reverse (find-quadratic-nubs nis 0 body []))
+
+is-quadratic-list-nub?: NubImportScope -> Nat -> String -> Bool
+is-quadratic-list-nub? nis arity name =
+  if any (\q -> name == q <> "/nub") nis.nis-distinct-quals then False
+  else if any (\q -> name == q <> "/nub") nis.nis-list-quals then arity <= 1
+  else if name == "nub" then not nis.nis-bare-is-distinct && arity <= 1
+  else False
+
+#[diverges]
+find-quadratic-nubs: NubImportScope -> Nat -> Expr -> List Span -> List Span
+find-quadratic-nubs nis arity expr acc = case expr of
+  EVar sp name ->
+    if is-quadratic-list-nub? nis arity name then sp : acc
+    else acc
+  EApp _ f x ->
+    let a1 = find-quadratic-nubs nis (arity + 1) f acc
+    in find-quadratic-nubs nis 0 x a1
+  EBin _ "|>" x f ->
+    let a1 = find-quadratic-nubs nis 0 x acc
+    in find-quadratic-nubs nis (arity + 1) f a1
+  EBin _ "$" f x ->
+    let a1 = find-quadratic-nubs nis (arity + 1) f acc
+    in find-quadratic-nubs nis 0 x a1
+  EBin _ _ l r ->
+    find-quadratic-nubs nis 0 r (find-quadratic-nubs nis 0 l acc)
+  ast/ENeg _ x -> find-quadratic-nubs nis 0 x acc
+  ast/EAnn _ x _ -> find-quadratic-nubs nis arity x acc
+  ast/ETypeApp _ x _ -> find-quadratic-nubs nis arity x acc
+  ast/EProject _ x _ -> find-quadratic-nubs nis 0 x acc
+  ELam _ _ b -> find-quadratic-nubs nis 0 b acc
+  ELet _ bs b -> find-quadratic-nubs nis 0 b (find-quadratic-nubs nis 0 bs acc)
+  ELetRec _ bs b -> find-quadratic-nubs nis 0 b (find-quadratic-nubs nis 0 bs acc)
+  ast/ELetScope _ b -> find-quadratic-nubs nis 0 b acc
+  ELocalGroup _ bs b -> find-quadratic-nubs nis 0 b (find-quadratic-nubs nis 0 bs acc)
+  ast/EBinding _ _ rhs rest -> find-quadratic-nubs nis 0 rest (find-quadratic-nubs nis 0 rhs acc)
+  ast/ELocalStrict _ _ rhs rest -> find-quadratic-nubs nis 0 rest (find-quadratic-nubs nis 0 rhs acc)
+  ast/ELocalMemo _ _ rhs rest -> find-quadratic-nubs nis 0 rest (find-quadratic-nubs nis 0 rhs acc)
+  EIf _ c t f -> find-quadratic-nubs nis 0 f (find-quadratic-nubs nis 0 t (find-quadratic-nubs nis 0 c acc))
+  ECase _ s alts -> find-quadratic-nubs nis 0 alts (find-quadratic-nubs nis 0 s acc)
+  EAlt _ _ body rest -> find-quadratic-nubs nis 0 rest (find-quadratic-nubs nis 0 body acc)
+  ast/ETuple _ xs -> find-quadratic-nubs nis 0 xs acc
+  EList _ xs -> find-quadratic-nubs nis 0 xs acc
+  ECon _ _ xs -> find-quadratic-nubs nis 0 xs acc
+  EDo _ xs -> find-quadratic-nubs nis 0 xs acc
+  ast/EBind _ _ rhs -> find-quadratic-nubs nis 0 rhs acc
+  ast/EDoLet _ _ grp -> find-quadratic-nubs nis 0 grp acc
+  EArg _ x rest -> find-quadratic-nubs nis 0 rest (find-quadratic-nubs nis 0 x acc)
+  ast/ERecord _ _ fs -> find-quadratic-nubs nis 0 fs acc
+  ast/ERecordField _ _ v rest -> find-quadratic-nubs nis 0 rest (find-quadratic-nubs nis 0 v acc)
+  ast/ERecordInit _ _ vopt rest ->
+    let a1 = case vopt of Some v -> find-quadratic-nubs nis 0 v acc; None -> acc
+    in find-quadratic-nubs nis 0 rest a1
+  ast/ERecordSpread _ sv rest -> find-quadratic-nubs nis 0 rest (find-quadratic-nubs nis 0 sv acc)
+  _ -> acc
 
 is-guarded-noop?: Expr -> Bool
 is-guarded-noop? e = case e of

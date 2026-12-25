@@ -310,9 +310,22 @@ fn completion_covers_session_and_prelude_names() {
     assert!(p.iter().any(|n| n == "not"), "{p:?}");
     let l = repl.complete("len");
     assert!(l.iter().any(|n| n == "length"), "{l:?}");
+    // Each name is offered once, even if several modules export it.
+    let m = repl.complete("map");
+    let distinct: std::collections::BTreeSet<_> = m.iter().collect();
+    assert_eq!(distinct.len(), m.len(), "{m:?}");
     // And the session commands complete after `:`.
     let cmds = repl.complete(":re");
     assert!(cmds.contains(&":reload".to_string()), "{cmds:?}");
+}
+
+#[test]
+fn each_definition_in_a_block_is_reported_once() {
+    let mut repl = Repl::with_root(std::env::temp_dir());
+    let out = repl.eval(common::cinch_corpus::source("repl", "each_definition_in_a_block_is_reported_once"));
+    let ReplOutcome::Output(text) = &out else { panic!("{out:?}") };
+    assert_eq!(text.matches("defined f").count(), 1, "{text}");
+    assert_eq!(text.matches("defined g").count(), 1, "{text}");
 }
 
 #[test]
