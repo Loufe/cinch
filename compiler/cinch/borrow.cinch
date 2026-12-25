@@ -309,6 +309,50 @@ is-self-call self arity term = case borrow-call-head term of
     if length-nat args == arity then Some args else None
   other -> None
 
+-- The checker binds the function part of a call as `#argument-function`
+-- when an argument opens witness lets, then applies that local inside the
+-- lets; a later argument of the same call may bind the applied local again.
+-- Runtime lowering fuses each alias back into one call, so a partial call of
+-- the definition itself, applied in tail position, is a self-tail call: its
+-- arguments are the bound prefix and then the application's arguments.
+checker-call-alias: String -> Bool
+checker-call-alias name = name == "#argument-function"
+
+is-aliased-self-call: String -> Nat -> String -> CoreTerm -> CoreTerm -> Nat -> Option (List CoreTerm)
+is-aliased-self-call self arity name rhs body id =
+  if not (checker-call-alias name) then None
+  else case borrow-call-head rhs of
+    CUse sp ty (GlobalSymbol callee) role actuals | not (role == "foreign") && not (role == "constructor") && callee == self ->
+      (case alias-tail-application id body of
+        Some rest ->
+          let args = borrow-call-args rhs rest in
+          if length-nat args == arity then Some args else None
+        None -> None)
+    other -> None
+
+-- The arguments of the application of local `id` in tail position of a
+-- term, through the lets and evidence wrappers the checker puts around it,
+-- and through an alias that applies `id` to further arguments.
+alias-tail-application: Nat -> CoreTerm -> Option (List CoreTerm)
+alias-tail-application id term = case term of
+  CLet sp ty lid lname sc rhs body ->
+    (case borrow-call-head rhs of
+      CLocal at fty key kname actuals | key == id && checker-call-alias lname ->
+        (case alias-tail-application lid body of
+          Some rest -> Some (borrow-call-args rhs rest)
+          None -> None)
+      other -> alias-tail-application id body)
+  CForget sp ty inner -> alias-tail-application id inner
+  CCast sp ty inner -> alias-tail-application id inner
+  CRequire sp ty body -> alias-tail-application id body
+  CProved sp ty ev body -> alias-tail-application id body
+  CRefine sp ty ev body -> alias-tail-application id body
+  CRefineProof sp ty witness body -> alias-tail-application id body
+  CDischarge sp ty ev _ body -> alias-tail-application id body
+  other -> case borrow-call-head term of
+    CLocal sp ty lid lname actuals | lid == id -> Some (borrow-call-args term [])
+    other -> None
+
 -- Check all arguments of a self-tail call against the current mask.
 check-self-tail-args: List CoreTerm -> List Bool -> List Nat -> Nat -> List Nat -> List Nat
 check-self-tail-args args mask borrowed-vars idx owned = case (args, mask) of
@@ -354,7 +398,12 @@ analyze-term self arity self-mask modes imported in-tail pids bvars term owned =
       analyze-term self arity self-mask modes imported in-tail pids2 bvars2 body owned
     None ->
       let o1 = analyze-term self arity self-mask modes imported False pids bvars rhs owned in
-      analyze-term self arity self-mask modes imported in-tail pids bvars body o1
+      let o2 = (if in-tail then
+            (case is-aliased-self-call self arity lname rhs body lid of
+              Some self-args -> check-self-tail-args self-args self-mask bvars 0 o1
+              None -> o1)
+          else o1) in
+      analyze-term self arity self-mask modes imported in-tail pids bvars body o2
   CCase sp ty scrut alts ->
     case local-var-id scrut of
       Some sid ->
