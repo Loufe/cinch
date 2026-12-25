@@ -1052,14 +1052,17 @@ pub fn run_in_slot(
     if let Some(filter) = env_map.get("CINCH_STAGE_TEST_FILTER") {
         command.arg(filter);
     }
-    let status = command
+    command
         .current_dir(tree.join("seed"))
         .env_clear()
         .envs(&e)
         .stdout(Stdio::from(file))
-        .stderr(Stdio::from(stderr_file))
-        .status()
+        .stderr(Stdio::from(stderr_file));
+    let mut child = crate::sys::spawn_retry_etxtbsy(&mut command)
         .map_err(|e| format!("run cargo test {target}: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait cargo test {target}: {e}"))?;
     let code = status.code().unwrap_or(1);
     let text = fs::read(&log)
         .map(|b| String::from_utf8_lossy(&b).into_owned())

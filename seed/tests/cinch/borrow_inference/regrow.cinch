@@ -1,0 +1,69 @@
+-- The loops a_record_rebuilt_in_an_aliased_self_call_is_owned calls from
+-- another module, where each is lowered as a loop over its own parameters.
+-- In each self call an argument opens witness lets, so the checker binds the
+-- callee and the arguments before it as `#argument-function`.
+import data/bytes as bytes
+import data/nat (from-i64)
+export St (..), fill, grow-loop, grow-bound, grow-last, walk
+
+data St = { out: Bytes, op: I64 }
+
+bigger: Bytes -> Bytes
+bigger d = bytes/new (len d + 8)
+
+fill: Bytes -> I64 -> Nat -> Unit
+fill b j fuel =
+  let n = len-i64 b in
+  if fuel == 0 then ()
+    else if 0 <= j && 4 <= n then
+      (if from-i64 j <= from-i64 n - 4 then
+        let _ = store-le32-at b j (wrapping-i64-to-u32 j) in
+        fill b (wrapping-add-i64 j 4) (fuel - 1)
+      else ())
+    else ()
+
+-- A fresh record in the prefix, a load nested in a later argument, and
+-- `fuel - 1` after it, which the checker binds again.
+grow-loop: Bytes -> St -> I64 -> I64 -> Nat -> I64
+grow-loop b st j acc fuel =
+  let n = len-i64 b in
+  if fuel == 0 then wrapping-add-i64 acc st.op
+    else if 0 <= j && 4 <= n then
+      (if from-i64 j <= from-i64 n - 4 then
+        grow-loop b (St { out = bigger st.out, op = wrapping-add-i64 st.op 1 }) (wrapping-add-i64 j 4) (wrapping-add-i64 acc (u32-to-i64 (load-le32-at b j))) (fuel - 1)
+      else acc)
+    else acc
+
+-- The load bound first: only `fuel - 1` opens witness lets.
+grow-bound: Bytes -> St -> I64 -> I64 -> Nat -> I64
+grow-bound b st j acc fuel =
+  let n = len-i64 b in
+  if fuel == 0 then wrapping-add-i64 acc st.op
+    else if 0 <= j && 4 <= n then
+      (if from-i64 j <= from-i64 n - 4 then
+        let w = u32-to-i64 (load-le32-at b j) in
+        grow-bound b (St { out = bigger st.out, op = wrapping-add-i64 st.op 1 }) (wrapping-add-i64 j 4) (wrapping-add-i64 acc w) (fuel - 1)
+      else acc)
+    else acc
+
+-- The fresh record after the load, in the arguments the alias is applied to.
+grow-last: Bytes -> I64 -> I64 -> St -> Nat -> I64
+grow-last b j acc st fuel =
+  let n = len-i64 b in
+  if fuel == 0 then wrapping-add-i64 acc st.op
+    else if 0 <= j && 4 <= n then
+      (if from-i64 j <= from-i64 n - 4 then
+        grow-last b (wrapping-add-i64 j 4) (wrapping-add-i64 acc (u32-to-i64 (load-le32-at b j))) (St { out = bigger st.out, op = wrapping-add-i64 st.op 1 }) (fuel - 1)
+      else acc)
+    else acc
+
+-- The record passed on unchanged.
+walk: Bytes -> St -> I64 -> I64 -> Nat -> I64
+walk b st j acc fuel =
+  let n = len-i64 b in
+  if fuel == 0 then wrapping-add-i64 acc st.op
+    else if 0 <= j && 4 <= n then
+      (if from-i64 j <= from-i64 n - 4 then
+        walk b st (wrapping-add-i64 j 4) (wrapping-add-i64 acc (u32-to-i64 (load-le32-at b j))) (fuel - 1)
+      else acc)
+    else acc

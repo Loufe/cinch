@@ -1401,7 +1401,7 @@ fn emit_module_cow(
     // specification section 4): a fragment calls its external symbols
     // directly, so the module states exactly the machine signature the
     // contract gives, and the fragment's call type-checks at link time.
-    let prim_use_declares = prim_use_declares(program, &out);
+    let prim_use_declares = prim_use_declares(program, &out, owns_entry);
     if !prim_use_declares.is_empty() {
         for line in prim_use_declares {
             out.push_str(&line);
@@ -13410,10 +13410,16 @@ fn prim_use_declare(u: &crate::core::PrimUseContract) -> String {
 
 /// One `declare` per `uses` symbol in the program, deduped in program
 /// order. A symbol the module already declares or defines is skipped: the
-/// runtime preamble's helpers, a foreign binding's symbol and another
-/// contract's symbol are one declaration each.
-fn prim_use_declares(program: &Program, so_far: &str) -> Vec<String> {
-    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+/// runtime preamble's helpers, a foreign binding's symbol, another
+/// contract's symbol and a `foreign export` this artifact defines
+/// (`owns_entry`) are one declaration each.
+fn prim_use_declares(
+    program: &Program,
+    so_far: &str,
+    owns_entry: impl Fn(&ForeignPlan) -> bool,
+) -> Vec<String> {
+    let mut seen: std::collections::BTreeSet<&str> =
+        program.foreigns.values().filter(|p| owns_entry(p)).map(|p| p.symbol.as_str()).collect();
     let mut lines = Vec::new();
     for p in program.prims.iter().chain(&program.imported_prims) {
         for b in &p.bodies {

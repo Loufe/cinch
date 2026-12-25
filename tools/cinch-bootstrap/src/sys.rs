@@ -105,10 +105,26 @@ pub fn wait_child_measured(child: Child, started: Instant) -> io::Result<ProcUsa
     })
 }
 
+/// Spawn `cmd`, retrying transient Linux `ETXTBSY` (`os error 26`) races when a sibling
+/// thread concurrently forks while an executable was just written and closed.
+pub fn spawn_retry_etxtbsy(cmd: &mut Command) -> io::Result<Child> {
+    let mut attempts = 0usize;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Spawn `cmd` and reap it with `wait4`.
 pub fn run_command_measured(cmd: &mut Command) -> io::Result<ProcUsage> {
     let started = Instant::now();
-    let child = cmd.spawn()?;
+    let child = spawn_retry_etxtbsy(cmd)?;
     wait_child_measured(child, started)
 }
 
@@ -116,7 +132,7 @@ pub fn run_command_measured(cmd: &mut Command) -> io::Result<ProcUsage> {
 pub fn run_command_output_measured(cmd: &mut Command) -> io::Result<(ProcUsage, Vec<u8>, Vec<u8>)> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_retry_etxtbsy(cmd)?;
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let (out_res, err_res) = std::thread::scope(|scope| {

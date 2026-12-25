@@ -3,9 +3,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::sync::Mutex;
 
 use cinch_bootstrap::stage_targets::run_in_slot;
 use cinch_bootstrap::sys::TempDir;
+
+// Serialize script creation across parallel libtest threads so a sibling thread's
+// `fork()` cannot inherit a still-open writable fd for the mock `cargo` script on Linux.
+static SCRIPT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 fn filtered_run(summary: &str) -> (cinch_bootstrap::stage_targets::TargetRow, String) {
     let temp = TempDir::new("stage-filter-").unwrap();
@@ -14,8 +19,11 @@ fn filtered_run(summary: &str) -> (cinch_bootstrap::stage_targets::TargetRow, St
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let cargo = bin.join("cargo");
-    fs::write(&cargo, format!("#!/bin/sh\nprintf 'arg:%s\\n' \"$@\"\nprintf '%s\\n' '{summary}'\n")).unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    {
+        let _guard = SCRIPT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fs::write(&cargo, format!("#!/bin/sh\nprintf 'arg:%s\\n' \"$@\"\nprintf '%s\\n' '{summary}'\n")).unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut env = BTreeMap::new();
     env.insert("PATH".into(), bin.to_string_lossy().into_owned());
     env.insert("CINCH_STAGE_TEST_FILTER".into(), "selected_case".into());

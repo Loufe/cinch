@@ -59,7 +59,7 @@ import cinch/type/syntax (
   cell, has-forall, integer-carrier, quants-of, value-kind, wide-carrier
 )
 import cinch/typing/mult (
-  annotate-usage-restriction-certificate, declared-nominal-mult, structural-type-is-restricted,
+  annotate-usage-restriction-certificate, contains-closure, declared-nominal-mult, structural-type-is-restricted,
   structural-type-is-unique-resource, structural-type-mult, usage-has-type-mults
 )
 import cinch/usage (
@@ -104,7 +104,7 @@ export mutation-copyable, with-typing-core-sources, with-typing-rules
 export data-is-structurally-share, append-typing-forwarders
 export pattern-usage-error-after, use-count-choice, use-count-sequence
 export interrupts-usage
-export alias-usage-error, context-has-type-mults, context-type-is-restricted, context-type-is-unique, context-type-mult, local-use-count, record-linear-fields-error, use-count-fits
+export alias-usage-error, context-has-type-mults, context-type-is-restricted, context-type-is-unique, context-type-mult, local-use-count, record-linear-fields-error, record-place, use-count-fits
 
 data TypingContext = {
   kinds: KindIndex,
@@ -1283,9 +1283,9 @@ use-count-concurrent-args interrupted id args flags = case (args, flags) of
 #[diverges]
 use-count: UseInterruptions -> Nat -> CoreTerm -> Option (Nat, Nat)
 use-count interrupted id term = case interrupted of
-  CountingPlace path subtree inner -> (case record-place id term of
-    Some actual -> if place-prefix actual path || (subtree && place-prefix path actual) then Some (1, 1) else Some (0, 0)
-    None -> use-count-term interrupted id term)
+  CountingPlace path subtree inner -> (case record-place term of
+    Some (root, actual) | root == id -> if place-prefix actual path || (subtree && place-prefix path actual) then Some (1, 1) else Some (0, 0)
+    _ -> use-count-term interrupted id term)
   other -> use-count-term interrupted id term
 -- An interruption inside the protected prefix consumes the guarded
 -- resource by running its disposer. Only continuing paths reach the next
@@ -1409,14 +1409,19 @@ remaining-wild-fields fields = case fields of
   CPDone end -> True
   CPField sp (CPWild at ty) rest -> remaining-wild-fields rest
   other -> False
-record-place: Nat -> CoreTerm -> Option (list/List Nat)
-record-place root term = case term of
-  CLocal sp ty id name [] -> if id == root then Some [] else None
+-- A local owns the complete path. A computed record has no enclosing
+-- binder to account for its unselected fields.
+record-place: CoreTerm -> Option (Nat, list/List Nat)
+record-place term = place-path [] term
+
+place-path: list/List Nat -> CoreTerm -> Option (Nat, list/List Nat)
+place-path path term = case term of
+  CLocal _ _ id _ [] -> Some (id, path)
   CCase sp ty source (CAlternative at (CPConstructor site carrier ctor actuals scheme fields)
     (CLocal field-site field-type binder name []) (CAlternativesEnd end)) | string-starts-with "#record-field:" name ->
-    (case (projected-slot binder 0 fields, record-place root source) of
-      (Some index, Some path) -> Some (path <> [index])
-      other -> None)
+    (case projected-slot binder 0 fields of
+      Some index -> place-path (index : path) source
+      None -> None)
   other -> None
 place-prefix: list/List Nat -> list/List Nat -> Bool
 place-prefix first second = case (first, second) of
@@ -1427,10 +1432,11 @@ place-prefix first second = case (first, second) of
 projected-places: Nat -> list/List CoreTerm -> list/List (list/List Nat)
 projected-places root terms = case terms of
   [] -> []
-  first : rest -> (case record-place root first of
-    Some [] -> projected-places root rest
-    Some path -> path : (projected-places root rest)
-    None -> projected-places root (runtime-term-children first) <> projected-places root rest)
+  first : rest -> (case record-place first of
+    Some (id, path) | id == root -> case path of
+      [] -> projected-places root rest
+      _ -> path : projected-places root rest
+    _ -> projected-places root (runtime-term-children first) <> projected-places root rest)
 max-place-uses: UseInterruptions -> Nat -> CoreTerm -> list/List (list/List Nat) -> Nat -> Nat -> Option (Nat, Nat)
 max-place-uses policy id body paths min-uses max-uses = case paths of
   [] -> Some (min-uses, max-uses)
@@ -1566,7 +1572,7 @@ check-linear-record-slots context sp id body prefix paths ty =
 
 record-linear-fields-error: TypingContext -> Span -> Nat -> UType -> CoreTerm -> Option (Span, String)
 record-linear-fields-error context sp id ty body =
-  if not (context-has-type-mults context) then None
+  if not (context-has-type-mults context || contains-closure ty) then None
   else case projected-places id [body] of
     [] -> None
     paths -> check-linear-record-slots context sp id body [] paths ty

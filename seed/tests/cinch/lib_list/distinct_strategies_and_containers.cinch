@@ -1,0 +1,228 @@
+-- expect: run 0
+import algebra/semigroup ((<>))
+import data/array-list (
+  ArrayList, arraylist-drop, arraylist-empty, arraylist-from-list, arraylist-take,
+  arraylist-to-list
+)
+import data/bytes as bytes
+import data/distinct (
+  Dedup, KeyedDedup, adjacent, adjacent-by, bitset, hashed, hashed-by, linear, nub,
+  nub-array-list, nub-array-list-by, nub-list, nub-list-by, nub-vector, nub-vector-by, on,
+  ordered, ordered-by, pairwise, windowed
+)
+import data/list (append, iterate)
+import data/list as list
+import data/machine (u8-to-i64, wrapping-add-i64, wrapping-i64-to-u8, wrapping-sub-i64)
+import data/mutable (run-mut)
+import data/mutable/var as var
+import data/nat (from-i64, rem)
+import data/ordering (EQ, GT, LT, Ordering)
+import data/string (byte-length, repeat, to-bytes)
+import data/vector (Vector)
+import data/vector as vector
+import category/filterable as filterable
+
+-- Custom user-defined strategy proving `KeyedDedup` and `Dedup` are open:
+-- keeps at most `limit` elements total.
+data TakeAtMost
+  | TakeAtMost: Nat -> TakeAtMost
+
+take-at-most-step: forall r a. Nat -> var/Var r Nat -> a -> [Mut r] Bool
+take-at-most-step limit seen _ = do
+  c <- var/read seen
+  if c >= limit then False
+    else do
+      var/write seen (c + 1)
+      True
+
+instance KeyedDedup_TakeAtMost k: KeyedDedup TakeAtMost k
+  nub-list strat xs = case strat of
+    TakeAtMost limit -> list/take limit xs
+  nub-list-by strat _ xs = case strat of
+    TakeAtMost limit -> list/take limit xs
+  nub-array-list strat xs = case strat of
+    TakeAtMost limit -> run-mut (do
+      seen <- var/new (0: Nat)
+      filterable/filter (take-at-most-step limit seen) xs)
+  nub-array-list-by strat _ xs = nub-array-list strat xs
+  nub-vector strat xs = case strat of
+    TakeAtMost limit -> run-mut (do
+      seen <- var/new (0: Nat)
+      filterable/filter (take-at-most-step limit seen) xs)
+  nub-vector-by strat _ xs = nub-vector strat xs
+
+words: List String
+words = ["one", "three", "two", "one", "four", "two", "three"]
+
+numbers100: List Nat
+numbers100 = iterate 100 (\n -> n + 1) 0
+
+cmp-len: String -> String -> Ordering
+cmp-len a b =
+  let
+    la = byte-length a
+    lb = byte-length b
+  in if la < lb then LT
+     else if la > lb then GT
+     else EQ
+
+same-mod3: Nat -> Nat -> Bool
+same-mod3 a b = rem a 3 == rem b 3
+
+same-len: String -> String -> Bool
+same-len a b = byte-length a == byte-length b
+
+-- Build a 520-byte buffer containing 0..255 twice plus trailing bytes.
+#[diverges]
+fill-twice256: Bytes -> I64 -> Unit
+fill-twice256 b i =
+  if 0 <= i && i < bytes/len-i64 b then
+    let
+      v =
+        if i < 256 then wrapping-i64-to-u8 i
+        else if i < 512 then wrapping-i64-to-u8 (wrapping-sub-i64 i 256)
+        else 42
+      u = bytes/set-u8-at b i v
+    in fill-twice256 b (wrapping-add-i64 i 1)
+  else ()
+
+#[diverges]
+is-identity256: Bytes -> I64 -> Bool
+is-identity256 b i =
+  if i == 256 then bytes/len-i64 b == 256
+  else if 0 <= i && i < bytes/len-i64 b then
+    if u8-to-i64 (bytes/get-u8-at b i) == i then
+      is-identity256 b (wrapping-add-i64 i 1)
+    else False
+  else False
+
+check-list-strategies: Int
+check-list-strategies =
+  let
+    empty-strs = ([]: List String)
+    solo-strs = (["solo"]: List String)
+    -- Intentional 2-bucket collision hash to exercise `HashedBy` collision chains
+    coll-hash = hashed-by (\s -> rem (byte-length s) 2) (\a b -> a == b)
+    dense-and-huge = ([5, 0, 63, 64, 5, 50000000, 129, 64, 0, 50000000, 129]: List Nat)
+    runs = ([1, 1, 2, 2, 2, 1, 3, 3, 3, 2]: List Nat)
+    win-in = (["a", "b", "a", "c", "b", "c", "a"]: List String)
+    ok =
+      nub hashed empty-strs == []
+        && nub ordered empty-strs == []
+        && nub linear empty-strs == []
+        && nub adjacent empty-strs == []
+        && nub hashed solo-strs == ["solo"]
+        && nub ordered solo-strs == ["solo"]
+        && nub hashed words == ["one", "three", "two", "four"]
+        && nub ordered words == ["one", "three", "two", "four"]
+        && nub linear words == ["one", "three", "two", "four"]
+        && nub coll-hash words == ["one", "three", "two", "four"]
+        && nub (ordered-by cmp-len) words == ["one", "three", "four"]
+        && nub (pairwise same-mod3) ([1, 4, 2, 5, 3, 6, 7]: List Nat) == [1, 2, 3]
+        && nub adjacent runs == [1, 2, 1, 3, 2]
+        && nub (adjacent-by same-len) (["aa", "bb", "ccc", "dd", "ee", "f"]: List String) == ["aa", "ccc", "dd", "f"]
+        && nub bitset dense-and-huge == [5, 0, 63, 64, 50000000, 129]
+        && nub (windowed 2) win-in == ["a", "b", "c", "b", "a"]
+        && nub (windowed 0) (["x", "x", "y"]: List String) == ["x", "x", "y"]
+        && nub (on byte-length hashed) words == ["one", "three", "four"]
+        && nub (on byte-length ordered) words == ["one", "three", "four"]
+        && nub (on byte-length bitset) words == ["one", "three", "four"]
+        && nub (on byte-length (on (\n -> rem n 2) hashed)) words == ["one", "four"]
+        && nub ordered (append numbers100 numbers100) == numbers100
+        && nub hashed (append numbers100 numbers100) == numbers100
+        && nub (TakeAtMost 3) words == ["one", "three", "two"]
+  in if ok then 0 else 1
+
+check-arraylist-strategies: Int
+check-arraylist-strategies =
+  let
+    al-words = arraylist-from-list words
+    -- Keep `al-words` alive after `nub` to test shared/COW persistence, AND pass a fresh one for unique in-place compaction
+    shared-res = nub hashed al-words
+    unique-res = nub hashed (arraylist-from-list words)
+    sliced = arraylist-take 5 (arraylist-drop 1 al-words)
+    al-nats = arraylist-from-list [(9: Nat), 3, 9, 1, 3, 7, 1]
+    al-runs = arraylist-from-list [4, 4, 2, 2, 4, 5, 5]
+    ok =
+      nub hashed (arraylist-empty: ArrayList String) == arraylist-empty
+        && arraylist-to-list shared-res == ["one", "three", "two", "four"]
+        && arraylist-to-list al-words == words
+        && arraylist-to-list unique-res == ["one", "three", "two", "four"]
+        && arraylist-to-list (nub ordered sliced) == ["three", "two", "one", "four"]
+        && arraylist-to-list (nub linear al-words) == ["one", "three", "two", "four"]
+        && arraylist-to-list (nub (hashed-by byte-length same-len) al-words) == ["one", "three", "four"]
+        && arraylist-to-list (nub (ordered-by cmp-len) al-words) == ["one", "three", "four"]
+        && arraylist-to-list (nub (pairwise same-mod3) (arraylist-from-list [(1: Nat), 4, 2, 5, 3])) == [1, 2, 3]
+        && arraylist-to-list (nub adjacent al-runs) == [4, 2, 4, 5]
+        && arraylist-to-list (nub (adjacent-by same-len) (arraylist-from-list ["aa", "bb", "c", "dd"])) == ["aa", "c", "dd"]
+        && arraylist-to-list (nub bitset al-nats) == [9, 3, 1, 7]
+        && arraylist-to-list (nub (windowed 2) (arraylist-from-list ["a", "b", "a", "c", "b"])) == ["a", "b", "c", "b"]
+        && arraylist-to-list (nub (on byte-length hashed) al-words) == ["one", "three", "four"]
+        && arraylist-to-list (nub (TakeAtMost 2) al-words) == ["one", "three"]
+  in if ok then 0 else 2
+
+check-vector-strategies: Int
+check-vector-strategies =
+  let
+    v-small = vector/from-list words
+    -- > 64 elements builds a multi-level RRB `Tree` (200 elements = 100 duplicated)
+    v-large = vector/from-list (append numbers100 numbers100)
+    v-expected = vector/from-list numbers100
+    v-runs = vector/from-list [10, 10, 20, 30, 30, 30, 10]
+    ok =
+      nub hashed (vector/empty: Vector String) == vector/empty
+        && vector/to-list (nub hashed v-small) == ["one", "three", "two", "four"]
+        && vector/to-list (nub ordered v-small) == ["one", "three", "two", "four"]
+        && vector/to-list (nub linear v-small) == ["one", "three", "two", "four"]
+        && vector/to-list (nub (hashed-by byte-length same-len) v-small) == ["one", "three", "four"]
+        && vector/to-list (nub (ordered-by cmp-len) v-small) == ["one", "three", "four"]
+        && vector/to-list (nub (pairwise same-mod3) (vector/from-list [(2: Nat), 5, 1, 4])) == [2, 1]
+        && vector/to-list (nub adjacent v-runs) == [10, 20, 30, 10]
+        && vector/to-list (nub (adjacent-by same-len) (vector/from-list ["x", "y", "zz", "w"])) == ["x", "zz", "w"]
+        && nub bitset v-large == v-expected
+        && nub hashed v-large == v-expected
+        && nub ordered v-large == v-expected
+        && vector/to-list (nub (windowed 2) (vector/from-list ["a", "b", "a", "c", "b"])) == ["a", "b", "c", "b"]
+        && vector/to-list (nub (on byte-length ordered) v-small) == ["one", "three", "four"]
+        && vector/to-list (nub (TakeAtMost 2) v-small) == ["one", "three"]
+  in if ok then 0 else 4
+
+check-bytes-fast-paths: Int
+check-bytes-fast-paths =
+  let
+    empty-b = bytes/new 0
+    one-b = to-bytes "z"
+    uniq-long = to-bytes "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+    abra = to-bytes "abracadabra"
+    abra-dedup = to-bytes "abrcd"
+    all520 = bytes/new 520
+    u = fill-twice256 all520 0
+    dedup256 = nub bitset all520
+    adj-short = to-bytes "aaabbcdaaa"
+    -- > 64 bytes with 40-byte and 25-byte runs to exercise 16B SIMD + 8B SWAR run skipping
+    adj-long = to-bytes ("a" <> repeat 40 "x" <> repeat 25 "y" <> "z" <> repeat 19 "x")
+    ok =
+      nub bitset empty-b == empty-b
+        && nub adjacent empty-b == empty-b
+        && nub bitset one-b == one-b
+        && nub adjacent one-b == one-b
+        && nub bitset uniq-long == uniq-long
+        && nub hashed uniq-long == uniq-long
+        && nub ordered uniq-long == uniq-long
+        && nub linear uniq-long == uniq-long
+        && nub adjacent uniq-long == uniq-long
+        && nub bitset abra == abra-dedup
+        && nub hashed abra == abra-dedup
+        && nub ordered abra == abra-dedup
+        && nub linear abra == abra-dedup
+        && is-identity256 dedup256 0
+        && nub adjacent adj-short == to-bytes "abcda"
+        && nub adjacent adj-long == to-bytes "axyzx"
+  in if ok then 0 else 8
+
+main: Int
+main =
+  check-list-strategies
+    + check-arraylist-strategies
+    + check-vector-strategies
+    + check-bytes-fast-paths

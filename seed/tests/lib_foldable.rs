@@ -249,3 +249,11 @@ fn branching_tree_preserves_value_and_consumes_one_step() {
     let laws = common::cinch_corpus::source("lib_foldable", "branching_tree_laws");
     expect_ok("branching-tree-laws", &format!("{tree}\n{laws}"));
 }
+
+#[test]
+fn filterable_containers_and_effects() {
+    expect_ok(
+        "filterable-containers-and-effects",
+        common::cinch_corpus::source("lib_foldable", "filterable_containers_and_effects"),
+    );
+}

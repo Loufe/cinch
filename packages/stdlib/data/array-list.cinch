@@ -40,6 +40,8 @@
 import algebra/arithmetic
 import algebra/monoid
 import algebra/semigroup
+import category/applicative (Applicative, (<*>), lift-a2, pure)
+import category/filterable (Filterable)
 import category/foldable hiding (fold-left1, fold-map, fold-right1)
 import category/functor
 import data/array as array
@@ -672,3 +674,52 @@ instance Foldable_ArrayList: Foldable ArrayList
   length xs = to-int (to-nat (arraylist-length xs))
   fold-until f acc xs = case xs of
     MkArrayList store off len _ -> until-loop f acc store off 0 len
+
+filter-map-slots-ef: forall a b ef. (a -> [..ef] Option b) -> Array a -> U64 -> Array b -> U64 -> U64 -> U64 -> [..ef] U64
+filter-map-slots-ef f src off dst read-i write-i n =
+  if lt-u64 read-i n then
+    case f (slots-read src (wrapping-add-u64 off read-i)) of
+      None -> filter-map-slots-ef f src off dst (inc read-i) write-i n
+      Some y ->
+        let u = slots-write dst write-i y in
+        filter-map-slots-ef f src off dst (inc read-i) (inc write-i) n
+  else write-i
+
+filter-compact-ef: forall a ef. (a -> [..ef] Bool) -> Array a -> U64 -> U64 -> U64 -> [..ef] U64
+filter-compact-ef pred s read-i write-i n =
+  if lt-u64 read-i n then
+    let x = slots-take s read-i in
+    if pred x then
+      let u = slots-write s write-i x in
+      filter-compact-ef pred s (inc read-i) (inc write-i) n
+    else
+      filter-compact-ef pred s (inc read-i) write-i n
+  else write-i
+
+traverse-filter-slots: forall f a b. (app: Applicative f) => (a -> f (Option b)) -> Array a -> U64 -> U64 -> U64 -> f (List b)
+traverse-filter-slots f src off i n =
+  if lt-u64 i n then
+    lift-a2
+      (\mb bs -> case mb of
+        None -> bs
+        Some y -> Cons y bs)
+      (f (slots-read src (wrapping-add-u64 off i)))
+      (traverse-filter-slots f src off (inc i) n)
+  else pure Nil
+
+instance Filterable_ArrayList: Filterable ArrayList
+  filter-map f xs = case xs of
+    MkArrayList store off len _ ->
+      let out = slots-new len in
+      case filter-map-slots-ef f store off out 0 0 len of
+        kept -> MkArrayList out 0 kept len
+  filter p xs = case xs of
+    MkArrayList store off len cap ->
+      let
+        need = if eq-u64 cap 0 then len else cap
+        s = slots-ensure-unique store off len need
+      in case filter-compact-ef p s 0 0 len of
+        kept -> MkArrayList s 0 kept (slots-len s)
+  traverse-filter f xs = case xs of
+    MkArrayList store off len _ ->
+      (<*>) (pure arraylist-from-list) (traverse-filter-slots f store off 0 len)
