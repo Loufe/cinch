@@ -1,26 +1,32 @@
--- Read-only views into a validated package's packed AST. Terms carry the
--- byte owner and a node ID, so consumers can traverse children in place.
+-- Read-only views into a validated package's packed AST. All node words,
+-- operand words, strings, and signature callee lists live in Share-safe
+-- contiguous ArrayList columns indexed directly by unboxed U32/U64 words,
+-- with zero Nat bignum FFI during package decoding.
 
-import data/array as array
-import data/bytes (bytes-data, len)
+import data/array-list (
+  ArrayList, arraylist-empty, arraylist-get, arraylist-length, arraylist-tabulate
+)
+import data/bytes (bytes-data, len-i64)
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
 import data/json
 import data/list (reverse)
 import data/list as list
-import data/machine (u32-to-nat)
+import data/machine (
+  bit-and-i64, eq-i64, eq-u32, eq-u64, ge-i64, ge-u32, gt-u64, le-i64, le-u64, lt-u64,
+  u32-to-nat, u32-to-u64, wrapping-add-i64, wrapping-add-u32, wrapping-add-u64,
+  wrapping-i64-to-u64, wrapping-mul-u64, wrapping-shl-i64, wrapping-shr-i64, wrapping-sub-u64,
+  wrapping-u64-to-i64, wrapping-u64-to-u32
+)
 import data/nat (to-int)
 
-export Region (..), PackedSignature (..), package-offset, hold-package-source
+export Region (..), PackedSignature (..), hold-package-source
 export CheckedBodyTable (..), retain-checked-body-table, checked-body-id, checked-definition
 export checked-term, packed-term-json
 export PackedTerm (..), PackedArguments (..), same-packed-term, packed-node, packed-argument-node
 export PackedNode, PackedLocal, PackedNumber, PackedBool, PackedPrimitive, PackedCall, PackedLet,
   PackedIf, InvalidPackedTerm
 export PackedArgumentNode, NoPackedArguments, NextPackedArgument
-
--- All callers have checked the position against the 32-bit package extents.
-foreign import ccall "cinch.runtime.packageOffset" package-offset: Nat -> I64
 
 -- Read one word inside the caller's checked span.
 prim load-word: I64 -> I64 -> U32
@@ -39,37 +45,38 @@ prim load-word: I64 -> I64 -> U32
   } when endian big
 
 data Region = {
-  start: Nat,
-  length: Nat,
+  start: I64,
+  length: I64,
 }
 data PackedSignature = {
   field0: String,
   field1: list/List String,
   field2: String,
-  field3: Nat,
+  field3: U32,
   field4: Region,
 }
 -- Immutable Share-safe packed body view: all node words, operand words, and
--- signature callee lists are materialized into immutable arrays on load so
--- `CheckedBodyTable` and `cinch/document` carry no mutable `Bytes`.
+-- signature callee lists are materialized directly into contiguous ArrayList
+-- buffers on load so `CheckedBodyTable` and `cinch/document` carry no mutable
+-- `Bytes` and pay zero `Nat` boxing overhead.
 data CheckedBodyTable = {
   identity: I64,
-  size: Nat,
-  strings: Array String,
-  nodes: Array Nat,
-  operands: Array Nat,
-  signatures: Array PackedSignature,
-  callees: Array (Option (list/List String)),
-  indexed: HashMap String Nat,
+  size: I64,
+  strings: ArrayList String,
+  nodes: ArrayList U32,
+  operands: ArrayList U32,
+  signatures: ArrayList PackedSignature,
+  callees: ArrayList (Option (list/List String)),
+  indexed: HashMap String U32,
 }
 data PackedTerm = {
   field0: CheckedBodyTable,
-  field1: Nat,
+  field1: U32,
 }
 data PackedArguments = {
   field0: CheckedBodyTable,
-  field1: Nat,
-  field2: Nat,
+  field1: U32,
+  field2: U32,
 }
 data PackedNode
   | PackedLocal: Nat -> PackedNode
@@ -84,181 +91,184 @@ data PackedArgumentNode
   | NoPackedArguments: PackedArgumentNode
   | NextPackedArgument: PackedTerm -> PackedArguments -> PackedArgumentNode
 
-word: I64 -> Nat -> Nat
-word address at = u32-to-nat (load-word address (package-offset at))
-
 -- Keep the owner live until the decoder has finished its raw reads.
 hold-package-source: forall a. Bytes -> a -> a
-hold-package-source source result = case len source of _ -> result
+hold-package-source source result = case len-i64 source of _ -> result
 
-#[decreases(end - at)]
-read-region-words: I64 -> Nat -> Nat -> list/List Nat -> Array Nat
-read-region-words address at end backwards =
-  if at + 4 > end then array/from-list (reverse backwards)
-  else read-region-words address (at + 4) end ((word address at) : backwards)
-
-extract-region-words: Bytes -> Region -> Array Nat
+extract-region-words: Bytes -> Region -> ArrayList U32
 extract-region-words source region = case region of
   Region start size ->
-    if start + size <= len source && size % 4 == 0 then
-      hold-package-source source (read-region-words (bytes-data source) start (start + size) [])
-    else array/from-list []
+    let total = len-i64 source
+        end = wrapping-add-i64 start size
+    in if ge-i64 start 0 && ge-i64 size 0 && le-i64 end total && eq-i64 (bit-and-i64 size 3) 0 then
+      let address = bytes-data source
+          word-count = wrapping-i64-to-u64 (wrapping-shr-i64 size 2)
+      in hold-package-source source (arraylist-tabulate word-count (\i ->
+        load-word address (wrapping-add-i64 start (wrapping-shl-i64 (wrapping-u64-to-i64 i) 2))))
+    else arraylist-empty
 
-#[decreases(end - at)]
-extract-signature-callees: Bytes -> Array PackedSignature -> Nat -> Nat -> list/List (Option (list/List String)) -> Array (Option (list/List String))
-extract-signature-callees source signatures at end backwards =
-  if at >= end then array/from-list (reverse backwards) else
-  (case array/get signatures at of
-  None -> array/from-list (reverse backwards)
-  Some (PackedSignature identity parameters result root (Region start length)) ->
-    let calls =
-          if start + length <= len source && length % 4 == 0 then
-            hold-package-source source (packed-callees (bytes-data source) signatures start (start + length) [])
-          else None in
-    extract-signature-callees source signatures (at + 1) end (calls : backwards))
+packed-callees-loop: I64 -> ArrayList PackedSignature -> I64 -> U64 -> U64 -> list/List String -> Option (list/List String)
+packed-callees-loop address signatures start step count backwards =
+  if lt-u64 step count then
+    let at = wrapping-add-i64 start (wrapping-shl-i64 (wrapping-u64-to-i64 step) 2)
+        target = u32-to-u64 (load-word address at)
+    in (case arraylist-get signatures target of
+      Some (PackedSignature name parameters result root edges) ->
+        packed-callees-loop address signatures start (wrapping-add-u64 step 1) count (name : backwards)
+      None -> None)
+  else Some (reverse backwards)
+
+extract-signature-callees: Bytes -> ArrayList PackedSignature -> ArrayList (Option (list/List String))
+extract-signature-callees source signatures =
+  let total = len-i64 source
+      address = bytes-data source
+      sig-count = arraylist-length signatures
+  in hold-package-source source (arraylist-tabulate sig-count (\i ->
+    case arraylist-get signatures i of
+      None -> None
+      Some (PackedSignature identity parameters result root (Region start length)) ->
+        let end = wrapping-add-i64 start length
+        in if ge-i64 start 0 && ge-i64 length 0 && le-i64 end total && eq-i64 (bit-and-i64 length 3) 0 then
+          let count = wrapping-i64-to-u64 (wrapping-shr-i64 length 2)
+          in packed-callees-loop address signatures start 0 count []
+        else None))
 
 -- Package alone validates the sections before handing them to this view.
-retain-checked-body-table: Bytes -> Array String -> Region -> Region -> Array PackedSignature -> CheckedBodyTable
+retain-checked-body-table: Bytes -> ArrayList String -> Region -> Region -> ArrayList PackedSignature -> CheckedBodyTable
 retain-checked-body-table source strings nodes operands signatures =
   let node-words = extract-region-words source nodes
       operand-words = extract-region-words source operands
-      callees = extract-signature-callees source signatures 0 (array/length signatures) []
+      callees = extract-signature-callees source signatures
       identity = hold-package-source source (bytes-data source)
-  in CheckedBodyTable identity (len source) strings node-words operand-words signatures callees (index-packed-signatures signatures 0 (array/length signatures) empty)
+      sig-count = arraylist-length signatures
+  in CheckedBodyTable identity (len-i64 source) strings node-words operand-words signatures callees (index-packed-signatures signatures 0 sig-count empty)
 
-#[decreases(end - at)]
-index-packed-signatures: Array PackedSignature -> Nat -> Nat -> HashMap String Nat -> HashMap String Nat
+index-packed-signatures: ArrayList PackedSignature -> U64 -> U64 -> HashMap String U32 -> HashMap String U32
 index-packed-signatures signatures at end indexed =
-  if at >= end then indexed else
-  (case array/get signatures at of
-  None -> indexed
-  Some (PackedSignature name parameters result root edges) ->
-    index-packed-signatures signatures (at + 1) end (hash-map/insert name at indexed))
+  if lt-u64 at end then
+    let next = (case arraylist-get signatures at of
+      None -> indexed
+      Some (PackedSignature name parameters result root edges) ->
+        hash-map/insert name (wrapping-u64-to-u32 at) indexed)
+    in index-packed-signatures signatures (wrapping-add-u64 at 1) end next
+  else indexed
 
-checked-body-id: CheckedBodyTable -> String -> Option Nat
+checked-body-id: CheckedBodyTable -> String -> Option U32
 checked-body-id (CheckedBodyTable identity size strings nodes operands signatures callees indexed) name = hash-map/lookup name indexed
 
-checked-term: CheckedBodyTable -> Nat -> Option PackedTerm
+checked-term: CheckedBodyTable -> U32 -> Option PackedTerm
 checked-term table id = case table of
-  CheckedBodyTable identity size strings nodes operands signatures callees indexed -> case array/get signatures id of
+  CheckedBodyTable identity size strings nodes operands signatures callees indexed -> case arraylist-get signatures (u32-to-u64 id) of
     Some (PackedSignature name parameters result root edges) -> Some (PackedTerm table root)
     None -> None
 
-checked-definition: CheckedBodyTable -> Nat -> Option (String, list/List String, String, PackedTerm, list/List String)
+checked-definition: CheckedBodyTable -> U32 -> Option (String, list/List String, String, PackedTerm, list/List String)
 checked-definition table id = case table of
-  CheckedBodyTable identity size strings nodes operands signatures callees indexed -> (case (array/get signatures id, array/get callees id) of
-    (Some (PackedSignature name parameters result root edges), Some (Some calls)) ->
-      Some (name, parameters, result, PackedTerm table root, calls)
-    other -> None)
-
-#[decreases(end - at)]
-packed-callees: I64 -> Array PackedSignature -> Nat -> Nat -> list/List String -> Option (list/List String)
-packed-callees address signatures at end backwards =
-  if at >= end then Some (reverse backwards) else
-    (case array/get signatures (word address at) of
-      Some (PackedSignature name parameters result root edges) ->
-        packed-callees address signatures (at + 4) end (name : backwards)
-      None -> None)
+  CheckedBodyTable identity size strings nodes operands signatures callees indexed ->
+    let idx = u32-to-u64 id in
+    (case (arraylist-get signatures idx, arraylist-get callees idx) of
+      (Some (PackedSignature name parameters result root edges), Some (Some calls)) ->
+        Some (name, parameters, result, PackedTerm table root, calls)
+      other -> None)
 
 -- Node IDs identify a checked definition only within the same retained
 -- snapshot.
 same-packed-term: PackedTerm -> PackedTerm -> Bool
 same-packed-term (PackedTerm first a) (PackedTerm second b) =
-  a == b && (case (first, second) of
+  eq-u32 a b && (case (first, second) of
     (CheckedBodyTable id1 len1 s1 n1 o1 sig1 c1 idx1, CheckedBodyTable id2 len2 s2 n2 o2 sig2 c2 idx2) ->
-      id1 == id2 && len1 == len2 && array/length n1 == array/length n2 && array/length o1 == array/length o2)
+      eq-i64 id1 id2 && eq-i64 len1 len2
+      && eq-u64 (arraylist-length n1) (arraylist-length n2)
+      && eq-u64 (arraylist-length o1) (arraylist-length o2))
 
 packed-node: PackedTerm -> PackedNode
 packed-node (PackedTerm table id) = case table of
   CheckedBodyTable identity size strings nodes operands signatures callees indexed ->
-    let base = id * 4 in
-    case (array/get nodes base, array/get nodes (base + 1), array/get nodes (base + 2), array/get nodes (base + 3)) of
+    let base = wrapping-mul-u64 (u32-to-u64 id) 4 in
+    case (arraylist-get nodes base,
+          arraylist-get nodes (wrapping-add-u64 base 1),
+          arraylist-get nodes (wrapping-add-u64 base 2),
+          arraylist-get nodes (wrapping-add-u64 base 3)) of
       (Some tag, Some a, Some b, Some c) -> packed-node-words table strings signatures tag a b c
       other -> InvalidPackedTerm
 
-packed-node-words: CheckedBodyTable -> Array String -> Array PackedSignature -> Nat -> Nat -> Nat -> Nat -> PackedNode
+packed-node-words: CheckedBodyTable -> ArrayList String -> ArrayList PackedSignature -> U32 -> U32 -> U32 -> U32 -> PackedNode
 packed-node-words table strings signatures tag a b c =
-  case tag of
-    0 -> PackedLocal a
-    1 -> (case (array/get strings a, array/get strings b) of
-      (Some sort, Some decimal) -> PackedNumber sort decimal
-      other -> InvalidPackedTerm)
-    2 -> PackedBool (a == 1)
-    3 -> (case array/get strings a of
-      Some operation -> PackedPrimitive operation (packed-arguments table b c)
-      None -> InvalidPackedTerm)
-    4 -> (case array/get signatures a of
-      Some (PackedSignature name parameters result root edges) -> PackedCall name (packed-arguments table b c)
-      None -> InvalidPackedTerm)
-    5 -> PackedLet (PackedTerm table a) (PackedTerm table b)
-    6 -> PackedIf (PackedTerm table a) (PackedTerm table b) (PackedTerm table c)
-    other -> InvalidPackedTerm
+  if eq-u32 tag 0 then PackedLocal (u32-to-nat a)
+  else if eq-u32 tag 1 then (case (arraylist-get strings (u32-to-u64 a), arraylist-get strings (u32-to-u64 b)) of
+    (Some sort, Some decimal) -> PackedNumber sort decimal
+    other -> InvalidPackedTerm)
+  else if eq-u32 tag 2 then PackedBool (eq-u32 a 1)
+  else if eq-u32 tag 3 then (case arraylist-get strings (u32-to-u64 a) of
+    Some operation -> PackedPrimitive operation (packed-arguments table b c)
+    None -> InvalidPackedTerm)
+  else if eq-u32 tag 4 then (case arraylist-get signatures (u32-to-u64 a) of
+    Some (PackedSignature name parameters result root edges) -> PackedCall name (packed-arguments table b c)
+    None -> InvalidPackedTerm)
+  else if eq-u32 tag 5 then PackedLet (PackedTerm table a) (PackedTerm table b)
+  else if eq-u32 tag 6 then PackedIf (PackedTerm table a) (PackedTerm table b) (PackedTerm table c)
+  else InvalidPackedTerm
 
 -- These offsets come only from checked nodes and operand ranges. The
 -- private cursors can advance through that range or follow a checked ID.
-packed-arguments: CheckedBodyTable -> Nat -> Nat -> PackedArguments
+packed-arguments: CheckedBodyTable -> U32 -> U32 -> PackedArguments
 packed-arguments table first count = case table of
   CheckedBodyTable identity size strings nodes operands signatures callees indexed ->
-    let end = first + count in
-    if end <= array/length operands then PackedArguments table first end
+    let end = wrapping-add-u64 (u32-to-u64 first) (u32-to-u64 count) in
+    if le-u64 end (arraylist-length operands) then
+      PackedArguments table first (wrapping-u64-to-u32 end)
     else PackedArguments table 0 0
 
 packed-argument-node: PackedArguments -> PackedArgumentNode
 packed-argument-node (PackedArguments table at end) =
-  if at >= end then NoPackedArguments else
+  if ge-u32 at end then NoPackedArguments else
     (case table of
       CheckedBodyTable identity size strings nodes operands signatures callees indexed ->
-        case array/get operands at of
-          Some id -> NextPackedArgument (PackedTerm table id) (PackedArguments table (at + 1) end)
+        case arraylist-get operands (u32-to-u64 at) of
+          Some id -> NextPackedArgument (PackedTerm table id) (PackedArguments table (wrapping-add-u32 at 1) end)
           None -> NoPackedArguments)
 
 -- Legacy interfaces spell these same nodes as canonically ordered JSON.
---
--- The walk's bound. A checked table is postorder (`check-flat-term` refuses
--- `id >= parent`), so a definition's nodes form a strict tree: each step
--- descends to a child id and never revisits one. The walk spends one unit
--- per `packed-node` step and one per `NextPackedArgument` step, so a tree
--- of N nodes with A arguments needs N + A + 1 units. The node tape is four
--- 32-bit words per node (`array-length nodes` = 4N) and the operand tape
--- holds one word per argument, so `array-length nodes + array-length
--- operands + 1` covers N + A + 1 exactly, with room to spare. A table that
--- fails to descend (a cycle validation should have refused) spends the
--- bound and answers `JNull`, the same refusal an invalid node already gets;
--- a valid table never reaches that branch, so no valid input is truncated
--- and no arbitrary fuel is chosen.
-packed-node-budget: CheckedBodyTable -> Nat
+-- Bound: `arraylist-length nodes + arraylist-length operands + 1` covers
+-- every postorder tree node and operand step with room to spare.
+packed-node-budget: CheckedBodyTable -> U64
 packed-node-budget table = case table of
-  CheckedBodyTable identity size strings nodes operands signatures callees indexed -> array/length nodes + array/length operands + 1
+  CheckedBodyTable identity size strings nodes operands signatures callees indexed ->
+    wrapping-add-u64 (wrapping-add-u64 (arraylist-length nodes) (arraylist-length operands)) 1
 
 packed-term-json: PackedTerm -> Json
-packed-term-json term = packed-term-json-within term (packed-term-budget term)
+packed-term-json term = packed-term-json-within (packed-term-budget term) term
 
-packed-term-budget: PackedTerm -> Nat
+packed-term-budget: PackedTerm -> U64
 packed-term-budget (PackedTerm table id) = packed-node-budget table
 
-#[decreases(budget)]
-packed-term-json-within: PackedTerm -> Nat -> Json
-packed-term-json-within term budget =
-  if budget == 0 then JNull else
-  (case packed-node term of
-    PackedLocal slot -> JObj "node" (JStr "local") (JObj "slot" (JNum (to-int slot)) JObjEnd)
-    PackedNumber sort decimal -> JObj "decimal" (JStr decimal) (JObj "node" (JStr "number") (JObj "sort" (JStr sort) JObjEnd))
-    PackedBool value -> JObj "node" (JStr "bool") (JObj "value" (JBool value) JObjEnd)
-    PackedPrimitive operation args -> JObj "arguments" (packed-args-json-within args (budget - 1))
-      (JObj "node" (JStr "primitive") (JObj "operation" (JStr operation) JObjEnd))
-    PackedCall callee args -> JObj "arguments" (packed-args-json-within args (budget - 1))
-      (JObj "node" (JStr "call") (JObj "target" (JStr callee) JObjEnd))
-    PackedLet value body -> JObj "body" (packed-term-json-within body (budget - 1))
-      (JObj "node" (JStr "let") (JObj "value" (packed-term-json-within value (budget - 1)) JObjEnd))
-    PackedIf condition yes no -> JObj "condition" (packed-term-json-within condition (budget - 1))
-      (JObj "no" (packed-term-json-within no (budget - 1))
-        (JObj "node" (JStr "if") (JObj "yes" (packed-term-json-within yes (budget - 1)) JObjEnd)))
-    InvalidPackedTerm -> JNull)
+#[decreases(rem)]
+packed-term-json-within: U64 -> PackedTerm -> Json
+packed-term-json-within rem term =
+  if gt-u64 rem 0 then
+    let next = wrapping-sub-u64 rem 1 in
+    (case packed-node term of
+      PackedLocal slot -> JObj "node" (JStr "local") (JObj "slot" (JNum (to-int slot)) JObjEnd)
+      PackedNumber sort decimal -> JObj "decimal" (JStr decimal) (JObj "node" (JStr "number") (JObj "sort" (JStr sort) JObjEnd))
+      PackedBool value -> JObj "node" (JStr "bool") (JObj "value" (JBool value) JObjEnd)
+      PackedPrimitive operation args -> JObj "arguments" (packed-args-json-within next args)
+        (JObj "node" (JStr "primitive") (JObj "operation" (JStr operation) JObjEnd))
+      PackedCall callee args -> JObj "arguments" (packed-args-json-within next args)
+        (JObj "node" (JStr "call") (JObj "target" (JStr callee) JObjEnd))
+      PackedLet value body -> JObj "body" (packed-term-json-within next body)
+        (JObj "node" (JStr "let") (JObj "value" (packed-term-json-within next value) JObjEnd))
+      PackedIf condition yes no -> JObj "condition" (packed-term-json-within next condition)
+        (JObj "no" (packed-term-json-within next no)
+          (JObj "node" (JStr "if") (JObj "yes" (packed-term-json-within next yes) JObjEnd)))
+      InvalidPackedTerm -> JNull)
+  else JNull
 
-#[decreases(budget)]
-packed-args-json-within: PackedArguments -> Nat -> Json
-packed-args-json-within args budget =
-  if budget == 0 then JNull else
-  (case packed-argument-node args of
-    NoPackedArguments -> JArrEnd
-    NextPackedArgument first rest -> JArr (packed-term-json-within first (budget - 1)) (packed-args-json-within rest (budget - 1)))
+#[decreases(rem)]
+packed-args-json-within: U64 -> PackedArguments -> Json
+packed-args-json-within rem args =
+  if gt-u64 rem 0 then
+    let next = wrapping-sub-u64 rem 1 in
+    (case packed-argument-node args of
+      NoPackedArguments -> JArrEnd
+      NextPackedArgument first rest -> JArr (packed-term-json-within next first) (packed-args-json-within next rest))
+  else JNull

@@ -854,6 +854,27 @@ impl fmt::Display for IdxCmp {
 /// Only checked `BytesOp::Len` declarations may introduce it. Public
 /// diagnostic rendering keeps the ordinary base-library spelling.
 pub(crate) const BYTE_LENGTH_INDEX: &str = "<intrinsic>.bytes-length";
+pub(crate) const EXACT_INT_INDEX: &str = "<builtin>.toInt";
+
+pub(crate) fn exact_int_operand(t: ITerm) -> ITerm {
+    match &t {
+        ITerm::Num(_) | ITerm::Bin(..) => t,
+        ITerm::App(f, args)
+            if args.len() == 1
+                && matches!(
+                    &**f,
+                    ITerm::Fn(h)
+                        if matches!(
+                            h.as_str(),
+                            "<builtin>.length" | "<builtin>.toNat" | BYTE_LENGTH_INDEX | EXACT_INT_INDEX
+                        )
+                ) =>
+        {
+            t
+        }
+        _ => ITerm::app_fn(EXACT_INT_INDEX, vec![t]),
+    }
+}
 
 /// A first-order value embedded in a type (an index): variables shared
 /// with term syntax (the surface shares term syntax between kinds, types
@@ -2591,6 +2612,9 @@ impl Sorts {
         if arity == 1 && matches!(head, "<builtin>.length" | "<builtin>.toNat") {
             return Some(IntSort::Nat);
         }
+        if arity == 1 && head == EXACT_INT_INDEX {
+            return Some(IntSort::Int);
+        }
         self.fns.iter().find(|(h, k, _)| h == head && *k == arity).map(|(_, _, s)| *s)
     }
 }
@@ -2815,10 +2839,11 @@ fn fit(lin: Lin) -> Fit {
 /// both sides first and then each side as one opaque value (`i + j <=
 /// 5` is a bound on the value `i + j`).
 fn read_le(l: &ITerm, r: &ITerm, d: i128, sorts: &Sorts) -> Fit {
-    let Some(sort) = sorts.term(l).or_else(|| sorts.term(r)) else {
+    let (sl, sr) = (sorts.term(l), sorts.term(r));
+    if sl.is_none() && sr.is_none() {
         return Fit::No;
-    };
-    let exact = sort.exact();
+    }
+    let exact = [sl, sr].into_iter().flatten().any(|s| s.exact());
     for (lx, rx) in [(exact, exact), (false, exact), (exact, false), (false, false)] {
         let (Some(a), Some(b)) = (lin_of(l, lx), lin_of(r, rx)) else {
             return Fit::No;
@@ -2957,6 +2982,14 @@ fn sort_domain(t: &ITerm, sorts: &Sorts) -> Vec<DiffLe> {
             _ => false,
         }
     }
+    if let ITerm::App(f, args) = t {
+        if args.len() == 1 && matches!(&**f, ITerm::Fn(h) if h == EXACT_INT_INDEX) {
+            return vec![
+                DiffLe { x: Some(t.clone()), y: Some(args[0].clone()), c: 0 },
+                DiffLe { x: Some(args[0].clone()), y: Some(t.clone()), c: 0 },
+            ];
+        }
+    }
     match sorts.term(t) {
         Some(IntSort::Nat | IntSort::WideUnsigned) if !has_sub(t) => vec![DiffLe { x: None, y: Some(t.clone()), c: 0 }],
         Some(IntSort::Bounded(lo, hi)) if !matches!(t, ITerm::Bin(..)) => vec![
@@ -3037,6 +3070,18 @@ pub fn linear_entails(hyps: &[PTerm], goal: &PTerm, sorts: &Sorts) -> Option<Vec
             note(&le.x);
             note(&le.y);
         }
+    }
+    let mut ki = 0;
+    while ki < keys.len() {
+        if let ITerm::App(f, args) = &keys[ki] {
+            if args.len() == 1 && matches!(&**f, ITerm::Fn(h) if h == EXACT_INT_INDEX) {
+                let inner = args[0].clone();
+                if !keys.contains(&inner) {
+                    keys.push(inner);
+                }
+            }
+        }
+        ki += 1;
     }
     for k in &keys {
         for le in sort_domain(k, sorts) {
@@ -3261,7 +3306,11 @@ fn gcd(a: i128, b: i128) -> i128 {
 /// divided by their common factor and the bound rounded down (sound over
 /// the integers). `None` when it holds of every value.
 fn lin_le(l: &ITerm, r: &ITerm, d: i128, sorts: &Sorts) -> Option<LinLe> {
-    let exact = sorts.term(l).or_else(|| sorts.term(r))?.exact();
+    let (sl, sr) = (sorts.term(l), sorts.term(r));
+    if sl.is_none() && sr.is_none() {
+        return None;
+    }
+    let exact = [sl, sr].into_iter().flatten().any(|s| s.exact());
     let diff = lin_of(l, exact)?.add(lin_of(r, exact)?, -1)?;
     let c = d.checked_sub(diff.c)?;
     let mut terms: Vec<(ITerm, i128)> = diff.terms.into_iter().filter(|(_, a)| *a != 0).collect();
@@ -3322,6 +3371,9 @@ fn lin_domain(t: &ITerm, sorts: &Sorts) -> Vec<LinLe> {
             if let Some(y) = d.y {
                 terms.push((y, -1));
             }
+            if terms.len() > 1 {
+                terms.sort_by_cached_key(|(t, _)| format!("{t:?}"));
+            }
             LinLe { terms, c: d.c }
         })
         .collect()
@@ -3366,11 +3418,35 @@ fn lin_prove(hyps: &[PTerm], disjuncts: &[PTerm], sorts: &Sorts) -> Option<LinCe
     for (_, a, _) in &diseqs[..goal_diseqs] {
         for (t, _) in &a.terms { if !keys.contains(t) { keys.push(t.clone()); } }
     }
-    let touches = |le: &LinLe, keys: &[ITerm]| le.terms.iter().any(|(t, _)| keys.contains(t));
+    let touches = |le: &LinLe, keys: &[ITerm]| {
+        le.terms.iter().any(|(t, _)| {
+            keys.contains(t)
+                || matches!(
+                    t,
+                    ITerm::App(f, args)
+                        if args.len() == 1
+                            && matches!(&**f, ITerm::Fn(h) if h == EXACT_INT_INDEX)
+                            && keys.contains(&args[0])
+                )
+        })
+    };
     let mut used = vec![false; steps.len()];
     let mut used_ne = vec![false; diseqs.len()];
     loop {
         let mut grew = false;
+        let mut ki = 0;
+        while ki < keys.len() {
+            if let ITerm::App(f, args) = &keys[ki] {
+                if args.len() == 1 && matches!(&**f, ITerm::Fn(h) if h == EXACT_INT_INDEX) {
+                    let inner = args[0].clone();
+                    if !keys.contains(&inner) {
+                        keys.push(inner);
+                        grew = true;
+                    }
+                }
+            }
+            ki += 1;
+        }
         for (i, s) in steps.iter().enumerate() {
             if !used[i] && (i < goal_rows || touches(&s.le, &keys)) {
                 used[i] = true;

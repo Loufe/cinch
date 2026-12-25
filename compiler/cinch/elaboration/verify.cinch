@@ -1,0 +1,121 @@
+-- | L3 contract replay, proof-scope assembly, and scalar-intrinsic refinement
+-- verification over checked `Elaboration` records.
+--
+-- Separated from the L2 `cinch/elaboration` data contract so backend, export,
+-- query, and IDE modules importing `cinch/elaboration` do not pull `cinch/core`,
+-- `cinch/core/reduce`, or `cinch/core/grind/*` into their dependency closures.
+
+import cinch/body-contract (BodyBindings, PrimitiveImplementation)
+import cinch/builtin (ScalarOperation)
+import cinch/core (
+  core-definition-typed-contracts-closed, core-definition-typed-contracts-refusal,
+  total-core-sources-with-declarations
+)
+import cinch/core/bytes (scoped-prove-refinement)
+import cinch/core/grind/simplex (with-guarded-bindings, with-proof-core-sources)
+import cinch/core/obligations (make-proof-scope, proof-variable, with-checked-body-bindings)
+import cinch/core/ops (CoreDefinition, ProofScope, TotalCoreSources)
+import cinch/core/reduce (core-definition-checked-contracts-closed-with-sources)
+import cinch/core/scheme (scheme-equivalent)
+import cinch/core/syntax (CLocal, CoreData, CoreEffect)
+import cinch/elaboration (
+  Elaboration, elaboration-bindings, elaboration-core, elaboration-data, env-body-context,
+  env-guarded-bindings, primitive-type, same-type, scalar-intrinsic-scheme,
+  source-primitive-bindings
+)
+import cinch/guarded (GuardedBinding)
+import cinch/index (IRigid)
+import cinch/promote (PromotedFn)
+import cinch/proof (Equal, PCompare)
+import cinch/target (TargetProfile)
+import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements, substitute-bound)
+import cinch/type/subst (refinement-view)
+import cinch/type/syntax (TypeFamilyRuleSet, UEnd, UFun, UIndex, UPi, URefine, URow, UType)
+import data/list (all)
+import data/list as list
+import data/option (None, Option, Some)
+import data/string (concat-all)
+import text/lex/token (Span)
+
+export elaboration-core-sources, elaboration-method-scope, elaboration-core-contracts-closed
+export elaboration-unrepresented-contract, scalar-promise-matches
+
+elaboration-core-sources: Elaboration -> Option TotalCoreSources
+elaboration-core-sources result = case result.errors of
+  [] -> Some (total-core-sources-with-declarations (result.source-profile) (result.source-core) (result.source-data) (source-primitive-bindings (result.source-bindings)))
+  other -> None
+
+elaboration-method-scope: Elaboration -> ProofScope
+elaboration-method-scope result =
+  let env = elaboration-bindings result
+  in with-proof-core-sources
+    (total-core-sources-with-declarations (result.source-profile) (elaboration-core result) (elaboration-data result) (source-primitive-bindings env))
+    (with-guarded-bindings (env-guarded-bindings env) (with-checked-body-bindings (env-body-context env) (make-proof-scope [] [])))
+
+-- A retained proof may cite actual helper or instance bodies. Recheck
+-- it against the same checked declaration context, not an empty world.
+-- The standalone Core API deliberately keeps its stricter empty context.
+elaboration-core-contracts-closed: Elaboration -> Bool
+elaboration-core-contracts-closed result = case result.errors of
+  [] ->
+    let bindings = result.source-bindings
+    in closed-elaboration-definitions (result.source-profile) ((result.fams).tfs) ((result.fams).pfs) (env-body-context bindings) (env-guarded-bindings bindings) (result.effects) (result.source-data) (source-primitive-bindings bindings) (result.source-core)
+  other -> False
+
+closed-elaboration-definitions: Option TargetProfile -> list/List TypeFamilyRuleSet -> list/List PromotedFn -> BodyBindings -> list/List GuardedBinding -> list/List CoreEffect -> list/List CoreData -> list/List (String, Scheme, PrimitiveImplementation) -> list/List CoreDefinition -> Bool
+closed-elaboration-definitions profile families promoted bodies guards effects datas primitives definitions =
+  closed-elaboration-definitions-with-sources families promoted bodies guards effects (total-core-sources-with-declarations profile definitions datas primitives) definitions
+
+closed-elaboration-definitions-with-sources: list/List TypeFamilyRuleSet -> list/List PromotedFn -> BodyBindings -> list/List GuardedBinding -> list/List CoreEffect -> TotalCoreSources -> list/List CoreDefinition -> Bool
+closed-elaboration-definitions-with-sources families promoted bodies guards effects sources =
+  all (core-definition-checked-contracts-closed-with-sources families promoted bodies guards effects sources)
+
+-- | The first native body whose typed contracts do not replay closed from
+-- the retained elaboration, by name; `None` when every body does.
+elaboration-unrepresented-contract: Elaboration -> Option String
+elaboration-unrepresented-contract result = case elaboration-core-sources result of
+  Some sources ->
+    let bindings = result.source-bindings
+    in unrepresented-elaboration-definition ((result.fams).tfs) ((result.fams).pfs)
+      (env-body-context bindings) (env-guarded-bindings bindings) (result.effects) (Some sources) (result.source-core)
+  None -> Some "<no core sources>"
+
+unrepresented-elaboration-definition: list/List TypeFamilyRuleSet -> list/List PromotedFn -> BodyBindings -> list/List GuardedBinding -> list/List CoreEffect -> Option TotalCoreSources -> list/List CoreDefinition -> Option String
+unrepresented-elaboration-definition families promoted bodies guards effects sources definitions = case definitions of
+  [] -> None
+  d : rest ->
+    if core-definition-typed-contracts-closed families promoted bodies guards effects sources d then
+      unrepresented-elaboration-definition families promoted bodies guards effects sources rest
+    else
+      Some (case core-definition-typed-contracts-refusal families promoted bodies guards effects sources d of
+        Some reason -> concat-all [(d: CoreDefinition).name, ": ", reason]
+        None -> (d: CoreDefinition).name)
+
+scalar-promise-matches: Span -> ScalarOperation -> Scheme -> Bool
+scalar-promise-matches sp operation actual =
+  if scheme-equivalent actual (scalar-intrinsic-scheme operation) then True
+  else
+    operation.operation-code == "widen" && (case (scheme-params actual, scheme-requirements actual, operation.operation-arguments) of
+      ([], [], [source]) ->
+        let
+          input = primitive-type (source.shape-name)
+          output = primitive-type (operation.operation-result.shape-name)
+        in case scheme-body actual of
+          UFun domain result -> same-type domain input && widening-result-matches sp input output result
+          UPi id name domain row result ->
+            same-type domain input && same-type row (URow UEnd) &&
+              widening-result-matches sp input output (substitute-bound [(id, UIndex input (IRigid 0 "#widen-input" 0))] result)
+          other -> False
+      other -> False)
+
+widening-result-matches: Span -> UType -> UType -> UType -> Bool
+widening-result-matches sp input output result =
+  if same-type result output then True
+  else case refinement-view result of
+    URefine binder name carrier predicate ->
+      same-type carrier output && (case
+        scoped-prove-refinement (make-proof-scope [(0, input), (1, output)] [])
+          [PCompare Equal (proof-variable 0) (proof-variable 1)] result (CLocal sp output 1 "#widen-result" []) of
+            Some certificate -> True
+            None -> False)
+    other -> False

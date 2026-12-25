@@ -19,7 +19,7 @@ import cinch/core/syntax (CApply, CLocal, CPVar, CUse, CoreConstructor, CoreData
 import cinch/core/ops (CoreClause, CoreDefinition, index-core-defs, opening-value-types)
 import cinch/foreign
 import cinch/source-emission
-import cinch/elaboration (elaboration-method-scope)
+import cinch/elaboration/verify (elaboration-method-scope)
 import cinch/index
 import cinch/export-type (export-global)
 import cinch/nominal (global-data-core-list, global-data-core-result)
@@ -39,14 +39,13 @@ import text/lex/token (Span)
 import data/array as data-array
 import cinch/parallel (CompileTuning, default-tuning, tuning-lowering-scope)
 import cinch/borrow (any-borrowed)
-import cinch/ownership (program-uses-concurrency)
 import cinch/document
 import cinch/target (TargetProfile, target-ir-header)
 import data/hash-map (HashMap)
 import data/list (any, filter-map, find)
 import data/option as option
 import function/combinators (identity)
-import cinch/runtime-ir/plan (NoInline, ProgramInfo, RuntimeContext, TargetCaps, WorkerQueue, Writer, argument-words, arguments, assemble-ir-module, base, call, cat, constructor, data-declaration, definition-context, definition-parameters, definition-value-dependencies, display-global-name, empty-queue, entry-with-alloc, function-open, given-types, head, index-data, insn2, insn4, is-val-class, is-wasm-arch, join, line, list-is-singleton, list-null, named, program-allows-cross-module, program-borrow-modes, program-returns-unique, proof-stage-arities, refuse, render-globals, runtime-givens, runtime-source-set-trace, specialized-name, symbol, target-caps-of-profile, target-caps-of-wasm, value-llvm, value-llvms, value-parameters, word-class, worker-definition, worker-open, writer-program)
+import cinch/runtime-ir/plan (NoInline, ProgramInfo, RuntimeContext, TargetCaps, WorkerQueue, Writer, argument-words, arguments, assemble-ir-module, base, call, cat, constructor, data-declaration, definition-context, definition-parameters, definition-value-dependencies, display-global-name, empty-queue, entry-with-alloc, function-open, given-types, head, index-data, insn2, insn4, is-val-class, is-wasm-arch, join, line, list-is-singleton, list-null, named, program-allows-cross-module, program-borrow-modes, program-has-view-proxies, program-is-concurrent, program-returns-unique, proof-stage-arities, refuse, render-globals, runtime-givens, runtime-source-set-trace, specialized-name, symbol, target-caps-of-profile, target-caps-of-wasm, value-llvm, value-llvms, value-parameters, word-class, worker-definition, worker-open, writer-program)
 import category/foldable (foldr)
 import cinch/soa/table (any-flag, or-flag-lists)
 import cinch/runtime-ir/llvm (all-i64-llvms, class-owner, class-vector, constructor-supported, data-descriptor, description-escaped, description-field, has-strict-values, is-immortal-enum-type, library-monomorphic-instance, repr-param-count, same-classes, storage-fields, val-code, wide-code)
@@ -56,7 +55,7 @@ import cinch/runtime-ir/array (cpr-agg-type, cpr-borrow-mask, cpr-plan, csr-borr
 import cinch/runtime-ir/alloc (closure, demand-worker, request-demand)
 import cinch/runtime-ir/tail (worker)
 import cinch/runtime-ir/workers (workers)
-import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-tuned)
+import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf)
 import cinch/runtime-ir/family-cache (family-cache-filter)
 import cinch/runtime-ir/family-spec (family-layout-errors, specialize-family-layout)
 
@@ -647,14 +646,16 @@ emit-runtime-library-artifact-for-caps-with-source: Option SourceEmissionRequest
 emit-runtime-library-artifact-for-caps-with-source source-request tuning header caps artifact inlining checked provider roots =
   let wasm = is-wasm-arch (caps.caps-arch) in
   case library-emission source-request tuning caps inlining checked provider roots of
-    (Writer next globals code [] layouts context blk ptrs ibounds, units, info, definitions) ->
-      let facts = if artifact then JObjEnd else library-object-facts (Writer next globals (sb-new ()) [] layouts context blk ptrs ibounds) in
-      let has-vp = program-uses-view-proxies definitions in
-      let ir = assemble-ir-module (module-ir-header header checked) (declarations-counting-vp-arch (caps.caps-arch) False True True has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "internal ") code "" in
-      let emission = case (source-request, globals.source-trace) of
-            (Some request, Some trace) -> Some (source-emission-finish request trace ir)
-            other -> None in
-      Ok (ir, units, facts, emission)
+    (Writer next globals code [] layouts context blk ptrs ibounds, units, _info, definitions) ->
+      let
+        settled-info = context.info
+        has-vp = program-has-view-proxies settled-info
+        facts = if artifact then JObjEnd else library-object-facts (Writer next globals (sb-new ()) [] layouts context blk ptrs ibounds)
+        ir = assemble-ir-module (module-ir-header header checked) (declarations-counting-vp-arch (caps.caps-arch) False True True has-vp) (par-preamble settled-info definitions) (render-globals globals) (apply-entry-with-linkage wasm "internal ") code ""
+        emission = case (source-request, globals.source-trace) of
+          (Some request, Some trace) -> Some (source-emission-finish request trace ir)
+          other -> None
+      in Ok (ir, units, facts, emission)
     (Writer next globals code errors layouts context blk ptrs ibounds, units, info, definitions) -> Err errors
 
 -- The units and object facts of a library module whose emission refused
@@ -673,12 +674,13 @@ library-emission source-request tuning caps inlining checked provider roots =
   let typed = checked.elaboration
       definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed) <> instance-definitions (elaboration-instances typed)
       selected = library-selected-roots roots
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
+      (bindings, anf-bundle) = index-bindings-and-anf checked definitions
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
       plan = inline-plan inlining definitions info
       exports = checked-c-exports (elaboration-bindings typed)
       export-filter = contexts-export-filter (typed.contexts) hash-map/empty hash-map/empty
       lss-map = lss-compute-export-summaries (elaboration-data typed) roots provider definitions
-  in case library-bridges export-filter lss-map definitions roots [] (foreign-export-bridges exports (settled-workers-with-plan-tuned tuning plan definitions (selected <> foreign-export-roots exports) info)) of
+  in case library-bridges export-filter lss-map definitions roots [] (foreign-export-bridges exports (settled-workers-with-plan-tuned-anf (Some anf-bundle) tuning plan definitions (selected <> foreign-export-roots exports) info)) of
     (bridged, base-units) -> case library-dictionary-bridges (elaboration-instances typed) bridged base-units of
       (dict-bridged, units) -> (workers definitions dict-bridged, units, info, definitions)
 emit-runtime-program: CheckedProgram -> Result (list/List Diagnostic) String
@@ -729,17 +731,20 @@ emit-runtime-program-for-caps-cached tuning header caps inlining debug reclaim c
   case emit-runtime-program-for-caps-cached-with-source None tuning header caps inlining debug reclaim checked provider cache dirty-names of
     Err errors -> Err errors
     Ok (ir, next-cache, emitted, reused, emission) -> Ok (ir, next-cache, emitted, reused)
-finish-runtime-program-with-source: String -> Bool -> Bool -> ProgramInfo -> list/List CoreDefinition -> list/List (String, ForeignPlan) -> Writer -> UnitIrCache -> Nat -> Nat -> String -> Result (list/List Diagnostic) (String, UnitIrCache, Nat, Nat, Option SourceEmission)
-finish-runtime-program-with-source header debug concurrent info definitions exports writer next-cache emitted-n reused-n suffix =
+finish-runtime-program-with-source: String -> Bool -> ProgramInfo -> list/List CoreDefinition -> list/List (String, ForeignPlan) -> Writer -> UnitIrCache -> Nat -> Nat -> String -> Result (list/List Diagnostic) (String, UnitIrCache, Nat, Nat, Option SourceEmission)
+finish-runtime-program-with-source header debug info definitions exports writer next-cache emitted-n reused-n suffix =
   let wasm = is-wasm-arch ((info.caps).caps-arch) in
   case workers definitions (foreign-export-bridges exports writer) of
     Writer next globals code [] layouts context blk ptrs ibounds ->
-      let has-vp = program-uses-view-proxies definitions in
-      let ir = assemble-ir-module header (declarations-counting-vp-arch ((info.caps).caps-arch) debug (info.reclaim) concurrent has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "") code suffix in
-      let emission = case (info.source-emission, globals.source-trace) of
-            (Some request, Some trace) -> Some (source-emission-finish request trace ir)
-            other -> None in
-      Ok (ir, next-cache, emitted-n, reused-n, emission)
+      let
+        settled-info = context.info
+        concurrent = program-is-concurrent settled-info
+        has-vp = program-has-view-proxies settled-info
+        ir = assemble-ir-module header (declarations-counting-vp-arch ((info.caps).caps-arch) debug (info.reclaim) concurrent has-vp) (par-preamble settled-info definitions) (render-globals globals) (apply-entry-with-linkage wasm "") code suffix
+        emission = case (info.source-emission, globals.source-trace) of
+          (Some request, Some trace) -> Some (source-emission-finish request trace ir)
+          other -> None
+      in Ok (ir, next-cache, emitted-n, reused-n, emission)
     Writer next globals code errors layouts context blk ptrs ibounds -> Err errors
 emit-runtime-program-for-caps-cached-with-source: Option SourceEmissionRequest -> CompileTuning -> String -> TargetCaps -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Option UnitIrCache -> HashMap String Nat -> Result (list/List Diagnostic) (String, UnitIrCache, Nat, Nat, Option SourceEmission)
 emit-runtime-program-for-caps-cached-with-source source-request tuning header caps inlining debug reclaim checked provider cache dirty-names =
@@ -792,10 +797,10 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction ad-source) in
   let (extra-datas, definitions, lss-stats, final-source) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider ad-source datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
   let all-datas = datas <> extra-datas in
-  let info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction final-source in
+  let (bindings, anf-bundle) = index-bindings-and-anf checked definitions in
+  let info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances bindings [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction final-source in
   let roots = foreign-export-roots exports in
   let plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info in
-  let concurrent = program-uses-concurrency definitions in
   let append-stats = (\res -> case res of
         Err e -> Err e
         Ok (ir, nc, em, ru, ems) -> Ok (ir, prune nc, em, ru, lss-stats, ems)) in
@@ -804,16 +809,16 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
     ([], Err errors) -> Err errors
     ([], Ok None) -> (case exports of
       [] -> Err [Diagnostic "bootstrap.runtime-ir" (Span 0 0 1 1) "runtime entry has no main definition"]
-      other -> case settled-workers-with-plan-cached tuning plan definitions roots info unit-cache dirty-names of
-        (settled, next-cache, emitted-n, reused-n) -> append-stats (finish-runtime-program-with-source (module-ir-header header checked) debug concurrent info definitions exports settled next-cache emitted-n reused-n ""))
+      other -> case settled-workers-with-plan-cached-anf (Some anf-bundle) tuning plan definitions roots info unit-cache dirty-names of
+        (settled, next-cache, emitted-n, reused-n) -> append-stats (finish-runtime-program-with-source (module-ir-header header checked) debug info definitions exports settled next-cache emitted-n reused-n ""))
     ([], Ok (Some d)) -> case entry-mode d of
       None -> Err [Diagnostic "bootstrap.runtime-ir" (Span 0 0 1 1) "runtime entry must be main :: Int or Unit -> Int, optionally effectful, without external evidence"]
       Some mode -> let name = d.name in
         let (alloc-init, is-pool, hook-roots) = resolve-global-alloc-init (checked.surface.modules) definitions name in
-        case settled-workers-with-plan-cached tuning plan definitions (((name, []) : hook-roots) <> roots) info unit-cache dirty-names of
+        case settled-workers-with-plan-cached-anf (Some anf-bundle) tuning plan definitions (((name, []) : hook-roots) <> roots) info unit-cache dirty-names of
           (settled, next-cache, emitted-n, reused-n) ->
             let ready = case constructor name info of Some found -> workers definitions (demand-worker name [] settled); None -> settled in
-            append-stats (finish-runtime-program-with-source (module-ir-header header checked) debug concurrent info definitions exports (runtime-source-entry d mode ready) next-cache emitted-n reused-n (entry-with-alloc wasm name mode reclaim alloc-init is-pool))
+            append-stats (finish-runtime-program-with-source (module-ir-header header checked) debug info definitions exports (runtime-source-entry d mode ready) next-cache emitted-n reused-n (entry-with-alloc wasm name mode reclaim alloc-init is-pool))
 
 -- ------------------------------------------------------------------
 -- Test pragmas: boundary enforcement, discovery, and single-binary
@@ -1209,16 +1214,19 @@ emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclai
       let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None) in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider None datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
       let all-datas = datas <> extra-datas
-          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None
+          (bindings, anf-bundle) = index-bindings-and-anf checked definitions
+          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances bindings [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None
           roots = test-worker-roots tests
           plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info
-          concurrent = program-uses-concurrency definitions
-          has-vp = program-uses-view-proxies definitions
-      in case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map/empty of
+      in case settled-workers-with-plan-cached-anf (Some anf-bundle) tuning plan definitions roots info None hash-map/empty of
         (settled, _, _, _) ->
           case settled of
             Writer next globals code [] layouts context blk ptrs ibounds ->
-              Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "") code (test-harness-entry wasm tests reclaim), tests)
+              let
+                settled-info = context.info
+                concurrent = program-is-concurrent settled-info
+                has-vp = program-has-view-proxies settled-info
+              in Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble settled-info definitions) (render-globals globals) (apply-entry-with-linkage wasm "") code (test-harness-entry wasm tests reclaim), tests)
             Writer next globals code errors layouts context blk ptrs ibounds -> Err errors
 
 -- ------------------------------------------------------------------
@@ -1786,18 +1794,21 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
       let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None) in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider None datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
       let all-datas = datas <> extra-datas
-          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None
+          (bindings, anf-bundle) = index-bindings-and-anf checked definitions
+          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances bindings [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None
           roots = bench-worker-roots benches definitions
           plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info
-          concurrent = program-uses-concurrency definitions
-          has-vp = program-uses-view-proxies definitions
-      in case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map/empty of
+      in case settled-workers-with-plan-cached-anf (Some anf-bundle) tuning plan definitions roots info None hash-map/empty of
         (settled, _, _, _) ->
           case settled of
             Writer next globals code [] layouts context blk ptrs ibounds ->
-              let rendered-globals = render-globals globals
-                  need-clock-decl = bool/not (string-contains "@cinch_clock_monotonic_ns(" rendered-globals)
-              in Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble info definitions) rendered-globals (apply-entry-with-linkage wasm "") code (bench-library-declarations benches definitions rendered-globals <> bench-harness-entry wasm need-clock-decl benches definitions reclaim), benches)
+              let
+                settled-info = context.info
+                concurrent = program-is-concurrent settled-info
+                has-vp = program-has-view-proxies settled-info
+                rendered-globals = render-globals globals
+                need-clock-decl = bool/not (string-contains "@cinch_clock_monotonic_ns(" rendered-globals)
+              in Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble settled-info definitions) rendered-globals (apply-entry-with-linkage wasm "") code (bench-library-declarations benches definitions rendered-globals <> bench-harness-entry wasm need-clock-decl benches definitions reclaim), benches)
             Writer next globals code errors layouts context blk ptrs ibounds -> Err errors
 
 -- This extracts only the exact residual LLVM identifier emitted on this

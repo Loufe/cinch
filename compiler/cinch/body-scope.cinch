@@ -5,17 +5,23 @@
 
 import data/list (foldl)
 import data/list as list
+import data/machine (
+  eq-u64, le-u64, lt-u64, u32-to-u64, wrapping-add-u64, wrapping-i64-to-u64, wrapping-mul-u64,
+  wrapping-shr-u64, wrapping-sub-u64
+)
+import data/nat (checked-to-i64)
 
-export BodyScope (..), empty-body-scope, push-body-slot, body-scope-from-list, body-slot
+export BodyScope (..), empty-body-scope, push-body-slot, body-scope-from-list, body-slot,
+  body-slot-u32
 
 data ScopeTree a
   | ScopeLeaf: a -> ScopeTree a
   | ScopeBranch: a -> ScopeTree a -> ScopeTree a -> ScopeTree a
 data ScopeBlocks a
   | NoScopeBlocks: ScopeBlocks a
-  | ScopeBlock: Nat -> ScopeTree a -> ScopeBlocks a -> ScopeBlocks a
+  | ScopeBlock: U64 -> ScopeTree a -> ScopeBlocks a -> ScopeBlocks a
 data BodyScope a = {
-  count: Nat,
+  count: U64,
   blocks: ScopeBlocks a,
 }
 empty-body-scope: forall a. BodyScope a
@@ -23,32 +29,44 @@ empty-body-scope = BodyScope 0 NoScopeBlocks
 
 push-body-slot: forall a. BodyScope a -> a -> BodyScope a
 push-body-slot scope value = case scope of
-  BodyScope count blocks -> BodyScope (count + 1) (push-scope-block value blocks)
+  BodyScope count blocks -> BodyScope (wrapping-add-u64 count 1) (push-scope-block value blocks)
 
 push-scope-block: forall a. a -> ScopeBlocks a -> ScopeBlocks a
 push-scope-block value blocks = case blocks of
-  ScopeBlock first-size first (ScopeBlock next-size next rest) | first-size == next-size ->
-    ScopeBlock (2 * first-size + 1) (ScopeBranch value first next) rest
+  ScopeBlock first-size first (ScopeBlock next-size next rest) | eq-u64 first-size next-size ->
+    ScopeBlock (wrapping-add-u64 (wrapping-mul-u64 2 first-size) 1) (ScopeBranch value first next) rest
   other -> ScopeBlock 1 (ScopeLeaf value) blocks
 
 body-scope-from-list: forall a. list/List a -> BodyScope a
 body-scope-from-list values = foldl push-body-slot empty-body-scope values
 
-body-slot: forall a. Nat -> BodyScope a -> Option a
-body-slot slot scope = case scope of
-  BodyScope count blocks -> if slot < count then scope-block-slot (count - (slot + 1)) blocks else None
+body-slot-u64: forall a. U64 -> BodyScope a -> Option a
+body-slot-u64 slot scope = case scope of
+  BodyScope count blocks ->
+    if lt-u64 slot count then
+      scope-block-slot (wrapping-sub-u64 count (wrapping-add-u64 slot 1)) blocks
+    else None
 
-scope-block-slot: forall a. Nat -> ScopeBlocks a -> Option a
+body-slot-u32: forall a. U32 -> BodyScope a -> Option a
+body-slot-u32 slot scope = body-slot-u64 (u32-to-u64 slot) scope
+
+body-slot: forall a. Nat -> BodyScope a -> Option a
+body-slot slot scope = case checked-to-i64 slot of
+  Some i -> body-slot-u64 (wrapping-i64-to-u64 i) scope
+  None -> None
+
+scope-block-slot: forall a. U64 -> ScopeBlocks a -> Option a
 scope-block-slot index blocks = case blocks of
   NoScopeBlocks -> None
   ScopeBlock size tree rest ->
-    if index < size then scope-tree-slot index size tree else scope-block-slot (index - size) rest
+    if lt-u64 index size then scope-tree-slot index size tree
+    else scope-block-slot (wrapping-sub-u64 index size) rest
 
-scope-tree-slot: forall a. Nat -> Nat -> ScopeTree a -> Option a
+scope-tree-slot: forall a. U64 -> U64 -> ScopeTree a -> Option a
 scope-tree-slot index size tree = case tree of
   ScopeLeaf value -> Some value
   ScopeBranch value first next ->
-    if index == 0 then Some value else
-      let half = size / 2 in
-      if index <= half then scope-tree-slot (index - 1) half first
-      else scope-tree-slot (index - (half + 1)) half next
+    if eq-u64 index 0 then Some value else
+      let half = wrapping-shr-u64 size 1 in
+      if le-u64 index half then scope-tree-slot (wrapping-sub-u64 index 1) half first
+      else scope-tree-slot (wrapping-sub-u64 index (wrapping-add-u64 half 1)) half next

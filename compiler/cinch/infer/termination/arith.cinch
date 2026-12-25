@@ -4,12 +4,13 @@
 import algebra/semigroup
 import cinch/core/grind/graph (grind-la-proves-fast, grind-la-proves-omega)
 import cinch/core/syntax (
-  CApply, CApplyEff, CArgument, CArgumentsEnd, CCast, CDecision, CDischarge, CEGiven, CEInstance,
-  CErasedApply, CForget, CGuard, CIf, CInt, CLet, CLocal, CMethod, CPAs, CPConstructor, CPField,
-  CPTuple, CPVar, CPolyElim, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch,
-  CProofTodo, CProved, CQualElim, CQualifiedUse, CRefine, CRefineProof, CRequire, CUnit, CUse,
-  CWith, CoreConstructor, CoreData, CoreGiven, CorePattern, CoreTerm, core-data-constructors,
-  core-data-name, core-type, term-children
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast,
+  CDecision, CDischarge, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CIf, CInt, CLet, CLocal,
+  CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPrimitive, CProofComb,
+  CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualifiedUse, CRefine,
+  CRefineProof, CRequire, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreGiven, CorePattern,
+  CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, core-data-params,
+  core-type, term-children
 )
 import cinch/export-type (defining-name, diagnostic-member-name)
 import cinch/index (IAdd, IBound, IInteger, IMultiply, IRigid, ISubtract, IndexTerm)
@@ -46,6 +47,7 @@ import text/show (nat-to-string)
 export MeasureExpr, MLit, MVar, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MNeg, MAdd,
   MSub, MMul
 export TermEnv (..), empty-term-env, with-helpers, with-hyp, bind-given, prove-omega, prove-unsat
+export unboxed-int-wrapper-entries
 export arith-var, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id
 export parse-decreases-measures, eval-measure-at
 export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts,
@@ -408,6 +410,56 @@ type-bounds-for-var var ty = case unwrap-carrier ty of
     low <> high <> sb
   other -> []
 
+unboxed-int-wrapper-entries: list/List CoreData -> list/List (String, list/List (Nat, UType), CoreTerm)
+unboxed-int-wrapper-entries datas = case datas of
+  [] -> []
+  d : rest ->
+    let more = unboxed-int-wrapper-entries rest
+    in case (core-data-params d, core-data-constructors d) of
+      ([], [c]) ->
+        (case core-constructor-fields c of
+          [field-ty] ->
+            (case unwrap-carrier field-ty of
+              UCon inner-name KType
+                | is-nonneg-type-name inner-name || is-signed-width-type-name inner-name ->
+                  let
+                    holder = CUnit (Span 0 0 1 1) (UCon inner-name KType)
+                    tname = core-data-name d
+                    cname = c.constructor-name
+                  in ("#unboxed-type:" <> tname, [], holder)
+                    : ("#unboxed-type-short:" <> short-global-name tname, [], holder)
+                    : ("#unboxed-ctor:" <> cname, [], holder)
+                    : ("#unboxed-ctor-short:" <> short-global-name cname, [], holder)
+                    : more
+              other -> more)
+          other -> more)
+      other -> more
+
+lookup-unboxed-inner-in: String -> String -> list/List (String, list/List (Nat, UType), CoreTerm) -> Option UType
+lookup-unboxed-inner-in exact-key short-key helpers = case find-helper exact-key helpers of
+  Some (_, holder) -> Some (core-type holder)
+  None -> case find-helper short-key helpers of
+    Some (_, holder) -> Some (core-type holder)
+    None -> None
+
+unboxed-type-inner: TermEnv -> UType -> Option UType
+unboxed-type-inner env ty = case unwrap-carrier ty of
+  UCon name KType ->
+    lookup-unboxed-inner-in ("#unboxed-type:" <> name) ("#unboxed-type-short:" <> short-global-name name) (env.te-helpers)
+  other -> None
+
+unboxed-ctor-inner: TermEnv -> String -> Option UType
+unboxed-ctor-inner env cname =
+  lookup-unboxed-inner-in ("#unboxed-ctor:" <> cname) ("#unboxed-ctor-short:" <> short-global-name cname) (env.te-helpers)
+
+type-bounds-for-var-in: TermEnv -> Arithmetic -> UType -> list/List Proposition
+type-bounds-for-var-in env var ty =
+  case type-bounds-for-var var ty of
+    _ : _ -> type-bounds-for-var var ty
+    [] -> case unboxed-type-inner env ty of
+      Some inner -> type-bounds-for-var var inner
+      None -> []
+
 -- Accumulate with the final sign so the most negative word stays exact.
 parse-dec-digits: Bool -> list/List Char -> Int -> Option Int
 parse-dec-digits negative cs acc = case cs of
@@ -522,9 +574,31 @@ is-builtin-cmp-dict dict =
     (let ds = short-global-name dict in
      string-starts-with "Ord_" ds || string-starts-with "Eq_" ds)
 
+is-unboxed-dict-for-prefix: TermEnv -> String -> String -> Bool
+is-unboxed-dict-for-prefix env prefix dict =
+  let ds = short-global-name dict
+  in if string-starts-with prefix ds then
+    let suffix = string-drop (wrapping-i64-to-u64-nat (length prefix)) ds
+    in case find-helper ("#unboxed-type-short:" <> suffix) (env.te-helpers) of
+      Some _ -> True
+      None -> suffix == "U64" || suffix == "U32" || suffix == "U16" || suffix == "U8"
+  else False
+
+wrapping-i64-to-u64-nat: Nat -> U64
+wrapping-i64-to-u64-nat n =
+  if n == 4 then 4
+  else if n == 3 then 3
+  else if n == 11 then 11
+  else 0
+
 head-name: TermEnv -> CoreTerm -> Option String
 head-name env term = case unwrap-wrappers term of
-  CUse _ _ (GlobalSymbol name) role _ -> if role == "constructor" then None else Some name
+  CUse _ _ (GlobalSymbol name) role _ ->
+    if role == "constructor" then
+      (case unboxed-ctor-inner env name of
+        Some _ -> Some ("#ctor-wrap:" <> name)
+        None -> None)
+    else Some name
   CQualifiedUse _ _ (GlobalSymbol name) role _ _ -> if role == "constructor" then None else Some name
   CMethod _ _ name _ _ _ evidence ->
     (case evidence of
@@ -535,7 +609,12 @@ head-name env term = case unwrap-wrappers term of
         -- `Div_Nat` is `(/) x y = nat/div x y`; no other quotient is a floor.
         else if mshort == "/" then
           if is-base-module-symbol dict && short-global-name dict == "Div_Nat" then Some "data/nat.div" else None
-        else if is-builtin-cmp-dict dict then Some name else None
+        else if is-builtin-cmp-dict dict
+             || is-unboxed-dict-for-prefix env "Ord_" dict
+             || is-unboxed-dict-for-prefix env "Eq_" dict then Some name
+        else if (mshort == "idx-to-u64" || mshort == "u64-to-idx")
+             && is-unboxed-dict-for-prefix env "ArenaIndex_" dict then Some ("#arena-id:" <> mshort)
+        else None
       (CEGiven _ _ capability) : _ ->
         (case lookup-given capability (env.te-givens) of
           Some dict -> named-instance-op (short-global-name name) dict
@@ -664,20 +743,29 @@ extract-len-var env name arg = case (length-measure name, unwrap-wrappers arg) o
 
 -- | A conversion that keeps the number it is given.
 preserves-value: String -> Bool
-preserves-value name = case defining-name name of
-  "data/nat.from-i64" -> True
-  "data/nat.to-i64" -> True
-  "data/nat.from-int" -> True
-  "data/nat.to-int" -> True
-  "data/int.to-i64" -> True
-  "data/machine.u32-to-nat" -> True
-  "data/machine.checked-u64-to-i64" -> True
-  "data/machine.checked-i64-to-u64" -> True
-  other ->
-    let short = short-global-name name in
-    short == "natFromI64" || short == "natToI64" || short == "intToNat" || short == "intFromNat" || short == "intToI64"
-      -- Many modules bind these two conversions privately.
-      || short == "u64-to-nat" || short == "nat-to-u64"
+preserves-value name =
+  if string-starts-with "#ctor-wrap:" name || string-starts-with "#arena-id:" name then True
+  else case defining-name name of
+    "data/nat.from-i64" -> True
+    "data/nat.to-i64" -> True
+    "data/nat.from-int" -> True
+    "data/nat.to-int" -> True
+    "data/int.to-i64" -> True
+    "data/machine.u32-to-nat" -> True
+    "data/machine.checked-u64-to-i64" -> True
+    "data/machine.checked-i64-to-u64" -> True
+    other ->
+      let short = short-global-name name in
+      short == "natFromI64" || short == "natToI64" || short == "intToNat" || short == "intFromNat" || short == "intToI64"
+        -- Lossless fixed-width machine integer widenings.
+        || short == "u8-to-u16" || short == "u8-to-u32" || short == "u8-to-u64"
+        || short == "u8-to-i16" || short == "u8-to-i32" || short == "u8-to-i64"
+        || short == "u16-to-u32" || short == "u16-to-u64" || short == "u16-to-i32" || short == "u16-to-i64"
+        || short == "u32-to-u64" || short == "u32-to-i64"
+        || short == "i8-to-i16" || short == "i8-to-i32" || short == "i8-to-i64"
+        || short == "i16-to-i32" || short == "i16-to-i64" || short == "i32-to-i64"
+        -- Many modules bind these two conversions privately.
+        || short == "u64-to-nat" || short == "nat-to-u64"
 
 unsigned-max-for-short: String -> Option Arithmetic
 unsigned-max-for-short short =
@@ -731,6 +819,12 @@ app-arith f env res-ty fn-name sp =
         None -> if preserves-value fn-name then
             term-arith f env a
           else if short == "inc" then (case term-arith f env a of Some x -> Some (APlus x (AInteger 1)); None -> None)
+          else if short == "idx-next" then
+            (case (term-arith f env a, unboxed-upper-bound env res-ty) of
+              (Some x, Some mx) ->
+                if prove-omega (env.te-hyps) (PCompare AtMost (APlus x (AInteger 1)) mx) then Some (APlus x (AInteger 1))
+                else None
+              other2 -> None)
           else if short == "dec" then
             (case term-arith f env a of
               Some x -> if prove-omega (env.te-hyps) (PCompare AtLeast x (AInteger 1)) then Some (AMinus x (AInteger 1)) else None
@@ -806,6 +900,16 @@ subst-arith-list id rep ms = case ms of
   [] -> []
   m : rest -> subst-arith-var id rep m : subst-arith-list id rep rest
 
+unboxed-upper-bound: TermEnv -> UType -> Option Arithmetic
+unboxed-upper-bound env ty = case unwrap-carrier ty of
+  UCon name KType ->
+    (case unsigned-upper-bound name of
+      Some mx -> Some mx
+      None -> case unboxed-type-inner env ty of
+        Some (UCon inner KType) -> unsigned-upper-bound inner
+        other -> None)
+  other -> None
+
 term-arith: Nat -> TermEnv -> CoreTerm -> Option Arithmetic
 term-arith fuel env term =
   if fuel == 0 then None else
@@ -819,6 +923,13 @@ term-arith fuel env term =
         (Some rv, Some bv) -> Some (subst-arith-var id rv bv)
         (None, Some bv) -> Some bv
         other -> None)
+    CCase _ _ scrut (CAlternative _ (CPConstructor _ _ cname _ _ (CPField _ (CPVar _ _ fid _) _)) body (CAlternativesEnd _)) ->
+      (case unboxed-ctor-inner env cname of
+        Some _ ->
+          (case (term-arith f env scrut, term-arith f env body) of
+            (Some sv, Some bv) -> Some (subst-arith-var fid sv bv)
+            other -> None)
+        None -> None)
     CPrimitive _ _ op args -> prim-arith f env op (args-list args)
     other ->
       let (env1, hd, sp) = unwrap-app-env f env other in
@@ -840,13 +951,44 @@ term-arith fuel env term =
 -- helper's own definition, with its parameters replaced all at once by
 -- the arguments; a clamp whose guard the caller cannot prove, a body that
 -- is not arithmetic, or a recursive helper reads as nothing.
+prefix-caller-arith: Arithmetic -> Arithmetic
+prefix-caller-arith a = case a of
+  AVariable s -> if string-starts-with "#v:" s then AVariable ("#caller-v:" <> string-drop 3 s) else a
+  APlus x y -> APlus (prefix-caller-arith x) (prefix-caller-arith y)
+  AMinus x y -> AMinus (prefix-caller-arith x) (prefix-caller-arith y)
+  ATimes x y -> ATimes (prefix-caller-arith x) (prefix-caller-arith y)
+  ACall name args -> ACall name (prefix-caller-arith args)
+  AArgument x rest -> AArgument (prefix-caller-arith x) (prefix-caller-arith rest)
+  other -> a
+
+prefix-caller-prop: Proposition -> Proposition
+prefix-caller-prop p = case p of
+  PCompare rel x y -> PCompare rel (prefix-caller-arith x) (prefix-caller-arith y)
+  PBoth a b -> PBoth (prefix-caller-prop a) (prefix-caller-prop b)
+  PEither a b -> PEither (prefix-caller-prop a) (prefix-caller-prop b)
+  PNegate a -> PNegate (prefix-caller-prop a)
+  other -> p
+
+helper-param-hyps: TermEnv -> list/List (Nat, UType) -> list/List (String, Arithmetic) -> list/List Proposition
+helper-param-hyps env params bound = case (params, bound) of
+  ((id, ty) : more-p, (_, val) : more-b) ->
+    let pv = arith-var id
+    in PCompare Equal pv (prefix-caller-arith val)
+      : (type-bounds-for-var-in env pv ty <> helper-param-hyps env more-p more-b)
+  other -> []
+
+helper-inner-env: TermEnv -> list/List (Nat, UType) -> list/List (String, Arithmetic) -> TermEnv
+helper-inner-env env params bound =
+  let hyps = helper-param-hyps env params bound <> map prefix-caller-prop (env.te-hyps)
+  in TermEnv hyps params [] [] [] (env.te-helpers)
+
 helper-arith: Nat -> TermEnv -> String -> list/List CoreTerm -> Option Arithmetic
 helper-arith f env fn-name actuals = case find-helper fn-name (env.te-helpers) of
   None -> None
   Some (params, body) -> case helper-actuals f env params actuals of
     None -> None
     Some bound ->
-      let inner = TermEnv [] params [] [] [] (env.te-helpers) in
+      let inner = helper-inner-env env params bound in
       case unwrap-wrappers body of
         CIf _ _ cond yes no -> (case (term-const-int f inner no, term-cond f inner cond) of
           (Some 0, Some guard) -> (case term-arith f (with-hyp guard inner) yes of
@@ -856,6 +998,17 @@ helper-arith f env fn-name actuals = case find-helper fn-name (env.te-helpers) o
         other -> (case term-arith f inner body of
           Some value -> Some (bind-params bound value)
           None -> None)
+
+helper-cond: Nat -> TermEnv -> String -> list/List CoreTerm -> Option Proposition
+helper-cond f env fn-name actuals = case find-helper fn-name (env.te-helpers) of
+  None -> None
+  Some (params, body) -> case helper-actuals f env params actuals of
+    None -> None
+    Some bound ->
+      let inner = helper-inner-env env params bound in
+      case term-cond f inner body of
+        Some prop -> Some (bind-params-prop bound prop)
+        None -> None
 find-helper: String -> list/List (String, list/List (Nat, UType), CoreTerm) -> Option (list/List (Nat, UType), CoreTerm)
 find-helper name helpers = case helpers of
   [] -> None
@@ -965,7 +1118,7 @@ refined-result-arg idx env term =
   case (if term-calls-untrusted-foreign 32 term then [] else result-contract 8 x term) of
     [] -> (env, None)
     stated ->
-      (TermEnv (stated <> type-bounds-for-var x ty <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers), Some x)
+      (TermEnv (stated <> type-bounds-for-var-in env x ty <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers), Some x)
 
 -- | What a term's type states of its value. An argument position at the
 -- base type forgets the callee's refinement; the value under the forgetting
@@ -987,9 +1140,15 @@ app-cond f env fn-name sp = case sp of
     let short = short-global-name fn-name in
     if short == "not" then (case term-cond f env a of Some p -> Some (PNegate p); None -> None) else None
   [a, b] ->
-    (case (decode-cmp-op fn-name, term-arith f env a, term-arith f env b) of
+    let
+      short = short-global-name fn-name
+      rel-opt =
+        if short == "idx-lt" then Some Less
+        else if short == "idx-eq" then Some Equal
+        else decode-cmp-op fn-name
+    in case (rel-opt, term-arith f env a, term-arith f env b) of
       (Some rel, Some x, Some y) -> Some (PCompare rel x y)
-      other2 -> None)
+      other2 -> None
   other -> None
 
 term-cond: Nat -> TermEnv -> CoreTerm -> Option Proposition
@@ -1037,7 +1196,9 @@ term-cond fuel env term =
     other ->
       let (env1, hd, sp) = unwrap-app-env f env other in
       case head-name env1 hd of
-        Some fn-name -> app-cond f env1 fn-name sp
+        Some fn-name -> (case app-cond f env1 fn-name sp of
+          Some prop -> Some prop
+          None -> helper-cond f env1 fn-name sp)
         None -> None
 
 term-bool-lit: CoreTerm -> Option Bool
@@ -1119,7 +1280,7 @@ bind-let-facts: Nat -> Nat -> Scheme -> CoreTerm -> TermEnv -> TermEnv
 bind-let-facts fuel id sc rhs env =
   let ty = core-type rhs in
   let x = arith-var id in
-  let ty-facts = type-bounds-for-var x ty <> type-bounds-for-var x (scheme-body sc) in
+  let ty-facts = type-bounds-for-var-in env x ty <> type-bounds-for-var-in env x (scheme-body sc) in
   let trusted-ref = not (term-calls-untrusted-foreign 32 rhs) in
   let ref-facts = if trusted-ref then refinement-prop x ty <> refinement-prop x (scheme-body sc) else [] in
   let base-env = TermEnv (ty-facts <> ref-facts <> env.te-hyps) ((id, ty) : env.te-var-tys) ((id, rhs) : env.te-let-map) env.te-nonneg (env.te-givens) (env.te-helpers) in
@@ -1238,31 +1399,34 @@ container-len-bounds id ty = case unwrap-carrier ty of
     other -> []
   other -> []
 
-pattern-facts-one: CorePattern -> (list/List Proposition, list/List (Nat, UType))
-pattern-facts-one pat = case pat of
+pattern-facts-one-in: TermEnv -> CorePattern -> (list/List Proposition, list/List (Nat, UType))
+pattern-facts-one-in env pat = case pat of
   CPVar _ ty id _ ->
     let x = arith-var id in
-    (type-bounds-for-var x ty <> container-len-bounds id ty <> refinement-prop x ty, [(id, ty)])
+    (type-bounds-for-var-in env x ty <> container-len-bounds id ty <> refinement-prop x ty, [(id, ty)])
   CPErasedValue _ ty id _ ->
     let x = arith-var id in
-    (type-bounds-for-var x ty <> container-len-bounds id ty <> refinement-prop x ty, [(id, ty)])
+    (type-bounds-for-var-in env x ty <> container-len-bounds id ty <> refinement-prop x ty, [(id, ty)])
   CPAs _ ty id _ inner ->
     let x = arith-var id in
-    let (h1, vt1) = pattern-facts-one inner in
-    (type-bounds-for-var x ty <> container-len-bounds id ty <> refinement-prop x ty <> h1, (id, ty) : vt1)
-  CPConstructor _ _ _ _ _ inner -> pattern-facts-one inner
-  CPTuple _ _ fields -> pattern-facts-one fields
+    let (h1, vt1) = pattern-facts-one-in env inner in
+    (type-bounds-for-var-in env x ty <> container-len-bounds id ty <> refinement-prop x ty <> h1, (id, ty) : vt1)
+  CPConstructor _ _ _ _ _ inner -> pattern-facts-one-in env inner
+  CPTuple _ _ fields -> pattern-facts-one-in env fields
   CPField _ field rest ->
-    let (h1, vt1) = pattern-facts-one field in
-    let (h2, vt2) = pattern-facts-one rest in
+    let (h1, vt1) = pattern-facts-one-in env field in
+    let (h2, vt2) = pattern-facts-one-in env rest in
     (h1 <> h2, vt1 <> vt2)
   other -> ([], [])
+
+pattern-facts-one: CorePattern -> (list/List Proposition, list/List (Nat, UType))
+pattern-facts-one pat = pattern-facts-one-in empty-term-env pat
 
 pattern-entry-facts: list/List CorePattern -> TermEnv -> TermEnv
 pattern-entry-facts pats env = case pats of
   [] -> env
   p : rest ->
-    let (hs, vts) = pattern-facts-one p in
+    let (hs, vts) = pattern-facts-one-in env p in
     let next = TermEnv (hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
     pattern-entry-facts rest next
 
@@ -1316,7 +1480,13 @@ scheme-binder-facts sc named env =
 
 case-arm-facts: TermEnv -> CoreTerm -> CorePattern -> TermEnv
 case-arm-facts env scrut pat =
-  let (hs, vts) = pattern-facts-one pat in
+  let (hs, vts) = pattern-facts-one-in env pat in
+  let wrap-link = case pat of
+        CPConstructor _ _ cname _ _ (CPField _ (CPVar _ _ fid _) _) ->
+          (case (unboxed-ctor-inner env cname, term-arith 12 env scrut) of
+            (Some _, Some sv) -> [PCompare Equal (arith-var fid) sv]
+            other -> [])
+        other -> [] in
   let extra = case (unwrap-wrappers scrut, pat) of
         (s, CPConstructor _ _ cname _ _ _) ->
           let cond-opt = term-cond 16 env s in
@@ -1326,7 +1496,7 @@ case-arm-facts env scrut pat =
         (CLocal _ _ sid _ _, CPInt _ _ itxt) ->
           (case parse-int-literal itxt of Some iv -> [PCompare Equal (arith-var sid) (AInteger iv)]; None -> [])
         other -> [] in
-  TermEnv (checked-step-fact env scrut pat <> extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
+  TermEnv (wrap-link <> checked-step-fact env scrut pat <> extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
 
 -- | The base library's checked step on a carrier of known range
 -- (`checked-add-i64`, `checked-sub-u32`): which way it moves, the carrier's
@@ -1578,10 +1748,33 @@ synth-from-cond fuel env cond =
       let (env1, hd, sp) = unwrap-app-env f env resolved in
       case (head-name env1 hd, sp) of
         (Some fn-name, [inner]) | short-global-name fn-name == "not" -> synth-from-cond f env1 inner
-        (Some fn-name, [a, b]) -> synth-from-cmp fn-name env1 a b
+        (Some fn-name, [a, b]) ->
+          (case synth-from-cmp fn-name env1 a b of
+            [] -> synth-from-prop env1 (term-cond f env1 resolved)
+            ms -> ms)
         other2 -> case resolved of
           CPrimitive _ _ op args -> (case args-list args of [a, b] -> synth-from-cmp op env1 a b; other3 -> [])
-          other3 -> []
+          other3 -> synth-from-prop env1 (term-cond f env1 resolved)
+
+synth-from-prop-one: TermEnv -> Proposition -> list/List Arithmetic
+synth-from-prop-one env prop = case prop of
+  PCompare Less x y -> [AMinus y x, APlus (AMinus x y) (AInteger 1)]
+  PCompare AtMost x y -> [APlus (AMinus y x) (AInteger 1), AMinus x y]
+  PCompare Greater x y -> [AMinus x y, APlus (AMinus y x) (AInteger 1)]
+  PCompare AtLeast x y -> [APlus (AMinus x y) (AInteger 1), AMinus y x]
+  PCompare Unequal x (AInteger 0) ->
+    if prove-omega (env.te-hyps) (PCompare AtLeast x (AInteger 0)) then [x] else []
+  PCompare Unequal (AInteger 0) y ->
+    if prove-omega (env.te-hyps) (PCompare AtLeast y (AInteger 0)) then [y] else []
+  PCompare Unequal x y -> [AMinus x y, AMinus y x]
+  PCompare Equal x y -> [AMinus x y, AMinus y x]
+  PBoth a b -> synth-from-prop-one env a <> synth-from-prop-one env b
+  other -> []
+
+synth-from-prop: TermEnv -> Option Proposition -> list/List Arithmetic
+synth-from-prop env prop-opt = case prop-opt of
+  Some p -> synth-from-prop-one env p
+  None -> []
 
 synth-from-cmp: String -> TermEnv -> CoreTerm -> CoreTerm -> list/List Arithmetic
 synth-from-cmp op env a b =

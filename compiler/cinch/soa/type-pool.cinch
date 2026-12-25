@@ -1,0 +1,852 @@
+-- | Hash-consed 16-byte/row Structure-of-Arrays `TypePool` and unboxed `TypeId`.
+--
+-- Layer: L1/L2 (`cinch/soa/type-pool`). Zero dependencies on L3 solver engines.
+--
+-- Design goals:
+--   * Pre-seeds all 22 builtin primitive scalar types (`TypeId 0 .. 22`) so
+--     interning `UCon "U64" _`, `UCon "I64" _`, `UCon "Int" _`, `UCon "Bool" _`,
+--     etc. returns a constant `TypeId` in O(1) with zero symbol hashing or
+--     dedup-table probes.
+--   * Every canonical type row fits in 16 bytes (`tag: U8`, `rep: U8`,
+--     `flags: U16`, `a: U32`, `b: U32`, `hash: U32`) paired with a parallel
+--     4-byte nominal head column (`tpool-heads: PackedCol TypeId U32`) storing
+--     the head constructor `SymId` peeled through refinements and `UApp`s.
+--   * Precomputes `HAS_META | HAS_RIGID | HAS_BOUND | HAS_FAMILY | HAS_REFINE |
+--     HAS_TASK | IS_PROP | NEEDS_STORAGE | IS_ARROW | NON_ARENA_LEAF` bottom-up
+--     at intern time so ownership, borrow, uniqueness, and representation checks
+--     are single-instruction bitmask loads.
+
+import algebra/semigroup
+import cinch/soa/index (
+  ExtraPool, ExtraRange, extra-empty, extra-len, extra-push-all, nat-to-u64-clamped,
+  u64-to-nat-clamped
+)
+import cinch/soa/storable (
+  ArenaIndex, DenseCol, PackedCol, Proxy, Storable, dcol-empty, dcol-get, dcol-push, pcol-get,
+  pcol-get-or, pcol-length, pcol-push, pcol-with-capacity, storable-align, storable-peek,
+  storable-poke, storable-size
+)
+import cinch/soa/sym-pool (
+  SymPool, sym-pool-intern-u32, sym-raw-bool, sym-raw-bytes, sym-raw-char, sym-raw-f32,
+  sym-raw-f64, sym-raw-i128, sym-raw-i16, sym-raw-i32, sym-raw-i64, sym-raw-i8, sym-raw-int,
+  sym-raw-isize, sym-raw-nat, sym-raw-none, sym-raw-string, sym-raw-symbol, sym-raw-u128,
+  sym-raw-u16, sym-raw-u32, sym-raw-u64, sym-raw-u8, sym-raw-unit, sym-raw-usize
+)
+import cinch/soa/type-id (
+  TypeId, builtin-type-count, type-id-bool, type-id-bytes, type-id-char, type-id-error,
+  type-id-f32, type-id-f64, type-id-i128, type-id-i16, type-id-i32, type-id-i64, type-id-i8,
+  type-id-int, type-id-isize, type-id-nat, type-id-raw, type-id-string, type-id-symbol,
+  type-id-u128, type-id-u16, type-id-u32, type-id-u64, type-id-u8, type-id-unit, type-id-usize
+)
+import cinch/type/syntax (
+  KFun, KProp, KType, Kind, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun,
+  UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget,
+  UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural,
+  UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite,
+  UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero,
+  UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive,
+  UQual, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType,
+  UUsageArrow, UVia
+)
+import data/bool as bool
+import data/hash (Hash, hash)
+import data/hash-map (HashMap, empty, insert-nat, lookup-nat)
+import data/list (Cons, List, Nil, foldl, reverse)
+import data/machine (
+  bit-and-u16, bit-and-u64, bit-or-u16, bit-or-u64, bit-xor-u64, eq-u16, eq-u32, eq-u64, eq-u8,
+  ge-u32, gt-u32, le-u32, lt-u32, lt-u64, ne-u16, ne-u32, u16-to-u64, u32-to-u64, u8-to-u64,
+  wrapping-add-i64, wrapping-add-u32, wrapping-add-u64, wrapping-mul-u64, wrapping-shl-u64,
+  wrapping-shr-u64, wrapping-sub-u64, wrapping-u64-to-u32
+)
+import data/option (None, Option, Some)
+import data/string (from-u64)
+import relation/eq (Eq)
+import relation/ord (Ord)
+import text/show (Show)
+
+export TypeId (..), type-id-raw, type-id-error, type-id-unit, type-id-bool
+export type-id-int, type-id-nat, type-id-char, type-id-string, type-id-bytes
+export type-id-i8, type-id-i16, type-id-i32, type-id-i64, type-id-i128, type-id-isize
+export type-id-u8, type-id-u16, type-id-u32, type-id-u64, type-id-u128, type-id-usize
+export type-id-f32, type-id-f64, type-id-symbol
+export TypeRow (..)
+export tpool-tag-error, tpool-tag-con, tpool-tag-bound, tpool-tag-rigid, tpool-tag-meta
+export tpool-tag-app, tpool-tag-fun, tpool-tag-fun-eff, tpool-tag-pi, tpool-tag-tuple
+export tpool-tag-row, tpool-tag-row-join, tpool-tag-forall, tpool-tag-qual, tpool-tag-refine
+export tpool-tag-via, tpool-tag-prop, tpool-tag-index, tpool-tag-usage, tpool-tag-sigma
+export trep-erased, trep-word, trep-wide, trep-f64, trep-f32, trep-boxed, trep-unknown
+export tflag-has-meta, tflag-has-rigid, tflag-has-bound, tflag-has-family
+export tflag-has-refine, tflag-has-task, tflag-is-prop
+export tflag-needs-storage, tflag-is-arrow, tflag-non-arena-leaf
+export TypePool (..), type-pool-empty, type-pool-with-capacity, type-pool-len
+export type-pool-row, type-pool-flags, type-pool-rep-hint, type-pool-head-sym
+export type-pool-is-closed, type-pool-is-erased, type-pool-has-meta
+export type-pool-has-family, type-pool-has-refine, type-pool-has-task
+export type-pool-needs-storage, type-pool-is-arrow, type-pool-is-non-arena-leaf
+export type-pool-same-head
+export type-pool-intern-row, type-pool-intern-row-with-head, type-pool-intern-utype
+export type-pool-zonk
+
+-- ------------------------------------------------------------------
+-- Opcodes, representation hints, and precomputed bottom-up flags
+-- ------------------------------------------------------------------
+
+tpool-tag-error: U8
+tpool-tag-error = 0
+
+tpool-tag-con: U8
+tpool-tag-con = 1
+
+tpool-tag-bound: U8
+tpool-tag-bound = 2
+
+tpool-tag-rigid: U8
+tpool-tag-rigid = 3
+
+tpool-tag-meta: U8
+tpool-tag-meta = 4
+
+tpool-tag-app: U8
+tpool-tag-app = 5
+
+tpool-tag-fun: U8
+tpool-tag-fun = 6
+
+tpool-tag-fun-eff: U8
+tpool-tag-fun-eff = 7
+
+tpool-tag-pi: U8
+tpool-tag-pi = 8
+
+tpool-tag-tuple: U8
+tpool-tag-tuple = 9
+
+tpool-tag-row: U8
+tpool-tag-row = 10
+
+tpool-tag-row-join: U8
+tpool-tag-row-join = 11
+
+tpool-tag-forall: U8
+tpool-tag-forall = 12
+
+tpool-tag-qual: U8
+tpool-tag-qual = 13
+
+tpool-tag-refine: U8
+tpool-tag-refine = 14
+
+tpool-tag-via: U8
+tpool-tag-via = 15
+
+tpool-tag-prop: U8
+tpool-tag-prop = 16
+
+tpool-tag-index: U8
+tpool-tag-index = 17
+
+tpool-tag-usage: U8
+tpool-tag-usage = 18
+
+tpool-tag-sigma: U8
+tpool-tag-sigma = 19
+
+trep-erased: U8
+trep-erased = 0
+
+trep-word: U8
+trep-word = 1
+
+trep-wide: U8
+trep-wide = 2
+
+trep-f64: U8
+trep-f64 = 3
+
+trep-f32: U8
+trep-f32 = 4
+
+trep-boxed: U8
+trep-boxed = 5
+
+trep-unknown: U8
+trep-unknown = 6
+
+tflag-has-meta: U16
+tflag-has-meta = 1
+
+tflag-has-rigid: U16
+tflag-has-rigid = 2
+
+tflag-has-bound: U16
+tflag-has-bound = 4
+
+tflag-has-family: U16
+tflag-has-family = 8
+
+tflag-has-refine: U16
+tflag-has-refine = 16
+
+tflag-has-task: U16
+tflag-has-task = 32
+
+tflag-is-prop: U16
+tflag-is-prop = 64
+
+tflag-needs-storage: U16
+tflag-needs-storage = 128
+
+tflag-is-arrow: U16
+tflag-is-arrow = 256
+
+tflag-non-arena-leaf: U16
+tflag-non-arena-leaf = 512
+
+-- Structural variable/effect flags inherited across compound constructors
+-- (excluding carrier-specific properties like `needs-storage` or `is-arrow`).
+tflag-structural-mask: U16
+tflag-structural-mask = 127
+
+-- ------------------------------------------------------------------
+-- 16-byte TypeRow & Storable instance
+-- ------------------------------------------------------------------
+
+data TypeRow = {
+  trow-tag: U8,
+  trow-rep: U8,
+  trow-flags: U16,
+  trow-a: U32,
+  trow-b: U32,
+  trow-hash: U32,
+}
+
+error-type-row: TypeRow
+error-type-row = TypeRow {
+  trow-tag = tpool-tag-error,
+  trow-rep = trep-unknown,
+  trow-flags = 0,
+  trow-a = 0,
+  trow-b = 0,
+  trow-hash = 1,
+}
+
+type-row-eq-key: TypeRow -> U8 -> U8 -> U16 -> U32 -> U32 -> Bool
+type-row-eq-key r tag rep flags a b =
+  eq-u8 r.trow-tag tag
+    && eq-u8 r.trow-rep rep
+    && eq-u16 r.trow-flags flags
+    && eq-u32 r.trow-a a
+    && eq-u32 r.trow-b b
+
+hash-type-key: U8 -> U8 -> U16 -> U32 -> U32 -> U64
+hash-type-key tag rep flags a b =
+  let
+    w0 = bit-or-u64 (u8-to-u64 tag) (bit-or-u64 (wrapping-shl-u64 (u8-to-u64 rep) 8) (wrapping-shl-u64 (u16-to-u64 flags) 16))
+    w1 = bit-or-u64 (u32-to-u64 a) (wrapping-shl-u64 (u32-to-u64 b) 32)
+    m0 = wrapping-mul-u64 (bit-xor-u64 w0 0x9e3779b97f4a7c15) 0xbf58476d1ce4e5b9
+    m1 = wrapping-mul-u64 (bit-xor-u64 m0 w1) 0x94d049bb133111eb
+    h = bit-and-u64 (bit-xor-u64 m1 (wrapping-shr-u64 m1 31)) 0x3fffffffffffffff
+  in if eq-u64 h 0 then 1 else h
+
+instance Storable_TypeRow: Storable TypeRow
+  storable-size _ = 16
+  storable-align _ = 4
+  storable-peek buf off = TypeRow {
+    trow-tag = storable-peek buf off,
+    trow-rep = storable-peek buf (wrapping-add-i64 off 1),
+    trow-flags = storable-peek buf (wrapping-add-i64 off 2),
+    trow-a = storable-peek buf (wrapping-add-i64 off 4),
+    trow-b = storable-peek buf (wrapping-add-i64 off 8),
+    trow-hash = storable-peek buf (wrapping-add-i64 off 12),
+  }
+  storable-poke buf off r =
+    let
+      u0 = storable-poke buf off r.trow-tag
+      u1 = storable-poke buf (wrapping-add-i64 off 1) r.trow-rep
+      u2 = storable-poke buf (wrapping-add-i64 off 2) r.trow-flags
+      u3 = storable-poke buf (wrapping-add-i64 off 4) r.trow-a
+      u4 = storable-poke buf (wrapping-add-i64 off 8) r.trow-b
+      u5 = storable-poke buf (wrapping-add-i64 off 12) r.trow-hash
+    in u5
+
+-- ------------------------------------------------------------------
+-- TypePool & Builtin Pre-Seeding (`TypeId 0 .. 22`)
+-- ------------------------------------------------------------------
+
+data TypePool = {
+  tpool-rows: PackedCol TypeId TypeRow,
+  tpool-heads: PackedCol TypeId U32,
+  tpool-extra: ExtraPool,
+  tpool-dedup: HashMap Nat (List U32),
+}
+
+flg-storage-leaf: U16
+flg-storage-leaf = bit-or-u16 tflag-needs-storage tflag-non-arena-leaf
+
+builtin-type-specs: List (U32, U8, U16)
+builtin-type-specs =
+  Cons (sym-raw-unit, trep-word, tflag-non-arena-leaf)
+    (Cons (sym-raw-bool, trep-word, flg-storage-leaf)
+      (Cons (sym-raw-int, trep-boxed, flg-storage-leaf)
+        (Cons (sym-raw-nat, trep-boxed, flg-storage-leaf)
+          (Cons (sym-raw-char, trep-word, flg-storage-leaf)
+            (Cons (sym-raw-string, trep-boxed, tflag-non-arena-leaf)
+              (Cons (sym-raw-bytes, trep-boxed, tflag-non-arena-leaf)
+                (Cons (sym-raw-i8, trep-word, flg-storage-leaf)
+                  (Cons (sym-raw-i16, trep-word, flg-storage-leaf)
+                    (Cons (sym-raw-i32, trep-word, flg-storage-leaf)
+                      (Cons (sym-raw-i64, trep-word, flg-storage-leaf)
+                        (Cons (sym-raw-i128, trep-wide, tflag-needs-storage)
+                          (Cons (sym-raw-isize, trep-word, flg-storage-leaf)
+                            (Cons (sym-raw-u8, trep-word, flg-storage-leaf)
+                              (Cons (sym-raw-u16, trep-word, flg-storage-leaf)
+                                (Cons (sym-raw-u32, trep-word, flg-storage-leaf)
+                                  (Cons (sym-raw-u64, trep-word, flg-storage-leaf)
+                                    (Cons (sym-raw-u128, trep-wide, tflag-needs-storage)
+                                      (Cons (sym-raw-usize, trep-word, flg-storage-leaf)
+                                        (Cons (sym-raw-f32, trep-f32, flg-storage-leaf)
+                                          (Cons (sym-raw-f64, trep-f64, flg-storage-leaf)
+                                            (Cons (sym-raw-symbol, trep-word, tflag-non-arena-leaf) Nil)))))))))))))))))))))
+
+push-seeded-con: (PackedCol TypeId TypeRow, PackedCol TypeId U32, HashMap Nat (List U32)) -> (U32, U8, U16) -> (PackedCol TypeId TypeRow, PackedCol TypeId U32, HashMap Nat (List U32))
+push-seeded-con st item = case st of
+  (rows, heads, dedup) -> case item of
+    (sym, rep, flgs) ->
+      let
+        h64 = hash-type-key tpool-tag-con rep flgs sym 0
+        hkey = u64-to-nat-clamped h64
+        row = TypeRow {
+          trow-tag = tpool-tag-con,
+          trow-rep = rep,
+          trow-flags = flgs,
+          trow-a = sym,
+          trow-b = 0,
+          trow-hash = wrapping-u64-to-u32 h64,
+        }
+        (rows1, tid) = pcol-push rows row
+        (heads1, _) = pcol-push heads sym
+        bucket = (case lookup-nat hkey dedup of Some xs -> xs; None -> Nil)
+        dedup1 = insert-nat hkey (Cons (type-id-raw tid) bucket) dedup
+      in (rows1, heads1, dedup1)
+
+seed-builtin-rows: U64 -> (PackedCol TypeId TypeRow, PackedCol TypeId U32, HashMap Nat (List U32))
+seed-builtin-rows cap =
+  let
+    (rows1, _) = pcol-push (pcol-with-capacity cap) error-type-row
+    (heads1, _) = pcol-push (pcol-with-capacity cap) sym-raw-none
+    dedup1 = insert-nat 1 (Cons 0 Nil) empty
+  in foldl push-seeded-con (rows1, heads1, dedup1) builtin-type-specs
+
+type-pool-with-capacity: U64 -> TypePool
+type-pool-with-capacity cap =
+  let
+    actual = if lt-u64 cap 32 then (32: U64) else cap
+    (rows, heads, dedup) = seed-builtin-rows actual
+  in TypePool {
+    tpool-rows = rows,
+    tpool-heads = heads,
+    tpool-extra = extra-empty,
+    tpool-dedup = dedup,
+  }
+
+type-pool-empty: TypePool
+type-pool-empty = type-pool-with-capacity 64
+
+type-pool-len: TypePool -> U64
+type-pool-len pool = pcol-length pool.tpool-rows
+
+type-pool-row: TypePool -> TypeId -> TypeRow
+type-pool-row pool tid = case pcol-get pool.tpool-rows tid of
+  Some r -> r
+  None -> error-type-row
+
+type-pool-flags: TypePool -> TypeId -> U16
+type-pool-flags pool tid = (type-pool-row pool tid).trow-flags
+
+type-pool-structural-flags: TypePool -> TypeId -> U16
+type-pool-structural-flags pool tid =
+  bit-and-u16 (type-pool-flags pool tid) tflag-structural-mask
+
+type-pool-rep-hint: TypePool -> TypeId -> U8
+type-pool-rep-hint pool tid = (type-pool-row pool tid).trow-rep
+
+type-pool-head-sym: TypePool -> TypeId -> U32
+type-pool-head-sym pool tid = pcol-get-or sym-raw-none pool.tpool-heads tid
+
+type-pool-same-head: TypePool -> TypeId -> TypeId -> Bool
+type-pool-same-head pool a b =
+  let
+    ha = type-pool-head-sym pool a
+    hb = type-pool-head-sym pool b
+  in ne-u32 ha sym-raw-none && eq-u32 ha hb
+
+type-pool-is-closed: TypePool -> TypeId -> Bool
+type-pool-is-closed pool tid =
+  eq-u16 (bit-and-u16 (type-pool-flags pool tid) (bit-or-u16 tflag-has-meta (bit-or-u16 tflag-has-rigid tflag-has-bound))) 0
+
+type-pool-is-erased: TypePool -> TypeId -> Bool
+type-pool-is-erased pool tid =
+  eq-u8 (type-pool-rep-hint pool tid) trep-erased
+    || ne-u16 (bit-and-u16 (type-pool-flags pool tid) tflag-is-prop) 0
+
+type-pool-has-meta: TypePool -> TypeId -> Bool
+type-pool-has-meta pool tid = ne-u16 (bit-and-u16 (type-pool-flags pool tid) tflag-has-meta) 0
+
+type-pool-has-family: TypePool -> TypeId -> Bool
+type-pool-has-family pool tid = ne-u16 (bit-and-u16 (type-pool-flags pool tid) tflag-has-family) 0
+
+type-pool-has-refine: TypePool -> TypeId -> Bool
+type-pool-has-refine pool tid = ne-u16 (bit-and-u16 (type-pool-flags pool tid) tflag-has-refine) 0
+
+type-pool-has-task: TypePool -> TypeId -> Bool
+type-pool-has-task pool tid = ne-u16 (bit-and-u16 (type-pool-flags pool tid) tflag-has-task) 0
+
+type-pool-needs-storage: TypePool -> TypeId -> Bool
+type-pool-needs-storage pool tid = ne-u16 (bit-and-u16 (type-pool-flags pool tid) tflag-needs-storage) 0
+
+type-pool-is-arrow: TypePool -> TypeId -> Bool
+type-pool-is-arrow pool tid = ne-u16 (bit-and-u16 (type-pool-flags pool tid) tflag-is-arrow) 0
+
+type-pool-is-non-arena-leaf: TypePool -> TypeId -> Bool
+type-pool-is-non-arena-leaf pool tid = ne-u16 (bit-and-u16 (type-pool-flags pool tid) tflag-non-arena-leaf) 0
+
+find-matching-row: PackedCol TypeId TypeRow -> List U32 -> U8 -> U8 -> U16 -> U32 -> U32 -> Option U32
+find-matching-row rows cands tag rep flags a b = case cands of
+  Nil -> None
+  Cons slot rest ->
+    case pcol-get rows (TypeId slot) of
+      Some r ->
+        if type-row-eq-key r tag rep flags a b then Some slot
+        else find-matching-row rows rest tag rep flags a b
+      None -> find-matching-row rows rest tag rep flags a b
+
+type-pool-lookup-existing: TypePool -> Nat -> U8 -> U8 -> U16 -> U32 -> U32 -> Option TypeId
+type-pool-lookup-existing pool hkey tag rep flags a b = case pool of
+  TypePool rows _ _ dedup ->
+    let bucket = (case lookup-nat hkey dedup of Some xs -> xs; None -> Nil)
+    in case find-matching-row rows bucket tag rep flags a b of
+      Some slot -> Some (TypeId slot)
+      None -> None
+
+type-pool-push-new-row: TypePool -> U64 -> Nat -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> TypePool
+type-pool-push-new-row pool h64 hkey tag rep flags a b head-sym = case pool of
+  TypePool rows heads extra dedup ->
+    let
+      bucket = (case lookup-nat hkey dedup of Some xs -> xs; None -> Nil)
+      row = TypeRow {
+        trow-tag = tag,
+        trow-rep = rep,
+        trow-flags = flags,
+        trow-a = a,
+        trow-b = b,
+        trow-hash = wrapping-u64-to-u32 h64,
+      }
+      (rows1, tid) = pcol-push rows row
+      (heads1, _) = pcol-push heads head-sym
+      dedup1 = insert-nat hkey (Cons (type-id-raw tid) bucket) dedup
+    in TypePool { tpool-rows = rows1, tpool-heads = heads1, tpool-extra = extra, tpool-dedup = dedup1 }
+
+type-pool-intern-row-with-head: TypePool -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> (TypePool, TypeId)
+type-pool-intern-row-with-head pool tag rep flags a b head-sym =
+  let
+    h64 = hash-type-key tag rep flags a b
+    hkey = u64-to-nat-clamped h64
+  in case type-pool-lookup-existing pool hkey tag rep flags a b of
+    Some existing -> (pool, existing)
+    None ->
+      let
+        tid = TypeId (wrapping-u64-to-u32 (type-pool-len pool))
+        pool1 = type-pool-push-new-row pool h64 hkey tag rep flags a b head-sym
+      in (pool1, tid)
+
+type-pool-intern-row: TypePool -> U8 -> U8 -> U16 -> U32 -> U32 -> (TypePool, TypeId)
+type-pool-intern-row pool tag rep flags a b =
+  type-pool-intern-row-with-head pool tag rep flags a b sym-raw-none
+
+-- ------------------------------------------------------------------
+-- O(1) Builtin Primitive Fast-Path & Nominal Classifier
+-- ------------------------------------------------------------------
+
+fast-builtin-type-id: String -> Option TypeId
+fast-builtin-type-id name = case name of
+  "Unit" -> Some type-id-unit
+  "Bool" -> Some type-id-bool
+  "Int" -> Some type-id-int
+  "Nat" -> Some type-id-nat
+  "Char" -> Some type-id-char
+  "String" -> Some type-id-string
+  "Bytes" -> Some type-id-bytes
+  "I8" -> Some type-id-i8
+  "I16" -> Some type-id-i16
+  "I32" -> Some type-id-i32
+  "I64" -> Some type-id-i64
+  "I128" -> Some type-id-i128
+  "Isize" -> Some type-id-isize
+  "U8" -> Some type-id-u8
+  "U16" -> Some type-id-u16
+  "U32" -> Some type-id-u32
+  "U64" -> Some type-id-u64
+  "U128" -> Some type-id-u128
+  "Usize" -> Some type-id-usize
+  "F32" -> Some type-id-f32
+  "F64" -> Some type-id-f64
+  "Symbol" -> Some type-id-symbol
+  _ -> None
+
+con-rep-and-flags: String -> Kind -> (U8, U16)
+con-rep-and-flags name kind =
+  let is-prop = (case kind of KProp -> True; _ -> False)
+  in if is-prop then (trep-erased, tflag-is-prop)
+  else if name == "Task" || name == "effect/async.Task" then
+    (trep-boxed, tflag-has-task)
+  else (trep-boxed, 0)
+
+kind-flag: Kind -> U16
+kind-flag k = case k of
+  KProp -> tflag-is-prop
+  _ -> 0
+
+join-child-structural-flags: TypePool -> TypeId -> TypeId -> U16
+join-child-structural-flags pool a b =
+  bit-or-u16 (type-pool-structural-flags pool a) (type-pool-structural-flags pool b)
+
+is-closure-usage-wrapper: UType -> Bool
+is-closure-usage-wrapper head = case head of
+  UCon name (KFun KType KType) -> name == "%1" || name == "%aff"
+  _ -> False
+
+-- ------------------------------------------------------------------
+-- Post-order UType -> TypeId interning (`child < parent`)
+-- ------------------------------------------------------------------
+
+intern-uarg-list: SymPool %1 -> TypePool -> UType -> List U64 -> U16 -> (SymPool, TypePool, List U64, U16)
+intern-uarg-list syms pool cur acc flg = case cur of
+  UArg head tail ->
+    let
+      (syms1, pool1, hid) = type-pool-intern-utype syms pool head
+      flg1 = bit-or-u16 flg (type-pool-structural-flags pool1 hid)
+    in intern-uarg-list syms1 pool1 tail (Cons (u32-to-u64 (type-id-raw hid)) acc) flg1
+  _ -> (syms, pool, reverse acc, flg)
+
+list-len-u64-tp: List U64 -> U64 -> U64
+list-len-u64-tp xs acc = case xs of
+  Nil -> acc
+  Cons _ rest -> list-len-u64-tp rest (wrapping-add-u64 acc 1)
+
+type-pool-push-range-only: TypePool -> List U64 -> TypePool
+type-pool-push-range-only pool ws = case pool of
+  TypePool rows heads extra dedup ->
+    let (extra1, _) = extra-push-all extra ws
+    in TypePool { tpool-rows = rows, tpool-heads = heads, tpool-extra = extra1, tpool-dedup = dedup }
+
+type-pool-exact-extra-len: TypePool -> U64
+type-pool-exact-extra-len pool = case pool of
+  TypePool _ _ extra _ -> extra-len extra
+
+type-pool-push-range: TypePool -> List U64 -> (TypePool, ExtraRange)
+type-pool-push-range pool ws =
+  let
+    cnt = list-len-u64-tp ws 0
+    pool1 = type-pool-push-range-only pool ws
+    end = type-pool-exact-extra-len pool1
+  in (pool1, ExtraRange { start = wrapping-u64-to-u32 (wrapping-sub-u64 end cnt), len = wrapping-u64-to-u32 cnt })
+
+type-pool-intern-utype: SymPool %1 -> TypePool -> UType -> (SymPool, TypePool, TypeId)
+type-pool-intern-utype syms pool ty = case ty of
+  UError -> (syms, pool, type-id-error)
+  UEnd -> (syms, pool, type-id-unit)
+  UCon name kind ->
+    let is-prop = (case kind of KProp -> True; _ -> False)
+    in if bool/not is-prop then
+      case fast-builtin-type-id name of
+        Some builtin-tid -> (syms, pool, builtin-tid)
+        None ->
+          let
+            (syms1, sid) = sym-pool-intern-u32 syms name
+            (rep, flg) = con-rep-and-flags name kind
+            (pool1, tid) = type-pool-intern-row-with-head pool tpool-tag-con rep flg sid 0 sid
+          in (syms1, pool1, tid)
+    else
+      let
+        (syms1, sid) = sym-pool-intern-u32 syms name
+        (pool1, tid) = type-pool-intern-row-with-head pool tpool-tag-con trep-erased tflag-is-prop sid 0 sid
+      in (syms1, pool1, tid)
+  UBound id name kind ->
+    let
+      (syms1, sid) = sym-pool-intern-u32 syms name
+      kf = kind-flag kind
+      rep = if ne-u16 kf 0 then trep-erased else trep-unknown
+      flg = bit-or-u16 tflag-has-bound kf
+      (pool1, tid) = type-pool-intern-row pool tpool-tag-bound rep flg (wrapping-u64-to-u32 (nat-to-u64-clamped id)) sid
+    in (syms1, pool1, tid)
+  URigid id _ level kind ->
+    let
+      kf = kind-flag kind
+      rep = if ne-u16 kf 0 then trep-erased else trep-unknown
+      flg = bit-or-u16 tflag-has-rigid kf
+      (pool1, tid) = type-pool-intern-row pool tpool-tag-rigid rep flg (wrapping-u64-to-u32 (nat-to-u64-clamped id)) (wrapping-u64-to-u32 (nat-to-u64-clamped level))
+    in (syms, pool1, tid)
+  UMeta id kind ->
+    let
+      kf = kind-flag kind
+      rep = if ne-u16 kf 0 then trep-erased else trep-unknown
+      flg = bit-or-u16 tflag-has-meta kf
+      (pool1, tid) = type-pool-intern-row pool tpool-tag-meta rep flg (wrapping-u64-to-u32 (nat-to-u64-clamped id)) 0
+    in (syms, pool1, tid)
+  UApp f a ->
+    let
+      (syms1, pool1, fid) = type-pool-intern-utype syms pool f
+      (syms2, pool2, aid) = type-pool-intern-utype syms1 pool1 a
+      base-flg = join-child-structural-flags pool2 fid aid
+      arrow-flg =
+        if is-closure-usage-wrapper f && type-pool-is-arrow pool2 aid then tflag-is-arrow else 0
+      flg = bit-or-u16 base-flg arrow-flg
+      rep = if ne-u16 (bit-and-u16 flg tflag-is-prop) 0 then trep-erased else trep-boxed
+      head-sym = if is-closure-usage-wrapper f then sym-raw-none else type-pool-head-sym pool2 fid
+      (pool3, tid) = type-pool-intern-row-with-head pool2 tpool-tag-app rep flg (type-id-raw fid) (type-id-raw aid) head-sym
+    in (syms2, pool3, tid)
+  UFun dom cod ->
+    let
+      (syms1, pool1, did) = type-pool-intern-utype syms pool dom
+      (syms2, pool2, cid) = type-pool-intern-utype syms1 pool1 cod
+      flg = bit-or-u16 tflag-is-arrow (join-child-structural-flags pool2 did cid)
+      (pool3, tid) = type-pool-intern-row pool2 tpool-tag-fun trep-boxed flg (type-id-raw did) (type-id-raw cid)
+    in (syms2, pool3, tid)
+  UFunEff dom row cod ->
+    let
+      (syms1, pool1, did) = type-pool-intern-utype syms pool dom
+      (syms2, pool2, rid) = type-pool-intern-utype syms1 pool1 row
+      (syms3, pool3, cid) = type-pool-intern-utype syms2 pool2 cod
+      flg = bit-or-u16 tflag-is-arrow (bit-or-u16 (join-child-structural-flags pool3 did rid) (type-pool-structural-flags pool3 cid))
+      (pool4, rng) = type-pool-push-range pool3 (Cons (u32-to-u64 (type-id-raw rid)) (Cons (u32-to-u64 (type-id-raw cid)) Nil))
+      (pool5, tid) = type-pool-intern-row pool4 tpool-tag-fun-eff trep-boxed flg (type-id-raw did) rng.start
+    in (syms3, pool5, tid)
+  UPi _ _ dom row cod ->
+    let
+      (syms1, pool1, did) = type-pool-intern-utype syms pool dom
+      (syms2, pool2, rid) = type-pool-intern-utype syms1 pool1 row
+      (syms3, pool3, cid) = type-pool-intern-utype syms2 pool2 cod
+      flg = bit-or-u16 tflag-is-arrow (bit-or-u16 (join-child-structural-flags pool3 did rid) (type-pool-structural-flags pool3 cid))
+      (pool4, rng) = type-pool-push-range pool3 (Cons (u32-to-u64 (type-id-raw rid)) (Cons (u32-to-u64 (type-id-raw cid)) Nil))
+      (pool5, tid) = type-pool-intern-row pool4 tpool-tag-pi trep-boxed flg (type-id-raw did) rng.start
+    in (syms3, pool5, tid)
+  UProofFun _ row cod ->
+    let
+      (syms1, pool1, rid) = type-pool-intern-utype syms pool row
+      (syms2, pool2, cid) = type-pool-intern-utype syms1 pool1 cod
+      flg = join-child-structural-flags pool2 rid cid
+      (pool3, tid) = type-pool-intern-row pool2 tpool-tag-fun-eff (type-pool-rep-hint pool2 cid) flg (type-id-raw rid) (type-id-raw cid)
+    in (syms2, pool3, tid)
+  UUsageArrow _ inner ->
+    let
+      (syms1, pool1, iid) = type-pool-intern-utype syms pool inner
+      flg = bit-or-u16 tflag-is-arrow (type-pool-structural-flags pool1 iid)
+      (pool2, tid) = type-pool-intern-row pool1 tpool-tag-usage (type-pool-rep-hint pool1 iid) flg (type-id-raw iid) 0
+    in (syms1, pool2, tid)
+  UTuple spine ->
+    let
+      (syms1, pool1, ws, flg) = intern-uarg-list syms pool spine Nil 0
+      (pool2, rng) = type-pool-push-range pool1 ws
+      rep = if eq-u32 rng.len 0 then trep-word else trep-boxed
+      (pool3, tid) = type-pool-intern-row pool2 tpool-tag-tuple rep flg rng.start rng.len
+    in (syms1, pool3, tid)
+  USigma _ _ fst snd ->
+    let
+      (syms1, pool1, fid) = type-pool-intern-utype syms pool fst
+      (syms2, pool2, sid) = type-pool-intern-utype syms1 pool1 snd
+      flg = join-child-structural-flags pool2 fid sid
+      (pool3, tid) = type-pool-intern-row pool2 tpool-tag-sigma trep-boxed flg (type-id-raw fid) (type-id-raw sid)
+    in (syms2, pool3, tid)
+  URow inner ->
+    let
+      (syms1, pool1, iid) = type-pool-intern-utype syms pool inner
+      (pool2, tid) = type-pool-intern-row pool1 tpool-tag-row trep-erased (type-pool-structural-flags pool1 iid) (type-id-raw iid) 0
+    in (syms1, pool2, tid)
+  URowJoin l r ->
+    let
+      (syms1, pool1, lid) = type-pool-intern-utype syms pool l
+      (syms2, pool2, rid) = type-pool-intern-utype syms1 pool1 r
+      flg = join-child-structural-flags pool2 lid rid
+      (pool3, tid) = type-pool-intern-row pool2 tpool-tag-row-join trep-erased flg (type-id-raw lid) (type-id-raw rid)
+    in (syms2, pool3, tid)
+  UForall _ body ->
+    let
+      (syms1, pool1, bid) = type-pool-intern-utype syms pool body
+      (pool2, tid) = type-pool-intern-row-with-head pool1 tpool-tag-forall (type-pool-rep-hint pool1 bid) (type-pool-flags pool1 bid) (type-id-raw bid) 0 (type-pool-head-sym pool1 bid)
+    in (syms1, pool2, tid)
+  UQual _ body ->
+    let
+      (syms1, pool1, bid) = type-pool-intern-utype syms pool body
+      (pool2, tid) = type-pool-intern-row pool1 tpool-tag-qual trep-boxed (type-pool-flags pool1 bid) (type-id-raw bid) 0
+    in (syms1, pool2, tid)
+  URequire _ body ->
+    type-pool-intern-utype syms pool body
+  URefine _ _ carrier pred ->
+    let
+      (syms1, pool1, cid) = type-pool-intern-utype syms pool carrier
+      (syms2, pool2, pid) = type-pool-intern-utype syms1 pool1 pred
+      carrier-props = bit-and-u16 (type-pool-flags pool2 cid) (bit-or-u16 tflag-needs-storage (bit-or-u16 tflag-is-arrow tflag-non-arena-leaf))
+      flg = bit-or-u16 tflag-has-refine (bit-or-u16 carrier-props (join-child-structural-flags pool2 cid pid))
+      (pool3, tid) = type-pool-intern-row-with-head pool2 tpool-tag-refine (type-pool-rep-hint pool2 cid) flg (type-id-raw cid) (type-id-raw pid) (type-pool-head-sym pool2 cid)
+    in (syms2, pool3, tid)
+  URefineFormer name _ carrier ->
+    let
+      (syms1, sid) = sym-pool-intern-u32 syms name
+      (syms2, pool1, cid) = type-pool-intern-utype syms1 pool carrier
+      flg = bit-or-u16 tflag-has-refine (type-pool-flags pool1 cid)
+      (pool2, tid) = type-pool-intern-row-with-head pool1 tpool-tag-refine (type-pool-rep-hint pool1 cid) flg (type-id-raw cid) sid (type-pool-head-sym pool1 cid)
+    in (syms2, pool2, tid)
+  UVia target inst-name ->
+    let
+      (syms1, sid) = sym-pool-intern-u32 syms inst-name
+      (syms2, pool1, tid0) = type-pool-intern-utype syms1 pool target
+      (pool2, tid) = type-pool-intern-row-with-head pool1 tpool-tag-via trep-unknown (type-pool-structural-flags pool1 tid0) (type-id-raw tid0) sid (type-pool-head-sym pool1 tid0)
+    in (syms2, pool2, tid)
+  UArg h t ->
+    let
+      (syms1, pool1, hid) = type-pool-intern-utype syms pool h
+      (syms2, pool2, tid0) = type-pool-intern-utype syms1 pool1 t
+      flg = join-child-structural-flags pool2 hid tid0
+      (pool3, tid) = type-pool-intern-row pool2 tpool-tag-app trep-erased flg (type-id-raw hid) (type-id-raw tid0)
+    in (syms2, pool3, tid)
+  UIndex carrier _ ->
+    let
+      (syms1, pool1, cid) = type-pool-intern-utype syms pool carrier
+      (pool2, tid) = type-pool-intern-row pool1 tpool-tag-index trep-erased (type-pool-structural-flags pool1 cid) (type-id-raw cid) 0
+    in (syms1, pool2, tid)
+  UIndexForget inner -> type-pool-intern-utype syms pool inner
+  UIndexPromote inner -> type-pool-intern-utype syms pool inner
+  UIndexBorrowRead inner -> type-pool-intern-utype syms pool inner
+  UIndexByteLength inner -> type-pool-intern-utype syms pool inner
+  UIndexStringLength inner -> type-pool-intern-utype syms pool inner
+  UIndexMeasure _ inner -> type-pool-intern-utype syms pool inner
+  UIndexConstructor _ arrow _ -> type-pool-intern-utype syms pool arrow
+  UIndexList h _ -> type-pool-intern-utype syms pool h
+  UIndexTuple c _ -> type-pool-intern-utype syms pool c
+  UIndexCall _ args -> type-pool-intern-utype syms pool args
+  UIndexStructural _ actuals _ ->
+    let
+      (syms1, pool1, aid) = type-pool-intern-utype syms pool actuals
+      flg = bit-or-u16 tflag-has-family (type-pool-structural-flags pool1 aid)
+      (pool2, tid) = type-pool-intern-row pool1 tpool-tag-index trep-erased flg (type-id-raw aid) 0
+    in (syms1, pool2, tid)
+  UIndexMath _ l r ->
+    let
+      (syms1, pool1, lid) = type-pool-intern-utype syms pool l
+      (syms2, pool2, rid) = type-pool-intern-utype syms1 pool1 r
+      flg = join-child-structural-flags pool2 lid rid
+      (pool3, tid) = type-pool-intern-row pool2 tpool-tag-index trep-erased flg (type-id-raw lid) (type-id-raw rid)
+    in (syms2, pool3, tid)
+  UPropLit b ->
+    let (pool1, tid) = type-pool-intern-row pool tpool-tag-prop trep-erased tflag-is-prop (if b then 1 else 0) 0
+    in (syms, pool1, tid)
+  UCompare _ l r ->
+    let
+      (syms1, pool1, lid) = type-pool-intern-utype syms pool l
+      (syms2, pool2, rid) = type-pool-intern-utype syms1 pool1 r
+      flg = bit-or-u16 tflag-is-prop (join-child-structural-flags pool2 lid rid)
+      (pool3, tid) = type-pool-intern-row pool2 tpool-tag-prop trep-erased flg (type-id-raw lid) (type-id-raw rid)
+    in (syms2, pool3, tid)
+  UPropAnd l r -> intern-binary-prop syms pool l r
+  UPropOr l r -> intern-binary-prop syms pool l r
+  UPropImplies l r -> intern-binary-prop syms pool l r
+  UPropIff l r -> intern-binary-prop syms pool l r
+  UPropForall _ d b -> intern-binary-prop syms pool d b
+  UPropExists _ d b -> intern-binary-prop syms pool d b
+  UPropNot x -> intern-unary-prop syms pool x
+  UPropApp _ x -> intern-unary-prop syms pool x
+  UPropNonZero x -> intern-unary-prop syms pool x
+  UPropNonZeroPending x -> intern-unary-prop syms pool x
+  UPropNotNull x -> intern-unary-prop syms pool x
+  UPropAscii x -> intern-unary-prop syms pool x
+  UPropOrdered x -> intern-unary-prop syms pool x
+  UPropNotNaN x -> intern-unary-prop syms pool x
+  UPropFinite x -> intern-unary-prop syms pool x
+  UPropPositive x -> intern-unary-prop syms pool x
+  UPropNonNegative x -> intern-unary-prop syms pool x
+  _ -> (syms, pool, type-id-error)
+
+intern-unary-prop: SymPool %1 -> TypePool -> UType -> (SymPool, TypePool, TypeId)
+intern-unary-prop syms pool x =
+  let
+    (syms1, pool1, xid) = type-pool-intern-utype syms pool x
+    flg = bit-or-u16 tflag-is-prop (type-pool-structural-flags pool1 xid)
+    (pool2, tid) = type-pool-intern-row pool1 tpool-tag-prop trep-erased flg (type-id-raw xid) 0
+  in (syms1, pool2, tid)
+
+intern-binary-prop: SymPool %1 -> TypePool -> UType -> UType -> (SymPool, TypePool, TypeId)
+intern-binary-prop syms pool l r =
+  let
+    (syms1, pool1, lid) = type-pool-intern-utype syms pool l
+    (syms2, pool2, rid) = type-pool-intern-utype syms1 pool1 r
+    flg = bit-or-u16 tflag-is-prop (join-child-structural-flags pool2 lid rid)
+    (pool3, tid) = type-pool-intern-row pool2 tpool-tag-prop trep-erased flg (type-id-raw lid) (type-id-raw rid)
+  in (syms2, pool3, tid)
+
+-- ------------------------------------------------------------------
+-- Flat bottom-up vector zonking (`0 .. N`, zero `#[diverges]`)
+-- ------------------------------------------------------------------
+
+resolve-mapped: DenseCol TypeId TypeId -> TypeId -> TypeId
+resolve-mapped remap tid = case dcol-get remap tid of
+  Some mapped -> mapped
+  None -> tid
+
+push-builtin-remap: U32 -> U32 -> DenseCol TypeId TypeId -> DenseCol TypeId TypeId
+push-builtin-remap idx lim col =
+  if lt-u32 idx lim then
+    let (col1, _) = dcol-push col (TypeId idx)
+    in push-builtin-remap (wrapping-add-u32 idx 1) lim col1
+  else col
+
+zonk-step: U32 -> U32 -> TypePool -> DenseCol TypeId (Option TypeId) -> TypePool -> DenseCol TypeId TypeId -> (TypePool, DenseCol TypeId TypeId)
+zonk-step idx lim src meta-solutions dst remap =
+  if lt-u32 idx lim then
+    let
+      tid = TypeId idx
+      row = type-pool-row src tid
+      hsym = type-pool-head-sym src tid
+      (dst1, mapped-id) =
+        if eq-u16 (bit-and-u16 row.trow-flags tflag-has-meta) 0 then
+          type-pool-intern-row-with-head dst row.trow-tag row.trow-rep row.trow-flags row.trow-a row.trow-b hsym
+        else if eq-u8 row.trow-tag tpool-tag-meta then
+          case dcol-get meta-solutions (TypeId row.trow-a) of
+            Some (Some sol) ->
+              let resolved = resolve-mapped remap sol
+              in (dst, resolved)
+            _ ->
+              type-pool-intern-row-with-head dst row.trow-tag row.trow-rep row.trow-flags row.trow-a row.trow-b hsym
+        else if eq-u8 row.trow-tag tpool-tag-app || eq-u8 row.trow-tag tpool-tag-fun
+          || eq-u8 row.trow-tag tpool-tag-row-join || eq-u8 row.trow-tag tpool-tag-sigma
+          || eq-u8 row.trow-tag tpool-tag-refine then
+          let
+            na = resolve-mapped remap (TypeId row.trow-a)
+            nb = resolve-mapped remap (TypeId row.trow-b)
+            kept = bit-and-u16 row.trow-flags (bit-or-u16 tflag-needs-storage (bit-or-u16 tflag-is-arrow (bit-or-u16 tflag-non-arena-leaf tflag-has-refine)))
+            nflg = bit-or-u16 kept (join-child-structural-flags dst na nb)
+            nhead = if eq-u8 row.trow-tag tpool-tag-app || eq-u8 row.trow-tag tpool-tag-refine then type-pool-head-sym dst na else sym-raw-none
+          in type-pool-intern-row-with-head dst row.trow-tag row.trow-rep nflg (type-id-raw na) (type-id-raw nb) nhead
+        else if eq-u8 row.trow-tag tpool-tag-row || eq-u8 row.trow-tag tpool-tag-forall
+          || eq-u8 row.trow-tag tpool-tag-qual || eq-u8 row.trow-tag tpool-tag-usage
+          || eq-u8 row.trow-tag tpool-tag-via then
+          let
+            na = resolve-mapped remap (TypeId row.trow-a)
+            kept = bit-and-u16 row.trow-flags tflag-is-arrow
+            nflg = bit-or-u16 kept (type-pool-structural-flags dst na)
+          in type-pool-intern-row-with-head dst row.trow-tag row.trow-rep nflg (type-id-raw na) row.trow-b (type-pool-head-sym dst na)
+        else
+          type-pool-intern-row-with-head dst row.trow-tag row.trow-rep row.trow-flags row.trow-a row.trow-b hsym
+      (remap1, _) = dcol-push remap mapped-id
+    in zonk-step (wrapping-add-u32 idx 1) lim src meta-solutions dst1 remap1
+  else (dst, remap)
+
+-- | Flat bottom-up zonking over `src` using `meta-solutions` indexed by meta ID.
+-- Returns `(zonked_pool, old_to_new_remap)`.
+type-pool-zonk: TypePool -> DenseCol TypeId (Option TypeId) -> (TypePool, DenseCol TypeId TypeId)
+type-pool-zonk src meta-solutions =
+  let
+    n = wrapping-u64-to-u32 (type-pool-len src)
+    dst0 = type-pool-with-capacity (type-pool-len src)
+    r0 = push-builtin-remap 0 builtin-type-count dcol-empty
+    start = if le-u32 n builtin-type-count then n else builtin-type-count
+  in zonk-step start n src meta-solutions dst0 r0

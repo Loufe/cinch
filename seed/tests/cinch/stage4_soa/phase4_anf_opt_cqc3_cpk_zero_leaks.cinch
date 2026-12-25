@@ -1,0 +1,240 @@
+import cinch/anf/opt (anf-compact-slab, anf-optimize-slab)
+import cinch/anf/slab (
+  AnfClauseRow, AnfDefRow, AnfNodeId, AnfSlab, ClauseId, DefId, anf-hflag-none,
+  anf-hflag-plain-local, anf-slab-a, anf-slab-clause, anf-slab-def, anf-slab-node-count,
+  anf-slab-sub-start, anf-slab-tag, anf-tag-ctor, anf-tag-if, anf-tag-let, anf-tag-lit,
+  anf-tag-local, anf-tag-prim, pack-u16-pair
+)
+import cinch/document (JArr, JArrEnd, JNull, JNum, JObj, JObjEnd, JStr, Json)
+import cinch/package-write (encode-interface-package, finish-package, prepare-package)
+import cinch/query/codec (
+  cqc3-magic, decode-binary-db-snapshot, encode-binary-db-snapshot, is-cqc3-binary-header
+)
+import cinch/query/types (
+  CompilerDbSnapshot, DurHigh, DurLow, MemoMeta, QueryDbSnapshot
+)
+import cinch/soa/index (
+  ExtraPool, MkNodeHeader, NodeHeader, extra-push-all, extra-push-triple, extra-with-capacity
+)
+import cinch/soa/storable (
+  ColBuilder, CompactSpan, cbuild-push, cbuild-with-capacity, freeze-col, safe-load-u32-le
+)
+import cinch/soa/sym-pool (
+  SymPool, sym-pool-intern-u32, sym-pool-with-capacity, sym-raw-false, sym-raw-true
+)
+import cinch/soa/type-id (TypeId, type-id-bool, type-id-i64, type-id-raw)
+import data/bytes (len-i64)
+import data/list (Cons, List, Nil)
+import data/machine (eq-i64, eq-u32, eq-u64, eq-u8, gt-i64)
+import data/option (None, Option, Some)
+import data/result (Err, Ok)
+
+default-span: CompactSpan
+default-span = CompactSpan {
+  cspan-start = 0,
+  cspan-end = 0,
+  cspan-line = 1,
+  cspan-col = 1,
+}
+
+data RawAnfAcc = {
+  ra-hdrs: ColBuilder AnfNodeId NodeHeader,
+  ra-types: ColBuilder AnfNodeId TypeId,
+  ra-a: ColBuilder AnfNodeId U32,
+  ra-b: ColBuilder AnfNodeId U32,
+  ra-ext: ColBuilder AnfNodeId U32,
+  ra-sub: ColBuilder AnfNodeId U32,
+  ra-spans: ColBuilder AnfNodeId CompactSpan,
+}
+
+push-raw-anf: RawAnfAcc %1 -> U8 -> U8 -> U16 -> U32 -> TypeId -> U32 -> U32 -> U32 -> U32 -> RawAnfAcc
+push-raw-anf acc tag flags arity aux tid a b ext sub = case acc of
+  RawAnfAcc hdrs tcol ca cb ce csub spans ->
+    let
+      (hdrs1, _) = cbuild-push hdrs (MkNodeHeader tag flags arity aux)
+      (tcol1, _) = cbuild-push tcol tid
+      (ca1, _) = cbuild-push ca a
+      (cb1, _) = cbuild-push cb b
+      (ce1, _) = cbuild-push ce ext
+      (csub1, _) = cbuild-push csub sub
+      (spans1, _) = cbuild-push spans default-span
+    in RawAnfAcc {
+      ra-hdrs = hdrs1,
+      ra-types = tcol1,
+      ra-a = ca1,
+      ra-b = cb1,
+      ra-ext = ce1,
+      ra-sub = csub1,
+      ra-spans = spans1,
+    }
+
+test-anf-opt: Bool
+test-anf-opt =
+  let
+    -- Construct `foo (x: I64) (z: I64) = let y = x in let unused = 99 in if not False then add y 1 else z`
+    -- Post-order nodes (11 nodes total):
+    --   0: local x (lid 0)
+    --   1: lit 99
+    --   2: ctor False (sym-raw-false)
+    --   3: prim not [2] -> KnownTrue!
+    --   4: local y (lid 2) -> copy-aliased to x (lid 0)!
+    --   5: lit 1
+    --   6: prim add [4, 5] (sub-start 4)
+    --   7: local z (lid 1) -> dead else branch!
+    --   8: if 3 then 6 else 7 (sub-start 2) -> folded to 6!
+    --   9: let unused (lid 3) = 1 in 8 (sub-start 1) -> dead pure let, folded to 6!
+    --  10: let y (lid 2) = 0 in 9 (sub-start 0) -> y unused after copy-alias, folded to 6!
+    syms0 = sym-pool-with-capacity 32
+    (syms1, def-sym) = sym-pool-intern-u32 syms0 "foo"
+    (syms2, not-sym) = sym-pool-intern-u32 syms1 "not"
+    (syms3, add-sym) = sym-pool-intern-u32 syms2 "add"
+    ep0 = extra-with-capacity 32
+    (ep1, b0-rng) = extra-push-all ep0 [0]
+    (ep2, b1-rng) = extra-push-all ep1 [1]
+    (ep3, p-rng) = extra-push-all ep2 [0, u32-as-u64 b0-rng.start, 1, 1, u32-as-u64 b1-rng.start, 1]
+    (ep4, not-args) = extra-push-all ep3 [2]
+    (ep5, add-args) = extra-push-all ep4 [4, 5]
+    acc0 = RawAnfAcc {
+      ra-hdrs = cbuild-with-capacity 16,
+      ra-types = cbuild-with-capacity 16,
+      ra-a = cbuild-with-capacity 16,
+      ra-b = cbuild-with-capacity 16,
+      ra-ext = cbuild-with-capacity 16,
+      ra-sub = cbuild-with-capacity 16,
+      ra-spans = cbuild-with-capacity 16,
+    }
+    acc1 = push-raw-anf acc0 anf-tag-local anf-hflag-plain-local 0 0 type-id-i64 0 0 0 0
+    acc2 = push-raw-anf acc1 anf-tag-lit anf-hflag-none 0 0 type-id-i64 0 0 0 1
+    acc3 = push-raw-anf acc2 anf-tag-ctor anf-hflag-none 0 sym-raw-false type-id-bool sym-raw-false 0 0 2
+    acc4 = push-raw-anf acc3 anf-tag-prim anf-hflag-none 1 not-sym type-id-bool not-sym not-args.start not-args.len 2
+    acc5 = push-raw-anf acc4 anf-tag-local anf-hflag-plain-local 0 2 type-id-i64 2 0 0 4
+    acc6 = push-raw-anf acc5 anf-tag-lit anf-hflag-none 0 0 type-id-i64 0 0 0 5
+    acc7 = push-raw-anf acc6 anf-tag-prim anf-hflag-none 2 add-sym type-id-i64 add-sym add-args.start add-args.len 4
+    acc8 = push-raw-anf acc7 anf-tag-local anf-hflag-plain-local 0 1 type-id-i64 1 0 0 7
+    acc9 = push-raw-anf acc8 anf-tag-if anf-hflag-none 3 0 type-id-i64 3 6 7 2
+    acc10 = push-raw-anf acc9 anf-tag-let anf-hflag-none 2 3 type-id-i64 1 8 0 1
+    acc11 = push-raw-anf acc10 anf-tag-let anf-hflag-none 2 2 type-id-i64 0 9 0 0
+    cls0 = cbuild-with-capacity 2
+    (cls1, _) = cbuild-push cls0 (AnfClauseRow {
+      acl-body-root = 10,
+      acl-body-type = type-id-raw type-id-i64,
+      acl-param-start = p-rng.start,
+      acl-param-count = 2,
+    })
+    defs0 = cbuild-with-capacity 2
+    (defs1, _) = cbuild-push defs0 (AnfDefRow {
+      adef-name-sym = def-sym,
+      adef-start-node = 0,
+      adef-root-node = 10,
+      adef-arity-max-local = pack-u16-pair 2 4,
+      adef-clause-start = 0,
+      adef-clause-len-flags = pack-u16-pair 1 0,
+    })
+    slab = case acc11 of
+      RawAnfAcc hdrs tcol ca cb ce csub spans -> AnfSlab {
+        anf-headers = freeze-col hdrs,
+        anf-types = freeze-col tcol,
+        anf-a = freeze-col ca,
+        anf-b = freeze-col cb,
+        anf-extra = freeze-col ce,
+        anf-sub-start = freeze-col csub,
+        anf-spans = freeze-col spans,
+        anf-extra-pool = ep5,
+        anf-clauses = freeze-col cls1,
+        anf-defs = freeze-col defs1,
+      }
+    compacted = anf-compact-slab syms3 slab
+    optimized = anf-optimize-slab syms3 slab
+    -- `anf-compact-slab` drops the sync-droppable `let unused = 99` (11 -> 9 nodes),
+    -- while `anf-optimize-slab` folds `not False`, drops dead branch `z`, rewrites `y -> x`,
+    -- and prunes `let y = x` + `let unused = 99` down to 3 surviving nodes `[local x, lit 1, prim add]`!
+    ok-compact = eq-u32 (anf-slab-node-count compacted) 9
+    ok-opt-len = eq-u32 (anf-slab-node-count optimized) 3
+    ok-node0 = eq-u8 (anf-slab-tag optimized (AnfNodeId 0)) anf-tag-local && eq-u32 (anf-slab-a optimized (AnfNodeId 0)) 0
+    ok-node1 = eq-u8 (anf-slab-tag optimized (AnfNodeId 1)) anf-tag-lit
+    ok-node2 = eq-u8 (anf-slab-tag optimized (AnfNodeId 2)) anf-tag-prim && eq-u32 (anf-slab-sub-start optimized (AnfNodeId 2)) 0
+    ok-def = case anf-slab-def optimized (DefId 0) of
+      Some d -> eq-u32 d.adef-start-node 0 && eq-u32 d.adef-root-node 2
+      None -> False
+    ok-cls = case anf-slab-clause optimized (ClauseId 0) of
+      Some c -> eq-u32 c.acl-body-root 2
+      None -> False
+    _ = extra-push-triple
+    _ = sym-raw-true
+  in ok-compact && ok-opt-len && ok-node0 && ok-node1 && ok-node2 && ok-def && ok-cls
+
+u32-as-u64: U32 -> U64
+u32-as-u64 w = case w of
+  0 -> 0
+  1 -> 1
+  2 -> 2
+  3 -> 3
+  4 -> 4
+  5 -> 5
+  6 -> 6
+  7 -> 7
+  8 -> 8
+  9 -> 9
+  10 -> 10
+  _ -> 0
+
+test-cqc3-roundtrip: Bool
+test-cqc3-roundtrip =
+  let
+    e1 = ("llvm:local:Foo.cinch", MemoMeta "h-ir-1" 7 5 DurLow ["core:Foo.cinch#$module", "tree:Bar.cinch"], Some "define fastcc i64 @foo(i64 %0) {\n  ret i64 %0\n}\n")
+    e2 = ("tree:Bar.cinch", MemoMeta "h-tree-2" 7 2 DurHigh [], None)
+    snap = CompilerDbSnapshot (QueryDbSnapshot 7 5 3 2 [e1, e2])
+    raw = encode-binary-db-snapshot "epoch-v4" snap
+    ok-hdr = is-cqc3-binary-header raw && eq-u32 (safe-load-u32-le raw 0) cqc3-magic
+    ok-reject = (case decode-binary-db-snapshot "epoch-stale" raw of None -> True; Some _ -> False)
+    ok-decode = case decode-binary-db-snapshot "epoch-v4" raw of
+      None -> False
+      Some (CompilerDbSnapshot q) ->
+        eq-u64 q.snap-rev 7
+          && eq-u64 q.snap-dur-low 5
+          && eq-u64 q.snap-dur-med 3
+          && eq-u64 q.snap-dur-high 2
+          && (case q.snap-entries of
+            Cons (k1, m1, Some p1) (Cons (k2, m2, None) Nil) ->
+              k1 == "llvm:local:Foo.cinch"
+                && m1.meta-value-hash == "h-ir-1"
+                && eq-u64 m1.meta-verified-at 7
+                && p1 == "define fastcc i64 @foo(i64 %0) {\n  ret i64 %0\n}\n"
+                && k2 == "tree:Bar.cinch"
+                && m2.meta-value-hash == "h-tree-2"
+            _ -> False)
+  in ok-hdr && ok-reject && ok-decode
+
+test-cpk-writer: Bool
+test-cpk-writer =
+  let
+    val-row =
+      JObj "name" (JStr "add-one")
+        (JObj "symbol" (JStr "i.demo$2eadd$2done")
+          (JObj "scheme" (JStr "I64 -> I64")
+            (JObj "arity" (JNum 1)
+              (JObj "total_body" JNull JObjEnd))))
+    doc =
+      JObj "module" (JStr "demo")
+        (JObj "offset_delta" (JNum (-42))
+          (JObj "exports"
+            (JObj "values" (JArr val-row JArrEnd) JObjEnd)
+            JObjEnd))
+    rows = [("demo", "deadbeef01", doc)]
+    abi = JObj "units" JArrEnd (JObj "version" (JNum 1) JObjEnd)
+  in case prepare-package rows of
+    Err _ -> False
+    Ok prep ->
+      -- Dual-use PreparedPackage contract: both preview (`None`) and object (`Some abi`)
+      -- reuse `prep` referentially transparently and emit valid CINCHPK1 (`0x434e4943`) packages!
+      case (finish-package prep None, finish-package prep (Some abi), encode-interface-package rows) of
+        (Ok preview-bytes, Ok obj-bytes, Ok direct-bytes) ->
+          eq-i64 (len-i64 preview-bytes) (len-i64 direct-bytes)
+            && gt-i64 (len-i64 obj-bytes) (len-i64 preview-bytes)
+            && eq-u32 (safe-load-u32-le preview-bytes 0) 1129204035
+            && eq-u32 (safe-load-u32-le obj-bytes 0) 1129204035
+        _ -> False
+
+main: Int
+main =
+  if test-anf-opt && test-cqc3-roundtrip && test-cpk-writer then 0 else 1

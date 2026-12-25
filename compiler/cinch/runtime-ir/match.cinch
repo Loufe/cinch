@@ -43,7 +43,7 @@ import cinch/runtime-ir/discovery
 import cinch/runtime-ir/foreign (
   CsrArm, CsrPlan, FoldCase, cpr-emit-extract, cpr-release-fields, csr-agg-type,
   csr-emit-extract-words, csr-plan, csr-test-first, ev-fresh-id, fold-alternatives,
-  fold-field-locals, fold-field-roots, inline-scrutinee, known-constructor-fields,
+  fold-field-locals, fold-field-roots, has-live-unowned-local, inline-scrutinee, known-constructor-fields,
   move-result-inputs, poly-class-positions, reset-discards, select-positions, vector-index,
   with-writer-rigids, writer-rigids, zip-classes
 )
@@ -299,17 +299,40 @@ inline-call hooks definitions locals w sp (WorkerBinding d uses-ev _) classes gi
         else None
       None -> None)
   else None
+inline-outer-scope: list/List Local -> list/List Local
+inline-outer-scope locals = case locals of
+  [] -> []
+  Local _ _ _ : rest -> inline-outer-scope rest
+  Borrowed _ _ _ : rest -> inline-outer-scope rest
+  MovedLocal _ _ _ : rest -> inline-outer-scope rest
+  GivenLocal _ _ _ : rest -> inline-outer-scope rest
+  KnotLocal _ _ _ _ : rest -> inline-outer-scope rest
+  StackCell _ _ _ : rest -> inline-outer-scope rest
+  KnownWorker _ _ _ _ _ : rest -> inline-outer-scope rest
+  first : rest -> first : inline-outer-scope rest
 inline-copy: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> CoreDefinition -> list/List Nat -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> list/List CoreTerm -> list/List CorePattern -> CoreTerm -> (Writer, String)
 inline-copy hooks definitions locals w definition classes bounds rigids args patterns body =
   -- parameter-locals binds borrowed words for the duration of the copy.
   -- Duplicating and releasing a caller local here would release a live
-  -- stack frame (its retain is a no-op). Drop only owned temporaries.
+  -- stack frame (its retain is a no-op). When an argument is an owned
+  -- temporary or MovedLocal (`drops`), pass ownership into pure closed
+  -- copies via `branch-arm` so `bytesEnsureUnique` / `slotsEnsureUnique`
+  -- wrappers keep `rc == 1` with zero extra `dup`/`drop`.
   case eval-borrow-args hooks definitions locals w args (map (\_ -> True) args) of
     (evaluated, words, drops) ->
       let formals = parameter-locals patterns words
           position = runtime-source-position evaluated
-      in case hooks.hook-expr definitions (formals <> locals) (runtime-source-inline definition classes formals (with-representations bounds rigids evaluated)) body of
-        (done, result) -> (drop-locals drops (runtime-source-restore position done), result)
+          scoped-w = runtime-source-inline definition classes formals (with-representations bounds rigids evaluated)
+      in if list-null drops
+           || not (list-null (definition-value-dependencies w definition))
+           || term-can-yield body
+           || term-uses-ev body
+           || (case scoped-w.globals.source-trace of Some _ -> True; None -> False) then
+        case hooks.hook-expr definitions (formals <> locals) scoped-w body of
+          (done, result) -> (drop-locals drops (runtime-source-restore position done), result)
+      else
+        case branch-arm hooks definitions (formals <> inline-outer-scope locals) (reverse drops) scoped-w body of
+          (done, result) -> (runtime-source-restore position done, result)
 try-select-case: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> UType -> String -> Bool -> CoreTerm -> Option (Writer, String)
 try-select-case hooks definitions locals w ty value owned alternatives = case alternatives of
   CAlternative _ pat1 body1 (CAlternative _ pat2 body2 (CAlternativesEnd _)) ->
@@ -955,19 +978,38 @@ match-reset-cell w arity old-desc fields term = case fields of
       other -> None)
   other -> matching-reuse-ctor w arity old-desc term
 
-#[diverges]
+local-has-word: String -> list/List Local -> Bool
+local-has-word target locals = case locals of
+  [] -> False
+  (Local _ _ v) : rest -> v == target || local-has-word target rest
+  _ : rest -> local-has-word target rest
+
+discards-all-unshadowed: list/List Local -> list/List Local -> Bool
+discards-all-unshadowed locals discards = case discards of
+  [] -> True
+  (Discard _ v) : rest -> local-has-word v locals && discards-all-unshadowed locals rest
+  _ : rest -> False
+
 expression-with-reuse: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Bool -> Nat -> BlockShape -> list/List (Option Nat, UType, String) -> String -> CoreTerm -> (Writer, String)
-expression-with-reuse hooks definitions locals w is-uniq arity old-desc old-fvals tok term = case term of
-  CProved sp ty ev body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc old-fvals tok body
-  CRefine sp ty ev body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc old-fvals tok body
-  CRefineProof sp ty witness body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc old-fvals tok body
-  CForget sp ty body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc old-fvals tok body
-  CCast sp ty body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc old-fvals tok body
-  CRequire sp ty body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc old-fvals tok body
-  CDischarge sp ty ev _ body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc old-fvals tok body
+expression-with-reuse hooks definitions locals w is-uniq arity old-desc old-fvals tok term =
+  case expression-with-reuse-rem hooks definitions locals w is-uniq arity old-desc old-fvals tok [] term of
+    (done, res, rem) -> (drop-locals rem done, res)
+
+#[diverges]
+expression-with-reuse-rem: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Bool -> Nat -> BlockShape -> list/List (Option Nat, UType, String) -> String -> list/List Local -> CoreTerm -> (Writer, String, list/List Local)
+expression-with-reuse-rem hooks definitions locals w is-uniq arity old-desc old-fvals tok rem term = case term of
+  CProved sp ty ev body -> (expression-with-reuse-rem hooks) definitions locals w is-uniq arity old-desc old-fvals tok rem body
+  CRefine sp ty ev body -> (expression-with-reuse-rem hooks) definitions locals w is-uniq arity old-desc old-fvals tok rem body
+  CRefineProof sp ty witness body -> (expression-with-reuse-rem hooks) definitions locals w is-uniq arity old-desc old-fvals tok rem body
+  CForget sp ty body -> (expression-with-reuse-rem hooks) definitions locals w is-uniq arity old-desc old-fvals tok rem body
+  CCast sp ty body -> (expression-with-reuse-rem hooks) definitions locals w is-uniq arity old-desc old-fvals tok rem body
+  CRequire sp ty body -> (expression-with-reuse-rem hooks) definitions locals w is-uniq arity old-desc old-fvals tok rem body
+  CDischarge sp ty ev _ body -> (expression-with-reuse-rem hooks) definitions locals w is-uniq arity old-desc old-fvals tok rem body
   CIf sp ty test yes no ->
-    let result-ty = value-llvm (w.context) ty in
-    case hooks.hook-expr definitions locals w test of
+    let
+      result-ty = value-llvm (w.context) ty
+      push-rem = not (list-null rem) && not (term-uses-ev term) && discards-all-unshadowed locals rem
+    in case hooks.hook-expr definitions locals w test of
       (tested, cond) ->
         let (w1, zero) = fresh tested "%v" in
         let (w2, yes-l) = fresh w1 "ryes" in
@@ -976,14 +1018,21 @@ expression-with-reuse hooks definitions locals w is-uniq arity old-desc old-fval
         let (w5, yes-out) = fresh w4 "ryesout" in
         let (w6, no-out) = fresh w5 "rnoout" in
         let branched = (line-label (insn6 (insn5 w6 "  " zero " = icmp ne i64 " cond ", 0") "  br i1 " zero ", label %" yes-l ", label %" no-l) yes-l) in
-        case (expression-with-reuse hooks) definitions locals branched is-uniq arity old-desc old-fvals tok yes of
-          (left, yval) ->
-            let after-yes = (line-label (insn2 (line-label (insn2 left "  br label %" yes-out) yes-out) "  br label %" end-l) no-l) in
-            case (expression-with-reuse hooks) definitions locals after-yes is-uniq arity old-desc old-fvals tok no of
-              (right, nval) ->
-                let joined = (line-label (insn2 (line-label (insn2 right "  br label %" no-out) no-out) "  br label %" end-l) end-l) in
-                let (done, phi-v) = fresh joined "%v" in
-                (insn-parts done ["  ", phi-v, " = phi ", result-ty, " [ ", yval, ", %", yes-out, " ], [ ", nval, ", %", no-out, " ]"], phi-v)
+        let (yes-locals, yes-seed) = if push-rem then move-result-inputs locals rem branched yes else (locals, []) in
+        case (expression-with-reuse-rem hooks) definitions yes-locals branched is-uniq arity old-desc old-fvals tok yes-seed yes of
+          (left0, yval, yes-unconsumed) ->
+            let
+              left = drop-locals yes-unconsumed left0
+              after-yes = (line-label (insn2 (line-label (insn2 left "  br label %" yes-out) yes-out) "  br label %" end-l) no-l)
+              (no-locals, no-seed) = if push-rem then move-result-inputs locals rem after-yes no else (locals, [])
+            in case (expression-with-reuse-rem hooks) definitions no-locals after-yes is-uniq arity old-desc old-fvals tok no-seed no of
+              (right0, nval, no-unconsumed) ->
+                let
+                  right = drop-locals no-unconsumed right0
+                  joined = (line-label (insn2 (line-label (insn2 right "  br label %" no-out) no-out) "  br label %" end-l) end-l)
+                  (done, phi-v) = fresh joined "%v"
+                  out-rem = if push-rem then [] else rem
+                in (insn-parts done ["  ", phi-v, " = phi ", result-ty, " [ ", yval, ", %", yes-out, " ], [ ", nval, ", %", no-out, " ]"], phi-v, out-rem)
   CCase sp ty scrut alts
     | not (term-uses-ev alts)
       && not (ev-in-ev-function locals && term-can-yield scrut)
@@ -991,20 +1040,25 @@ expression-with-reuse hooks definitions locals w is-uniq arity old-desc old-fval
       && not (program-has-view-proxies (writer-program w) && count-boxed-ctor-arms w alts > 0)
       && not (any-arm-guarded alts)
       && alts-have-heap-reuse-alloc w arity alts ->
-    (reuse-case hooks) definitions locals w is-uniq arity old-desc old-fvals tok scrut alts
+    case (reuse-case hooks) definitions locals w is-uniq arity old-desc old-fvals tok scrut alts of
+      (done, res) -> (done, res, rem)
   other -> case hooks.hook-simple-word-let definitions w term of
     Some (sp, id, lty, rhs, body) ->
       if arm-has-heap-reuse-alloc w arity rhs then
         (case (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc old-fvals tok rhs of
-          (bound, val) -> hooks.hook-eval-let-body definitions locals bound id lty val body)
+          (bound, val) -> case hooks.hook-eval-let-body definitions locals bound id lty val body of
+            (done, res) -> (done, res, rem))
       else if arm-has-heap-reuse-alloc w arity body then
         (case hooks.hook-expr definitions locals w rhs of
           (bound, val) ->
             if not (term-uses-id id body) then
-              (expression-with-reuse hooks) definitions locals (count-op False lty val bound) is-uniq arity old-desc old-fvals tok body
-            else case (expression-with-reuse hooks) definitions ((Local id lty val) : locals) bound is-uniq arity old-desc old-fvals tok body of
-              (done, res) -> (count-op False lty val done, res))
-      else hooks.hook-expr definitions locals (free-reuse-token tok w) term
+              (expression-with-reuse-rem hooks) definitions locals (count-op False lty val bound) is-uniq arity old-desc old-fvals tok rem body
+            else
+              let (body-locals, id-rem) = move-result-inputs ((Local id lty val) : locals) [Discard lty val] bound body
+              in case (expression-with-reuse-rem hooks) definitions body-locals bound is-uniq arity old-desc old-fvals tok rem body of
+                (done, res, out-rem) -> (drop-locals id-rem done, res, out-rem))
+      else case hooks.hook-expr definitions locals (free-reuse-token tok w) term of
+        (done, res) -> (done, res, rem)
     None -> case match-reset-cell w arity old-desc old-fvals term of
       Some (planned, new-desc, args) ->
         case hooks.hook-exprs definitions locals planned args of
@@ -1014,7 +1068,7 @@ expression-with-reuse hooks definitions locals w is-uniq arity old-desc old-fval
               let (w1, rptr) = fresh ready "%rptr" in
               let w2 = insn5 w1 "  " rptr " = inttoptr i64 " tok " to ptr"
                   stamped = stamp-reuse-header w2 rptr old-desc new-desc
-              in (store-reuse-words stamped rptr 0 old-fvals w-words, tok)
+              in (store-reuse-words stamped rptr 0 old-fvals w-words, tok, rem)
             else
               let (w1, can-r) = fresh ready "%canreuse" in
               let (w2, hit-l) = fresh w1 "reusehit" in
@@ -1029,19 +1083,20 @@ expression-with-reuse hooks definitions locals w is-uniq arity old-desc old-fval
                 (allocated, fresh-val) ->
                   let merged = (line-label (insn2 allocated "  br label %" done-l) done-l) in
                   let (done, out-v) = fresh merged "%v" in
-                  (insn-parts done ["  ", out-v, " = phi i64 [ ", tok, ", %", hit-l, " ], [ ", fresh-val, ", %", miss-l, " ]"], out-v)
-      None -> hooks.hook-expr definitions locals (free-reuse-token tok w) term
+                  (insn-parts done ["  ", out-v, " = phi i64 [ ", tok, ", %", hit-l, " ], [ ", fresh-val, ", %", miss-l, " ]"], out-v, rem)
+      None -> case hooks.hook-expr definitions locals (free-reuse-token tok w) term of
+        (done, res) -> (done, res, rem)
 emit-reset-reuse-with-kept: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> UType -> String -> String -> Bool -> BlockShape -> list/List (Option Nat, UType, String) -> list/List (UType, String) -> Nat -> CoreTerm -> (Writer, String)
 emit-reset-reuse-with-kept hooks definitions locals w ty value pointer is-uniq old-desc fvals extra-kept arity body =
   case reset-partition-fields body fvals of
     (used-locals, raw-unused) ->
       let unused-fields = filter (\(_, fv) -> not (kept-contains fv extra-kept)) raw-unused
           (inputs, base-remaining) = move-result-inputs (used-locals <> locals) (reset-discards used-locals) w body
-          remaining = base-remaining <> extra-kept-discards extra-kept
+          extra-drops = extra-kept-discards extra-kept
       in if is-uniq then
         let dropped = drop-unused-reset-fields unused-fields w in
-        (case (expression-with-reuse hooks) definitions inputs dropped True arity old-desc fvals value body of
-          (done, result) -> (drop-locals remaining done, result))
+        (case (expression-with-reuse-rem hooks) definitions inputs dropped True arity old-desc fvals value base-remaining body of
+          (done, result, unconsumed) -> (drop-locals (unconsumed <> extra-drops) done, result))
       else
         let (w1, uniq) = fresh w "%runiq" in
         let (w2, uniq-l) = fresh w1 "resetuniq" in
@@ -1053,8 +1108,8 @@ emit-reset-reuse-with-kept hooks definitions locals w ty value pointer is-uniq o
             shared-start = line-label after-uniq shared-l
             after-shared = insn2 (count-op False ty value (dup-used-reset-fields used-locals (dup-extra-kept extra-kept shared-start))) "  br label %" join-l
             joined = (insn-parts (line-label after-shared join-l) ["  ", tok, " = phi i64 [ ", value, ", %", uniq-l, " ], [ 0, %", shared-l, " ]"])
-        in case (expression-with-reuse hooks) definitions inputs joined False arity old-desc fvals tok body of
-          (done, result) -> (drop-locals remaining done, result)
+        in case (expression-with-reuse-rem hooks) definitions inputs joined False arity old-desc fvals tok base-remaining body of
+          (done, result, unconsumed) -> (drop-locals (unconsumed <> extra-drops) done, result)
 emit-reset-reuse: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> UType -> String -> String -> Bool -> BlockShape -> list/List (Option Nat, UType, String) -> Nat -> CoreTerm -> (Writer, String)
 emit-reset-reuse hooks definitions locals w ty value pointer is-uniq old-desc fvals arity body =
   emit-reset-reuse-with-kept hooks definitions locals w ty value pointer is-uniq old-desc fvals [] arity body
@@ -1349,14 +1404,21 @@ match-alternative-with-tag: Option String -> CorePattern -> CoreTerm -> list/Lis
 match-alternative-with-tag hoisted pat body locals value failed w = case prepare-match [pat] body locals w of
   ([physical], rebuilt, ready) -> (case match-pattern-with-tag hoisted (Some rebuilt) physical value failed ready of (done, bindings) -> (runtime-source-bindings bindings done, bindings, rebuilt))
   other -> (refuse w (Span 0 0 1 1) "missing checked alternative pattern", [], body)
+any-branch-moves-root: list/List Local -> list/List Local -> Writer -> CoreTerm -> CoreTerm -> Bool
+any-branch-moves-root locals roots w yes no =
+  (case parameter-value locals roots yes of Some _ -> True; None -> False)
+  || (case parameter-value locals roots no of Some _ -> True; None -> False)
+  || length-nat (case move-result-inputs locals roots w yes of (_, rem) -> rem) < length-nat roots
+  || length-nat (case move-result-inputs locals roots w no of (_, rem) -> rem) < length-nat roots
 worker-result: ExprHooks -> list/List CoreDefinition -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> (Writer, String)
 worker-result hooks definitions locals roots w failed body =
   if term-uses-ev body then (ordinary-worker-result hooks) definitions locals roots w failed body
   else case body of
-    CIf sp ty test yes no | not (list-null roots) && not (term-can-yield body) &&
-        (case parameter-value locals roots yes of
-          Some _ -> True
-          None -> case parameter-value locals roots no of Some _ -> True; None -> False) ->
+    CIf sp ty test yes no
+      | not (list-null roots)
+        && not (term-can-yield body)
+        && not (has-live-unowned-local locals roots body)
+        && any-branch-moves-root locals roots w yes no ->
       let (tested, predicate) = (branch-eval-pred hooks) definitions locals w test in
       branch-diamond-i1 hooks definitions locals roots tested predicate yes no
     CCase sp ty scrutinee alternatives -> (case parameter-value locals roots scrutinee of

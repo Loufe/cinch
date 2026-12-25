@@ -4,7 +4,8 @@ import cinch/body-contract
 import cinch/bytes-content
 import cinch/core/obligations (
   const-index-int, core-bv-width, core-float-literal-word, decimal-value, integer-index-carrier,
-  mutable-fact-write, proof-local, proof-variable, valid-number-literal
+  mutable-fact-write, nominal-index-key, proof-local, proof-variable, scope-without-value,
+  valid-number-literal
 )
 import cinch/core/ops (
   CBBoolean, CBBuffer, CBCallable, CBClosure, CBComparison, CBCondition, CBConstruct, CBNumber,
@@ -17,6 +18,7 @@ import cinch/core/syntax (
   CoreData, CorePattern, CoreTerm, closed-type, contract-equal, core-data-constructors, core-type
 )
 import cinch/document
+import cinch/export-type (export-global)
 import cinch/guarded
 import cinch/index
 import cinch/math-tactics
@@ -32,43 +34,52 @@ import cinch/type (
   Scheme, float-string-bits, mono, scheme-body, scheme-params, scheme-requirements, substitute-bound
 )
 import cinch/type/subst (
-  borrow-type-parts, core-list-element, kind-equal, refinement-view, same-shape, type-kind,
-  typed-index-admissible, typed-index-carrier, valid-type
+  ascii-carrier, borrow-type-parts, core-list-element, float-carrier, index-runtime-admissible,
+  kind-equal, refinement-view, same-shape, type-kind, typed-index-admissible, typed-index-carrier,
+  valid-type
 )
 import cinch/type/syntax (
   BufferLength, KFun, KType, KValue, Kind, UApp, UArg, UBound, UCompare, UCon, UEnd, UError,
-  UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexConstructor, UIndexForget, UIndexMeasure,
-  UIndexPromote, UPi, UProofFun, UPropAnd, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero,
-  UPropNot, UPropNotNaN, UPropOr, UPropPositive, UQual, URefine, URequire, URow, UTuple, UType,
-  UUsageArrow, integer-carrier, integer-literal-valid, value-kind
+  UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexConstructor, UIndexForget, UIndexList,
+  UIndexMeasure, UIndexPromote, UPi, UProofFun, UPropAnd, UPropFinite, UPropLit, UPropNonNegative,
+  UPropNonZero, UPropNot, UPropNotNaN, UPropOr, UPropPositive, UQual, URefine, URequire, URow,
+  UTuple, UType, UUsageArrow, integer-carrier, integer-literal-valid, value-kind
 )
 -- Core contract operations shared by reduction and type checking.
 import data/bool as bool
+import data/char (code)
 import data/int (rem)
 import data/int as int
 import data/list (all, any, find, lookup, map)
 import data/list as list
 import data/nat (div, from-int, to-int)
 import data/option (is-some)
+import data/result (Err, Ok)
 import data/string (byte-length, utf8-first)
 import data/string as string
 import text/lex/token (Span)
 import text/scan (string-drop, string-ends-with, string-split-on, string-starts-with, string-take)
-import text/show (show)
+import text/show (nat-to-string, show)
 
-export arithmetic-index, check-goals, checked-core-method-body, constructor-app-parts,
-  core-bisim-math-op, core-bisim-proj-field, core-bv-constructor-authorized, core-bv-instructions,
-  core-bv-little-endian, core-bv-scalar-inputs, core-bv-scalar-patterns, core-bv-scalar-type,
-  core-bv-vector-lines, core-bytes-runtime-carrier, core-bytes-value-type,
-  core-primitive-source-matches, core-primitive-view, core-strict-functional-pattern,
-  core-strict-functional-patterns, core-strict-functional-symbols, core-strict-functional-type,
-  core-strict-functional-value, core-utype-has-bisim, eval-float-literal-predicate,
-  is-refined-binder, exact-float-index-text, exact-integral-float-bits, exact-refined-length,
-  facts-after-writes, forgotten-tuple-fields, guarded-call-spine, literal-spine-length,
-  local-borrow-index, lookup-lam-bound, nullary-constructor-index, numeric-method-for-types,
-  opaque-call-kind, checked-constructor-index, pow2-int, proof-fact-present, reflexive-equality,
-  required-body, scope-index, scoped-numeric-method-operation, selected-method-function,
-  simp-unfold-body, structural-core-spine, structural-core-undischarged, writes-move-nothing
+export arithmetic-index, ascii-predicate-with, check-goals, checked-core-method-body,
+  constructor-app-parts, core-bisim-math-op, core-bisim-proj-field, core-bv-constructor,
+  core-bv-constructor-authorized, core-bv-instructions, core-bv-little-endian,
+  core-bv-scalar-inputs, core-bv-scalar-patterns, core-bv-scalar-type, core-bv-vector-lines,
+  core-bytes-runtime-carrier, core-bytes-value-type, core-primitive-source-matches,
+  core-primitive-view, core-strict-functional-pattern, core-strict-functional-patterns,
+  core-strict-functional-symbols, core-strict-functional-type, core-strict-functional-value,
+  core-utype-has-bisim, eval-float-literal-predicate, finite-predicate-with,
+  float-compare-operand-with, float-nonneg-predicate-with, float-nonzero-predicate-with,
+  float-positive-predicate-with, is-refined-binder, exact-float-index-text,
+  exact-integral-float-bits, exact-refined-length, facts-after-writes, forgotten-tuple-fields,
+  guarded-call-spine, imported-machine-primitive-operation, literal-spine-length,
+  llvm-int-type-for-width, local-borrow-index,
+  lookup-lam-bound, machine-binary-op-candidate, machine-unary-cast-valid, not-nan-predicate-with,
+  nullary-constructor-index, numeric-method-for-types, opaque-call-kind, checked-constructor-index,
+  pow2-int, proof-fact-present, reflexive-equality, required-body, scope-index,
+  scoped-numeric-method-operation, selected-method-function, simp-unfold-body,
+  structural-core-spine, structural-core-undischarged, structural-local-predicate-with,
+  writes-move-nothing
 
 reflexive-equality: UType -> Bool
 reflexive-equality predicate = closed-type predicate && valid-type predicate && (case predicate of
@@ -599,7 +610,9 @@ core-bv-constructor name declarations = case declarations of
   [] -> None
   declaration : rest -> case core-bv-find-constructor name (core-data-constructors declaration) of Some constructor -> Some constructor; None -> core-bv-constructor name rest
 core-bv-find-constructor: String -> list/List CoreConstructor -> Option CoreConstructor
-core-bv-find-constructor name constructors = find (\first -> name == first.constructor-name) constructors
+core-bv-find-constructor name constructors = find (\first ->
+  name == first.constructor-name
+    || (case export-global (first.constructor-name) of Ok pub -> name == pub; Err _ -> False)) constructors
 core-bv-constructor-authorized: TotalCoreSources -> String -> UType -> list/List UType -> Bool
 core-bv-constructor-authorized sources name function actuals =
   if (name == "True" || name == "False") && bool-type function then (case actuals of [] -> True; other -> False) else
@@ -764,3 +777,196 @@ float-refinement-identity-bits id carrier bits value = case typed-index-carrier 
     UIndex declared (IInteger number) -> if integer-literal-valid declared number then float-string-bits carrier (show number) else None
     other -> None
   None -> None
+
+llvm-int-type-for-width: Nat -> Option String
+llvm-int-type-for-width w =
+  if w == 8 then Some "i8"
+  else if w == 16 then Some "i16"
+  else if w == 32 then Some "i32"
+  else if w == 64 then Some "i64"
+  else if w == 128 then Some "i128"
+  else None
+
+machine-binary-op-candidate: Nat -> String -> Arithmetic -> Arithmetic -> Option Arithmetic
+machine-binary-op-candidate width operation x y = case llvm-int-type-for-width width of
+  None -> None
+  Some ity ->
+    if operation == ("add:" <> ity) then Some (APlus x y)
+    else if operation == ("sub:" <> ity) then Some (AMinus x y)
+    else if operation == ("mul:" <> ity) then Some (ATimes x y)
+    else None
+
+machine-unary-cast-valid: UType -> UType -> String -> Bool
+machine-unary-cast-valid src-ty dst-ty operation =
+  case (core-bv-width src-ty, core-bv-width dst-ty) of
+    (Some src-w, Some dst-w) ->
+      case (llvm-int-type-for-width src-w, llvm-int-type-for-width dst-w) of
+        (Some src-ity, Some dst-ity) ->
+          let src-signed = integer-literal-valid (numeric-carrier-view src-ty) (-1)
+          in (operation == ("zext:" <> src-ity <> ":" <> dst-ity) && bool/not src-signed && src-w < dst-w)
+            || (operation == ("sext:" <> src-ity <> ":" <> dst-ity) && src-signed && src-w < dst-w)
+            || (operation == ("trunc:" <> src-ity <> ":" <> dst-ity) && dst-w < src-w)
+            || (operation == ("id:" <> dst-ity) && src-w == dst-w)
+        other -> False
+    other -> False
+
+machine-tag-spec: String -> Option (String, Nat, Bool)
+machine-tag-spec tag =
+  if tag == "u8" then Some ("U8", 8, False)
+  else if tag == "u16" then Some ("U16", 16, False)
+  else if tag == "u32" then Some ("U32", 32, False)
+  else if tag == "u64" then Some ("U64", 64, False)
+  else if tag == "u128" then Some ("U128", 128, False)
+  else if tag == "i8" then Some ("I8", 8, True)
+  else if tag == "i16" then Some ("I16", 16, True)
+  else if tag == "i32" then Some ("I32", 32, True)
+  else if tag == "i64" then Some ("I64", 64, True)
+  else if tag == "i128" then Some ("I128", 128, True)
+  else None
+
+carrier-is-named: UType -> String -> Bool
+carrier-is-named ty cname = contract-equal (numeric-carrier-view ty) (UCon cname KType)
+
+imported-machine-cmp-op: String -> Bool -> Option (String, String)
+imported-machine-cmp-op short signed =
+  let p = if signed then "s" else "u"
+  in if string-starts-with "eq-" short then Some ("eq", string-drop 3 short)
+  else if string-starts-with "ne-" short then Some ("ne", string-drop 3 short)
+  else if string-starts-with "lt-" short then Some (p <> "lt", string-drop 3 short)
+  else if string-starts-with "le-" short then Some (p <> "le", string-drop 3 short)
+  else if string-starts-with "gt-" short then Some (p <> "gt", string-drop 3 short)
+  else if string-starts-with "ge-" short then Some (p <> "ge", string-drop 3 short)
+  else None
+
+imported-machine-bin-op: String -> Option (String, String)
+imported-machine-bin-op short =
+  if string-starts-with "wrapping-add-" short then Some ("add", string-drop 13 short)
+  else if string-starts-with "wrapping-sub-" short then Some ("sub", string-drop 13 short)
+  else if string-starts-with "wrapping-mul-" short then Some ("mul", string-drop 13 short)
+  else None
+
+imported-machine-primitive-operation: String -> UType -> list/List CoreTerm -> Option (String, list/List CoreTerm)
+imported-machine-primitive-operation symbol result-ty arguments =
+  case export-global symbol of
+    Err _ -> None
+    Ok pub ->
+      if bool/not (string-starts-with "data/machine." pub || string-starts-with "prim/machine." pub) then None
+      else
+        let short = string-drop 13 pub
+        in case arguments of
+          [a, b] ->
+            if bool-type result-ty then
+              let tag = string-drop 3 short
+              in case machine-tag-spec tag of
+                Some (cname, w, signed) ->
+                  if carrier-is-named (core-type a) cname && carrier-is-named (core-type b) cname then
+                    case imported-machine-cmp-op short signed of
+                      Some (rel, _) -> Some ("icmp:" <> rel <> ":i" <> nat-to-string w, arguments)
+                      None -> None
+                  else None
+                None -> None
+            else case imported-machine-bin-op short of
+              Some (op, tag) ->
+                case machine-tag-spec tag of
+                  Some (cname, w, _) ->
+                    if carrier-is-named (core-type a) cname && carrier-is-named (core-type b) cname && carrier-is-named result-ty cname then
+                      Some (op <> ":i" <> nat-to-string w, arguments)
+                    else None
+                  None -> None
+              None -> None
+          [x] ->
+            let
+              is-wrap = string-starts-with "wrapping-" short
+              cast-body = if is-wrap then string-drop 9 short else short
+            in case string-split-on "-to-" cast-body of
+              [src-tag, dst-tag] ->
+                case (machine-tag-spec src-tag, machine-tag-spec dst-tag) of
+                  (Some (src-cname, src-w, src-signed), Some (dst-cname, dst-w, _)) ->
+                    if carrier-is-named (core-type x) src-cname && carrier-is-named result-ty dst-cname then
+                      if src-w == dst-w then Some ("id:i" <> nat-to-string dst-w, arguments)
+                      else if dst-w < src-w && is-wrap then Some ("trunc:i" <> nat-to-string src-w <> ":i" <> nat-to-string dst-w, arguments)
+                      else if src-w < dst-w then Some ((if src-signed then "sext:i" else "zext:i") <> nat-to-string src-w <> ":i" <> nat-to-string dst-w, arguments)
+                      else None
+                    else None
+                  other -> None
+              other -> None
+          other -> None
+
+structural-local-predicate-with: (ProofScope -> UType -> UType -> Bool) -> ProofScope -> UType -> UType -> String -> (ProofScope -> UType -> Option Proposition) -> Option Proposition
+structural-local-predicate-with matches-carrier gamma carrier value op recurse = case value of
+  UIndexForget (UIndex refined (IRigid id name level)) -> (case proof-local id gamma of
+    Some declared | matches-carrier gamma refined declared ->
+      Some (PCompare Equal (ACall op (AArgument (AVariable ("#nominal-value:" <> nat-to-string id)) AArgumentsEnd)) (AInteger 1))
+    other -> None)
+  UIndex declared (IInteger n) | float-carrier carrier && contract-equal declared carrier && index-runtime-admissible carrier (IInteger n) ->
+    if op == "#kernel.not-nan" || op == "#kernel.finite" then Some PTruth
+    else if op == "#kernel.float-nonzero" then Some (if n /= 0 then PTruth else PFalsehood)
+    else if op == "#kernel.float-positive" then Some (if n > 0 then PTruth else PFalsehood)
+    else if op == "#kernel.float-nonneg" then Some (if n >= 0 then PTruth else PFalsehood)
+    else None
+  UIndex declared (IRigid id name level) -> (case scope-value id gamma of
+    Some alias -> recurse (scope-without-value id gamma) alias
+    None -> case nominal-index-key gamma carrier value of
+      Some key -> Some (PCompare Equal (ACall op (AArgument key AArgumentsEnd)) (AInteger 1))
+      None -> None)
+  other -> None
+
+#[diverges]
+ascii-predicate-with: (ProofScope -> UType -> UType -> Bool) -> ProofScope -> UType -> Option Proposition
+ascii-predicate-with matches-carrier gamma value = case typed-index-carrier value of
+  Some carrier | ascii-carrier carrier && typed-index-admissible value -> (case value of
+    UIndexList element UEnd -> Some PTruth
+    UIndexList element (UArg (UIndex ty (ICharacter c)) rest) -> if code c < 128 then ascii-predicate-with matches-carrier gamma rest else Some PFalsehood
+    other -> structural-local-predicate-with matches-carrier gamma carrier value "#kernel.ascii" (ascii-predicate-with matches-carrier))
+  other -> None
+
+#[diverges]
+not-nan-predicate-with: (ProofScope -> UType -> UType -> Bool) -> ProofScope -> UType -> Option Proposition
+not-nan-predicate-with matches-carrier gamma value = case typed-index-carrier value of
+  Some carrier | float-carrier carrier && typed-index-admissible value ->
+    structural-local-predicate-with matches-carrier gamma carrier value "#kernel.not-nan" (not-nan-predicate-with matches-carrier)
+  other -> None
+
+#[diverges]
+finite-predicate-with: (ProofScope -> UType -> UType -> Bool) -> ProofScope -> UType -> Option Proposition
+finite-predicate-with matches-carrier gamma value = case typed-index-carrier value of
+  Some carrier | float-carrier carrier && typed-index-admissible value ->
+    structural-local-predicate-with matches-carrier gamma carrier value "#kernel.finite" (finite-predicate-with matches-carrier)
+  other -> None
+
+#[diverges]
+float-nonzero-predicate-with: (ProofScope -> UType -> UType -> Bool) -> ProofScope -> UType -> Option Proposition
+float-nonzero-predicate-with matches-carrier gamma value = case typed-index-carrier value of
+  Some carrier | float-carrier carrier && typed-index-admissible value ->
+    structural-local-predicate-with matches-carrier gamma carrier value "#kernel.float-nonzero" (float-nonzero-predicate-with matches-carrier)
+  other -> None
+
+#[diverges]
+float-positive-predicate-with: (ProofScope -> UType -> UType -> Bool) -> ProofScope -> UType -> Option Proposition
+float-positive-predicate-with matches-carrier gamma value = case typed-index-carrier value of
+  Some carrier | float-carrier carrier && typed-index-admissible value ->
+    structural-local-predicate-with matches-carrier gamma carrier value "#kernel.float-positive" (float-positive-predicate-with matches-carrier)
+  other -> None
+
+#[diverges]
+float-nonneg-predicate-with: (ProofScope -> UType -> UType -> Bool) -> ProofScope -> UType -> Option Proposition
+float-nonneg-predicate-with matches-carrier gamma value = case typed-index-carrier value of
+  Some carrier | float-carrier carrier && typed-index-admissible value ->
+    structural-local-predicate-with matches-carrier gamma carrier value "#kernel.float-nonneg" (float-nonneg-predicate-with matches-carrier)
+  other -> None
+
+#[diverges]
+float-compare-operand-with: (ProofScope -> UType -> UType -> Bool) -> ProofScope -> UType -> Option Arithmetic
+float-compare-operand-with matches-carrier gamma value = case value of
+  UIndexPromote inner -> float-compare-operand-with matches-carrier gamma inner
+  UIndexForget (UIndex refined (IRigid id name level)) -> case proof-local id gamma of
+    Some declared | matches-carrier gamma refined declared -> Some (AVariable ("#nominal-value:" <> nat-to-string id))
+    other -> None
+  UIndex carrier (IRigid id name level) | float-carrier carrier -> case proof-local id gamma of
+    Some declared | matches-carrier gamma carrier declared -> (case scope-value id gamma of
+      Some alias -> float-compare-operand-with matches-carrier (scope-without-value id gamma) alias
+      None -> Some (AVariable ("#nominal-value:" <> nat-to-string id)))
+    other -> None
+  other -> case const-index-int value of
+    Some n -> Some (AInteger n)
+    None -> None

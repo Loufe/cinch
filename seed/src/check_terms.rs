@@ -8079,9 +8079,13 @@ impl Checker {
             None => match self.cond_float_builtin(env, cond)? {
                 Some((test, None)) => return Ok((test, Vec::new(), Vec::new())),
                 Some((test, Some((pos, neg)))) => Some((test, neg, pos, Vec::new())),
-                None => self
-                    .cond_predicate(env, cond)?
-                    .map(|(test, prop)| (test, PTerm::Not(Box::new(prop.clone())), prop, Vec::new())),
+                None => match self.cond_machine_int_builtin(env, cond)? {
+                    Some((test, None)) => return Ok((test, Vec::new(), Vec::new())),
+                    Some((test, Some((pos, neg)))) => Some((test, neg, pos, Vec::new())),
+                    None => self
+                        .cond_predicate(env, cond)?
+                        .map(|(test, prop)| (test, PTerm::Not(Box::new(prop.clone())), prop, Vec::new())),
+                },
             },
         };
         if let Some((test, neg, pos, certificates)) = read {
@@ -8128,6 +8132,7 @@ impl Checker {
                 ast::Term::Var(op) => {
                     (args.len() == 2 && self.comparison_op(env, op).is_some())
                         || self.float_cond_op(env, op, args.len()).is_some()
+                        || self.machine_int_cond_op(env, op, args.len()).is_some()
                 }
                 _ => false,
             },
@@ -8349,6 +8354,231 @@ impl Checker {
             _ => None,
         };
         Ok(Some((test, facts)))
+    }
+
+    /// Recognize fixed-width integer comparison intrinsics (`eq-u64`, `lt-i64`, ...)
+    /// from `prim/machine` and `data/machine` in branch conditions.
+    fn machine_int_cond_op(&self, env: &Env, op: &ast::VarPath, arity: usize) -> Option<IdxCmp> {
+        if arity != 2 || (op.quals.is_empty() && env.lookup_name(&op.name).is_some()) {
+            return None;
+        }
+        let value = self.resolve_var(op, op.span()).ok()?;
+        if !matches!(
+            value.kind,
+            ValueKind::Prim(_) | ValueKind::PrimDecl { .. } | ValueKind::TopFn
+        ) || !matches!(value.module.as_str(), "prim/machine" | "data/machine")
+        {
+            return None;
+        }
+        let (prefix, suffix) = value.name.split_once('-')?;
+        if !matches!(
+            suffix,
+            "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64"
+        ) {
+            return None;
+        }
+        match prefix {
+            "eq" => Some(IdxCmp::Eq),
+            "ne" => Some(IdxCmp::Ne),
+            "lt" => Some(IdxCmp::Lt),
+            "le" => Some(IdxCmp::Le),
+            "gt" => Some(IdxCmp::Gt),
+            "ge" => Some(IdxCmp::Ge),
+            _ => None,
+        }
+    }
+
+    #[crate::grows_stack]
+    fn cond_machine_int_builtin(
+        &mut self,
+        env: &mut Env,
+        cond: &ast::Term,
+    ) -> Result<Option<(ECore, Option<(PTerm, PTerm)>)>> {
+        let ast::Term::App(f, args, _) = cond else {
+            return Ok(None);
+        };
+        let ast::Term::Var(op) = &**f else {
+            return Ok(None);
+        };
+        let Some(cmp) = self.machine_int_cond_op(env, op, args.len()) else {
+            return Ok(None);
+        };
+        let test = self.check(env, cond, &Ty::Bool)?;
+        let [lhs, rhs] = args.as_slice() else {
+            return Ok(Some((test, None)));
+        };
+        if !self.fact_term_ok(env, lhs)
+            || !self.fact_term_ok(env, rhs)
+            || has_arith(lhs)
+            || has_arith(rhs)
+        {
+            return Ok(Some((test, None)));
+        }
+        let facts = match (self.idx_of_term(lhs, env).ok(), self.idx_of_term(rhs, env).ok()) {
+            (Some(li), Some(ri)) => {
+                let pos = PTerm::Cmp(cmp, Box::new(li), Box::new(ri));
+                match self.static_obligation(&pos) {
+                    Err(_) | Ok(ObligStatus::Timeout | ObligStatus::Unsupported) => None,
+                    Ok(_) => {
+                        let neg = negate_fact(&pos);
+                        Some((pos, neg))
+                    }
+                }
+            }
+            _ => None,
+        };
+        Ok(Some((test, facts)))
+    }
+
+    pub(crate) fn scalar_bounds_range(scalar: Scalar) -> Option<(i128, i128)> {
+        match scalar {
+            Scalar::U8 => Some((0, u8::MAX as i128)),
+            Scalar::U16 => Some((0, u16::MAX as i128)),
+            Scalar::U32 => Some((0, u32::MAX as i128)),
+            Scalar::U64 => Some((0, u64::MAX as i128)),
+            Scalar::I8 => Some((i8::MIN as i128, i8::MAX as i128)),
+            Scalar::I16 => Some((i16::MIN as i128, i16::MAX as i128)),
+            Scalar::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
+            Scalar::I64 => Some((i64::MIN as i128, i64::MAX as i128)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn scalar_bounds_proved(
+        &self,
+        env: &Env,
+        cand: &ITerm,
+        scalar: Scalar,
+        span: ast::Span,
+    ) -> bool {
+        let Some((lo, hi)) = Self::scalar_bounds_range(scalar) else {
+            return false;
+        };
+        let obl = PTerm::And(
+            Box::new(PTerm::Cmp(
+                IdxCmp::Le,
+                Box::new(ITerm::num(lo)),
+                Box::new(cand.clone()),
+            )),
+            Box::new(PTerm::Cmp(
+                IdxCmp::Le,
+                Box::new(cand.clone()),
+                Box::new(ITerm::num(hi)),
+            )),
+        );
+        if matches!(self.static_obligation(&obl), Ok(ObligStatus::Checked)) {
+            return true;
+        }
+        let ev = self.evidence_in(env);
+        self.discharge_oblig(&ev, &obl, span).is_ok()
+    }
+
+    fn parse_machine_scalar_suffix(suffix: &str) -> Option<Scalar> {
+        match suffix {
+            "u8" => Some(Scalar::U8),
+            "u16" => Some(Scalar::U16),
+            "u32" => Some(Scalar::U32),
+            "u64" => Some(Scalar::U64),
+            "i8" => Some(Scalar::I8),
+            "i16" => Some(Scalar::I16),
+            "i32" => Some(Scalar::I32),
+            "i64" => Some(Scalar::I64),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn machine_exact_name_reading(
+        &self,
+        env: &Env,
+        module: &str,
+        name: &str,
+        args: &[ITerm],
+        span: ast::Span,
+    ) -> Option<(ITerm, Ty)> {
+        if !matches!(module, "prim/machine" | "data/machine") {
+            return None;
+        }
+        if let [inner] = args {
+            let lossless_target = match name {
+                "u8-to-u16" => Some(Scalar::U16),
+                "u8-to-u32" | "u16-to-u32" => Some(Scalar::U32),
+                "u8-to-u64" | "u16-to-u64" | "u32-to-u64" => Some(Scalar::U64),
+                "u8-to-i16" | "i8-to-i16" => Some(Scalar::I16),
+                "u8-to-i32" | "u16-to-i32" | "i8-to-i32" | "i16-to-i32" => Some(Scalar::I32),
+                "u8-to-i64" | "u16-to-i64" | "u32-to-i64" | "i8-to-i64" | "i16-to-i64"
+                | "i32-to-i64" => Some(Scalar::I64),
+                _ => None,
+            };
+            if let Some(target) = lossless_target {
+                return Some((exact_int_operand(inner.clone()), Ty::Prim(target)));
+            }
+            if let Some(rest) = name.strip_prefix("wrapping-") {
+                let (src_s, dst_s) = rest.split_once("-to-")?;
+                let _src = Self::parse_machine_scalar_suffix(src_s)?;
+                let dst = Self::parse_machine_scalar_suffix(dst_s)?;
+                let cand = exact_int_operand(inner.clone());
+                if self.scalar_bounds_proved(env, &cand, dst, span) {
+                    return Some((cand, Ty::Prim(dst)));
+                }
+            }
+            return None;
+        }
+        if let [lhs, rhs] = args {
+            let (op, suffix) = if let Some(s) = name.strip_prefix("wrapping-add-") {
+                (IdxOp::Add, s)
+            } else if let Some(s) = name.strip_prefix("wrapping-sub-") {
+                (IdxOp::Sub, s)
+            } else if let Some(s) = name.strip_prefix("wrapping-mul-") {
+                (IdxOp::Mul, s)
+            } else {
+                return None;
+            };
+            let scalar = Self::parse_machine_scalar_suffix(suffix)?;
+            let cand = ITerm::Bin(
+                op,
+                Box::new(exact_int_operand(lhs.clone())),
+                Box::new(exact_int_operand(rhs.clone())),
+            );
+            if self.scalar_bounds_proved(env, &cand, scalar, span) {
+                return Some((cand, Ty::Prim(scalar)));
+            }
+        }
+        None
+    }
+
+    #[crate::grows_stack]
+    fn machine_exact_app_index(
+        &self,
+        head: &ast::Term,
+        args: &[ast::Term],
+        env: &Env,
+        span: ast::Span,
+    ) -> Option<(ITerm, Ty)> {
+        let ast::Term::Var(p) = head else { return None };
+        if p.quals.is_empty() && env.lookup_name(&p.name).is_some() {
+            return None;
+        }
+        let value = self.resolve_var(p, p.span()).ok()?;
+        if args.len() == 1
+            && (matches!(value.kind, ValueKind::Prim(PrimOp::Bytes(BytesOp::LenI64)))
+                || (value.module == "data/bytes" && value.name == "len-i64"))
+        {
+            let inner = self.idx_of_term(&args[0], env).ok()?;
+            return Some((
+                ITerm::app_fn(BYTE_LENGTH_INDEX, vec![inner]),
+                Ty::Prim(Scalar::I64),
+            ));
+        }
+        if !matches!(value.module.as_str(), "prim/machine" | "data/machine")
+            || !(1..=2).contains(&args.len())
+        {
+            return None;
+        }
+        let mut idx_args = Vec::with_capacity(args.len());
+        for arg in args {
+            idx_args.push(self.idx_of_term(arg, env).ok()?);
+        }
+        self.machine_exact_name_reading(env, &value.module, &value.name, &idx_args, span)
     }
 
     /// Check whether a term statically or via scoped evidence proves a float predicate
@@ -9690,6 +9920,11 @@ impl Checker {
                     && args.len() == 1 {
                     return self.term_index_input_with(&args[0], env, lambda_bound);
                 }
+                if lambda_bound.is_empty() {
+                    if let Some((index, carrier)) = self.machine_exact_app_index(head, args, env, span) {
+                        return Ok(ast::Type::IndexOperand(Box::new(index), Box::new(carrier), span));
+                    }
+                }
                 let mut input = self.term_index_input_with(head, env, lambda_bound)?;
                 for arg in args {
                     input = ast::Type::App(Box::new(input), Box::new(self.term_index_input_with(arg, env, lambda_bound)?), span);
@@ -9839,6 +10074,9 @@ impl Checker {
                             }
                         }
                     }
+                }
+                if let Some((index, _)) = self.machine_exact_app_index(f, args, env, *span) {
+                    return Ok(index);
                 }
                 // Facts and signature obligations must retain the same
                 // checked instantiation of a generic measure. Dropping its
@@ -13499,7 +13737,7 @@ impl Checker {
                 }
             }
             ParsedTacticStep::Grind => self.grind_discharge_on_hyps(env, evidence, hyps, goal),
-            ParsedTacticStep::BvDecide => match self.bv_decide_discharge(env, evidence, goal) {
+            ParsedTacticStep::BvDecide => match self.bv_decide_discharge(env, hyps, goal) {
                 Ok(Some(u)) => Some(u),
                 Ok(None) => None,
                 Err((true, cex)) => {
@@ -14732,7 +14970,7 @@ impl Checker {
     fn bv_decide_discharge(
         &self,
         env: &Env,
-        evidence: &Evidence,
+        hyps: &[(Vec<usize>, PTerm)],
         goal: &PTerm,
     ) -> std::result::Result<Option<Vec<usize>>, (bool, String)> {
         use crate::prim_verify::prelude_bridge::build_prop_bv_obligation;
@@ -14750,31 +14988,36 @@ impl Checker {
                 }
             }
         }
-        // Retain ID-addressed aliases without inventing lexical names for
-        // declaration-wide locals. A synthetic `v{id}` can shadow a real
-        // proof parameter and even replace its carrier with an unrelated Bool.
-        for (&lid, ty) in &self.local_tys {
+        // Retain ID-addressed aliases actually referenced in the goal or hypotheses
+        // without inventing lexical names or pulling unrelated stdlib locals.
+        let mut referenced_locals = Vec::new();
+        goal.local_values(&mut referenced_locals);
+        for (_, hyp) in hyps {
+            hyp.local_values(&mut referenced_locals);
+        }
+        for lid in referenced_locals {
             if seen.contains(&lid) {
                 continue;
             }
-            let zty = self.uni.zonk(ty);
-            if let Some(shape) = self.ty_to_spec_shape(&zty) {
-                seen.insert(lid);
-                locals.push((lid, None, shape));
+            if let Some(ty) = self.local_tys.get(&lid) {
+                let zty = self.uni.zonk(ty);
+                if let Some(shape) = self.ty_to_spec_shape(&zty) {
+                    seen.insert(lid);
+                    locals.push((lid, None, shape));
+                }
             }
         }
 
         let (fn_defs, record_defs) = self.collect_bv_defs_and_records(&self.current_module);
-        let hyps: Vec<(usize, &PTerm)> = evidence
-            .items
+        let bv_hyps: Vec<(usize, &PTerm)> = hyps
             .iter()
             .enumerate()
-            .map(|(i, (_, p, _, _))| (i, p))
+            .map(|(i, (_, p))| (i, p))
             .collect();
-        let (ob, used) = match build_prop_bv_obligation(
+        let (ob, used_hyps) = match build_prop_bv_obligation(
             &self.current_module,
             &locals,
-            &hyps,
+            &bv_hyps,
             goal,
             &fn_defs,
             &record_defs,
@@ -14783,6 +15026,16 @@ impl Checker {
             Ok(pair) => pair,
             Err(msg) => return Err((false, msg)),
         };
+        let mut used = Vec::new();
+        for h_idx in used_hyps {
+            if let Some((deps, _)) = hyps.get(h_idx) {
+                for &d in deps {
+                    if !used.contains(&d) {
+                        used.push(d);
+                    }
+                }
+            }
+        }
 
         let store = match self.prim_proof_cache() {
             Some(dir) => EvidenceStore::with_disk_dir(dir).with_shared_memory(),
@@ -21170,6 +21423,8 @@ impl Checker {
                 // section 2.2): each constructor's alternative sums the
                 // weights of the rows reachable through it.
                 let sums = self.decision_weights(&branch_weights, "this `case`", ctx_span)?;
+                let has_active_repr = self.active_repr_for(&ty0).is_some();
+                if !has_active_repr {
                 if let Some(plan) = self.niche_plan(&info).cloned() {
                     let all_nullary = plan
                         .by_tag
@@ -21390,13 +21645,14 @@ impl Checker {
                         acc
                     });
                 }
+                }
                 let alts = alt_pats
                     .into_iter()
                     .zip(alts)
                     .zip(alt_branch)
                     .map(|((pat, body), branch)| CAlt::weighted(pat, sums[branch], body))
                     .collect();
-                if self.poly_niche_plan(&info).is_some() {
+                if !has_active_repr && self.poly_niche_plan(&info).is_some() {
                     let wrapped = ECore::App(
                         Box::new(ECore::Global(
                             GlobalId::from_interned(format!("$poly_niche_scrut${}", info.identity).into()),

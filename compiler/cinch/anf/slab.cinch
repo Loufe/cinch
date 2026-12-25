@@ -1,0 +1,531 @@
+-- | Authoritative post-order Structure-of-Arrays `AnfSlab` data contract.
+--
+-- Layer: L2 (`cinch/anf/slab`). Pure data contract — zero L3/L4 engine imports.
+--
+-- Design goals:
+--   * Replaces multi-pass pointer-chasing `CoreTerm` walks in backend analysis
+--     (`borrow`, `reuse-scrutinee-params`, `frame-borrows`, `consumed-params`,
+--     `returns-unique`, `foreign-isa`, `concurrency`, `par`, `view-proxies`,
+--     `test-boundary`, `bench-boundary`) with dense 32-bit `DefId`, `ClauseId`,
+--     and `AnfNodeId` indices into contiguous `FrozenCol` byte buffers.
+--   * Separates hot analysis columns (`headers`, `types`, `a`, `b`, `extra`,
+--     `sub-start`) from cold diagnostic provenance (`spans: CompactSpan`) so
+--     whole-module sweeps never pull source spans into L1d cache.
+--   * Every node `nid` spans a contiguous post-order slice
+--     `[anf-sub-start[nid] .. nid]` (`child < parent`).
+
+import algebra/semigroup
+import cinch/soa/index (
+  ExtraPool, NodeHeader, extra-empty, node-header-arity, node-header-aux, node-header-flags,
+  node-header-tag, u64-to-nat-clamped
+)
+import cinch/soa/storable (
+  ArenaIndex, CompactSpan, FrozenCol, Proxy, Storable, fcol-empty, fcol-get, fcol-get-or,
+  fcol-length, storable-align, storable-peek, storable-poke, storable-size
+)
+import cinch/soa/type-id (TypeId, type-id-error)
+import data/hash (Hash, hash)
+import data/machine (
+  bit-and-u16, bit-or-u64, eq-u32, ge-u32, gt-u32, le-u32, lt-u32, ne-u16, ne-u32, u16-to-u64,
+  u32-to-u64, wrapping-add-i64, wrapping-add-u32, wrapping-shl-u64, wrapping-shr-u64,
+  wrapping-u64-to-u16, wrapping-u64-to-u32
+)
+import data/option (None, Option, Some)
+import data/string (from-u64)
+import relation/eq (Eq)
+import relation/ord (Ord)
+import text/show (Show)
+
+export DefId (..), def-id-raw, def-id-next
+export ClauseId (..), clause-id-raw, clause-id-next
+export AnfNodeId (..), anf-node-id-raw, anf-node-id-next
+export no-local-u32
+export anf-tag-local, anf-tag-global, anf-tag-lit, anf-tag-let, anf-tag-join, anf-tag-jump
+export anf-tag-app, anf-tag-prim, anf-tag-ctor, anf-tag-proj, anf-tag-if, anf-tag-switch
+export anf-tag-lambda, anf-tag-region, anf-tag-alt
+export anf-hflag-none, anf-hflag-is-spawn, anf-hflag-is-ev, anf-hflag-allocates
+export anf-hflag-plain-local
+export anf-gflag-foreign, anf-gflag-plain-use, anf-gflag-qualified, anf-gflag-method
+export anf-alt-is-pvar, anf-alt-is-pas, anf-alt-is-ctor
+export adef-flag-borrow-elig, adef-flag-pure-openings
+export AnfClauseRow (..)
+export AnfDefRow (..), pack-u16-pair, unpack-low-u16, unpack-high-u16
+export unpack-def-arity, unpack-def-max-local, unpack-def-clause-len, unpack-def-flags
+export AnfSlab (..), anf-slab-empty, anf-slab-node-count, anf-slab-def-count, anf-slab-clause-count
+export anf-slab-header, anf-slab-tag, anf-slab-flags, anf-slab-arity, anf-slab-aux
+export anf-slab-type, anf-slab-a, anf-slab-b, anf-slab-extra, anf-slab-sub-start
+export anf-slab-span, anf-slab-def, anf-slab-clause
+export LocalDefFacts (..), empty-local-def-facts
+export lfact-uses-ev, lfact-uses-concurrency, lfact-uses-view-proxies
+export lfact-has-test-boundary-err, lfact-has-bench-boundary-err
+export lfact-allocates, lfact-has-wide, lfact-has-tail-self-call, lfact-uses-par
+export lfact-has-val-ops
+export AnfSummary (..), anf-summary-uses-concurrency, anf-summary-uses-view-proxies
+export anf-summary-uses-par, anf-summary-def-facts
+
+-- ------------------------------------------------------------------
+-- Unboxed 32-bit handles: DefId, ClauseId, and AnfNodeId
+-- ------------------------------------------------------------------
+
+no-local-u32: U32
+no-local-u32 = 4294967295
+
+#[repr(unboxed)]
+data DefId
+  | DefId: U32 -> DefId
+
+def-id-raw: DefId -> U32
+def-id-raw did = case did of DefId w -> w
+
+def-id-next: DefId -> DefId
+def-id-next did = DefId (wrapping-add-u32 (def-id-raw did) 1)
+
+instance Eq_DefId: Eq DefId
+  (==) a b = eq-u32 (def-id-raw a) (def-id-raw b)
+  (/=) a b = ne-u32 (def-id-raw a) (def-id-raw b)
+
+instance Ord_DefId: Ord DefId
+  (<) a b = lt-u32 (def-id-raw a) (def-id-raw b)
+  (<=) a b = le-u32 (def-id-raw a) (def-id-raw b)
+  (>) a b = gt-u32 (def-id-raw a) (def-id-raw b)
+  (>=) a b = ge-u32 (def-id-raw a) (def-id-raw b)
+
+instance Hash_DefId: Hash DefId
+  hash a = hash (u64-to-nat-clamped (u32-to-u64 (def-id-raw a)))
+
+instance Show_DefId: Show DefId
+  show a = "def#" <> from-u64 (u32-to-u64 (def-id-raw a))
+
+instance ArenaIndex_DefId: ArenaIndex DefId
+  idx-to-u64 a = u32-to-u64 (def-id-raw a)
+  u64-to-idx w = DefId (wrapping-u64-to-u32 w)
+
+instance Storable_DefId: Storable DefId
+  storable-size _ = 4
+  storable-align _ = 4
+  storable-peek buf off = DefId (storable-peek buf off)
+  storable-poke buf off did = storable-poke buf off (def-id-raw did)
+
+#[repr(unboxed)]
+data ClauseId
+  | ClauseId: U32 -> ClauseId
+
+clause-id-raw: ClauseId -> U32
+clause-id-raw cid = case cid of ClauseId w -> w
+
+clause-id-next: ClauseId -> ClauseId
+clause-id-next cid = ClauseId (wrapping-add-u32 (clause-id-raw cid) 1)
+
+instance Eq_ClauseId: Eq ClauseId
+  (==) a b = eq-u32 (clause-id-raw a) (clause-id-raw b)
+  (/=) a b = ne-u32 (clause-id-raw a) (clause-id-raw b)
+
+instance Ord_ClauseId: Ord ClauseId
+  (<) a b = lt-u32 (clause-id-raw a) (clause-id-raw b)
+  (<=) a b = le-u32 (clause-id-raw a) (clause-id-raw b)
+  (>) a b = gt-u32 (clause-id-raw a) (clause-id-raw b)
+  (>=) a b = ge-u32 (clause-id-raw a) (clause-id-raw b)
+
+instance ArenaIndex_ClauseId: ArenaIndex ClauseId
+  idx-to-u64 a = u32-to-u64 (clause-id-raw a)
+  u64-to-idx w = ClauseId (wrapping-u64-to-u32 w)
+
+instance Storable_ClauseId: Storable ClauseId
+  storable-size _ = 4
+  storable-align _ = 4
+  storable-peek buf off = ClauseId (storable-peek buf off)
+  storable-poke buf off cid = storable-poke buf off (clause-id-raw cid)
+
+#[repr(unboxed)]
+data AnfNodeId
+  | AnfNodeId: U32 -> AnfNodeId
+
+anf-node-id-raw: AnfNodeId -> U32
+anf-node-id-raw nid = case nid of AnfNodeId w -> w
+
+anf-node-id-next: AnfNodeId -> AnfNodeId
+anf-node-id-next nid = AnfNodeId (wrapping-add-u32 (anf-node-id-raw nid) 1)
+
+instance Eq_AnfNodeId: Eq AnfNodeId
+  (==) a b = eq-u32 (anf-node-id-raw a) (anf-node-id-raw b)
+  (/=) a b = ne-u32 (anf-node-id-raw a) (anf-node-id-raw b)
+
+instance Ord_AnfNodeId: Ord AnfNodeId
+  (<) a b = lt-u32 (anf-node-id-raw a) (anf-node-id-raw b)
+  (<=) a b = le-u32 (anf-node-id-raw a) (anf-node-id-raw b)
+  (>) a b = gt-u32 (anf-node-id-raw a) (anf-node-id-raw b)
+  (>=) a b = ge-u32 (anf-node-id-raw a) (anf-node-id-raw b)
+
+instance Hash_AnfNodeId: Hash AnfNodeId
+  hash a = hash (u64-to-nat-clamped (u32-to-u64 (anf-node-id-raw a)))
+
+instance Show_AnfNodeId: Show AnfNodeId
+  show a = "anf#" <> from-u64 (u32-to-u64 (anf-node-id-raw a))
+
+instance ArenaIndex_AnfNodeId: ArenaIndex AnfNodeId
+  idx-to-u64 a = u32-to-u64 (anf-node-id-raw a)
+  u64-to-idx w = AnfNodeId (wrapping-u64-to-u32 w)
+
+instance Storable_AnfNodeId: Storable AnfNodeId
+  storable-size _ = 4
+  storable-align _ = 4
+  storable-peek buf off = AnfNodeId (storable-peek buf off)
+  storable-poke buf off nid = storable-poke buf off (anf-node-id-raw nid)
+
+-- ------------------------------------------------------------------
+-- Erased runtime ANF opcodes & header flags
+-- ------------------------------------------------------------------
+
+anf-tag-local: U8
+anf-tag-local = 0
+
+anf-tag-global: U8
+anf-tag-global = 1
+
+anf-tag-lit: U8
+anf-tag-lit = 2
+
+anf-tag-let: U8
+anf-tag-let = 3
+
+anf-tag-join: U8
+anf-tag-join = 4
+
+anf-tag-jump: U8
+anf-tag-jump = 5
+
+anf-tag-app: U8
+anf-tag-app = 6
+
+anf-tag-prim: U8
+anf-tag-prim = 7
+
+anf-tag-ctor: U8
+anf-tag-ctor = 8
+
+anf-tag-proj: U8
+anf-tag-proj = 9
+
+anf-tag-if: U8
+anf-tag-if = 10
+
+anf-tag-switch: U8
+anf-tag-switch = 11
+
+anf-tag-lambda: U8
+anf-tag-lambda = 12
+
+anf-tag-region: U8
+anf-tag-region = 13
+
+anf-tag-alt: U8
+anf-tag-alt = 14
+
+anf-hflag-none: U8
+anf-hflag-none = 0
+
+anf-hflag-is-spawn: U8
+anf-hflag-is-spawn = 1
+
+anf-hflag-is-ev: U8
+anf-hflag-is-ev = 2
+
+anf-hflag-allocates: U8
+anf-hflag-allocates = 4
+
+-- Set on `anf-tag-local` when `CLocal` has `actuals == []`.
+anf-hflag-plain-local: U8
+anf-hflag-plain-local = 8
+
+-- Sub-flags on `anf-tag-global`:
+anf-gflag-foreign: U8
+anf-gflag-foreign = 16
+
+anf-gflag-plain-use: U8
+anf-gflag-plain-use = 32
+
+anf-gflag-qualified: U8
+anf-gflag-qualified = 64
+
+anf-gflag-method: U8
+anf-gflag-method = 128
+
+-- Sub-flags on `anf-tag-alt`:
+anf-alt-is-pvar: U8
+anf-alt-is-pvar = 8
+
+anf-alt-is-pas: U8
+anf-alt-is-pas = 16
+
+anf-alt-is-ctor: U8
+anf-alt-is-ctor = 32
+
+-- Sub-flags on `AnfDefRow`:
+adef-flag-borrow-elig: U16
+adef-flag-borrow-elig = 1
+
+adef-flag-pure-openings: U16
+adef-flag-pure-openings = 2
+
+-- ------------------------------------------------------------------
+-- 16-byte AnfClauseRow & 24-byte AnfDefRow directory entries
+-- ------------------------------------------------------------------
+
+data AnfClauseRow = {
+  acl-body-root: U32,
+  acl-body-type: U32,
+  acl-param-start: U32,
+  acl-param-count: U32,
+}
+
+instance Storable_AnfClauseRow: Storable AnfClauseRow
+  storable-size _ = 16
+  storable-align _ = 4
+  storable-peek buf off = AnfClauseRow {
+    acl-body-root = storable-peek buf off,
+    acl-body-type = storable-peek buf (wrapping-add-i64 off 4),
+    acl-param-start = storable-peek buf (wrapping-add-i64 off 8),
+    acl-param-count = storable-peek buf (wrapping-add-i64 off 12),
+  }
+  storable-poke buf off r =
+    let
+      u0 = storable-poke buf off r.acl-body-root
+      u1 = storable-poke buf (wrapping-add-i64 off 4) r.acl-body-type
+      u2 = storable-poke buf (wrapping-add-i64 off 8) r.acl-param-start
+      u3 = storable-poke buf (wrapping-add-i64 off 12) r.acl-param-count
+    in u3
+
+data AnfDefRow = {
+  adef-name-sym: U32,
+  adef-start-node: U32,
+  adef-root-node: U32,
+  adef-arity-max-local: U32,
+  adef-clause-start: U32,
+  adef-clause-len-flags: U32,
+}
+
+pack-u16-pair: U16 -> U16 -> U32
+pack-u16-pair lo hi =
+  wrapping-u64-to-u32 (bit-or-u64 (u16-to-u64 lo) (wrapping-shl-u64 (u16-to-u64 hi) 16))
+
+unpack-low-u16: U32 -> U16
+unpack-low-u16 w = wrapping-u64-to-u16 (u32-to-u64 w)
+
+unpack-high-u16: U32 -> U16
+unpack-high-u16 w = wrapping-u64-to-u16 (wrapping-shr-u64 (u32-to-u64 w) 16)
+
+unpack-def-arity: AnfDefRow -> U16
+unpack-def-arity r = unpack-low-u16 r.adef-arity-max-local
+
+unpack-def-max-local: AnfDefRow -> U16
+unpack-def-max-local r = unpack-high-u16 r.adef-arity-max-local
+
+unpack-def-clause-len: AnfDefRow -> U16
+unpack-def-clause-len r = unpack-low-u16 r.adef-clause-len-flags
+
+unpack-def-flags: AnfDefRow -> U16
+unpack-def-flags r = unpack-high-u16 r.adef-clause-len-flags
+
+instance Storable_AnfDefRow: Storable AnfDefRow
+  storable-size _ = 24
+  storable-align _ = 4
+  storable-peek buf off = AnfDefRow {
+    adef-name-sym = storable-peek buf off,
+    adef-start-node = storable-peek buf (wrapping-add-i64 off 4),
+    adef-root-node = storable-peek buf (wrapping-add-i64 off 8),
+    adef-arity-max-local = storable-peek buf (wrapping-add-i64 off 12),
+    adef-clause-start = storable-peek buf (wrapping-add-i64 off 16),
+    adef-clause-len-flags = storable-peek buf (wrapping-add-i64 off 20),
+  }
+  storable-poke buf off r =
+    let
+      u0 = storable-poke buf off r.adef-name-sym
+      u1 = storable-poke buf (wrapping-add-i64 off 4) r.adef-start-node
+      u2 = storable-poke buf (wrapping-add-i64 off 8) r.adef-root-node
+      u3 = storable-poke buf (wrapping-add-i64 off 12) r.adef-arity-max-local
+      u4 = storable-poke buf (wrapping-add-i64 off 16) r.adef-clause-start
+      u5 = storable-poke buf (wrapping-add-i64 off 20) r.adef-clause-len-flags
+    in u5
+
+-- ------------------------------------------------------------------
+-- AnfSlab: hot analysis columns separated from cold spans
+-- ------------------------------------------------------------------
+
+data AnfSlab = {
+  anf-headers: FrozenCol AnfNodeId NodeHeader,
+  anf-types: FrozenCol AnfNodeId TypeId,
+  anf-a: FrozenCol AnfNodeId U32,
+  anf-b: FrozenCol AnfNodeId U32,
+  anf-extra: FrozenCol AnfNodeId U32,
+  anf-sub-start: FrozenCol AnfNodeId U32,
+  anf-spans: FrozenCol AnfNodeId CompactSpan,
+  anf-extra-pool: ExtraPool,
+  anf-clauses: FrozenCol ClauseId AnfClauseRow,
+  anf-defs: FrozenCol DefId AnfDefRow,
+}
+
+default-compact-span: CompactSpan
+default-compact-span = CompactSpan {
+  cspan-start = 0,
+  cspan-end = 0,
+  cspan-line = 1,
+  cspan-col = 1,
+}
+
+anf-slab-empty: AnfSlab
+anf-slab-empty = AnfSlab {
+  anf-headers = fcol-empty,
+  anf-types = fcol-empty,
+  anf-a = fcol-empty,
+  anf-b = fcol-empty,
+  anf-extra = fcol-empty,
+  anf-sub-start = fcol-empty,
+  anf-spans = fcol-empty,
+  anf-extra-pool = extra-empty,
+  anf-clauses = fcol-empty,
+  anf-defs = fcol-empty,
+}
+
+anf-slab-node-count: AnfSlab -> U32
+anf-slab-node-count slab = wrapping-u64-to-u32 (fcol-length slab.anf-headers)
+
+anf-slab-def-count: AnfSlab -> U32
+anf-slab-def-count slab = wrapping-u64-to-u32 (fcol-length slab.anf-defs)
+
+anf-slab-clause-count: AnfSlab -> U32
+anf-slab-clause-count slab = wrapping-u64-to-u32 (fcol-length slab.anf-clauses)
+
+anf-slab-header: AnfSlab -> AnfNodeId -> Option NodeHeader
+anf-slab-header slab nid = fcol-get slab.anf-headers nid
+
+anf-slab-tag: AnfSlab -> AnfNodeId -> U8
+anf-slab-tag slab nid = case fcol-get slab.anf-headers nid of
+  Some h -> node-header-tag h
+  None -> anf-tag-lit
+
+anf-slab-flags: AnfSlab -> AnfNodeId -> U8
+anf-slab-flags slab nid = case fcol-get slab.anf-headers nid of
+  Some h -> node-header-flags h
+  None -> 0
+
+anf-slab-arity: AnfSlab -> AnfNodeId -> U16
+anf-slab-arity slab nid = case fcol-get slab.anf-headers nid of
+  Some h -> node-header-arity h
+  None -> 0
+
+anf-slab-aux: AnfSlab -> AnfNodeId -> U32
+anf-slab-aux slab nid = case fcol-get slab.anf-headers nid of
+  Some h -> node-header-aux h
+  None -> 0
+
+anf-slab-type: AnfSlab -> AnfNodeId -> TypeId
+anf-slab-type slab nid = fcol-get-or type-id-error slab.anf-types nid
+
+anf-slab-a: AnfSlab -> AnfNodeId -> U32
+anf-slab-a slab nid = fcol-get-or 0 slab.anf-a nid
+
+anf-slab-b: AnfSlab -> AnfNodeId -> U32
+anf-slab-b slab nid = fcol-get-or 0 slab.anf-b nid
+
+anf-slab-extra: AnfSlab -> AnfNodeId -> U32
+anf-slab-extra slab nid = fcol-get-or 0 slab.anf-extra nid
+
+anf-slab-sub-start: AnfSlab -> AnfNodeId -> U32
+anf-slab-sub-start slab nid = fcol-get-or (anf-node-id-raw nid) slab.anf-sub-start nid
+
+anf-slab-span: AnfSlab -> AnfNodeId -> CompactSpan
+anf-slab-span slab nid = fcol-get-or default-compact-span slab.anf-spans nid
+
+anf-slab-def: AnfSlab -> DefId -> Option AnfDefRow
+anf-slab-def slab did = fcol-get slab.anf-defs did
+
+anf-slab-clause: AnfSlab -> ClauseId -> Option AnfClauseRow
+anf-slab-clause slab cid = fcol-get slab.anf-clauses cid
+
+-- ------------------------------------------------------------------
+-- LocalDefFacts & AnfSummary (16 bytes/def, O(1) program/def queries)
+-- ------------------------------------------------------------------
+
+lfact-uses-ev: U16
+lfact-uses-ev = 1
+
+lfact-uses-concurrency: U16
+lfact-uses-concurrency = 2
+
+lfact-uses-view-proxies: U16
+lfact-uses-view-proxies = 4
+
+lfact-has-test-boundary-err: U16
+lfact-has-test-boundary-err = 8
+
+lfact-has-bench-boundary-err: U16
+lfact-has-bench-boundary-err = 16
+
+lfact-allocates: U16
+lfact-allocates = 32
+
+lfact-has-wide: U16
+lfact-has-wide = 64
+
+lfact-has-tail-self-call: U16
+lfact-has-tail-self-call = 128
+
+lfact-uses-par: U16
+lfact-uses-par = 256
+
+lfact-has-val-ops: U16
+lfact-has-val-ops = 512
+
+data LocalDefFacts = {
+  lfact-flags: U16,
+  lfact-arity: U16,
+  lfact-tail-count: U32,
+  lfact-param-mask: U64,
+}
+
+empty-local-def-facts: LocalDefFacts
+empty-local-def-facts = LocalDefFacts {
+  lfact-flags = 0,
+  lfact-arity = 0,
+  lfact-tail-count = 0,
+  lfact-param-mask = 0,
+}
+
+instance Storable_LocalDefFacts: Storable LocalDefFacts
+  storable-size _ = 16
+  storable-align _ = 8
+  storable-peek buf off = LocalDefFacts {
+    lfact-flags = storable-peek buf off,
+    lfact-arity = storable-peek buf (wrapping-add-i64 off 2),
+    lfact-tail-count = storable-peek buf (wrapping-add-i64 off 4),
+    lfact-param-mask = storable-peek buf (wrapping-add-i64 off 8),
+  }
+  storable-poke buf off f =
+    let
+      u0 = storable-poke buf off f.lfact-flags
+      u1 = storable-poke buf (wrapping-add-i64 off 2) f.lfact-arity
+      u2 = storable-poke buf (wrapping-add-i64 off 4) f.lfact-tail-count
+      u3 = storable-poke buf (wrapping-add-i64 off 8) f.lfact-param-mask
+    in u3
+
+data AnfSummary = {
+  asum-facts: FrozenCol DefId LocalDefFacts,
+  asum-program-flags: U16,
+  asum-test-error-count: U32,
+  asum-bench-error-count: U32,
+}
+
+anf-summary-uses-concurrency: AnfSummary -> Bool
+anf-summary-uses-concurrency s =
+  ne-u16 (bit-and-u16 s.asum-program-flags lfact-uses-concurrency) 0
+
+anf-summary-uses-view-proxies: AnfSummary -> Bool
+anf-summary-uses-view-proxies s =
+  ne-u16 (bit-and-u16 s.asum-program-flags lfact-uses-view-proxies) 0
+
+anf-summary-uses-par: AnfSummary -> Bool
+anf-summary-uses-par s =
+  ne-u16 (bit-and-u16 s.asum-program-flags lfact-uses-par) 0
+
+anf-summary-def-facts: AnfSummary -> DefId -> LocalDefFacts
+anf-summary-def-facts s did = fcol-get-or empty-local-def-facts s.asum-facts did

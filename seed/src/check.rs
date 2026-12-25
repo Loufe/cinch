@@ -11,7 +11,7 @@ use crate::ast;
 use crate::repr::Class;
 use crate::core::{ArithMode, BytesOp, CAlt, CBranch, CPat, CmpOp, ConcOp, Core, FieldAccess, FieldShape, FnDef, GlobalId, InstanceDef, IntOp, LocalId, NatOp, PrimOp, Program, ProjField, SymOp};
 use crate::core::{WHEN_VOCABULARY, WhenAtom, WhenCond, WhenKind};
-use crate::types::{BYTE_LENGTH_INDEX, ClassApp, EffLabel, EffRow, EitherMeta, IntSort, IxParam, IndexHead, IndexInstantiation, IndexArgument, IndexEvidence, ITerm, IdxCmp, IdxOp, MetaId, Mult, PTerm, PredFn, PropOblig, PtrRole, QuantParam, QuantSlot, RowTail, Scalar, Scheme, Sort, Sorts, Specificity, Ty, Unifier, c_abi_scalar, collect_row_names, default_mult, float_pred_conjuncts, linear_entails, pred_alpha_eq, pred_binder, pred_conjuncts, pred_entails, pred_entails_for_base, pred_has_float_pred, pred_implies, pred_implies_for_base};
+use crate::types::{BYTE_LENGTH_INDEX, EXACT_INT_INDEX, ClassApp, EffLabel, EffRow, EitherMeta, IntSort, IxParam, IndexHead, IndexInstantiation, IndexArgument, IndexEvidence, ITerm, IdxCmp, IdxOp, MetaId, Mult, PTerm, PredFn, PropOblig, PtrRole, QuantParam, QuantSlot, RowTail, Scalar, Scheme, Sort, Sorts, Specificity, Ty, Unifier, c_abi_scalar, collect_row_names, default_mult, exact_int_operand, float_pred_conjuncts, linear_entails, pred_alpha_eq, pred_binder, pred_conjuncts, pred_entails, pred_entails_for_base, pred_has_float_pred, pred_implies, pred_implies_for_base};
 use crate::{Error, Result};
 use SolveOutcome::{Solved, Ambiguous};
 use std::cell::{Cell, RefCell};
@@ -9474,7 +9474,7 @@ fn value_index_id(value: &ValueInfo) -> String {
 /// joining module and name is byte equality, compared here without it.
 fn value_names_head(value: &ValueInfo, head: &str) -> bool {
     match value.kind {
-        ValueKind::Prim(PrimOp::Bytes(BytesOp::Len)) => head == BYTE_LENGTH_INDEX,
+        ValueKind::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64)) => head == BYTE_LENGTH_INDEX,
         _ => {
             let module = value.module.as_str();
             head.len() == module.len() + 1 + value.name.len()
@@ -9487,7 +9487,7 @@ fn value_names_head(value: &ValueInfo, head: &str) -> bool {
 
 fn index_value_label(value: &ValueInfo) -> String {
     match value.kind {
-        ValueKind::Prim(PrimOp::Bytes(BytesOp::Len)) => "byte-length".into(),
+        ValueKind::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64)) => "byte-length".into(),
         _ => fn_id(&value.module, &value.name).to_string(),
     }
 }
@@ -11593,6 +11593,7 @@ impl Checker {
         argument_bytes: bool, pending: &mut Option<Vec<String>>) -> bool {
         let value = name.and_then(|name| self.lookup_qualified_by_head(name));
         let immutable_measure = name == Some(BYTE_LENGTH_INDEX)
+            || name == Some(EXACT_INT_INDEX)
             || value.is_some_and(|value| matches!(value.kind,
                 ValueKind::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64 | BytesOp::Data)))
                 || STRING_COUNTS.iter().any(|id| crate::known::is_definition(id, &value.module, &value.name)));
@@ -11965,6 +11966,26 @@ impl Checker {
                     }
                     None => self.refine_view(&t),
                 };
+                let scalar_base = rv
+                    .as_ref()
+                    .and_then(|r| r.base.as_ref())
+                    .map(|b| self.uni.zonk(b))
+                    .unwrap_or_else(|| t.clone());
+                if let Ty::Prim(scalar) = scalar_base {
+                    if let Some((lo, hi)) = Self::scalar_bounds_range(scalar) {
+                        let var = ITerm::Var(name.clone().into());
+                        out.refined.push(PTerm::Cmp(
+                            IdxCmp::Le,
+                            Box::new(ITerm::num(lo)),
+                            Box::new(var.clone()),
+                        ));
+                        out.refined.push(PTerm::Cmp(
+                            IdxCmp::Le,
+                            Box::new(var),
+                            Box::new(ITerm::num(hi)),
+                        ));
+                    }
+                }
                 if let Some(rv) = rv {
                     let mut values = Vec::new(); rv.pred.local_values(&mut values);
                     if !self.values_in_scope(env, &values) { continue; }
@@ -12031,6 +12052,7 @@ impl Checker {
     /// arguments (the head of an index-level application).
     fn fn_int_sort(&self, head: &str, arity: usize) -> Option<IntSort> {
         if head == BYTE_LENGTH_INDEX { return (arity == 1).then_some(IntSort::Nat); }
+        if head == EXACT_INT_INDEX { return (arity == 1).then_some(IntSort::Int); }
         let (module, name) = head.rsplit_once('.')?;
         let v = self.qualified.get(&(module.to_string(), name.to_string()))?;
         let mut ty = v.scheme.ty.clone();
@@ -12171,7 +12193,7 @@ impl Checker {
             }),
             ITerm::App(f, args) => {
                 let ITerm::Fn(h) = &**f else { return false };
-                if h == BYTE_LENGTH_INDEX {
+                if h == BYTE_LENGTH_INDEX || h == EXACT_INT_INDEX {
                     return args.len() == 1 && args.iter().all(|a| self.stable_reading(a));
                 }
                 let Some((module, name)) = h.rsplit_once('.') else { return false };
@@ -12269,6 +12291,9 @@ impl Checker {
         let mut apps = Vec::new();
         preds(p, &mut apps);
         for (head, args, term) in apps {
+            if head == EXACT_INT_INDEX {
+                continue;
+            }
             if head == BYTE_LENGTH_INDEX {
                 if args.len() == 1 {
                     if let Some((promise, _)) = prim_result_promise(PrimOp::Bytes(BytesOp::Len)) {
@@ -14995,18 +15020,98 @@ impl Checker {
     }
 
     #[crate::grows_stack]
+    fn ty_mentions_param(&self, ty: &Ty) -> bool {
+        let ty = self.uni.zonk(ty);
+        match &ty {
+            Ty::Param(_) => true,
+            Ty::Tuple(args) | Ty::Adt(_, args) => args.iter().any(|a| self.ty_mentions_param(a)),
+            Ty::Via(inner, _) => self.ty_mentions_param(inner),
+            _ => false,
+        }
+    }
+
+    #[crate::grows_stack]
     fn restrict_payload_params(&mut self, ty: &Ty, mult: Mult) {
-        match ty {
+        if !self.ty_mentions_param(ty) {
+            return;
+        }
+        let mut seen = Vec::new();
+        self.restrict_payload_params_fuel(ty, mult, &mut seen, 16);
+    }
+
+    #[crate::grows_stack]
+    fn restrict_payload_params_fuel(
+        &mut self,
+        ty: &Ty,
+        mult: Mult,
+        seen: &mut Vec<Ty>,
+        fuel: usize,
+    ) {
+        if fuel == 0 {
+            return;
+        }
+        let ty = self.uni.zonk(ty);
+        if !self.ty_mentions_param(&ty) || seen.contains(&ty) {
+            return;
+        }
+        seen.push(ty.clone());
+        match &ty {
             Ty::Param(name) => {
                 let current = self.param_usage.entry(name.to_string()).or_insert(Mult::Many);
                 *current = current.join_runtime(mult);
             }
-            Ty::Adt(_, args) | Ty::Tuple(args) => {
+            Ty::Tuple(args) => {
                 for arg in args {
-                    self.restrict_payload_params(arg, mult);
+                    self.restrict_payload_params_fuel(arg, mult, seen, fuel - 1);
                 }
             }
-            Ty::Via(inner, _) => self.restrict_payload_params(inner, mult),
+            Ty::Adt(name, args) => {
+                if let Ok(info) = self.lookup_known_type(name) {
+                    if let Some(r) = &info.refine {
+                        if r.params.len() == args.len() {
+                            let map: HashMap<String, Ty> = r
+                                .params
+                                .iter()
+                                .cloned()
+                                .zip(args.iter().cloned())
+                                .collect();
+                            let base = Self::subst_ty(&r.base, &map);
+                            self.restrict_payload_params_fuel(&base, mult, seen, fuel - 1);
+                            return;
+                        }
+                    } else if !self.codata_types.contains(&(info.module.clone(), info.name.clone()))
+                        && !info.ctors.is_empty()
+                        && info.arity == args.len()
+                    {
+                        let mut fields = Vec::new();
+                        let mut all_ok = true;
+                        for (cname, _) in &info.ctors {
+                            if let Ok(ctor) = self.ctor_of_type(&info, cname) {
+                                if let Ok(parts) = self.ctor_parts(&ctor, args) {
+                                    for (_, field, erased) in parts.fields {
+                                        if !erased {
+                                            fields.push(field);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            all_ok = false;
+                            break;
+                        }
+                        if all_ok {
+                            for field in &fields {
+                                self.restrict_payload_params_fuel(field, mult, seen, fuel - 1);
+                            }
+                            return;
+                        }
+                    }
+                }
+                for arg in args {
+                    self.restrict_payload_params_fuel(arg, mult, seen, fuel - 1);
+                }
+            }
+            Ty::Via(inner, _) => self.restrict_payload_params_fuel(inner, mult, seen, fuel - 1),
             _ => {}
         }
     }
@@ -20430,19 +20535,34 @@ impl Checker {
                     .map_err(|e| Error::at(span, e))?;
                 }
                 let domain = inference.uni.zonk(&domain);
-                if !matches!(&domain, Ty::Nat | Ty::Int)
-                    && !matches!(&domain, Ty::Prim(primitive) if primitive.is_int_like())
+                let rv = self.refine_view(&domain);
+                let domain_carrier = rv
+                    .as_ref()
+                    .and_then(|r| r.base.as_ref())
+                    .map(|b| inference.uni.zonk(b))
+                    .unwrap_or_else(|| domain.clone());
+                if !matches!(&domain_carrier, Ty::Nat | Ty::Int)
+                    && !matches!(&domain_carrier, Ty::Prim(primitive) if primitive.is_int_like())
                 {
                     return Err(Error::at(
                         arg.span(),
                         crate::diagnostic!("index literal needs a numeric carrier, got {}", domain),
                     ));
                 }
-                if domain == Ty::Nat && digits.starts_with('-') {
+                if domain_carrier == Ty::Nat && digits.starts_with('-') {
                     return Err(Error::at(
                         arg.span(),
                         "negative index literal cannot inhabit Nat",
                     ));
+                }
+                if let Some(rv) = &rv {
+                    let inst = rv.pred.subst(&rv.binder, &ITerm::Num(digits.clone().into()));
+                    if matches!(self.static_obligation(&inst), Ok(ObligStatus::Disproved)) {
+                        return Err(Error::at(
+                            arg.span(),
+                            crate::diagnostic!("index literal `{}` does not inhabit {}", digits, domain),
+                        ));
+                    }
                 }
             }
         }
@@ -23214,6 +23334,143 @@ impl Checker {
         )
     }
 
+    pub(crate) fn single_int_wrapper_field(&self, ty: &Ty) -> Option<(String, Ty)> {
+        let z = self.uni.zonk(ty);
+        let base_ty = match self.refine_view(&z) {
+            Some(RefineView { base: Some(b), .. }) => self.uni.zonk(&b),
+            _ => z,
+        };
+        let Ty::Adt(id, args) = &base_ty else { return None };
+        if !args.is_empty() || self.open_data_families.contains(id.as_str()) {
+            return None;
+        }
+        let tk = self.known_type(id).or_else(|| match id.rsplit_once('.') {
+            Some((m, n)) => self
+                .qualified_types
+                .get(&(m.to_string(), n.to_string()))
+                .filter(|tk| tk.identity == *id)
+                .or_else(|| self.qualified_types.values().find(|tk| tk.identity == *id)),
+            None => self.qualified_types.values().find(|tk| tk.identity == *id),
+        })?;
+        if tk.opaque || tk.arity != 0 || tk.ctors.len() != 1 {
+            return None;
+        }
+        let ctor_name = &tk.ctors[0].0;
+        let vinfo = self
+            .qualified
+            .get(&(tk.module.clone(), ctor_name.clone()))
+            .cloned()
+            .or_else(|| self.resolve_unqualified_head(&tk.module, ctor_name))?;
+        if !matches!(vinfo.kind, ValueKind::Ctor { .. })
+            || !vinfo.scheme.params.is_empty()
+            || !vinfo.scheme.ctx.is_empty()
+        {
+            return None;
+        }
+        let Ty::Fun(dom, _, _, cod) = &vinfo.scheme.ty else { return None };
+        let cod_z = self.uni.zonk(cod);
+        if cod_z != base_ty {
+            return None;
+        }
+        let dom_z = self.uni.zonk(dom);
+        let field_base = match self.refine_view(&dom_z) {
+            Some(RefineView { base: Some(b), .. }) => self.uni.zonk(&b),
+            _ => dom_z,
+        };
+        if matches!(
+            field_base,
+            Ty::Nat
+                | Ty::Int
+                | Ty::Prim(
+                    Scalar::I8
+                        | Scalar::I16
+                        | Scalar::I32
+                        | Scalar::I64
+                        | Scalar::I128
+                        | Scalar::U8
+                        | Scalar::U16
+                        | Scalar::U32
+                        | Scalar::U64
+                        | Scalar::U128
+                )
+        ) {
+            Some((ctor_name.clone(), field_base))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_single_int_wrapper_ctor(&self, module: &str, ctor: &ast::ConPath) -> bool {
+        let Some(last) = ctor.segments.last().map(|s| s.text.as_str()) else {
+            return false;
+        };
+        let value = if ctor.segments.len() == 1 {
+            self.resolve_unqualified_head(module, last)
+        } else {
+            let q = ctor.segments[..ctor.segments.len() - 1]
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            if module == self.current_module {
+                self.lookup_value(Some(&q), last).ok()
+            } else {
+                self.qualified.get(&(q, last.to_string())).cloned()
+            }
+        };
+        let Some(value) = value else { return false };
+        if !matches!(value.kind, ValueKind::Ctor { .. }) {
+            return false;
+        }
+        let Ty::Fun(_, _, _, cod) = &value.scheme.ty else {
+            return false;
+        };
+        self.single_int_wrapper_field(cod).is_some()
+    }
+
+    pub(crate) fn is_single_int_wrapper_projection(&self, module: &str, head: &ast::VarPath) -> bool {
+        let (target_mod, target_name) = match self.resolve_call_head(module, &head.quals, &head.name) {
+            Some(v) if matches!(v.kind, ValueKind::TopFn) => (v.module, v.name),
+            _ if head.quals.is_empty() => (module.to_string(), head.name.text.clone()),
+            _ => return false,
+        };
+        let Some(eqs) = self.top_eqs_by_module.get(&target_mod) else { return false };
+        let Some(&group) = eqs.by_name.get(&target_name) else { return false };
+        let Some(positions) = eqs.groups.get(group) else { return false };
+        if positions.len() != 1 {
+            return false;
+        }
+        let eq = &self.top_eqs[positions[0]].2;
+        if eq.guard.is_some() || !eq.locals.is_empty() {
+            return false;
+        }
+        match (eq.pats.as_slice(), &eq.body) {
+            ([ast::Pat::Var(param, _)], ast::Term::Case(scrut, alts, _)) if alts.len() == 1 => {
+                let ast::Term::Var(sp) = scrut.as_ref() else { return false };
+                if !sp.quals.is_empty() || sp.name.text != param.text {
+                    return false;
+                }
+                let ast::Alt::Arm(arm) = &alts[0] else { return false };
+                if arm.guard.is_some() {
+                    return false;
+                }
+                let ast::Pat::Con(ctor, subpats, _) = &arm.pat else { return false };
+                let [ast::Pat::Var(field, _)] = subpats.as_slice() else { return false };
+                let ast::Term::Var(bp) = &arm.body else { return false };
+                bp.quals.is_empty()
+                    && bp.name.text == field.text
+                    && self.is_single_int_wrapper_ctor(&target_mod, ctor)
+            }
+            ([ast::Pat::Con(ctor, subpats, _)], ast::Term::Var(bp)) => {
+                let [ast::Pat::Var(field, _)] = subpats.as_slice() else { return false };
+                bp.quals.is_empty()
+                    && bp.name.text == field.text
+                    && self.is_single_int_wrapper_ctor(&target_mod, ctor)
+            }
+            _ => false,
+        }
+    }
+
     /// The base-library definitions the termination reader gives a
     /// meaning: each name's canonical spelling and the module that defines
     /// it. Names outside this table are ordinary functions to the reader,
@@ -23243,6 +23500,24 @@ impl Checker {
             ("data/int.add", "data/int.add"),
             ("data/int.sub", "data/int.sub"),
             ("data/machine.u32-to-nat", "u32-to-nat"),
+            ("prim/machine.u8-to-u16", "u8-to-u16"),
+            ("prim/machine.u8-to-u32", "u8-to-u32"),
+            ("prim/machine.u8-to-u64", "u8-to-u64"),
+            ("prim/machine.u8-to-i16", "u8-to-i16"),
+            ("prim/machine.u8-to-i32", "u8-to-i32"),
+            ("prim/machine.u8-to-i64", "u8-to-i64"),
+            ("prim/machine.u16-to-u32", "u16-to-u32"),
+            ("prim/machine.u16-to-u64", "u16-to-u64"),
+            ("prim/machine.u16-to-i32", "u16-to-i32"),
+            ("prim/machine.u16-to-i64", "u16-to-i64"),
+            ("prim/machine.u32-to-u64", "u32-to-u64"),
+            ("prim/machine.u32-to-i64", "u32-to-i64"),
+            ("prim/machine.i8-to-i16", "i8-to-i16"),
+            ("prim/machine.i8-to-i32", "i8-to-i32"),
+            ("prim/machine.i8-to-i64", "i8-to-i64"),
+            ("prim/machine.i16-to-i32", "i16-to-i32"),
+            ("prim/machine.i16-to-i64", "i16-to-i64"),
+            ("prim/machine.i32-to-i64", "i32-to-i64"),
             ("data/machine.div-u64", "div-u64"),
             ("data/machine.div-u32", "div-u32"),
             ("data/machine.div-u16", "div-u16"),

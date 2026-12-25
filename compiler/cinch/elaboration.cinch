@@ -6,17 +6,8 @@ import cinch/body-contract
 import cinch/builtin (ScalarOperation, intrinsic-contract)
 import cinch/builtin/names (ScalarShape)
 import cinch/closed-mutation (ClosedMutationQuote)
-import cinch/core (
-  core-definition-typed-contracts-closed, core-definition-typed-contracts-refusal,
-  total-core-sources-with-declarations
-)
-import cinch/core/bytes (scoped-prove-refinement)
-import cinch/core/grind/simplex (with-guarded-bindings, with-proof-core-sources)
-import cinch/core/obligations (make-proof-scope, proof-variable, with-checked-body-bindings)
-import cinch/core/ops (CoreDefinition, ProofScope, TotalCoreSources)
-import cinch/core/reduce (core-definition-checked-contracts-closed-with-sources)
-import cinch/core/scheme (scheme-equivalent)
-import cinch/core/syntax (CLocal, CUse, CoreData, CoreEffect, CoreGiven, CoreTerm)
+import cinch/core/ops (CoreDefinition, ProofScope)
+import cinch/core/syntax (CUse, CoreData, CoreEffect, CoreGiven, CoreTerm)
 import cinch/dictionary (InstanceInventory)
 import cinch/document
 import cinch/export-type (defining-identity, export-global)
@@ -29,19 +20,18 @@ import cinch/nominal (GlobalSymbol)
 import cinch/nominal (interface-global)
 import cinch/prim-verify/types (SpecDef, SpecRecordDef)
 import cinch/promote
-import cinch/proof (Equal, PCompare, Proposition)
+import cinch/proof (Proposition)
 import cinch/proof-goals (ProofGoalSnapshot)
 import cinch/report (Diagnostic)
 import cinch/runtime-abi (runtime-abi-int)
 import cinch/soa/table (index-by)
 import cinch/target (TargetProfile)
 import cinch/total
-import cinch/type (Scheme, mono, scheme-body, scheme-params, scheme-requirements, substitute-bound)
+import cinch/type (Scheme, mono, scheme-body)
 import cinch/type/pretty (empty-store)
-import cinch/type/subst (refinement-view, store-errors, unify)
+import cinch/type/subst (store-errors, unify)
 import cinch/type/syntax (
-  IntrinsicOrigin, KType, Quant, TypeFamilyRuleSet, UCon, UEnd, UError, UFun, UIndex, UPi, URefine,
-  URow, UType
+  IntrinsicOrigin, KType, Quant, TypeFamilyRuleSet, UCon, UError, UFun, UType
 )
 import data/array as array
 import data/array-list (
@@ -82,22 +72,22 @@ export checked-name, checked-primitive-implementation, checked-role, checked-sch
   conditional-role
 export contexts, core-value-identity, elaboration-bindings, elaboration-class-context,
   elaboration-classes
-export elaboration-closed-mutation-quotes, elaboration-core, elaboration-core-contracts-closed
-export elaboration-core-sources, elaboration-data, elaboration-data-families,
+export elaboration-closed-mutation-quotes, elaboration-core
+export elaboration-data, elaboration-data-families,
   elaboration-data-param-kinds
 export elaboration-declarations, elaboration-effects, elaboration-instances,
   elaboration-intrinsic-origins
-export elaboration-law-observations, elaboration-method-scope, elaboration-mutation-copyable
+export elaboration-law-observations, elaboration-mutation-copyable
 export elaboration-mutation-globals, elaboration-mutation-laws, elaboration-native-core
 export elaboration-promoted-ctors, elaboration-promoted-fns, elaboration-divergence,
   elaboration-proof-todos, elaboration-redundant-diverges, elaboration-redundant-patterns
 export elaboration-repr-assumptions, elaboration-repr-sites, elaboration-rewrite-assumptions
-export elaboration-type-families, elaboration-unrepresented-contract, env-body-context
+export elaboration-type-families, env-body-context
 export env-guarded-bindings, family-ctors, function-clauses, guarded-members, has-definition
 export lookup-binding, mutation-global-bindings, native-primitive-definitions
 export portable-default-export-global, portable-default-export-lookup, portable-default-export-table
 export portable-default-global, predicate-syntax, primitive-type, same-type, scalar-intrinsic-scheme
-export scalar-promise-matches, source-class-default-clauses, source-class-default-symbol
+export source-class-default-clauses, source-class-default-symbol
 export source-conditional-head, source-method-symbol, source-primitive-bindings, starts-with-b-dot
 export starts-with-i-dot, starts-with-m-dot, zero
 
@@ -475,50 +465,8 @@ mutation-global-binding binding =
     other -> None
 mutation-global-bindings: list/List CheckedBinding -> list/List MutationGlobal
 mutation-global-bindings bindings = filter-map mutation-global-binding bindings
-elaboration-core-sources: Elaboration -> Option TotalCoreSources
-elaboration-core-sources result = case result.errors of
-  [] -> Some (total-core-sources-with-declarations (result.source-profile) (result.source-core) (result.source-data) (source-primitive-bindings (result.source-bindings)))
-  other -> None
-elaboration-method-scope: Elaboration -> ProofScope
-elaboration-method-scope result = let env = elaboration-bindings result in
-  with-proof-core-sources (total-core-sources-with-declarations (result.source-profile) (elaboration-core result) (elaboration-data result) (source-primitive-bindings env))
-    (with-guarded-bindings (env-guarded-bindings env) (with-checked-body-bindings (env-body-context env) (make-proof-scope [] [])))
 elaboration-core: Elaboration -> list/List CoreDefinition
 elaboration-core e = case e.errors of [] -> e.source-core; other -> []
-
--- A retained proof may cite actual helper or instance bodies. Recheck
--- it against the same checked declaration context, not an empty world.
--- The standalone Core API deliberately keeps its stricter empty context.
-elaboration-core-contracts-closed: Elaboration -> Bool
-elaboration-core-contracts-closed result = case result.errors of
-  [] -> let bindings = result.source-bindings in
-    closed-elaboration-definitions (result.source-profile) ((result.fams).tfs) ((result.fams).pfs) (env-body-context bindings) (env-guarded-bindings bindings) (result.effects) (result.source-data) (source-primitive-bindings bindings) (result.source-core)
-  other -> False
-closed-elaboration-definitions: Option TargetProfile -> list/List TypeFamilyRuleSet -> list/List PromotedFn -> BodyBindings -> list/List GuardedBinding -> list/List CoreEffect -> list/List CoreData -> list/List (String, Scheme, PrimitiveImplementation) -> list/List CoreDefinition -> Bool
-closed-elaboration-definitions profile families promoted bodies guards effects datas primitives definitions =
-  closed-elaboration-definitions-with-sources families promoted bodies guards effects (total-core-sources-with-declarations profile definitions datas primitives) definitions
-closed-elaboration-definitions-with-sources: list/List TypeFamilyRuleSet -> list/List PromotedFn -> BodyBindings -> list/List GuardedBinding -> list/List CoreEffect -> TotalCoreSources -> list/List CoreDefinition -> Bool
-closed-elaboration-definitions-with-sources families promoted bodies guards effects sources =
-  all (core-definition-checked-contracts-closed-with-sources families promoted bodies guards effects sources)
-
--- Portable AST/interface representation retains explicit assumptions.
--- This is distinct from the strict proof/body authority above.
--- | The first native body whose typed contracts do not replay closed from
--- the retained elaboration, by name; `None` when every body does.
-elaboration-unrepresented-contract: Elaboration -> Option String
-elaboration-unrepresented-contract result = case elaboration-core-sources result of
-  Some sources -> let bindings = result.source-bindings in
-    unrepresented-elaboration-definition ((result.fams).tfs) ((result.fams).pfs)
-      (env-body-context bindings) (env-guarded-bindings bindings) (result.effects) (Some sources) (result.source-core)
-  None -> Some "<no core sources>"
-unrepresented-elaboration-definition: list/List TypeFamilyRuleSet -> list/List PromotedFn -> BodyBindings -> list/List GuardedBinding -> list/List CoreEffect -> Option TotalCoreSources -> list/List CoreDefinition -> Option String
-unrepresented-elaboration-definition families promoted bodies guards effects sources definitions = case definitions of
-  [] -> None
-  d : rest -> if core-definition-typed-contracts-closed families promoted bodies guards effects sources d
-    then unrepresented-elaboration-definition families promoted bodies guards effects sources rest
-    else Some (case core-definition-typed-contracts-refusal families promoted bodies guards effects sources d of
-      Some reason -> concat-all [(d: CoreDefinition).name, ": ", reason]
-      None -> (d: CoreDefinition).name)
 
 -- Only a successful elaboration exposes its defining declarations.
 -- Interface provenance comes from these resolved, checked definitions.
@@ -628,27 +576,6 @@ core-value-identity name = defining-identity name == "effect/test/mutate.core-va
 scalar-intrinsic-scheme: ScalarOperation -> Scheme
 scalar-intrinsic-scheme operation = mono (scalar-intrinsic-arrows (operation.operation-arguments)
   (primitive-type (operation.operation-result.shape-name)))
-scalar-promise-matches: Span -> ScalarOperation -> Scheme -> Bool
-scalar-promise-matches sp operation actual =
-  if scheme-equivalent actual (scalar-intrinsic-scheme operation) then True else
-  operation.operation-code == "widen" && (case (scheme-params actual, scheme-requirements actual, operation.operation-arguments) of
-    ([], [], [source]) ->
-      let input = primitive-type (source.shape-name)
-          output = primitive-type (operation.operation-result.shape-name)
-      in (case scheme-body actual of
-        UFun domain result -> same-type domain input && widening-result-matches sp input output result
-        UPi id name domain row result -> same-type domain input && same-type row (URow UEnd) &&
-          widening-result-matches sp input output (substitute-bound [(id, UIndex input (IRigid 0 "#widen-input" 0))] result)
-        other -> False)
-    other -> False)
-widening-result-matches: Span -> UType -> UType -> UType -> Bool
-widening-result-matches sp input output result = if same-type result output then True else case refinement-view result of
-  URefine binder name carrier predicate -> same-type carrier output && (case
-    scoped-prove-refinement (make-proof-scope [(0, input), (1, output)] [])
-      [PCompare Equal (proof-variable 0) (proof-variable 1)] result (CLocal sp output 1 "#widen-result" []) of
-        Some certificate -> True
-        None -> False)
-  other -> False
 -- | Preserve every scalar operand and the exact result nominal in its checked arrow spine.
 scalar-intrinsic-arrows: list/List ScalarShape -> UType -> UType
 scalar-intrinsic-arrows arguments result =

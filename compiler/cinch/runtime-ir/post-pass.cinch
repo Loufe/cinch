@@ -26,7 +26,7 @@ import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with, string-ends-with, string-contains)
-import prim/machine (lt-i64, wrapping-add-i64)
+import prim/machine (lt-i64, wrapping-add-i64, wrapping-add-u32)
 import data/string (find-byte-from, find-substring-from, byte-length-i64, byte-length, to-bytes, slice, unpack, Builder, sb-with-capacity, sb-push-str, sb-finish)
 import data/bytes (len, get)
 import text/lex/token (Span)
@@ -36,8 +36,16 @@ import data/array as data-array
 import data/array-list (arraylist-empty, arraylist-to-list)
 import cinch/lowering-scope (lowering-scope-allows-cross-def, lowering-scope-allows-cross-module)
 import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists)
-import cinch/borrow (ImportedBorrows, empty-imported-borrows, compute-borrow-modes, same-borrow-modes)
-import cinch/ownership (compute-frame-borrows, compute-consumed-params, same-bool-maps, compute-arena-phases, same-arena-phases, program-uses-concurrency, compute-returns-unique, compute-returns-unique-seeded)
+import cinch/anf/ownership (anf-compute-all-ownership)
+import cinch/anf/slab (
+  anf-summary-uses-concurrency, anf-summary-uses-par, anf-summary-uses-view-proxies
+)
+import cinch/anf/summary (
+  AnfBundle, anf-build-bundle, anf-check-test-and-bench-boundaries, anf-def-uses-ev-and-val-ops,
+  anf-program-concurrency-and-vp, anf-propagate-foreign-isa-bundle
+)
+import cinch/borrow (ImportedBorrows, empty-imported-borrows, same-borrow-modes)
+import cinch/ownership (same-bool-maps, compute-arena-phases, same-arena-phases)
 import cinch/typing/mult (declared-nominal-mult, structural-type-is-deep-unique)
 import cinch/usage (UsageShape, export-mult-usage-shape, source-mult-usage-shape)
 import cinch/document
@@ -46,10 +54,10 @@ import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, parti
 
 import data/hash-map (HashMap)
 import cinch/runtime-ir/promotion (forward-depth, ww-plan)
-import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, claim-shared, constructor, definition-all-parameters, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, writer-program)
+import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, claim-shared, constructor, definition-all-parameters, definition-context, definition-parameters, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, program-uses-par, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, worker-uses-ev, writer-program)
 import cinch/runtime-ir/llvm (class-owner, count-line-class-obj, count-line-leaf, immortal-word, instance-binding, is-immortal-enum-type, is-leaf-drop-type, is-published-monomorphic-dict, is-source-dict-name, method-at, method-own-classes, method-reference, request-shape-for, runtime-source-count, same-classes, unsupported)
 import cinch/runtime-ir/ownership (apply-words, builtin-known, count-line-class, emit-bubble-walk, external-prim-isa-mask, foreign-c-result, foreign-c-type-for, foreign-marshal-one, in-loop-locals, inline-body-shape, lookup-hints, name-listed, program-imported-borrows, typed-call, wide-refusal)
-import cinch/runtime-ir/array (cpr-plan, analyze-worker, definition-has-non-word, definition-result-llvm, par-prefix, pattern-types, peel-arrows, plain-demand, primitive-worker-isa, value-signature)
+import cinch/runtime-ir/array (cpr-plan, analyze-worker, definition-has-non-word, definition-result-llvm, par-prefix, pattern-types, peel-arrows, plain-demand, primitive-worker-isa, same-planned-class-slots, value-signature)
 import cinch/runtime-ir/foreign (csr-plan, version-present, with-versions)
 import cinch/runtime-ir/alloc (closure, demand-worker, foreign-pointer-check, foreign-result-word, match-fields-for, match-parameters-for, request-demand, runtime-source-worker, static-closure-with)
 import cinch/runtime-ir/expr (apply-terms-class, expression)
@@ -57,7 +65,7 @@ import cinch/runtime-ir/tail (proof-worker-stages-named, source-tail-clauses)
 import cinch/runtime-ir/coalesce (coalesce-fn-ir)
 import cinch/runtime-ir/workers (dispatch-demand, workers)
 
-export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-tuned
+export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
 
 program-data: ProgramInfo -> list/List CoreData
 program-data info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> datas
@@ -129,46 +137,63 @@ source-origins-of ds acc = case ds of
   DSource sp "#source-origin" _ : rest -> source-origins-of rest (span-line sp : acc)
   _ : rest -> source-origins-of rest acc
 
-index-bindings: CheckedProgram -> list/List CoreDefinition -> BindingIndex
-index-bindings checked definitions =
+index-definitions-from-anf: list/List CoreDefinition -> AnfBundle -> U32 -> HashMap String WorkerBinding -> HashMap String WorkerBinding
+index-definitions-from-anf defs bundle idx table = case defs of
+  [] -> table
+  d : rest ->
+    let next-idx = wrapping-add-u32 idx 1
+        next-table = (case hash-map/lookup (d.name) table of
+          Some _ -> table
+          None ->
+            let (uses-ev, has-val) = anf-def-uses-ev-and-val-ops bundle idx in
+            hash-map/insert (d.name) (WorkerBinding d uses-ev has-val) table)
+    in index-definitions-from-anf rest bundle next-idx next-table
+
+index-bindings-and-anf: CheckedProgram -> list/List CoreDefinition -> (BindingIndex, AnfBundle)
+index-bindings-and-anf checked definitions =
   let elab = checked.elaboration
       bindings = reverse (elaboration-bindings elab)
       callable = index-callable bindings (CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty)
       (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map/empty hash-map/empty [] hash-map/empty) False
-      foreigns = if has-isa then propagate-foreign-isa definitions foreigns-raw else foreigns-raw
+      anf-bundle = anf-build-bundle definitions
+      foreigns = if has-isa then propagate-foreign-isa-on-bundle anf-bundle foreigns-raw else foreigns-raw
       mult-usage = collect-decl-mult-usage (elaboration-declarations elab) hash-map/empty
       datas = elaboration-data elab
       seed-flags = seed-mult-ownership-flags datas (build-data-map-pp datas hash-map/empty) mult-usage hash-map/empty
       init-own = OwnershipPlan { ..empty-ownership-plan, concurrent = False, returns-unique = seed-flags }
       origins = foldl (\acc m -> source-origins-of (module-decls m) acc) [] (checked.surface.modules)
-  in BindingIndex callable foreigns (collect-function-hints (checked.surface.modules) None) (index-definitions (reverse definitions) hash-map/empty) init-own origins
+      worker-table = index-definitions-from-anf definitions anf-bundle 0 hash-map/empty
+  in (BindingIndex callable foreigns (collect-function-hints (checked.surface.modules) None) worker-table init-own origins, anf-bundle)
+
+index-bindings: CheckedProgram -> list/List CoreDefinition -> BindingIndex
+index-bindings checked definitions = case index-bindings-and-anf checked definitions of
+  (bi, _) -> bi
 with-ownership-plan: OwnershipPlan -> ProgramInfo -> ProgramInfo
 with-ownership-plan plan info =
   let bindings = info.bindings in
   ProgramInfo { ..info, bindings = BindingIndex { ..bindings, ownership = plan } }
 program-uses-view-proxies: list/List CoreDefinition -> Bool
-program-uses-view-proxies defs = any (\d -> clauses-use-view-proxies (d.clauses)) defs
-clauses-use-view-proxies: list/List CoreClause -> Bool
-clauses-use-view-proxies clauses = any (\c -> case c of CoreClause _ _ body -> term-uses-view-proxies body) clauses
-
-#[diverges]
-term-uses-view-proxies: CoreTerm -> Bool
-term-uses-view-proxies term = case term of
-  CPrimitive _ _ op args -> string-starts-with "view-proxy-" op || term-uses-view-proxies args
-  other -> any-runtime-child term-uses-view-proxies term
-
+program-uses-view-proxies defs =
+  let (_, has-vp) = anf-program-concurrency-and-vp defs
+  in has-vp
+same-flag-key: String -> HashMap String Bool -> HashMap String Bool -> Bool
+same-flag-key key a b = case (hash-map/lookup key a, hash-map/lookup key b) of
+  (Some True, Some True) -> True
+  (Some True, _) -> False
+  (_, Some True) -> False
+  _ -> True
 same-ownership-plan: list/List CoreDefinition -> OwnershipPlan -> OwnershipPlan -> Bool
 same-ownership-plan definitions left right =
   left.concurrent == right.concurrent
   && left.allow-cross-module == right.allow-cross-module
   && left.local-lowering == right.local-lowering
   && left.has-view-proxies == right.has-view-proxies
+  && same-flag-key "#has-par" (left.returns-unique) (right.returns-unique)
   && same-borrow-modes definitions (left.borrows) (right.borrows)
   && same-bool-maps definitions (left.frame-borrows) (right.frame-borrows)
   && same-bool-maps definitions (left.consumed) (right.consumed)
   && same-arena-phases definitions (left.arenas) (right.arenas)
   && same-arena-phases definitions (left.returns-unique) (right.returns-unique)
-
 prepend-binding: forall a. String -> a -> HashMap String (list/List a) -> HashMap String (list/List a)
 prepend-binding key value entries = case hash-map/lookup key entries of
   Some found -> hash-map/insert key (value : found) entries
@@ -260,45 +285,10 @@ index-foreign-with-isa bindings index has-isa = case bindings of
               next-isa = if pmask /= 0 then hash-map/insert bname pmask isa-masks else isa-masks
               next-has = has-isa || pmask /= 0
           in index-foreign-with-isa rest (ForeignBindings next (prepend-binding ((abi.boundary).symbol) abi symbols) (add-pointer-types ((abi.boundary).parameters) (add-pointer-type ((abi.boundary).result) pointers)) next-isa) next-has
-propagate-foreign-isa: list/List CoreDefinition -> ForeignBindings -> ForeignBindings
-propagate-foreign-isa definitions fb = case fb of
+propagate-foreign-isa-on-bundle: AnfBundle -> ForeignBindings -> ForeignBindings
+propagate-foreign-isa-on-bundle bundle fb = case fb of
   ForeignBindings names symbols pointers isa-seed ->
-    ForeignBindings names symbols pointers (propagate-isa-rounds 4 definitions isa-seed)
-#[diverges]
-propagate-isa-rounds: Nat -> list/List CoreDefinition -> HashMap String Nat -> HashMap String Nat
-propagate-isa-rounds rounds definitions masks =
-  if rounds == 0 then masks
-  else case propagate-isa-pass definitions masks masks False of
-    (next, changed) -> if changed then propagate-isa-rounds (rounds - 1) definitions next else next
-propagate-isa-pass: list/List CoreDefinition -> HashMap String Nat -> HashMap String Nat -> Bool -> (HashMap String Nat, Bool)
-propagate-isa-pass definitions prev acc changed = case definitions of
-  [] -> (acc, changed)
-  d : rest ->
-    let m = clauses-isa-mask-flat prev (d.clauses) 0 in
-    if m == 0 then propagate-isa-pass rest prev acc changed
-    else
-      let old = case hash-map/lookup (d.name) acc of Some v -> v; None -> 0 in
-      let combined = isa-mask-union old m in
-      if combined == old then propagate-isa-pass rest prev acc changed
-      else propagate-isa-pass rest prev (hash-map/insert (d.name) combined acc) True
-#[diverges]
-term-isa-mask-flat: HashMap String Nat -> CoreTerm -> Nat
-term-isa-mask-flat masks term =
-  let here = case term of
-        CUse sp ty (GlobalSymbol name) role actuals ->
-          (case hash-map/lookup name masks of Some m -> m; None -> 0)
-        CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence ->
-          (case hash-map/lookup name masks of Some m -> m; None -> 0)
-        other -> 0 in
-  isa-mask-union here (terms-isa-mask-flat masks (runtime-term-children term) 0)
-#[diverges]
-terms-isa-mask-flat: HashMap String Nat -> list/List CoreTerm -> Nat -> Nat
-terms-isa-mask-flat masks terms acc = foldl (\acc first -> isa-mask-union acc (term-isa-mask-flat masks first)) acc terms
-
-clauses-isa-mask-flat: HashMap String Nat -> list/List CoreClause -> Nat -> Nat
-clauses-isa-mask-flat masks clauses acc = case clauses of
-  [] -> acc
-  (CoreClause sp pats body) : rest -> clauses-isa-mask-flat masks rest (isa-mask-union acc (term-isa-mask-flat masks body))
+    ForeignBindings names symbols pointers (anf-propagate-foreign-isa-bundle bundle isa-seed)
 add-pointer-type: ForeignParameter -> list/List UType -> list/List UType
 add-pointer-type parameter tail = if parameter.class == "ptr" then (parameter.parameter-type) : tail else tail
 add-pointer-types: list/List ForeignParameter -> list/List UType -> list/List UType
@@ -977,19 +967,8 @@ par-declarations prefix = cat
    "declare i64 ", prefix, "par_tabulate(i64, i64, i64)\n",
    "declare i64 ", prefix, "par_map_array(i64, i64, i64)\n",
    "declare i64 ", prefix, "par_set_workers(i64)\n"]
-par-used: list/List CoreDefinition -> Bool
-par-used definitions = any (\d -> any (\c -> case c of CoreClause sp patterns body -> term-par-used body) ((d: CoreDefinition).clauses)) definitions
-#[diverges]
-term-par-used: CoreTerm -> Bool
-term-par-used term = case term of
-  CPrimitive sp ty op args -> par-operation op || term-par-used args
-  CLambda sp ty p body -> term-par-used body
-  other -> any-runtime-child term-par-used term
-
-par-operation: String -> Bool
-par-operation op = op == "par-both" || op == "par-tabulate" || op == "par-map" || op == "par-workers"
 par-preamble: ProgramInfo -> list/List CoreDefinition -> String
-par-preamble info definitions = if par-used definitions then par-declarations (par-prefix info) else ""
+par-preamble info _definitions = if program-uses-par info then par-declarations (par-prefix info) else ""
 rt-parse-nat-chars: list/List Char -> Nat -> Option Nat
 rt-parse-nat-chars chars acc = case chars of
   [] -> Some acc
@@ -1151,16 +1130,23 @@ check-runtime-entry checked = let typed = checked.elaboration in
     Err errors -> Err errors
     Ok chosen -> (case check-c-export-symbols (checked-c-exports bindings) (case chosen of Some entry -> ["main"]; None -> []) bindings of
       error : rest -> Err (error : rest)
-      [] -> (case check-test-boundary checked of
-        error : rest -> Err (error : rest)
-        [] -> (case check-bench-boundary checked of
+      [] ->
+        let
+          test-attrs = collect-program-test-attrs checked.surface.modules
+          bench-attrs = collect-program-bench-attrs checked.surface.modules
+          test-names = map (\triple -> case triple of (_, nm, _) -> nm) test-attrs
+          bench-names = map (\triple -> case triple of (_, nm, _) -> nm) bench-attrs
+          (test-errs, bench-errs) = anf-check-test-and-bench-boundaries (elaboration-core typed) test-names bench-names
+        in case test-errs of
           error : rest -> Err (error : rest)
-          [] -> (case chosen of
-            None -> Ok checked
-            Some d -> (case entry-mode d of
-              Some mode -> Ok checked
-              None -> (case d of
-                CoreDefinition sp name scheme openings givens private clauses -> Err [Diagnostic "bootstrap.check" sp "main must have type Int or Unit ->{e} Int, without external evidence"]))))))
+          [] -> (case bench-errs of
+            error : rest -> Err (error : rest)
+            [] -> (case chosen of
+              None -> Ok checked
+              Some d -> (case entry-mode d of
+                Some mode -> Ok checked
+                None -> (case d of
+                  CoreDefinition sp name scheme openings givens private clauses -> Err [Diagnostic "bootstrap.check" sp "main must have type Int or Unit ->{e} Int, without external evidence"])))))
 empty-writer: ProgramInfo -> Writer
 empty-writer info = empty-writer-with-plan info NoInline
 empty-writer-with-plan: ProgramInfo -> InlinePlan -> Writer
@@ -1200,12 +1186,15 @@ settled-workers-with-plan plan definitions roots info =
   settled-workers-with-plan-tuned default-tuning plan definitions roots info
 settled-workers-with-plan-tuned: CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> Writer
 settled-workers-with-plan-tuned tuning plan definitions roots info =
-  case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map/empty of
+  settled-workers-with-plan-tuned-anf None tuning plan definitions roots info
+settled-workers-with-plan-tuned-anf: Option AnfBundle -> CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> Writer
+settled-workers-with-plan-tuned-anf prebuilt-anf tuning plan definitions roots info =
+  case settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots info None hash-map/empty of
     (emitted, cache, emitted-n, reused-n) -> emitted
 def-frame-borrow-unsafe: Writer -> CoreDefinition -> Bool
 def-frame-borrow-unsafe w0 d =
   list-non-empty (scheme-params (d.scheme))
-  || definition-uses-ev d
+  || worker-uses-ev w0 d
   || list-non-empty (runtime-givens w0 d)
   || list-non-empty (definition-value-dependencies w0 d)
   || list-non-empty (opening-value-types (d.openings))
@@ -1224,36 +1213,49 @@ collect-frame-unsafe-defs defs w0 acc = foldl (\acc d -> if def-frame-borrow-uns
 -- resident session and must retain the first build for later edits.
 settled-workers-with-plan-cached: CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> Option UnitIrCache -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
 settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-names =
-  let scope = tuning-lowering-scope tuning in
-  let allow-cross-def = lowering-scope-allows-cross-def scope in
-  let allow-cross-mod = lowering-scope-allows-cross-module scope in
-  let planned-tails = plan-tail-groups definitions info in
-  let new-tails = planned-tails.tail-groups in
-  let imported-borrows = if allow-cross-def then program-imported-borrows planned-tails else empty-imported-borrows in
-  let new-borrows = if allow-cross-def then compute-borrow-modes definitions new-tails imported-borrows else hash-map/empty in
-  let w0 = empty-writer-with-plan planned-tails NoInline in
-  let frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs definitions w0 hash-map/empty else hash-map/empty in
-  let new-frame-borrows = if allow-cross-def then compute-frame-borrows definitions new-borrows frame-unsafe else hash-map/empty in
-  let new-consumed = if allow-cross-def then compute-consumed-params definitions new-frame-borrows imported-borrows else hash-map/empty in
-  let new-arenas = compute-arena-phases definitions new-tails in
-  let new-concurrent = program-uses-concurrency definitions in
-  let imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty in
-  let raw-ret-uniq = if allow-cross-def then compute-returns-unique-seeded imported-unique definitions else hash-map/empty in
-  let new-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) raw-ret-uniq in
-  let new-ownership = OwnershipPlan {
-        borrows = new-borrows, frame-borrows = new-frame-borrows, consumed = new-consumed,
-        arenas = new-arenas, concurrent = new-concurrent, returns-unique = new-ret-uniq,
-        allow-cross-module = allow-cross-mod, local-lowering = bool/not allow-cross-def, has-view-proxies = program-uses-view-proxies definitions
-      } in
-  let planned = with-ownership-plan new-ownership planned-tails in
-  let usable = case (plan, cache) of
-        (NoInline, Some (UnitIrCache old-units old-tails old-ownership old-versions old-count)) ->
-          if old-count > 0 && same-tail-groups old-tails new-tails && same-ownership-plan definitions old-ownership new-ownership then
-            (old-units, with-versions old-versions planned)
-          else (hash-map/empty, planned)
-        other -> (hash-map/empty, planned) in
-  let retain = case cache of None -> False; Some _ -> True in
-  case usable of
+  settled-workers-with-plan-cached-anf None tuning plan definitions roots info cache dirty-names
+
+settled-workers-with-plan-cached-anf: Option AnfBundle -> CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> Option UnitIrCache -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
+settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots info cache dirty-names =
+  let
+    scope = tuning-lowering-scope tuning
+    allow-cross-def = lowering-scope-allows-cross-def scope
+    allow-cross-mod = lowering-scope-allows-cross-module scope
+    planned-tails = plan-tail-groups definitions info
+    new-tails = planned-tails.tail-groups
+    imported-borrows = if allow-cross-def then program-imported-borrows planned-tails else empty-imported-borrows
+    w0 = empty-writer-with-plan planned-tails NoInline
+    frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs definitions w0 hash-map/empty else hash-map/empty
+    imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty
+    anf-bundle = (case prebuilt-anf of Some b -> b; None -> anf-build-bundle definitions)
+    anf-sum = anf-bundle.abun-summary
+    new-concurrent = anf-summary-uses-concurrency anf-sum
+    has-vp-anf = anf-summary-uses-view-proxies anf-sum
+    has-par-anf = anf-summary-uses-par anf-sum
+    anf-own = anf-compute-all-ownership anf-bundle allow-cross-def new-tails imported-borrows frame-unsafe imported-unique (program-returns-unique info)
+    new-arenas = compute-arena-phases definitions new-tails
+    base-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) anf-own.aown-returns-unique
+    new-ret-uniq = if has-par-anf then hash-map/insert "#has-par" True base-ret-uniq else base-ret-uniq
+    new-ownership = OwnershipPlan {
+      borrows = anf-own.aown-borrows,
+      frame-borrows = anf-own.aown-frame-borrows,
+      consumed = anf-own.aown-consumed,
+      arenas = new-arenas,
+      concurrent = new-concurrent,
+      returns-unique = new-ret-uniq,
+      local-lowering = bool/not allow-cross-def,
+      allow-cross-module = allow-cross-mod,
+      has-view-proxies = has-vp-anf,
+    }
+    planned = with-ownership-plan new-ownership planned-tails
+    usable = case (plan, cache) of
+      (NoInline, Some (UnitIrCache old-units old-tails old-ownership old-versions old-count)) ->
+        if old-count > 0 && same-tail-groups old-tails new-tails && same-ownership-plan definitions old-ownership new-ownership then
+          (old-units, with-versions old-versions planned)
+        else (hash-map/empty, planned)
+      other -> (hash-map/empty, planned)
+    retain = case cache of None -> False; Some _ -> True
+  in case usable of
     (seed-units, seeded-info) ->
       settle-method-versions-cached retain tuning plan definitions roots seeded-info seed-units dirty-names
 #[diverges]
@@ -1262,7 +1264,8 @@ settle-method-versions-cached retain tuning plan definitions roots info seed-uni
   case workers-frontier-tuned retain tuning definitions seed-units dirty-names (demand-roots roots (empty-writer-with-plan info plan)) of
     (emitted, collected, emitted-n, reused-n) ->
       let after-info = writer-program emitted in
-      if length-nat (after-info.versions) == length-nat (info.versions) then
+      if length-nat (after-info.versions) == length-nat (info.versions)
+        || same-planned-class-slots (empty-writer-with-plan info plan) (empty-writer-with-plan after-info plan) (info.classes) then
         let next-cache = case collected of
               None -> empty-unit-ir-cache
               Some units -> UnitIrCache units (after-info.tail-groups) (program-ownership after-info) (after-info.versions) (emitted-n + reused-n) in
@@ -1361,11 +1364,12 @@ emit-runtime-library-with-object-mode: Bool -> CheckedProgram -> Option RuntimeO
 emit-runtime-library-with-object-mode inlining checked provider roots =
   let typed = checked.elaboration
       definitions = elaboration-core typed <> instance-definitions (elaboration-instances typed)
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some (root-symbols roots)) (elaboration-effects typed) hash-map/empty True (target-caps-of-wasm False) (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
+      (bindings, anf-bundle) = index-bindings-and-anf checked definitions
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) bindings [] provider (Some (root-symbols roots)) (elaboration-effects typed) hash-map/empty True (target-caps-of-wasm False) (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
       plan = inline-plan inlining definitions info
       exports = checked-c-exports (elaboration-bindings typed)
-  in case workers definitions (foreign-export-bridges exports (settled-workers-with-plan plan definitions (roots <> foreign-export-roots exports) info)) of
-    Writer next globals code [] layouts datas blk ptrs ibounds -> Ok (assemble-ir-module "" declarations (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage False "internal ") code "")
+  in case workers definitions (foreign-export-bridges exports (settled-workers-with-plan-tuned-anf (Some anf-bundle) default-tuning plan definitions (roots <> foreign-export-roots exports) info)) of
+    Writer next globals code [] layouts datas blk ptrs ibounds -> Ok (assemble-ir-module "" declarations (par-preamble datas.info definitions) (render-globals globals) (apply-entry-with-linkage False "internal ") code "")
     Writer next globals code errors layouts datas blk ptrs ibounds -> Err errors
 -- Public ABI bridges and their metadata share this checked physical plan.
 -- The parameter prefix includes eager method values, dictionaries and
@@ -1373,140 +1377,18 @@ emit-runtime-library-with-object-mode inlining checked provider roots =
 collect-program-test-attrs: list/List Module -> list/List (Span, String, TestSpec)
 collect-program-test-attrs ms = concat-map (\m -> declaration-test-attrs (module-decls m)) ms
 
-index-test-names: list/List (Span, String, TestSpec) -> HashMap String Bool -> HashMap String Bool
-index-test-names attrs acc = foldl (\acc triple -> case triple of (sp, name, tspec) -> hash-map/insert name True acc) acc attrs
-
-
-term-test-boundary-errors: String -> HashMap String Bool -> CoreTerm -> list/List Diagnostic
-term-test-boundary-errors caller test-set term = case term of
-  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map/lookup name test-set of
-    Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference test-only definition `", display-global-name name, "`"])]
-    None -> []
-  CQualifiedUse sp ty (GlobalSymbol name) role actuals evs -> case hash-map/lookup name test-set of
-    Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference test-only definition `", display-global-name name, "`"])]
-    None -> []
-  CApply sp ty f x -> term-test-boundary-errors caller test-set f <> term-test-boundary-errors caller test-set x
-  CApplyEff sp ty row f x -> term-test-boundary-errors caller test-set f <> term-test-boundary-errors caller test-set x
-  CErasedApply sp ty row f x -> term-test-boundary-errors caller test-set f <> term-test-boundary-errors caller test-set x
-  CDecision sp ty prop inner -> term-test-boundary-errors caller test-set inner
-  CScope sp ty r ev body -> term-test-boundary-errors caller test-set body
-  CMemoScope sp ty r body -> term-test-boundary-errors caller test-set body
-  CSpawn sp ty scope body -> term-test-boundary-errors caller test-set scope <> term-test-boundary-errors caller test-set body
-  CJoin sp ty scope hs -> term-test-boundary-errors caller test-set scope <> term-test-boundary-errors caller test-set hs
-  CWith sp ty g val body -> term-test-boundary-errors caller test-set val <> term-test-boundary-errors caller test-set body
-  CHandler sp ty ret ops -> term-test-boundary-errors caller test-set ret <> term-test-boundary-errors caller test-set ops
-  CHandle sp ty r eff h body -> term-test-boundary-errors caller test-set h <> term-test-boundary-errors caller test-set body
-  CHandlerOperation sp slot ps rt body rest -> term-test-boundary-errors caller test-set body <> term-test-boundary-errors caller test-set rest
-  CLambda sp ty pat body -> term-test-boundary-errors caller test-set body
-  CLet sp ty id n sc rhs body -> term-test-boundary-errors caller test-set rhs <> term-test-boundary-errors caller test-set body
-  CRecursiveFunctions sp ty binds body -> term-test-boundary-errors caller test-set binds <> term-test-boundary-errors caller test-set body
-  CRecursiveValues sp ty r binds body -> term-test-boundary-errors caller test-set binds <> term-test-boundary-errors caller test-set body
-  CRecursiveBinding id n val rest -> term-test-boundary-errors caller test-set val <> term-test-boundary-errors caller test-set rest
-  CIf sp ty cond yes no -> term-test-boundary-errors caller test-set cond <> term-test-boundary-errors caller test-set yes <> term-test-boundary-errors caller test-set no
-  CCase sp ty scrut alts -> term-test-boundary-errors caller test-set scrut <> term-test-boundary-errors caller test-set alts
-  CTuple sp ty items -> term-test-boundary-errors caller test-set items
-  CPolyIntro sp ty rs body -> term-test-boundary-errors caller test-set body
-  CPolyElim sp ty inner args -> term-test-boundary-errors caller test-set inner
-  CQualIntro sp ty givens body -> term-test-boundary-errors caller test-set body
-  CQualElim sp ty inner evs -> term-test-boundary-errors caller test-set inner
-  CPrimitive sp ty op args -> term-test-boundary-errors caller test-set args
-  CProved sp ty pf inner -> term-test-boundary-errors caller test-set inner
-  CRefine sp ty pf inner -> term-test-boundary-errors caller test-set inner
-  CRefineProof sp ty pf inner -> term-test-boundary-errors caller test-set inner
-  CForget sp ty inner -> term-test-boundary-errors caller test-set inner
-  CCast sp ty inner -> term-test-boundary-errors caller test-set inner
-  CRequire sp ty inner -> term-test-boundary-errors caller test-set inner
-  CDischarge sp ty pfs flag inner -> term-test-boundary-errors caller test-set inner
-  CGuard sp ty g body -> term-test-boundary-errors caller test-set g <> term-test-boundary-errors caller test-set body
-  CArgument sp a rest -> term-test-boundary-errors caller test-set a <> term-test-boundary-errors caller test-set rest
-  CAlternative sp pat body rest -> term-test-boundary-errors caller test-set body <> term-test-boundary-errors caller test-set rest
-  other -> []
-
-clauses-test-boundary-errors: String -> HashMap String Bool -> list/List CoreClause -> list/List Diagnostic
-clauses-test-boundary-errors caller test-set clauses = concat-map (\c -> case c of CoreClause _ _ body -> term-test-boundary-errors caller test-set body) clauses
-
-defs-test-boundary-errors: HashMap String Bool -> list/List CoreDefinition -> list/List Diagnostic
-defs-test-boundary-errors test-set defs = concat-map (\d ->
-  let name = (d: CoreDefinition).name in
-  case hash-map/lookup name test-set of
-    Some _ -> []
-    None -> clauses-test-boundary-errors name test-set d.clauses) defs
-
-
 check-test-boundary: CheckedProgram -> list/List Diagnostic
 check-test-boundary checked =
   let attrs = collect-program-test-attrs checked.surface.modules in
   case attrs of
     [] -> []
     _ : _ ->
-      let test-set = index-test-names attrs hash-map/empty in
-      defs-test-boundary-errors test-set (elaboration-core checked.elaboration)
+      let test-names = map (\triple -> case triple of (_, nm, _) -> nm) attrs
+          (terrs, _) = anf-check-test-and-bench-boundaries (elaboration-core checked.elaboration) test-names []
+      in terrs
 
--- Classify supported #[test] return types:
--- Int, Bool, Unit, Result e a, Effect.Test.Check, List Effect.Test.Check.
 collect-program-bench-attrs: list/List Module -> list/List (Span, String, BenchSpec)
 collect-program-bench-attrs ms = concat-map (\m -> declaration-bench-attrs (module-decls m)) ms
-
-index-bench-names: list/List (Span, String, BenchSpec) -> HashMap String Bool -> HashMap String Bool
-index-bench-names attrs acc = foldl (\acc triple -> case triple of (sp, name, bspec) -> hash-map/insert name True acc) acc attrs
-
-
-term-bench-boundary-errors: String -> HashMap String Bool -> CoreTerm -> list/List Diagnostic
-term-bench-boundary-errors caller bench-set term = case term of
-  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map/lookup name bench-set of
-    Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference bench-only definition `", display-global-name name, "`"])]
-    None -> []
-  CQualifiedUse sp ty (GlobalSymbol name) role actuals evs -> case hash-map/lookup name bench-set of
-    Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference bench-only definition `", display-global-name name, "`"])]
-    None -> []
-  CApply sp ty f x -> term-bench-boundary-errors caller bench-set f <> term-bench-boundary-errors caller bench-set x
-  CApplyEff sp ty row f x -> term-bench-boundary-errors caller bench-set f <> term-bench-boundary-errors caller bench-set x
-  CErasedApply sp ty row f x -> term-bench-boundary-errors caller bench-set f <> term-bench-boundary-errors caller bench-set x
-  CDecision sp ty prop inner -> term-bench-boundary-errors caller bench-set inner
-  CScope sp ty r ev body -> term-bench-boundary-errors caller bench-set body
-  CMemoScope sp ty r body -> term-bench-boundary-errors caller bench-set body
-  CSpawn sp ty scope body -> term-bench-boundary-errors caller bench-set scope <> term-bench-boundary-errors caller bench-set body
-  CJoin sp ty scope hs -> term-bench-boundary-errors caller bench-set scope <> term-bench-boundary-errors caller bench-set hs
-  CWith sp ty g val body -> term-bench-boundary-errors caller bench-set val <> term-bench-boundary-errors caller bench-set body
-  CHandler sp ty ret ops -> term-bench-boundary-errors caller bench-set ret <> term-bench-boundary-errors caller bench-set ops
-  CHandle sp ty r eff h body -> term-bench-boundary-errors caller bench-set h <> term-bench-boundary-errors caller bench-set body
-  CHandlerOperation sp slot ps rt body rest -> term-bench-boundary-errors caller bench-set body <> term-bench-boundary-errors caller bench-set rest
-  CLambda sp ty pat body -> term-bench-boundary-errors caller bench-set body
-  CLet sp ty id n sc rhs body -> term-bench-boundary-errors caller bench-set rhs <> term-bench-boundary-errors caller bench-set body
-  CRecursiveFunctions sp ty binds body -> term-bench-boundary-errors caller bench-set binds <> term-bench-boundary-errors caller bench-set body
-  CRecursiveValues sp ty r binds body -> term-bench-boundary-errors caller bench-set binds <> term-bench-boundary-errors caller bench-set body
-  CRecursiveBinding id n val rest -> term-bench-boundary-errors caller bench-set val <> term-bench-boundary-errors caller bench-set rest
-  CIf sp ty cond yes no -> term-bench-boundary-errors caller bench-set cond <> term-bench-boundary-errors caller bench-set yes <> term-bench-boundary-errors caller bench-set no
-  CCase sp ty scrut alts -> term-bench-boundary-errors caller bench-set scrut <> term-bench-boundary-errors caller bench-set alts
-  CTuple sp ty items -> term-bench-boundary-errors caller bench-set items
-  CPolyIntro sp ty rs body -> term-bench-boundary-errors caller bench-set body
-  CPolyElim sp ty inner args -> term-bench-boundary-errors caller bench-set inner
-  CQualIntro sp ty givens body -> term-bench-boundary-errors caller bench-set body
-  CQualElim sp ty inner evs -> term-bench-boundary-errors caller bench-set inner
-  CPrimitive sp ty op args -> term-bench-boundary-errors caller bench-set args
-  CProved sp ty pf inner -> term-bench-boundary-errors caller bench-set inner
-  CRefine sp ty pf inner -> term-bench-boundary-errors caller bench-set inner
-  CRefineProof sp ty pf inner -> term-bench-boundary-errors caller bench-set inner
-  CForget sp ty inner -> term-bench-boundary-errors caller bench-set inner
-  CCast sp ty inner -> term-bench-boundary-errors caller bench-set inner
-  CRequire sp ty inner -> term-bench-boundary-errors caller bench-set inner
-  CDischarge sp ty pfs flag inner -> term-bench-boundary-errors caller bench-set inner
-  CGuard sp ty g body -> term-bench-boundary-errors caller bench-set g <> term-bench-boundary-errors caller bench-set body
-  CArgument sp a rest -> term-bench-boundary-errors caller bench-set a <> term-bench-boundary-errors caller bench-set rest
-  CAlternative sp pat body rest -> term-bench-boundary-errors caller bench-set body <> term-bench-boundary-errors caller bench-set rest
-  other -> []
-
-clauses-bench-boundary-errors: String -> HashMap String Bool -> list/List CoreClause -> list/List Diagnostic
-clauses-bench-boundary-errors caller bench-set clauses = concat-map (\c -> case c of CoreClause _ _ body -> term-bench-boundary-errors caller bench-set body) clauses
-
-defs-bench-boundary-errors: HashMap String Bool -> HashMap String Bool -> list/List CoreDefinition -> list/List Diagnostic
-defs-bench-boundary-errors bench-set test-set defs = concat-map (\d ->
-  let name = (d: CoreDefinition).name in
-  let allowed = case hash-map/lookup name bench-set of
-        Some _ -> True
-        None -> case hash-map/lookup name test-set of Some _ -> True; None -> False in
-  if allowed then [] else clauses-bench-boundary-errors name bench-set d.clauses) defs
-
 
 check-bench-boundary: CheckedProgram -> list/List Diagnostic
 check-bench-boundary checked =
@@ -1514,9 +1396,10 @@ check-bench-boundary checked =
   case attrs of
     [] -> []
     _ : _ ->
-      let bench-set = index-bench-names attrs hash-map/empty
-          test-set = index-test-names (collect-program-test-attrs checked.surface.modules) hash-map/empty
-      in defs-bench-boundary-errors bench-set test-set (elaboration-core checked.elaboration)
+      let bench-names = map (\triple -> case triple of (_, nm, _) -> nm) attrs
+          test-names = map (\triple -> case triple of (_, nm, _) -> nm) (collect-program-test-attrs checked.surface.modules)
+          (_, berrs) = anf-check-test-and-bench-boundaries (elaboration-core checked.elaboration) test-names bench-names
+      in berrs
 
 runtime-source-export: String -> ForeignPlan -> Writer -> Writer
 runtime-source-export name plan writer = case writer.globals.source-trace of

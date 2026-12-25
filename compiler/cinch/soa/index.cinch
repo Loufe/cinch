@@ -45,11 +45,15 @@ export NodeId (..), node-id-raw, node-id-from-nat, node-id-to-nat
 export TokenId (..), token-id-raw, token-id-from-nat, token-id-to-nat
 export CellId (..), cell-id-raw, cell-id-from-nat, cell-id-to-nat
 export ExtraRange (..), extra-range-empty, extra-range-end, extra-range-is-empty
+export ValidIdx, to-valid-idx
 export OptIdx, NoIdx, SomeIdx, opt-idx-none-sentinel, opt-idx-to-option, opt-idx-from-option
 export NodeHeader, MkNodeHeader, node-header-tag, node-header-flags, node-header-arity,
   node-header-aux
-export pack-node-header, unpack-node-header, pack-opt-idx, unpack-opt-idx
-export OptIdxStep, OptStepNone, OptStepSome, HeaderStep, HStep
+export pack-node-header, unpack-node-header, repack-node-header, pack-opt-idx, unpack-opt-idx,
+  repack-opt-idx
+export OptIdxStep (..), HeaderStep (..)
+export unpack-opt-is-none, unpack-opt-valid, repack-opt-u64
+export unpack-header-tag, unpack-header-flags, unpack-header-arity, unpack-header-aux
 export ExtraPool (..), extra-empty, extra-with-capacity, extra-len, extra-get
 export extra-push, extra-push-pair, extra-push-triple, extra-push-all
 export extra-foldl-range, extra-foldr-range, extra-range-to-list, extra-range-slice
@@ -219,43 +223,65 @@ instance Show_ExtraRange: Show ExtraRange
 
 -- ------------------------------------------------------------------
 -- Sentinel-packed OptIdx via Represent OptIdx U64
+-- Exact bijection: 1 + |{ w: U64 | w /= 0xffffffffffffffff }| = 2^64
 -- ------------------------------------------------------------------
 
 opt-idx-none-sentinel: U64
 opt-idx-none-sentinel = 0xffffffffffffffff
 
+type ValidIdx = { w: U64 | w /= 18446744073709551615 }
+
+to-valid-idx: U64 -> ValidIdx
+to-valid-idx w =
+  if w == 18446744073709551615 then 0
+  else w
+
 data OptIdx
   | NoIdx: OptIdx
-  | SomeIdx: U64 -> OptIdx
+  | SomeIdx: ValidIdx -> OptIdx
 
-data OptIdxStep
-  | OptStepNone: OptIdxStep
-  | OptStepSome: U64 -> OptIdxStep
+data OptIdxStep = {
+  opt-is-none: Bool,
+  opt-valid: ValidIdx,
+}
 
 pack-opt-idx: OptIdx -> U64
 pack-opt-idx o = case o of
   NoIdx -> opt-idx-none-sentinel
-  SomeIdx w -> w
+  SomeIdx v -> v
 
 unpack-opt-idx: U64 -> OptIdxStep
-unpack-opt-idx w =
-  if eq-u64 w opt-idx-none-sentinel then OptStepNone
-  else OptStepSome w
+unpack-opt-idx w = OptIdxStep {
+  opt-is-none = eq-u64 w opt-idx-none-sentinel,
+  opt-valid = to-valid-idx w,
+}
 
 repack-opt-idx: U64 -> U64
 repack-opt-idx w = case unpack-opt-idx w of
-  OptStepNone -> opt-idx-none-sentinel
-  OptStepSome x -> x
+  OptIdxStep is-none v ->
+    if is-none then opt-idx-none-sentinel else v
+
+unpack-opt-is-none: U64 -> Bool
+unpack-opt-is-none w = eq-u64 w 18446744073709551615
+
+unpack-opt-valid: U64 -> U64
+unpack-opt-valid w = if eq-u64 w 18446744073709551615 then 0 else w
+
+repack-opt-u64: U64 -> U64
+repack-opt-u64 w =
+  if unpack-opt-is-none w then 18446744073709551615 else unpack-opt-valid w
 
 opt-idx-to-option: OptIdx -> Option U64
 opt-idx-to-option o = case o of
   NoIdx -> None
-  SomeIdx w -> Some w
+  SomeIdx v -> Some v
 
 opt-idx-from-option: Option U64 -> OptIdx
 opt-idx-from-option o = case o of
   None -> NoIdx
-  Some w -> SomeIdx w
+  Some w ->
+    if w == 18446744073709551615 then NoIdx
+    else SomeIdx w
 
 instance Eq_OptIdx: Eq OptIdx
   (==) a b = case a of
@@ -276,8 +302,24 @@ instance Show_OptIdx: Show OptIdx
 data NodeHeader
   | MkNodeHeader: U8 -> U8 -> U16 -> U32 -> NodeHeader
 
-data HeaderStep
-  | HStep: U8 -> U8 -> U16 -> U32 -> HeaderStep
+data HeaderStep = {
+  hstep-tag: U8,
+  hstep-flags: U8,
+  hstep-arity: U16,
+  hstep-aux: U32,
+}
+
+unpack-header-tag: U64 -> U8
+unpack-header-tag w = case unpack-node-header w of HeaderStep tag _ _ _ -> tag
+
+unpack-header-flags: U64 -> U8
+unpack-header-flags w = case unpack-node-header w of HeaderStep _ flags _ _ -> flags
+
+unpack-header-arity: U64 -> U16
+unpack-header-arity w = case unpack-node-header w of HeaderStep _ _ arity _ -> arity
+
+unpack-header-aux: U64 -> U32
+unpack-header-aux w = case unpack-node-header w of HeaderStep _ _ _ aux -> aux
 
 pack-node-header: U8 -> U8 -> U16 -> U32 -> U64
 pack-node-header tag flags arity aux =
@@ -295,11 +337,16 @@ unpack-node-header w =
     flags = wrapping-u64-to-u8 (bit-and-u64 (wrapping-shr-u64 w 48) 0xff)
     arity = wrapping-u64-to-u16 (bit-and-u64 (wrapping-shr-u64 w 32) 0xffff)
     aux = wrapping-u64-to-u32 (bit-and-u64 w 0xffffffff)
-  in HStep tag flags arity aux
+  in HeaderStep {
+    hstep-tag = tag,
+    hstep-flags = flags,
+    hstep-arity = arity,
+    hstep-aux = aux,
+  }
 
 repack-node-header: U64 -> U64
 repack-node-header w = case unpack-node-header w of
-  HStep tag flags arity aux -> pack-node-header tag flags arity aux
+  HeaderStep tag flags arity aux -> pack-node-header tag flags arity aux
 
 node-header-tag: NodeHeader -> U8
 node-header-tag h = case h of MkNodeHeader tag _ _ _ -> tag
@@ -333,41 +380,55 @@ extra-len pool = arraylist-length pool.words
 extra-get: ExtraPool -> U64 -> Option U64
 extra-get pool idx = arraylist-get pool.words idx
 
+extra-push-only: ExtraPool %1 -> U64 -> ExtraPool
+extra-push-only pool word = case pool of
+  ExtraPool ws -> ExtraPool { words = arraylist-push ws word }
+
 extra-push: ExtraPool %1 -> U64 -> (ExtraPool, U64)
-extra-push pool word = case pool of
-  ExtraPool ws ->
-    let
-      idx = arraylist-length ws
-      next = ExtraPool { words = arraylist-push ws word }
-    in (next, idx)
+extra-push pool word =
+  case extra-push-only pool word of
+    ExtraPool ws ->
+      let end = arraylist-length ws
+      in (ExtraPool { words = ws }, wrapping-sub-u64 end 1)
+
+extra-push-pair-only: ExtraPool %1 -> U64 -> U64 -> ExtraPool
+extra-push-pair-only pool a b = case pool of
+  ExtraPool ws -> ExtraPool { words = arraylist-push (arraylist-push ws a) b }
 
 extra-push-pair: ExtraPool %1 -> U64 -> U64 -> (ExtraPool, ExtraRange)
-extra-push-pair pool a b = case pool of
-  ExtraPool ws ->
-    let
-      start = arraylist-length ws
-      w1 = arraylist-push ws a
-      w2 = arraylist-push w1 b
-    in (ExtraPool { words = w2 }, ExtraRange { start = wrapping-u64-to-u32 start, len = 2 })
+extra-push-pair pool a b =
+  case extra-push-pair-only pool a b of
+    ExtraPool ws ->
+      let start = wrapping-sub-u64 (arraylist-length ws) 2
+      in (ExtraPool { words = ws }, ExtraRange { start = wrapping-u64-to-u32 start, len = 2 })
+
+extra-push-triple-only: ExtraPool %1 -> U64 -> U64 -> U64 -> ExtraPool
+extra-push-triple-only pool a b c = case pool of
+  ExtraPool ws -> ExtraPool { words = arraylist-push (arraylist-push (arraylist-push ws a) b) c }
 
 extra-push-triple: ExtraPool %1 -> U64 -> U64 -> U64 -> (ExtraPool, ExtraRange)
-extra-push-triple pool a b c = case pool of
-  ExtraPool ws ->
-    let
-      start = arraylist-length ws
-      w1 = arraylist-push ws a
-      w2 = arraylist-push w1 b
-      w3 = arraylist-push w2 c
-    in (ExtraPool { words = w3 }, ExtraRange { start = wrapping-u64-to-u32 start, len = 3 })
+extra-push-triple pool a b c =
+  case extra-push-triple-only pool a b c of
+    ExtraPool ws ->
+      let start = wrapping-sub-u64 (arraylist-length ws) 3
+      in (ExtraPool { words = ws }, ExtraRange { start = wrapping-u64-to-u32 start, len = 3 })
+
+list-len-u64-extra: List U64 -> U64 -> U64
+list-len-u64-extra xs acc = case xs of
+  Nil -> acc
+  Cons _ rest -> list-len-u64-extra rest (wrapping-add-u64 acc 1)
+
+extra-push-all-only: ExtraPool %1 -> List U64 -> ExtraPool
+extra-push-all-only pool items = case pool of
+  ExtraPool ws -> ExtraPool { words = foldl arraylist-push ws items }
 
 extra-push-all: ExtraPool %1 -> List U64 -> (ExtraPool, ExtraRange)
-extra-push-all pool items = case pool of
-  ExtraPool ws ->
-    let
-      start = arraylist-length ws
-      updated = foldl arraylist-push ws items
-      count = wrapping-sub-u64 (arraylist-length updated) start
-    in (ExtraPool { words = updated }, ExtraRange { start = wrapping-u64-to-u32 start, len = wrapping-u64-to-u32 count })
+extra-push-all pool items =
+  let count = list-len-u64-extra items 0
+  in case extra-push-all-only pool items of
+    ExtraPool ws ->
+      let start = wrapping-sub-u64 (arraylist-length ws) count
+      in (ExtraPool { words = ws }, ExtraRange { start = wrapping-u64-to-u32 start, len = wrapping-u64-to-u32 count })
 
 extra-range-slice: ExtraPool -> ExtraRange -> ArrayList U64
 extra-range-slice pool range = case arraylist-slice pool.words (u32-to-u64 range.start) (u32-to-u64 range.len) of

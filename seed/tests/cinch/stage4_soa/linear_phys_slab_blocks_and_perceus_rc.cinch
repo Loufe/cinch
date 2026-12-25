@@ -1,0 +1,81 @@
+import cinch/stage4/rewrite (simplify-ir-slab)
+import cinch/stage4/slab (
+  BlockId, BlockRow, IrInstId, freeze-ir-slab, ir-builder-emit, ir-builder-emit-live,
+  ir-builder-push-block, ir-builder-with-capacity, ir-cc-fast, ir-cc-lent, ir-op-add,
+  ir-op-alloc-ctor, ir-op-br-if-zero, ir-op-const-i64, ir-op-load-field, ir-op-mov, ir-op-param,
+  ir-op-rc-drop, ir-op-rc-reset, ir-op-rc-reuse-alloc, ir-op-rc-unique, ir-op-ret,
+  ir-op-store-field, ir-slab-block, ir-slab-block-count, ir-slab-len, ir-slab-live-after,
+  ir-slab-op
+)
+import cinch/stage4/verify (
+  FipReuse, NoAlloc, VerifyFailed, VerifyOk, count-ir-reuse-allocs, verify-alloc-budget
+)
+import data/machine (eq-u32, eq-u64, eq-u8, u8-to-u32)
+import data/option (None, Option, Some)
+
+main: Int
+main =
+  let
+    -- Build a 2-block FIP constructor-map PhysSlab via linear `IrSlabBuilder %1`:
+    -- Block 0: inspect uniqueness of `%arg0`, load field 0, add 0 (simplifies to `mov`!), branch
+    -- Block 1: reset + in-place `ir-op-rc-reuse-alloc`, store updated field, return
+    b0 = ir-builder-with-capacity 16
+    (b1, _) = ir-builder-emit-live b0 ir-op-param ir-cc-fast 0 0 0 1
+    (b2, _) = ir-builder-emit-live b1 ir-op-rc-unique ir-cc-lent 1 0 0 3
+    (b3, _) = ir-builder-emit-live b2 ir-op-load-field 1 2 0 0 7
+    (b4, _) = ir-builder-emit-live b3 ir-op-const-i64 1 3 0 0 15
+    (b5, _) = ir-builder-emit-live b4 ir-op-add 1 4 2 3 23
+    (b6, _) = ir-builder-emit-live b5 ir-op-br-if-zero 0 0 1 1 23
+    (b7, bid0) = ir-builder-push-block b6 (BlockRow {
+      blk-inst-start = 0,
+      blk-inst-len = 6,
+      blk-param-start = 0,
+      blk-term-op = u8-to-u32 ir-op-br-if-zero,
+    })
+    (b8, _) = ir-builder-emit-live b7 ir-op-rc-reset 1 5 0 1 17
+    (b9, _) = ir-builder-emit-live b8 ir-op-rc-reuse-alloc 1 6 5 1 48
+    (b10, _) = ir-builder-emit-live b9 ir-op-store-field 1 0 6 4 64
+    (b11, _) = ir-builder-emit b10 ir-op-ret ir-cc-fast 0 6 0
+    (b12, bid1) = ir-builder-push-block b11 (BlockRow {
+      blk-inst-start = 6,
+      blk-inst-len = 4,
+      blk-param-start = 1,
+      blk-term-op = u8-to-u32 ir-op-ret,
+    })
+    slab = freeze-ir-slab b12
+
+    -- Simplify algebraically (`v2 + 0 -> mov v2`) while preserving blocks & liveness masks!
+    rw = simplify-ir-slab slab
+    opt-slab = rw.rw-ir
+
+    ok-counts =
+      eq-u64 (ir-slab-len opt-slab) 10
+        && eq-u64 (ir-slab-block-count opt-slab) 2
+        && eq-u64 rw.rw-applied 1
+        && eq-u8 (ir-slab-op opt-slab (IrInstId 4)) ir-op-mov
+        && eq-u64 (ir-slab-live-after opt-slab (IrInstId 4)) 23
+        && eq-u64 (count-ir-reuse-allocs opt-slab) 1
+
+    ok-blocks = case (ir-slab-block opt-slab bid0, ir-slab-block opt-slab bid1) of
+      (Some r0, Some r1) ->
+        eq-u32 r0.blk-inst-start 0
+          && eq-u32 r0.blk-inst-len 6
+          && eq-u32 r1.blk-inst-start 6
+          && eq-u32 r1.blk-inst-len 4
+          && eq-u32 r1.blk-term-op (u8-to-u32 ir-op-ret)
+      _ -> False
+
+    -- In-place Perceus `rc-reuse-alloc` satisfies both `NoAlloc` and `FipReuse 0`!
+    ok-fip = (case verify-alloc-budget NoAlloc opt-slab 0 of VerifyOk -> True; _ -> False)
+      && (case verify-alloc-budget FipReuse opt-slab 0 of VerifyOk -> True; _ -> False)
+
+    -- Negative check: an uncompensated fresh `ir-op-alloc-ctor` fails `NoAlloc` and `FipReuse 0`!
+    nb0 = ir-builder-with-capacity 4
+    (nb1, _) = ir-builder-emit nb0 ir-op-alloc-ctor 1 0 1 0
+    (nb2, _) = ir-builder-emit nb1 ir-op-rc-drop 1 0 0 0
+    (nb3, _) = ir-builder-emit nb2 ir-op-ret 1 0 0 0
+    bad-slab = freeze-ir-slab nb3
+    ok-neg = (case verify-alloc-budget NoAlloc bad-slab 0 of VerifyFailed c -> eq-u64 c 1; _ -> False)
+      && (case verify-alloc-budget FipReuse bad-slab 0 of VerifyFailed c -> eq-u64 c 1; _ -> False)
+      && (case verify-alloc-budget FipReuse bad-slab 1 of VerifyOk -> True; _ -> False)
+  in if ok-counts && ok-blocks && ok-fip && ok-neg then 0 else 1

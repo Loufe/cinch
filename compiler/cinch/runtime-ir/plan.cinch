@@ -3,13 +3,13 @@ import cinch/builtin (array-type-name, cell-type-name)
 import cinch/builtin/names (state-effect-name)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/core/obligations (pattern-type)
-import cinch/core/ops (CoreClause, CoreDefinition, task-kind)
+import cinch/core/ops (CoreClause, CoreDefinition, opening-value-types, task-kind)
 import cinch/core/syntax (
   CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDischarge,
   CEGiven, CErasedApply, CForget, CGuard, CHandle, CHandler, CIf, CInt, CJoin, CLambda, CLet,
   CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof,
   CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim,
-  CQualIntro, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope,
+  CQualIntro, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope,
   CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEffect,
   CoreGiven, CorePattern, CoreTerm, NicheCtor, NicheData, PolyNicheData, UnboxedData, UniformData,
   UnpackedRecord, ValueData, ValueField, any-term-child, core-constructor-fields,
@@ -76,7 +76,7 @@ import text/lex/token (Span)
 import text/scan (string-contains, string-split-on, string-starts-with)
 import text/show (nat-to-string)
 
-export WorkerBinding (..), worker-binding, ArmPlan, BindingIndex (..), CallableBindings (..),
+export WorkerBinding (..), worker-binding, worker-uses-ev, ArmPlan, BindingIndex (..), CallableBindings (..),
   CaseDispatch, ChainDispatch, DataIndex (..), ForeignBindings (..), GlobalOutput (..),
   HeaderDispatch, ImmediateDispatch, InlinePlan (..), NoArm, NoInline, ProgramInfo (..),
   RuntimeContext (..), TagArm
@@ -98,8 +98,9 @@ export irrefutable-fields, is-operation-head, is-val-class, is-value-type, is-wa
   inttoptr-word, join, knot-slot-type, line, line-label, list-at-least-two, list-is-singleton,
   list-non-empty, list-null, load-loop-arguments, local, lookup-imm-bound, imm-word-bound,
   record-imm-bound, loop-metadata, named, nat-to-i64-clamped
-export number, padding-words, pattern-type, program-allows-cross-module, program-arch, program-borrow-modes,
-  program-has-view-proxies, program-local-lowering, program-ownership, program-returns-unique, program-wasm, program-wasm32,
+export number, padding-words, pattern-type, program-allows-cross-module, program-arch,
+  program-borrow-modes, program-has-view-proxies, program-is-concurrent, program-local-lowering,
+  program-ownership, program-returns-unique, program-uses-par, program-wasm, program-wasm32,
   program-word-bits, proof-stage-arities, quant-word-class, raw-integer, recursive-call, refuse,
   render-globals, representation
 export resolve-view-proxy, row-can-yield, row-guarded, runtime-givens, runtime-parameters,
@@ -506,6 +507,12 @@ program-local-lowering: ProgramInfo -> Bool
 program-local-lowering info = (program-ownership info).local-lowering
 program-has-view-proxies: ProgramInfo -> Bool
 program-has-view-proxies info = (program-ownership info).has-view-proxies
+program-uses-par: ProgramInfo -> Bool
+program-uses-par info = case hash-map/lookup "#has-par" (program-returns-unique info) of
+  Some True -> True
+  other -> False
+program-is-concurrent: ProgramInfo -> Bool
+program-is-concurrent info = (program-ownership info).concurrent
 program-allows-cross-module: ProgramInfo -> Bool
 program-allows-cross-module info = (program-ownership info).allow-cross-module
 exposed-worker: String -> list/List String -> Bool
@@ -985,6 +992,10 @@ worker-definition name w = case worker-binding name w of
 worker-binding: String -> Writer -> Option WorkerBinding
 worker-binding name w = case writer-program w of
   ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions borrows origins) versions provider exposed effects groups reclaim wasm32 reduction source-request -> hash-map/lookup name definitions
+worker-uses-ev: Writer -> CoreDefinition -> Bool
+worker-uses-ev w d = case worker-binding (d.name) w of
+  Some (WorkerBinding _ uses-ev _) -> uses-ev
+  None -> definition-uses-ev d
 join: list/List String -> String
 join words = string/join words ", "
 argument-words: list/List String -> list/List String
@@ -1735,7 +1746,7 @@ tail-move-call live locals roots w term =
                 || (arity < param-count && (has-val-ops || length-nat (proof-stage-arities (definition-parameters d) 0) /= 1))
                 || bool/not (list-null (scheme-requirements (d.scheme)))
                 || bool/not (list-null (d.givens))
-                || bool/not (list-null (d.openings))
+                || bool/not (list-null (opening-value-types (d.openings)))
                 || bool/not (list-null (definition-value-dependencies w d))
                 || uses-ev then None
               else (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
@@ -1750,6 +1761,23 @@ tail-move-call live locals roots w term =
                     Some (tail-move-call-args locals roots (args <> live) args mask has-borrow 0)
                 None -> None)
             None -> None))
+      CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence | role /= "foreign" && role /= "dictionary" && role /= "operation" ->
+        let args = arguments unwrapped []
+            arity = length-nat args
+        in if arity == 0 || list-null evidence then None
+        else (case worker-binding name w of
+          Some (WorkerBinding d uses-ev has-val-ops) ->
+            let param-count = length-nat (definition-parameters d) in
+            if arity > param-count
+              || (arity < param-count && (has-val-ops || length-nat (proof-stage-arities (definition-parameters d) 0) /= 1))
+              || length-nat evidence /= length-nat (runtime-givens w d)
+              || bool/not (list-null (opening-value-types (d.openings)))
+              || bool/not (list-null (definition-value-dependencies w d))
+              || uses-ev then None
+            else (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
+              Some _ -> Some (tail-move-call-args locals roots (args <> live) args [] False 0)
+              None -> None)
+          None -> None)
       other -> None)
 
 allocate-loop-arguments: list/List String -> Writer -> Writer

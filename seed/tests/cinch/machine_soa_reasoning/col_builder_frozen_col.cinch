@@ -1,0 +1,139 @@
+-- expect: run 0
+-- End-to-end `%1` linear `ColBuilder` -> O(1) `freeze-col` -> `Share`-safe
+-- `FrozenCol` round-tripping over zero-`Nat` `Bytes` (`len-i64`,
+-- `load-le32-at`, `store-le32-at`, `load-le64-at`, `store-le64-at`) and
+-- single-field `#[repr(unboxed)]` `RowId` termination without `#[diverges]`.
+
+import data/bytes (
+  get-u8-at, len-i64, load-le32-at, load-le64-at, new, set-u8-at, store-le32-at, store-le64-at
+)
+import data/machine (
+  bit-and-u64, bit-or-u64, eq-u16, eq-u32, eq-u64, eq-u8, ge-i64, le-i64, lt-u32, u16-to-u64,
+  u32-to-i64, u32-to-u64, u8-to-u64, wrapping-add-i64, wrapping-add-u32, wrapping-add-u64,
+  wrapping-mul-i64, wrapping-shl-u64, wrapping-shr-u64, wrapping-sub-i64, wrapping-u64-to-u16,
+  wrapping-u64-to-u32, wrapping-u64-to-u8
+)
+import data/option (None, Option, Some)
+
+foreign import ccall "cinch.runtime.bytesEnsureUnique" bytes-ensure-unique: Bytes -> Bytes
+
+#[repr(unboxed)]
+data RowId
+  | RowId: U32 -> RowId
+
+row-id-raw: RowId -> U32
+row-id-raw r = case r of RowId w -> w
+
+row-id-next: RowId -> RowId
+row-id-next r = RowId (wrapping-add-u32 (row-id-raw r) 1)
+
+data Row16 = {
+  r-tag: U8,
+  r-flags: U8,
+  r-arity: U16,
+  r-aux: U32,
+  r-payload: U64,
+}
+
+data RowColBuilder
+  | MkRowColBuilder: Bytes -> U32 -> U32 -> RowColBuilder
+
+data FrozenRowCol
+  | MkFrozenRowCol: Bytes -> U32 -> FrozenRowCol
+
+poke-u64-i64: Bytes -> I64 -> U64 -> Unit
+poke-u64-i64 buf off v =
+  let n = len-i64 buf
+  in if ge-i64 n 8 && ge-i64 off 0 && le-i64 off (wrapping-sub-i64 n 8) then
+    store-le64-at buf off v
+  else ()
+
+peek-u64-i64: Bytes -> I64 -> U64
+peek-u64-i64 buf off =
+  let n = len-i64 buf
+  in if ge-i64 n 8 && ge-i64 off 0 && le-i64 off (wrapping-sub-i64 n 8) then
+    load-le64-at buf off
+  else 0
+
+poke-row16: Bytes -> I64 -> Row16 -> Unit
+poke-row16 buf off row =
+  if ge-i64 off 0 && le-i64 off 1048576 then
+    let
+      hdr = bit-or-u64
+        (bit-or-u64 (u8-to-u64 row.r-tag) (wrapping-shl-u64 (u8-to-u64 row.r-flags) 8))
+        (bit-or-u64 (wrapping-shl-u64 (u16-to-u64 row.r-arity) 16) (wrapping-shl-u64 (u32-to-u64 row.r-aux) 32))
+      _ = poke-u64-i64 buf off hdr
+      _ = poke-u64-i64 buf (wrapping-add-i64 off 8) row.r-payload
+    in ()
+  else ()
+
+peek-row16: Bytes -> I64 -> Row16
+peek-row16 buf off =
+  if ge-i64 off 0 && le-i64 off 1048576 then
+    let
+      hdr = peek-u64-i64 buf off
+      pay = peek-u64-i64 buf (wrapping-add-i64 off 8)
+    in Row16 {
+      r-tag = wrapping-u64-to-u8 (bit-and-u64 hdr 0xff),
+      r-flags = wrapping-u64-to-u8 (bit-and-u64 (wrapping-shr-u64 hdr 8) 0xff),
+      r-arity = wrapping-u64-to-u16 (bit-and-u64 (wrapping-shr-u64 hdr 16) 0xffff),
+      r-aux = wrapping-u64-to-u32 (wrapping-shr-u64 hdr 32),
+      r-payload = pay,
+    }
+  else Row16 { r-tag = 0, r-flags = 0, r-arity = 0, r-aux = 0, r-payload = 0 }
+
+row-cbuild-new: RowColBuilder
+row-cbuild-new = MkRowColBuilder (new 1024) 0 64
+
+row-cbuild-push: RowColBuilder %1 -> Row16 -> (RowColBuilder, RowId)
+row-cbuild-push bld row = case bld of
+  MkRowColBuilder buf len cap ->
+    let idx-i64 = u32-to-i64 len
+    in if lt-u32 len cap && le-i64 idx-i64 65536 then
+      let
+        u = bytes-ensure-unique buf
+        off = wrapping-mul-i64 idx-i64 16
+        _ = poke-row16 u off row
+      in (MkRowColBuilder u (wrapping-add-u32 len 1) cap, RowId len)
+    else (MkRowColBuilder buf len cap, RowId len)
+
+row-freeze-col: RowColBuilder %1 -> FrozenRowCol
+row-freeze-col bld = case bld of
+  MkRowColBuilder buf len _ -> MkFrozenRowCol buf len
+
+row-fcol-get: FrozenRowCol -> RowId -> Option Row16
+row-fcol-get col rid = case col of
+  MkFrozenRowCol buf len ->
+    let raw = row-id-raw rid
+    in if lt-u32 raw len then
+      let idx-i64 = u32-to-i64 raw
+      in if le-i64 idx-i64 65536 then
+        Some (peek-row16 buf (wrapping-mul-i64 idx-i64 16))
+      else None
+    else None
+
+-- Terminating loop over `#[repr(unboxed)] RowId` with ZERO `#[diverges]`:
+sum-frozen-payloads: RowId -> RowId -> FrozenRowCol -> U64 -> U64
+sum-frozen-payloads cur lim col acc =
+  if lt-u32 (row-id-raw cur) (row-id-raw lim) then
+    let delta = case row-fcol-get col cur of
+          Some r -> r.r-payload
+          None -> 0
+    in sum-frozen-payloads (row-id-next cur) lim col (wrapping-add-u64 acc delta)
+  else acc
+
+main: [IO] Int
+main =
+  let
+    b0 = row-cbuild-new
+    (b1, id0) = row-cbuild-push b0 (Row16 { r-tag = 3, r-flags = 5, r-arity = 2, r-aux = 1001, r-payload = 100 })
+    (b2, id1) = row-cbuild-push b1 (Row16 { r-tag = 7, r-flags = 1, r-arity = 9, r-aux = 2002, r-payload = 250 })
+    (b3, id2) = row-cbuild-push b2 (Row16 { r-tag = 11, r-flags = 4, r-arity = 0, r-aux = 3003, r-payload = 650 })
+    frozen = row-freeze-col b3
+    total = sum-frozen-payloads (RowId 0) (RowId 3) frozen 0
+    ok-row1 = case row-fcol-get frozen id1 of
+      Some r ->
+        eq-u8 r.r-tag 7 && eq-u8 r.r-flags 1 && eq-u16 r.r-arity 9 && eq-u32 r.r-aux 2002 && eq-u64 r.r-payload 250
+      None -> False
+    ok-ids = eq-u32 (row-id-raw id0) 0 && eq-u32 (row-id-raw id2) 2
+  in if eq-u64 total 1000 && ok-row1 && ok-ids then 0 else 1

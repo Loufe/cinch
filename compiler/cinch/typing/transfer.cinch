@@ -3,52 +3,158 @@
 -- closure nor interrupting evaluation of a later argument is a transfer.
 import algebra/semigroup
 import cinch/core/syntax (
-  CApply, CArgument, CIf, CLocal, CPAs, CPVar, CPWild, CQualifiedUse, CUse, CorePattern, CoreTerm, core-effects, core-type
+  CApply, CArgument, CIf, CLocal, CPAs, CPVar, CPWild, CQualifiedUse, CUse, CoreConstructor,
+  CoreData, CorePattern, CoreTerm, core-constructor-fields, core-data-constructors,
+  core-data-params, core-effects, core-type
 )
 import cinch/nominal (GlobalSymbol)
-import cinch/type (arrow-shape, closure-parts, deferral-parts, qualified-closure)
-import cinch/type/subst (borrow-type-parts)
+import cinch/type (
+  arrow-shape, closure-parts, deferral-parts, qualified-closure, strip-via, substitute-bound
+)
+import cinch/type/subst (borrow-type-parts, refinement-view)
 import cinch/type/syntax (
-  ArrowUsage, KType, UApp, UArg, UFun, UFunEff, UPi, UProofFun, URigid, UTuple,
-  UType, UUsageArrow, UsageAffine, UsageMany, UsageOne, arrow-usage-text
+  ArrowUsage, KType, Quant, UApp, UArg, UCon, UFun, UFunEff, UPi, UProofFun, URefine, URigid,
+  UTuple, UType, UUsageArrow, UsageAffine, UsageMany, UsageOne, arrow-usage-text
 )
 import cinch/typing/context (
   ResumingContext, TypingContext, context-has-type-mults, context-type-mult, empty-row,
   interrupts-usage, local-use-count, usage-detail, use-count-fits
 )
 import cinch/typing/mult (contains-closure, join-runtime-usage, usage-at-least-as-strict)
+import cinch/usage (usage-fields-for)
 import data/bool (not)
 import data/hash-map as hash-map
+import data/list (concat-map, length-nat, map)
 import data/list as list
+import data/option (None, Option, Some)
 import text/lex/token (Span)
 
 export track-captures, restrictions, call-error, tuple-error, bind-partial, escape-error, bind-parameter, closure-error
 
 -- The domain of a restricted arrow can carry abstract owned payloads.
--- A type variable behind a borrow or a computation is not such a payload.
+-- A type variable behind a borrow or a computation, or a phantom type
+-- parameter of a known data declaration (e.g. `ColBuilder idx a %1`),
+-- is not such an owned payload.
 #[diverges]
-payloads: ArrowUsage -> UType -> list/List (Nat, ArrowUsage)
-payloads usage ty = case (borrow-type-parts ty, deferral-parts ty) of
-  (None, None) -> case ty of
-    URigid id name level KType -> [(id, usage)]
-    UApp f x -> payloads usage f <> payloads usage x
-    UTuple fields -> payloads usage fields
-    UArg first rest -> payloads usage first <> payloads usage rest
-    _ -> []
+payload-base: UType -> UType
+payload-base ty = case refinement-view (strip-via ty) of
+  URefine _ _ carrier _ -> payload-base carrier
+  other -> other
+
+#[diverges]
+payload-spine: UType -> list/List UType -> (UType, list/List UType)
+payload-spine ty args = case payload-base ty of
+  UApp f x -> payload-spine f (x : args)
+  other -> (other, args)
+
+payload-actual-pairs: list/List Quant -> list/List UType -> list/List (Nat, UType)
+payload-actual-pairs qs args = case (qs, args) of
+  (q : rest, a : more) -> ((q: Quant).id, a) : payload-actual-pairs rest more
   _ -> []
 
 #[diverges]
-restrictions: UType -> list/List (Nat, ArrowUsage)
-restrictions ty =
+payload-mentions-rigid: UType -> Bool
+payload-mentions-rigid raw-ty =
+  let ty = payload-base raw-ty in
+  case (borrow-type-parts ty, deferral-parts ty) of
+    (None, None) -> case ty of
+      URigid _ _ _ KType -> True
+      UTuple fields -> payload-mentions-rigid fields
+      UArg first rest -> payload-mentions-rigid first || payload-mentions-rigid rest
+      UApp f x -> payload-mentions-rigid f || payload-mentions-rigid x
+      _ -> False
+    _ -> False
+
+#[diverges]
+same-payload-type: UType -> UType -> Bool
+same-payload-type left right =
+  case (payload-base left, payload-base right) of
+    (UCon a _, UCon b _) -> a == b
+    (URigid a _ _ _, URigid b _ _ _) -> a == b
+    (UApp f1 x1, UApp f2 x2) -> same-payload-type f1 f2 && same-payload-type x1 x2
+    (UTuple a, UTuple b) -> same-payload-type a b
+    (UArg h1 t1, UArg h2 t2) -> same-payload-type h1 h2 && same-payload-type t1 t2
+    _ -> False
+
+seen-payload-type: UType -> list/List UType -> Bool
+seen-payload-type needle seen = case seen of
+  [] -> False
+  first : rest -> same-payload-type needle first || seen-payload-type needle rest
+
+#[diverges]
+payloads-list: TypingContext -> Nat -> ArrowUsage -> list/List UType -> list/List UType -> list/List (Nat, ArrowUsage) -> (list/List UType, list/List (Nat, ArrowUsage))
+payloads-list context fuel usage seen items acc = case items of
+  [] -> (seen, acc)
+  first : rest ->
+    let (seen1, found) = payloads-step context fuel usage seen first
+    in payloads-list context fuel usage seen1 rest (acc <> found)
+
+#[diverges]
+payloads-step: TypingContext -> Nat -> ArrowUsage -> list/List UType -> UType -> (list/List UType, list/List (Nat, ArrowUsage))
+payloads-step context fuel usage seen raw-ty =
+  if fuel == 0 || not (payload-mentions-rigid raw-ty) then (seen, [])
+  else
+    let ty = payload-base raw-ty in
+    if seen-payload-type ty seen then (seen, [])
+    else
+      let seen0 = ty : seen in
+      case (borrow-type-parts ty, deferral-parts ty) of
+        (None, None) -> case ty of
+          URigid id _ _ KType -> (seen0, [(id, usage)])
+          UTuple fields -> payloads-step context (fuel - 1) usage seen0 fields
+          UArg first rest ->
+            let
+              (seen1, a) = payloads-step context (fuel - 1) usage seen0 first
+              (seen2, b) = payloads-step context (fuel - 1) usage seen1 rest
+            in (seen2, a <> b)
+          UApp _ _ ->
+            let (head, args) = payload-spine ty []
+                next-fuel = fuel - 1
+            in case head of
+              UCon name _ -> case hash-map/lookup name (context.data-map) of
+                Some d ->
+                  if length-nat args == length-nat (core-data-params d) then
+                    case core-data-constructors d of
+                      [] -> (case hash-map/lookup name (context.usage) of
+                        Some shape -> (case usage-fields-for shape args of
+                          Some fields -> payloads-list context next-fuel usage seen0 fields []
+                          None -> payloads-list context next-fuel usage seen0 args [])
+                        None -> payloads-list context next-fuel usage seen0 args [])
+                      ctors ->
+                        let pairs = payload-actual-pairs (core-data-params d) args
+                            ctor-fields = concat-map (\c -> map (substitute-bound pairs) (core-constructor-fields c)) ctors
+                        in payloads-list context next-fuel usage seen0 ctor-fields []
+                  else payloads-list context next-fuel usage seen0 args []
+                None -> (case hash-map/lookup name (context.usage) of
+                  Some shape -> (case usage-fields-for shape args of
+                    Some fields -> payloads-list context next-fuel usage seen0 fields []
+                    None -> payloads-list context next-fuel usage seen0 args [])
+                  None -> payloads-list context next-fuel usage seen0 args [])
+              _ ->
+                let
+                  (seen1, h-res) = payloads-step context next-fuel usage seen0 head
+                  (seen2, a-res) = payloads-list context next-fuel usage seen1 args []
+                in (seen2, h-res <> a-res)
+          _ -> (seen0, [])
+        _ -> (seen0, [])
+
+payloads: TypingContext -> ArrowUsage -> UType -> list/List (Nat, ArrowUsage)
+payloads context usage ty =
+  let (_, found) = payloads-step context 16 usage [] ty
+  in found
+
+#[diverges]
+restrictions: TypingContext -> UType -> list/List (Nat, ArrowUsage)
+restrictions context ty =
   let collect = \dom rest -> case ty of
-        UUsageArrow UsageOne _ -> payloads UsageOne dom <> restrictions rest
-        UUsageArrow UsageAffine _ -> payloads UsageAffine dom <> restrictions rest
-        _ -> restrictions rest
+        UUsageArrow UsageOne _ -> payloads context UsageOne dom <> restrictions context rest
+        UUsageArrow UsageAffine _ -> payloads context UsageAffine dom <> restrictions context rest
+        _ -> restrictions context rest
   in case arrow-shape ty of
     UFun dom rest -> collect dom rest
     UFunEff dom row rest -> collect dom rest
     UPi id name dom row rest -> collect dom rest
-    UProofFun prop row rest -> restrictions rest
+    UProofFun prop row rest -> restrictions context rest
     _ -> []
 
 function-result: UType -> Bool

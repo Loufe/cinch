@@ -110,6 +110,31 @@ fn plan(payload: usize, ext: bool) -> Option<Layout> {
     Layout::from_size_align(payload.checked_add(prefix)?, 8).ok()
 }
 
+/// Whether a shaped block (`KIND_CTOR`, `KIND_CLOSURE`, `KIND_DICT`) may hold
+/// any counted pointer slots. Pure-scalar blocks (`shape_field_mask == 0`, or
+/// an escaped descriptor with an all-zero mask) hold zero heap references, so
+/// an active bump arena skips pushing them onto its counted-teardown list.
+#[inline(always)]
+unsafe fn shaped_has_counted_slots(field: u32, ext: Option<u64>) -> bool {
+    if !shape_escaped(field) {
+        return shape_field_mask(field) != 0;
+    }
+    let Some(desc_addr) = ext else {
+        return true;
+    };
+    let desc = desc_addr as usize as *const u64;
+    let words = unsafe { *desc.add(DESC_WORDS_WORD) };
+    let mask_words = words.div_ceil(64) as usize;
+    let mut i = 0;
+    while i < mask_words {
+        if unsafe { *desc.add(DESC_MASK_WORD + i) } != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Allocate the backing memory of a block, write `ext` (when given) and
 /// `header`, and account for it. Returns the payload pointer. A payload
 /// too large for any allocation layout is the heap `Exhausted` exit; the
@@ -140,11 +165,13 @@ unsafe fn allocate_block(payload: usize, header: u64, ext: Option<u64>, immortal
     let kind = header_kind(header);
     if !zeroed && matches!(kind, KIND_CTOR | KIND_CLOSURE | KIND_DICT) {
         let prefix = layout.size() - payload;
-        if let Some(p) = unsafe { crate::arena::serve(layout.size(), prefix) } {
+        let field = header_layout(header);
+        let has_counted = unsafe { shaped_has_counted_slots(field, ext) };
+        if let Some(p) = unsafe { crate::arena::serve(layout.size(), prefix, has_counted) } {
             if let Some(x) = ext {
                 unsafe { p.sub(prefix).cast::<u64>().write(x) };
             }
-            unsafe { write_header(p, crate::arena::arena_header(kind, header_layout(header))) };
+            unsafe { write_header(p, crate::arena::arena_header(kind, field)) };
             crate::alloc_kinds::note_arena(kind, layout.size());
             return p;
         }
@@ -290,7 +317,8 @@ pub unsafe fn allocate_ctor_fixed<const PAYLOAD: usize>(field: u32) -> *mut u8 {
 
 #[inline(never)]
 unsafe fn allocate_ctor_fixed_slow<const PAYLOAD: usize>(field: u32, hdr: u64, total: usize) -> *mut u8 {
-    if let Some(p) = unsafe { crate::arena::serve(total, HEADER_BYTES) } {
+    let has_counted = shape_field_mask(field) != 0;
+    if let Some(p) = unsafe { crate::arena::serve(total, HEADER_BYTES, has_counted) } {
         unsafe { write_header(p, crate::arena::arena_header(KIND_CTOR, field)) };
         crate::alloc_kinds::note_arena(KIND_CTOR, total);
         return p;

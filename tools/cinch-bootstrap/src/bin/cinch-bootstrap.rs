@@ -26,6 +26,7 @@ fn main() -> ExitCode {
             "set-opt-iface-hash" => return run_set_opt_iface_hash(&args[1..]),
             "merge-roots" => return run_merge_roots(&args[1..]),
             "add-roots" => return run_add_roots(&args[1..]),
+            "write-pins" => return run_write_pins(&args[1..]),
             "cache" => return run_cache(&args[1..]),
             _ => {}
         }
@@ -442,6 +443,103 @@ fn run_pack_interfaces(args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("pack-interfaces: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_write_pins(args: &[String]) -> ExitCode {
+    let mut rev_arg: Option<String> = None;
+    let mut desc_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: cinch-bootstrap write-pins [--revision <git-rev>] [--description <text>]\n\n\
+                     Resolves <git-rev> (default: HEAD) to a 40-char commit SHA, extracts its native\n\
+                     seed/stdlib archive, computes the exact source_sha256, and writes both\n\
+                     compiler/pins/stage0.lock.json and compiler/pins/library-provider.lock.json."
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--revision" => {
+                i += 1;
+                rev_arg = args.get(i).cloned();
+            }
+            "--description" => {
+                i += 1;
+                desc_arg = args.get(i).cloned();
+            }
+            other if rev_arg.is_none() && !other.starts_with('-') => {
+                rev_arg = Some(other.to_string());
+            }
+            other => {
+                eprintln!("write-pins: unrecognized argument: {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let res = (|| -> Result<(), String> {
+        let ctx = BootstrapContext::from_env();
+        let rev_spec = rev_arg.as_deref().unwrap_or("HEAD");
+        let rev_out = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", &format!("{rev_spec}^{{commit}}")])
+            .current_dir(&ctx.root)
+            .output()
+            .map_err(|e| format!("git rev-parse: {e}"))?;
+        if !rev_out.status.success() {
+            return Err(format!(
+                "git rev-parse {rev_spec} failed: {}",
+                String::from_utf8_lossy(&rev_out.stderr).trim()
+            ));
+        }
+        let commit = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+        let archive = ctx.native_source_archive(&commit)?;
+        let tmp_dir = ctx
+            .build
+            .join(format!("pin-hash-{}.tmp", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("create {}: {e}", tmp_dir.display()))?;
+        let extract_res = (|| -> Result<String, String> {
+            cinch_bootstrap::tar::extract_safe(&archive, &tmp_dir)?;
+            let sources = ctx.seed_sources(&tmp_dir)?;
+            Ok(bootstrap::source_hash(&sources))
+        })();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let source_sha = extract_res?;
+
+        let old_lock = ctx.library_provider_lock().ok();
+        let abi = old_lock
+            .as_ref()
+            .and_then(|l| l.get_i64("runtime_abi"))
+            .unwrap_or(10);
+        let base_desc = desc_arg.unwrap_or_else(|| {
+            format!("ABI {abi} pinned snapshot at {}.", &commit[..12.min(commit.len())])
+        });
+        for (rel, role_desc) in [
+            ("compiler/pins/stage0.lock.json", base_desc.replace("pinned snapshot", "stage0")),
+            (
+                "compiler/pins/library-provider.lock.json",
+                base_desc.replace("pinned snapshot", "library-provider"),
+            ),
+        ] {
+            let doc = format!(
+                "{{\n  \"commit\": \"{commit}\",\n  \"description\": {},\n  \"revision\": \"{commit}\",\n  \"runtime_abi\": {abi},\n  \"schema\": 1,\n  \"source_hash\": \"{source_sha}\",\n  \"source_sha256\": \"{source_sha}\"\n}}\n",
+                Json::Str(role_desc).to_canonical()
+            );
+            let dst = ctx.root.join(rel);
+            fs::write(&dst, doc).map_err(|e| format!("write {}: {e}", dst.display()))?;
+        }
+        println!("write-pins: updated stage0.lock.json & library-provider.lock.json -> commit={commit} source_sha256={source_sha}");
+        Ok(())
+    })();
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("write-pins: {e}");
             ExitCode::from(1)
         }
     }

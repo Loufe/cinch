@@ -152,3 +152,86 @@ fn shared_index_conversions_preserve_signed_range_and_overflow_results() {
     assert_eq!(common::run(&dir, "Main.cinch"), 42);
     common::cleanup(&dir);
 }
+
+#[test]
+fn self_hosted_stage4_linear_phys_slab_blocks_and_perceus_rc_zero_leaks() {
+    let root = repo_root();
+    let dir =
+        std::env::temp_dir().join(format!("cinch-stage4-phys-slab-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+    for rel in [
+        "cinch/soa/index.cinch",
+        "cinch/soa/storable.cinch",
+        "cinch/stage4/slab.cinch",
+        "cinch/stage4/verify.cinch",
+        "cinch/stage4/rewrite.cinch",
+    ] {
+        copy_compiler_module(&root, &dir, rel);
+    }
+
+    let main_src =
+        common::cinch_corpus::source("stage4_soa", "linear_phys_slab_blocks_and_perceus_rc");
+    std::fs::write(dir.join("Main.cinch"), main_src).expect("write Main.cinch");
+
+    let exe = common::build_executable(&dir, "Main.cinch", "stage4_phys_slab_app")
+        .unwrap_or_else(|e| panic!("stage4_soa phys_slab build failed:\n{e}"));
+    let out = Command::new(&exe)
+        .env("CINCH_RC_DEBUG", "1")
+        .env("CINCH_LEAK_CHECK", "1")
+        .output()
+        .expect("run stage4_phys_slab_app");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("leaked=0") || !stderr.contains("leaked="),
+        "stage4_phys_slab_app: expected zero leaks, got stderr:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(0), "stage4_phys_slab_app must exit 0");
+}
+
+#[test]
+fn self_hosted_phase4_anf_opt_cqc3_and_cpk_writer_zero_leaks() {
+    let root = repo_root();
+    let dir = std::env::temp_dir().join(format!("cinch-phase4-soa-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+    for rel in [
+        "cinch/soa/index.cinch",
+        "cinch/soa/storable.cinch",
+        "cinch/soa/type-id.cinch",
+        "cinch/soa/sym-pool.cinch",
+        "cinch/soa/table.cinch",
+        "cinch/anf/slab.cinch",
+        "cinch/anf/opt.cinch",
+        "cinch/packed-body.cinch",
+        "cinch/document.cinch",
+        "cinch/package-write.cinch",
+        "cinch/lowering-scope.cinch",
+        "cinch/query/types.cinch",
+        "cinch/query/codec.cinch",
+    ] {
+        copy_compiler_module(&root, &dir, rel);
+    }
+
+    let main_src =
+        common::cinch_corpus::source("stage4_soa", "phase4_anf_opt_cqc3_cpk_zero_leaks");
+    std::fs::write(dir.join("Main.cinch"), main_src).expect("write Main.cinch");
+
+    let exe = common::build_executable(&dir, "Main.cinch", "phase4_soa_app")
+        .unwrap_or_else(|e| panic!("phase4_soa build failed:\n{e}"));
+    let out = Command::new(&exe)
+        .env("CINCH_RC_DEBUG", "1")
+        .env("CINCH_LEAK_CHECK", "1")
+        .output()
+        .expect("run phase4_soa_app");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("leaked=0") || !stderr.contains("leaked="),
+        "phase4_soa_app: expected zero leaks, got stderr:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(0), "phase4_soa_app must exit 0");
+}

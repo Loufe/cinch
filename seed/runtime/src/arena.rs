@@ -88,16 +88,21 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use crate::block::RC_IMMORTAL;
 use crate::small;
 
-/// The chunk header: the next chunk of the same arena, and the data
-/// area's size in bytes. The data area follows at [`CHUNK_HEADER`].
+/// The chunk header: the next chunk of the same arena, the data area's
+/// capacity and bytes handed out, and the starting index in `Arena::grants`
+/// for `O(chunks + log K)` `owns_ptr` evacuation queries. The data area
+/// follows at [`CHUNK_HEADER`].
 struct Chunk {
     next: *mut Chunk,
     bytes: usize,
+    used: usize,
+    grants_start: usize,
+    grants_end: usize,
 }
 
-/// The bytes the chunk header takes before its data area. Two words, so
-/// the data area is 8-aligned like the chunk allocation itself.
-const CHUNK_HEADER: usize = 16;
+/// The bytes the chunk header takes before its data area. Five words padded
+/// to 40 bytes (multiple of 8), so the data area keeps 8-byte alignment.
+const CHUNK_HEADER: usize = std::mem::size_of::<Chunk>();
 
 /// The smallest chunk, and the size the first chunk starts from when the
 /// caller asks for less: 64 KiB of constructor cells.
@@ -126,11 +131,17 @@ pub struct Arena {
     blocks: u64,
     /// Bytes granted, prefix and payload, folded into [`stats`] at leave.
     bytes: u64,
-    /// The payload pointer and payload byte length of every served block, in allocation order.
-    /// Teardown walks this list and drops each block's counted children;
-    /// `evacuate` queries payload byte sizes from it.
-    served: Vec<(*mut u8, usize)>,
-    /// Prefix of `served` whose heap children have already been marked
+    /// Payload pointers of served blocks whose layout descriptor contains at
+    /// least one counted pointer slot. Pure-scalar blocks (`shape_field_mask == 0`)
+    /// skip this list completely so `mark_mt_all_active` and `leave_inner` do
+    /// zero per-block header reads or child drops on pointer-free allocations.
+    served_counted: Vec<*mut u8>,
+    /// Monotonically sorted `(payload_ptr, payload_bytes)` slices per chunk,
+    /// dropped wholesale in one `dealloc` at `leave_inner` with zero iteration,
+    /// and binary-searched by `owns_ptr` only when `p` falls inside a chunk's
+    /// `[data .. data + used)` address range.
+    grants: Vec<(*mut u8, usize)>,
+    /// Prefix of `served_counted` whose heap children have already been marked
     /// atomic (`cinch_mark_mt`) before a parallel publication.
     marked_up_to: usize,
     /// Optional byte budget cap (`0` = unlimited). When nonzero, exceeding
@@ -280,12 +291,12 @@ pub(crate) unsafe fn mark_mt_all_active() {
     let mut ptr = current();
     while !ptr.is_null() {
         let arena = unsafe { &mut *ptr };
-        let len = arena.served.len();
+        let len = arena.served_counted.len();
         if arena.marked_up_to < len {
             let start = arena.marked_up_to;
             arena.marked_up_to = len;
             for i in start..len {
-                let (served, _) = arena.served[i];
+                let served = arena.served_counted[i];
                 let h = unsafe { crate::block::read_header(served) };
                 let scan = unsafe { crate::block::Scan::of(served, h) };
                 let mut at = scan.words();
@@ -302,17 +313,34 @@ pub(crate) unsafe fn mark_mt_all_active() {
 
 /// If `p` is the payload pointer of a block served from any active arena on
 /// the calling thread, return its payload byte count (used by `evacuate`).
+///
+/// Fast-rejects non-arena pointers (heap `Bytes`/`String`, static singletons,
+/// already-evacuated cells) in `O(chunks)` range comparisons, and binary-searches
+/// the matching chunk's sorted `grants` slice in `O(log K)`.
 pub(crate) fn owns_ptr(p: *const u8) -> Option<usize> {
     if ENTERED.load(Relaxed) == 0 {
         return None;
     }
+    let target = p as usize;
     let mut ptr = current();
     while !ptr.is_null() {
         let arena = unsafe { &*ptr };
-        for &(sp, pb) in arena.served.iter().rev() {
-            if sp as *const u8 == p {
-                return Some(pb);
+        let mut chunk = arena.head;
+        while !chunk.is_null() {
+            let base = unsafe { data(chunk) } as usize;
+            let (used, g_start, g_end) = if chunk == arena.current {
+                (arena.used, unsafe { (*chunk).grants_start }, arena.grants.len())
+            } else {
+                unsafe { ((*chunk).used, (*chunk).grants_start, (*chunk).grants_end) }
+            };
+            if target >= base && target < base + used {
+                let slice = &arena.grants[g_start..g_end];
+                if let Ok(idx) = slice.binary_search_by_key(&target, |&(sp, _)| sp as usize) {
+                    return Some(slice[idx].1);
+                }
+                return None;
             }
+            chunk = unsafe { (*chunk).next };
         }
         ptr = arena.prev;
     }
@@ -335,12 +363,27 @@ fn chunk_layout(bytes: usize) -> Option<Layout> {
 /// `Exhausted` exit inside [`crate::heap::alloc_block`], never a null
 /// answer.
 unsafe fn grow(arena: &mut Arena, need: usize) {
+    if !arena.current.is_null() {
+        unsafe {
+            (*arena.current).used = arena.used;
+            (*arena.current).grants_end = arena.grants.len();
+        }
+    }
     let wanted = arena.next.max(need).max(MIN_CHUNK).next_multiple_of(8);
     let Some(layout) = chunk_layout(wanted) else {
         crate::heap::request_too_large(wanted);
     };
+    let g_start = arena.grants.len();
     let chunk = unsafe { crate::heap::alloc_block(layout, false, false) }.cast::<Chunk>();
-    unsafe { chunk.write(Chunk { next: arena.head, bytes: wanted }) };
+    unsafe {
+        chunk.write(Chunk {
+            next: arena.head,
+            bytes: wanted,
+            used: 0,
+            grants_start: g_start,
+            grants_end: g_start,
+        });
+    }
     arena.head = chunk;
     arena.current = chunk;
     arena.used = 0;
@@ -424,7 +467,7 @@ pub(crate) fn note_escape_heap_free(p: *mut u8) {
 }
 
 #[inline]
-pub(crate) unsafe fn serve(total: usize, prefix: usize) -> Option<*mut u8> {
+pub(crate) unsafe fn serve(total: usize, prefix: usize, has_counted: bool) -> Option<*mut u8> {
     let arena = current();
     if arena.is_null() {
         return None;
@@ -446,7 +489,10 @@ pub(crate) unsafe fn serve(total: usize, prefix: usize) -> Option<*mut u8> {
     arena.blocks += 1;
     arena.bytes += total as u64;
     let payload = unsafe { base.add(prefix) };
-    arena.served.push((payload, total.saturating_sub(prefix)));
+    arena.grants.push((payload, total.saturating_sub(prefix)));
+    if has_counted {
+        arena.served_counted.push(payload);
+    }
     Some(payload)
 }
 
@@ -492,7 +538,8 @@ unsafe fn new_with(
             next: target,
             blocks: 0,
             bytes: 0,
-            served: Vec::new(),
+            served_counted: Vec::new(),
+            grants: Vec::new(),
             marked_up_to: 0,
             budget,
             escape,
@@ -536,11 +583,14 @@ unsafe fn leave_inner(arena: *mut Arena, aborted: bool) {
     crate::heap::dec_slow_alloc_hooks();
     let local = small::local();
     let is_escape = unsafe { !(*arena).escape.is_null() };
-    // Every word an arena block owns first: move `served` out so no `&Arena`
+    // Every word an arena block owns first: move `served_counted` out so no `&Arena`
     // reference is held while `release_children` triggers `note_escape_heap_free`.
+    // Pointer-free blocks never enter `served_counted`, so teardown does zero
+    // header reads or child scans on them.
     let debug = crate::heap::rc_debug();
-    let served_list = unsafe { std::mem::take(&mut (*arena).served) };
-    for (served, _) in served_list {
+    let _grants = unsafe { std::mem::take(&mut (*arena).grants) };
+    let served_list = unsafe { std::mem::take(&mut (*arena).served_counted) };
+    for served in served_list {
         let h = unsafe { crate::block::read_header(served) };
         unsafe { crate::rc::release_children(served, h, debug) };
     }
@@ -736,5 +786,34 @@ mod tests {
         assert_eq!(current(), outer, "leaving the inner one restores the outer one");
         unsafe { leave(outer) };
         assert!(current().is_null());
+    }
+
+    #[test]
+    fn pointer_free_cells_skip_counted_teardown_and_remain_evacuable() {
+        let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = ARENA_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::block::install_test_layouts();
+        let scalar_field = field_of(crate::block::test_shapes::NIL);
+        let arena = unsafe { new(0) };
+        let mut ptrs = Vec::with_capacity(512);
+        for i in 0..512usize {
+            let p = unsafe { allocate_ctor(24, scalar_field, false) };
+            unsafe {
+                p.cast::<u64>().write(i as u64);
+                p.cast::<u64>().add(1).write((i * 3) as u64);
+                p.cast::<u64>().add(2).write((i * 7) as u64);
+            }
+            ptrs.push(p);
+        }
+        assert_eq!(
+            unsafe { (*arena).served_counted.len() },
+            0,
+            "pointer-free constructor blocks must not be queued for child-release teardown"
+        );
+        for &p in &ptrs {
+            assert_eq!(owns_ptr(p), Some(24), "evacuate still resolves exact payload byte count");
+        }
+        assert_eq!(owns_ptr(std::ptr::dangling()), None);
+        unsafe { leave(arena) };
     }
 }

@@ -139,11 +139,16 @@ bitset-empty = DenseBitSet { words = arraylist-empty }
 bitset-singleton: U64 -> DenseBitSet
 bitset-singleton bit = bitset-set bitset-empty bit
 
-#[diverges]
+push-n-words: ArrayList U64 -> U64 -> U64 -> ArrayList U64
+push-n-words ws val rem =
+  if gt-u64 rem 0 then
+    push-n-words (arraylist-push ws val) val (wrapping-sub-u64 rem 1)
+  else ws
+
 pad-zero-words: ArrayList U64 -> U64 -> ArrayList U64
 pad-zero-words ws target =
-  if lt-u64 (arraylist-length ws) target then
-    pad-zero-words (arraylist-push ws 0) target
+  let cur = arraylist-length ws
+  in if lt-u64 cur target then push-n-words ws 0 (wrapping-sub-u64 target cur)
   else ws
 
 bitset-test: DenseBitSet -> U64 -> Bool
@@ -154,32 +159,39 @@ bitset-test bs bit =
     Some w -> ne-u64 (bit-and-u64 w (bit-mask bit)) 0
 
 bitset-set: DenseBitSet -> U64 -> DenseBitSet
-bitset-set bs bit =
-  let
-    wi = word-index bit
-    padded = pad-zero-words bs.words (wrapping-add-u64 wi 1)
-    old = case arraylist-get padded wi of Some w -> w; None -> 0
-    updated = bit-or-u64 old (bit-mask bit)
-    next = case arraylist-set padded wi updated of Some ws -> ws; None -> padded
-  in DenseBitSet { words = next }
+bitset-set bs bit = case bs of
+  DenseBitSet words ->
+    let
+      wi = word-index bit
+      padded = pad-zero-words words (wrapping-add-u64 wi 1)
+      old = (case arraylist-get padded wi of Some w -> w; None -> 0)
+      updated = bit-or-u64 old (bit-mask bit)
+      next =
+        if lt-u64 wi (arraylist-length padded) then
+          (case arraylist-set padded wi updated of Some ws -> ws; None -> arraylist-empty)
+        else padded
+    in DenseBitSet { words = next }
 
 bitset-clear: DenseBitSet -> U64 -> DenseBitSet
-bitset-clear bs bit =
-  let wi = word-index bit
-  in case arraylist-get bs.words wi of
-    None -> bs
-    Some old ->
-      let
-        updated = bit-and-u64 old (bit-not-u64 (bit-mask bit))
-        next = case arraylist-set bs.words wi updated of Some ws -> ws; None -> bs.words
-      in DenseBitSet { words = next }
+bitset-clear bs bit = case bs of
+  DenseBitSet words ->
+    let wi = word-index bit
+    in case arraylist-get words wi of
+      None -> DenseBitSet { words = words }
+      Some old ->
+        let
+          updated = bit-and-u64 old (bit-not-u64 (bit-mask bit))
+          next =
+            if lt-u64 wi (arraylist-length words) then
+              (case arraylist-set words wi updated of Some ws -> ws; None -> arraylist-empty)
+            else words
+        in DenseBitSet { words = next }
 
 word-at: ArrayList U64 -> U64 -> U64
 word-at ws i = case arraylist-get ws i of
   Some w -> w
   None -> 0
 
-#[diverges]
 bitset-union-loop: ArrayList U64 -> ArrayList U64 -> ArrayList U64 -> U64 -> U64 -> ArrayList U64
 bitset-union-loop aw bw acc i n =
   if lt-u64 i n then
@@ -195,7 +207,6 @@ bitset-union a b =
     n = if gt-u64 na nb then na else nb
   in DenseBitSet { words = bitset-union-loop a.words b.words (arraylist-with-capacity n) 0 n }
 
-#[diverges]
 bitset-intersect-loop: ArrayList U64 -> ArrayList U64 -> ArrayList U64 -> U64 -> U64 -> ArrayList U64
 bitset-intersect-loop aw bw acc i n =
   if lt-u64 i n then
@@ -228,7 +239,6 @@ instance Monoid_DenseBitSet: Monoid DenseBitSet
   mempty = bitset-empty
   mconcat xs = foldl bitset-union bitset-empty xs
 
-#[diverges]
 bitset-eq-loop: ArrayList U64 -> ArrayList U64 -> U64 -> U64 -> Bool
 bitset-eq-loop aw bw i n =
   if lt-u64 i n then
@@ -266,11 +276,10 @@ slot-index-empty = SlotIndex {
   overflow = empty,
 }
 
-#[diverges]
 pad-absent-slots: ArrayList U64 -> U64 -> ArrayList U64
 pad-absent-slots xs target =
-  if lt-u64 (arraylist-length xs) target then
-    pad-absent-slots (arraylist-push xs opt-idx-none-sentinel) target
+  let cur = arraylist-length xs
+  in if lt-u64 cur target then push-n-words xs opt-idx-none-sentinel (wrapping-sub-u64 target cur)
   else xs
 
 slot-index-lookup: Nat -> SlotIndex -> Option U64
@@ -283,23 +292,24 @@ slot-index-lookup key idx =
   else lookup-nat key idx.overflow
 
 slot-index-insert: Nat -> U64 -> SlotIndex -> SlotIndex
-slot-index-insert key slot idx =
-  let
-    raw = nat-to-u64-clamped key
-    len = arraylist-length idx.dense
-  in if lt-u64 raw slot-dense-limit && le-u64 raw (wrapping-add-u64 len slot-dense-max-gap) then
+slot-index-insert key slot idx = case idx of
+  SlotIndex dense overflow ->
     let
-      next-dense =
-        if eq-u64 raw len then arraylist-push idx.dense slot
-        else if lt-u64 raw len then
-          case arraylist-set idx.dense raw slot of
-            Some updated -> updated
-            None -> idx.dense
-        else
-          let padded = pad-absent-slots idx.dense raw
-          in arraylist-push padded slot
-    in SlotIndex { ..idx, dense = next-dense }
-  else SlotIndex { ..idx, overflow = insert-nat key slot idx.overflow }
+      raw = nat-to-u64-clamped key
+      len = arraylist-length dense
+    in if lt-u64 raw slot-dense-limit && le-u64 raw (wrapping-add-u64 len slot-dense-max-gap) then
+      let
+        next-dense =
+          if eq-u64 raw len then arraylist-push dense slot
+          else if lt-u64 raw len then
+            (case arraylist-set dense raw slot of
+              Some updated -> updated
+              None -> arraylist-empty)
+          else
+            let padded = pad-absent-slots dense raw
+            in arraylist-push padded slot
+      in SlotIndex { dense = next-dense, overflow = overflow }
+    else SlotIndex { dense = dense, overflow = insert-nat key slot overflow }
 
 -- ------------------------------------------------------------------
 -- Shared polymorphic collection combinators

@@ -9,7 +9,8 @@
 import category/foldable (foldl)
 import cinch/soa/index (u64-to-nat-clamped)
 import cinch/stage4/slab (
-  IrInstId, IrSlab, ir-slab-len, ir-slab-op
+  IrInstId, IrSlab, ir-op-alloc-closure, ir-op-alloc-ctor, ir-op-rc-reuse-alloc, ir-slab-len,
+  ir-slab-op
 )
 import data/bool (not)
 import data/list (Cons, List, Nil)
@@ -26,7 +27,7 @@ export BvProofResult, BvProved, BvCounterexample
 export prove-bv-eq-zero
 export AllocConstraint, NoAlloc, FipReuse, AllocBudget
 export VerifyStatus, VerifyOk, VerifyFailed
-export verify-alloc-budget, verify-totality-flags
+export verify-alloc-budget, count-ir-reuse-allocs, verify-totality-flags
 export MachineReport (..), check-machine-bfs-i64
 export PolyMachineReport (..), check-machine-bfs-poly
 
@@ -118,15 +119,28 @@ data VerifyStatus
   | VerifyOk: VerifyStatus
   | VerifyFailed: U64 -> VerifyStatus
 
--- Count `IR_ALLOC_OBJ` (22) and `IR_ALLOC_CLOSURE` (33) instructions in `IrSlab`
+-- Count fresh heap allocations (`ir-op-alloc-ctor` and `ir-op-alloc-closure`) in `IrSlab`.
+-- In-place Perceus reuse (`ir-op-rc-reuse-alloc`) reuses a reset cell with zero fresh allocation.
 count-ir-allocs: IrSlab -> U64 -> U64 -> U64 -> U64
 count-ir-allocs ir i n acc =
   if lt-u64 i n then
     let
       op = ir-slab-op ir (IrInstId i)
-      inc = if eq-u8 op 22 || eq-u8 op 33 then 1 else 0
+      inc = if eq-u8 op ir-op-alloc-ctor || eq-u8 op ir-op-alloc-closure then 1 else 0
     in count-ir-allocs ir (wrapping-add-u64 i 1) n (wrapping-add-u64 acc inc)
   else acc
+
+count-ir-reuses-loop: IrSlab -> U64 -> U64 -> U64 -> U64
+count-ir-reuses-loop ir i n acc =
+  if lt-u64 i n then
+    let
+      op = ir-slab-op ir (IrInstId i)
+      inc = if eq-u8 op ir-op-rc-reuse-alloc then 1 else 0
+    in count-ir-reuses-loop ir (wrapping-add-u64 i 1) n (wrapping-add-u64 acc inc)
+  else acc
+
+count-ir-reuse-allocs: IrSlab -> U64
+count-ir-reuse-allocs ir = count-ir-reuses-loop ir 0 (ir-slab-len ir) 0
 
 verify-alloc-budget: AllocConstraint -> IrSlab -> U64 -> VerifyStatus
 verify-alloc-budget constr ir consumed-ctors =

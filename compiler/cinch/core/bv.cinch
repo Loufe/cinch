@@ -1,15 +1,27 @@
--- Pure bitvector comparison helpers for core proof reduction.
+-- Pure bitvector comparison, selection, and premise helpers for core proof reduction.
 
+import algebra/semigroup
 import cinch/bit-vector-proof (
-  BvCompare, BvComparison, BvConstant, BvExpr, BvNot, BvResize, BvSignedLess, BvUnsignedLess,
-  expression-width
+  BvAnd, BvBinary, BvCompare, BvComparison, BvConstant, BvEqual, BvExpr, BvNot, BvResize, BvSelect,
+  BvSignedLess, BvUnsignedLess, expression-width
 )
 import cinch/body-contract (body-types-equal)
-import cinch/core/ops (CBNumber, CBPromotedWord, CBWord, CoreBytesValue)
-import cinch/proof (AInteger)
-import cinch/type/syntax (integer-literal-valid)
+import cinch/core/contract-ops (core-bytes-value-type)
+import cinch/core/ops (
+  CBBoolean, CBConstruct, CBNumber, CBPromotedWord, CBWord, CoreBytesValue, ProofScope, bool-type,
+  nat-type
+)
+import cinch/index (IRigid)
+import cinch/proof (AInteger, Arithmetic)
+import cinch/type (substitute-bound)
+import cinch/type/subst (refinement-view)
+import cinch/type/syntax (
+  KType, UCon, UIndex, UIndexForget, URefine, UType, integer-literal-valid
+)
+import data/list as list
 
 export bv-order-rel, bv-flip-rel, bv-compare-ints, bv-compare-static
+export core-bv-all-premises, core-bv-select-with, core-bv-compare-values-with
 
 bv-order-rel: String -> Bool -> BvExpr -> BvExpr -> Option BvExpr
 bv-order-rel rel signed a b =
@@ -62,4 +74,83 @@ bv-compare-static rel first second = case (first, second) of
   (CBPromotedWord ca wa, CBNumber _ (AInteger n)) -> bv-compare-word-lit rel (integer-literal-valid ca (-1)) wa n
   (CBNumber _ (AInteger n), CBWord cb wb) -> bv-compare-word-lit (bv-flip-rel rel) (integer-literal-valid cb (-1)) wb n
   (CBNumber _ (AInteger n), CBPromotedWord cb wb) -> bv-compare-word-lit (bv-flip-rel rel) (integer-literal-valid cb (-1)) wb n
+  _ -> None
+
+core-bv-refined-binder-premises: list/List (Nat, UType) -> list/List (Nat, UType)
+core-bv-refined-binder-premises types = case types of
+  [] -> []
+  (id, ty) : rest -> case refinement-view ty of
+    URefine rid rname _ predicate ->
+      let self-idx = UIndexForget (UIndex ty (IRigid id rname 0))
+      in (id, substitute-bound [(rid, self-idx)] predicate) : core-bv-refined-binder-premises rest
+    _ -> core-bv-refined-binder-premises rest
+
+core-bv-all-premises: ProofScope -> list/List (Nat, UType)
+core-bv-all-premises gamma = core-bv-refined-binder-premises (gamma.types) <> gamma.proofs
+
+core-bv-promoted-number-with: (UType -> Arithmetic -> Bool) -> (Nat -> Arithmetic -> BvExpr) -> UType -> BvExpr -> UType -> Arithmetic -> Option BvExpr
+core-bv-promoted-number-with in-carrier-fn num-fn carrier word actual number =
+  if not (nat-type actual || body-types-equal actual (UCon "Int" KType)) then None else case number of
+    AInteger value -> if integer-literal-valid carrier value then Some (BvComparison BvEqual word (BvConstant (expression-width word) value)) else Some (BvConstant 1 0)
+    _ -> if in-carrier-fn carrier number then Some (BvComparison BvEqual word (num-fn (expression-width word) number)) else None
+
+core-bv-equal-values-with: (CoreBytesValue -> Option BvExpr) -> (UType -> Arithmetic -> Bool) -> (Nat -> Arithmetic -> BvExpr) -> CoreBytesValue -> CoreBytesValue -> Option BvExpr
+core-bv-equal-values-with val-fn in-carrier-fn num-fn first second =
+  if not (body-types-equal (core-bytes-value-type first) (core-bytes-value-type second)) then None else case (first, second) of
+    (CBNumber _ (AInteger a), CBNumber _ (AInteger b)) -> Some (BvConstant 1 (if a == b then 1 else 0))
+    (CBConstruct _ name fields, CBConstruct _ other values) ->
+      if name /= other then Some (BvConstant 1 0) else core-bv-equal-fields-with val-fn in-carrier-fn num-fn fields values
+    (CBPromotedWord carrier a, CBPromotedWord actual b) ->
+      let width = 1 + (if expression-width a > expression-width b then expression-width a else expression-width b) in
+      Some (BvComparison BvEqual (BvResize width (integer-literal-valid carrier (-1)) a) (BvResize width (integer-literal-valid actual (-1)) b))
+    (CBPromotedWord carrier word, CBNumber actual number) -> core-bv-promoted-number-with in-carrier-fn num-fn carrier word actual number
+    (CBNumber actual number, CBPromotedWord carrier word) -> core-bv-promoted-number-with in-carrier-fn num-fn carrier word actual number
+    _ -> case (val-fn first, val-fn second) of
+      (Some a, Some b) -> if expression-width a == expression-width b then Some (BvComparison BvEqual a b) else None
+      _ -> None
+
+core-bv-equal-fields-with: (CoreBytesValue -> Option BvExpr) -> (UType -> Arithmetic -> Bool) -> (Nat -> Arithmetic -> BvExpr) -> list/List CoreBytesValue -> list/List CoreBytesValue -> Option BvExpr
+core-bv-equal-fields-with val-fn in-carrier-fn num-fn first second = case (first, second) of
+  ([], []) -> Some (BvConstant 1 1)
+  (a : rest, b : more) -> case (core-bv-equal-values-with val-fn in-carrier-fn num-fn a b, core-bv-equal-fields-with val-fn in-carrier-fn num-fn rest more) of
+    (Some head, Some tail) -> Some (BvBinary 1 BvAnd head tail)
+    _ -> None
+  _ -> None
+
+core-bv-compare-values-with: (CoreBytesValue -> Option BvExpr) -> (UType -> Arithmetic -> Bool) -> (Nat -> Arithmetic -> BvExpr) -> String -> CoreBytesValue -> CoreBytesValue -> Option BvExpr
+core-bv-compare-values-with val-fn in-carrier-fn num-fn rel first second =
+  if rel == "Eq" || rel == "==" then core-bv-equal-values-with val-fn in-carrier-fn num-fn first second
+  else if rel == "/=" then (case core-bv-equal-values-with val-fn in-carrier-fn num-fn first second of Some eq -> Some (BvNot 1 eq); None -> None)
+  else case bv-compare-static rel first second of
+    Some out -> Some out
+    None -> case (first, second) of
+      (CBPromotedWord ca wa, CBNumber _ num) | in-carrier-fn ca num ->
+        let (sa, w) = (integer-literal-valid ca (-1), 2 + (if expression-width wa > 64 then expression-width wa else 64)) in
+        bv-order-rel rel True (BvResize w sa wa) (BvResize w sa (num-fn (expression-width wa) num))
+      (CBNumber _ num, CBPromotedWord cb wb) | in-carrier-fn cb num ->
+        let (sb, w) = (integer-literal-valid cb (-1), 2 + (if expression-width wb > 64 then expression-width wb else 64)) in
+        bv-order-rel (bv-flip-rel rel) True (BvResize w sb wb) (BvResize w sb (num-fn (expression-width wb) num))
+      _ -> None
+
+core-bv-select-with: (CoreBytesValue -> Option BvExpr) -> BvExpr -> CoreBytesValue -> CoreBytesValue -> Option CoreBytesValue
+core-bv-select-with val-fn condition yes no =
+  if not (body-types-equal (core-bytes-value-type yes) (core-bytes-value-type no)) then None else
+    case (yes, no) of
+      (CBConstruct ty name first, CBConstruct _ actual second) | not (bool-type ty) ->
+        if name /= actual then None else case core-bv-select-fields-with val-fn condition first second of
+          Some values -> Some (CBConstruct ty name values)
+          None -> None
+      _ -> case (val-fn yes, val-fn no) of
+        (Some a, Some b) ->
+          if expression-width a /= expression-width b then None else
+            if bool-type (core-bytes-value-type yes) then Some (CBBoolean (BvSelect 1 condition a b))
+            else Some (CBWord (core-bytes-value-type yes) (BvSelect (expression-width a) condition a b))
+        _ -> None
+
+core-bv-select-fields-with: (CoreBytesValue -> Option BvExpr) -> BvExpr -> list/List CoreBytesValue -> list/List CoreBytesValue -> Option (list/List CoreBytesValue)
+core-bv-select-fields-with val-fn condition yes no = case (yes, no) of
+  ([], []) -> Some []
+  (a : rest, b : more) -> case (core-bv-select-with val-fn condition a b, core-bv-select-fields-with val-fn condition rest more) of
+    (Some value, Some tail) -> Some (value : tail)
+    _ -> None
   _ -> None

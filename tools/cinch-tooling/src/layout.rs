@@ -71,7 +71,8 @@ pub fn check_compiler_architecture(root:&Path)->Result<Vec<String>>{
   mod_imports.insert(module,imports);
  }
  for (module,imports) in &mod_imports{
-  let is_backend=module.starts_with("cinch/runtime-ir/")||module.starts_with("cinch/export/")||matches!(module.as_str(),"cinch/object"|"cinch/mutate"|"cinch/ir");
+  let is_backend=module.starts_with("cinch/runtime-ir/")||module.starts_with("cinch/stage4/")||module.starts_with("cinch/export/")||matches!(module.as_str(),"cinch/object"|"cinch/mutate"|"cinch/ir");
+  let is_l2_contract=matches!(module.as_str(),"cinch/elaboration"|"cinch/core/syntax"|"cinch/type/syntax"|"cinch/nominal"|"cinch/prim-verify/types"|"cinch/lowering-scope"|"cinch/anf/slab");
   let is_type_or_core=module.starts_with("cinch/type/")||module.starts_with("cinch/core/")||module=="cinch/nominal";
   let is_infer_or_foreign=module.starts_with("cinch/foreign/")||module=="cinch/layout"||module.starts_with("cinch/infer/");
   let is_pipeline=module=="cinch/pipeline"||module.starts_with("cinch/pipeline/");
@@ -79,6 +80,9 @@ pub fn check_compiler_architecture(root:&Path)->Result<Vec<String>>{
   let is_refactor=module=="cinch/refactor"||module.starts_with("cinch/refactor/");
   let is_l5=is_library||is_refactor||is_pipeline||module.starts_with("cinch/cli/")||module.starts_with("cinch/fmt/")||module.starts_with("cinch/lint/")||module.starts_with("cinch/lsp")||module.starts_with("cinch/repl/")||module.starts_with("cinch/pkg/")||module.starts_with("cinch/watch/")||module.starts_with("cinch/cxx/")||module.starts_with("cinch/doc/")||module=="cinch/model-cli"||module=="cinch/bench-runner"||module=="cinch/test-runner"||module=="cinch/core/cli"||module=="cinch/meta/cli"||module=="cinch/meta/fix";
   for dep in imports{
+   if is_l2_contract&&(dep=="cinch/core"||dep=="cinch/core/reduce"||dep=="cinch/core/bytes"||dep=="cinch/core/obligations"||dep=="cinch/core/grind"||dep.starts_with("cinch/core/grind/")||dep=="cinch/elaboration/verify"||dep=="cinch/prim-verify"||dep=="cinch/prim-verify/verify"||dep=="cinch/prim-verify/cdcl"||dep=="cinch/infer"||dep.starts_with("cinch/infer/")||dep=="cinch/runtime-ir"||dep.starts_with("cinch/runtime-ir/")){
+    errors.push(format!("compiler/{module}.cinch: layer inversion: L2 contract module must not import L3/L4 solver or backend module {dep} (move verification/solver logic to an L3 module)"));
+   }
    if (dep=="cinch/library"||dep.starts_with("cinch/library/"))&&!is_l5{
     errors.push(format!("compiler/{module}.cinch: layer inversion: L0-L4 module must not import public library module {dep}"));
    }

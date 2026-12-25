@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use crate::types::{ITerm, IdxCmp, IdxOp, IntSort, PTerm, PredFn, Sorts};
+use crate::types::{EXACT_INT_INDEX, ITerm, IdxCmp, IdxOp, IntSort, PTerm, PredFn, Sorts};
 
 /// Maximum active rows retained during Fourier-Motzkin elimination.
 const OMEGA_MAX_ROWS: usize = 256;
@@ -351,8 +351,14 @@ fn atom_row(p: &NormProp, sorts: &Sorts) -> Option<OmegaRow> {
             // Any comparison mentioning variables/calls MUST have a known integer
             // sort. Wrapping machine integers (`Bounded`, `WideUnsigned`,
             // `WideSigned`) have `exact == false` so their `+`/`-`/`*` stay opaque.
-            let sort = sorts.term(l).or_else(|| sorts.term(r))?;
-            let exact = matches!(sort, IntSort::Nat | IntSort::Int);
+            let (sl, sr) = (sorts.term(l), sorts.term(r));
+            if sl.is_none() && sr.is_none() {
+                return None;
+            }
+            let exact = [sl, sr]
+                .into_iter()
+                .flatten()
+                .any(|s| matches!(s, IntSort::Nat | IntSort::Int));
             let diff = affine_of(l, exact)?.add(affine_of(r, exact)?, -1)?;
             let c = d.checked_sub(diff.c)?;
             let terms = canonicalize_terms(diff.terms)?;
@@ -369,6 +375,18 @@ fn sort_domain_rows(t: &ITerm, sorts: &Sorts) -> Vec<OmegaRow> {
             ITerm::Bin(IdxOp::Sub, ..) => true,
             ITerm::Bin(_, a, b) => has_sub(a) || has_sub(b),
             _ => false,
+        }
+    }
+    if let ITerm::App(f, args) = t {
+        if args.len() == 1 && matches!(&**f, ITerm::Fn(h) if h == EXACT_INT_INDEX) {
+            let mut out = Vec::new();
+            if let Some(terms) = canonicalize_terms(vec![(t.clone(), 1), (args[0].clone(), -1)]) {
+                out.push(OmegaRow { terms, c: 0 });
+            }
+            if let Some(terms) = canonicalize_terms(vec![(args[0].clone(), 1), (t.clone(), -1)]) {
+                out.push(OmegaRow { terms, c: 0 });
+            }
+            return out;
         }
     }
     match sorts.term(t) {

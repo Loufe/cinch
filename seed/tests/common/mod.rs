@@ -159,6 +159,11 @@ fn prune_stale_projects() {
     });
 }
 
+fn epoch_module(directory: &Path) -> String {
+    let epoch = cinch::interface::content_hash_bytes(directory.as_os_str().as_encoded_bytes());
+    format!("export compiler-epoch\n\ncompiler-epoch: String\ncompiler-epoch = {epoch:?}\n")
+}
+
 fn host_module(directory: &Path) -> String {
     let host = TargetProfile::native();
     // Each fixture compiler owns a separate project and output directory.
@@ -264,6 +269,8 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         }
         let source = if module == "cinch/host" {
             host_module(&dir)
+        } else if module == "cinch/epoch" {
+            epoch_module(&dir)
         } else if matches!(module.as_str(), "cinch/runtime-abi" | "cinch/runtime-artifact") {
             let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
             let lock_text = std::fs::read_to_string(repo_root.join("compiler/pins/library-provider.lock.json"))

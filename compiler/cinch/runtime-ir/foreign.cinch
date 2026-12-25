@@ -23,7 +23,7 @@ import cinch/foreign
 import cinch/index
 import cinch/instance
 import cinch/nominal (global-data-core-err, global-data-core-ok, global-data-core-result)
-import cinch/object (LentContract, llvm-object-symbol, object-variant)
+import cinch/object (LentContract, llvm-object-symbol, object-family, object-variant)
 import cinch/ownership (arm-has-reuse-alloc, clauses-call-self, term-uses-id)
 import cinch/report
 import cinch/runtime-ir/array (
@@ -44,7 +44,7 @@ import cinch/runtime-ir/llvm (
 )
 import cinch/runtime-ir/ownership (
   apply-word-batch, call-spine, count-line, deferred-let, erased-constructor-call, field-words,
-  inline-body-shape, request-layout, term-fields, term-types, wide-refusal
+  inline-body-shape, request-layout, runtime-builtin-call-mask, term-fields, term-types, wide-refusal
 )
 import cinch/runtime-ir/plan (
   CallableBindings, ProgramInfo, RuntimeContext, Writer, arguments, arity, base, call, cat,
@@ -57,7 +57,7 @@ import cinch/runtime-ir/plan (
   proof-stage-arities, raw-integer, refuse, row-can-yield, row-guarded, runtime-givens, runtime-parameters,
   scheme-supported, source-scheme-classes, strict-value-field, symbol, tail-move-call,
   tail-move-call-args, term-can-yield, term-local-use, term-uses-ev, type-head, value-llvms,
-  wide-type, with-representations, word-class, word-type, worker-definition, writer-program
+  wide-type, with-representations, word-class, word-type, worker-definition, worker-uses-ev, writer-program
 )
 import cinch/source-emission
 import cinch/total (TotalFunction)
@@ -87,7 +87,7 @@ export move-cpr-inputs, move-cpr-inputs-masked, move-call-inputs, move-result-in
   ev-op-arity, ev-op-sig, ev-operation-closure, ev-row-first-label, evidence-uses, evidences-use,
   external-field-map, find-param-index, flat-var-params, float-app-let-chain, float-nonneg-word,
   float-nonzero-word, float-positive-word, float-pred-word, fold-alternatives, fold-field-locals,
-  fold-field-roots, foreign-parameter-types, frame-rhs-shape, given-in, global-tail-call,
+  fold-field-roots, foreign-parameter-types, frame-rhs-shape, given-in, global-tail-call, has-live-unowned-local,
   hashmap-mono-target, imported-native-body, inline-scrutinee, known-constructor-fields, known-self,
   lambda-parameters, load-unboxed-fields, lookup-known-worker, lower-handler, machine-ordering,
   method-physical-slot, move-case-scrut-locals, moved-local, note-version, ordered-word,
@@ -116,10 +116,18 @@ version-present: String -> Nat -> list/List Nat -> list/List MethodVersion -> Bo
 version-present owner slot classes versions = case versions of
   [] -> False
   (MethodVersion name index actual) : rest -> (owner == name && slot == index && same-classes classes actual) || version-present owner slot classes rest
+owner-sealed-by-object: String -> ProgramInfo -> Bool
+owner-sealed-by-object owner info = case find-class owner (info.classes) of
+  None -> True
+  Some description -> (case info.object of
+    Some provider -> (case object-family owner provider of
+      Some (declared, _) -> declared == length-nat (description.methods)
+      None -> False)
+    None -> False)
 note-version: String -> Nat -> list/List Nat -> Writer -> Writer
 note-version owner slot classes w = case w of
   Writer next globals code errors layouts (RuntimeContext info bounds rigids queue inlining) blk ptrs ibounds ->
-    if list-null classes || version-present owner slot classes (info.versions) then w else
+    if list-null classes || owner-sealed-by-object owner info || version-present owner slot classes (info.versions) then w else
       Writer next globals code errors layouts (RuntimeContext (with-versions (info.versions <> [MethodVersion owner slot classes]) info) bounds rigids queue inlining) blk ptrs ibounds
 method-physical-slot: Nat -> list/List Nat -> list/List MethodSlot -> Option Nat
 method-physical-slot slot own-codes plans = case plans of
@@ -1204,7 +1212,7 @@ csr-plan-depth fuel ancestors w d classes = case definition-context d classes w 
   None -> None
   Some ctx ->
     let scoped = (case ctx of RuntimeContext datas bounds rigids queue inlining -> with-representations bounds rigids w) in
-    if not (scheme-supported (scoped.context) (d.scheme)) || definition-uses-ev d then None
+    if not (scheme-supported (scoped.context) (d.scheme)) || worker-uses-ev scoped d then None
     else if list-non-empty (runtime-givens scoped d) || list-non-empty (definition-value-dependencies scoped d) || list-non-empty (d.openings) then None
     else case d.clauses of
       (CoreClause at patterns body) : rest ->
@@ -1482,19 +1490,27 @@ move-call-inputs locals roots w call live =
             None -> unchanged)
         None -> unchanged)
     _ -> (case head u of
-      CUse _ _ (GlobalSymbol name) role actuals | role == "value" || role == "external" || role == "constructor" ->
+      CUse _ _ (GlobalSymbol name) role actuals | role == "value" || role == "external" || role == "constructor" || role == "foreign" || role == "intrinsic" ->
         (case tail-move-call live locals roots w u of
           Some (moved, remaining) ->
             move-field-calls moved remaining w live (arguments u [])
           None -> case worker-definition name w of
             Some _ -> unchanged
             None ->
-              let args = arguments u [] in
-              case imported-call-mask w name actuals (length-nat args) of
+              let args = arguments u []
+                  arity = length-nat args
+                  ext-mask = case runtime-builtin-call-mask w name actuals arity of
+                    Some bmask -> Some bmask
+                    None -> if role == "foreign" || role == "intrinsic" then None else imported-call-mask w name actuals arity
+              in case ext-mask of
                 Some mask ->
-                  let (moved, remaining) = tail-move-call-args locals roots (args <> live) args mask True 0 in
+                  let (moved, remaining) = tail-move-call-args locals roots (args <> live) args mask (borrow-mask-any mask) 0 in
                   move-field-calls moved remaining w live args
                 None -> unchanged)
+      CQualifiedUse _ _ (GlobalSymbol _) role _ _ | role == "value" || role == "external" ->
+        (case tail-move-call live locals roots w u of
+          Some (moved, remaining) -> move-field-calls moved remaining w live (arguments u [])
+          None -> unchanged)
       _ -> unchanged)
 
 -- A saturated call evaluates each argument even when its result is lent
@@ -1529,7 +1545,7 @@ move-result-inputs-with locals roots w live body =
       let (moved1, rem1) = move-result-inputs-with locals roots w (rhs : live) next
       in if deferred-let w id sc rhs next then (moved1, rem1)
          else move-call-inputs moved1 rem1 w rhs (next : live)
-    CCase _ _ value alts | list-null live -> move-case-scrut-locals locals roots w value alts
+    CCase _ _ value alts -> move-case-scrut-locals-with locals roots w value alts live
     unwrapped -> move-call-inputs locals roots w unwrapped live
 
 -- The product worker builds parameter-roots for every runtime argument.
@@ -1544,10 +1560,14 @@ move-cpr-inputs-masked locals roots args alts mask =
     || any term-can-yield (alts : args) || any term-uses-ev (alts : args) then (locals, roots)
   else tail-move-call-args locals roots (args <> [alts]) args mask (borrow-mask-any mask) 0
 
+move-case-scrut-locals-with: list/List Local -> list/List Local -> Writer -> CoreTerm -> CoreTerm -> list/List CoreTerm -> (list/List Local, list/List Local)
+move-case-scrut-locals-with locals roots w scrut alts live =
+  if list-null roots || has-live-unowned-local locals roots alts || any (has-live-unowned-local locals roots) live then (locals, roots)
+  else move-call-inputs locals roots w scrut (alts : live)
+
 move-case-scrut-locals: list/List Local -> list/List Local -> Writer -> CoreTerm -> CoreTerm -> (list/List Local, list/List Local)
 move-case-scrut-locals locals roots w scrut alts =
-  if list-null roots || has-live-unowned-local locals roots alts then (locals, roots)
-  else move-call-inputs locals roots w scrut [alts]
+  move-case-scrut-locals-with locals roots w scrut alts []
 
 trmc-arm-direct-step: Writer -> String -> list/List Nat -> Nat -> CoreTerm -> Option TrmcStep
 trmc-arm-direct-step w self classes arity term = case trmc-step-parts w self classes arity term of

@@ -1097,12 +1097,34 @@ impl Checker {
     // checked primitive/body selected by its actual dictionary, never from
     // the source operator spelling. The ordinary deferred call discharge
     // still checks the call's original, pre-binding evidence snapshot.
+    fn is_exact_let_fact_carrier(carrier: &Ty) -> bool {
+        matches!(
+            carrier,
+            Ty::Nat
+                | Ty::Prim(
+                    Scalar::U8
+                        | Scalar::U16
+                        | Scalar::U32
+                        | Scalar::U64
+                        | Scalar::I8
+                        | Scalar::I16
+                        | Scalar::I32
+                        | Scalar::I64
+                )
+        )
+    }
+
     fn checked_nat_let_fact(&self, env: &Env, name: &str, local: LocalId, core: &ECore, ty: &Ty) -> Option<Fact> {
         let core = identity_let_value(core);
         let ty = self.uni.zonk(ty);
         let carrier = self.refine_view(&ty).and_then(|r| r.base).unwrap_or(ty);
-        if carrier != Ty::Nat || !matches!(core, ECore::App(..) | ECore::Var(_)) { return None }
+        if !Self::is_exact_let_fact_carrier(&carrier) || !matches!(core, ECore::App(..) | ECore::Var(_)) { return None }
         let value = self.checked_nat_reading(env, core, 0)?;
+        if let Ty::Prim(scalar) = carrier {
+            if !self.scalar_bounds_proved(env, &value, scalar, ast::Span::new(0, 0)) {
+                return None;
+            }
+        }
         let mut names = self.term_names(env, &value)?;
         names.push((name.to_owned(), local));
         Some(Fact { prop: PTerm::Cmp(IdxCmp::Eq, Box::new(ITerm::Var(name.to_owned().into())), Box::new(value)), at: self.ev_writes.len(), names, comparisons: Vec::new() })
@@ -1116,13 +1138,15 @@ impl Checker {
                 let (name, _, scheme) = env.locals.iter().rev().find(|(_, id, _)| id == local)?;
                 let ty = self.uni.zonk(&scheme.ty);
                 let carrier = self.refine_view(&ty).and_then(|r| r.base).unwrap_or(ty);
-                if carrier != Ty::Nat || !scheme.params.is_empty() || env.lookup(name)?.0 != *local { return None }
+                if !Self::is_exact_let_fact_carrier(&carrier) || !scheme.params.is_empty() || env.lookup(name)?.0 != *local { return None }
                 Some(ITerm::Var(name.clone().into()))
             }
             ECore::ConstBig { nat: true, digits } => Some(ITerm::Num(digits.clone().into())),
+            ECore::Int(w) => Some(ITerm::Num(w.to_string().into())),
             ECore::Lit(id) => {
                 let literal = self.literal_pends.get(*id)?;
-                if self.uni.zonk(&literal.ty) != Ty::Nat { return None }
+                let lty = self.uni.zonk(&literal.ty);
+                if !Self::is_exact_let_fact_carrier(&lty) { return None }
                 Some(ITerm::Num(literal.value.clone().into()))
             }
             ECore::App(function, arguments) => {
@@ -1143,9 +1167,9 @@ impl Checker {
                     return Some(ITerm::app_fn(BYTE_LENGTH_INDEX, vec![ITerm::Var(name.clone().into())]))
                 }
                 let values = arguments.into_iter().map(|argument| self.checked_nat_reading(env, argument, depth + 1)).collect::<Option<Vec<_>>>()?;
-                if let Some(operation) = primitive { return Self::checked_nat_primitive_reading(operation, &values) }
+                if let Some(operation) = primitive { return self.checked_exact_primitive_reading(env, operation, &values) }
                 if let ECore::Global(identity, actuals) = head {
-                    return if actuals.is_empty() { self.checked_nat_function_reading(identity, &values, depth + 1) } else { None }
+                    return if actuals.is_empty() { self.checked_nat_function_reading(env, identity, &values, depth + 1) } else { None }
                 }
                 let ECore::DictProj(dictionary, slot, _, _) = head else { return None };
                 let selected_instance = |id: &GlobalId| self.instance_list.iter().find(|instance|
@@ -1180,7 +1204,7 @@ impl Checker {
                 let definition = self.instance_defs.iter().find(|d| d.id == instance.base_id && d.tparams == 0 && d.subdict_count == 0)?;
                 let implementation = definition.methods.get(*slot)?;
                 let Some((_, _, scheme)) = instance.method_contracts.iter().find(|(index, _, _)| index == slot) else {
-                    return self.checked_nat_function_reading(implementation, &values, depth + 1)
+                    return self.checked_nat_function_reading(env, implementation, &values, depth + 1)
                 };
                 let body = self.guarded_nat_body(implementation, scheme)?;
                 if body.parameters as usize != values.len() { return None }
@@ -1199,16 +1223,44 @@ impl Checker {
     }
     fn checked_nat_primitive_reading(operation: PrimOp, values: &[ITerm]) -> Option<ITerm> {
         let [a, b] = values else { return None };
-        let operation = match operation { PrimOp::Nat(NatOp::Add) => IdxOp::Add, PrimOp::Nat(NatOp::Sub) => IdxOp::Sub, PrimOp::Nat(NatOp::Mul) => IdxOp::Mul, _ => return None };
-        Some(ITerm::Bin(operation, Box::new(a.clone()), Box::new(b.clone())))
+        let op = match operation { PrimOp::Nat(NatOp::Add) => IdxOp::Add, PrimOp::Nat(NatOp::Sub) => IdxOp::Sub, PrimOp::Nat(NatOp::Mul) => IdxOp::Mul, _ => return None };
+        Some(ITerm::Bin(op, Box::new(a.clone()), Box::new(b.clone())))
+    }
+    fn checked_exact_primitive_reading(&self, env: &Env, operation: PrimOp, values: &[ITerm]) -> Option<ITerm> {
+        match (operation, values) {
+            (PrimOp::Nat(_), _) => Self::checked_nat_primitive_reading(operation, values),
+            (PrimOp::Arith { ty, op, mode: ArithMode::Wrapping }, [a, b]) => {
+                let op = match op {
+                    crate::core::ArithOp::Add => IdxOp::Add,
+                    crate::core::ArithOp::Sub => IdxOp::Sub,
+                    crate::core::ArithOp::Mul => IdxOp::Mul,
+                };
+                let cand = ITerm::Bin(
+                    op,
+                    Box::new(exact_int_operand(a.clone())),
+                    Box::new(exact_int_operand(b.clone())),
+                );
+                self.scalar_bounds_proved(env, &cand, ty, ast::Span::new(0, 0)).then_some(cand)
+            }
+            (PrimOp::Conv { from: _, to, mode: crate::core::ConvMode::Total | crate::core::ConvMode::Wrapping }, [x]) => {
+                let cand = exact_int_operand(x.clone());
+                self.scalar_bounds_proved(env, &cand, to, ast::Span::new(0, 0)).then_some(cand)
+            }
+            _ => None,
+        }
     }
     #[crate::grows_stack]
-    fn checked_nat_function_reading(&self, identity: &GlobalId, values: &[ITerm], depth: usize) -> Option<ITerm> {
+    fn checked_nat_function_reading(&self, env: &Env, identity: &GlobalId, values: &[ITerm], depth: usize) -> Option<ITerm> {
         if depth > 64 { return None }
+        if let Some((module, short)) = identity.as_str().rsplit_once('.') {
+            if let Some((cand, _)) = self.machine_exact_name_reading(env, module, short, values, ast::Span::new(0, 0)) {
+                return Some(cand);
+            }
+        }
         if let Some(function) = self.fns.iter().find(|f| f.id == *identity) {
             if let Some(operation) = function.prim {
                 if function.params.len() != values.len() { return None }
-                return Self::checked_nat_primitive_reading(operation, values)
+                return self.checked_exact_primitive_reading(env, operation, values)
             }
         }
         if let Some(definition) = self.interface_total_bodies.get(identity.as_str()) {
@@ -1361,13 +1413,15 @@ impl Checker {
             }
             P::Call(identity, arguments) => {
                 let arguments = arguments.iter().map(|argument| self.checked_nat_pending_reading(argument, values, depth + 1)).collect::<Option<Vec<_>>>()?;
-                self.checked_nat_function_reading(&GlobalId::from_interned(identity.clone().into()), &arguments, depth + 1)?
+                let empty_env = Env::default();
+                self.checked_nat_function_reading(&empty_env, &GlobalId::from_interned(identity.clone().into()), &arguments, depth + 1)?
             }
             P::Selected { dictionary, slot, arguments } => {
                 let definition = self.instance_defs.iter().find(|d| d.id.symbol() == *dictionary && d.tparams == 0 && d.subdict_count == 0)?;
                 let implementation = definition.methods.get(*slot)?;
                 let arguments = arguments.iter().map(|argument| self.checked_nat_pending_reading(argument, values, depth + 1)).collect::<Option<Vec<_>>>()?;
-                self.checked_nat_function_reading(implementation, &arguments, depth + 1)?
+                let empty_env = Env::default();
+                self.checked_nat_function_reading(&empty_env, implementation, &arguments, depth + 1)?
             }
             P::Let(value, body) => {
                 let value = self.checked_nat_pending_reading(value, values, depth + 1)?;

@@ -1,0 +1,380 @@
+-- | cinch/query/codec: Zero-Nat binary `FrozenCol`-aligned (`CQC3`) and legacy
+-- JSON wire codecs for `CompilerDbSnapshot`.
+--
+-- Layer: L1/L2 (`cinch/query/codec`). Pure data-contract wire codec with zero
+-- parser or engine dependencies.
+--
+-- Primary on-disk format (`CQC3`, magic `0x33435143`, schema version `3`):
+--   * 56-byte fixed little-endian header (`magic`, `version`, `rev`, `dur_low`,
+--     `dur_med`, `dur_high`, `epoch_len`, `entry_count`, `dep_count`, `blob_len`).
+--   * Fixed-stride 48-byte `FrozenCol`-aligned entry directory (`verified_at`,
+--     `changed_at`, `(key_off, key_len)`, `(hash_off, hash_len)`,
+--     `(payload_off, payload_len)`, `deps_start`, `deps_count`, `durability`,
+--     `has_payload`).
+--   * Fixed-stride 8-byte dependency span table (`dep_off`, `dep_len`).
+--   * Contiguous raw UTF-8 string & LLVM IR payload slab (zero JSON escaping or
+--     parsing of multi-megabyte cached `.ll` payloads, and <1 us header epoch
+--     rejection before entry decoding).
+
+import algebra/semigroup
+import category/foldable (foldr)
+import cinch/document (JArr, JArrEnd, JNull, JNum, JObj, JObjEnd, JStr, Json)
+import cinch/query/types (
+  CompilerDbSnapshot, DurHigh, DurLow, DurMedium, Durability, MemoMeta, QueryDbSnapshot
+)
+import cinch/soa/storable (
+  PackedCol, alloc-bytes-u64, copy-bytes-u64, pcol-length, pcol-push, pcol-raw-bytes,
+  pcol-with-capacity, safe-load-u16-le, safe-load-u32-le, safe-load-u64-le, safe-load-u8,
+  safe-store-u16-le, safe-store-u32-le, safe-store-u64-le, safe-store-u8
+)
+import data/bytes (len-i64)
+import data/int (from-i64)
+import data/list (reverse)
+import data/list as list
+import data/machine (
+  eq-u32, eq-u64, eq-u8, ge-i64, le-u64, lt-u64, u16-to-u64, u32-to-u64, wrapping-add-i64,
+  wrapping-add-u64, wrapping-i64-to-u64, wrapping-mul-i64, wrapping-mul-u64, wrapping-shr-u64,
+  wrapping-u64-to-i64, wrapping-u64-to-u16, wrapping-u64-to-u32
+)
+import data/nat (from-int, to-i64)
+import data/option (None, Option, Some)
+import data/string (Builder, byte-length-i64, from-bytes, sb-finish-bytes, sb-push-str, sb-with-capacity)
+
+export cqc3-magic, cqc3-version, is-cqc3-binary-header
+export encode-binary-db-snapshot, decode-binary-db-snapshot
+export encode-compiler-db-snapshot, decode-compiler-db-snapshot
+
+cqc3-magic: U32
+cqc3-magic = 0x33435143
+
+cqc3-version: U32
+cqc3-version = 3
+
+cqc3-header-bytes: U64
+cqc3-header-bytes = 56
+
+cqc3-entry-stride: U64
+cqc3-entry-stride = 48
+
+is-cqc3-binary-header: Bytes -> Bool
+is-cqc3-binary-header bytes =
+  ge-i64 (len-i64 bytes) 4 && eq-u32 (safe-load-u32-le bytes 0) cqc3-magic
+
+u64-to-json: U64 -> Json
+u64-to-json u = JNum (from-i64 (wrapping-u64-to-i64 u))
+
+json-to-u64: Json -> Option U64
+json-to-u64 j = case j of
+  JNum n ->
+    if n < 0 then None
+    else
+      let k = from-int n in
+      if k <= 9223372036854775807 then Some (wrapping-i64-to-u64 (to-i64 k))
+      else None
+  _ -> None
+
+dur-to-str: Durability -> String
+dur-to-str d = case d of
+  DurLow -> "low"
+  DurMedium -> "medium"
+  DurHigh -> "high"
+
+str-to-dur: String -> Durability
+str-to-dur s =
+  if s == "high" then DurHigh
+  else if s == "medium" then DurMedium
+  else DurLow
+
+dur-to-u8: Durability -> U8
+dur-to-u8 d = case d of
+  DurLow -> 0
+  DurMedium -> 1
+  DurHigh -> 2
+
+u8-to-dur: U8 -> Durability
+u8-to-dur b =
+  if eq-u8 b 2 then DurHigh
+  else if eq-u8 b 1 then DurMedium
+  else DurLow
+
+-- ---------------------------------------------------------------------------
+-- Zero-Nat Binary FrozenCol-Aligned Snapshot Codec (`CQC3`)
+-- ---------------------------------------------------------------------------
+
+count-entries-u64: list/List (String, MemoMeta, Option String) -> U64 -> U64
+count-entries-u64 xs acc = case xs of
+  [] -> acc
+  _ : rest -> count-entries-u64 rest (wrapping-add-u64 acc 1)
+
+push-blob-str: Builder %1 -> U64 -> String -> (Builder, U32, U32, U64)
+push-blob-str sb off s =
+  let
+    len = wrapping-i64-to-u64 (byte-length-i64 s)
+    sb1 = sb-push-str sb s
+  in (sb1, wrapping-u64-to-u32 off, wrapping-u64-to-u32 len, wrapping-add-u64 off len)
+
+encode-deps-loop: list/List String -> Builder %1 -> PackedCol U64 U32 -> U64 -> U64 -> (Builder, PackedCol U64 U32, U64, U64)
+encode-deps-loop deps sb dep-col blob-off cnt = case deps of
+  [] -> (sb, dep-col, blob-off, cnt)
+  d : rest ->
+    let
+      (sb1, d-off, d-len, next-off) = push-blob-str sb blob-off d
+      (c1, _) = pcol-push dep-col d-off
+      (c2, _) = pcol-push c1 d-len
+    in encode-deps-loop rest sb1 c2 next-off (wrapping-add-u64 cnt 1)
+
+encode-entries-binary-loop:
+  list/List (String, MemoMeta, Option String) ->
+  Bytes ->
+  U64 ->
+  Builder %1 ->
+  PackedCol U64 U32 ->
+  U64 ->
+  (Builder, PackedCol U64 U32, U64)
+encode-entries-binary-loop entries entry-buf idx sb dep-col blob-off = case entries of
+  [] -> (sb, dep-col, blob-off)
+  (k, metadata, opt-payload) : rest ->
+    let
+      row-off = wrapping-mul-i64 (wrapping-u64-to-i64 idx) 48
+      (sb1, k-off, k-len, off1) = push-blob-str sb blob-off k
+      (sb2, h-off, h-len, off2) = push-blob-str sb1 off1 (metadata.meta-value-hash)
+      (sb3, p-off, p-len, has-p, off3) = (case opt-payload of
+        None -> (sb2, (0xffffffff: U32), (0: U32), (0: U8), off2)
+        Some p ->
+          let (sbp, po, pl, next-o) = push-blob-str sb2 off2 p in
+          (sbp, po, pl, (1: U8), next-o))
+      dep-idx = wrapping-u64-to-u32 (wrapping-shr-u64 (pcol-length dep-col) 1)
+      (sb4, dep-col1, off4, dep-cnt) = encode-deps-loop (metadata.meta-deps) sb3 dep-col off3 0
+      _ = safe-store-u64-le entry-buf row-off (metadata.meta-verified-at)
+      _ = safe-store-u64-le entry-buf (wrapping-add-i64 row-off 8) (metadata.meta-changed-at)
+      _ = safe-store-u32-le entry-buf (wrapping-add-i64 row-off 16) k-off
+      _ = safe-store-u32-le entry-buf (wrapping-add-i64 row-off 20) k-len
+      _ = safe-store-u32-le entry-buf (wrapping-add-i64 row-off 24) h-off
+      _ = safe-store-u32-le entry-buf (wrapping-add-i64 row-off 28) h-len
+      _ = safe-store-u32-le entry-buf (wrapping-add-i64 row-off 32) p-off
+      _ = safe-store-u32-le entry-buf (wrapping-add-i64 row-off 36) p-len
+      _ = safe-store-u32-le entry-buf (wrapping-add-i64 row-off 40) dep-idx
+      _ = safe-store-u16-le entry-buf (wrapping-add-i64 row-off 44) (wrapping-u64-to-u16 dep-cnt)
+      _ = safe-store-u8 entry-buf (wrapping-add-i64 row-off 46) (dur-to-u8 (metadata.meta-durability))
+      _ = safe-store-u8 entry-buf (wrapping-add-i64 row-off 47) has-p
+    in encode-entries-binary-loop rest entry-buf (wrapping-add-u64 idx 1) sb4 dep-col1 off4
+
+encode-binary-db-snapshot: String -> CompilerDbSnapshot -> Bytes
+encode-binary-db-snapshot epoch snap =
+  let
+    q = snap.csnap-query
+    entries = q.snap-entries
+    entry-count = count-entries-u64 entries 0
+    entries-bytes = wrapping-mul-u64 entry-count cqc3-entry-stride
+    entry-buf = alloc-bytes-u64 entries-bytes
+    sb0 = sb-with-capacity 4096
+    (sb1, _, epoch-len-u32, off1) = push-blob-str sb0 0 epoch
+    (sb-final, dep-col, blob-len) = encode-entries-binary-loop entries entry-buf 0 sb1 (pcol-with-capacity 32) off1
+    blob = sb-finish-bytes sb-final
+    dep-words = pcol-length dep-col
+    dep-count = wrapping-shr-u64 dep-words 1
+    deps-bytes = wrapping-mul-u64 dep-words 4
+    dep-base = wrapping-add-u64 cqc3-header-bytes entries-bytes
+    blob-base = wrapping-add-u64 dep-base deps-bytes
+    total-bytes = wrapping-add-u64 blob-base blob-len
+    out = alloc-bytes-u64 total-bytes
+    _ = safe-store-u32-le out 0 cqc3-magic
+    _ = safe-store-u32-le out 4 cqc3-version
+    _ = safe-store-u64-le out 8 (q.snap-rev)
+    _ = safe-store-u64-le out 16 (q.snap-dur-low)
+    _ = safe-store-u64-le out 24 (q.snap-dur-med)
+    _ = safe-store-u64-le out 32 (q.snap-dur-high)
+    _ = safe-store-u32-le out 40 epoch-len-u32
+    _ = safe-store-u32-le out 44 (wrapping-u64-to-u32 entry-count)
+    _ = safe-store-u32-le out 48 (wrapping-u64-to-u32 dep-count)
+    _ = safe-store-u32-le out 52 (wrapping-u64-to-u32 blob-len)
+    _ = copy-bytes-u64 out entry-buf cqc3-header-bytes 0 entries-bytes
+    _ = copy-bytes-u64 out (pcol-raw-bytes dep-col) dep-base 0 deps-bytes
+    _ = copy-bytes-u64 out blob blob-base 0 blob-len
+  in out
+
+read-blob-str: Bytes -> U64 -> U64 -> U32 -> U32 -> Option String
+read-blob-str bytes blob-base blob-len off32 len32 =
+  let
+    off = u32-to-u64 off32
+    len = u32-to-u64 len32
+  in if le-u64 (wrapping-add-u64 off len) blob-len then
+    if eq-u64 len 0 then Some ""
+    else
+      let
+        buf = alloc-bytes-u64 len
+        _ = copy-bytes-u64 buf bytes 0 (wrapping-add-u64 blob-base off) len
+      in from-bytes buf
+  else None
+
+decode-deps-binary-loop: Bytes -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> list/List String -> Option (list/List String)
+decode-deps-binary-loop bytes dep-base dep-total blob-base blob-len cur end acc =
+  if lt-u64 cur end then
+    if lt-u64 cur dep-total then
+      let
+        at = wrapping-u64-to-i64 (wrapping-add-u64 dep-base (wrapping-mul-u64 cur 8))
+        d-off = safe-load-u32-le bytes at
+        d-len = safe-load-u32-le bytes (wrapping-add-i64 at 4)
+      in case read-blob-str bytes blob-base blob-len d-off d-len of
+        Some s -> decode-deps-binary-loop bytes dep-base dep-total blob-base blob-len (wrapping-add-u64 cur 1) end (s : acc)
+        None -> None
+    else None
+  else Some (reverse acc)
+
+decode-entries-binary-loop:
+  Bytes ->
+  U64 ->
+  U64 ->
+  U64 ->
+  U64 ->
+  U64 ->
+  U64 ->
+  list/List (String, MemoMeta, Option String) ->
+  Option (list/List (String, MemoMeta, Option String))
+decode-entries-binary-loop bytes entry-total dep-base dep-total blob-base blob-len idx acc =
+  if lt-u64 idx entry-total then
+    let
+      at = wrapping-u64-to-i64 (wrapping-add-u64 cqc3-header-bytes (wrapping-mul-u64 idx cqc3-entry-stride))
+      va = safe-load-u64-le bytes at
+      ca = safe-load-u64-le bytes (wrapping-add-i64 at 8)
+      k-off = safe-load-u32-le bytes (wrapping-add-i64 at 16)
+      k-len = safe-load-u32-le bytes (wrapping-add-i64 at 20)
+      h-off = safe-load-u32-le bytes (wrapping-add-i64 at 24)
+      h-len = safe-load-u32-le bytes (wrapping-add-i64 at 28)
+      p-off = safe-load-u32-le bytes (wrapping-add-i64 at 32)
+      p-len = safe-load-u32-le bytes (wrapping-add-i64 at 36)
+      d-start = u32-to-u64 (safe-load-u32-le bytes (wrapping-add-i64 at 40))
+      d-cnt = u16-to-u64 (safe-load-u16-le bytes (wrapping-add-i64 at 44))
+      dur = u8-to-dur (safe-load-u8 bytes (wrapping-add-i64 at 46))
+      has-p = safe-load-u8 bytes (wrapping-add-i64 at 47)
+      opt-pay =
+        if eq-u8 has-p 0 then Some None
+        else (case read-blob-str bytes blob-base blob-len p-off p-len of
+          Some ps -> Some (Some ps)
+          None -> None)
+    in case (read-blob-str bytes blob-base blob-len k-off k-len,
+             read-blob-str bytes blob-base blob-len h-off h-len,
+             opt-pay,
+             decode-deps-binary-loop bytes dep-base dep-total blob-base blob-len d-start (wrapping-add-u64 d-start d-cnt) []) of
+      (Some k, Some h, Some payload, Some deps) ->
+        decode-entries-binary-loop bytes entry-total dep-base dep-total blob-base blob-len
+          (wrapping-add-u64 idx 1) ((k, MemoMeta h va ca dur deps, payload) : acc)
+      _ -> None
+  else Some (reverse acc)
+
+decode-binary-db-snapshot: String -> Bytes -> Option CompilerDbSnapshot
+decode-binary-db-snapshot expected-epoch bytes =
+  let raw-len = len-i64 bytes in
+  if ge-i64 raw-len 56 then
+    if eq-u32 (safe-load-u32-le bytes 0) cqc3-magic && eq-u32 (safe-load-u32-le bytes 4) cqc3-version then
+      let
+        total-len = wrapping-i64-to-u64 raw-len
+        rev = safe-load-u64-le bytes 8
+        dl = safe-load-u64-le bytes 16
+        dm = safe-load-u64-le bytes 24
+        dh = safe-load-u64-le bytes 32
+        epoch-len = safe-load-u32-le bytes 40
+        entry-count = u32-to-u64 (safe-load-u32-le bytes 44)
+        dep-count = u32-to-u64 (safe-load-u32-le bytes 48)
+        blob-len = u32-to-u64 (safe-load-u32-le bytes 52)
+        entries-bytes = wrapping-mul-u64 entry-count cqc3-entry-stride
+        deps-bytes = wrapping-mul-u64 dep-count 8
+        dep-base = wrapping-add-u64 cqc3-header-bytes entries-bytes
+        blob-base = wrapping-add-u64 dep-base deps-bytes
+      in if eq-u64 (wrapping-add-u64 blob-base blob-len) total-len then
+        case read-blob-str bytes blob-base blob-len 0 epoch-len of
+          Some ep | ep == expected-epoch ->
+            (case decode-entries-binary-loop bytes entry-count dep-base dep-count blob-base blob-len 0 [] of
+              Some entries -> Some (CompilerDbSnapshot (QueryDbSnapshot rev dl dm dh entries))
+              None -> None)
+          _ -> None
+      else None
+    else None
+  else None
+
+-- ---------------------------------------------------------------------------
+-- Legacy Schema 2 JSON Snapshot Codec (preserved for compatibility)
+-- ---------------------------------------------------------------------------
+
+encode-strings: list/List String -> Json
+encode-strings xs = foldr (\x acc -> JArr (JStr x) acc) JArrEnd xs
+
+decode-strings: Json -> Option (list/List String)
+decode-strings j = case j of
+  JArrEnd -> Some []
+  JArr (JStr s) rest -> case decode-strings rest of
+    Some more -> Some (s : more)
+    None -> None
+  _ -> None
+
+encode-entry: (String, MemoMeta, Option String) -> Json
+encode-entry item = case item of
+  (k, metadata, opt-payload) ->
+    let p = case opt-payload of Some s -> JStr s; None -> JNull in
+    JObj "key" (JStr k)
+      (JObj "hash" (JStr (metadata.meta-value-hash))
+        (JObj "verified_at" (u64-to-json (metadata.meta-verified-at))
+          (JObj "changed_at" (u64-to-json (metadata.meta-changed-at))
+            (JObj "durability" (JStr (dur-to-str (metadata.meta-durability)))
+              (JObj "deps" (encode-strings (metadata.meta-deps))
+                (JObj "payload" p JObjEnd))))))
+
+encode-entries: list/List (String, MemoMeta, Option String) -> Json
+encode-entries xs = foldr (\x acc -> JArr (encode-entry x) acc) JArrEnd xs
+
+encode-compiler-db-snapshot: String -> CompilerDbSnapshot -> Json
+encode-compiler-db-snapshot epoch snap =
+  let q = snap.csnap-query in
+  JObj "schema" (JNum 2)
+    (JObj "epoch" (JStr epoch)
+      (JObj "rev" (u64-to-json (q.snap-rev))
+        (JObj "dur_low" (u64-to-json (q.snap-dur-low))
+          (JObj "dur_med" (u64-to-json (q.snap-dur-med))
+            (JObj "dur_high" (u64-to-json (q.snap-dur-high))
+              (JObj "entries" (encode-entries (q.snap-entries)) JObjEnd))))))
+
+obj-get: String -> Json -> Option Json
+obj-get key doc = case doc of
+  JObj k v rest -> if k == key then Some v else obj-get key rest
+  _ -> None
+
+obj-str: String -> Json -> Option String
+obj-str key doc = case obj-get key doc of
+  Some (JStr s) -> Some s
+  _ -> None
+
+obj-u64: String -> Json -> Option U64
+obj-u64 key doc = case obj-get key doc of
+  Some j -> json-to-u64 j
+  None -> None
+
+decode-entry: Json -> Option (String, MemoMeta, Option String)
+decode-entry item =
+  case (obj-str "key" item, obj-str "hash" item, obj-u64 "verified_at" item, obj-u64 "changed_at" item, obj-str "durability" item, obj-get "deps" item, obj-get "payload" item) of
+    (Some k, Some h, Some va, Some ca, Some ds, Some dj, Some pj) ->
+      case decode-strings dj of
+        Some deps ->
+          let payload = case pj of JStr s -> Some s; _ -> None in
+          Some (k, MemoMeta h va ca (str-to-dur ds) deps, payload)
+        None -> None
+    _ -> None
+
+decode-entries: Json -> Option (list/List (String, MemoMeta, Option String))
+decode-entries j = case j of
+  JArrEnd -> Some []
+  JArr item rest ->
+    case (decode-entry item, decode-entries rest) of
+      (Some e, Some more) -> Some (e : more)
+      _ -> None
+  _ -> None
+
+decode-compiler-db-snapshot: String -> Json -> Option CompilerDbSnapshot
+decode-compiler-db-snapshot expected-epoch doc =
+  case (obj-get "schema" doc, obj-str "epoch" doc, obj-u64 "rev" doc, obj-u64 "dur_low" doc, obj-u64 "dur_med" doc, obj-u64 "dur_high" doc, obj-get "entries" doc) of
+    (Some (JNum 2), Some ep, Some rev, Some dl, Some dm, Some dh, Some ej) ->
+      if ep /= expected-epoch then None
+      else case decode-entries ej of
+        Some entries ->
+          Some (CompilerDbSnapshot (QueryDbSnapshot rev dl dm dh entries))
+        None -> None
+    _ -> None

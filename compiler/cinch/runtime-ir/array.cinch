@@ -57,7 +57,7 @@ import cinch/runtime-ir/plan (
   runtime-source-word-call, scheme-supported, source-scheme-classes, strict-value-field, symbol,
   take-parameter-root, type-value-size-align, val-class-align, val-class-size, value-dependencies,
   value-llvm, value-llvms, wide-type, with-representations, word-class, word-type,
-  worker-definition, worker-open, writer-program
+  worker-binding, worker-definition, worker-open, worker-uses-ev, writer-program
 )
 import cinch/source-emission
 import cinch/target (isa-llvm-features)
@@ -89,7 +89,7 @@ export TrmcStep (..), all-clause-patterns-irrefutable, all-i64-types, allocate-k
   capture-types, capture-values, captured-bindings, class-llvm, class-method-slots, clear-knots,
   copy-closure-bytes, copy-givens, count-call, cpr-agg-type, cpr-borrow-mask, cpr-emit-insert,
   cpr-plan, csr-borrow-mask, def-isa-mask, default-own, definition-has-non-word, analyze-worker,
-  non-word-signature,
+  worker-binding-for, non-word-signature,
   quant-has-type-or-effect-kind, definition-result-llvm, definition-self-values,
   definition-sret-result, definition-wide-result, description-word, dictionary-map, ev-apply-words,
   ev-bound-pairs, ev-opening-rigid-pairs, ev-root-pairs, ev-subst-clauses, ev-unpack-args,
@@ -112,7 +112,7 @@ export TrmcStep (..), all-clause-patterns-irrefutable, all-i64-types, allocate-k
   value-types, wide-knot, worker-open-isa, worker-uses-arena, wrapping-word-worker, ww-bind-params,
   ww-param-llvms, zeros
 
-export value-signature
+export value-signature, same-planned-class-slots
 
 program-consumed-params: ProgramInfo -> HashMap String (list/List Bool)
 program-consumed-params info = (program-ownership info).consumed
@@ -192,6 +192,20 @@ class-method-slots w description = case (writer-program w).object of
 source-method-slots: Writer -> CoreClass -> list/List MethodSlot
 source-method-slots w description = primary-method-slots w (description.name) (description.methods)
   <> extra-method-slots w (description.name) (length-nat (description.methods)) (description.methods)
+same-method-slot: MethodSlot -> MethodSlot -> Bool
+same-method-slot left right = case (left, right) of
+  (MethodSlot l1 p1 c1, MethodSlot l2 p2 c2) -> l1 == l2 && p1 == p2 && same-nat-list c1 c2
+same-method-slots: list/List MethodSlot -> list/List MethodSlot -> Bool
+same-method-slots left right = case (left, right) of
+  ([], []) -> True
+  (a : more-a, b : more-b) -> same-method-slot a b && same-method-slots more-a more-b
+  _ -> False
+same-planned-class-slots: Writer -> Writer -> list/List CoreClass -> Bool
+same-planned-class-slots before-w after-w classes = case classes of
+  [] -> True
+  cls : rest ->
+    same-method-slots (class-method-slots before-w cls) (class-method-slots after-w cls)
+      && same-planned-class-slots before-w after-w rest
 niche-owner-ctor: String -> String -> list/List Nat -> Writer -> Option NicheCtor
 niche-owner-ctor owner cname classes w = case data-declaration owner (writer-program w) of
   Some d -> (case active-niche-layout d classes of
@@ -224,9 +238,14 @@ value-signature context d types =
   any (is-value-type context) types || (case d.clauses of
     (CoreClause _ _ body) : _ -> is-value-type context (core-type body)
     [] -> False)
+context-has-val-ops: RuntimeContext -> CoreDefinition -> Bool
+context-has-val-ops context d = case hash-map/lookup (d.name) (context.info.bindings.field3) of
+  Some (WorkerBinding _ _ has-val) -> has-val
+  None -> any clause-has-val-ops (d.clauses)
+
 definition-has-non-word: RuntimeContext -> CoreDefinition -> list/List UType -> Bool
 definition-has-non-word context d types =
-  non-word-signature context d types || any clause-has-val-ops (d.clauses)
+  non-word-signature context d types || context-has-val-ops context d
 non-word-signature: RuntimeContext -> CoreDefinition -> list/List UType -> Bool
 non-word-signature context d types =
   not (all-i64-types context types)
@@ -237,6 +256,11 @@ quant-has-type-or-effect-kind q = kind-equal (q.kind) KType || kind-equal (q.kin
 
 analyze-worker: CoreDefinition -> WorkerBinding
 analyze-worker d = WorkerBinding d (definition-uses-ev d) (any clause-has-val-ops (d.clauses))
+
+worker-binding-for: Writer -> CoreDefinition -> WorkerBinding
+worker-binding-for w d = case worker-binding (d.name) w of
+  Some (WorkerBinding _ uses-ev has-val) -> WorkerBinding d uses-ev has-val
+  None -> analyze-worker d
 
 clause-has-val-ops: CoreClause -> Bool
 clause-has-val-ops clause = case clause of CoreClause sp ps body -> term-has-val-ops body
@@ -1311,7 +1335,7 @@ cpr-plan w d classes = case definition-context d classes w of
   None -> None
   Some ctx ->
     let scoped = (case ctx of RuntimeContext datas bounds rigids queue inlining -> with-representations bounds rigids w) in
-    if not (scheme-supported (scoped.context) (d.scheme)) || definition-uses-ev d then None
+    if not (scheme-supported (scoped.context) (d.scheme)) || worker-uses-ev scoped d then None
     else if list-non-empty (runtime-givens scoped d) || list-non-empty (definition-value-dependencies scoped d) || list-non-empty (d.openings) then None
     else case d.clauses of
       (CoreClause at patterns body) : rest ->
@@ -1352,9 +1376,10 @@ any-true-bool xs = case xs of
 
 cpr-borrow-mask: Writer -> CoreDefinition -> list/List Nat -> list/List Bool
 cpr-borrow-mask w d classes =
-  if list-non-empty classes || definition-uses-ev d
+  if list-non-empty classes || worker-uses-ev w d
     || list-non-empty (runtime-givens w d) || list-non-empty (definition-value-dependencies w d)
-    || list-non-empty (opening-value-types (d.openings)) then []
+    || list-non-empty (opening-value-types (d.openings))
+    || (case pair-cpr-plan w d of Some _ -> True; None -> False) then []
   else case d.clauses of
     (CoreClause _ pats _) : _ | list-is-singleton (proof-stage-arities pats 0) ->
       let params = runtime-parameters pats in
@@ -1566,7 +1591,7 @@ trmc-worker-eligible: Writer -> CoreDefinition -> list/List Nat -> list/List Cor
 trmc-worker-eligible scoped d classes patterns types arity =
   not (wide-code classes)
     && not (val-code classes)
-    && not (definition-uses-ev d)
+    && not (worker-uses-ev scoped d)
     && list-null (runtime-givens scoped d)
     && list-null (definition-value-dependencies scoped d)
     && list-null (d.openings)

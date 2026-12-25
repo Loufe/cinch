@@ -20,26 +20,24 @@
 
 import algebra/arithmetic
 import cinch/soa/index (
-  CellId, ExtraRange, HStep, HeaderStep, MkNodeHeader, NoIdx, NodeHeader, NodeId, OptIdx,
-  OptIdxStep, OptStepNone, OptStepSome, SomeIdx, SymId, TokenId, cell-id-raw, node-id-raw,
-  pack-node-header, pack-opt-idx, sym-id-raw, token-id-raw, unpack-node-header, unpack-opt-idx
+  CellId, ExtraRange, HeaderStep, MkNodeHeader, NoIdx, NodeHeader, NodeId, OptIdx, OptIdxStep,
+  SomeIdx, SymId, TokenId, cell-id-raw, node-id-raw, pack-node-header, pack-opt-idx, sym-id-raw,
+  token-id-raw, unpack-node-header, unpack-opt-idx
 )
 import data/array-list (
   ArrayList, arraylist-empty, arraylist-foldl, arraylist-get, arraylist-is-empty, arraylist-length,
   arraylist-push, arraylist-set, arraylist-with-capacity
 )
 import data/bool
-import data/bytes (
-  copy-range, get-u8-at, len, len-i64, load-le32, load-le64, new, set-u8-at, store-le32, store-le64
-)
+import data/bytes (copy-range, get-u8-at, len, len-i64, new, set-u8-at)
 import data/bytes as bytes
 import data/machine (
-  bit-or-u16, checked-u64-to-i64, eq-u32, eq-u64, eq-u8, gt-u64, le-u64, lt-u64, ne-u64, u32-to-u64,
-  u8-to-u16, wrapping-add-i64, wrapping-add-u64, wrapping-i64-to-u64, wrapping-mul-i64,
-  wrapping-mul-u64, wrapping-shl-u16, wrapping-shr-u16, wrapping-sub-u64, wrapping-u16-to-u8,
-  wrapping-u64-to-i64, wrapping-u64-to-u32
+  bit-or-u16, checked-u64-to-i64, eq-u32, eq-u64, eq-u8, ge-i64, gt-u64, le-i64, le-u64, lt-u64,
+  ne-u64, u32-to-u64, u8-to-u16, wrapping-add-i64, wrapping-add-u64, wrapping-i64-to-u64,
+  wrapping-mul-i64, wrapping-mul-u64, wrapping-shl-u16, wrapping-shr-u16, wrapping-sub-i64,
+  wrapping-sub-u64, wrapping-u16-to-u8, wrapping-u64-to-i64, wrapping-u64-to-u32
 )
-import data/nat (from-i64, to-i64)
+import data/nat (from-i64)
 import data/option (None, Option, Some)
 import text/lex (span-col, span-end, span-start)
 import text/lex as lex
@@ -50,12 +48,24 @@ export ArenaIndex, idx-to-u64, u64-to-idx, idx-next, idx-lt, idx-eq
 export Storable, storable-size, storable-align, storable-peek, storable-poke
 export CompactSpan (..), compact-span-from, compact-span-to
 export PackedCol, pcol-empty, pcol-with-capacity, pcol-length, pcol-is-empty
-export pcol-byte-length, pcol-get, pcol-get-or, pcol-push, pcol-set, pcol-slice, pcol-raw-bytes
+export pcol-byte-length, pcol-get, pcol-get-or, pcol-push, pcol-push-only, pcol-set, pcol-slice, pcol-raw-bytes
+export alloc-bytes-u64, copy-bytes-u64
+export safe-load-u8, safe-store-u8, safe-load-u16-le, safe-store-u16-le
+export safe-load-u32-le, safe-store-u32-le, safe-load-u64-le, safe-store-u64-le
+export ColBuilder, cbuild-empty, cbuild-with-capacity, cbuild-length, cbuild-length-keep,
+  cbuild-is-empty
+export cbuild-push, cbuild-push-only, cbuild-set, freeze-col
+export FrozenCol, fcol-empty, fcol-from-packed, fcol-to-packed, fcol-length, fcol-is-empty
+export fcol-byte-length, fcol-get, fcol-get-or, fcol-slice, fcol-raw-bytes
 export DenseCol, dcol-empty, dcol-with-capacity, dcol-length, dcol-is-empty
 export dcol-get, dcol-get-or, dcol-push, dcol-set, dcol-foldl
 
--- | Private runtime COW primitive (zero-copy when `rc == 1`, clones once when shared).
+-- | Private runtime COW & inline unboxed little-endian word intrinsics.
 foreign import ccall "cinch.runtime.bytesEnsureUnique" bytes-ensure-unique: Bytes -> Bytes
+foreign import ccall "cinch.runtime.bytesLoadLe32At" fast-load-le32-at: Bytes -> I64 -> U32
+foreign import ccall "cinch.runtime.bytesStoreLe32At" fast-store-le32-at: Bytes -> I64 -> U32 -> Unit
+foreign import ccall "cinch.runtime.bytesLoadLe64At" fast-load-le64-at: Bytes -> I64 -> U64
+foreign import ccall "cinch.runtime.bytesStoreLe64At" fast-store-le64-at: Bytes -> I64 -> U64 -> Unit
 
 -- | Zero-cost phantom type carrier for `Storable` layout queries.
 data Proxy a
@@ -133,30 +143,30 @@ safe-store-u16-le buf off v =
 
 safe-load-u32-le: Bytes -> I64 -> U32
 safe-load-u32-le buf off =
-  if 0 <= off then
-    let off-n = from-i64 off
-    in if off-n + 4 <= bytes/len buf then load-le32 buf off-n else 0
+  let n = len-i64 buf
+  in if ge-i64 n 4 && ge-i64 off 0 && le-i64 off (wrapping-sub-i64 n 4) then
+    fast-load-le32-at buf off
   else 0
 
 safe-store-u32-le: Bytes -> I64 -> U32 -> Unit
 safe-store-u32-le buf off v =
-  if 0 <= off then
-    let off-n = from-i64 off
-    in if off-n + 4 <= bytes/len buf then store-le32 buf off-n v else ()
+  let n = len-i64 buf
+  in if ge-i64 n 4 && ge-i64 off 0 && le-i64 off (wrapping-sub-i64 n 4) then
+    fast-store-le32-at buf off v
   else ()
 
 safe-load-u64-le: Bytes -> I64 -> U64
 safe-load-u64-le buf off =
-  if 0 <= off then
-    let off-n = from-i64 off
-    in if off-n + 8 <= bytes/len buf then load-le64 buf off-n else 0
+  let n = len-i64 buf
+  in if ge-i64 n 8 && ge-i64 off 0 && le-i64 off (wrapping-sub-i64 n 8) then
+    fast-load-le64-at buf off
   else 0
 
 safe-store-u64-le: Bytes -> I64 -> U64 -> Unit
 safe-store-u64-le buf off v =
-  if 0 <= off then
-    let off-n = from-i64 off
-    in if off-n + 8 <= bytes/len buf then store-le64 buf off-n v else ()
+  let n = len-i64 buf
+  in if ge-i64 n 8 && ge-i64 off 0 && le-i64 off (wrapping-sub-i64 n 8) then
+    fast-store-le64-at buf off v
   else ()
 
 instance Storable_U8: Storable U8
@@ -227,15 +237,14 @@ instance Storable_OptIdx: Storable OptIdx
   storable-size _ = 8
   storable-align _ = 8
   storable-peek buf off = case unpack-opt-idx (safe-load-u64-le buf off) of
-    OptStepNone -> NoIdx
-    OptStepSome w -> SomeIdx w
+    OptIdxStep is-none v -> if is-none then NoIdx else SomeIdx v
   storable-poke buf off o = safe-store-u64-le buf off (pack-opt-idx o)
 
 instance Storable_NodeHeader: Storable NodeHeader
   storable-size _ = 8
   storable-align _ = 8
   storable-peek buf off = case unpack-node-header (safe-load-u64-le buf off) of
-    HStep tag flg arity aux -> MkNodeHeader tag flg arity aux
+    HeaderStep tag flg arity aux -> MkNodeHeader tag flg arity aux
   storable-poke buf off h = case h of
     MkNodeHeader tag flg arity aux -> safe-store-u64-le buf off (pack-node-header tag flg arity aux)
 
@@ -364,47 +373,75 @@ pcol-get-or fallback col k = case pcol-get col k of
   Some v -> v
   None -> fallback
 
-pcol-push: forall idx a. (ArenaIndex idx, Storable a) => PackedCol idx a -> a -> (PackedCol idx a, idx)
-pcol-push col val = case col of
+pcol-has-room: forall idx a. PackedCol idx a -> Bool
+pcol-has-room col = case col of
+  MkPackedCol _ _ len cap -> ne-u64 cap 0 && lt-u64 len cap
+
+pcol-is-mutable: forall idx a. PackedCol idx a -> Bool
+pcol-is-mutable col = case col of
+  MkPackedCol _ _ _ cap -> ne-u64 cap 0
+
+pcol-push-fast: forall idx a. Storable a => PackedCol idx a -> a -> PackedCol idx a
+pcol-push-fast col val = case col of
+  MkPackedCol buf _ len cap ->
+    let
+      stride = storable-size (Proxy: Proxy a)
+      u = bytes-ensure-unique buf
+      byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len stride)
+      done = storable-poke u byte-off val
+    in MkPackedCol u 0 (wrapping-add-u64 len 1) cap
+
+pcol-push-grow: forall idx a. Storable a => PackedCol idx a -> a -> PackedCol idx a
+pcol-push-grow col val = case col of
   MkPackedCol buf off len cap ->
     let
       stride = storable-size (Proxy: Proxy a)
       next-len = wrapping-add-u64 len 1
-    in if ne-u64 cap 0 && lt-u64 len cap then
-      let
-        u = bytes-ensure-unique buf
-        byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len stride)
-        done = storable-poke u byte-off val
-      in (MkPackedCol u 0 next-len cap, u64-to-idx len)
-    else
-      let
-        new-cap = grow-pcol-cap cap next-len
-        new-buf = alloc-bytes-u64 (wrapping-mul-u64 new-cap stride)
-        copied = copy-bytes-u64 new-buf buf 0 (wrapping-mul-u64 off stride) (wrapping-mul-u64 len stride)
-        byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len stride)
-        done = storable-poke new-buf byte-off val
-      in (MkPackedCol new-buf 0 next-len new-cap, u64-to-idx len)
+      new-cap = grow-pcol-cap cap next-len
+      new-buf = alloc-bytes-u64 (wrapping-mul-u64 new-cap stride)
+      copied = copy-bytes-u64 new-buf buf 0 (wrapping-mul-u64 off stride) (wrapping-mul-u64 len stride)
+      byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len stride)
+      done = storable-poke new-buf byte-off val
+    in MkPackedCol new-buf 0 next-len new-cap
+
+pcol-push-only: forall idx a. Storable a => PackedCol idx a -> a -> PackedCol idx a
+pcol-push-only col val =
+  if pcol-has-room col then pcol-push-fast col val else pcol-push-grow col val
+
+pcol-push: forall idx a. (ArenaIndex idx, Storable a) => PackedCol idx a -> a -> (PackedCol idx a, idx)
+pcol-push col val =
+  let
+    idx = u64-to-idx (pcol-length col)
+    col1 = pcol-push-only col val
+  in (col1, idx)
+
+pcol-set-fast: forall idx a. Storable a => PackedCol idx a -> U64 -> a -> PackedCol idx a
+pcol-set-fast col i val = case col of
+  MkPackedCol buf _ len cap ->
+    let
+      stride = storable-size (Proxy: Proxy a)
+      u = bytes-ensure-unique buf
+      byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 i stride)
+      done = storable-poke u byte-off val
+    in MkPackedCol u 0 len cap
+
+pcol-set-slice: forall idx a. Storable a => PackedCol idx a -> U64 -> a -> PackedCol idx a
+pcol-set-slice col i val = case col of
+  MkPackedCol buf off len _ ->
+    let
+      stride = storable-size (Proxy: Proxy a)
+      new-buf = alloc-bytes-u64 (wrapping-mul-u64 len stride)
+      copied = copy-bytes-u64 new-buf buf 0 (wrapping-mul-u64 off stride) (wrapping-mul-u64 len stride)
+      byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 i stride)
+      done = storable-poke new-buf byte-off val
+    in MkPackedCol new-buf 0 len len
 
 pcol-set: forall idx a. (ArenaIndex idx, Storable a) => PackedCol idx a -> idx -> a -> Option (PackedCol idx a)
-pcol-set col k val = case col of
-  MkPackedCol buf off len cap ->
-    let i = idx-to-u64 k
-    in if lt-u64 i len then
-      let stride = storable-size (Proxy: Proxy a)
-      in if ne-u64 cap 0 then
-        let
-          u = bytes-ensure-unique buf
-          byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 i stride)
-          done = storable-poke u byte-off val
-        in Some (MkPackedCol u 0 len cap)
-      else
-        let
-          new-buf = alloc-bytes-u64 (wrapping-mul-u64 len stride)
-          copied = copy-bytes-u64 new-buf buf 0 (wrapping-mul-u64 off stride) (wrapping-mul-u64 len stride)
-          byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 i stride)
-          done = storable-poke new-buf byte-off val
-        in Some (MkPackedCol new-buf 0 len len)
-    else None
+pcol-set col k val =
+  let i = idx-to-u64 k
+  in if lt-u64 i (pcol-length col) then
+    Some (if pcol-is-mutable col then pcol-set-fast col i val else pcol-set-slice col i val)
+  else None
 
 -- | O(1) zero-copy slice over element range `[start, finish)`.
 pcol-slice: forall idx a. PackedCol idx a -> U64 -> U64 -> Option (PackedCol idx a)
@@ -418,6 +455,142 @@ pcol-slice col start finish = case col of
 pcol-raw-bytes: forall idx a. PackedCol idx a -> Bytes
 pcol-raw-bytes col = case col of
   MkPackedCol buf _ _ _ -> buf
+
+-- ------------------------------------------------------------------
+-- ColBuilder idx a (%1 linear) -> freeze-col -> FrozenCol idx a (Share)
+-- ------------------------------------------------------------------
+
+-- | Uniquely-owned (`%1`) builder for a contiguous flat byte column.
+-- Because every mutation consumes `ColBuilder` linearly, `rc == 1` holds by
+-- construction and `bytes-ensure-unique` never clones the backing buffer.
+data ColBuilder idx a
+  | MkColBuilder: Bytes -> U64 -> U64 -> ColBuilder idx a
+
+-- | Immutable `Share`-safe zero-copy flat byte column view (`cap == 0`).
+-- Safe to share across `parMap`, query memo caches, and `.cpk` writers with
+-- zero per-element reference counting.
+data FrozenCol idx a
+  | MkFrozenCol: Bytes -> U64 -> U64 -> FrozenCol idx a
+
+cbuild-empty: forall idx a. ColBuilder idx a
+cbuild-empty = MkColBuilder (new 0) 0 0
+
+cbuild-with-capacity: forall idx a. Storable a => U64 -> ColBuilder idx a
+cbuild-with-capacity cap =
+  let
+    stride = storable-size (Proxy: Proxy a)
+    buf = alloc-bytes-u64 (wrapping-mul-u64 cap stride)
+  in MkColBuilder buf 0 cap
+
+cbuild-length: forall idx a. ColBuilder idx a -> U64
+cbuild-length b = case b of MkColBuilder _ len _ -> len
+
+cbuild-length-keep: forall idx a. (ColBuilder idx a) %1 -> (ColBuilder idx a, U64)
+cbuild-length-keep b = case b of MkColBuilder buf len cap -> (MkColBuilder buf len cap, len)
+
+cbuild-is-empty: forall idx a. ColBuilder idx a -> Bool
+cbuild-is-empty b = eq-u64 (cbuild-length b) 0
+
+cbuild-ensure-cap: forall idx a. Storable a => (ColBuilder idx a) %1 -> ColBuilder idx a
+cbuild-ensure-cap builder = case builder of
+  MkColBuilder buf len cap ->
+    if ne-u64 cap 0 && lt-u64 len cap then
+      MkColBuilder buf len cap
+    else
+      let
+        stride = storable-size (Proxy: Proxy a)
+        next-len = wrapping-add-u64 len 1
+        new-cap = grow-pcol-cap cap next-len
+        new-buf = alloc-bytes-u64 (wrapping-mul-u64 new-cap stride)
+        copied = copy-bytes-u64 new-buf buf 0 0 (wrapping-mul-u64 len stride)
+      in MkColBuilder new-buf len new-cap
+
+cbuild-push-fast: forall idx a. Storable a => (ColBuilder idx a) %1 -> a -> ColBuilder idx a
+cbuild-push-fast builder val = case builder of
+  MkColBuilder buf len cap ->
+    let
+      stride = storable-size (Proxy: Proxy a)
+      u = bytes-ensure-unique buf
+      byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len stride)
+      done = storable-poke u byte-off val
+    in MkColBuilder u (wrapping-add-u64 len 1) cap
+
+cbuild-push-only: forall idx a. Storable a => (ColBuilder idx a) %1 -> a -> ColBuilder idx a
+cbuild-push-only builder val =
+  let ready = cbuild-ensure-cap builder
+  in cbuild-push-fast ready val
+
+cbuild-push: forall idx a. (ArenaIndex idx, Storable a) => (ColBuilder idx a) %1 -> a -> (ColBuilder idx a, idx)
+cbuild-push builder val =
+  let ready = cbuild-ensure-cap builder
+  in case cbuild-push-fast ready val of
+    MkColBuilder buf len cap ->
+      (MkColBuilder buf len cap, u64-to-idx (wrapping-sub-u64 len 1))
+
+cbuild-set: forall idx a. (ArenaIndex idx, Storable a) => (ColBuilder idx a) %1 -> idx -> a -> ColBuilder idx a
+cbuild-set builder k val = case builder of
+  MkColBuilder buf len cap ->
+    let
+      i = idx-to-u64 k
+      stride = storable-size (Proxy: Proxy a)
+      u = bytes-ensure-unique buf
+      done =
+        if lt-u64 i len && ne-u64 cap 0 then
+          storable-poke u (wrapping-u64-to-i64 (wrapping-mul-u64 i stride)) val
+        else ()
+    in MkColBuilder u len cap
+
+-- | Consume a linear `ColBuilder` in O(1) (zero copy) into an immutable
+-- `Share`-safe `FrozenCol`.
+freeze-col: forall idx a. (ColBuilder idx a) %1 -> FrozenCol idx a
+freeze-col builder = case builder of
+  MkColBuilder buf len _ -> MkFrozenCol buf 0 len
+
+fcol-empty: forall idx a. FrozenCol idx a
+fcol-empty = MkFrozenCol (new 0) 0 0
+
+fcol-from-packed: forall idx a. PackedCol idx a -> FrozenCol idx a
+fcol-from-packed col = case col of
+  MkPackedCol buf off len _ -> MkFrozenCol buf off len
+
+fcol-to-packed: forall idx a. FrozenCol idx a -> PackedCol idx a
+fcol-to-packed col = case col of
+  MkFrozenCol buf off len -> MkPackedCol buf off len 0
+
+fcol-length: forall idx a. FrozenCol idx a -> U64
+fcol-length col = case col of MkFrozenCol _ _ len -> len
+
+fcol-is-empty: forall idx a. FrozenCol idx a -> Bool
+fcol-is-empty col = eq-u64 (fcol-length col) 0
+
+fcol-byte-length: forall idx a. Storable a => FrozenCol idx a -> U64
+fcol-byte-length col = wrapping-mul-u64 (fcol-length col) (storable-size (Proxy: Proxy a))
+
+fcol-get: forall idx a. (ArenaIndex idx, Storable a) => FrozenCol idx a -> idx -> Option a
+fcol-get col k = case col of
+  MkFrozenCol buf off len ->
+    let i = idx-to-u64 k
+    in if lt-u64 i len then
+      let
+        stride = storable-size (Proxy: Proxy a)
+        byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 (wrapping-add-u64 off i) stride)
+      in Some (storable-peek buf byte-off)
+    else None
+
+fcol-get-or: forall idx a. (ArenaIndex idx, Storable a) => a -> FrozenCol idx a -> idx -> a
+fcol-get-or fallback col k = case fcol-get col k of
+  Some v -> v
+  None -> fallback
+
+fcol-slice: forall idx a. FrozenCol idx a -> U64 -> U64 -> Option (FrozenCol idx a)
+fcol-slice col start finish = case col of
+  MkFrozenCol buf off len ->
+    if le-u64 start finish && le-u64 finish len then
+      Some (MkFrozenCol buf (wrapping-add-u64 off start) (wrapping-sub-u64 finish start))
+    else None
+
+fcol-raw-bytes: forall idx a. FrozenCol idx a -> Bytes
+fcol-raw-bytes col = case col of MkFrozenCol buf _ _ -> buf
 
 -- ------------------------------------------------------------------
 -- DenseCol idx a: index-safe ArrayList column for RC/GC-managed payloads
@@ -449,17 +622,27 @@ dcol-get-or fallback col k = case dcol-get col k of
   Some v -> v
   None -> fallback
 
+dcol-push-raw: forall idx a. DenseCol idx a -> a -> DenseCol idx a
+dcol-push-raw col val = case col of
+  MkDenseCol xs -> MkDenseCol (arraylist-push xs val)
+
 dcol-push: forall idx a. ArenaIndex idx => DenseCol idx a -> a -> (DenseCol idx a, idx)
-dcol-push col val = case col of
+dcol-push col val =
+  let
+    next-idx = u64-to-idx (dcol-length col)
+    col1 = dcol-push-raw col val
+  in (col1, next-idx)
+
+dcol-set-raw: forall idx a. DenseCol idx a -> U64 -> a -> DenseCol idx a
+dcol-set-raw col i val = case col of
   MkDenseCol xs ->
-    let next-idx = arraylist-length xs
-    in (MkDenseCol (arraylist-push xs val), u64-to-idx next-idx)
+    MkDenseCol (case arraylist-set xs i val of Some updated -> updated; None -> arraylist-empty)
 
 dcol-set: forall idx a. ArenaIndex idx => DenseCol idx a -> idx -> a -> Option (DenseCol idx a)
-dcol-set col k val = case col of
-  MkDenseCol xs -> case arraylist-set xs (idx-to-u64 k) val of
-    Some updated -> Some (MkDenseCol updated)
-    None -> None
+dcol-set col k val =
+  let i = idx-to-u64 k
+  in if lt-u64 i (dcol-length col) then Some (dcol-set-raw col i val)
+  else None
 
 dcol-foldl: forall idx a b. (b -> a -> b) -> b -> DenseCol idx a -> b
 dcol-foldl f init col = case col of

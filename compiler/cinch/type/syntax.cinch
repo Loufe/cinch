@@ -529,25 +529,29 @@ max-cell-level: Nat -> Nat -> Nat
 max-cell-level a b = if a > b then a else b
 
 set-col: forall a. ArrayList a -> U64 -> a -> ArrayList a
-set-col col idx val = case arraylist-set col idx val of
-  Some updated -> updated
-  None -> col
+set-col col idx val =
+  if lt-u64 idx (arraylist-length col) then
+    case arraylist-set col idx val of
+      Some updated -> updated
+      None -> arraylist-empty
+  else col
 
 -- | O(1) amortized push across the 3 parallel SoA columns.
 push-cell: Cell -> CellStore -> CellStore
-push-cell current cs =
-  let
-    slot = arraylist-length cs.levels
-    lev-u64 = nat-to-u64-clamped current.level
-    next-max = if gt-u64 lev-u64 cs.max-level then lev-u64 else cs.max-level
-  in CellStore {
-    levels = arraylist-push cs.levels lev-u64,
-    kinds = arraylist-push cs.kinds current.kind,
-    solutions = arraylist-push cs.solutions current.solution,
-    slots = slot-index-insert current.id slot cs.slots,
-    max-level = next-max,
-    levels-dirty = cs.levels-dirty,
-  }
+push-cell current cs = case cs of
+  CellStore levels kinds solutions slots max-level levels-dirty ->
+    let
+      slot = arraylist-length levels
+      lev-u64 = nat-to-u64-clamped current.level
+      next-max = if gt-u64 lev-u64 max-level then lev-u64 else max-level
+    in CellStore {
+      levels = arraylist-push levels lev-u64,
+      kinds = arraylist-push kinds current.kind,
+      solutions = arraylist-push solutions current.solution,
+      slots = slot-index-insert current.id slot slots,
+      max-level = next-max,
+      levels-dirty = levels-dirty,
+    }
 
 -- | O(1) lookup reconstructing a `Cell` from the 3 parallel columns.
 cell: Nat -> CellStore -> Option Cell
@@ -575,20 +579,21 @@ find-cell-solution id st = case slot-index-lookup id st.cells.slots of
 -- | O(1) column-only level lowering: touches ONLY the unboxed `levels` column,
 -- leaving `kinds` and `solutions` untouched in cache.
 lower-cell-level: Nat -> Nat -> Store -> Store
-lower-cell-level id limit st =
-  let cs = st.cells
-  in case slot-index-lookup id cs.slots of
-    None -> st
-    Some slot -> case arraylist-get cs.levels slot of
-      None -> st
-      Some old-lev ->
-        let lim-u64 = nat-to-u64-clamped limit
-        in if gt-u64 old-lev lim-u64 then
-          let
-            dirty = cs.levels-dirty || (bool/not (lt-u64 old-lev cs.max-level))
-            next-cs = CellStore { ..cs, levels = set-col cs.levels slot lim-u64, levels-dirty = dirty }
-          in Store { ..st, cells = next-cs }
-        else st
+lower-cell-level id limit st = case st of
+  Store label next level cs errors numbers in-law depth fams proms epoch origins fam-map ->
+    let next-cs = (case cs of
+          CellStore levels kinds solutions slots max-level levels-dirty ->
+            case slot-index-lookup id slots of
+              None -> CellStore levels kinds solutions slots max-level levels-dirty
+              Some slot -> (case arraylist-get levels slot of
+                None -> CellStore levels kinds solutions slots max-level levels-dirty
+                Some old-lev ->
+                  let lim-u64 = nat-to-u64-clamped limit
+                  in if gt-u64 old-lev lim-u64 then
+                    let dirty = levels-dirty || (bool/not (lt-u64 old-lev max-level))
+                    in CellStore (set-col levels slot lim-u64) kinds solutions slots max-level dirty
+                  else CellStore levels kinds solutions slots max-level levels-dirty))
+    in Store label next level next-cs errors numbers in-law depth fams proms epoch origins fam-map
 
 -- | Maximum active level across all cells. O(1) when clean; otherwise a tight
 -- linear scan over the unboxed `levels: ArrayList U64` column only.
@@ -599,29 +604,32 @@ cells-max-level cs =
 
 -- | O(1) COW in-place update of an existing cell across parallel columns.
 replace-cell: Nat -> Cell -> CellStore -> CellStore
-replace-cell id replacement cs = case slot-index-lookup id cs.slots of
-  None -> cs
-  Some slot ->
-    let
-      lev-u64 = nat-to-u64-clamped replacement.level
-      old-lev = case arraylist-get cs.levels slot of Some l -> l; None -> 0
-      next-max = if gt-u64 lev-u64 cs.max-level then lev-u64 else cs.max-level
-      dirty = cs.levels-dirty || (lt-u64 lev-u64 old-lev && bool/not (lt-u64 old-lev cs.max-level))
-    in CellStore {
-      levels = set-col cs.levels slot lev-u64,
-      kinds = set-col cs.kinds slot replacement.kind,
-      solutions = set-col cs.solutions slot replacement.solution,
-      slots = cs.slots,
-      max-level = next-max,
-      levels-dirty = dirty,
-    }
+replace-cell id replacement cs = case cs of
+  CellStore levels kinds solutions slots max-level levels-dirty ->
+    case slot-index-lookup id slots of
+      None -> CellStore levels kinds solutions slots max-level levels-dirty
+      Some slot ->
+        let
+          lev-u64 = nat-to-u64-clamped replacement.level
+          old-lev = (case arraylist-get levels slot of Some l -> l; None -> 0)
+          next-max = if gt-u64 lev-u64 max-level then lev-u64 else max-level
+          dirty = levels-dirty || (lt-u64 lev-u64 old-lev && bool/not (lt-u64 old-lev max-level))
+        in CellStore {
+          levels = set-col levels slot lev-u64,
+          kinds = set-col kinds slot replacement.kind,
+          solutions = set-col solutions slot replacement.solution,
+          slots = slots,
+          max-level = next-max,
+          levels-dirty = dirty,
+        }
 
 -- Both callers found this ID in the same store before lowering or solving
 -- it. Only fresh-meta inserts, and its new ID exceeds all existing IDs.
 put-cell: Cell -> Store -> Store
-put-cell c st =
-  let next-epoch = case c.solution of Some _ -> st.solve-epoch + 1; None -> st.solve-epoch
-  in Store { ..st, cells = replace-cell c.id c st.cells, solve-epoch = next-epoch }
+put-cell c st = case st of
+  Store label next level cs errors numbers in-law depth fams proms epoch origins fam-map ->
+    let next-epoch = (case c.solution of Some _ -> epoch + 1; None -> epoch)
+    in Store label next level (replace-cell c.id c cs) errors numbers in-law depth fams proms next-epoch origins fam-map
 
 type-application: UType -> UType -> UType
 type-application head argument = case head of

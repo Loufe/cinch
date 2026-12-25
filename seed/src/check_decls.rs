@@ -16180,21 +16180,31 @@ impl Checker {
                     if var_name(moving).is_some_and(|n| params.contains(n)) {
                         out.push(sub(&bound_exp, moving, span));
                         out.push(sub(&add_one(&bound_exp, span), moving, span));
-                    } else if let Some(mn) = var_name(moving) {
-                        if let_map.contains_key(mn) {
-                            let moving_exp = expand_let_term(moving, let_map, 4);
-                            let mut fp = Vec::new();
-                            collect_term_params(&moving_exp, params, &mut fp);
-                            for p in fp {
-                                let pv = ast::Term::Var(ast::VarPath {
-                                    quals: Vec::new(),
-                                    name: ast::Name::new(&p, span),
-                                });
-                                out.push(sub(&bound_exp, &pv, span));
-                                out.push(sub(&add_one(&bound_exp, span), &pv, span));
-                                if is_int_lit(&bound_exp) {
-                                    out.push(pv);
+                    } else {
+                        let moving_exp = expand_let_term(moving, let_map, 4);
+                        let mut fp = Vec::new();
+                        collect_term_params(&moving_exp, params, &mut fp);
+                        let mut bp = Vec::new();
+                        collect_term_params(&bound_exp, params, &mut bp);
+                        for p in fp {
+                            let pv = ast::Term::Var(ast::VarPath {
+                                quals: Vec::new(),
+                                name: ast::Name::new(&p, span),
+                            });
+                            out.push(sub(&bound_exp, &pv, span));
+                            out.push(sub(&add_one(&bound_exp, span), &pv, span));
+                            for bname in &bp {
+                                if bname != &p {
+                                    let bv = ast::Term::Var(ast::VarPath {
+                                        quals: Vec::new(),
+                                        name: ast::Name::new(bname, span),
+                                    });
+                                    out.push(sub(&bv, &pv, span));
+                                    out.push(sub(&add_one(&bv, span), &pv, span));
                                 }
+                            }
+                            if is_int_lit(&bound_exp) {
+                                out.push(pv);
                             }
                         }
                     }
@@ -16222,7 +16232,16 @@ impl Checker {
                 ast::Term::App(head, args, span) if args.len() == 2 => {
                     if let ast::Term::Var(p) = head.as_ref() {
                         let f = p.name.text.as_str();
-                        let op = f.split_once('-').map_or(f, |(op, _)| op);
+                        let op = f
+                            .split_once('-')
+                            .map(|(o, _)| o)
+                            .filter(|o| matches!(*o, "lt" | "le" | "gt" | "ge" | "eq" | "ne"))
+                            .or_else(|| {
+                                f.rsplit_once('-')
+                                    .map(|(_, o)| o)
+                                    .filter(|o| matches!(*o, "lt" | "le" | "gt" | "ge" | "eq" | "ne"))
+                            })
+                            .unwrap_or(f);
                         cmp(&args[0], op, &args[1], *span);
                     }
                 }
@@ -16567,8 +16586,29 @@ impl Checker {
                     Some(acc)
                 }
                 ast::Term::App(f, args, _) => {
+                    if let ast::Term::Con(cp) = f.as_ref() {
+                        if args.len() == 1 && rd.checker.is_single_int_wrapper_ctor(rd.module, cp) {
+                            return term_to_iterm_with(&args[0], sides, steps, rd);
+                        }
+                        return None;
+                    }
                     let ast::Term::Var(p) = f.as_ref() else { return None };
-                    let name = rd.vocab(p)?;
+                    if args.len() == 1
+                        && !rd.is_local(p)
+                        && rd.checker.is_single_int_wrapper_projection(rd.module, p)
+                    {
+                        return term_to_iterm_with(&args[0], sides, steps, rd);
+                    }
+                    let Some(name) = rd.vocab(p) else {
+                        if steps && !rd.is_local(p) {
+                            let mut actuals = Vec::with_capacity(args.len());
+                            for a in args {
+                                actuals.push(term_to_iterm_with(a, sides, true, rd)?);
+                            }
+                            return helper_step(rd, p, &actuals, sides, 0);
+                        }
+                        return None;
+                    };
                     // The baked length measures are the numeric terms a
                     // loop over a container states its bound with
                     // (`#[decreases(bytes-len b - i)]`). `bytes-len-i64 b`
@@ -16589,8 +16629,30 @@ impl Checker {
                     if args.len() == 1
                         && matches!(
                             name,
-                            "data/nat.from-i64" | "data/nat.to-i64" | "data/nat.from-int" | "data/nat.to-int"
-                                | "data/int.to-i64" | "u32-to-nat"
+                            "data/nat.from-i64"
+                                | "data/nat.to-i64"
+                                | "data/nat.from-int"
+                                | "data/nat.to-int"
+                                | "data/int.to-i64"
+                                | "u32-to-nat"
+                                | "u8-to-u16"
+                                | "u8-to-u32"
+                                | "u8-to-u64"
+                                | "u8-to-i16"
+                                | "u8-to-i32"
+                                | "u8-to-i64"
+                                | "u16-to-u32"
+                                | "u16-to-u64"
+                                | "u16-to-i32"
+                                | "u16-to-i64"
+                                | "u32-to-u64"
+                                | "u32-to-i64"
+                                | "i8-to-i16"
+                                | "i8-to-i32"
+                                | "i8-to-i64"
+                                | "i16-to-i32"
+                                | "i16-to-i64"
+                                | "i32-to-i64"
                         )
                     {
                         return term_to_iterm_with(&args[0], sides, steps, rd);
@@ -16968,6 +17030,25 @@ impl Checker {
             }
             match body {
                 ast::Term::With { body, .. } | ast::Term::WithRepr { body, .. } => helper_body(rd, body, sides, depth + 1),
+                ast::Term::Case(scrut, alts, _) if alts.len() == 1 => {
+                    let ast::Alt::Arm(arm) = &alts[0] else { return None };
+                    if arm.guard.is_some() {
+                        return None;
+                    }
+                    let ast::Pat::Con(ctor, subpats, _) = &arm.pat else { return None };
+                    let [ast::Pat::Var(v, _)] = subpats.as_slice() else { return None };
+                    if !rd.checker.is_single_int_wrapper_ctor(rd.module, ctor) {
+                        return None;
+                    }
+                    let scrut_it = helper_body(rd, scrut, sides, depth + 1)?;
+                    let mut sub_locals = rd.locals.clone();
+                    sub_locals.insert(v.text.clone());
+                    let arm_rd = Rd { locals: &sub_locals, ..rd };
+                    let arm_it = helper_body(arm_rd, &arm.body, sides, depth + 1)?;
+                    let mut fmap = HashMap::new();
+                    fmap.insert(v.text.clone(), scrut_it);
+                    Some(subst_iterm_map(&arm_it, &fmap))
+                }
                 ast::Term::If { cond, then, els, .. } => {
                     // `if <guard> then <difference> else 0` is the clamp the
                     // stdlib's `minus`/`sub-sat` helpers are written as.
@@ -17130,16 +17211,39 @@ impl Checker {
                     relation(name, term_to_iterm(&terms[0], rd)?, term_to_iterm(&terms[1], rd)?)
                 }
                 ast::Term::App(f, args, _) => {
-                    // A head states a relation only when it resolves to the
-                    // base library's comparison or negation (`Rd::vocab`): a
-                    // parameter called `lt-u64` is the caller's predicate, and
-                    // a module's own `lt-any` or `not` is an ordinary function,
-                    // so reading either by its spelling would invent the guard
-                    // fact a countdown needs. A converted operand
-                    // (`nat-from-i64 x <= n`) reads as the value itself, which
-                    // the conversion preserves under its own guard.
                     let ast::Term::Var(p) = f.as_ref() else { return None };
-                    let name = rd.vocab(p)?;
+                    let Some(name) = rd.vocab(p) else {
+                        if args.len() == 2 && !rd.is_local(p) {
+                            let (tmod, tname) = match rd.checker.resolve_call_head(rd.module, &p.quals, &p.name) {
+                                Some(v) if matches!(v.kind, crate::check::ValueKind::TopFn) => (v.module, v.name),
+                                _ if p.quals.is_empty() => (rd.module.to_string(), p.name.text.clone()),
+                                _ => return None,
+                            };
+                            let eqs = rd.checker.top_eqs_by_module.get(&tmod)?;
+                            let &grp = eqs.by_name.get(&tname)?;
+                            let pos = eqs.groups.get(grp)?;
+                            if pos.len() != 1 { return None; }
+                            let eq = &rd.checker.top_eqs[pos[0]].2;
+                            if eq.guard.is_some() || !eq.locals.is_empty() || eq.pats.len() != 2 {
+                                return None;
+                            }
+                            let (ast::Pat::Var(f0, _), ast::Pat::Var(f1, _)) = (&eq.pats[0], &eq.pats[1]) else {
+                                return None;
+                            };
+                            let a0 = term_to_iterm(&args[0], rd)?;
+                            let a1 = term_to_iterm(&args[1], rd)?;
+                            let mut hlocals = std::collections::HashSet::new();
+                            hlocals.insert(f0.text.clone());
+                            hlocals.insert(f1.text.clone());
+                            let hrd = Rd { checker: rd.checker, module: &tmod, locals: &hlocals, measure: rd.measure };
+                            let body_prop = term_to_pterm(&eq.body, hrd)?;
+                            let mut fmap = HashMap::new();
+                            fmap.insert(f0.text.clone(), a0);
+                            fmap.insert(f1.text.clone(), a1);
+                            return Some(subst_pterm_map(&body_prop, &fmap));
+                        }
+                        return None;
+                    };
                     if name == "not" && args.len() == 1 {
                         return Some(PTerm::Not(Box::new(term_to_pterm(&args[0], rd)?)));
                     }
@@ -17690,6 +17794,8 @@ impl Checker {
         }
 
         fn record_pat_constraints(
+            checker: &Checker,
+            module: &str,
             pat: &ast::Pat,
             root_var: Option<&str>,
             env: &mut DecEnv,
@@ -17763,6 +17869,13 @@ impl Checker {
                                 )),
                             ));
                         }
+                    } else if subpats.len() == 1 && checker.is_single_int_wrapper_ctor(module, ctor) {
+                        if let (Some(rv), ast::Pat::Var(n, _)) = (outer_rv, &subpats[0]) {
+                            env.hyps.push(PTerm::Eq(
+                                Box::new(ITerm::Var(rv.to_string().into())),
+                                Box::new(ITerm::Var(n.text.clone().into())),
+                            ));
+                        }
                     } else if let Some(rv) = outer_rv {
                         for sp in subpats {
                             if let ast::Pat::Var(n, _) = sp {
@@ -17820,7 +17933,11 @@ impl Checker {
             match pat {
                 ast::Pat::Var(v, _) => {
                     if !env.sorts.vars.iter().any(|(n, _)| n == &v.text) {
-                        let sort_opt = match &base_ty {
+                        let effective_ty = checker
+                            .single_int_wrapper_field(&base_ty)
+                            .map(|(_, fty)| fty)
+                            .unwrap_or_else(|| base_ty.clone());
+                        let sort_opt = match &effective_ty {
                             Ty::Nat
                             | Ty::Prim(
                                 Scalar::U8 | Scalar::U16 | Scalar::U32 | Scalar::U64 | Scalar::U128,
@@ -17833,7 +17950,7 @@ impl Checker {
                         };
                         if let Some(sort) = sort_opt {
                             env.sorts.vars.push((v.text.clone(), sort));
-                            push_machine_scalar_range(&v.text, &base_ty, &mut env.hyps);
+                            push_machine_scalar_range(&v.text, &effective_ty, &mut env.hyps);
                         }
                     }
                     if let Some(rv) = checker.refine_view(&tz) {
@@ -18669,7 +18786,7 @@ impl Checker {
                             for fact in &excluded {
                                 alt_env.hyps.push(fact.clone());
                             }
-                            record_pat_constraints(&arm.pat, scrut_name, &mut alt_env, shadow_seq, true);
+                            record_pat_constraints(checker, module, &arm.pat, scrut_name, &mut alt_env, shadow_seq, true);
                             if let Some(sty) = &scrut_ty {
                                 record_pat_types(checker, module, &arm.pat, sty, &[], &mut alt_env);
                             }
@@ -19303,7 +19420,7 @@ impl Checker {
                 if let Some(dty) = doms.get(i) {
                     record_pat_types(self, module, pat, dty, &param_subst, &mut env);
                 }
-                record_pat_constraints(pat, pname.as_deref(), &mut env, &mut shadow_seq, false);
+                record_pat_constraints(self, module, pat, pname.as_deref(), &mut env, &mut shadow_seq, false);
                 param_names.push(pname);
             }
             for mut sp in scheme_preds {
@@ -26564,6 +26681,13 @@ impl Checker {
                 let short = s.rsplit('.').next().unwrap_or(s);
                 let has_rec = self.layout_recipes.values().any(|r| {
                     r.record && (r.name == short || format!("{}.{}", r.module, r.name) == s)
+                }) || self.types.values().flatten().any(|tk| {
+                    tk.arity == 0
+                        && tk.ctors.len() == 1
+                        && tk.fields.is_some()
+                        && (tk.name == short
+                            || tk.identity == s
+                            || format!("{}.{}", tk.module, tk.name) == s)
                 });
                 if has_rec {
                     Some(SpecTypeShape::Record(s.to_string()))
@@ -26611,6 +26735,62 @@ impl Checker {
                 record_defs.insert(format!("{}.{}", recipe.module, recipe.name), rdef.clone());
                 if recipe.module == module || !record_defs.contains_key(&recipe.name) {
                     record_defs.insert(recipe.name.clone(), rdef);
+                }
+            }
+        }
+        for tk in self.types.values().flatten() {
+            if tk.arity != 0 || tk.ctors.len() != 1 || tk.fields.is_none() {
+                continue;
+            }
+            let full_type_key = format!("{}.{}", tk.module, tk.name);
+            if record_defs.contains_key(&full_type_key) {
+                continue;
+            }
+            let (ctor_name, _) = &tk.ctors[0];
+            let Some(v) = self.qualified.get(&(tk.module.clone(), ctor_name.clone())) else {
+                continue;
+            };
+            let ValueKind::Ctor {
+                field_binders,
+                field_tys,
+                field_erased,
+                ..
+            } = &v.kind
+            else {
+                continue;
+            };
+            let mut fields = Vec::with_capacity(field_tys.len());
+            let mut ok = true;
+            for ((fname, fty), erased) in field_binders
+                .iter()
+                .zip(field_tys.iter())
+                .zip(field_erased.iter())
+            {
+                if *erased {
+                    continue;
+                }
+                match self.ty_to_spec_shape(fty) {
+                    Some(sh) => fields.push((fname.clone(), sh)),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let rdef = SpecRecordDef {
+                    ctor: ctor_name.clone(),
+                    fields,
+                };
+                record_defs.insert(full_type_key, rdef.clone());
+                if ctor_name != &tk.name {
+                    record_defs.insert(format!("{}.{}", tk.module, ctor_name), rdef.clone());
+                }
+                if tk.module == module || !record_defs.contains_key(&tk.name) {
+                    record_defs.insert(tk.name.clone(), rdef.clone());
+                }
+                if tk.module == module || !record_defs.contains_key(ctor_name) {
+                    record_defs.insert(ctor_name.clone(), rdef);
                 }
             }
         }

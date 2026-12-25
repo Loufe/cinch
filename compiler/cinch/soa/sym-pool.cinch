@@ -1,0 +1,453 @@
+-- | Canonical pre-seeded Structure-of-Arrays symbol interner (`SymPool`).
+--
+-- Layer: L0 (`cinch/soa/sym-pool`). Zero dependencies on syntax, types, Core,
+-- solvers, or backend passes.
+--
+-- Pre-populates canonical builtin symbols (`0 .. 26`) identically in every
+-- compile and classifies every interned symbol once into a `PackedCol SymId U16`
+-- semantic bitmask column (`sym-flags`), replacing repeated 50-branch string
+-- comparisons across ANF/ownership/codegen passes with a single O(1) `U16` load.
+
+import cinch/soa/index (SymId, sym-id-raw)
+import cinch/soa/storable (
+  PackedCol, pcol-get-or, pcol-push, pcol-with-capacity
+)
+import data/array-list (
+  ArrayList, arraylist-get, arraylist-length, arraylist-push, arraylist-with-capacity
+)
+import data/hash-map (HashMap, empty, insert-str, lookup-str)
+import data/list (Cons, List, Nil, foldl)
+import data/machine (
+  bit-and-u16, bit-or-u16, lt-u64, ne-u16, u32-to-u64, wrapping-u64-to-u32
+)
+import data/option (None, Option, Some)
+import relation/eq (Eq)
+import text/scan (string-ends-with, string-starts-with)
+
+export SymPool (..), sym-pool-empty, sym-pool-with-capacity, sym-pool-len
+export sym-pool-intern, sym-pool-intern-u32, sym-pool-lookup, sym-pool-lookup-u32
+export sym-pool-resolve, sym-pool-resolve-u32, sym-pool-flags, sym-pool-flags-u32
+export sym-pool-has-flag-u32
+export sym-raw-none, sym-raw-unit, sym-raw-bool, sym-raw-int, sym-raw-nat
+export sym-raw-char, sym-raw-string, sym-raw-bytes
+export sym-raw-i8, sym-raw-i16, sym-raw-i32, sym-raw-i64, sym-raw-i128, sym-raw-isize
+export sym-raw-u8, sym-raw-u16, sym-raw-u32, sym-raw-u64, sym-raw-u128, sym-raw-usize
+export sym-raw-f32, sym-raw-f64, sym-raw-symbol, sym-raw-task
+export sym-raw-true, sym-raw-false, sym-raw-tuple
+export sflag-readonly-builtin, sflag-frame-readonly, sflag-concurrency, sflag-par
+export sflag-view-proxy, sflag-auto-borrow, sflag-auto-borrow-call
+export sflag-closure-inspect, sflag-closure-env, sflag-bool-ctor, sflag-main-entry
+export sflag-proxy-step, sflag-val-op
+
+-- ------------------------------------------------------------------
+-- Canonical Builtin SymId Prefix (`0 .. 26`)
+-- ------------------------------------------------------------------
+
+sym-raw-none: U32
+sym-raw-none = 0
+
+sym-raw-unit: U32
+sym-raw-unit = 1
+
+sym-raw-bool: U32
+sym-raw-bool = 2
+
+sym-raw-int: U32
+sym-raw-int = 3
+
+sym-raw-nat: U32
+sym-raw-nat = 4
+
+sym-raw-char: U32
+sym-raw-char = 5
+
+sym-raw-string: U32
+sym-raw-string = 6
+
+sym-raw-bytes: U32
+sym-raw-bytes = 7
+
+sym-raw-i8: U32
+sym-raw-i8 = 8
+
+sym-raw-i16: U32
+sym-raw-i16 = 9
+
+sym-raw-i32: U32
+sym-raw-i32 = 10
+
+sym-raw-i64: U32
+sym-raw-i64 = 11
+
+sym-raw-i128: U32
+sym-raw-i128 = 12
+
+sym-raw-isize: U32
+sym-raw-isize = 13
+
+sym-raw-u8: U32
+sym-raw-u8 = 14
+
+sym-raw-u16: U32
+sym-raw-u16 = 15
+
+sym-raw-u32: U32
+sym-raw-u32 = 16
+
+sym-raw-u64: U32
+sym-raw-u64 = 17
+
+sym-raw-u128: U32
+sym-raw-u128 = 18
+
+sym-raw-usize: U32
+sym-raw-usize = 19
+
+sym-raw-f32: U32
+sym-raw-f32 = 20
+
+sym-raw-f64: U32
+sym-raw-f64 = 21
+
+sym-raw-symbol: U32
+sym-raw-symbol = 22
+
+sym-raw-task: U32
+sym-raw-task = 23
+
+sym-raw-true: U32
+sym-raw-true = 24
+
+sym-raw-false: U32
+sym-raw-false = 25
+
+sym-raw-tuple: U32
+sym-raw-tuple = 26
+
+builtin-seed-names: List String
+builtin-seed-names =
+  Cons ""
+    (Cons "Unit"
+      (Cons "Bool"
+        (Cons "Int"
+          (Cons "Nat"
+            (Cons "Char"
+              (Cons "String"
+                (Cons "Bytes"
+                  (Cons "I8"
+                    (Cons "I16"
+                      (Cons "I32"
+                        (Cons "I64"
+                          (Cons "I128"
+                            (Cons "Isize"
+                              (Cons "U8"
+                                (Cons "U16"
+                                  (Cons "U32"
+                                    (Cons "U64"
+                                      (Cons "U128"
+                                        (Cons "Usize"
+                                          (Cons "F32"
+                                            (Cons "F64"
+                                              (Cons "Symbol"
+                                                (Cons "Task"
+                                                  (Cons "True"
+                                                    (Cons "False"
+                                                      (Cons "#tuple" Nil))))))))))))))))))))))))))
+
+-- ------------------------------------------------------------------
+-- Precomputed Symbol Semantic Flags (`U16`, 1 load per `SymId`)
+-- ------------------------------------------------------------------
+
+sflag-readonly-builtin: U16
+sflag-readonly-builtin = 1
+
+sflag-frame-readonly: U16
+sflag-frame-readonly = 2
+
+sflag-concurrency: U16
+sflag-concurrency = 4
+
+sflag-par: U16
+sflag-par = 8
+
+sflag-view-proxy: U16
+sflag-view-proxy = 16
+
+sflag-auto-borrow: U16
+sflag-auto-borrow = 32
+
+sflag-auto-borrow-call: U16
+sflag-auto-borrow-call = 64
+
+sflag-closure-inspect: U16
+sflag-closure-inspect = 128
+
+sflag-closure-env: U16
+sflag-closure-env = 256
+
+sflag-bool-ctor: U16
+sflag-bool-ctor = 512
+
+sflag-main-entry: U16
+sflag-main-entry = 1024
+
+sflag-proxy-step: U16
+sflag-proxy-step = 2048
+
+sflag-val-op: U16
+sflag-val-op = 4096
+
+is-frame-readonly-sym: String -> Bool
+is-frame-readonly-sym name = case name of
+  "cinch.runtime.bytesLen" -> True
+  "cinch.runtime.bytesLenI64" -> True
+  "cinch.runtime.bytesGet" -> True
+  "cinch.runtime.bytesGetU8" -> True
+  "cinch.runtime.bytesGetU8At" -> True
+  "cinch.runtime.bytesLoadLe32" -> True
+  "cinch.runtime.bytesLoadLe32At" -> True
+  "cinch.runtime.bytesLoadLe64" -> True
+  "cinch.runtime.bytesLoadLe64At" -> True
+  "cinch.runtime.bytesLoadU128" -> True
+  "cinch.runtime.bytesLoadU128At" -> True
+  "cinch.runtime.bytesCompare" -> True
+  "cinch.runtime.bytesEq" -> True
+  "cinch.runtime.bytesData" -> True
+  "cinch.runtime.natAdd" -> True
+  "cinch.runtime.natSub" -> True
+  "cinch.runtime.natMul" -> True
+  "cinch.runtime.natDiv" -> True
+  "cinch.runtime.natRem" -> True
+  "cinch.runtime.natCmp" -> True
+  "cinch.runtime.natToI64" -> True
+  "cinch.runtime.intAdd" -> True
+  "cinch.runtime.intSub" -> True
+  "cinch.runtime.intMul" -> True
+  "cinch.runtime.intDiv" -> True
+  "cinch.runtime.intRem" -> True
+  "cinch.runtime.intNeg" -> True
+  "cinch.runtime.intCmp" -> True
+  "cinch.runtime.intToI64" -> True
+  "cinch.runtime.arrayLen" -> True
+  "cinch.runtime.arrayGet" -> True
+  "cinch.runtime.keepAlive" -> True
+  _ -> False
+
+is-extra-readonly-builtin-sym: String -> Bool
+is-extra-readonly-builtin-sym name = case name of
+  "cinch.runtime.arraySlice" -> True
+  "cinch.runtime.mvarRead" -> True
+  "cinch.runtime.mvarTryRead" -> True
+  "cinch.runtime.mvarIsEmpty" -> True
+  "cinch.runtime.rwlockRead" -> True
+  "cinch.runtime.rwlockTryRead" -> True
+  "cinch.runtime.atomicLoad" -> True
+  "cinch.runtime.atomicStore" -> True
+  "cinch.runtime.atomicSwap" -> True
+  "cinch.runtime.atomicFetchAdd" -> True
+  "cinch.runtime.atomicFetchSub" -> True
+  "cinch.runtime.atomicFetchAnd" -> True
+  "cinch.runtime.atomicFetchOr" -> True
+  "cinch.runtime.atomicFetchXor" -> True
+  "cinch.runtime.atomicCas" -> True
+  "cinch.runtime.channelClose" -> True
+  "cinch.runtime.channelLen" -> True
+  "cinch.runtime.channelIsClosed" -> True
+  "cinch.runtime.channelRecv" -> True
+  "cinch.runtime.selectAddRecv" -> True
+  "cinch.runtime.selectWait" -> True
+  "cinch.runtime.selectTryWait" -> True
+  "cinch.runtime.selectTakeRecv" -> True
+  "cinch.runtime.selectTakeSend" -> True
+  "cinch.runtime.selectTakeSendMust" -> True
+  _ -> False
+
+is-par-sym: String -> Bool
+is-par-sym name = case name of
+  "par-both" -> True
+  "par-tabulate" -> True
+  "par-map" -> True
+  "par-workers" -> True
+  _ -> False
+
+is-concurrency-runtime-sym: String -> Bool
+is-concurrency-runtime-sym name = case name of
+  "cinch.runtime.mvarNew" -> True
+  "cinch.runtime.mvarNewEmpty" -> True
+  "cinch.runtime.mvarTake" -> True
+  "cinch.runtime.mvarPut" -> True
+  "cinch.runtime.mvarRead" -> True
+  "cinch.runtime.mvarTryTake" -> True
+  "cinch.runtime.mvarTryPut" -> True
+  "cinch.runtime.mvarTryRead" -> True
+  "cinch.runtime.mvarSwap" -> True
+  "cinch.runtime.mvarIsEmpty" -> True
+  "cinch.runtime.rwlockNew" -> True
+  "cinch.runtime.rwlockRead" -> True
+  "cinch.runtime.rwlockWrite" -> True
+  "cinch.runtime.rwlockTryRead" -> True
+  "cinch.runtime.rwlockTryWrite" -> True
+  "cinch.runtime.atomicNew" -> True
+  "cinch.runtime.atomicLoad" -> True
+  "cinch.runtime.atomicStore" -> True
+  "cinch.runtime.atomicSwap" -> True
+  "cinch.runtime.atomicFetchAdd" -> True
+  "cinch.runtime.atomicFetchSub" -> True
+  "cinch.runtime.atomicFetchAnd" -> True
+  "cinch.runtime.atomicFetchOr" -> True
+  "cinch.runtime.atomicFetchXor" -> True
+  "cinch.runtime.atomicCas" -> True
+  "cinch.runtime.atomicFence" -> True
+  "cinch.runtime.channelNew" -> True
+  "cinch.runtime.channelClose" -> True
+  "cinch.runtime.channelLen" -> True
+  "cinch.runtime.channelIsClosed" -> True
+  "cinch.runtime.channelSend" -> True
+  "cinch.runtime.channelRecv" -> True
+  "cinch.runtime.selectNew" -> True
+  "cinch.runtime.selectAddRecv" -> True
+  "cinch.runtime.selectAddSend" -> True
+  "cinch.runtime.selectWait" -> True
+  "cinch.runtime.selectTryWait" -> True
+  "cinch.runtime.selectTakeRecv" -> True
+  "cinch.runtime.selectTakeSend" -> True
+  "cinch.runtime.selectTakeSendMust" -> True
+  "cinch.runtime.stmPublish" -> True
+  "cinch.runtime.stmState" -> True
+  _ ->
+    string-starts-with "i.effect$2fchannel$2e" name
+      || string-starts-with "effect/channel." name
+      || string-starts-with "i.effect$2fconcurrent$2fmvar$2e" name
+      || string-starts-with "effect/concurrent/mvar." name
+      || string-starts-with "i.effect$2fconcurrent$2frwlock$2e" name
+      || string-starts-with "effect/concurrent/rwlock." name
+      || string-starts-with "i.effect$2fconcurrent$2fatomic$2e" name
+      || string-starts-with "effect/concurrent/atomic." name
+      || string-starts-with "i.effect$2fstm$2e" name
+      || string-starts-with "effect/stm." name
+      || string-starts-with "i.effect$2fconcurrent$2e" name
+      || string-starts-with "effect/concurrent." name
+
+classify-sym-flags: String -> U16
+classify-sym-flags name =
+  let
+    is-fr = is-frame-readonly-sym name
+    is-ro = is-fr || is-extra-readonly-builtin-sym name
+    is-p = is-par-sym name
+    is-c = is-p || is-concurrency-runtime-sym name
+    is-vp = string-starts-with "view-proxy-" name
+    is-ab-call = name == "auto-borrow-ref" || name == "auto-borrow-mut"
+    is-ab = is-ab-call || name == "auto-borrow-mut-esc" || name == "mut-reborrow-ref"
+    is-cenv = name == "#closure-env"
+    is-ci = is-cenv || name == "#closure-is" || name == "#closure-is-fn"
+    is-b = name == "True" || name == "False"
+    is-m = name == "main" || name == "Main.main"
+    is-ps = string-ends-with "$proxy_step" name || string-ends-with "_repr_proxy_step" name
+    is-vo = string-starts-with "val-" name
+    f0 = if is-ro then sflag-readonly-builtin else 0
+    f1 = if is-fr then bit-or-u16 f0 sflag-frame-readonly else f0
+    f2 = if is-c then bit-or-u16 f1 sflag-concurrency else f1
+    f3 = if is-p then bit-or-u16 f2 sflag-par else f2
+    f4 = if is-vp then bit-or-u16 f3 sflag-view-proxy else f3
+    f5 = if is-ab then bit-or-u16 f4 sflag-auto-borrow else f4
+    f6 = if is-ab-call then bit-or-u16 f5 sflag-auto-borrow-call else f5
+    f7 = if is-ci then bit-or-u16 f6 sflag-closure-inspect else f6
+    f8 = if is-cenv then bit-or-u16 f7 sflag-closure-env else f7
+    f9 = if is-b then bit-or-u16 f8 sflag-bool-ctor else f8
+    f10 = if is-m then bit-or-u16 f9 sflag-main-entry else f9
+    f11 = if is-ps then bit-or-u16 f10 sflag-proxy-step else f10
+    f12 = if is-vo then bit-or-u16 f11 sflag-val-op else f11
+  in f12
+
+-- ------------------------------------------------------------------
+-- SymPool Data Structure & Operations
+-- ------------------------------------------------------------------
+
+data SymPool = {
+  spool-strings: ArrayList String,
+  spool-index: HashMap String U64,
+  spool-flags: PackedCol SymId U16,
+}
+
+push-raw-sym-only: SymPool %1 -> String -> SymPool
+push-raw-sym-only pool text = case pool of
+  SymPool strs idx flgs ->
+    let
+      raw = arraylist-length strs
+      strs1 = arraylist-push strs text
+      idx1 = insert-str text raw idx
+      (flgs1, _) = pcol-push flgs (classify-sym-flags text)
+    in SymPool { spool-strings = strs1, spool-index = idx1, spool-flags = flgs1 }
+
+seed-syms-loop: SymPool %1 -> List String -> SymPool
+seed-syms-loop pool xs = case xs of
+  Nil -> pool
+  Cons s rest -> seed-syms-loop (push-raw-sym-only pool s) rest
+
+sym-pool-with-capacity: U64 -> SymPool
+sym-pool-with-capacity cap =
+  let
+    actual = if lt-u64 cap 64 then (64: U64) else cap
+    base = SymPool {
+      spool-strings = arraylist-with-capacity actual,
+      spool-index = empty,
+      spool-flags = pcol-with-capacity actual,
+    }
+  in seed-syms-loop base builtin-seed-names
+
+sym-pool-empty: SymPool
+sym-pool-empty = sym-pool-with-capacity 128
+
+sym-pool-len: SymPool -> U64
+sym-pool-len pool = arraylist-length pool.spool-strings
+
+sym-pool-lookup: SymPool -> String -> Option SymId
+sym-pool-lookup pool text = case lookup-str text pool.spool-index of
+  Some raw -> Some (SymId raw)
+  None -> None
+
+sym-pool-lookup-u32: SymPool -> String -> Option U32
+sym-pool-lookup-u32 pool text = case lookup-str text pool.spool-index of
+  Some raw -> Some (wrapping-u64-to-u32 raw)
+  None -> None
+
+sym-pool-intern-only: SymPool %1 -> String -> SymPool
+sym-pool-intern-only pool text = case pool of
+  SymPool strs idx flgs -> case lookup-str text idx of
+    Some _ -> SymPool { spool-strings = strs, spool-index = idx, spool-flags = flgs }
+    None ->
+      let
+        raw = arraylist-length strs
+        strs1 = arraylist-push strs text
+        idx1 = insert-str text raw idx
+        (flgs1, _) = pcol-push flgs (classify-sym-flags text)
+      in SymPool { spool-strings = strs1, spool-index = idx1, spool-flags = flgs1 }
+
+sym-pool-intern: SymPool %1 -> String -> (SymPool, SymId)
+sym-pool-intern pool text =
+  case sym-pool-intern-only pool text of
+    SymPool strs idx flgs ->
+      let raw = (case lookup-str text idx of Some r -> r; None -> 0)
+      in (SymPool { spool-strings = strs, spool-index = idx, spool-flags = flgs }, SymId raw)
+
+sym-pool-intern-u32: SymPool %1 -> String -> (SymPool, U32)
+sym-pool-intern-u32 pool text =
+  let (pool1, sid) = sym-pool-intern pool text
+  in (pool1, wrapping-u64-to-u32 (sym-id-raw sid))
+
+sym-pool-resolve: SymPool -> SymId -> Option String
+sym-pool-resolve pool sid = arraylist-get pool.spool-strings (sym-id-raw sid)
+
+sym-pool-resolve-u32: SymPool -> U32 -> String
+sym-pool-resolve-u32 pool raw = case arraylist-get pool.spool-strings (u32-to-u64 raw) of
+  Some s -> s
+  None -> ""
+
+sym-pool-flags: SymPool -> SymId -> U16
+sym-pool-flags pool sid = pcol-get-or 0 pool.spool-flags sid
+
+sym-pool-flags-u32: SymPool -> U32 -> U16
+sym-pool-flags-u32 pool raw = pcol-get-or 0 pool.spool-flags (SymId (u32-to-u64 raw))
+
+sym-pool-has-flag-u32: SymPool -> U32 -> U16 -> Bool
+sym-pool-has-flag-u32 pool raw mask = ne-u16 (bit-and-u16 (sym-pool-flags-u32 pool raw) mask) 0

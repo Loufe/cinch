@@ -1,0 +1,115 @@
+-- expect: run 0
+-- Same-module `Represent` instances on sentinel-packed `OptIdx` and 4-field
+-- bit-packed `NodeHeader`, justified directly by `DProof` (`by bv_decide`)
+-- with zero unproved `signature` laws.
+
+import data/machine (
+  bit-and-u64, bit-or-u64, eq-u16, eq-u32, eq-u64, eq-u8, u16-to-u64, u32-to-u64, u8-to-u64,
+  wrapping-shl-u64, wrapping-shr-u64, wrapping-u64-to-u16, wrapping-u64-to-u32, wrapping-u64-to-u8
+)
+
+type ValidIdx = { w: U64 | w /= 18446744073709551615 }
+
+to-valid-idx: U64 -> ValidIdx
+to-valid-idx w =
+  if eq-u64 w 18446744073709551615 then 0 else w
+
+data OptIdx
+  | NoIdx: OptIdx
+  | SomeIdx: ValidIdx -> OptIdx
+
+data OptIdxStep = {
+  opt-is-none: Bool,
+  opt-valid: ValidIdx,
+}
+
+unpack-opt-idx: U64 -> OptIdxStep
+unpack-opt-idx w = OptIdxStep {
+  opt-is-none = eq-u64 w 18446744073709551615,
+  opt-valid = to-valid-idx w,
+}
+
+repack-opt-view: U64 -> U64
+repack-opt-view w = case unpack-opt-idx w of
+  OptIdxStep is-none v ->
+    if is-none then 18446744073709551615 else v
+
+proof opt-none-sec: Eq (unpack-opt-idx 18446744073709551615) (OptIdxStep True 0)
+opt-none-sec = by bv_decide
+
+proof opt-some-sec: (v: ValidIdx) -> Eq (unpack-opt-idx v) (OptIdxStep False v)
+opt-some-sec v = by bv_decide
+
+proof opt-ret: (w: U64) -> Eq (repack-opt-view w) w
+opt-ret w = by bv_decide
+
+named instance PackedOptIdx: Represent OptIdx U64
+  NoIdx = 18446744073709551615
+  SomeIdx v = v
+  view w = case unpack-opt-idx w of
+    OptIdxStep is-none v ->
+      if is-none then NoIdx else SomeIdx v
+  justify NoIdx = opt-none-sec
+  justify SomeIdx v = opt-some-sec v
+  justify view w = opt-ret w
+
+data NodeHeader
+  | MkNodeHeader: U8 -> U8 -> U16 -> U32 -> NodeHeader
+
+data HeaderStep = {
+  hstep-tag: U8,
+  hstep-flags: U8,
+  hstep-arity: U16,
+  hstep-aux: U32,
+}
+
+pack-node-header: U8 -> U8 -> U16 -> U32 -> U64
+pack-node-header tag flags arity aux =
+  let
+    t = wrapping-shl-u64 (u8-to-u64 tag) 56
+    f = wrapping-shl-u64 (u8-to-u64 flags) 48
+    a = wrapping-shl-u64 (u16-to-u64 arity) 32
+    x = u32-to-u64 aux
+  in bit-or-u64 (bit-or-u64 t f) (bit-or-u64 a x)
+
+unpack-node-header: U64 -> HeaderStep
+unpack-node-header w = HeaderStep {
+  hstep-tag = wrapping-u64-to-u8 (wrapping-shr-u64 w 56),
+  hstep-flags = wrapping-u64-to-u8 (bit-and-u64 (wrapping-shr-u64 w 48) 0xff),
+  hstep-arity = wrapping-u64-to-u16 (bit-and-u64 (wrapping-shr-u64 w 32) 0xffff),
+  hstep-aux = wrapping-u64-to-u32 (bit-and-u64 w 0xffffffff),
+}
+
+repack-header-view: U64 -> U64
+repack-header-view w = case unpack-node-header w of
+  HeaderStep tag flags arity aux -> pack-node-header tag flags arity aux
+
+proof header-sec: (t: U8) -> (f: U8) -> (a: U16) -> (x: U32) ->
+  Eq (unpack-node-header (pack-node-header t f a x)) (HeaderStep t f a x)
+header-sec t f a x = by bv_decide
+
+proof header-ret: (w: U64) -> Eq (repack-header-view w) w
+header-ret w = by bv_decide
+
+named instance PackedNodeHeader: Represent NodeHeader U64
+  MkNodeHeader tag flags arity aux = pack-node-header tag flags arity aux
+  view w = case unpack-node-header w of
+    HeaderStep tag flags arity aux -> MkNodeHeader tag flags arity aux
+  justify MkNodeHeader tag flags arity aux = header-sec tag flags arity aux
+  justify view w = header-ret w
+
+check-opt: OptIdx via PackedOptIdx -> U64
+check-opt o = with (OptIdx via PackedOptIdx) in case o of
+  NoIdx -> 999
+  SomeIdx v -> v
+
+main: [IO] Int
+main =
+  let
+    o1 = with (OptIdx via PackedOptIdx) in (NoIdx: OptIdx via PackedOptIdx)
+    o2 = with (OptIdx via PackedOptIdx) in (SomeIdx 42: OptIdx via PackedOptIdx)
+    h = with (NodeHeader via PackedNodeHeader) in (MkNodeHeader 7 13 513 100000: NodeHeader via PackedNodeHeader)
+    ok-h = with (NodeHeader via PackedNodeHeader) in case h of
+      MkNodeHeader t f a x ->
+        eq-u8 t 7 && eq-u8 f 13 && eq-u16 a 513 && eq-u32 x 100000
+  in if eq-u64 (check-opt o1) 999 && eq-u64 (check-opt o2) 42 && ok-h then 0 else 1

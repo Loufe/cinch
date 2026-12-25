@@ -3,38 +3,39 @@
 -- Layer: L0 (Foundation).
 --
 -- Connects `OptIdx` and `NodeHeader` from `cinch/soa/index` to single raw
--- `U64` carriers via `Represent`, with explicit law signatures and `via`
--- helpers so callers get clean ADT pattern matching with zero heap blocks.
+-- `U64` carriers via `Represent`, backed by the `by bv_decide` bit-vector
+-- bijection theorems in `cinch/soa/packed-proofs`.
 
 import cinch/soa/index (
-  HStep, HeaderStep, MkNodeHeader, NoIdx, NodeHeader, OptIdx, OptIdxStep, OptStepNone, OptStepSome,
-  SomeIdx, opt-idx-none-sentinel, pack-node-header, unpack-node-header, unpack-opt-idx
+  HeaderStep, MkNodeHeader, NoIdx, NodeHeader, OptIdx, OptIdxStep, SomeIdx, ValidIdx,
+  pack-node-header, unpack-node-header, unpack-opt-idx
 )
 import data/option (None, Option, Some)
+import relation/eq ((==))
 
 export PackedOptIdx, PackedNodeHeader
 export packed-opt-is-some, packed-opt-to-option, packed-opt-from-option
 export packed-header-make, packed-header-tag, packed-header-flags, packed-header-arity,
   packed-header-aux
 
-repack-opt: U64 -> U64
-repack-opt w = case unpack-opt-idx w of
-  OptStepNone -> opt-idx-none-sentinel
-  OptStepSome x -> x
+repack-opt-view: U64 -> U64
+repack-opt-view w = case unpack-opt-idx w of
+  OptIdxStep is-none v ->
+    if is-none then 18446744073709551615 else v
 
 signature OptIdxLaws p
-  law none-sec: Eq (unpack-opt-idx opt-idx-none-sentinel) OptStepNone
-  law some-sec: (w: U64) -> Eq (unpack-opt-idx w) (OptStepSome w)
-  law ret-view: (w: U64) -> Eq (repack-opt w) w
+  law none-sec: Eq (unpack-opt-idx 18446744073709551615) (OptIdxStep True 0)
+  law some-sec: (v: ValidIdx) -> Eq (unpack-opt-idx v) (OptIdxStep False v)
+  law ret-view: (w: U64) -> Eq (repack-opt-view w) w
 
 named instance PackedOptIdx: Represent OptIdx U64
-  NoIdx = opt-idx-none-sentinel
-  SomeIdx w = w
+  NoIdx = 18446744073709551615
+  SomeIdx v = v
   view w = case unpack-opt-idx w of
-    OptStepNone -> NoIdx
-    OptStepSome x -> SomeIdx x
+    OptIdxStep is-none v ->
+      if is-none then NoIdx else SomeIdx v
   justify NoIdx = OptIdxLaws/none-sec
-  justify SomeIdx w = OptIdxLaws/some-sec w
+  justify SomeIdx v = OptIdxLaws/some-sec v
   justify view w = OptIdxLaws/ret-view w
 
 packed-opt-is-some: OptIdx via PackedOptIdx -> Bool
@@ -45,25 +46,28 @@ packed-opt-is-some o = with (OptIdx via PackedOptIdx) in case o of
 packed-opt-to-option: OptIdx via PackedOptIdx -> Option U64
 packed-opt-to-option o = with (OptIdx via PackedOptIdx) in case o of
   NoIdx -> None
-  SomeIdx w -> Some w
+  SomeIdx v -> Some v
 
 packed-opt-from-option: Option U64 -> OptIdx via PackedOptIdx
 packed-opt-from-option o = with (OptIdx via PackedOptIdx) in case o of
   None -> NoIdx
-  Some w -> SomeIdx w
+  Some w ->
+    if w == 18446744073709551615 then NoIdx
+    else SomeIdx w
 
-repack-header: U64 -> U64
-repack-header w = case unpack-node-header w of
-  HStep tag flags arity aux -> pack-node-header tag flags arity aux
+repack-header-view: U64 -> U64
+repack-header-view w = case unpack-node-header w of
+  HeaderStep tag flags arity aux -> pack-node-header tag flags arity aux
 
 signature NodeHeaderLaws p
-  law header-sec: (t: U8) -> (f: U8) -> (a: U16) -> (x: U32) -> Eq (unpack-node-header (pack-node-header t f a x)) (HStep t f a x)
-  law header-ret: (w: U64) -> Eq (repack-header w) w
+  law header-sec: (t: U8) -> (f: U8) -> (a: U16) -> (x: U32) ->
+    Eq (unpack-node-header (pack-node-header t f a x)) (HeaderStep t f a x)
+  law header-ret: (w: U64) -> Eq (repack-header-view w) w
 
 named instance PackedNodeHeader: Represent NodeHeader U64
   MkNodeHeader tag flags arity aux = pack-node-header tag flags arity aux
   view w = case unpack-node-header w of
-    HStep tag flags arity aux -> MkNodeHeader tag flags arity aux
+    HeaderStep tag flags arity aux -> MkNodeHeader tag flags arity aux
   justify MkNodeHeader tag flags arity aux = NodeHeaderLaws/header-sec tag flags arity aux
   justify view w = NodeHeaderLaws/header-ret w
 

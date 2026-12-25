@@ -1571,7 +1571,12 @@ impl Checker {
             }
             ITerm::Num(n) => Some(ast::Term::Int(n.to_string(), span)),
             ITerm::Fn(name) => {
-                let bare = name.rsplit('.').next().unwrap_or(name).to_string();
+                let stripped = name
+                    .strip_prefix("ctor:")
+                    .or_else(|| name.strip_prefix(crate::promote::PROMOTED_FN_PREFIX))
+                    .or_else(|| name.strip_prefix(crate::promote::PROMOTED_FNREF_PREFIX))
+                    .unwrap_or(name);
+                let bare = stripped.rsplit('.').next().unwrap_or(stripped).to_string();
                 if bare.chars().next().is_some_and(|c| c.is_uppercase()) {
                     Some(ast::Term::Con(ast::ConPath {
                         segments: vec![ast::Name::new(bare, span)],
@@ -1584,7 +1589,17 @@ impl Checker {
                 }
             }
             ITerm::Inst(inst) => match &inst.head {
-                IndexHead::Function(s) => Self::iterm_to_ast(&ITerm::Fn(s.as_str().into()), env, span),
+                IndexHead::Function(s) => {
+                    let head = Self::iterm_to_ast(&ITerm::Fn(s.as_str().into()), env, span)?;
+                    let rvals: Vec<&ITerm> = inst.runtime_values().map(|(v, _)| v).collect();
+                    if rvals.is_empty() {
+                        Some(head)
+                    } else {
+                        let as_ast: Option<Vec<_>> =
+                            rvals.into_iter().map(|a| Self::iterm_to_ast(a, env, span)).collect();
+                        Some(ast::Term::App(Box::new(head), as_ast?, span))
+                    }
+                }
                 _ => None,
             },
             ITerm::App(f, args) => {
@@ -1648,9 +1663,16 @@ impl Checker {
         label: &str,
     ) -> Result<()> {
         let saved_wants = std::mem::take(&mut self.wants);
+        let saved_logical = self.current_logical.clone();
+        let saved_pending_refs_len = self.pending_refs.len();
+        if self.current_logical.is_none() {
+            self.current_logical = Some((self.current_module.clone(), "<represent justify>".into()));
+        }
         let res = self.check_repr_justify_clause_inner(
             info, binders, lhs_ast, rhs_ast, proof, eq_ty, span, label,
         );
+        self.pending_refs.truncate(saved_pending_refs_len);
+        self.current_logical = saved_logical;
         self.wants = saved_wants;
         res
     }
@@ -1721,6 +1743,8 @@ impl Checker {
             if let Ok(v) = self.resolve_var(p, p.span()) {
                 if matches!(v.kind, ValueKind::Method { .. } | ValueKind::Law) {
                     cited_assumption = Some(format!("{}.{}", v.module, v.name));
+                    self.extract_law_prop(&mut env, proof, &v, span)?
+                } else if self.logical.contains(&(v.module.clone(), v.name.clone())) {
                     self.extract_law_prop(&mut env, proof, &v, span)?
                 } else {
                     let (_, pty) = self.infer(&mut env, proof)?;

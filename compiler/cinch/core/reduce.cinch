@@ -2,20 +2,27 @@ import algebra/semigroup
 import cinch/bit-vector-proof
 import cinch/body-contract
 import cinch/bytes-content
-import cinch/core/bv (bv-compare-static, bv-flip-rel, bv-order-rel)
+import cinch/core/bv (
+  core-bv-all-premises, core-bv-compare-values-with, core-bv-select-with
+)
 import cinch/core/contract-ops (
-  arithmetic-index, check-goals, checked-constructor-index, checked-core-method-body,
-  constructor-app-parts, core-bisim-math-op, core-bisim-proj-field, core-bv-constructor-authorized,
-  core-bv-instructions, core-bv-little-endian, core-bv-scalar-inputs, core-bv-scalar-patterns,
-  core-bv-scalar-type, core-bv-vector-lines, core-bytes-runtime-carrier, core-bytes-value-type,
-  core-primitive-source-matches, core-primitive-view, core-strict-functional-pattern,
-  core-strict-functional-patterns, core-strict-functional-symbols, core-strict-functional-type,
-  core-strict-functional-value, core-utype-has-bisim, eval-float-literal-predicate,
-  exact-float-index-text, exact-refined-length, facts-after-writes, forgotten-tuple-fields,
-  guarded-call-spine, is-refined-binder, literal-spine-length, local-borrow-index, lookup-lam-bound,
-  nullary-constructor-index, opaque-call-kind, proof-fact-present, reflexive-equality,
-  required-body, scope-index, scoped-numeric-method-operation, selected-method-function,
-  simp-unfold-body, structural-core-spine, structural-core-undischarged, writes-move-nothing
+  arithmetic-index, ascii-predicate-with, check-goals, checked-constructor-index,
+  checked-core-method-body, constructor-app-parts, core-bisim-math-op, core-bisim-proj-field,
+  core-bv-constructor, core-bv-constructor-authorized, core-bv-instructions, core-bv-little-endian,
+  core-bv-scalar-inputs, core-bv-scalar-patterns, core-bv-scalar-type, core-bv-vector-lines,
+  core-bytes-runtime-carrier, core-bytes-value-type, core-primitive-source-matches,
+  core-primitive-view, core-strict-functional-pattern, core-strict-functional-patterns,
+  core-strict-functional-symbols, core-strict-functional-type, core-strict-functional-value,
+  core-utype-has-bisim, eval-float-literal-predicate, exact-float-index-text, exact-refined-length,
+  facts-after-writes, finite-predicate-with, float-compare-operand-with,
+  float-nonneg-predicate-with, float-nonzero-predicate-with, float-positive-predicate-with,
+  forgotten-tuple-fields, guarded-call-spine, imported-machine-primitive-operation,
+  is-refined-binder, literal-spine-length,
+  local-borrow-index, lookup-lam-bound, machine-binary-op-candidate, machine-unary-cast-valid,
+  not-nan-predicate-with, nullary-constructor-index, opaque-call-kind, proof-fact-present,
+  reflexive-equality, required-body, scope-index, scoped-numeric-method-operation,
+  selected-method-function, simp-unfold-body, structural-core-spine, structural-core-undischarged,
+  structural-local-predicate-with, writes-move-nothing
 )
 import cinch/core/grind (core-actual-source-definition, core-bv-result, core-source-proof-clauses)
 import cinch/core/grind/ematch (
@@ -474,6 +481,39 @@ let-reading-mapping gamma facts id sc rhs claim = case rhs of
   other -> case claim of
     Some (PCompare Equal (AVariable lhs-key) reading) -> [(lhs-key, reading)]
     other -> []
+-- Read a two's-complement wrapping machine binary primitive as exact arithmetic
+-- ONLY when `ty` is a fixed-width bit-vector carrier and in-scope proof facts
+-- establish the result stays inside `ty`'s carrier.
+machine-exact-binary-arithmetic: ProofScope -> list/List Proposition -> UType -> CoreTerm -> Option Arithmetic
+machine-exact-binary-arithmetic gamma facts ty term = case core-bv-width ty of
+  None -> None
+  Some width ->
+    let actual = case scoped-core-wrapper-call gamma facts term of Some inner -> inner; None -> term
+    in case core-primitive-operation gamma facts actual of
+      Some (operation, [first, second])
+        | (case machine-binary-op-candidate width operation (AInteger 0) (AInteger 0) of Some _ -> True; None -> False)
+          && same-integer-carrier ty (core-type first) && same-integer-carrier ty (core-type second) ->
+          (case (core-arithmetic gamma facts first, core-arithmetic gamma facts second) of
+            (Some x, Some y) -> case machine-binary-op-candidate width operation x y of
+              Some candidate | core-bv-number-in-carrier gamma facts ty candidate -> Some candidate
+              other -> None
+            other -> None)
+      other -> None
+
+-- Read a fixed-width integer conversion primitive as exact value-preserving arithmetic
+-- ONLY when `ty` is an integer carrier and `core-bv-number-in-carrier` proves no wrap.
+machine-exact-unary-arithmetic: ProofScope -> list/List Proposition -> UType -> CoreTerm -> Option Arithmetic
+machine-exact-unary-arithmetic gamma facts ty term = case core-bv-width ty of
+  None -> None
+  Some _ ->
+    let actual = case scoped-core-wrapper-call gamma facts term of Some inner -> inner; None -> term
+    in case core-primitive-operation gamma facts actual of
+      Some (operation, [arg]) | machine-unary-cast-valid (core-type arg) ty operation ->
+        (case core-arithmetic gamma facts arg of
+          Some x | core-bv-number-in-carrier gamma facts ty x -> Some x
+          other -> None)
+      other -> None
+
 ordinary-arithmetic: ProofScope -> list/List Proposition -> CoreTerm -> Option Arithmetic
 ordinary-arithmetic gamma facts term = case term of
   CDischarge sp ty certificates _ body -> case scoped-guarded-call-reading gamma facts term of
@@ -485,7 +525,9 @@ ordinary-arithmetic gamma facts term = case term of
       (case actual-index gamma facts input of Some value -> byte-observation-reading gamma value; None -> None)
     else if string-length-function ty function symbol role then
       (case actual-index gamma facts input of Some value -> string-length-reading gamma value; None -> None)
-    else pure-refined-call-reading gamma facts ty term
+    else case machine-exact-unary-arithmetic gamma facts ty term of
+      Some value -> Some value
+      None -> pure-refined-call-reading gamma facts ty term
   CRefine s ty evidence body -> if certified-refinement gamma facts ty evidence body then core-arithmetic gamma facts body else None
   CRefineProof s ty witness body -> if scoped-refinement-proof gamma facts ty witness body then core-arithmetic gamma facts body else None
   CForget s ty body -> if forgotten gamma facts ty body then (case body of
@@ -518,13 +560,17 @@ ordinary-arithmetic gamma facts term = case term of
         Some b -> Some (if op == "+" then APlus a b else if op == "*" then ATimes a b else AMinus a b)
         None -> None
       None -> None
-    None -> pure-refined-call-reading gamma facts ty term
+    None -> case machine-exact-binary-arithmetic gamma facts ty term of
+      Some value -> Some value
+      None -> pure-refined-call-reading gamma facts ty term
   CProved s ty evidence body -> if certified-operation gamma facts ty evidence body then
     (case body of
       CPrimitive at out op (CArgument a first (CArgument b second (CArgumentsEnd end))) | (op == "-") ->
         (case core-arithmetic gamma facts first of Some x -> (case core-arithmetic gamma facts second of Some y -> Some (AMinus x y); None -> None); None -> None)
       other -> None) else None
-  CApply s ty f x -> pure-refined-call-reading gamma facts ty term
+  CApply s ty f x -> case machine-exact-unary-arithmetic gamma facts ty term of
+    Some value -> Some value
+    None -> pure-refined-call-reading gamma facts ty term
   CLet sp ty id name sc rhs body ->
     if pure-let-for-reading gamma facts id sc rhs then
       let claim = scoped-core-let-fact gamma facts id sc rhs in
@@ -952,7 +998,7 @@ scoped-core-let-fact gamma facts id sc rhs = case scheme-params sc of
           None ->
             (let carrier = numeric-carrier-view (scheme-body sc) in
              let value = if is-refinement (core-type rhs) then CForget (Span 0 0 1 1) carrier rhs else rhs in
-             let arithmetic = if stable-index-source rhs && (same-number-sort carrier carrier || (integer-carrier carrier && scalar-copy rhs))
+             let arithmetic = if stable-index-source rhs && (same-number-sort carrier carrier || integer-carrier carrier)
                    then core-arithmetic gamma facts value
                    else None in
              case arithmetic of
@@ -1265,14 +1311,8 @@ typed-index-arithmetic gamma value = if not (typed-index-admissible value) then 
         None -> Some (AVariable (string/concat "#tf:" (type-text value)))
     other -> None
   other -> None
-#[diverges]
 ascii-predicate: ProofScope -> UType -> Option Proposition
-ascii-predicate gamma value = case typed-index-carrier value of
-  Some carrier | ascii-carrier carrier && typed-index-admissible value -> (case value of
-    UIndexList element UEnd -> Some PTruth
-    UIndexList element (UArg (UIndex ty (ICharacter c)) rest) -> if code c < 128 then ascii-predicate gamma rest else Some PFalsehood
-    other -> structural-local-predicate gamma carrier value "#kernel.ascii" ascii-predicate)
-  other -> None
+ascii-predicate gamma value = ascii-predicate-with core-carrier-matches gamma value
 #[diverges]
 ordered-predicate: ProofScope -> UType -> Option Proposition
 ordered-predicate gamma value = case typed-index-carrier value of
@@ -1286,71 +1326,20 @@ ordered-predicate gamma value = case typed-index-carrier value of
           None -> None
         None -> None)
       other -> None)
-    other -> structural-local-predicate gamma carrier value "#kernel.ordered" ordered-predicate)
+    other -> structural-local-predicate-with core-carrier-matches gamma carrier value "#kernel.ordered" ordered-predicate)
   other -> None
-#[diverges]
 not-nan-predicate: ProofScope -> UType -> Option Proposition
-not-nan-predicate gamma value = case typed-index-carrier value of
-  Some carrier | float-carrier carrier && typed-index-admissible value ->
-    structural-local-predicate gamma carrier value "#kernel.not-nan" not-nan-predicate
-  other -> None
-#[diverges]
+not-nan-predicate gamma value = not-nan-predicate-with core-carrier-matches gamma value
 finite-predicate: ProofScope -> UType -> Option Proposition
-finite-predicate gamma value = case typed-index-carrier value of
-  Some carrier | float-carrier carrier && typed-index-admissible value ->
-    structural-local-predicate gamma carrier value "#kernel.finite" finite-predicate
-  other -> None
-#[diverges]
+finite-predicate gamma value = finite-predicate-with core-carrier-matches gamma value
 float-nonzero-predicate: ProofScope -> UType -> Option Proposition
-float-nonzero-predicate gamma value = case typed-index-carrier value of
-  Some carrier | float-carrier carrier && typed-index-admissible value ->
-    structural-local-predicate gamma carrier value "#kernel.float-nonzero" float-nonzero-predicate
-  other -> None
-#[diverges]
+float-nonzero-predicate gamma value = float-nonzero-predicate-with core-carrier-matches gamma value
 float-positive-predicate: ProofScope -> UType -> Option Proposition
-float-positive-predicate gamma value = case typed-index-carrier value of
-  Some carrier | float-carrier carrier && typed-index-admissible value ->
-    structural-local-predicate gamma carrier value "#kernel.float-positive" float-positive-predicate
-  other -> None
-#[diverges]
+float-positive-predicate gamma value = float-positive-predicate-with core-carrier-matches gamma value
 float-nonneg-predicate: ProofScope -> UType -> Option Proposition
-float-nonneg-predicate gamma value = case typed-index-carrier value of
-  Some carrier | float-carrier carrier && typed-index-admissible value ->
-    structural-local-predicate gamma carrier value "#kernel.float-nonneg" float-nonneg-predicate
-  other -> None
-#[diverges]
+float-nonneg-predicate gamma value = float-nonneg-predicate-with core-carrier-matches gamma value
 float-compare-operand: ProofScope -> UType -> Option Arithmetic
-float-compare-operand gamma value = case value of
-  UIndexPromote inner -> float-compare-operand gamma inner
-  UIndexForget (UIndex refined (IRigid id name level)) -> case proof-local id gamma of
-    Some declared | core-carrier-matches gamma refined declared -> Some (AVariable ("#nominal-value:" <> nat-to-string id))
-    other -> None
-  UIndex carrier (IRigid id name level) | float-carrier carrier -> case proof-local id gamma of
-    Some declared | core-carrier-matches gamma carrier declared -> (case scope-value id gamma of
-      Some alias -> float-compare-operand (scope-without-value id gamma) alias
-      None -> Some (AVariable ("#nominal-value:" <> nat-to-string id)))
-    other -> None
-  other -> case const-index-int value of
-    Some n -> Some (AInteger n)
-    None -> None
-structural-local-predicate: ProofScope -> UType -> UType -> String -> (ProofScope -> UType -> Option Proposition) -> Option Proposition
-structural-local-predicate gamma carrier value op recurse = case value of
-  UIndexForget (UIndex refined (IRigid id name level)) -> (case proof-local id gamma of
-    Some declared | core-carrier-matches gamma refined declared ->
-      Some (PCompare Equal (ACall op (AArgument (AVariable ("#nominal-value:" <> nat-to-string id)) AArgumentsEnd)) (AInteger 1))
-    other -> None)
-  UIndex declared (IInteger n) | float-carrier carrier && contract-equal declared carrier && index-runtime-admissible carrier (IInteger n) ->
-    if op == "#kernel.not-nan" || op == "#kernel.finite" then Some PTruth
-    else if op == "#kernel.float-nonzero" then Some (if n /= 0 then PTruth else PFalsehood)
-    else if op == "#kernel.float-positive" then Some (if n > 0 then PTruth else PFalsehood)
-    else if op == "#kernel.float-nonneg" then Some (if n >= 0 then PTruth else PFalsehood)
-    else None
-  UIndex declared (IRigid id name level) -> (case scope-value id gamma of
-    Some alias -> recurse (scope-without-value id gamma) alias
-    None -> case nominal-index-key gamma carrier value of
-      Some key -> Some (PCompare Equal (ACall op (AArgument key AArgumentsEnd)) (AInteger 1))
-      None -> None)
-  other -> None
+float-compare-operand gamma value = float-compare-operand-with core-carrier-matches gamma value
 #[diverges]
 core-predicate: ProofScope -> UType -> Option Proposition
 core-predicate gamma raw = let predicate = normalize-core-type gamma raw in if not (valid-type predicate && kind-equal (type-kind predicate) KProp) then None else case predicate of
@@ -3345,9 +3334,13 @@ core-guards-proven gamma facts predicates body = core-guard-query-safe gamma pre
   (case scoped-prove-predicates gamma facts (URequire predicates body) of Some evidence -> True; None -> False)
 core-index-domain-proven: ProofScope -> list/List Proposition -> UType -> UType -> Bool
 core-index-domain-proven gamma facts domain argument = typed-index-admissible argument && core-index-scoped-exact gamma argument && (case typed-index-carrier argument of
-  Some actual -> contract-equal domain actual && (case refinement-view domain of
-    URefine id name carrier predicate -> core-guards-proven gamma facts (UArg (substitute-bound [(id, argument)] predicate) UEnd) carrier
-    other -> True)
+  Some actual ->
+    (contract-equal domain actual && (case refinement-view domain of
+      URefine id name carrier predicate -> core-guards-proven gamma facts (UArg (substitute-bound [(id, case refinement-view actual of URefine _ _ _ _ -> UIndexForget argument; other -> argument)] predicate) UEnd) carrier
+      other -> True))
+    || (case refinement-view domain of
+      URefine id name carrier predicate -> contract-equal carrier actual && core-guards-proven gamma facts (UArg (substitute-bound [(id, argument)] predicate) UEnd) carrier
+      other -> False)
   None -> False)
 core-call-guards: ProofScope -> list/List Proposition -> UType -> list/List UType -> Bool
 core-call-guards gamma facts function arguments = case (function, arguments) of
@@ -3400,7 +3393,13 @@ core-primitive-operation gamma facts term = case core-primitive-call gamma facts
   Some (implementation, arguments) -> case core-portable-llvm-fragment implementation of
     Some fragment -> case core-llvm-operation ("llvm:" <> fragment.text) of Some operation -> Some (operation, arguments); None -> None
     None -> None
-  None -> None
+  None ->
+    if contract-equal (core-effects term) (URow UEnd) && core-application-chain gamma facts term && proof-term gamma facts term then
+      case structural-core-spine (structural-core-undischarged term) [] of
+        (CUse _ _ (GlobalSymbol name) role [], arguments) | role == "external" || role == "foreign" || role == "value" ->
+          imported-machine-primitive-operation name (core-type term) arguments
+        other -> None
+    else None
 core-finite-test-input: ProofScope -> list/List Proposition -> CoreTerm -> Option CoreTerm
 core-finite-test-input gamma facts term = case core-primitive-operation gamma facts term of
   Some (operation, [masked, exponent]) -> if operation /= "icmp:ult:i64" && operation /= "icmp:ult:i32" then None else
@@ -3531,7 +3530,10 @@ core-bytes-index fuel gamma facts value world = if fuel == 0 || not (valid-type 
     None -> None
   UIndexConstructor name function UEnd -> if bool-type function then
     core-bytes-call (fuel - 1) gamma facts (CUse (Span 0 0 1 1) function (GlobalSymbol name) "constructor" []) function [] world
-    else None
+    else core-bytes-index-constructor (fuel - 1) gamma facts name [] world
+  UIndexConstructor name function input -> case core-type-spine-values input of
+    Some arguments -> core-bytes-index-constructor (fuel - 1) gamma facts name arguments world
+    None -> None
   UIndex carrier (IInteger number) -> case core-bv-literal carrier number of Some result -> Some (result, world); None -> None
   UIndex carrier (IGlobal name) -> if bool-type carrier && (name == "True" || name == "False") then Some (CBBoolean (BvConstant 1 (if name == "True" then 1 else 0)), world) else None
   UCon name kind -> if name == "ctor:True" || name == "ctor:False" then Some (CBBoolean (BvConstant 1 (if name == "ctor:True" then 1 else 0)), world) else core-bytes-index-call (fuel - 1) gamma facts value world
@@ -3562,53 +3564,37 @@ core-bytes-index fuel gamma facts value world = if fuel == 0 || not (valid-type 
     (Some carrier, Some number) -> if nat-type carrier || body-types-equal carrier (UCon "Int" KType) then Some (CBNumber carrier number, world) else None
     other -> None
   other -> core-bytes-index-call (fuel - 1) gamma facts value world
+core-bytes-index-constructor: Nat -> ProofScope -> list/List Proposition -> String -> list/List UType -> CoreBytesWorld -> Option (CoreBytesValue, CoreBytesWorld)
+core-bytes-index-constructor fuel gamma facts name arguments world = case gamma.core-sources of
+  Some sources -> case core-bv-constructor name (sources.declarations) of
+    Some constructor -> case (scheme-requirements (constructor.constructor-scheme), core-source-infer-types (scheme-params (constructor.constructor-scheme)) (scheme-body (constructor.constructor-scheme)) arguments []) of
+      ([], Some substitution) -> case proof-lemma-actuals (scheme-params (constructor.constructor-scheme)) substitution of
+        Some actuals ->
+          let function = substitute-bound substitution (scheme-body (constructor.constructor-scheme)) in
+          if not (core-call-guards gamma facts function arguments) then None else
+          case core-bytes-index-list fuel gamma facts arguments world of
+            Some (values, after) -> core-bytes-call fuel gamma facts (CUse (Span 0 0 1 1) function (GlobalSymbol (constructor.constructor-name)) "constructor" actuals) (core-bv-result function arguments) values after
+            None -> None
+        None -> None
+      other -> None
+    None -> None
+  None -> None
 core-bytes-index-call: Nat -> ProofScope -> list/List Proposition -> UType -> CoreBytesWorld -> Option (CoreBytesValue, CoreBytesWorld)
 core-bytes-index-call fuel gamma facts value world = case (gamma.core-sources, unwrap-app-spine value []) of
-  (Some sources, (UCon name kind, arguments)) -> if not (is-promoted-fn-name name && core-indices-scoped-exact gamma arguments) then None else
-    case core-reduction-native sources (strip-promoted-fn-name name) of
+  (Some sources, (UCon name kind, arguments)) ->
+    let is-ctor-head = string-starts-with "ctor:" name in
+    if not ((is-promoted-fn-name name || is-ctor-head) && core-indices-scoped-exact gamma arguments) then None else
+    let raw = if is-promoted-fn-name name then strip-promoted-fn-name name else string-drop 5 name in
+    if is-ctor-head then core-bytes-index-constructor fuel gamma facts raw arguments world else
+    case core-reduction-native sources raw of
       Some definition -> core-bytes-index-definition fuel gamma facts definition arguments world
-      None -> case core-bv-native-primitive (strip-promoted-fn-name name) (hash-map/to-list (sources.primitives)) of
+      None -> case core-bv-native-primitive raw (hash-map/to-list (sources.primitives)) of
         Some (resolved, views, implementation) -> core-bytes-index-primitive fuel gamma facts views implementation arguments world
-        None -> None
-  other -> None
--- Mathematical promotion retains the exact machine value in the same world.
--- Widen signed/unsigned operands before equality; never compare residues to
--- an out-of-range mathematical integer.
-core-bv-promoted-number: ProofScope -> list/List Proposition -> UType -> BvExpr -> UType -> Arithmetic -> Option BvExpr
-core-bv-promoted-number gamma facts carrier word actual number =
-  if not (nat-type actual || body-types-equal actual (UCon "Int" KType)) then None else case number of
-    AInteger value -> if integer-literal-valid carrier value then Some (BvComparison BvEqual word (BvConstant (expression-width word) value)) else Some (BvConstant 1 0)
-    other -> if core-bv-number-in-carrier gamma facts carrier number then Some (BvComparison BvEqual word (core-bv-number gamma facts (expression-width word) number)) else None
--- Scheduling only. This shape grants no equation, certificate or body.
-core-bv-equal-values: ProofScope -> list/List Proposition -> CoreBytesValue -> CoreBytesValue -> Option BvExpr
-core-bv-equal-values gamma facts first second = if not (body-types-equal (core-bytes-value-type first) (core-bytes-value-type second)) then None else case (first, second) of
-  (CBNumber carrier (AInteger a), CBNumber actual (AInteger b)) -> Some (BvConstant 1 (if a == b then 1 else 0))
-  (CBConstruct ty name fields, CBConstruct actual other values) -> if name /= other then Some (BvConstant 1 0) else core-bv-equal-fields gamma facts fields values
-  (CBPromotedWord carrier a, CBPromotedWord actual b) ->
-    let width = 1 + (if expression-width a > expression-width b then expression-width a else expression-width b) in
-    Some (BvComparison BvEqual (BvResize width (integer-literal-valid carrier (-1)) a) (BvResize width (integer-literal-valid actual (-1)) b))
-  (CBPromotedWord carrier word, CBNumber actual number) -> core-bv-promoted-number gamma facts carrier word actual number
-  (CBNumber actual number, CBPromotedWord carrier word) -> core-bv-promoted-number gamma facts carrier word actual number
-  other -> case (core-bv-value gamma facts first, core-bv-value gamma facts second) of (Some a, Some b) -> if expression-width a == expression-width b then Some (BvComparison BvEqual a b) else None; other -> None
-core-bv-equal-fields: ProofScope -> list/List Proposition -> list/List CoreBytesValue -> list/List CoreBytesValue -> Option BvExpr
-core-bv-equal-fields gamma facts first second = case (first, second) of
-  ([], []) -> Some (BvConstant 1 1)
-  (a : rest, b : more) -> case (core-bv-equal-values gamma facts a b, core-bv-equal-fields gamma facts rest more) of (Some head, Some tail) -> Some (BvBinary 1 BvAnd head tail); other -> None
+        None -> core-bytes-index-constructor fuel gamma facts raw arguments world
   other -> None
 core-bv-compare-values: ProofScope -> list/List Proposition -> String -> CoreBytesValue -> CoreBytesValue -> Option BvExpr
-core-bv-compare-values gamma facts rel first second =
-  if rel == "Eq" || rel == "==" then core-bv-equal-values gamma facts first second
-  else if rel == "/=" then (case core-bv-equal-values gamma facts first second of Some eq -> Some (BvNot 1 eq); None -> None)
-  else case bv-compare-static rel first second of
-    Some out -> Some out
-    None -> case (first, second) of
-      (CBPromotedWord ca wa, CBNumber _ num) | core-bv-number-in-carrier gamma facts ca num ->
-        let (sa, w) = (integer-literal-valid ca (-1), 2 + (if expression-width wa > 64 then expression-width wa else 64)) in
-        bv-order-rel rel True (BvResize w sa wa) (BvResize w sa (core-bv-number gamma facts (expression-width wa) num))
-      (CBNumber _ num, CBPromotedWord cb wb) | core-bv-number-in-carrier gamma facts cb num ->
-        let (sb, w) = (integer-literal-valid cb (-1), 2 + (if expression-width wb > 64 then expression-width wb else 64)) in
-        bv-order-rel (bv-flip-rel rel) True (BvResize w sb wb) (BvResize w sb (core-bv-number gamma facts (expression-width wb) num))
-      other -> None
+core-bv-compare-values gamma facts =
+  core-bv-compare-values-with (core-bv-value gamma facts) (core-bv-number-in-carrier gamma facts) (core-bv-number gamma facts)
 #[diverges]
 core-bv-proposition: Nat -> ProofScope -> list/List Proposition -> UType -> CoreBytesWorld -> Option (BvExpr, CoreBytesWorld)
 core-bv-proposition fuel gamma facts predicate world = if fuel == 0 then None else case predicate of
@@ -3629,15 +3615,15 @@ core-bv-premises gamma facts premises world acc = case premises of
   [] -> Some (acc, world)
   (id, predicate) : rest -> case core-bv-proposition 512 gamma facts predicate world of Some (v, after) -> core-bv-premises gamma facts rest after (BvBinary 1 BvAnd acc v); None -> core-bv-premises gamma facts rest world acc
 core-bv-goal: ProofScope -> list/List Proposition -> UType -> Option BvExpr
-core-bv-goal gamma facts expected = case core-bv-premises gamma facts (gamma.proofs) (core-bytes-observed-world gamma) (core-bv-read-premises (core-bytes-word-equalities gamma facts)) of
+core-bv-goal gamma facts expected = case core-bv-premises gamma facts (core-bv-all-premises gamma) (core-bytes-observed-world gamma) (core-bv-read-premises (core-bytes-word-equalities gamma facts)) of
   Some (premises, world) -> case core-bv-proposition 512 gamma facts expected world of Some (goal, CBWorld next ledger roots False) -> Some (BvBinary 1 BvOr (BvNot 1 premises) goal); other -> None
   None -> None
 core-bv-premises-vacuous: ProofScope -> list/List Proposition -> UType -> Bool
 core-bv-premises-vacuous gamma facts expected = case expected of
   UPropLit False -> False
-  other -> case gamma.proofs of
+  other -> let all-prems = core-bv-all-premises gamma in case all-prems of
     [] -> False
-    _ : _ -> case core-bv-premises gamma facts (gamma.proofs) (core-bytes-observed-world gamma) (core-bv-read-premises (core-bytes-word-equalities gamma facts)) of
+    _ : _ -> case core-bv-premises gamma facts all-prems (core-bytes-observed-world gamma) (core-bv-read-premises (core-bytes-word-equalities gamma facts)) of
       Some (premises, _) -> case prove-equality 2000000 premises (BvConstant 1 0) of Some c -> True; None -> False
       None -> False
 prove-bv-erased-goal: Span -> ProofScope -> list/List Proposition -> UType -> Option CoreTerm
@@ -3657,19 +3643,7 @@ core-bv-replay gamma facts expected text = let scope = core-bytes-proof-scope ga
   other -> False
 
 core-bv-select: ProofScope -> list/List Proposition -> BvExpr -> CoreBytesValue -> CoreBytesValue -> Option CoreBytesValue
-core-bv-select gamma facts condition yes no = if not (body-types-equal (core-bytes-value-type yes) (core-bytes-value-type no)) then None else
-  case (yes, no) of
-    (CBConstruct ty name first, CBConstruct other actual second) | not (bool-type ty) -> if name /= actual then None else case core-bv-select-fields gamma facts condition first second of Some values -> Some (CBConstruct ty name values); None -> None
-    other -> case (core-bv-value gamma facts yes, core-bv-value gamma facts no) of
-      (Some a, Some b) -> if expression-width a /= expression-width b then None else
-        if bool-type (core-bytes-value-type yes) then Some (CBBoolean (BvSelect 1 condition a b))
-        else Some (CBWord (core-bytes-value-type yes) (BvSelect (expression-width a) condition a b))
-      other -> None
-core-bv-select-fields: ProofScope -> list/List Proposition -> BvExpr -> list/List CoreBytesValue -> list/List CoreBytesValue -> Option (list/List CoreBytesValue)
-core-bv-select-fields gamma facts condition yes no = case (yes, no) of
-  ([], []) -> Some []
-  (a : rest, b : more) -> case (core-bv-select gamma facts condition a b, core-bv-select-fields gamma facts condition rest more) of (Some value, Some tail) -> Some (value : tail); other -> None
-  other -> None
+core-bv-select gamma facts = core-bv-select-with (core-bv-value gamma facts)
 core-bv-branch: Nat -> ProofScope -> list/List Proposition -> list/List (Nat, CoreBytesValue) -> CoreBytesValue -> CoreTerm -> CoreTerm -> CoreBytesWorld -> Option (CoreBytesValue, CoreBytesWorld)
 -- A branch whose condition or first arm has no value has none itself, so the other arm is not run to find that out.
 core-bv-branch fuel gamma facts locals condition yes no world = case core-bv-value gamma facts condition of
