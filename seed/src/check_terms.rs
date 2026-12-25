@@ -3960,19 +3960,25 @@ impl Checker {
                 self.elab_range(env, start, step.as_deref(), end, None, *span)
             }
             ast::Term::Proj(e, field, span) => {
-                // `x.f.g` is a record-projection place rooted at a
-                // variable; usage counting tracks these places per binder
-                // (ownership and usage design, section 2).
-                let (core, ty) = if Self::is_place(e) {
-                    self.place_path.push(field.text.clone());
+                // Collect the path from the outside in. A local records it
+                // in note_use. A temporary has just this one projection,
+                // so its other linear fields must be discharged here.
+                self.place_path.push(field.text.clone());
+                let (core, ty) = if matches!(e.as_ref(), ast::Term::Proj(..))
+                    || self.place_local(env, e).is_some()
+                {
                     let r = self.infer(env, e);
                     self.place_path.pop();
                     r?
                 } else {
-                    let saved = std::mem::take(&mut self.place_path);
-                    let r = self.infer(env, e);
-                    self.place_path = saved;
-                    r?
+                    let mut path = std::mem::take(&mut self.place_path);
+                    let (core, ty) = self.infer(env, e)?;
+                    path.reverse();
+                    // Reuse the binder check after inference resolves HasField.
+                    let temporary = self.fresh_local();
+                    self.register_obligation(temporary, "<temporary>", None, ty.clone(), *span);
+                    self.uses.entry(temporary).or_default().add(&path, Count::ONE);
+                    (core, ty)
                 };
                 let ty = self.uni.zonk(&ty);
                 // The operand's type names the record. Until it is known

@@ -69,7 +69,7 @@ import cinch/typing/context (
 )
 import cinch/typing/context (
   alias-usage-error, pattern-usage-error-after, context-has-type-mults, context-type-is-restricted, context-type-mult,
-  local-use-count, record-linear-fields-error, use-count-fits
+  local-use-count, record-linear-fields-error, record-place, use-count-fits
 )
 import cinch/typing/context (
   arrow-domain, arrow-pattern-scope, borrow-checked, char-value, checked-memo-primitive,
@@ -1016,7 +1016,9 @@ task-trace-position context env scopes consuming escaping term =
             (task-trace-position context env scopes consuming escaping no) in
       TaskTrace (first-task-error (test.trace-error) (result.trace-error)) (result.trace-regions) (result.trace-shared)
     CCase sp ty value alts -> let input = task-trace context env scopes False value in
-      let result = task-alternatives-trace context env scopes consuming input [] alts in
+      -- Only a local's field uses are checked at its binder. For a
+      -- temporary, the projection itself must discharge the pattern.
+      let result = task-alternatives-trace context env scopes consuming input (is-some (record-place term)) [] alts in
       TaskTrace (first-task-error (input.trace-error) (result.trace-error)) (result.trace-regions) (result.trace-shared)
     CUse sp ty _ role actuals -> task-global-trace context env scopes sp ty term []
     CQualifiedUse sp ty _ role actuals evidence -> task-global-trace context env scopes sp ty term evidence
@@ -1156,28 +1158,22 @@ task-constructor-call term = case term of
   other -> False
 task-argument-values: CoreTerm -> list/List CoreTerm
 task-argument-values terms = case terms of CArgumentsEnd sp -> []; CArgument sp first rest -> first : (task-argument-values rest); other -> []
-is-synthetic-record-projection: CorePattern -> CoreTerm -> CoreTerm -> Bool
-is-synthetic-record-projection p body rest = case (body, rest) of
-  (CLocal _ _ binder name [], CAlternativesEnd _) ->
-    string-starts-with "#record-field:" name && task-id-present binder (task-pattern-ids p)
-  _ -> False
-
 #[diverges]
-task-alternatives-trace: TypingContext -> list/List TaskLocal -> list/List UType -> Bool -> TaskTrace -> list/List GuardRow -> CoreTerm -> TaskTrace
-task-alternatives-trace context env scopes consuming input earlier alts = case alts of
+task-alternatives-trace: TypingContext -> list/List TaskLocal -> list/List UType -> Bool -> TaskTrace -> Bool -> list/List GuardRow -> CoreTerm -> TaskTrace
+task-alternatives-trace context env scopes consuming input local-projection earlier alts = case alts of
   CAlternativesEnd sp -> TaskTrace None [] True
   CAlternative sp p body rest ->
     let inside = task-trace context (task-pattern-env p (input.trace-regions) (input.trace-shared) False env) scopes consuming body
         guards = guards-before p earlier
-        pat-err = if is-synthetic-record-projection p body rest then None else pattern-bindings-error context False guards p body
+        pat-err = if local-projection then None else pattern-bindings-error context False guards p body
         failure = first-task-error pat-err (inside.trace-error)
-    in task-traces-merge (TaskTrace failure (inside.trace-regions) (inside.trace-shared)) (task-alternatives-trace context env scopes consuming input (GuardRow p body : earlier) rest)
+    in task-traces-merge (TaskTrace failure (inside.trace-regions) (inside.trace-shared)) (task-alternatives-trace context env scopes consuming input False (GuardRow p body : earlier) rest)
   other -> TaskTrace (Some (Span 0 0 1 1, "malformed task case alternatives")) [] False
 #[diverges]
 task-code-present: TypingContext -> CoreTerm -> Bool
 task-code-present context term =
   annotated-arrow (core-type term)
-    || qualified-closure (core-type term)
+    || contains-closure (core-type term)
     || task-scoped-type (core-type term)
     || affine-thunk (core-type term)
     || (context-has-type-mults context && context-type-is-restricted context (core-type term))
