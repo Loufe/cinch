@@ -51,24 +51,62 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  ladder:
-    name: Compiler (${{ matrix.system }})
-    # Avoid duplicate runs when an in-repo lane/** or claude/** PR branch is
-    # already built (and pushed to Cachix) by the push trigger above.
+  # Fast 5s matrix selector so non-Darwin PR/lane pushes don't exhaust the
+  # 5-macOS-runner hosted concurrency limit needed by main and Darwin waves.
+  plan:
+    name: Select target platforms
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name != github.repository ||
       !(startsWith(github.head_ref, 'lane/') || startsWith(github.head_ref, 'claude/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Determine platform matrix
+        id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before || '' }}
+        run: |
+          need_darwin="false"
+          if [[ "$REF_NAME" == "refs/heads/main" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            need_darwin="true"
+          else
+            base_ref="origin/main"
+            if [[ -n "$BASE_SHA" && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              base_ref="$BASE_SHA"
+            fi
+            while IFS= read -r path; do
+              [[ -z "$path" ]] && continue
+              case "$path" in
+                seed/runtime/*|packages/stdlib/prim/sys/*|packages/stdlib/foreign/*|tools/*|tooling/nix/*|flake.nix|flake.lock|ci/*|.github/workflows/*|*darwin*|*macos*)
+                  need_darwin="true"
+                  break
+                  ;;
+              esac
+            done < <(git diff --name-only "${base_ref}...HEAD" 2>/dev/null || echo "flake.nix")
+          fi
+
+          if [[ "$need_darwin" == "true" ]]; then
+            echo 'matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"},{"system":"aarch64-linux","runner":"ubuntu-24.04-arm"},{"system":"aarch64-darwin","runner":"macos-15"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"},{"system":"aarch64-linux","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
+  ladder:
+    name: Compiler (${{ matrix.system }})
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - system: x86_64-linux
-            runner: ubuntu-24.04
-          - system: aarch64-linux
-            runner: ubuntu-24.04-arm
-          - system: aarch64-darwin
-            runner: macos-15
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:

@@ -20,11 +20,12 @@ on:
           - land
           - dry-run
       platforms:
-        description: Verification matrix (all builds x86_64-linux + aarch64-linux + aarch64-darwin; linux runs x86_64-linux only)
+        description: Verification matrix (auto runs x86_64-linux + aarch64-linux always and adds aarch64-darwin when Darwin/runtime/sys/Nix files change; all forces Darwin; linux runs x86_64-linux only)
         type: choice
         required: false
-        default: all
+        default: auto
         options:
+          - auto
           - all
           - linux
 
@@ -42,6 +43,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: write
       contents: write
       pull-requests: write
       issues: write
@@ -51,7 +53,8 @@ jobs:
       train_branch: ${{ steps.assemble.outputs.train_branch }}
       train_sha: ${{ steps.assemble.outputs.train_sha }}
       boarded_count: ${{ steps.assemble.outputs.boarded_count }}
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      linux_matrix: ${{ steps.matrix.outputs.linux_matrix }}
+      run_darwin: ${{ steps.matrix.outputs.run_darwin }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -79,12 +82,18 @@ jobs:
         id: matrix
         shell: bash
         env:
-          PLATFORMS: ${{ inputs.platforms || 'all' }}
+          PLATFORMS: ${{ inputs.platforms || 'auto' }}
+          NEEDS_DARWIN: ${{ steps.assemble.outputs.needs_darwin || 'false' }}
         run: |
           if [[ "$PLATFORMS" == "linux" ]]; then
-            echo 'matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"}]}' >> "$GITHUB_OUTPUT"
+            echo 'linux_matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"}]}' >> "$GITHUB_OUTPUT"
+            echo 'run_darwin=false' >> "$GITHUB_OUTPUT"
+          elif [[ "$PLATFORMS" == "all" ]]; then
+            echo 'linux_matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"},{"system":"aarch64-linux","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
+            echo 'run_darwin=true' >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"},{"system":"aarch64-linux","runner":"ubuntu-24.04-arm"},{"system":"aarch64-darwin","runner":"macos-15"}]}' >> "$GITHUB_OUTPUT"
+            echo 'linux_matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"},{"system":"aarch64-linux","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
+            echo "run_darwin=${NEEDS_DARWIN}" >> "$GITHUB_OUTPUT"
           fi
       - name: Upload wave manifest
         if: steps.assemble.outputs.has_work == 'true'
@@ -101,7 +110,7 @@ jobs:
     if: needs.assemble.outputs.has_work == 'true'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJson(needs.assemble.outputs.matrix) }}
+      matrix: ${{ fromJson(needs.assemble.outputs.linux_matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     permissions:
@@ -134,20 +143,101 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  verify-darwin:
+    name: Verify wave (aarch64-darwin)
+    needs: assemble
+    if: needs.assemble.outputs.has_work == 'true' && needs.assemble.outputs.run_darwin == 'true'
+    runs-on: macos-15
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    env:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.assemble.outputs.train_sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - name: Pull from Cachix and publish verified wave builds
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: cinch
+          authToken: ${{ env.CACHIX_AUTH_TOKEN }}
+          skipPush: ${{ env.CACHIX_AUTH_TOKEN == '' }}
+      - name: Verify and package checked Stage 3 with Buck2
+        env:
+          CINCH_DIST_SYSTEM: aarch64-darwin
+          CINCH_REVISION: ${{ needs.assemble.outputs.train_sha }}
+        run: ci/buck package
+      - name: Upload wave distribution artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: train-aarch64-darwin-${{ needs.assemble.outputs.train_sha }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  # Automatic second 15m runner-acquisition attempt if macos-15 drops the first queued job unacquired.
+  verify-darwin-fallback:
+    name: Verify wave (aarch64-darwin retry)
+    needs: [assemble, verify-darwin]
+    if: >-
+      always() &&
+      needs.assemble.outputs.has_work == 'true' &&
+      needs.assemble.outputs.run_darwin == 'true' &&
+      needs.verify-darwin.result == 'cancelled'
+    runs-on: macos-15
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    env:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.assemble.outputs.train_sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - name: Pull from Cachix and publish verified wave builds
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: cinch
+          authToken: ${{ env.CACHIX_AUTH_TOKEN }}
+          skipPush: ${{ env.CACHIX_AUTH_TOKEN == '' }}
+      - name: Verify and package checked Stage 3 with Buck2
+        env:
+          CINCH_DIST_SYSTEM: aarch64-darwin
+          CINCH_REVISION: ${{ needs.assemble.outputs.train_sha }}
+        run: ci/buck package
+      - name: Upload wave distribution artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: train-aarch64-darwin-${{ needs.assemble.outputs.train_sha }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
   land:
     name: Land integration wave
-    needs: [assemble, verify]
+    needs: [assemble, verify, verify-darwin, verify-darwin-fallback]
     if: always() && needs.assemble.outputs.has_work == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: write
       contents: write
       pull-requests: write
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
       TRAIN_MODE: ${{ inputs.mode || 'land' }}
-      VERIFY_RESULT: ${{ needs.verify.result }}
+      LINUX_RESULT: ${{ needs.verify.result }}
+      RUN_DARWIN: ${{ needs.assemble.outputs.run_darwin }}
+      DARWIN_PRIMARY: ${{ needs.verify-darwin.result }}
+      DARWIN_FALLBACK: ${{ needs.verify-darwin-fallback.result }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -158,12 +248,29 @@ jobs:
         with:
           name: train-manifest-${{ github.run_id }}
       - name: Land wave or report failure
+        id: resolve
         shell: bash
         run: |
-          outcome="failure"
-          if [[ "$VERIFY_RESULT" == "success" ]]; then
-            outcome="success"
+          darwin_outcome="skipped"
+          if [[ "$RUN_DARWIN" == "true" ]]; then
+            if [[ "$DARWIN_PRIMARY" == "success" || "$DARWIN_FALLBACK" == "success" ]]; then
+              darwin_outcome="success"
+            elif [[ "$DARWIN_PRIMARY" == "failure" || "$DARWIN_FALLBACK" == "failure" ]]; then
+              darwin_outcome="failure"
+            else
+              darwin_outcome="cancelled"
+            fi
           fi
+
+          outcome="cancelled"
+          if [[ "$LINUX_RESULT" == "success" && ( "$darwin_outcome" == "success" || "$darwin_outcome" == "skipped" ) ]]; then
+            outcome="success"
+          elif [[ "$LINUX_RESULT" == "failure" || "$darwin_outcome" == "failure" ]]; then
+            outcome="failure"
+          fi
+          echo "outcome=${outcome}" >> "$GITHUB_OUTPUT"
+          echo "darwin_outcome=${darwin_outcome}" >> "$GITHUB_OUTPUT"
+
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           bash tooling/integration-train.sh land \
             --manifest train-manifest.json \
@@ -177,7 +284,9 @@ jobs:
           {
             echo "## Integration release train (${TRAIN_MODE})"
             echo ""
-            echo "- **Verify outcome:** \`${VERIFY_RESULT}\`"
+            echo "- **Linux outcome:** \`${LINUX_RESULT}\`"
+            echo "- **Darwin outcome:** \`${{ steps.resolve.outputs.darwin_outcome }}\` (required: \`${RUN_DARWIN}\`)"
+            echo "- **Overall outcome:** \`${{ steps.resolve.outputs.outcome }}\`"
             echo "- **Base SHA:** \`$(jq -r '.base_sha' train-manifest.json)\`"
             echo "- **Train SHA:** \`$(jq -r '.train_sha' train-manifest.json)\`"
             echo ""
