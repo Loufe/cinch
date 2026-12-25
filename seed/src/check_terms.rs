@@ -4055,12 +4055,20 @@ impl Checker {
                         ),
                     )
                 })?;
-                let mut assigned: HashMap<&str, &ast::Term> = HashMap::new();
+                let mut assigned = HashMap::new();
                 for (n, t) in &simple_fields {
-                    if assigned.insert(n.text.as_str(), t).is_some() {
+                    // Like rustc E0062, report the duplicate and the original initializer.
+                    // https://rust.googlesource.com/rust/+/a09204ad18ddc8e2b5548b96c3294e2558a21801/compiler/rustc_hir_typeck/src/errors.rs#67
+                    if let Some((first, _)) = assigned.insert(n.text.as_str(), (n.span, t)) {
+                        let position = match n.span.line().checked_sub(first.line()) {
+                            Some(0) => format!("at column {}", first.col()),
+                            Some(1) => format!("1 line above, column {}", first.col()),
+                            Some(lines) => format!("{lines} lines above, column {}", first.col()),
+                            None => format!("at {}:{}", first.line(), first.col()),
+                        };
                         return Err(Error::at(
                             n.span,
-                            format!("duplicate record field {}", n.text),
+                            format!("duplicate record field {} (first initialized {position})", n.text),
                         ));
                     }
                 }
@@ -4125,7 +4133,7 @@ impl Checker {
                         }
                         Ty::Pi { var, dom, cod, .. } => {
                             let subst = match assigned.get(var.as_str()) {
-                                Some(t) => self.idx_of_term(t, env)?,
+                                Some((_, t)) => self.idx_of_term(t, env)?,
                                 None => ITerm::Var(var.clone()),
                             };
                             let erased = matches!(self.uni.zonk(&dom), Ty::Prp(_) | Ty::Sort(_));
