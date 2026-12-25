@@ -3812,22 +3812,12 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         }
     }
 
-    let type_unique_by_unit = &program.type_unique_locals;
     let seed_locals = |f: &FnDef, aliased: &HashSet<usize>, up: &HashMap<String, Vec<bool>>| -> HashSet<usize> {
         let mut s = HashSet::new();
         if let Some(mask) = up.get(f.id.as_str()) {
             for (i, &u) in mask.iter().enumerate() {
                 if u && !aliased.contains(&i) {
                     s.insert(i);
-                }
-            }
-        }
-        if let Some(tu) = type_unique_by_unit.get(f.id.as_str()) {
-            let borrowed = program.borrowed.get(f.id.as_str());
-            for &id in tu {
-                let is_bor = id < f.arity() && borrowed.and_then(|m| m.get(id)).copied().unwrap_or(false);
-                if !is_bor && !aliased.contains(&id) {
-                    s.insert(id);
                 }
             }
         }
