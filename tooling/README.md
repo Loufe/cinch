@@ -105,6 +105,8 @@ tooling/module-build.sh --fixpoint
 tooling/bootstrap.sh --seed-stage3 auto check
 ```
 
+With Nix, `tooling/dev-ladder.sh modules` spares you the first local bootstrap: it builds on the checked `main` from the public cache. See [Working against a checked main](nix/README.md#working-against-a-checked-main).
+
 ### Roots management & conflict-free git merge driver
 When a new stdlib API needs a specialization that the pinned library
 does not define, add the request with

@@ -26,13 +26,16 @@ if [[ ${1:-} == --from ]]; then
   shift 2
 else
   # Keep an existing lane on its own base if another lane lands first.
-  rev=$(git merge-base HEAD refs/heads/main)
+  if ! rev=$(git merge-base HEAD refs/heads/main); then
+    echo "Cannot find the commit where HEAD left local main. Check that a local main branch exists, and run git fetch --unshallow if the clone is shallow. Or supply --from DIR." >&2
+    exit 1
+  fi
   repo=$(git rev-parse --path-format=absolute --git-common-dir)
   link="$root/build/nix-main/$rev"
   if [[ ! -x "$link/stage3/cinch" ]]; then
     mkdir -p "$root/build/nix-main"
     if ! "${nix_build[@]}" --max-jobs 0 --builders '' --out-link "$link" \
-      "git+file://$repo?ref=main&rev=$rev#cinch-ladder"; then
+      "git+file://$repo?ref=main&rev=$rev&shallow=1#cinch-ladder"; then
       echo "Cannot fetch the checked main ladder ($rev). Supply --from DIR or use tooling/module-build.sh for a local seed." >&2
       exit 1
     fi

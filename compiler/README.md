@@ -60,6 +60,24 @@ literal to `Int`: `1 + finite/count values` retains the checked `Nat` carrier.
 Subtraction and division still require ordering and nonzero evidence in the
 final unified context; this does not add implicit floating-point conversions.
 
+## Build prerequisites
+
+`devenv shell` supplies everything the bootstrap needs. Without it, install:
+
+- **Rust 1.88 or newer** with Cargo, and a C compiler available as `cc`.
+- **Clang 19 or newer**, as `clang` on `PATH`. Older versions reject the generated LLVM IR with `error: expected type`.
+- **`llvm-profdata`** from the same LLVM version, for profile-guided optimization. Builds with `--no-pgo` don't need it.
+
+The bootstrap builds Stage 0 and the base library from pinned earlier revisions. A shallow clone lacks them, and the bootstrap stops with `git ls-tree failed`. Fetch them first (this needs `jq`):
+
+```sh
+git fetch --depth 1 origin $(jq -r .revision compiler/pins/{stage0,library-provider}.lock.json)
+```
+
+A first build may take more than an hour and needs about 6 GiB of memory and 8 GB of disk. Its two Rust builds use one core to save memory. With `CINCH_CARGO_JOBS=4` they run more than twice as fast and need about 7 GiB.
+
+With Nix you can skip the first build: `tooling/dev-ladder.sh modules` downloads the checked build of `main` that your branch starts from (about 10 GB unpacked) and builds your compiler on top of it in a few minutes. It still needs Rust and Clang. See [Working against a checked main](../tooling/nix/README.md#working-against-a-checked-main).
+
 ## The four-stage bootstrap ladder
 
 Self-hosting builds progress through four isolated stages under `build/bootstrap/stageN/`:

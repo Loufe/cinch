@@ -18,7 +18,7 @@ invalidates each.
 ## Working against a checked main
 
 Run `tooling/dev-ladder.sh modules -j 4` in a lane. The first call looks
-up the **merge base of HEAD and local main** in the Nix store and configured binary caches.
+up the **merge base of HEAD and local main** in the Nix store and [configured binary caches](#using-a-cache).
 It cannot start a source build of main. A GC root under
 `build/nix-main/<commit>` makes subsequent calls independent of Nix
 evaluation. Remove old links when you no longer need those revisions.
@@ -46,7 +46,8 @@ path remains available for uniform flags, other targets, new base artifacts
 and independent fixpoint checks.
 
 The release command builds the working tree's tracked inputs into
-`build/release` with the full Stage 0 through Stage 3 checks. It takes
+`build/release` with the full Stage 0 through Stage 3 checks. In a shallow
+clone, [fetch the pinned revisions](../../compiler/README.md#build-prerequisites) first. The command takes
 a previous Nix store output as an explicit input. Newly checked ladders
 retain the native object cache and matching PGO data in `reuse/`. The
 release build runs the frontends, validates the profile and uses objects

@@ -12,24 +12,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
 
 The installer verifies the SHA-256 checksum and places `cinch` in `~/.local/bin/cinch`. Standalone nightly binaries and checksums are also published on the [downloads page](/downloads/).
 
-The nightly supports `cinch --check SOURCE PREFIX` and `cinch --emit-ir-only SOURCE OUT.ll` without native dependencies. For native builds use a source checkout with the [bootstrap prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md) and Python 3. Read the runtime path from the same build's configuration.
-
-```sh
-tooling/bootstrap.sh check
-stage="$PWD/build/bootstrap/stage3"
-objects="$stage/base-objects.json"
-runtime=$(python3 -c 'import json, pathlib, sys
-print(pathlib.Path(json.load(open(sys.argv[1]))["object"]).with_name("libcinchruntime.a"))' "$objects")
-```
-
-In that same shell, change to your program directory. Keep the bootstrap files together so the paths in the object configuration still resolve.
-
-```sh
-"$stage/cinch" --interfaces "$stage/base.cpk" --objects "$objects" build "$runtime" answer main.cinch
-./answer.exe
-echo "$?"
-"$stage/cinch" --interfaces "$stage/base.cpk" --objects "$objects" run "$runtime" answer main.cinch
-```
+The nightly supports `cinch --check SOURCE PREFIX` and `cinch --emit-ir-only SOURCE OUT.ll` without native dependencies. For native builds, [build a local toolchain](../learn/01-first-program.md#build-and-run-with-a-local-toolchain). That page also sets `$stage`, used below, and the paths that the command tables call `BASE` (`$stage/base.cpk`), `CONFIG` (`$objects`) and `RUNTIME` (`$runtime`).
 
 # Commands
 

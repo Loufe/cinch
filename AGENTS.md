@@ -1,5 +1,7 @@
 # Agent guidance
 
+The tools needed to build the compiler are listed in [compiler/README.md](compiler/README.md#build-prerequisites).
+
 ## Shipping and landing work
 
 **Ship through the [CI integration train](.github/workflows/integration-train.yml).** When asked to land, merge or ship work, follow this sequence. Only the train advances GitHub `main`. Do not use `jws land`, push `main`, merge a PR directly or enable auto-merge. Respect requests to keep work local or stop at a PR.

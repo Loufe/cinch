@@ -39,14 +39,13 @@ A successful check exits 0. The last command writes LLVM IR. Linking it with Cla
 
 # Build and run with a local toolchain
 
-Start in a [Cinch source checkout](https://github.com/iand675/cinch) with the [bootstrap prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md) and Python 3 installed. The bootstrap check builds the compiler and matching native dependencies. The Python command locates the runtime beside the library object.
+Start in a [Cinch source checkout](https://github.com/iand675/cinch) with the [build prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md#build-prerequisites) and Python 3 installed. The bootstrap check builds the compiler and matching native dependencies. The Python command reads the runtime path from the object configuration.
 
 ```sh
 tooling/bootstrap.sh check
 stage="$PWD/build/bootstrap/stage3"
 objects="$stage/base-objects.json"
-runtime=$(python3 -c 'import json, pathlib, sys
-print(pathlib.Path(json.load(open(sys.argv[1]))["object"]).with_name("libcinchruntime.a"))' "$objects")
+runtime=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["runtime_archive"])' "$objects")
 ```
 
 In that same shell, change to your program directory. Keep the bootstrap files together so the paths in the object configuration still resolve.
