@@ -41,9 +41,17 @@ fn consumer(checks: &[String], width: usize) -> String {
 /// Compile the selected frontend or an explicit Rust O2 ownership probe and check both reclamation modes.
 fn run(checks: Vec<String>, optimized: bool) {
     let directory = tempfile::tempdir().unwrap();
-    let search_path = directory.path().join("data/bytes/search.cinch");
-    std::fs::create_dir_all(search_path.parent().unwrap()).unwrap();
-    std::fs::write(&search_path, SEARCH).unwrap();
+    let supplied_by_library = !optimized
+        && std::env::var_os("CINCH_TEST_INTERFACES").is_some_and(|interfaces| {
+            common::external_frontend::validate_interfaces(std::path::Path::new(&interfaces))
+                .expect("selected base interfaces")
+                .contains("data/bytes/search")
+        });
+    if !supplied_by_library {
+        let search_path = directory.path().join("data/bytes/search.cinch");
+        std::fs::create_dir_all(search_path.parent().unwrap()).unwrap();
+        std::fs::write(&search_path, SEARCH).unwrap();
+    }
     let input = directory.path().join("Main.cinch");
     let width = if checks.iter().any(|check| check.contains("owners-case")) {
         1
