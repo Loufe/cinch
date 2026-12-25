@@ -15,7 +15,10 @@ import cinch/foreign
 import cinch/index
 import cinch/instance
 import cinch/nominal (GlobalSymbol)
-import cinch/object (LentContract, RuntimeUnit, llvm-object-symbol, object-variant)
+import cinch/object (
+  LentContract, ResultCprContract, ResultCsrContract, RuntimeUnit, llvm-object-symbol,
+  object-variant
+)
 import cinch/ownership (alts-have-reuse-alloc, arm-has-reuse-alloc, term-uses-id)
 import cinch/report
 import cinch/runtime-ir/alloc (
@@ -26,9 +29,10 @@ import cinch/runtime-ir/alloc (
 )
 import cinch/runtime-ir/array (
   all-clause-patterns-irrefutable, allocate-knots, args-have-frame-borrowed, clear-knots,
-  cpr-agg-type, cpr-plan, function-is-multiversion, inline-admitted, inline-depth, parameter-locals,
-  parameter-value, pop-inline, push-inline, release-terms, runtime-source-position,
-  runtime-source-restore, wide-knot, ww-flatten-args, ww-param-llvms
+  cpr-agg-type, cpr-borrow-mask, cpr-plan, csr-borrow-mask, function-is-multiversion,
+  inline-admitted, inline-depth, parameter-locals, parameter-value, pop-inline, push-inline,
+  release-terms, repeat-word-types, runtime-source-position, runtime-source-restore, wide-knot,
+  ww-flatten-args, ww-param-llvms
 )
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/decision-tree (
@@ -68,7 +72,8 @@ import cinch/runtime-ir/plan (
   continue-if, count-boxed-ctor-arms, data-declaration, definition-context, definition-parameters,
   definition-value-dependencies, entry, ev-in-ev-function, flat-pattern-fields, fresh, head,
   insn-parts, insn2, insn3, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two,
-  list-null, local, named, program-has-view-proxies, refuse, resolve-view-proxy, row-guarded,
+  list-null, local, named, program-allows-cross-module, program-has-view-proxies, refuse,
+  resolve-view-proxy, row-guarded,
   scheme-supported, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev,
   type-arg-list, value-llvm, value-llvms, wide-type, with-representations, word-class, word-type,
   worker-binding, worker-definition, writer-program, ww-plan
@@ -1361,29 +1366,57 @@ fold-cpr-case hooks definitions locals w value alternatives = case call-spine va
           Some (ctor, fclasses, fllvms) -> case fold-alternatives alternatives ctor (length-nat fclasses) of
             FoldCase fields body -> if row-guarded body then None else
               let agg-ty = cpr-agg-type fllvms in
-              let (cpr-sym, demand, call-args, call-llvms) = (case ww-plan w d classes of
+              let (cpr-sym, demand, call-args, call-llvms, call-mask) = (case ww-plan w d classes of
                     Some (wparams, _) -> (case ww-flatten-args locals wparams args of
-                      Some flat-args -> (symbol (cat [specialized-name name classes, "#cprww"]), CprWwDemand name classes, flat-args, ww-param-llvms wparams)
-                      None -> (symbol (cat [specialized-name name classes, "#cpr"]), CprDemand name classes, args, value-llvms (w.context) (term-types args)))
-                    None -> (symbol (cat [specialized-name name classes, "#cpr"]), CprDemand name classes, args, value-llvms (w.context) (term-types args))) in
-              (case hooks.hook-exprs definitions locals (request-demand demand w) call-args of
-                (evaluated, arg-words) -> case typed-call evaluated agg-ty cpr-sym (typed-values call-llvms arg-words) of
-                  (called, agg) -> case cpr-emit-extract called agg-ty agg fllvms 0 of
-                    (extracted, fwords) ->
-                      Some ((eval-folded-arm hooks) definitions locals fields fclasses fwords extracted body))
+                      Some flat-args -> (symbol (cat [specialized-name name classes, "#cprww"]), CprWwDemand name classes, flat-args, ww-param-llvms wparams, [])
+                      None -> (symbol (cat [specialized-name name classes, "#cpr"]), CprDemand name classes, args, value-llvms (w.context) (term-types args), cpr-borrow-mask w d classes))
+                    None -> (symbol (cat [specialized-name name classes, "#cpr"]), CprDemand name classes, args, value-llvms (w.context) (term-types args), cpr-borrow-mask w d classes)) in
+              (case (eval-borrow-args hooks) definitions locals (request-demand demand w) call-args call-mask of
+                (evaluated, arg-words, arg-drops) -> case typed-call evaluated agg-ty cpr-sym (typed-values call-llvms arg-words) of
+                  (called0, agg) ->
+                    let called = drop-locals arg-drops called0 in
+                    case cpr-emit-extract called agg-ty agg fllvms 0 of
+                      (extracted, fwords) ->
+                        Some ((eval-folded-arm hooks) definitions locals fields fclasses fwords extracted body))
             other -> None
-          None -> (fold-csr-case hooks) definitions locals w name args classes None (csr-plan w d classes) alternatives
+          None -> (fold-csr-case hooks) definitions locals w name args classes (csr-borrow-mask w d classes) None (csr-plan w d classes) alternatives
         None -> None)
     None -> case (writer-program w).object of
       Some provider -> case class-vector (w.context) actuals of
         Some classes -> case object-variant name classes provider of
-          Some unit -> case (unit.result-niche, unit.result, class-vector (w.context) (term-types args)) of
-            (Some (empty, payload, tag, sentinel), Some 1, Some params) | same-classes params (unit.params) ->
-              let a = CsrArm empty tag []
-                  b = CsrArm payload (if tag == 0 then 1 else 0) [0]
-                  plan = if tag == 0 then CsrPlan a b 1 (Some sentinel) else CsrPlan b a 1 (Some sentinel)
-              in (fold-csr-case hooks) definitions locals w name args classes (Some unit) (Some plan) alternatives
-            other -> None
+          Some unit ->
+            let arg-llvms = value-llvms (w.context) (term-types args)
+                allow-xmod = program-allows-cross-module (writer-program w)
+            in case class-vector (w.context) (term-types args) of
+              Some params | same-classes params (unit.params) ->
+                (case (if allow-xmod && all-i64-llvms arg-llvms then unit.result-cpr else None) of
+                  Some (ResultCprContract ctor fclasses mask) ->
+                    (case fold-alternatives alternatives ctor (length-nat fclasses) of
+                      FoldCase fields body | not (row-guarded body) ->
+                        let fllvms = repeat-word-types (length-nat fclasses)
+                            agg-ty = cpr-agg-type fllvms
+                            entry = cat [unit.symbol, "#cpr"]
+                            ready = request-demand (ExternalPackedDemand entry agg-ty arg-llvms) w
+                        in (case (eval-borrow-args hooks) definitions locals ready args mask of
+                          (evaluated, arg-words, arg-drops) -> case typed-call evaluated agg-ty (llvm-object-symbol entry) (typed-values arg-llvms arg-words) of
+                            (called0, agg) ->
+                              let called = drop-locals arg-drops called0 in
+                              case cpr-emit-extract called agg-ty agg fllvms 0 of
+                                (extracted, fwords) ->
+                                  Some ((eval-folded-arm hooks) definitions locals fields fclasses fwords extracted body))
+                      other -> None)
+                  None -> case (if allow-xmod && all-i64-llvms arg-llvms then unit.result-csr else None) of
+                    Some (ResultCsrContract c0 t0 cls0 c1 t1 cls1 words niche mask) ->
+                      let plan = CsrPlan (CsrArm c0 t0 cls0) (CsrArm c1 t1 cls1) words niche in
+                      (fold-csr-case hooks) definitions locals w name args classes mask (Some unit) (Some plan) alternatives
+                    None -> case (unit.result-niche, unit.result) of
+                      (Some (empty, payload, tag, sentinel), Some 1) ->
+                        let a = CsrArm empty tag []
+                            b = CsrArm payload (if tag == 0 then 1 else 0) [0]
+                            plan = if tag == 0 then CsrPlan a b 1 (Some sentinel) else CsrPlan b a 1 (Some sentinel)
+                        in (fold-csr-case hooks) definitions locals w name args classes [] (Some unit) (Some plan) alternatives
+                      other -> None)
+              other -> None
           other -> None
         None -> None
       None -> None
@@ -1392,24 +1425,33 @@ fold-cpr-case hooks definitions locals w value alternatives = case call-spine va
 -- Imported packed entries retain the provider's argument ownership. Reuse
 -- the lent argument evaluator for temporaries and the declaration queue
 -- for deduplication. No closure or boxed entry changes its calling convention.
-csr-call: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> String -> list/List CoreTerm -> list/List Nat -> Option RuntimeUnit -> String -> (Writer, String)
-csr-call hooks definitions locals w name args classes imported agg-ty =
+csr-call: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> String -> list/List CoreTerm -> list/List Nat -> list/List Bool -> Option RuntimeUnit -> String -> (Writer, String)
+csr-call hooks definitions locals w name args classes local-mask imported agg-ty =
   let arg-llvms = value-llvms (w.context) (term-types args) in
   case imported of
     None ->
-      let target = symbol (cat [specialized-name name classes, "#csr"]) in
-      case hooks.hook-exprs definitions locals (request-demand (CsrDemand name classes) w) args of
-        (evaluated, words) -> typed-call evaluated agg-ty target (typed-values arg-llvms words)
-    Some unit ->
-      let (mask, base) = case unit.lent of Some (LentContract modes entry width) -> (modes, entry); None -> ([], unit.symbol)
-          target = cat [base, "#cc"]
-          ready = request-demand (ExternalWordDemand target (length-nat args)) w
-      in case (eval-borrow-args hooks) definitions locals ready args mask of
-        (evaluated, words, drops) -> case typed-call evaluated agg-ty (llvm-object-symbol target) (typed-values arg-llvms words) of
+      let target = symbol (cat [specialized-name name classes, "#csr"])
+          ready = request-demand (CsrDemand name classes) w
+      in case (eval-borrow-args hooks) definitions locals ready args local-mask of
+        (evaluated, words, drops) -> case typed-call evaluated agg-ty target (typed-values arg-llvms words) of
           (called, result) -> (drop-locals drops called, result)
+    Some unit ->
+      if program-allows-cross-module (writer-program w) && all-i64-llvms arg-llvms && (case unit.result-csr of Some _ -> True; None -> False) then
+        let target = cat [unit.symbol, "#csr"]
+            ready = request-demand (ExternalPackedDemand target agg-ty arg-llvms) w
+        in case (eval-borrow-args hooks) definitions locals ready args local-mask of
+          (evaluated, words, drops) -> case typed-call evaluated agg-ty (llvm-object-symbol target) (typed-values arg-llvms words) of
+            (called, result) -> (drop-locals drops called, result)
+      else
+        let (mask, base) = case unit.lent of Some (LentContract modes entry width) -> (modes, entry); None -> ([], unit.symbol)
+            target = cat [base, "#cc"]
+            ready = request-demand (ExternalWordDemand target (length-nat args)) w
+        in case (eval-borrow-args hooks) definitions locals ready args mask of
+          (evaluated, words, drops) -> case typed-call evaluated agg-ty (llvm-object-symbol target) (typed-values arg-llvms words) of
+            (called, result) -> (drop-locals drops called, result)
 
-fold-csr-case: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> String -> list/List CoreTerm -> list/List Nat -> Option RuntimeUnit -> Option CsrPlan -> CoreTerm -> Option (Writer, String)
-fold-csr-case hooks definitions locals w name args classes imported plan alternatives =
+fold-csr-case: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> String -> list/List CoreTerm -> list/List Nat -> list/List Bool -> Option RuntimeUnit -> Option CsrPlan -> CoreTerm -> Option (Writer, String)
+fold-csr-case hooks definitions locals w name args classes local-mask imported plan alternatives =
   case plan of
     None -> None
     Some (CsrPlan arm0 arm1 words packed) ->
@@ -1418,7 +1460,7 @@ fold-csr-case hooks definitions locals w name args classes imported plan alterna
         (FoldCase f0 b0, FoldCase f1 b1) | not (row-guarded b0) && not (row-guarded b1) ->
           let agg-ty = csr-agg-type packed words
               res-ty = value-llvm (w.context) (core-type b0)
-          in (case (csr-call hooks) definitions locals w name args classes imported agg-ty of
+          in (case (csr-call hooks) definitions locals w name args classes local-mask imported agg-ty of
               (called, agg) ->
                 let (w2, is0) = csr-test-first called agg-ty agg arm0 packed in
                 let (w3, l0) = fresh w2 "csra." in

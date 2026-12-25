@@ -1,5 +1,5 @@
--- Intra-function LLVM IR RC coalescing & multi-increment batching pass
--- (Lean 4 `CoalesceRC` style + freelist-locality-aware drop placement).
+-- Intra-function & CFG cross-basic-block LLVM IR RC coalescing pass
+-- (Lean 4 `CoalesceRC` style + diamond drop hoisting + branch-tail dup sinking).
 --
 -- Grounded in:
 --   * Sebastian Ullrich & Leonardo de Moura, "Counting Immutable Beans:
@@ -8,10 +8,7 @@
 --   * Alex Reinking, Ningning Xie, Leonardo de Moura & Daan Leijen,
 --     "Perceus: Garbage Free Reference Counting with Reuse" (PLDI 2021).
 --
--- Within each straight-line LLVM IR segment (including pure SSA operations,
--- fresh `noalias` `@cinch.typed.alloc.*` allocations, and `!tbaa !12` payload
--- field stores, stopping at labels, terminators, memory loads, header/frame
--- stores, atomics, phi/alloca instructions, and general calls):
+-- Phase 1 — Straight-line segment coalescing:
 --   1. Cancel balanced `(dup w, drop w)` pairs on non-frame registers (`w` not
 --      derived from stack `alloca` / `RC_FRAME`) whenever no `drop` (of any
 --      register, preserving alias soundness) intervenes.
@@ -22,15 +19,34 @@
 --   3. Sink remaining `drop w` operations past dead pure/field-store instructions
 --      that do not mention `w`, while stopping BEFORE `@cinch.typed.alloc.*` so
 --      freed small blocks stay hot on `Page.free` for the next allocation.
+--
+-- Phase 2 — CFG cross-basic-block RC coalescing (bounded multi-round fixed point):
+--   1. Unreachable dead-cleanup block pruning: remove non-entry blocks with zero
+--      predecessors whose successors have no `phi` nodes (eliminating unreachable
+--      guard-failure cleanup chains and their dead `drop` calls).
+--   2. Unconditional single-edge (`B -> br label %S`, `preds[S] == [B]`, no `phi`s)
+--      `(dup w, drop w)` cancellation and `(dup w, dup w)` batch fusion across
+--      the block boundary.
+--   3. Branch-tail `dup` cancellation & partial sinking (`B -> br i1 / switch -> S_i`
+--      where every `S_i` has unique predecessor `B` and no `phi`s): when all or
+--      all-but-one successor arms begin with a matching `drop w`, peel one `dup w`
+--      out of `B`, delete `drop w` in the dropping arms, and sink `dup w` only
+--      into the surviving non-dropping arm (if any), strictly reducing both
+--      static and dynamic RC operations.
+--   4. Diamond pre-join `drop` hoisting (`P_1 .. P_m -> br label %J`, $m >= 2$):
+--      when every predecessor `P_i` of `J` jumps unconditionally to `J` and ends
+--      with a trailing `drop w` (and `J` neither defines `w` nor mentions `w` in
+--      any `phi`), hoist the $m$ duplicate `drop w` calls into a single `drop w`
+--      at the top of `J` (taking the conservative meet of `.leaf`/`.local`/`.obj`).
 
 import algebra/semigroup
 import data/bool as bool
 import data/char as char
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
-import data/list (any, elem, foldl, map, reverse)
+import data/list (all, any, concat-map, elem, filter, filter-map, find, foldl, map, reverse)
 import data/list as list
-import data/string (byte-length, char-at, slice-bytes)
+import data/string (byte-length, char-at, slice-bytes, unpack)
 import text/scan (string-contains, string-ends-with, string-split-on, string-starts-with)
 import text/show (nat-to-string)
 
@@ -38,15 +54,28 @@ export coalesce-fn-ir
 
 data SegItem
   | SegDup: String -> Bool -> Bool -> Nat -> String -> SegItem
-  | SegDrop: String -> String -> SegItem
+  | SegDrop: String -> Bool -> Bool -> Bool -> String -> SegItem
   | SegAlloc: String -> String -> SegItem
   | SegStore: String -> SegItem
   | SegPure: Option String -> String -> SegItem
 
+data CfgTerm
+  | TermJump: String -> list/List String -> CfgTerm
+  | TermBranch: list/List String -> list/List String -> CfgTerm
+  | TermExit: list/List String -> CfgTerm
+  | TermOther: list/List String -> CfgTerm
+
+data CfgBlock = {
+  label: String,
+  phis: list/List String,
+  body: list/List String,
+  term: CfgTerm,
+}
+
 seg-item-line: SegItem -> String
 seg-item-line item = case item of
   SegDup _ _ _ _ line -> line
-  SegDrop _ line -> line
+  SegDrop _ _ _ _ line -> line
   SegAlloc _ line -> line
   SegStore line -> line
   SegPure _ line -> line
@@ -63,7 +92,7 @@ pure-ssa-opcodes =
 
 is-ident-char: Char -> Bool
 is-ident-char c =
-  char/is-ascii-alpha-numeric c || c == '_' || c == '.' || c == '$'
+  char/is-ascii-alpha-numeric c || c == '_' || c == '.' || c == '$' || c == '-'
 
 tail-ends-ident: String -> Bool
 tail-ends-ident s = case char-at s 0 of
@@ -90,6 +119,20 @@ format-dup-line reg is-local is-obj k =
   else
     "  call void @cinch.typed.rc.dup" <> loc-s <> obj-s <> ".n(i64 " <> reg <> ", i64 " <> nat-to-string k <> ")"
 
+format-drop-line: String -> Bool -> Bool -> Bool -> String
+format-drop-line reg is-leaf is-local is-obj =
+  let leaf-s = if is-leaf then ".leaf" else ""
+      loc-s = if is-local then ".local" else ""
+      obj-s = if is-obj then ".obj" else ""
+  in "  call void @cinch.typed.rc.drop" <> leaf-s <> loc-s <> obj-s <> "(i64 " <> reg <> ")"
+
+parse-pos-nat-chars: list/List Char -> Nat -> Option Nat
+parse-pos-nat-chars cs acc = case cs of
+  [] -> if acc > 0 then Some acc else None
+  c : rest -> case char/digit-value c of
+    Some d -> parse-pos-nat-chars rest (acc * 10 + d)
+    None -> None
+
 extract-single-i64-reg: String -> Option String
 extract-single-i64-reg line = case string-split-on "(i64 " line of
   [_, tail] -> case string-split-on ")" tail of
@@ -99,18 +142,39 @@ extract-single-i64-reg line = case string-split-on "(i64 " line of
     _ -> None
   _ -> None
 
+extract-dup-reg-and-count: String -> Option (String, Nat)
+extract-dup-reg-and-count line = case string-split-on "(i64 " line of
+  [_, tail] -> case string-split-on ")" tail of
+    inside : _ -> case string-split-on ", i64 " inside of
+      [reg] ->
+        if string-starts-with "%" reg && bool/not (string-contains "," reg) then Some (reg, 1)
+        else None
+      [reg, k-str] ->
+        if string-starts-with "%" reg && bool/not (string-contains "," reg) then
+          case parse-pos-nat-chars (unpack k-str) 0 of
+            Some k -> Some (reg, k)
+            None -> None
+        else None
+      _ -> None
+    _ -> None
+  _ -> None
+
 parse-rc-item: String -> Option SegItem
 parse-rc-item line =
   if string-starts-with "  call void @cinch.typed.rc.dup" line then
-    case extract-single-i64-reg line of
+    case extract-dup-reg-and-count line of
       None -> None
-      Some reg ->
+      Some (reg, k) ->
         let is-local = string-contains ".local" line
-            is-obj = string-contains ".obj(" line
-        in Some (SegDup reg is-local is-obj 1 line)
+            is-obj = string-contains ".obj(" line || string-contains ".obj.n(" line
+        in Some (SegDup reg is-local is-obj k line)
   else if string-starts-with "  call void @cinch.typed.rc.drop" line then
     case extract-single-i64-reg line of
-      Some reg -> Some (SegDrop reg line)
+      Some reg ->
+        let is-leaf = string-contains ".leaf" line
+            is-local = string-contains ".local" line
+            is-obj = string-contains ".obj(" line
+        in Some (SegDrop reg is-leaf is-local is-obj line)
       None -> None
   else None
 
@@ -138,14 +202,20 @@ is-terminator-line line =
     || string-starts-with "  indirectbr " line
     || string-starts-with "  callbr " line
 
+is-frame-reg: String -> HashMap String Unit -> Bool
+is-frame-reg reg frame-regs = case hash-map/lookup-str reg frame-regs of
+  Some _ -> True
+  None -> False
+
 -- | Collect registers derived from stack `alloca`s (`%fslot` -> `%fptr` ->
--- `%fword`). These may carry `RC_FRAME` headers where `dup` is a no-op and
--- `drop` triggers `@cinch_frame_release`, so `(dup, drop)` must not cancel on
--- them.
+-- `%fword`). Run two sweeps so out-of-order CFG blocks still propagate
+-- `alloca` taint transitively.
 collect-frame-regs: list/List String -> HashMap String Unit
 collect-frame-regs lines =
   if bool/not (any (\l -> string-contains " = alloca " l) lines) then hash-map/empty
-  else foldl step-frame-regs hash-map/empty lines
+  else
+    let pass1 = foldl step-frame-regs hash-map/empty lines
+    in foldl step-frame-regs pass1 lines
 
 step-frame-regs: HashMap String Unit -> String -> HashMap String Unit
 step-frame-regs acc line = case parse-assign-parts line of
@@ -183,7 +253,7 @@ remove-matching-dup: String -> list/List SegItem -> Option (list/List SegItem)
 remove-matching-dup reg rev-items = case rev-items of
   [] -> None
   item : tail -> case item of
-    SegDrop _ _ -> None
+    SegDrop _ _ _ _ _ -> None
     SegDup r loc obj k _ | r == reg ->
       if k <= 1 then Some tail
       else
@@ -199,8 +269,8 @@ cancel-seg-pairs: HashMap String Unit -> list/List SegItem -> list/List SegItem 
 cancel-seg-pairs frame-regs items rev-acc = case items of
   [] -> reverse rev-acc
   item : rest -> case item of
-    SegDrop reg _ ->
-      if (case hash-map/lookup-str reg frame-regs of Some _ -> True; None -> False) then
+    SegDrop reg _ _ _ _ ->
+      if is-frame-reg reg frame-regs then
         cancel-seg-pairs frame-regs rest (item : rev-acc)
       else case remove-matching-dup reg rev-acc of
         Some updated -> cancel-seg-pairs frame-regs rest updated
@@ -211,7 +281,7 @@ insert-dup-hoisted: String -> Bool -> Bool -> Nat -> String -> list/List SegItem
 insert-dup-hoisted reg loc obj k line rev-acc = case rev-acc of
   [] -> [SegDup reg loc obj k line]
   head : tail -> case head of
-    SegDrop _ _ -> SegDup reg loc obj k line : rev-acc
+    SegDrop _ _ _ _ _ -> SegDup reg loc obj k line : rev-acc
     SegAlloc d _ | d == reg -> SegDup reg loc obj k line : rev-acc
     SegPure (Some d) _ | d == reg -> SegDup reg loc obj k line : rev-acc
     SegDup r loc0 obj0 k0 _ | r == reg ->
@@ -229,25 +299,26 @@ hoist-seg-dups items rev-acc = case items of
       hoist-seg-dups rest (insert-dup-hoisted reg loc obj k line rev-acc)
     _ -> hoist-seg-dups rest (item : rev-acc)
 
-push-drop-sunk: String -> String -> list/List SegItem -> list/List SegItem
-push-drop-sunk reg line fwd-acc = case fwd-acc of
-  [] -> [SegDrop reg line]
+push-drop-sunk: String -> Bool -> Bool -> Bool -> String -> list/List SegItem -> list/List SegItem
+push-drop-sunk reg is-leaf is-local is-obj line fwd-acc = case fwd-acc of
+  [] -> [SegDrop reg is-leaf is-local is-obj line]
   head : tail -> case head of
-    SegDup _ _ _ _ _ -> SegDrop reg line : fwd-acc
-    SegDrop _ _ -> SegDrop reg line : fwd-acc
-    SegAlloc _ _ -> SegDrop reg line : fwd-acc
+    SegDup _ _ _ _ _ -> SegDrop reg is-leaf is-local is-obj line : fwd-acc
+    SegDrop _ _ _ _ _ -> SegDrop reg is-leaf is-local is-obj line : fwd-acc
+    SegAlloc _ _ -> SegDrop reg is-leaf is-local is-obj line : fwd-acc
     SegStore sl ->
-      if reg-mentioned reg sl then SegDrop reg line : fwd-acc
-      else head : push-drop-sunk reg line tail
+      if reg-mentioned reg sl then SegDrop reg is-leaf is-local is-obj line : fwd-acc
+      else head : push-drop-sunk reg is-leaf is-local is-obj line tail
     SegPure _ pl ->
-      if reg-mentioned reg pl then SegDrop reg line : fwd-acc
-      else head : push-drop-sunk reg line tail
+      if reg-mentioned reg pl then SegDrop reg is-leaf is-local is-obj line : fwd-acc
+      else head : push-drop-sunk reg is-leaf is-local is-obj line tail
 
 sink-seg-drops: list/List SegItem -> list/List SegItem -> list/List SegItem
 sink-seg-drops rev-items fwd-acc = case rev-items of
   [] -> fwd-acc
   item : rest -> case item of
-    SegDrop reg line -> sink-seg-drops rest (push-drop-sunk reg line fwd-acc)
+    SegDrop reg is-leaf is-local is-obj line ->
+      sink-seg-drops rest (push-drop-sunk reg is-leaf is-local is-obj line fwd-acc)
     _ -> sink-seg-drops rest (item : fwd-acc)
 
 coalesce-segment: HashMap String Unit -> list/List SegItem -> list/List String
@@ -269,7 +340,527 @@ process-fn-lines frame-regs ls seg-rev = case ls of
     Some item -> process-fn-lines frame-regs rest (item : seg-rev)
     None -> flush-seg frame-regs seg-rev <> (line : process-fn-lines frame-regs rest [])
 
--- | Run `CoalesceRC` over one LLVM IR function (`define ...` through `}`).
+-- ---------------------------------------------------------------------------
+-- CFG parsing & successor/predecessor analysis
+-- ---------------------------------------------------------------------------
+
+label-name: String -> Option String
+label-name line =
+  let n = byte-length line
+  in if n > 1 && bool/not (string-starts-with " " line) && string-ends-with ":" line then
+    Some (slice-bytes line 0 (n - 1))
+  else None
+
+is-phi-line: String -> Bool
+is-phi-line line =
+  string-starts-with "  %" line && string-contains " = phi " line
+
+#[decreases(limit - idx)]
+ident-prefix-len: String -> Nat -> Nat -> Nat
+ident-prefix-len text idx limit =
+  if idx >= limit then idx
+  else case char-at text idx of
+    Some c | is-ident-char c -> ident-prefix-len text (idx + 1) limit
+    _ -> idx
+
+extract-leading-ident: String -> Option String
+extract-leading-ident text =
+  let len = byte-length text
+      n = ident-prefix-len text 0 len
+  in if n == 0 || n > len then None else Some (slice-bytes text 0 n)
+
+extract-line-targets: String -> list/List String
+extract-line-targets line =
+  if bool/not (string-contains "label %" line) then []
+  else case string-split-on "label %" line of
+    _ : tails -> filter-map extract-leading-ident tails
+    [] -> []
+
+extract-lines-targets: list/List String -> list/List String
+extract-lines-targets = concat-map extract-line-targets
+
+unique-strings: list/List String -> list/List String -> list/List String
+unique-strings xs seen = case xs of
+  [] -> reverse seen
+  x : rest ->
+    if elem x seen then unique-strings rest seen
+    else unique-strings rest (x : seen)
+
+split-phis: list/List String -> (list/List String, list/List String)
+split-phis ls = case ls of
+  [] -> ([], [])
+  line : rest ->
+    if is-phi-line line then
+      let (more-phis, after) = split-phis rest
+      in (line : more-phis, after)
+    else ([], ls)
+
+collect-switch-lines: list/List String -> list/List String -> Option (list/List String, list/List String)
+collect-switch-lines rev-ls sw-acc = case rev-ls of
+  [] -> None
+  line : rest ->
+    if string-starts-with "  switch " line then
+      Some (reverse rest, line : sw-acc)
+    else if string-starts-with "    " line then
+      collect-switch-lines rest (line : sw-acc)
+    else None
+
+split-body-and-term: list/List String -> (list/List String, CfgTerm)
+split-body-and-term rem = case reverse rem of
+  [] -> ([], TermOther [])
+  tl : rev-body ->
+    if tl == "]" || tl == "  ]" then
+      case collect-switch-lines rev-body [tl] of
+        Some (body, sw-lines) -> (body, TermBranch (extract-lines-targets sw-lines) sw-lines)
+        None -> (rem, TermOther [])
+    else if string-starts-with "  br label %" tl then
+      case extract-line-targets tl of
+        [target] -> (reverse rev-body, TermJump target [tl])
+        _ -> (reverse rev-body, TermOther [tl])
+    else if string-starts-with "  br i1 " tl || string-starts-with "  switch " tl then
+      let targets = extract-line-targets tl
+      in if length-nat targets >= 2 then (reverse rev-body, TermBranch targets [tl])
+         else (reverse rev-body, TermOther [tl])
+    else if string-starts-with "  ret " tl || string-starts-with "  unreachable" tl then
+      (reverse rev-body, TermExit [tl])
+    else if is-terminator-line tl then
+      (reverse rev-body, TermOther [tl])
+    else (rem, TermOther [])
+
+build-cfg-block: String -> list/List String -> CfgBlock
+build-cfg-block lbl raw-lines =
+  let (phis, rem) = split-phis raw-lines
+      (body, term) = split-body-and-term rem
+  in CfgBlock { label = lbl, phis = phis, body = body, term = term }
+
+split-raw-blocks: list/List String -> String -> list/List String -> list/List CfgBlock
+split-raw-blocks ls cur-lbl cur-rev = case ls of
+  [] -> [build-cfg-block cur-lbl (reverse cur-rev)]
+  line : rest -> case label-name line of
+    Some next-lbl ->
+      build-cfg-block cur-lbl (reverse cur-rev) : split-raw-blocks rest next-lbl []
+    None ->
+      split-raw-blocks rest cur-lbl (line : cur-rev)
+
+drop-closing-brace: list/List String -> Option (list/List String)
+drop-closing-brace body-and-close = case reverse body-and-close of
+  "}" : rev-inner -> Some (reverse rev-inner)
+  _ -> None
+
+term-has-other: CfgBlock -> Bool
+term-has-other blk = case blk.term of
+  TermOther _ -> True
+  TermJump _ _ -> False
+  TermBranch _ _ -> False
+  TermExit _ -> False
+
+parse-fn-cfg: list/List String -> Option (String, list/List CfgBlock)
+parse-fn-cfg fn-lines = case fn-lines of
+  [] -> None
+  hdr : tail ->
+    if string-contains "blockaddress" hdr then None
+    else case drop-closing-brace tail of
+      None -> None
+      Some inner -> case inner of
+        first : rest -> case label-name first of
+          Some entry-lbl ->
+            let blocks = split-raw-blocks rest entry-lbl []
+            in if any term-has-other blocks then None
+               else Some (hdr, blocks)
+          None -> None
+        [] -> None
+
+term-lines: CfgTerm -> list/List String
+term-lines t = case t of
+  TermJump _ ls -> ls
+  TermBranch _ ls -> ls
+  TermExit ls -> ls
+  TermOther ls -> ls
+
+term-raw-succs: CfgTerm -> list/List String
+term-raw-succs t = case t of
+  TermJump target _ -> [target]
+  TermBranch targets _ -> targets
+  TermExit _ -> []
+  TermOther _ -> []
+
+render-cfg-block: CfgBlock -> list/List String
+render-cfg-block blk =
+  ((blk.label <> ":") : blk.phis) <> blk.body <> term-lines blk.term
+
+render-fn-cfg: String -> list/List CfgBlock -> list/List String
+render-fn-cfg hdr blocks =
+  (hdr : concat-map render-cfg-block blocks) <> ["}"]
+
+lookup-nat-str: String -> HashMap String Nat -> Nat
+lookup-nat-str key m = case hash-map/lookup-str key m of
+  Some n -> n
+  None -> 0
+
+lookup-preds-str: String -> HashMap String (list/List String) -> list/List String
+lookup-preds-str key m = case hash-map/lookup-str key m of
+  Some ps -> ps
+  None -> []
+
+add-raw-pred-edge: String -> (HashMap String Nat, HashMap String (list/List String)) -> String -> (HashMap String Nat, HashMap String (list/List String))
+add-raw-pred-edge src (counts, preds) dst =
+  let c1 = lookup-nat-str dst counts + 1
+      ps0 = lookup-preds-str dst preds
+      ps1 = if elem src ps0 then ps0 else src : ps0
+  in (hash-map/insert-str dst c1 counts, hash-map/insert-str dst ps1 preds)
+
+build-cfg-preds: String -> list/List CfgBlock -> (HashMap String Nat, HashMap String (list/List String))
+build-cfg-preds entry-lbl blocks =
+  let init-counts = hash-map/insert-str entry-lbl 1 hash-map/empty
+      init-preds = hash-map/insert-str entry-lbl ["<entry>"] hash-map/empty
+  in foldl
+       (\acc blk -> foldl (add-raw-pred-edge blk.label) acc (term-raw-succs blk.term))
+       (init-counts, init-preds)
+       blocks
+
+index-cfg-blocks: list/List CfgBlock -> HashMap String CfgBlock
+index-cfg-blocks =
+  foldl (\acc blk -> hash-map/insert-str blk.label blk acc) hash-map/empty
+
+-- ---------------------------------------------------------------------------
+-- Segment boundary helpers for CFG cross-block transforms
+-- ---------------------------------------------------------------------------
+
+split-leading-seg: list/List String -> (list/List SegItem, list/List String)
+split-leading-seg ls = case ls of
+  [] -> ([], [])
+  line : rest -> case classify-seg-item line of
+    Some item ->
+      let (more, after) = split-leading-seg rest
+      in (item : more, after)
+    None -> ([], ls)
+
+split-trailing-seg: list/List String -> (list/List String, list/List SegItem)
+split-trailing-seg ls =
+  let (rev-items, rev-prefix) = split-leading-seg (reverse ls)
+  in (reverse rev-prefix, reverse rev-items)
+
+take-leading-drop: String -> list/List SegItem -> Option (list/List SegItem)
+take-leading-drop reg items = case items of
+  [] -> None
+  item : rest -> case item of
+    SegDrop r _ _ _ _ -> if r == reg then Some rest else None
+    SegAlloc d _ | d == reg -> None
+    SegPure (Some d) _ | d == reg -> None
+    _ -> case take-leading-drop reg rest of
+      Some rest2 -> Some (item : rest2)
+      None -> None
+
+has-leading-dup: String -> list/List SegItem -> Bool
+has-leading-dup reg items = case items of
+  [] -> False
+  item : rest -> case item of
+    SegDrop _ _ _ _ _ -> False
+    SegDup r _ _ _ _ -> if r == reg then True else has-leading-dup reg rest
+    SegAlloc d _ | d == reg -> False
+    SegPure (Some d) _ | d == reg -> False
+    _ -> has-leading-dup reg rest
+
+coalesce-block-body: HashMap String Unit -> CfgBlock -> CfgBlock
+coalesce-block-body frame-regs blk =
+  CfgBlock { ..blk, body = process-fn-lines frame-regs blk.body [] }
+
+-- | Step 1: Prune unreachable non-entry blocks whose successors have no `phi`s.
+succ-has-no-phis: HashMap String CfgBlock -> String -> Bool
+succ-has-no-phis blk-map lbl = case hash-map/lookup-str lbl blk-map of
+  Some s -> list/is-empty s.phis
+  None -> False
+
+prune-unreachable-blocks: String -> list/List CfgBlock -> (list/List CfgBlock, Bool)
+prune-unreachable-blocks entry-lbl blocks =
+  let (pred-counts, _) = build-cfg-preds entry-lbl blocks
+      blk-map = index-cfg-blocks blocks
+      keep blk =
+        blk.label == entry-lbl
+          || lookup-nat-str blk.label pred-counts > 0
+          || bool/not (all (succ-has-no-phis blk-map) (term-raw-succs blk.term))
+      kept = filter keep blocks
+  in (kept, length-nat kept < length-nat blocks)
+
+-- | Step 2 & 3: Single-edge & branch-tail `dup` cancellation / partial sinking.
+try-sink-one-edge: HashMap String Unit -> CfgBlock -> list/List SegItem -> Option (list/List SegItem, list/List String)
+try-sink-one-edge frame-regs succ-blk rev-tail =
+  let (s-lead, s-rest) = split-leading-seg succ-blk.body
+  in try-sink-one-rev frame-regs s-lead s-rest rev-tail
+
+try-sink-one-rev: HashMap String Unit -> list/List SegItem -> list/List String -> list/List SegItem -> Option (list/List SegItem, list/List String)
+try-sink-one-rev frame-regs s-lead s-rest rev-items = case rev-items of
+  [] -> None
+  item : tail ->
+    let next = \_ -> case try-sink-one-rev frame-regs s-lead s-rest tail of
+          Some (tail2, s-body2) -> Some (item : tail2, s-body2)
+          None -> None
+    in case item of
+      SegDrop _ _ _ _ _ -> None
+      SegDup reg loc obj k _ ->
+        if is-frame-reg reg frame-regs then next ()
+        else case take-leading-drop reg s-lead of
+          Some s-lead2 ->
+            let rev2 =
+                  if k <= 1 then tail
+                  else
+                    let k1 = k - 1
+                    in SegDup reg loc obj k1 (format-dup-line reg loc obj k1) : tail
+                s-body2 = coalesce-segment frame-regs s-lead2 <> s-rest
+            in Some (rev2, s-body2)
+          None ->
+            if has-leading-dup reg s-lead then
+              let s-body2 = coalesce-segment frame-regs (item : s-lead) <> s-rest
+              in Some (tail, s-body2)
+            else next ()
+      _ -> next ()
+
+succ-drop-outcome: HashMap String Unit -> String -> Bool -> Bool -> CfgBlock -> (Bool, list/List String)
+succ-drop-outcome frame-regs reg loc obj succ-blk =
+  let (s-lead, s-rest) = split-leading-seg succ-blk.body
+  in case take-leading-drop reg s-lead of
+    Some s-lead2 -> (True, coalesce-segment frame-regs s-lead2 <> s-rest)
+    None ->
+      let dup1 = SegDup reg loc obj 1 (format-dup-line reg loc obj 1)
+      in (False, coalesce-segment frame-regs (dup1 : s-lead) <> s-rest)
+
+count-true-outcomes: list/List (String, (Bool, list/List String)) -> Nat
+count-true-outcomes = foldl (\acc (_, (dropped, _)) -> if dropped then acc + 1 else acc) 0
+
+try-sink-branch-rev: HashMap String Unit -> list/List CfgBlock -> list/List SegItem -> Option (list/List SegItem, list/List (String, list/List String))
+try-sink-branch-rev frame-regs succ-blks rev-items = case rev-items of
+  [] -> None
+  item : tail ->
+    let next = \_ -> case try-sink-branch-rev frame-regs succ-blks tail of
+          Some (tail2, updates) -> Some (item : tail2, updates)
+          None -> None
+    in case item of
+      SegDrop _ _ _ _ _ -> None
+      SegDup reg loc obj k _ ->
+        if is-frame-reg reg frame-regs then next ()
+        else
+          let m = length-nat succ-blks
+              outcomes = map (\sb -> (sb.label, succ-drop-outcome frame-regs reg loc obj sb)) succ-blks
+              d = count-true-outcomes outcomes
+          in if d >= 1 && m <= d + 1 then
+            let rev2 =
+                  if k <= 1 then tail
+                  else
+                    let k1 = k - 1
+                    in SegDup reg loc obj k1 (format-dup-line reg loc obj k1) : tail
+                updates = map (\(lbl, (_, new-body)) -> (lbl, new-body)) outcomes
+            in Some (rev2, updates)
+          else next ()
+      _ -> next ()
+
+single-pred-no-phi-succ: HashMap String Nat -> HashMap String CfgBlock -> String -> String -> Option CfgBlock
+single-pred-no-phi-succ pred-counts blk-map src-lbl dst-lbl =
+  if src-lbl == dst-lbl || lookup-nat-str dst-lbl pred-counts /= 1 then None
+  else case hash-map/lookup-str dst-lbl blk-map of
+    Some sb | list/is-empty sb.phis -> Some sb
+    _ -> None
+
+collect-eligible-succs: HashMap String Nat -> HashMap String CfgBlock -> String -> list/List String -> Option (list/List CfgBlock)
+collect-eligible-succs pred-counts blk-map src-lbl dsts = case dsts of
+  [] -> Some []
+  d : rest -> case single-pred-no-phi-succ pred-counts blk-map src-lbl d of
+    None -> None
+    Some sb -> case collect-eligible-succs pred-counts blk-map src-lbl rest of
+      Some more -> Some (sb : more)
+      None -> None
+
+#[decreases(fuel)]
+step-sink-dups-bounded: Nat -> HashMap String Unit -> HashMap String Nat -> list/List String -> HashMap String CfgBlock -> Bool -> (HashMap String CfgBlock, Bool)
+step-sink-dups-bounded fuel frame-regs pred-counts labels blk-map changed =
+  if fuel == 0 then (blk-map, changed)
+  else case labels of
+    [] -> (blk-map, changed)
+    lbl : rest -> case hash-map/lookup-str lbl blk-map of
+      None -> step-sink-dups-bounded (fuel - 1) frame-regs pred-counts rest blk-map changed
+      Some blk -> case blk.term of
+        TermJump dst _ -> case single-pred-no-phi-succ pred-counts blk-map lbl dst of
+          None -> step-sink-dups-bounded (fuel - 1) frame-regs pred-counts rest blk-map changed
+          Some sb ->
+            let (b-pre, b-tail) = split-trailing-seg blk.body
+            in case try-sink-one-edge frame-regs sb (reverse b-tail) of
+              None -> step-sink-dups-bounded (fuel - 1) frame-regs pred-counts rest blk-map changed
+              Some (rev-tail2, s-body2) ->
+                let b-body2 = b-pre <> map seg-item-line (reverse rev-tail2)
+                    blk-map1 = hash-map/insert-str lbl (CfgBlock { ..blk, body = b-body2 }) blk-map
+                    blk-map2 = hash-map/insert-str dst (CfgBlock { ..sb, body = s-body2 }) blk-map1
+                in step-sink-dups-bounded (fuel - 1) frame-regs pred-counts (lbl : rest) blk-map2 True
+        TermBranch raw-succs _ ->
+          let uniq = unique-strings raw-succs []
+          in if length-nat uniq < 2 || length-nat uniq /= length-nat raw-succs then
+            step-sink-dups-bounded (fuel - 1) frame-regs pred-counts rest blk-map changed
+          else (case collect-eligible-succs pred-counts blk-map lbl uniq of
+            None -> step-sink-dups-bounded (fuel - 1) frame-regs pred-counts rest blk-map changed
+            Some succ-blks ->
+              let (b-pre, b-tail) = split-trailing-seg blk.body
+              in case try-sink-branch-rev frame-regs succ-blks (reverse b-tail) of
+                None -> step-sink-dups-bounded (fuel - 1) frame-regs pred-counts rest blk-map changed
+                Some (rev-tail2, updates) ->
+                  let b-body2 = b-pre <> map seg-item-line (reverse rev-tail2)
+                      blk-map1 = hash-map/insert-str lbl (CfgBlock { ..blk, body = b-body2 }) blk-map
+                      blk-map2 = foldl
+                        (\m (slbl, sbody) -> case hash-map/lookup-str slbl m of
+                          Some sb0 -> hash-map/insert-str slbl (CfgBlock { ..sb0, body = sbody }) m
+                          None -> m)
+                        blk-map1
+                        updates
+                  in step-sink-dups-bounded (fuel - 1) frame-regs pred-counts (lbl : rest) blk-map2 True)
+        TermExit _ -> step-sink-dups-bounded (fuel - 1) frame-regs pred-counts rest blk-map changed
+        TermOther _ -> step-sink-dups-bounded (fuel - 1) frame-regs pred-counts rest blk-map changed
+
+sink-cfg-dups: String -> HashMap String Unit -> list/List CfgBlock -> (list/List CfgBlock, Bool)
+sink-cfg-dups entry-lbl frame-regs blocks =
+  let (pred-counts, _) = build-cfg-preds entry-lbl blocks
+      labels = map (\b -> b.label) blocks
+      fuel = length-nat blocks * 4 + 8
+      (blk-map2, changed) = step-sink-dups-bounded fuel frame-regs pred-counts labels (index-cfg-blocks blocks) False
+      rebuilt = filter-map (\lbl -> hash-map/lookup-str lbl blk-map2) labels
+  in (rebuilt, changed)
+
+-- | Step 4: Diamond / multi-predecessor pre-join `drop` hoisting.
+line-defines-reg: String -> String -> Bool
+line-defines-reg reg line = case parse-assign-parts line of
+  Some (d, _) -> d == reg
+  None -> False
+
+block-blocks-hoist: String -> CfgBlock -> Bool
+block-blocks-hoist reg j-blk =
+  any (reg-mentioned reg) j-blk.phis
+    || any (line-defines-reg reg) j-blk.phis
+    || any (line-defines-reg reg) j-blk.body
+
+take-trailing-drop: HashMap String Unit -> String -> list/List SegItem -> Option ((Bool, Bool, Bool), list/List SegItem)
+take-trailing-drop frame-regs reg rev-items = case rev-items of
+  [] -> None
+  item : tail ->
+    let next = \_ -> case take-trailing-drop frame-regs reg tail of
+          Some (flags, tail2) -> Some (flags, item : tail2)
+          None -> None
+    in case item of
+      SegDrop r is-leaf is-local is-obj _ ->
+        if r == reg then Some ((is-leaf, is-local, is-obj), tail)
+        else if is-frame-reg r frame-regs then None
+        else next ()
+      SegDup _ _ _ _ _ -> None
+      SegAlloc _ _ -> None
+      SegStore sl ->
+        if reg-mentioned reg sl then None else next ()
+      SegPure _ pl ->
+        if reg-mentioned reg pl then None else next ()
+
+candidate-trailing-drops: HashMap String Unit -> CfgBlock -> list/List SegItem -> list/List String -> list/List String
+candidate-trailing-drops frame-regs j-blk rev-items acc = case rev-items of
+  [] -> reverse acc
+  item : tail -> case item of
+    SegDrop reg _ _ _ _ ->
+      if is-frame-reg reg frame-regs then reverse acc
+      else
+        let acc1 =
+              if elem reg acc || block-blocks-hoist reg j-blk then acc
+              else reg : acc
+        in candidate-trailing-drops frame-regs j-blk tail acc1
+    SegDup _ _ _ _ _ -> reverse acc
+    SegAlloc _ _ -> reverse acc
+    SegStore _ -> candidate-trailing-drops frame-regs j-blk tail acc
+    SegPure _ _ -> candidate-trailing-drops frame-regs j-blk tail acc
+
+match-all-preds-drop: HashMap String Unit -> String -> list/List CfgBlock -> (Bool, Bool, Bool) -> list/List (String, list/List String) -> Option ((Bool, Bool, Bool), list/List (String, list/List String))
+match-all-preds-drop frame-regs reg pred-blks (leaf-acc, loc-acc, obj-acc) out = case pred-blks of
+  [] -> Some ((leaf-acc, loc-acc, obj-acc), reverse out)
+  pb : rest ->
+    let (p-pre, p-tail) = split-trailing-seg pb.body
+    in case take-trailing-drop frame-regs reg (reverse p-tail) of
+      None -> None
+      Some ((is-leaf, is-local, is-obj), rev-tail2) ->
+        let p-body2 = p-pre <> map seg-item-line (reverse rev-tail2)
+            flags2 = (leaf-acc && is-leaf, loc-acc && is-local, obj-acc && is-obj)
+        in match-all-preds-drop frame-regs reg rest flags2 ((pb.label, p-body2) : out)
+
+find-hoistable-join-drop: HashMap String Unit -> CfgBlock -> list/List CfgBlock -> list/List String -> Option (String, list/List (String, list/List String))
+find-hoistable-join-drop frame-regs j-blk pred-blks candidates = case candidates of
+  [] -> None
+  reg : rest ->
+    case match-all-preds-drop frame-regs reg pred-blks (True, True, True) [] of
+      Some ((is-leaf, is-local, is-obj), pred-updates) ->
+        Some (format-drop-line reg is-leaf is-local is-obj, pred-updates)
+      None -> find-hoistable-join-drop frame-regs j-blk pred-blks rest
+
+collect-jump-preds: String -> HashMap String CfgBlock -> list/List String -> Option (list/List CfgBlock)
+collect-jump-preds j-lbl blk-map pred-lbls = case pred-lbls of
+  [] -> Some []
+  p : rest ->
+    if p == j-lbl then None
+    else case hash-map/lookup-str p blk-map of
+      Some pb -> case pb.term of
+        TermJump dst _ | dst == j-lbl ->
+          case collect-jump-preds j-lbl blk-map rest of
+            Some more -> Some (pb : more)
+            None -> None
+        _ -> None
+      None -> None
+
+#[decreases(fuel)]
+step-hoist-join-drops: Nat -> String -> HashMap String Unit -> HashMap String Nat -> HashMap String (list/List String) -> list/List String -> HashMap String CfgBlock -> Bool -> (HashMap String CfgBlock, Bool)
+step-hoist-join-drops fuel entry-lbl frame-regs pred-counts pred-lists labels blk-map changed =
+  if fuel == 0 then (blk-map, changed)
+  else case labels of
+    [] -> (blk-map, changed)
+    j-lbl : rest ->
+      if j-lbl == entry-lbl then
+        step-hoist-join-drops (fuel - 1) entry-lbl frame-regs pred-counts pred-lists rest blk-map changed
+      else
+        let ps = lookup-preds-str j-lbl pred-lists
+            m = length-nat ps
+        in if m < 2 || lookup-nat-str j-lbl pred-counts /= m then
+          step-hoist-join-drops (fuel - 1) entry-lbl frame-regs pred-counts pred-lists rest blk-map changed
+        else (case (hash-map/lookup-str j-lbl blk-map, collect-jump-preds j-lbl blk-map ps) of
+          (Some j-blk, Some (p1 : more-preds)) ->
+            let (_, p1-tail) = split-trailing-seg p1.body
+                cands = candidate-trailing-drops frame-regs j-blk (reverse p1-tail) []
+            in case find-hoistable-join-drop frame-regs j-blk (p1 : more-preds) cands of
+              None ->
+                step-hoist-join-drops (fuel - 1) entry-lbl frame-regs pred-counts pred-lists rest blk-map changed
+              Some (drop-line, pred-updates) ->
+                let blk-map1 = foldl
+                      (\mp (plbl, pbody) -> case hash-map/lookup-str plbl mp of
+                        Some pb0 -> hash-map/insert-str plbl (CfgBlock { ..pb0, body = pbody }) mp
+                        None -> mp)
+                      blk-map
+                      pred-updates
+                    j-body2 = process-fn-lines frame-regs (drop-line : j-blk.body) []
+                    blk-map2 = hash-map/insert-str j-lbl (CfgBlock { ..j-blk, body = j-body2 }) blk-map1
+                in step-hoist-join-drops (fuel - 1) entry-lbl frame-regs pred-counts pred-lists (j-lbl : rest) blk-map2 True
+          _ ->
+            step-hoist-join-drops (fuel - 1) entry-lbl frame-regs pred-counts pred-lists rest blk-map changed)
+
+hoist-cfg-join-drops: String -> HashMap String Unit -> list/List CfgBlock -> (list/List CfgBlock, Bool)
+hoist-cfg-join-drops entry-lbl frame-regs blocks =
+  let (pred-counts, pred-lists) = build-cfg-preds entry-lbl blocks
+      labels = map (\b -> b.label) blocks
+      fuel = length-nat blocks * 4 + 8
+      (blk-map2, changed) = step-hoist-join-drops fuel entry-lbl frame-regs pred-counts pred-lists labels (index-cfg-blocks blocks) False
+      rebuilt = filter-map (\lbl -> hash-map/lookup-str lbl blk-map2) labels
+  in (rebuilt, changed)
+
+#[decreases(rounds)]
+coalesce-cfg-rounds: Nat -> String -> HashMap String Unit -> list/List CfgBlock -> list/List CfgBlock
+coalesce-cfg-rounds rounds entry-lbl frame-regs blocks =
+  let coalesced = map (coalesce-block-body frame-regs) blocks
+  in if rounds == 0 then coalesced
+  else
+    let (b1, c1) = prune-unreachable-blocks entry-lbl coalesced
+        (b2, c2) = sink-cfg-dups entry-lbl frame-regs b1
+        (b3, c3) = hoist-cfg-join-drops entry-lbl frame-regs b2
+    in if c1 || c2 || c3 then
+      coalesce-cfg-rounds (rounds - 1) entry-lbl frame-regs b3
+    else b3
+
+-- | Run intra-segment + CFG cross-block `CoalesceRC` over one LLVM IR function
+-- (`define ...` through `}`).
 coalesce-fn-ir: list/List String -> list/List String
 coalesce-fn-ir fn-lines = case fn-lines of
   [] -> []
@@ -278,4 +869,10 @@ coalesce-fn-ir fn-lines = case fn-lines of
       fn-lines
     else
       let frame-regs = collect-frame-regs fn-lines
-      in process-fn-lines frame-regs fn-lines []
+      in case parse-fn-cfg fn-lines of
+        None -> process-fn-lines frame-regs fn-lines []
+        Some (fn-hdr, blocks) -> case blocks of
+          [] -> process-fn-lines frame-regs fn-lines []
+          entry-blk : _ ->
+            let final-blocks = coalesce-cfg-rounds 4 entry-blk.label frame-regs blocks
+            in render-fn-cfg fn-hdr final-blocks

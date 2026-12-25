@@ -1,0 +1,124 @@
+-- expect: run 0
+
+data Tree
+  | Leaf: Int -> Tree
+  | Node: Tree -> Tree -> Tree
+
+data OuterBox
+  | MkOuter: Tree -> Tree -> OuterBox
+
+sum-tree: Tree -> Int
+sum-tree t = case t of
+  Leaf n -> n
+  Node l r -> sum-tree l + sum-tree r
+
+build-tree: Int -> Tree
+build-tree n =
+  if n <= 0 then Leaf 1
+  else
+    let sub1 = build-tree (n - 1)
+        sub2 = build-tree (n - 1)
+    in Node sub1 sub2
+
+flip-tree: Tree -> Tree
+flip-tree t = case t of
+  Leaf n -> Leaf (n + 1)
+  Node l r -> Node (flip-tree r) (flip-tree l)
+
+-- CFG pre-join diamond `drop` hoisting (`coalesce.cinch`):
+-- `tmp` is borrowed in both branches and dropped before jumping to `join`;
+-- CFG `hoist-cfg-join-drops` hoists the 2 branch-tail drops into 1 join drop.
+#[noinline]
+cfg-diamond-hoist: Bool -> Int -> Int
+cfg-diamond-hoist flag n =
+  let tmp = build-tree n
+  in if flag then sum-tree tmp + 10 else sum-tree tmp + 20
+
+-- CFG branch-tail `dup` sinking/cancellation: no retain on `t` when `flag` is False.
+#[noinline]
+cfg-branch-sink: Bool -> Tree -> Tree
+cfg-branch-sink flag t =
+  if flag then Node t (flip-tree t) else Leaf 99
+
+-- General 2-tuple `#tuple` CPR (`{ i64, i64 }`) with borrowed `%arg0` and owned `%arg1`.
+#[noinline]
+split-stats: Tree -> Tree -> (Int, Tree)
+split-stats borrowed-a owned-b =
+  (sum-tree borrowed-a, flip-tree owned-b)
+
+#[noinline]
+use-split-stats: Tree -> Tree -> Int
+use-split-stats a b =
+  let res = case split-stats a b of (s, t) -> s + sum-tree t
+  in res + 1
+
+#[noinline]
+tail-use-split-stats: Tree -> Tree -> Int
+tail-use-split-stats a b =
+  case split-stats a b of
+    (s, t) -> s + sum-tree t
+
+-- General 3-tuple `#tuple` CPR (`{ i64, i64, i64 }`) with borrowed `%arg0`.
+#[noinline]
+triple-stats: Tree -> (Int, Int, Int)
+triple-stats t =
+  let s = sum-tree t
+  in (s, s + 1, s + 2)
+
+#[noinline]
+use-triple-stats: Tree -> Int
+use-triple-stats t =
+  case triple-stats t of
+    (x, y, z) -> x + y + z
+
+-- Regression test for `has-live-unowned-borrowed` in `move-call-inputs`:
+-- `box` must NOT be moved at `rc == 1` into `consume-outer-owned` while its
+-- borrowed fields `left` and `right` remain live in the `None` continuation.
+#[noinline]
+mk-outer: Int -> OuterBox
+mk-outer n = MkOuter (build-tree n) (build-tree (n + 1))
+
+#[noinline]
+consume-outer-owned: Int -> OuterBox -> Option Int
+consume-outer-owned tag box =
+  if tag < 0 then
+    case box of
+      MkOuter a b ->
+        let rebuilt = MkOuter b a in
+        case rebuilt of MkOuter x _ -> Some (sum-tree x)
+  else
+    case box of
+      MkOuter a b ->
+        if sum-tree a + sum-tree b < 0 then Some 1 else None
+
+#[noinline]
+live-borrowed-field-after-owned-call: Int -> Int
+live-borrowed-field-after-owned-call n =
+  let box = mk-outer n in
+  case box of
+    MkOuter left right ->
+      let probe = consume-outer-owned n box in
+      case probe of
+        Some k -> k
+        None -> sum-tree left + sum-tree right
+
+main: Int
+main =
+  let d1 = cfg-diamond-hoist True 3
+      d0 = cfg-diamond-hoist False 3
+      b1 = sum-tree (cfg-branch-sink True (build-tree 2))
+      b0 = sum-tree (cfg-branch-sink False (build-tree 2))
+      u2 = use-split-stats (build-tree 2) (build-tree 3)
+      t2 = tail-use-split-stats (build-tree 2) (build-tree 3)
+      u3 = use-triple-stats (build-tree 3)
+      lb = live-borrowed-field-after-owned-call 2
+  in
+    if d1 /= 18 then 1
+    else if d0 /= 28 then 2
+    else if b1 /= 12 then 3
+    else if b0 /= 99 then 4
+    else if u2 /= 21 then 5
+    else if t2 /= 20 then 6
+    else if u3 /= 27 then 7
+    else if lb /= 12 then 8
+    else 0

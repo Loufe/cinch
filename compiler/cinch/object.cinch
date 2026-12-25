@@ -18,9 +18,10 @@ import effect/sequencing (OptionSequencing, ResultSequencing)
 import text/lex (bytes-slice)
 import text/parse (Outcome, Parsed)
 
-export RuntimeObject (..), RuntimeUnit (..), LentContract (..), extend-runtime-object
+export RuntimeObject (..), RuntimeUnit (..), LentContract (..), ResultCprContract (..),
+  ResultCsrContract (..), extend-runtime-object
 export runtime-inventory, byte-at, field
-export object-unit, object-lent-fns, object-lent-methods, object-non-escape-fns
+export object-unit, object-lent-fns, object-lent-methods, object-non-escape-fns, object-unique-fns
 export LssTarget (..), LssUnitSummary (..), object-lss-summaries, object-exported-units,
   object-exported-unit
 export read-object-unit-roots
@@ -51,6 +52,22 @@ data LssUnitSummary = {
   ret-targets: list/List LssTarget,
   called-params: list/List Bool,
 }
+data ResultCprContract = {
+  cpr-ctor: String,
+  cpr-classes: list/List Nat,
+  cpr-modes: list/List Bool,
+}
+data ResultCsrContract = {
+  csr-ctor0: String,
+  csr-tag0: Nat,
+  csr-classes0: list/List Nat,
+  csr-ctor1: String,
+  csr-tag1: Nat,
+  csr-classes1: list/List Nat,
+  csr-words: Nat,
+  csr-niche: Option Int,
+  csr-modes: list/List Bool,
+}
 data RuntimeUnit = {
   symbol: String,
   closure: String,
@@ -59,6 +76,9 @@ data RuntimeUnit = {
   lent: Option LentContract,
   non-escape: Option (list/List Bool),
   result-niche: Option (String, String, Nat, Int),
+  returns-unique: Bool,
+  result-cpr: Option ResultCprContract,
+  result-csr: Option ResultCsrContract,
 }
 data RuntimeObject = {
   units: HashMap String RuntimeUnit,
@@ -70,6 +90,7 @@ data RuntimeObject = {
   lent-fns: HashMap String (list/List Bool),
   lent-methods: HashMap String (list/List Bool),
   non-escape-fns: HashMap String (list/List Bool),
+  unique-fns: HashMap String Bool,
   lss-summaries: HashMap String LssUnitSummary,
   exported-unit-list: list/List RuntimeUnit,
 }
@@ -79,6 +100,8 @@ object-lent-methods: RuntimeObject -> HashMap String (list/List Bool)
 object-lent-methods value = value.lent-methods
 object-non-escape-fns: RuntimeObject -> HashMap String (list/List Bool)
 object-non-escape-fns value = value.non-escape-fns
+object-unique-fns: RuntimeObject -> HashMap String Bool
+object-unique-fns value = value.unique-fns
 object-lss-summaries: RuntimeObject -> HashMap String LssUnitSummary
 object-lss-summaries value = value.lss-summaries
 object-exported-units: RuntimeObject -> list/List RuntimeUnit
@@ -107,10 +130,9 @@ variant-classes codes = concat-all (map (\code -> if code == 0 then "R" else if 
 variant-name: String -> list/List Nat -> String
 variant-name name codes = case codes of [] -> name; other -> name <> "@" <> variant-classes codes
 object-variant: String -> list/List Nat -> RuntimeObject -> Option RuntimeUnit
-object-variant name codes value = case (raw-interface-global name, value) of
-  (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) ->
-    if has raw exports then hash-map/lookup (variant-name raw codes) units else None
-  other -> None
+object-variant name codes value = case raw-interface-global name of
+  Some raw -> if has raw (value.exports) then hash-map/lookup (variant-name raw codes) (value.units) else None
+  None -> None
 instance-symbols: Json -> HashMap String () -> HashMap String ()
 instance-symbols rows symbols = case rows of
   JArr row rest -> (case field "id" row of
@@ -122,14 +144,14 @@ exported-instances interfaces symbols = foldl (\acc first -> instance-symbols (f
 -- Factory workers do not bind ordinary source values. Their authority is
 -- a checked instance export and its actual selected native inventory row.
 object-dictionary: String -> list/List Nat -> RuntimeObject -> Option (RuntimeUnit, String, Nat, list/List Nat)
-object-dictionary name codes value = case (raw-interface-global name, value) of
-  (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> if not (has raw instances) then None else
-    (let key = variant-name raw codes in case hash-map/lookup key dictionaries of
-      Some row -> (case (field "class" row, field "context_arity" row, classes (field "fields" row), hash-map/lookup (key <> ".mk") units) of
+object-dictionary name codes value = case raw-interface-global name of
+  Some raw -> if not (has raw (value.instances)) then None else
+    (let key = variant-name raw codes in case hash-map/lookup key (value.dictionaries) of
+      Some row -> (case (field "class" row, field "context_arity" row, classes (field "fields" row), hash-map/lookup (key <> ".mk") (value.units)) of
         (JStr owner, JNum count, Some fields, Some unit) -> if count < 0 then None else Some (unit, interface-global owner, from-int count, fields)
         other -> None)
       None -> None)
-  other -> None
+  None -> None
 conditional-method-at: Nat -> Json -> Option String
 conditional-method-at index rows = case rows of
   JArr (JStr name) rest -> if index == 0 then Some name else conditional-method-at (index - 1) rest
@@ -137,11 +159,11 @@ conditional-method-at index rows = case rows of
 -- A closed conditional method is callable through its actual exported
 -- instance and checked declaring slot, never through ordinary value scope.
 object-conditional-unit: String -> String -> Nat -> String -> list/List Nat -> RuntimeObject -> Option RuntimeUnit
-object-conditional-unit owner dictionary slot name codes value = case (codes, raw-interface-global dictionary, value) of
-  ([], Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> if not (has raw instances) then None else
-    (case hash-map/lookup raw dictionaries of
+object-conditional-unit owner dictionary slot name codes value = case (codes, raw-interface-global dictionary) of
+  ([], Some raw) -> if not (has raw (value.instances)) then None else
+    (case hash-map/lookup raw (value.dictionaries) of
       Some row -> (case (field "class" row, field "context_arity" row, conditional-method-at slot (field "methods" row)) of
-        (JStr actual-owner, JNum 0, Some method) -> if owner == interface-global actual-owner && name == interface-global method then hash-map/lookup method units else None
+        (JStr actual-owner, JNum 0, Some method) -> if owner == interface-global actual-owner && name == interface-global method then hash-map/lookup method (value.units) else None
         other -> None)
       None -> None)
   other -> None
@@ -165,25 +187,25 @@ family-physical-slot wanted own-codes slots =
     Some (logical, physical, codes) -> Some physical
     None -> None
 object-specialized-method-unit: String -> String -> list/List Nat -> Nat -> list/List Nat -> Nat -> RuntimeObject -> Option RuntimeUnit
-object-specialized-method-unit owner factory factory-codes slot own-codes context-arity value = case (raw-interface-global factory, value) of
-  (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> if not (has raw instances) then None else
+object-specialized-method-unit owner factory factory-codes slot own-codes context-arity value = case raw-interface-global factory of
+  Some raw -> if not (has raw (value.instances)) then None else
     (let key = variant-name raw factory-codes in
-     case hash-map/lookup key dictionaries of
+     case hash-map/lookup key (value.dictionaries) of
       Some row -> (case (field "class" row, field "context_arity" row, classes (field "fields" row)) of
         (JStr actual-owner, JNum count, Some fields) ->
           if count < 0 || from-int count /= context-arity || owner /= interface-global actual-owner
-            || not (function-fields-only units fields (field "methods" row) context-arity) then None
+            || not (function-fields-only (value.units) fields (field "methods" row) context-arity) then None
           else let physical-opt = (case object-family owner value of
             Some (declared, slots) -> family-physical-slot slot own-codes slots
             None -> case own-codes of [] -> Some slot; other -> None) in
             (case physical-opt of
               Some physical -> (case conditional-method-at physical (field "methods" row) of
-                Some method -> hash-map/lookup method units
+                Some method -> hash-map/lookup method (value.units)
                 None -> None)
               None -> None)
         other -> None)
       None -> None)
-  other -> None
+  None -> None
 object-closed-method-unit: String -> String -> Nat -> RuntimeObject -> Option RuntimeUnit
 object-closed-method-unit owner factory slot value =
   object-specialized-method-unit owner factory [] slot [] 0 value
@@ -238,35 +260,36 @@ family-slots rows declared next = case rows of
   JArrEnd -> Some []
   other -> None
 object-family: String -> RuntimeObject -> Option (Nat, list/List (Nat, Nat, list/List Nat))
-object-family owner value = case (raw-interface-global owner, value) of
-  (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> (case hash-map/lookup raw families of
+object-family owner value = case raw-interface-global owner of
+  Some raw -> (case hash-map/lookup raw (value.families) of
     Some row -> (case field "declared_methods" row of
       JNum count | count >= 0 -> (case family-slots (field "slots" row) (from-int count) 0 of
         Some slots -> Some (from-int count, slots)
         None -> None)
       other -> None)
     None -> None)
-  other -> None
+  None -> None
 -- Runtime String is the defining library's private one-Bytes wrapper.
 -- Check its actual description: an inline tag 0 whose one field (the
 -- Bytes) is counted, header layout field 256. This does not bind StrBuf
 -- in source.
 object-string-layout: String -> RuntimeObject -> Option Nat
-object-string-layout name value = case value of
-  RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units -> if name /= global-data-string-string then None else
-    (case (field "descriptor" (field "data/string.StrBuf" constructors), field "escaped" (field "data/string.StrBuf" constructors), field "arity" (field "data/string.StrBuf" constructors), field "tag" (field "data/string.StrBuf" constructors)) of
+object-string-layout name value =
+  if name /= global-data-string-string then None else
+    (let constructors = value.constructors in
+     case (field "descriptor" (field "data/string.StrBuf" constructors), field "escaped" (field "data/string.StrBuf" constructors), field "arity" (field "data/string.StrBuf" constructors), field "tag" (field "data/string.StrBuf" constructors)) of
       (JNum descriptor, JBool False, JNum 1, JNum 0) -> if descriptor == 256 then Some (from-int descriptor) else None
       other -> None)
 object-constructor-layout: String -> list/List Nat -> RuntimeObject -> Option (Nat, Nat, Nat, Bool)
-object-constructor-layout name codes value = case (raw-interface-global name, value) of
-  (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) ->
-    if not (has raw exports) then None
-    else let row = field (variant-name raw codes) constructors in
+object-constructor-layout name codes value = case raw-interface-global name of
+  Some raw ->
+    if not (has raw (value.exports)) then None
+    else let row = field (variant-name raw codes) (value.constructors) in
       (case (field "tag" row, field "arity" row, field "descriptor" row, field "escaped" row) of
         (JNum tag, JNum arity, JNum descriptor, JBool escaped) | tag >= 0 && arity >= 0 && descriptor >= 0 ->
           Some (from-int tag, from-int arity, from-int descriptor, escaped)
         other -> None)
-  other -> None
+  None -> None
 -- Package ABI V<size>a<alignment>: u32 bytes, u16 alignment. Codes
 -- below 4 are reserved for the four scalar and pointer classes.
 encode-val-class: Nat -> Nat -> Nat
@@ -381,20 +404,85 @@ result-niche-contract row = case field "result_niche" row of
     Some (interface-global (base-unit-symbol empty), interface-global (base-unit-symbol payload), from-int tag, if neg then 0 - n else n)
   other -> None
 
+parse-returns-unique: Option Nat -> Json -> Bool
+parse-returns-unique res-code row = case (res-code, field "returns_unique" row) of
+  (Some code, JBool True) | code == 1 || code == 2 -> True
+  other -> False
+
+all-word-classes: list/List Nat -> Bool
+all-word-classes xs = not (any (\c -> c >= 3) xs)
+
+parse-result-cpr: HashMap String () -> list/List Nat -> Option Nat -> Json -> Option ResultCprContract
+parse-result-cpr exports params res-code row =
+  if has-wide-signature params res-code then None
+  else case (res-code, field "result_cpr" row) of
+    (Some rcode, JArr (JStr raw-ctor) (JArr fclasses-doc (JArr mask-doc JArrEnd))) | rcode == 1 || rcode == 2 ->
+      (case (classes fclasses-doc, parse-bools mask-doc) of
+        (Some fclasses, Some mask)
+          | length-nat fclasses >= 1 && length-nat fclasses <= 3
+            && all-word-classes fclasses
+            && (length-nat mask == 0 || length-nat mask == length-nat params) ->
+          if raw-ctor == "#tuple" then Some (ResultCprContract "#tuple" fclasses mask)
+          else
+            let base-ctor = base-unit-symbol raw-ctor in
+            if has base-ctor exports then Some (ResultCprContract (interface-global base-ctor) fclasses mask)
+            else None
+        other -> None)
+    other -> None
+
+parse-csr-niche: Json -> Option (Option Int)
+parse-csr-niche doc = case doc of
+  JNull -> Some None
+  JArr (JBool neg) (JArr (JNum n) JArrEnd) | n >= 0 && n <= (if neg then 9223372036854775808 else 9223372036854775807) ->
+    Some (Some (if neg then 0 - n else n))
+  other -> None
+
+parse-result-csr: HashMap String () -> list/List Nat -> Option Nat -> Json -> Option ResultCsrContract
+parse-result-csr exports params res-code row =
+  if has-wide-signature params res-code then None
+  else case field "result_csr" row of
+    JArr (JStr raw0) (JArr (JNum tag0) (JArr cls0-doc (JArr (JStr raw1) (JArr (JNum tag1) (JArr cls1-doc (JArr (JNum words) (JArr niche-doc (JArr mask-doc JArrEnd))))))))
+      | tag0 >= 0 && tag1 >= 0 && tag0 /= tag1 && words >= 1 && words <= 2 ->
+      let b0 = base-unit-symbol raw0
+          b1 = base-unit-symbol raw1
+      in if not (has b0 exports && has b1 exports) then None
+      else (case (classes cls0-doc, classes cls1-doc, parse-csr-niche niche-doc, parse-bools mask-doc) of
+        (Some cls0, Some cls1, Some niche, Some mask)
+          | length-nat cls0 <= from-int words && length-nat cls1 <= from-int words
+            && all-word-classes cls0 && all-word-classes cls1
+            && (length-nat mask == 0 || length-nat mask == length-nat params) ->
+          Some (ResultCsrContract (interface-global b0) (from-int tag0) cls0 (interface-global b1) (from-int tag1) cls1 (from-int words) niche mask)
+        other -> None)
+    other -> None
+
+accum-unique-unit: String -> Bool -> (list/List String, HashMap String Bool) -> (list/List String, HashMap String Bool)
+accum-unique-unit key flag state = case state of
+  (keys, table) -> case hash-map/lookup key table of
+    None -> (key : keys, hash-map/insert key flag table)
+    Some prior -> (keys, hash-map/insert key (prior && flag) table)
+
+finish-unique-table: (list/List String, HashMap String Bool) -> HashMap String Bool -> HashMap String Bool
+finish-unique-table (keys, table) base =
+  foldl (\acc key -> case hash-map/lookup key table of
+    Some True -> hash-map/insert key True acc
+    other -> hash-map/delete key acc) base keys
+
 -- Keep the unit table and its public indexes in lockstep. Each layer
 -- starts fresh variant masks and extends the provider's finished tables.
 data UnitInventory = {
   functions: HashMap String RuntimeUnit,
   borrowed: (list/List String, HashMap String LentAccum),
   non-escaping: (list/List String, HashMap String LentAccum),
+  unique-units: (list/List String, HashMap String Bool),
   summaries: Result String (HashMap String LssUnitSummary),
   public-units: list/List RuntimeUnit,
 }
 
 units: Json -> HashMap String () -> HashMap String RuntimeUnit ->
   (list/List String, HashMap String LentAccum) -> (list/List String, HashMap String LentAccum) ->
+  (list/List String, HashMap String Bool) ->
   Result String (HashMap String LssUnitSummary) -> list/List RuntimeUnit -> Result String UnitInventory
-units doc exports table borrowed non-escaping summaries public-units = case doc of
+units doc exports table borrowed non-escaping unique-units summaries public-units = case doc of
   JArr row rest -> (case unit-fields row of
     (JStr name, JStr closure, JNum arity, arguments, result, lent-doc, lent-entry-doc, lent-width-doc, lss-doc, non-esc-doc) ->
       (case classes arguments of
@@ -415,7 +503,10 @@ units doc exports table borrowed non-escaping summaries public-units = case doc 
                   (Err message, _) -> Err message
                   (_, Err message) -> Err message
                   (Ok lent-opt, Ok non-esc-opt) ->
-                    let unit = RuntimeUnit name closure params res-code lent-opt non-esc-opt (result-niche-contract row)
+                    let ret-uniq = parse-returns-unique res-code row
+                        cpr-opt = parse-result-cpr exports params res-code row
+                        csr-opt = parse-result-csr exports params res-code row
+                        unit = RuntimeUnit name closure params res-code lent-opt non-esc-opt (result-niche-contract row) ret-uniq cpr-opt csr-opt
                         next = hash-map/insert name unit table
                         base = base-unit-symbol name
                     in if has base exports then
@@ -423,11 +514,12 @@ units doc exports table borrowed non-escaping summaries public-units = case doc 
                       units rest exports next
                         (accum-lent-unit key params lent-opt borrowed)
                         (accum-non-esc-unit key params non-esc-opt non-escaping)
+                        (accum-unique-unit key ret-uniq unique-units)
                         (add-unit-summary name params lss-doc summaries)
                         (if base == name then unit : public-units else public-units)
-                    else units rest exports next borrowed non-escaping summaries public-units))))
+                    else units rest exports next borrowed non-escaping unique-units summaries public-units))))
     other -> Err "malformed runtime object unit")
-  JArrEnd -> Ok (UnitInventory table borrowed non-escaping summaries public-units)
+  JArrEnd -> Ok (UnitInventory table borrowed non-escaping unique-units summaries public-units)
   other -> Err "malformed runtime object units"
 
 -- Sound cross-object borrow-mode indexing over all variants in the object.
@@ -673,14 +765,14 @@ collect-lent-methods rows units-map instances families state = case rows of
   other -> state
 
 finish-inventory: UnitInventory -> Json -> RuntimeObject -> Result String RuntimeObject
-finish-inventory (UnitInventory functions borrowed non-escaping summaries public-units) dicts-doc base =
+finish-inventory (UnitInventory functions borrowed non-escaping unique-units summaries public-units) dicts-doc base =
   case summaries of
     Err message -> Err message
     Ok lss ->
       let methods = collect-lent-methods dicts-doc functions (base.instances) (base.families) ([], hash-map/empty) in
       Ok (RuntimeObject functions (base.exports) (base.instances) (base.dictionaries) (base.families) (base.constructors)
         (finish-mask borrowed (base.lent-fns)) (finish-mask methods (base.lent-methods))
-        (finish-mask non-escaping (base.non-escape-fns)) lss public-units)
+        (finish-mask non-escaping (base.non-escape-fns)) (finish-unique-table unique-units (base.unique-fns)) lss public-units)
 -- The first row for a key wins, as in an ordered metadata lookup.
 index-dictionaries: Json -> HashMap String Json
 index-dictionaries rows = merge-dictionaries rows hash-map/empty
@@ -713,7 +805,7 @@ extend-runtime-object base iface delta =
     families1 = merge-families (field "method_families" delta) (base.families)
     dicts1 = merge-dictionaries dicts-doc (base.dictionaries)
     ctors1 = merge-json-objects (field "constructors" delta) (base.constructors)
-  in case units units-doc exports1 (base.units) ([], hash-map/empty) ([], hash-map/empty)
+  in case units units-doc exports1 (base.units) ([], hash-map/empty) ([], hash-map/empty) ([], hash-map/empty)
             (Ok (base.lss-summaries)) (base.exported-unit-list) of
     Err message -> Err message
     Ok inventory ->
@@ -744,13 +836,13 @@ runtime-inventory interfaces doc matched =
   (let units-doc = field "units" doc in
    let dicts-doc = field "dictionaries" doc in
    let exports = exported-symbols interfaces hash-map/empty in
-   case (units units-doc exports hash-map/empty ([], hash-map/empty) ([], hash-map/empty) (Ok hash-map/empty) [], matched) of
+   case (units units-doc exports hash-map/empty ([], hash-map/empty) ([], hash-map/empty) ([], hash-map/empty) (Ok hash-map/empty) [], matched) of
     (Ok inventory, Ok matches) ->
       if matches then
         let instances = exported-instances interfaces hash-map/empty
             families = index-families (field "method_families" doc)
             base = RuntimeObject hash-map/empty exports instances (index-dictionaries dicts-doc) families (field "constructors" doc)
-              hash-map/empty hash-map/empty hash-map/empty hash-map/empty []
+              hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty []
         in finish-inventory inventory dicts-doc base
       else Err "runtime object checked interface identity mismatch"
     (Err message, other-files) -> Err message

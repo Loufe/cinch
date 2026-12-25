@@ -10,7 +10,7 @@ import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (elaboration-core, elaboration-data, elaboration-declarations, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-bindings, elaboration-type-families, elaboration-promoted-fns, CheckedBinding, checked-name, checked-scheme, checked-role, checked-foreign-plan, checked-c-exports, checked-body-binding)
 import cinch/body-contract (binding-native, binding-function, ForeignBoundary, ForeignParameter, RuntimePrimVariant, InlinePrimitive)
-import cinch/object (RuntimeObject, RuntimeUnit, encode-val-class, object-closed-method-unit, object-lent-fns, object-lent-methods, llvm-object-symbol, llvm-data-bytes)
+import cinch/object (RuntimeObject, RuntimeUnit, encode-val-class, object-closed-method-unit, object-lent-fns, object-lent-methods, object-unique-fns, llvm-object-symbol, llvm-data-bytes)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CPErasedValue, CPProof, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreGiven, CorePattern, CoreTerm, NicheData, UnboxedData, ValueData, core-constructor-fields, core-data-constructors, core-data-layout, core-data-name, core-data-params, core-type, runtime-term-children, any-runtime-child)
 import cinch/core/ops (CoreClause, CoreDefinition, opening-value-types)
 import cinch/foreign
@@ -34,10 +34,10 @@ import text/lex (span-line as span-line)
 import cinch/ast (DSource)
 import data/array as data-array
 import data/array-list (arraylist-empty, arraylist-to-list)
-import cinch/lowering-scope (lowering-scope-allows-cross-def)
+import cinch/lowering-scope (lowering-scope-allows-cross-def, lowering-scope-allows-cross-module)
 import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists)
 import cinch/borrow (ImportedBorrows, empty-imported-borrows, compute-borrow-modes, same-borrow-modes)
-import cinch/ownership (compute-frame-borrows, compute-consumed-params, same-bool-maps, compute-arena-phases, same-arena-phases, program-uses-concurrency, compute-returns-unique)
+import cinch/ownership (compute-frame-borrows, compute-consumed-params, same-bool-maps, compute-arena-phases, same-arena-phases, program-uses-concurrency, compute-returns-unique, compute-returns-unique-seeded)
 import cinch/typing/mult (declared-nominal-mult, structural-type-is-deep-unique)
 import cinch/usage (UsageShape, export-mult-usage-shape, source-mult-usage-shape)
 import cinch/document
@@ -155,11 +155,18 @@ term-uses-view-proxies: CoreTerm -> Bool
 term-uses-view-proxies term = case term of
   CPrimitive _ _ op args -> string-starts-with "view-proxy-" op || term-uses-view-proxies args
   other -> any-runtime-child term-uses-view-proxies term
+same-flag-key: String -> HashMap String Bool -> HashMap String Bool -> Bool
+same-flag-key key a b = case (hash-map/lookup key a, hash-map/lookup key b) of
+  (Some True, Some True) -> True
+  (Some True, _) -> False
+  (_, Some True) -> False
+  _ -> True
 same-ownership-plan: list/List CoreDefinition -> OwnershipPlan -> OwnershipPlan -> Bool
 same-ownership-plan definitions left right = case left of
   OwnershipPlan b1 fb1 c1 a1 m1 u1 -> case right of
     OwnershipPlan b2 fb2 c2 a2 m2 u2 ->
       (if m1 then m2 else bool/not m2)
+      && same-flag-key "#allow-cross-module" u1 u2
       && same-borrow-modes definitions b1 b2
       && same-bool-maps definitions fb1 fb2
       && same-bool-maps definitions c1 c2
@@ -1201,9 +1208,10 @@ settled-workers-with-plan-cached: CompileTuning -> InlinePlan -> list/List CoreD
 settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-names =
   let scope = tuning-lowering-scope tuning in
   let allow-cross-def = lowering-scope-allows-cross-def scope in
+  let allow-cross-mod = lowering-scope-allows-cross-module scope in
   let planned-tails = plan-tail-groups definitions info in
   let new-tails = planned-tails.tail-groups in
-  let imported-borrows = program-imported-borrows planned-tails in
+  let imported-borrows = if allow-cross-def then program-imported-borrows planned-tails else empty-imported-borrows in
   let new-borrows = if allow-cross-def then compute-borrow-modes definitions new-tails imported-borrows else hash-map/empty in
   let w0 = empty-writer-with-plan planned-tails NoInline in
   let frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs definitions w0 hash-map/empty else hash-map/empty in
@@ -1211,8 +1219,11 @@ settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-
   let new-consumed = if allow-cross-def then compute-consumed-params definitions new-frame-borrows imported-borrows else hash-map/empty in
   let new-arenas = compute-arena-phases definitions new-tails in
   let new-concurrent = program-uses-concurrency definitions in
-  let base-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) (if allow-cross-def then compute-returns-unique definitions else hash-map/empty) in
-  let new-ret-uniq = if program-uses-view-proxies definitions then hash-map/insert "#has-view-proxies" True base-ret-uniq else base-ret-uniq in
+  let imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty in
+  let raw-ret-uniq = if allow-cross-def then compute-returns-unique-seeded imported-unique definitions else hash-map/empty in
+  let base-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) raw-ret-uniq in
+  let vp-ret-uniq = if program-uses-view-proxies definitions then hash-map/insert "#has-view-proxies" True base-ret-uniq else base-ret-uniq in
+  let new-ret-uniq = if allow-cross-mod then hash-map/insert "#allow-cross-module" True vp-ret-uniq else hash-map/delete "#allow-cross-module" vp-ret-uniq in
   let new-ownership = OwnershipPlan new-borrows new-frame-borrows new-consumed new-arenas new-concurrent new-ret-uniq in
   let planned = with-ownership-plan new-ownership planned-tails in
   let usable = case (plan, cache) of

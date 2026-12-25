@@ -14,26 +14,29 @@ import cinch/foreign
 import cinch/index
 import cinch/instance
 import cinch/nominal (GlobalSymbol)
+import cinch/object (ResultCprContract, ResultCsrContract, llvm-object-symbol, object-variant)
 import cinch/ownership (arm-has-reuse-alloc, term-uses-id)
 import cinch/partial-eval/closed-loop (remove-tail-alias)
 import cinch/report
 import cinch/runtime-ir/accumulator (accumulator-loop)
 import cinch/runtime-ir/alloc (
   allocate-typed, borrowed-projected-field-root, borrowed-projected-field-word, bundled-let,
-  closure-with, demand-worker, emit-memcmp-eq, fuse-scoped-arity, fuse-scoped-call, match-fields-for,
-  register-site, request-demand, simple-word-let, specialize-local
+  closure-with, demand-worker, emit-memcmp-eq, eval-borrow-args, fuse-scoped-arity,
+  fuse-scoped-call, match-fields-for, register-site, request-demand, simple-word-let,
+  specialize-local
 )
 import cinch/runtime-ir/array (
-  TrmcStep, allocate-trmc-slots, allocate-typed-loop-args, args-have-frame-borrowed, call-fastcc,
-  capture-roots, capture-types, capture-values, captured-bindings, cpr-agg-type, cpr-emit-insert,
-  cpr-plan, def-isa-mask, definition-has-non-word, definition-result-llvm, definition-sret-result,
+  TrmcStep, allocate-trmc-slots, allocate-typed-loop-args, args-have-frame-borrowed,
+  borrowed-parameter-roots, call-fastcc, capture-roots, capture-types, capture-values,
+  captured-bindings, cpr-agg-type, cpr-borrow-mask, cpr-emit-insert, cpr-plan, csr-borrow-mask,
+  def-isa-mask, definition-has-non-word, definition-result-llvm, definition-sret-result,
   ev-bound-pairs, ev-opening-rigid-pairs, ev-root-pairs, ev-subst-clauses, function-hints,
   function-is-multiversion, llvm-hint, load-typed-loop-args, niche-owner-ctor, parameter-roots,
-  parameter-value, pattern-types, runtime-source-captures, runtime-source-result, self-binding,
-  self-loop-call-args, self-tail-present, store-typed-loop-args, tail-group-singleton, take-types,
-  trmc-step-parts, trmc-worker-eligible, typed-call-fastcc, unboxed-owner, value-field-types,
-  value-param-llvms, value-signature, value-sret-info, value-types, worker-open-isa,
-  worker-uses-arena, ww-bind-params, ww-param-llvms
+  parameter-value, pattern-types, repeat-word-types, runtime-source-captures, runtime-source-result,
+  self-binding, self-loop-call-args, self-tail-present, store-typed-loop-args, tail-group-singleton,
+  take-types, trmc-step-parts, trmc-worker-eligible, typed-call-fastcc, unboxed-owner,
+  value-field-types, value-param-llvms, value-signature, value-sret-info, value-types,
+  worker-open-isa, worker-uses-arena, ww-bind-params, ww-param-llvms
 )
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/decision-tree (dtree-compile-clauses, dtree-compile-tail)
@@ -42,12 +45,12 @@ import cinch/runtime-ir/effect-loop (effect-loop-safe, loop-path, plain, split-l
 import cinch/runtime-ir/ev (ev-let-yielding, subst-given-term)
 import cinch/runtime-ir/expr (evidences, expr-hooks, expression, expressions)
 import cinch/runtime-ir/foreign (
-  CsrPlan, FoldCase, all-raw-flat, borrow-mask-any, cpr-emit-extract, csr-agg-type,
+  CsrArm, CsrPlan, FoldCase, all-raw-flat, borrow-mask-any, cpr-emit-extract, csr-agg-type,
   csr-emit-extract-words, csr-emit-return, csr-match-arm, csr-plan, csr-plan-eq, csr-test-first,
   drop-borrowed-params, find-param-index, flat-var-params, fold-alternatives, fold-field-locals,
   fold-field-roots, global-tail-call, load-unboxed-fields, move-call-inputs, move-case-scrut-locals,
-  move-cpr-inputs, move-result-inputs, proof-stage-name, reset-discards, runtime-index-locals,
-  source-tail-edge, splice-at-str, static-with-instance, tail-finish-ret,
+  move-cpr-inputs, move-cpr-inputs-masked, move-result-inputs, proof-stage-name, reset-discards,
+  runtime-index-locals, source-tail-edge, splice-at-str, static-with-instance, tail-finish-ret,
   term-has-unboxed-self-tail, trmc-can-sink-reset-reuse, trmc-remaining-terms, trmc-step-ok,
   unboxed-loop-bindings, unboxed-self-call, worker-self-values
 )
@@ -57,7 +60,7 @@ import cinch/runtime-ir/llvm (
   drop-unused-reset-fields, dup-used-reset-fields, fields-are-dead, final-result, fvals-as-borrowed,
   group-strings-by-byte, group-strings-by-len, load-reset-fields, local-function-value,
   nat-switch-entries, niche-word-literal, regular-constructor, request-data,
-  runtime-source-bindings, scoped-partial-name, shape-description, single-ctor-fields,
+  runtime-source-bindings, same-classes, scoped-partial-name, shape-description, single-ctor-fields,
   storage-fields, string-bytes, typed-words, val-code, value-live-in-body, wide-code, word-codes
 )
 import cinch/runtime-ir/loop-release (release-loop-roots)
@@ -82,8 +85,9 @@ import cinch/runtime-ir/plan (
   definition-value-dependencies, emit-lines, entry, ev-specialized-name, exposed-worker,
   flat-pattern-fields, fresh, given-bindings, given-roots, given-types, head, insn-parts, insn2,
   insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two,
-  list-is-singleton, load-loop-arguments, local, loop-metadata, padding-words, program-arch,
-  program-borrow-modes, program-has-view-proxies, proof-stage-arities, recursive-call, refuse,
+  list-is-singleton, load-loop-arguments, local, loop-metadata, padding-words,
+  program-allows-cross-module, program-arch, program-borrow-modes, program-has-view-proxies,
+  proof-stage-arities, recursive-call, refuse,
   resolve-view-proxy, row-guarded, runtime-givens, runtime-parameters, scheme-supported,
   source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, symbol,
   tail-worker-name, take-parameter-root, term-can-yield, term-uses-ev, value-llvm, value-llvms,
@@ -425,7 +429,8 @@ csr-worker definitions name classes w = case worker-definition name w of
             (CoreClause at patterns body) : rest ->
               let parameters = runtime-parameters patterns
                   types = pattern-types parameters
-                  roots = parameter-roots parameters 0
+                  mask = csr-borrow-mask scoped d classes
+                  roots = borrowed-parameter-roots parameters 0 mask
                   prefix = self-binding scoped d classes
                   agg-ty = csr-agg-type (plan.csr-niche) (plan.csr-words)
                   csr-name = cat [specialized-name name classes, "#csr"]
@@ -438,10 +443,13 @@ csr-clauses definitions self-name plan self agg-ty prefix roots clauses w = case
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nextcsreq" in
-    case match-clause patterns body prefix 0 failed one of
-      (matched, bindings, rebuilt) ->
-        let done = csr-result definitions self-name plan self agg-ty (bindings <> prefix) roots matched failed rebuilt in
-        csr-clauses definitions self-name plan self agg-ty prefix roots rest (line-label done failed)
+    case match-clause-info patterns body prefix 0 failed one of
+      (matched, bindings, rebuilt, irref) ->
+        let eff-failed = case rest of [] | irref -> ""; _ -> failed
+            done = csr-result definitions self-name plan self agg-ty (bindings <> prefix) roots matched eff-failed rebuilt
+        in case rest of
+          [] | irref -> done
+          _ -> csr-clauses definitions self-name plan self agg-ty prefix roots rest (line-label done failed)
 csr-fold-csr-case: list/List CoreDefinition -> String -> CsrPlan -> String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> CoreTerm -> Option Writer
 csr-fold-csr-case definitions self-name plan self agg-ty locals roots w failed value alternatives =
   case call-spine value [] of
@@ -457,9 +465,11 @@ csr-fold-csr-case definitions self-name plan self agg-ty locals roots w failed v
                   let c-agg-ty = csr-agg-type packed words
                       csr-sym = symbol (cat [specialized-name name classes, "#csr"])
                       arg-llvms = value-llvms (w.context) (term-types args)
-                  in (case expressions definitions locals (request-demand (CsrDemand name classes) w) args of
-                    (evaluated, arg-words) -> case typed-call evaluated c-agg-ty csr-sym (typed-values arg-llvms arg-words) of
-                      (called, agg) ->
+                      mask = csr-borrow-mask w d classes
+                  in (case (eval-borrow-args (expr-hooks ())) definitions locals (request-demand (CsrDemand name classes) w) args mask of
+                    (evaluated, arg-words, arg-drops) -> case typed-call evaluated c-agg-ty csr-sym (typed-values arg-llvms arg-words) of
+                      (called0, agg) ->
+                        let called = drop-locals arg-drops called0 in
                         let (w2, is0) = csr-test-first called c-agg-ty agg arm0 packed in
                         let (w3, l0) = fresh w2 "ccsra." in
                         let (w4, l1) = fresh w3 "ccsrb." in
@@ -500,15 +510,19 @@ csr-result definitions self-name plan self agg-ty locals roots w failed input = 
       (ready, value) -> csr-result definitions self-name plan self agg-ty locals roots (continue-if ready value failed) failed body)
   CLet sp ty id name sc rhs body -> case scheme-params sc of
     [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-      (case expression definitions locals w rhs of
+      let (inputs, pending) = move-result-inputs locals roots w term in
+      (case expression definitions inputs w rhs of
         (ready, value) ->
-          let bound = Local id (scheme-body sc) value in
-          let scoped = bound : locals in
-          let owned = (Discard (scheme-body sc) value) : roots in
-          let (one, cleanup) = fresh ready "csrcleanup" in
-          let emitted = csr-result definitions self-name plan self agg-ty scoped owned one cleanup body
-              released = count-op False (scheme-body sc) value (line-label emitted cleanup)
-          in insn2 released "  br label %" failed)
+          let bound = Local id (scheme-body sc) value
+              scoped = bound : inputs
+              owned = (Discard (scheme-body sc) value) : pending
+          in if failed == "" || not (row-guarded body) then
+            csr-result definitions self-name plan self agg-ty scoped owned ready failed body
+          else
+            let (one, cleanup) = fresh ready "csrcleanup"
+                emitted = csr-result definitions self-name plan self agg-ty scoped owned one cleanup body
+                released = count-op False (scheme-body sc) value (line-label emitted cleanup)
+            in insn2 released "  br label %" failed)
       else line (refuse w sp "CSR worker let needs monomorphic representation") "  unreachable"
     other -> line (refuse w sp "CSR worker let cannot be polymorphic") "  unreachable"
   CRequire sp ty body -> csr-result definitions self-name plan self agg-ty locals roots w failed body
@@ -520,8 +534,10 @@ csr-result definitions self-name plan self agg-ty locals roots w failed input = 
   CCast sp ty body -> csr-result definitions self-name plan self agg-ty locals roots w failed body
   other -> case erased-constructor-call term [] of
     Some (cname, actuals, args) -> case csr-match-arm plan cname of
-      Some arm -> case expressions definitions locals w args of
-        (evaluated, vals) -> csr-emit-return (drop-locals roots evaluated) plan agg-ty term cname args (arm.csr-tag) vals
+      Some arm ->
+        let (inputs, remaining) = move-result-inputs locals roots w term in
+        case expressions definitions inputs w args of
+          (evaluated, vals) -> csr-emit-return (drop-locals remaining evaluated) plan agg-ty term cname args (arm.csr-tag) vals
       None -> line (refuse w (Span 0 0 1 1) "CSR worker leaf disagrees with sum constructor") "  unreachable"
     None -> case term of
       CUse sp ty (GlobalSymbol cname) role actuals | role == "constructor" -> case csr-match-arm plan cname of
@@ -540,14 +556,16 @@ csr-result definitions self-name plan self agg-ty locals roots w failed input = 
                       (evaluated, values, remaining) ->
                         (case typed-call-kind "musttail call" (drop-locals remaining evaluated) agg-ty csr-sym (typed-values arg-llvms values) of
                           (called, res) -> insn4 called "  ret " agg-ty " " res))
-                  else (case expressions definitions locals (request-demand (CsrDemand g gclasses) w) args of
-                    (evaluated, arg-words) ->
-                      let passed = typed-values arg-llvms arg-words in
-                      if csr-sym == self && not (args-have-frame-borrowed locals args) then
-                        (case typed-self-tail-call (drop-locals roots evaluated) agg-ty csr-sym passed of
-                          (called, res) -> insn4 called "  ret " agg-ty " " res)
-                      else (case typed-call evaluated agg-ty csr-sym passed of
-                        (called, res) -> insn4 (drop-locals roots called) "  ret " agg-ty " " res))
+                  else
+                    let gmask = csr-borrow-mask w gd gclasses in
+                    (case (eval-borrow-args (expr-hooks ())) definitions locals (request-demand (CsrDemand g gclasses) w) args gmask of
+                      (evaluated, arg-words, arg-drops) ->
+                        let passed = typed-values arg-llvms arg-words in
+                        if csr-sym == self && not (any-borrowed gmask) && not (args-have-frame-borrowed locals args) then
+                          (case typed-self-tail-call (drop-locals (arg-drops <> roots) evaluated) agg-ty csr-sym passed of
+                            (called, res) -> insn4 called "  ret " agg-ty " " res)
+                        else (case typed-call evaluated agg-ty csr-sym passed of
+                          (called, res) -> insn4 (drop-locals (arg-drops <> roots) called) "  ret " agg-ty " " res))
                 other3 -> line (refuse w (Span 0 0 1 1) "CSR worker tail call disagrees with sum plan") "  unreachable")
               None -> line (refuse w (Span 0 0 1 1) "CSR worker tail call needs specialization") "  unreachable")
           other3 -> line (refuse w (Span 0 0 1 1) "CSR worker leaf disagrees with sum constructor") "  unreachable")
@@ -623,7 +641,8 @@ cpr-worker definitions name classes w = case worker-definition name w of
             (CoreClause at patterns body) : rest ->
               let parameters = runtime-parameters patterns
                   types = pattern-types parameters
-                  roots = parameter-roots parameters 0
+                  mask = cpr-borrow-mask scoped d classes
+                  roots = borrowed-parameter-roots parameters 0 mask
                   prefix = self-binding scoped d classes
                   agg-ty = cpr-agg-type fllvms
                   cpr-name = cat [specialized-name name classes, "#cpr"]
@@ -636,10 +655,13 @@ cpr-clauses definitions ctor fllvms agg-ty prefix roots clauses w = case clauses
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nextcpreq" in
-    case match-clause patterns body prefix 0 failed one of
-      (matched, bindings, rebuilt) ->
-        let done = cpr-result definitions ctor fllvms agg-ty (bindings <> prefix) roots matched failed rebuilt in
-        cpr-clauses definitions ctor fllvms agg-ty prefix roots rest (line-label done failed)
+    case match-clause-info patterns body prefix 0 failed one of
+      (matched, bindings, rebuilt, irref) ->
+        let eff-failed = case rest of [] | irref -> ""; _ -> failed
+            done = cpr-result definitions ctor fllvms agg-ty (bindings <> prefix) roots matched eff-failed rebuilt
+        in case rest of
+          [] | irref -> done
+          _ -> cpr-clauses definitions ctor fllvms agg-ty prefix roots rest (line-label done failed)
 #[diverges]
 cpr-result: list/List CoreDefinition -> String -> list/List String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
 cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term = remove-tail-alias (late-case locals w input) in case term of
@@ -664,15 +686,19 @@ cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term
       (ready, value) -> cpr-result definitions ctor fllvms agg-ty locals roots (continue-if ready value failed) failed body)
   CLet sp ty id name sc rhs body -> case scheme-params sc of
     [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-      (case expression definitions locals w rhs of
+      let (inputs, pending) = move-result-inputs locals roots w term in
+      (case expression definitions inputs w rhs of
         (ready, value) ->
-          let bound = Local id (scheme-body sc) value in
-          let scoped = bound : locals in
-          let owned = (Discard (scheme-body sc) value) : roots in
-          let (one, cleanup) = fresh ready "cprcleanup" in
-          let emitted = cpr-result definitions ctor fllvms agg-ty scoped owned one cleanup body
-              released = count-op False (scheme-body sc) value (line-label emitted cleanup)
-          in insn2 released "  br label %" failed)
+          let bound = Local id (scheme-body sc) value
+              scoped = bound : inputs
+              owned = (Discard (scheme-body sc) value) : pending
+          in if failed == "" || not (row-guarded body) then
+            cpr-result definitions ctor fllvms agg-ty scoped owned ready failed body
+          else
+            let (one, cleanup) = fresh ready "cprcleanup"
+                emitted = cpr-result definitions ctor fllvms agg-ty scoped owned one cleanup body
+                released = count-op False (scheme-body sc) value (line-label emitted cleanup)
+            in insn2 released "  br label %" failed)
       else line (refuse w sp "CPR worker let needs monomorphic representation") "  unreachable"
     other -> line (refuse w sp "CPR worker let cannot be polymorphic") "  unreachable"
   CRequire sp ty body -> cpr-result definitions ctor fllvms agg-ty locals roots w failed body
@@ -683,18 +709,28 @@ cpr-result definitions ctor fllvms agg-ty locals roots w failed input = let term
   CForget sp ty body -> cpr-result definitions ctor fllvms agg-ty locals roots w failed body
   CCast sp ty body -> cpr-result definitions ctor fllvms agg-ty locals roots w failed body
   CTuple sp ty fields | ctor == "#tuple" -> case term-fields fields of
-    Some args -> case expressions definitions locals w args of
-      (evaluated, vals) -> case cpr-emit-insert (drop-locals roots evaluated) agg-ty "poison" (typed-values fllvms vals) 0 of
-        (built, agg) -> insn4 built "  ret " agg-ty " " agg
+    Some args ->
+      let (inputs, remaining) = move-result-inputs locals roots w term in
+      case expressions definitions inputs w args of
+        (evaluated, vals) -> case cpr-emit-insert (drop-locals remaining evaluated) agg-ty "poison" (typed-values fllvms vals) 0 of
+          (built, agg) -> insn4 built "  ret " agg-ty " " agg
     None -> refuse w sp "malformed tuple in CPR worker"
   other -> case erased-constructor-call term [] of
     Some (cname, actuals, args) | (cname == ctor) ->
-      case expressions definitions locals w args of
+      let (inputs, remaining) = move-result-inputs locals roots w term in
+      case expressions definitions inputs w args of
         (evaluated, vals) ->
-          let dropped = drop-locals roots evaluated in
+          let dropped = drop-locals remaining evaluated in
           case cpr-emit-insert dropped agg-ty "poison" (typed-values fllvms vals) 0 of
             (built, agg) -> insn4 (runtime-source-result built term cname agg-ty agg None args vals) "  ret " agg-ty " " agg
     other -> line (refuse w (Span 0 0 1 1) "CPR worker leaf disagrees with product constructor") "  unreachable"
+pair-wide-single-pat: Writer -> CorePattern -> Bool
+pair-wide-single-pat w pat = case pat of
+  CPConstructor _ _ _ _ _ fields -> (case flat-pattern-fields fields 0 of
+    Some [(_, fty, _)] -> wide-type (w.context) fty
+    other -> False)
+  other -> False
+
 -- Evaluate projection before resetting the cell. The match has already
 -- loaded its scalar field, so the projection and let bindings own no roots.
 pair-return: list/List CoreDefinition -> list/List Local -> list/List Local -> Writer -> UType -> String -> CorePattern -> CoreTerm -> Option Writer
@@ -702,8 +738,8 @@ pair-return definitions locals roots w ty value pat term = case term of
   CLet _ _ id _ sc rhs body | wide-type (w.context) (scheme-body sc) ->
     (case expression definitions locals w rhs of
       (bound, val) -> pair-return definitions ((Local id (scheme-body sc) val) : locals) roots bound ty value pat body)
-  CTuple _ _ fields -> case term-fields fields of
-    Some [first, second] ->
+  CTuple _ _ fields | pair-wide-single-pat w pat -> case term-fields fields of
+    Some [first, second] | (case class-vector (w.context) [core-type first, core-type second] of Some [0, 1] -> True; other -> False) ->
       let (ready, projected) = expression definitions locals w first in
       let (one, ptr) = fresh ready "%state" in
       let cell = insn5 one "  " ptr " = inttoptr i64 " value " to ptr" in
@@ -990,8 +1026,42 @@ transfer-tail-prefix definitions locals roots saved width w callee prefix args l
               in insn2 (insn-parts next ["  ", result, " = ", call-kind, " i64 ", symbol callee, "(", join (argument-words passed), ")"]) "  ret i64 " result)
         else refuse copied (Span 0 0 1 1) "tail call exceeds its checked worker width"
 
--- Destructure local product and sum workers directly in tail position.
--- A call that crosses an object boundary keeps the checked public ABI.
+tail-fold-cpr-call: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> String -> list/List String -> list/List CoreTerm -> CoreTerm -> list/List Nat -> list/List String -> list/List Bool -> CorePattern -> CoreTerm -> Option Writer
+tail-fold-cpr-call definitions locals roots context w failed callee arg-llvms args alternatives field-classes llvms mask fields body =
+  let (moved, remaining) = move-cpr-inputs-masked locals roots args alternatives mask in
+  let agg-ty = cpr-agg-type llvms in
+  case (eval-borrow-args (expr-hooks ())) definitions moved w args mask of
+    (evaluated, vals, arg-drops) -> case typed-call evaluated agg-ty callee (typed-values arg-llvms vals) of
+      (called0, agg) ->
+        let called = drop-locals arg-drops called0 in
+        case cpr-emit-extract called agg-ty agg llvms 0 of
+          (ready, words) -> Some (tail-result definitions (fold-field-locals fields words <> moved) (fold-field-roots fields field-classes words <> remaining) context ready failed body)
+
+tail-fold-csr-call: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> String -> list/List String -> list/List CoreTerm -> CoreTerm -> CsrPlan -> list/List Bool -> Option Writer
+tail-fold-csr-call definitions locals roots context w failed csr-sym arg-llvms args alternatives (CsrPlan arm0 arm1 words packed) mask =
+  case (fold-alternatives alternatives (arm0.csr-ctor) (length-nat (arm0.csr-classes)),
+        fold-alternatives alternatives (arm1.csr-ctor) (length-nat (arm1.csr-classes))) of
+    (FoldCase f0 b0, FoldCase f1 b1) | not (row-guarded b0) && not (row-guarded b1) ->
+      let (moved, remaining) = move-cpr-inputs-masked locals roots args alternatives mask
+          agg-ty = csr-agg-type packed words
+      in case (eval-borrow-args (expr-hooks ())) definitions moved w args mask of
+        (evaluated, arg-words, arg-drops) -> case typed-call evaluated agg-ty csr-sym (typed-values arg-llvms arg-words) of
+          (called0, agg) ->
+            let called = drop-locals arg-drops called0
+                (w2, is0) = csr-test-first called agg-ty agg arm0 packed
+                (w3, l0) = fresh w2 "tcsra."
+                (w4, l1) = fresh w3 "tcsrb."
+                branched = (line-label (insn6 w4 "  br i1 " is0 ", label %" l0 ", label %" l1) l0)
+            in case csr-emit-extract-words branched agg-ty agg (length-nat (arm0.csr-classes)) 0 of
+              (e0, w0s) ->
+                let done0 = tail-result definitions (fold-field-locals f0 w0s <> moved) (fold-field-roots f0 (arm0.csr-classes) w0s <> remaining) context e0 failed b0 in
+                case csr-emit-extract-words (line-label done0 l1) agg-ty agg (length-nat (arm1.csr-classes)) 0 of
+                  (e1, w1s) ->
+                    Some (tail-result definitions (fold-field-locals f1 w1s <> moved) (fold-field-roots f1 (arm1.csr-classes) w1s <> remaining) context e1 failed b1)
+    other -> None
+
+-- Destructure local and cross-module (`LoweringWhole`) product and sum workers
+-- directly in tail position.
 tail-fold-result-case: list/List CoreDefinition -> list/List Local -> list/List Local -> TailContext -> Writer -> String -> CoreTerm -> CoreTerm -> Option Writer
 tail-fold-result-case definitions locals roots context w failed value alternatives =
   case call-spine value [] of
@@ -999,41 +1069,54 @@ tail-fold-result-case definitions locals roots context w failed value alternativ
       Some (WorkerBinding d uses-ev _) | length-nat args == length-nat (definition-parameters d) ->
         (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
           Some classes -> case csr-plan w d classes of
-            None -> case alternatives of
-              CAlternative _ (CPTuple _ _ fields) body (CAlternativesEnd _) | not (row-guarded body || uses-ev) ->
-                (case (flat-pattern-fields fields 0, cpr-plan w d classes) of
-                  (Some [_, _], Some ("#tuple", field-classes, llvms)) ->
-                    let (moved, remaining) = move-cpr-inputs locals roots args alternatives in
-                    let agg-ty = cpr-agg-type llvms
-                        callee = symbol (cat [specialized-name name classes, "#cpr"])
-                        arg-llvms = value-llvms (w.context) (term-types args)
-                    in (case expressions definitions moved (request-demand (CprDemand name classes) w) args of
-                      (evaluated, vals) -> case typed-call evaluated agg-ty callee (typed-values arg-llvms vals) of
-                        (called, agg) -> case cpr-emit-extract called agg-ty agg llvms 0 of
-                          (ready, words) -> Some (tail-result definitions (fold-field-locals fields words <> moved) (fold-field-roots fields field-classes words <> remaining) context ready failed body))
-                  other -> None)
-              other -> None
-            Some (CsrPlan arm0 arm1 words packed) ->
-              (case (fold-alternatives alternatives (arm0.csr-ctor) (length-nat (arm0.csr-classes)),
-                     fold-alternatives alternatives (arm1.csr-ctor) (length-nat (arm1.csr-classes))) of
-                (FoldCase f0 b0, FoldCase f1 b1) | not (row-guarded b0) && not (row-guarded b1) ->
-                  let agg-ty = csr-agg-type packed words
-                      csr-sym = symbol (cat [specialized-name name classes, "#csr"])
-                      arg-llvms = value-llvms (w.context) (term-types args)
-                  in (case expressions definitions locals (request-demand (CsrDemand name classes) w) args of
-                    (evaluated, arg-words) -> case typed-call evaluated agg-ty csr-sym (typed-values arg-llvms arg-words) of
-                      (called, agg) ->
-                        let (w2, is0) = csr-test-first called agg-ty agg arm0 packed in
-                        let (w3, l0) = fresh w2 "tcsra." in
-                        let (w4, l1) = fresh w3 "tcsrb." in
-                        let branched = (line-label (insn6 w4 "  br i1 " is0 ", label %" l0 ", label %" l1) l0) in
-                        case csr-emit-extract-words branched agg-ty agg (length-nat (arm0.csr-classes)) 0 of
-                          (e0, w0s) ->
-                            let done0 = tail-result definitions (fold-field-locals f0 w0s <> locals) (fold-field-roots f0 (arm0.csr-classes) w0s <> roots) context e0 failed b0 in
-                            case csr-emit-extract-words (line-label done0 l1) agg-ty agg (length-nat (arm1.csr-classes)) 0 of
-                              (e1, w1s) ->
-                                Some (tail-result definitions (fold-field-locals f1 w1s <> locals) (fold-field-roots f1 (arm1.csr-classes) w1s <> roots) context e1 failed b1))
-                other -> None)
+            None ->
+              if uses-ev then None
+              else (case cpr-plan w d classes of
+                Some (ctor, field-classes, llvms) ->
+                  (case fold-alternatives alternatives ctor (length-nat field-classes) of
+                    FoldCase fields body | not (row-guarded body) ->
+                      let callee = symbol (cat [specialized-name name classes, "#cpr"])
+                          arg-llvms = value-llvms (w.context) (term-types args)
+                          mask = cpr-borrow-mask w d classes
+                      in tail-fold-cpr-call definitions locals roots context (request-demand (CprDemand name classes) w) failed callee arg-llvms args alternatives field-classes llvms mask fields body
+                    other -> None)
+                None -> None)
+            Some plan ->
+              let csr-sym = symbol (cat [specialized-name name classes, "#csr"])
+                  arg-llvms = value-llvms (w.context) (term-types args)
+                  mask = csr-borrow-mask w d classes
+              in tail-fold-csr-call definitions locals roots context (request-demand (CsrDemand name classes) w) failed csr-sym arg-llvms args alternatives plan mask
+          None -> None)
+      None ->
+        if not (program-allows-cross-module (writer-program w)) then None
+        else (case (writer-program w).object of
+          Some provider -> case class-vector (w.context) actuals of
+            Some classes -> case object-variant name classes provider of
+              Some unit ->
+                let arg-llvms = value-llvms (w.context) (term-types args) in
+                case class-vector (w.context) (term-types args) of
+                  Some params | same-classes params (unit.params) && all-i64-llvms arg-llvms ->
+                    (case unit.result-cpr of
+                      Some (ResultCprContract ctor field-classes mask) ->
+                        (case fold-alternatives alternatives ctor (length-nat field-classes) of
+                          FoldCase fields body | not (row-guarded body) ->
+                            let llvms = repeat-word-types (length-nat field-classes)
+                                entry = cat [unit.symbol, "#cpr"]
+                                agg-ty = cpr-agg-type llvms
+                                ready = request-demand (ExternalPackedDemand entry agg-ty arg-llvms) w
+                            in tail-fold-cpr-call definitions locals roots context ready failed (llvm-object-symbol entry) arg-llvms args alternatives field-classes llvms mask fields body
+                          other -> None)
+                      None -> case unit.result-csr of
+                        Some (ResultCsrContract c0 t0 cls0 c1 t1 cls1 words niche mask) ->
+                          let plan = CsrPlan (CsrArm c0 t0 cls0) (CsrArm c1 t1 cls1) words niche
+                              entry = cat [unit.symbol, "#csr"]
+                              agg-ty = csr-agg-type niche words
+                              ready = request-demand (ExternalPackedDemand entry agg-ty arg-llvms) w
+                          in tail-fold-csr-call definitions locals roots context ready failed (llvm-object-symbol entry) arg-llvms args alternatives plan mask
+                        None -> None)
+                  other -> None
+              None -> None
+            None -> None
           None -> None)
       other -> None
     None -> None

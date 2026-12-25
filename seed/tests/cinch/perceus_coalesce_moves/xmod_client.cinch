@@ -1,0 +1,54 @@
+import XmodProvider (RLeaf3, RNode3, RTree3, RUnary3, lookup-step, mk-unique-rtree3, pair-step, sum-rtree3)
+
+-- Consumes imported `mk-unique-rtree3`: under `-O2` (`LoweringWhole`), `.cpk`
+-- `returns_unique` seeds `compute-returns-unique-seeded` so `@cinch.typed.rc.unique`
+-- is statically elided for in-place constructor reuse.
+#[noinline]
+client-reuse-imported: Int -> RTree3
+client-reuse-imported n =
+  let rt = mk-unique-rtree3 n
+  in case rt of
+    RLeaf3 x -> RLeaf3 (x + 10)
+    RUnary3 sub -> RUnary3 sub
+    RNode3 a b -> RNode3 b a
+
+-- Consumes imported `pair-step`: under `-O2` (`LoweringWhole`), folds directly
+-- through `@"XmodProvider.pair-step#cpr"` returning `{ i64, i64 }` with borrowed `%arg0`.
+#[noinline]
+client-fold-cpr: RTree3 -> Int
+client-fold-cpr rt =
+  let v = case pair-step rt 5 of
+            (score, fresh-rt) -> score + sum-rtree3 fresh-rt
+  in v + 1
+
+#[noinline]
+client-tail-fold-cpr: RTree3 -> Int
+client-tail-fold-cpr rt =
+  case pair-step rt 7 of
+    (score, fresh-rt) -> score + sum-rtree3 fresh-rt
+
+-- Consumes imported `lookup-step`: under `-O2` (`LoweringWhole`), folds directly
+-- through `@"XmodProvider.lookup-step#csr"` with zero `Option` heap allocation.
+#[noinline]
+client-fold-csr: RTree3 -> Int -> Int
+client-fold-csr rt threshold =
+  let hit = case lookup-step rt threshold of
+              Some delta -> delta + 100
+              None -> 0
+  in hit + 1
+
+main: Int
+main =
+  let r = client-reuse-imported 3
+      sr = sum-rtree3 r
+      c1 = client-fold-cpr r
+      c2 = client-tail-fold-cpr r
+      s1 = client-fold-csr r 5
+      s0 = client-fold-csr r 50
+  in
+    if sr /= 9 then 1
+    else if c1 /= 21 then 2
+    else if c2 /= 22 then 3
+    else if s1 /= 105 then 4
+    else if s0 /= 1 then 5
+    else 0

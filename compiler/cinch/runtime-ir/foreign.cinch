@@ -74,9 +74,11 @@ import data/array as data-array
 import data/hash-map (HashMap)
 import data/list (any, concat-map, elem, foldl, map, reverse)
 import text/lex/token (Span)
+import text/scan (string-starts-with)
 import text/show (int-to-string, nat-to-string)
 
-export move-cpr-inputs, move-call-inputs, move-result-inputs, csr-test-first, CaseFold, CsrArm (..),
+export move-cpr-inputs, move-cpr-inputs-masked, move-call-inputs, move-result-inputs,
+  csr-test-first, CaseFold, CsrArm (..),
   CsrPlan (..), FoldAbsent, FoldBlocked, FoldCase, all-raw-flat, apply-values, ascii-word,
   borrow-mask-any, class-vectors, comparison, cpr-emit-extract, cpr-release-fields, csr-agg-type,
   csr-emit-extract-words, csr-emit-return, csr-match-arm, csr-plan, csr-plan-eq,
@@ -1409,12 +1411,22 @@ alts-have-unboxed-self-tail self-name self-classes orig-arity pi cname k w alts 
   other -> False
 
 has-discard-word: String -> list/List Local -> Bool
-has-discard-word word roots = any (\root -> case root of Discard _ w -> w == word; other -> False) roots
+has-discard-word word roots = any (\root -> case root of
+  Discard _ w -> w == word
+  DiscardCounted w -> w == word
+  other -> False) roots
+is-non-param-unowned: String -> list/List Local -> Bool
+is-non-param-unowned lw roots = not (string-starts-with "%arg" lw) && not (has-discard-word lw roots)
 has-live-unowned-local: list/List Local -> list/List Local -> CoreTerm -> Bool
 has-live-unowned-local locals roots alts =
   any (\loc -> case loc of
-    Local lid _ lw -> not (has-discard-word lw roots) && term-uses-id lid alts
-    Borrowed lid _ lw -> not (has-discard-word lw roots) && term-uses-id lid alts
+    Local lid _ lw -> is-non-param-unowned lw roots && term-uses-id lid alts
+    Borrowed lid _ lw -> is-non-param-unowned lw roots && term-uses-id lid alts
+    other -> False) locals
+has-live-unowned-borrowed: list/List Local -> list/List Local -> list/List CoreTerm -> Bool
+has-live-unowned-borrowed locals roots terms =
+  list-non-empty terms && any (\loc -> case loc of
+    Borrowed lid _ lw -> is-non-param-unowned lw roots && any (term-uses-id lid) terms
     other -> False) locals
 -- Only a fully applied worker consumes its inputs. Imported calls must
 -- use the selected unit's own lent mask, not a local name or an inferred
@@ -1456,7 +1468,8 @@ move-call-inputs locals roots w call live =
   let unchanged = (locals, roots)
       u = unwrap-move-term call
   in if list-null roots || not (move-scope-safe locals) || term-can-yield u || term-uses-ev u
-    || any term-can-yield live || any term-uses-ev live then unchanged
+    || any term-can-yield live || any term-uses-ev live
+    || has-live-unowned-borrowed locals roots live then unchanged
   else case u of
     CTuple _ _ fields ->
       (case term-fields fields of
@@ -1520,9 +1533,13 @@ move-result-inputs-with locals roots w live body =
 -- Its calling convention is independent of the public worker's lent mask.
 move-cpr-inputs: list/List Local -> list/List Local -> list/List CoreTerm -> CoreTerm -> (list/List Local, list/List Local)
 move-cpr-inputs locals roots args alts =
+  move-cpr-inputs-masked locals roots args alts []
+
+move-cpr-inputs-masked: list/List Local -> list/List Local -> list/List CoreTerm -> CoreTerm -> list/List Bool -> (list/List Local, list/List Local)
+move-cpr-inputs-masked locals roots args alts mask =
   if not (move-scope-safe locals) || has-live-unowned-local locals roots alts
     || any term-can-yield (alts : args) || any term-uses-ev (alts : args) then (locals, roots)
-  else tail-move-call-args locals roots (args <> [alts]) args [] False 0
+  else tail-move-call-args locals roots (args <> [alts]) args mask (borrow-mask-any mask) 0
 
 move-case-scrut-locals: list/List Local -> list/List Local -> Writer -> CoreTerm -> CoreTerm -> (list/List Local, list/List Local)
 move-case-scrut-locals locals roots w scrut alts =
