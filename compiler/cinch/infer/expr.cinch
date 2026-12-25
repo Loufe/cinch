@@ -21,7 +21,7 @@ import cinch/core/obligations (erasable-value-argument, replace-utype)
 import cinch/core/contract-ops (reflexive-equality)
 import cinch/core/grind/simplex (PriorCaseGuard, decision-type)
 import cinch/core/reduce (extend-case-guards, normalize-core-type, prior-guard-case-facts, prove-erased-goal, rewrite-proof-goal, scoped-core-predicates, scoped-decision-valid, scoped-erased-witness)
-import cinch/core/bytes (normalize-case-guards, scoped-prove-division, scoped-prove-subtraction)
+import cinch/core/bytes (normalize-case-guards, scoped-prove-division, scoped-prove-index, scoped-prove-subtraction)
 import cinch/core (rewrite-proof-refusal)
 import cinch/layout (fixed-array-parts)
 import cinch/instance
@@ -208,7 +208,15 @@ check-fixed-array-index classes kinds families env locals arr-len idx-expr st = 
         if k < arr-len then (CInt isp (primitive-type "Usize") (int-to-string iv), st)
         else term-error isp ("fixedArray index " <> digits <> " out of bounds for length " <> nat-to-string arr-len) st
     None -> term-error isp "invalid fixedArray index literal" st)
-  other -> check classes kinds families env locals idx-expr (primitive-type "Usize") st
+  other ->
+    let before = store-error-count st in
+    case check classes kinds families env locals idx-expr (primitive-type "Usize") st of
+      (idx-term, checked) -> if store-error-count checked > before then (idx-term, checked) else
+        let isp = expr-span idx-expr
+            bound = CInt isp (primitive-type "Usize") (nat-to-string arr-len) in
+        (case scoped-prove-index (proof-context env checked) (proof-facts env) (normalize-term-types checked idx-term) bound of
+          Some evidence -> (idx-term, checked)
+          None -> term-error isp ("cannot prove `FixedArray` index bounds (`i < n`): the index is not shown to be below the length " <> nat-to-string arr-len) checked)
 infer-fixed-array-get: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> list/List Expr -> Store -> (CoreTerm, Store)
 infer-fixed-array-get classes kinds families env locals sp args st = case args of
   [arr-expr, idx-expr] -> case infer classes kinds families env locals arr-expr st of
