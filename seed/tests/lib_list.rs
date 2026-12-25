@@ -104,7 +104,7 @@ fn list_bounded_generators_and_subsequences() {
 }
 
 #[test]
-fn ord_nub_and_hash_nub() {
-    let src = common::cinch_corpus::source("lib_list", "ord_nub_and_hash_nub");
+fn distinct_strategies_and_containers() {
+    let src = common::cinch_corpus::source("lib_list", "distinct_strategies_and_containers");
     assert_eq!(run_source(src), Ok(0));
 }
