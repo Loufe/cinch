@@ -119,7 +119,8 @@ about proving semantics:
   monomorphic and unconstrained. A fragment calls the symbol directly,
   so nothing at the boundary marshals a pointer or an aggregate, and
   the emitted module MUST carry a `declare` for the symbol at exactly
-  that shape: the contract is what makes the fragment's call link, so a
+  that shape, unless the module defines the symbol as a
+  `foreign export`: the contract is what makes the fragment's call link, so a
   contract the module does not declare is an unusable declaration, not
   an assumption.
 - **No unwind**: panics or exceptions MUST NOT leave the body (the
