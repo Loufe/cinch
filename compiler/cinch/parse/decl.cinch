@@ -9,6 +9,7 @@ import cinch/parse/expr (
   at-boundary, parse-atom, parse-ctor-name, parse-do-statement, parse-expr, parse-prim, parse-splice
 )
 import cinch/parse/expr (prim-word)
+import cinch/parse/machine (parse-machine, recurrence-hint)
 import cinch/parse/meta (
   parse-fact-decl, parse-meta-decl, parse-meta-dispatch, parse-snapshot-decl, parse-use-meta
 )
@@ -28,8 +29,7 @@ import cinch/parse/pragma (
   parse-data-or-family
 )
 import cinch/parse/pragma (
-  parse-effect, parse-emitted-value, parse-field-declaration, parse-fields, parse-foreign,
-  parse-machine
+  parse-effect, parse-emitted-value, parse-field-declaration, parse-fields, parse-foreign
 )
 import cinch/parse/pragma (
   parse-marked-decl, parse-named-sig-or-eq, parse-opaque, parse-prop-decl, parse-record,
@@ -44,7 +44,7 @@ import cinch/parse/pragma (
 )
 import cinch/parse/retired (refuse-retired, retired-message, retired-span)
 import cinch/parse/temporal-attribute (
-  is-contract-attribute, machine-properties, recurrence-hint
+  is-contract-attribute, machine-properties
 )
 import cinch/parse/token (
   Fix, PTBench, PTBenchOnly, PTErr, PTOGroup, PTOIgnore, PTOMeasurement, PTORetries, PTOSamples
@@ -59,7 +59,7 @@ import cinch/parse/token (
 import cinch/parse/token (
   field-attribute-tail, hotpatch-attribute, is-word-t, list-start-span, run-span, slice-src, str-nat
 )
-import cinch/parse/token (is-boundary-tok, take-region, test-attribute)
+import cinch/parse/token (attribute-argument, is-boundary-tok, take-region, test-attribute)
 import cinch/parse/type (
   PBad, POk, Ps, is-colon-t, is-punct-t, is-qual-slash-t, op-name-of, token-budget
 )
@@ -210,14 +210,6 @@ hotpatch-decl fuel site hp extra toks src fix acc =
 repr-arguments: String -> Option String
 repr-arguments = attribute-argument "repr"
 
-attribute-argument: String -> String -> Option String
-attribute-argument family text = let trimmed = string-strip text in
-  case string-index-of "(" trimmed of
-    Some open-u -> let open = u64-to-nat-clamped open-u in let end = string/length trimmed in
-      if string-strip (string-take open-u trimmed) == family && open + 2 <= end
-        && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")"
-      then Some (string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed))) else None
-    None -> None
 has-repr-item: String -> List String -> Bool
 has-repr-item item args = any (\arg -> string-strip arg == item) args
 
@@ -296,12 +288,12 @@ when-attr-decl fuel site wres toks src fix acc =
             (_, Err msg) -> when-attr-decl (fuel - 1) site (Err msg) rest src fix acc
           None -> (case parse-decl-recover-f (fuel - 1) toks src fix of
             POk d tail -> case wres of
-              Ok atoms -> decls-loop-f (fuel - 1) tail src fix ((DConditional (span-join site (decl-span d)) atoms d) : acc)
+              Ok atoms -> decls-loop-f (fuel - 1) tail src fix (prepend-conditional site atoms d acc)
               Err msg -> decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled site msg) : acc)
             PBad -> PBad)
         _ -> (case parse-decl-recover-f (fuel - 1) toks src fix of
           POk d tail -> case wres of
-            Ok atoms -> decls-loop-f (fuel - 1) tail src fix ((DConditional (span-join site (decl-span d)) atoms d) : acc)
+            Ok atoms -> decls-loop-f (fuel - 1) tail src fix (prepend-conditional site atoms d acc)
             Err msg -> decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled site msg) : acc)
           PBad -> PBad)
     [] -> PBad
@@ -735,6 +727,14 @@ try-parse-prop-data toks src = case toks of
         PBad -> PBad
       PBad -> PBad)
   other -> PBad
+
+-- A machine with inline properties produces a declaration spine. Apply the
+-- condition to every declaration so an inactive machine leaves no properties.
+prepend-conditional: Span -> List Expr -> Decl -> List Decl -> List Decl
+prepend-conditional site atoms d acc = case d of
+  DDecl _ first rest -> prepend-conditional site atoms rest (prepend-conditional site atoms first acc)
+  DDeclsEnd _ -> acc
+  other -> DConditional (span-join site (decl-span other)) atoms other : acc
 
 prepend-flat-decl: Decl -> List Decl -> List Decl
 prepend-flat-decl d acc = case d of

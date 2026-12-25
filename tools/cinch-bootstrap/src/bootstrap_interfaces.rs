@@ -185,8 +185,13 @@ fn check_resolved(row: &BTreeMap<String, Json>) -> Result<(), String> {
         }
         check_parameters(n_map)?;
         let kind = n_map.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        if !matches!(kind, "data" | "opaque" | "signature" | "refinement" | "effect") {
+        if !matches!(kind, "data" | "opaque" | "signature" | "refinement" | "effect" | "type_family") {
             return Err("unknown defining nominal category".into());
+        }
+        // A resolved reference identifies the family. Its equations belong
+        // to exports.type_families, never to a constructor usage table.
+        if kind == "type_family" && n_map.contains_key("usage") {
+            return Err("unexpected family usage table".into());
         }
         if kind == "data" {
             let owner = identity.rsplit_once('.').map(|(o, _)| o).unwrap_or("");
@@ -206,6 +211,24 @@ fn check_resolved(row: &BTreeMap<String, Json>) -> Result<(), String> {
     }
     require_list(res_map.get("measures"))?;
     Ok(())
+}
+
+#[test]
+fn resolved_family_is_an_abstract_reference() {
+    let source = r#"{"resolved":{"scheme":"F a","measures":[],"nominals":[{
+        "identity":"palette.F","kind":"type_family","params":["a"],
+        "parameters":[{"name":"a","kind":"Type","implicit":false}],
+        "constructors":null,"refinement":null}]}}"#;
+    let validate = |s: &str| check_resolved(json::parse_unique(s).unwrap().as_object().unwrap());
+    validate(source).unwrap();
+    for invalid in [
+        source.replace("type_family", "unrecognized"),
+        source.replace("constructors\":null", "constructors\":[]"),
+        source.replace("refinement\":null", "refinement\":{}"),
+        source.replace("refinement\":null", "refinement\":null,\"usage\":[]"),
+    ] {
+        assert!(validate(&invalid).is_err(), "{invalid}");
+    }
 }
 
 fn check_law_syntax(syntax: &Json) -> Result<(), String> {

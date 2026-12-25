@@ -26,6 +26,7 @@ import cinch/ownership (term-uses-id)
 import cinch/report
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
+import cinch/runtime-ir/byte-access (bytes-fast-path)
 import cinch/runtime-ir/family-spec (type-is-closed)
 import cinch/runtime-ir/llvm (
   StaticAddress, StaticBits, StaticWord, all-i64-llvms, class-vector, constructor-tag, count-op,
@@ -37,7 +38,7 @@ import cinch/runtime-ir/llvm (
 )
 import cinch/runtime-ir/ownership (
   apply-words, array-argument-classes, array-head-class, clause-pattern-irrefutable,
-  constructor-call-context, count-line, deferred-constructor, erased-constructor-call,
+  constructor-call-context, count-line, erased-constructor-call,
   fast-bytes-builtin, foreign-marshal-one, foreign-null-message, knot-local, knot-pointer,
   knot-read, lookup-hints, name-listed, term-fields, term-types, typed-arguments, unwrap-let-var,
   val-refusal, wide-refusal
@@ -109,16 +110,14 @@ export TrmcStep (..), all-clause-patterns-irrefutable, all-i64-types, allocate-k
   trmc-borrow-loop-safe, trmc-step-parts, trmc-worker-eligible, typed-call-fastcc,
   unboxed-flat-bindings, unboxed-owner, value-field-types, value-param-llvms, value-sret-info,
   value-types, wide-knot, worker-open-isa, worker-uses-arena, wrapping-word-worker, ww-bind-params,
-  ww-flatten-args, ww-param-llvms, zeros
+  ww-param-llvms, zeros
 
 export value-signature
 
 program-consumed-params: ProgramInfo -> HashMap String (list/List Bool)
-program-consumed-params info = case program-ownership info of
-  OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> consumed
+program-consumed-params info = (program-ownership info).consumed
 program-arena-phases: ProgramInfo -> HashMap String Bool
-program-arena-phases info = case program-ownership info of
-  OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> arenas
+program-arena-phases info = (program-ownership info).arenas
 function-hints: ProgramInfo -> String -> FunctionHints
 function-hints info name = case info of
   ProgramInfo datas descriptions instances (BindingIndex callable foreigns (Some hints) definitions borrows origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request -> lookup-hints name hints
@@ -562,81 +561,10 @@ bytes-access-worker-ex w op drop-buf =
     else if op == "loadLe64" || op == "loadLe64At" || op == "storeLe64" || op == "storeLe64At" then 8
     else if op == "loadU128" || op == "loadU128At" || op == "storeU128" || op == "storeU128At" then 16
     else 1) in
-  let check-kind = is-write || op == "len" || op == "get" in
   let (w0, idx-word) = if is-len then (w, "") else if nat-idx then nat-to-i64-fast w "%arg1" else (w, "%arg1") in
   let (w1, val-word) = if op == "set" then nat-to-i64-fast w0 "%arg2" else (w0, "%arg2") in
-  let (w2, payload-l) = fresh w1 "bpay" in let (w3, slow-l) = fresh w2 "bslow" in
-  let (w4, is-null) = fresh w3 "%v" in
-  let (w5, payload) = (if check-kind then
-    let (a0, hdr-l) = fresh w4 "bhdr" in let (a1, p) = fresh a0 "%ptr" in
-    let (a2, hp) = fresh a1 "%ptr" in let (a3, hdr) = fresh a2 "%v" in
-    let (a4, sh) = fresh a3 "%v" in let (a5, kind) = fresh a4 "%v" in
-    let base = (insn5 (insn5 (insn5 (insn5 (insn3 (line-label (insn-parts (insn3 a5 "  " is-null " = icmp eq i64 %arg0, 0") ["  br i1 ", is-null, ", label %", slow-l, ", label %", hdr-l, ", !prof !7"]) hdr-l) "  " p " = inttoptr i64 %arg0 to ptr") "  " hp " = getelementptr i8, ptr " p ", i64 -8") "  " hdr (if program-concurrent (writer-program w4) then " = load atomic i64, ptr " else " = load i64, ptr ") hp (if program-concurrent (writer-program w4) then " monotonic, align 8" else ", align 8")) "  " sh " = lshr i64 " hdr ", 35") "  " kind " = and i64 " sh ", 31") in
-    if is-write then
-      let (b0, ok) = fresh base "%v" in
-      ((line-label (insn-parts (insn5 b0 "  " ok " = icmp eq i64 " kind ", 8") ["  br i1 ", ok, ", label %", payload-l, ", label %", slow-l, ", !prof !6"]) payload-l), p)
-    else
-      let (b0, d1) = fresh base "%v" in let (b1, ok1) = fresh b0 "%v" in
-      let (b2, d2) = fresh b1 "%v" in let (b3, ok2) = fresh b2 "%v" in let (b4, ok) = fresh b3 "%v" in
-      ((line-label (insn-parts (insn6 (insn5 (insn5 (insn5 (insn5 b4 "  " d1 " = sub i64 " kind ", 8") "  " ok1 " = icmp ule i64 " d1 ", 1") "  " d2 " = sub i64 " kind ", 19") "  " ok2 " = icmp ule i64 " d2 ", 1") "  " ok " = or i1 " ok1 ", " ok2) ["  br i1 ", ok, ", label %", payload-l, ", label %", slow-l, ", !prof !6"]) payload-l), p)
-  else
-    let (a0, p) = fresh w4 "%ptr" in
-    ((insn3 (line-label (insn-parts (insn3 a0 "  " is-null " = icmp eq i64 %arg0, 0") ["  br i1 ", is-null, ", label %", slow-l, ", label %", payload-l, ", !prof !7"]) payload-l) "  " p " = inttoptr i64 %arg0 to ptr"), p)) in
-  let (w6, blen) = fresh w5 "%v" in
-  let w7 = insn5 w6 "  " blen " = load i64, ptr " payload ", align 8, !tbaa !3, !range !8" in
-  let w8 = (if is-len then w7 else
-    let (c0, access-l) = fresh w7 "bacc" in
-    let (c1, in-range) = (if width == 1 then
-      let (d0, cmp) = fresh c0 "%v" in
-      (insn6 d0 "  " cmp " = icmp ult i64 " idx-word ", " blen, cmp)
-    else
-      let
-        (d0, fits) = fresh c0 "%v"
-        (d1, end) = fresh d0 "%v"
-        (d2, le) = fresh d1 "%v"
-        (d3, both) = fresh d2 "%v"
-        nonnegative = insn5 d3 "  " fits " = icmp sge i64 " idx-word ", 0"
-        advanced = insn6 nonnegative "  " end " = add i64 " idx-word ", " (nat-to-string width)
-        bounded = insn6 advanced "  " le " = icmp ule i64 " end ", " blen
-      in (insn6 bounded "  " both " = and i1 " fits ", " le, both)) in
-    let (c2, valid) = (if op == "set" then
-      let (d0, bv) = fresh c1 "%v" in let (d1, both) = fresh d0 "%v" in
-      ((insn6 (insn5 d1 "  " bv " = icmp ule i64 " val-word ", 255") "  " both " = and i1 " in-range ", " bv), both)
-    else (c1, in-range)) in
-    (line-label (insn-parts c2 ["  br i1 ", valid, ", label %", access-l, ", label %", slow-l, ", !prof !6"]) access-l)) in
-  let (w9, result) = (if is-len then (w8, blen) else
-    let (e0, data-at) = fresh w8 "%ptr" in let (e1, dptr) = fresh e0 "%ptr" in let (e2, at) = fresh e1 "%ptr" in
-    let ptr-align = if program-wasm32 (writer-program e2) then "4" else "8"
-        loaded-ptr = (insn6 (insn-parts (insn5 e2 "  " data-at " = getelementptr i8, ptr " payload ", i64 8") ["  ", dptr, " = load ptr, ptr ", data-at, ", align ", ptr-align, ", !tbaa !3"]) "  " at " = getelementptr i8, ptr " dptr ", i64 " idx-word)
-    in if is-write then
-      if width == 1 then
-        let (f0, b8) = fresh loaded-ptr "%v" in
-        ((insn5 (insn5 f0 "  " b8 " = trunc i64 " val-word " to i8") "  store i8 " b8 ", ptr " at ", align 1, !tbaa !5"), "0")
-      else if width == 4 then
-        let (f0, b32) = fresh loaded-ptr "%v" in
-        ((insn5 (insn5 f0 "  " b32 " = trunc i64 " val-word " to i32") "  store i32 " b32 ", ptr " at ", align 1, !tbaa !5"), "0")
-      else if width == 8 then
-        (insn5 loaded-ptr "  store i64 " val-word ", ptr " at ", align 1, !tbaa !5", "0")
-      else
-        (insn5 loaded-ptr "  store i128 " val-word ", ptr " at ", align 1, !tbaa !5", "0")
-    else
-      if width == 1 then
-        let (f0, b8) = fresh loaded-ptr "%v" in let (f1, fr) = fresh f0 "%v" in let (f2, ext) = fresh f1 "%v" in
-        ((insn5 (insn4 (insn5 f2 "  " b8 " = load i8, ptr " at ", align 1, !tbaa !5") "  " fr " = freeze i8 " b8) "  " ext " = zext i8 " fr " to i64"), ext)
-      else if width == 4 then
-        let (f0, b32) = fresh loaded-ptr "%v" in let (f1, fr) = fresh f0 "%v" in let (f2, ext) = fresh f1 "%v" in
-        ((insn5 (insn4 (insn5 f2 "  " b32 " = load i32, ptr " at ", align 1, !tbaa !5") "  " fr " = freeze i32 " b32) "  " ext " = zext i32 " fr " to i64"), ext)
-      else if width == 8 then
-        let (f0, b64) = fresh loaded-ptr "%v" in let (f1, fr) = fresh f0 "%v" in
-        ((insn4 (insn5 f1 "  " b64 " = load i64, ptr " at ", align 1, !tbaa !5") "  " fr " = freeze i64 " b64), fr)
-      else
-        let
-          (f0, lanes) = fresh loaded-ptr "%v"
-          (f1, fr) = fresh f0 "%v"
-          (f2, word) = fresh f1 "%v"
-          loaded = insn5 f2 "  " lanes " = load <16 x i8>, ptr " at ", align 1, !tbaa !5"
-          frozen = insn4 loaded "  " fr " = freeze <16 x i8> " lanes
-        in (insn5 frozen "  " word " = bitcast <16 x i8> " fr " to i128", word)) in
+  let (w2, slow-l) = fresh w1 "bslow" in
+  let (w9, result) = bytes-fast-path w2 op "%arg0" idx-word val-word slow-l in
   let (w10, done-l) = fresh w9 "bdone" in
   let (w11, slow-r) = fresh w10 "%v" in
   let slow-call = (if is-len then cat ["  ", slow-r, " = call i64 @cinch_bytes_len(i64 %arg0) cold"]
@@ -1449,31 +1377,11 @@ cpr-emit-insert w agg-ty acc typed index = case typed of
     let (w1, next) = fresh w "%cpr" in
     let w2 = insn-parts w1 ["  ", next, " = insertvalue ", agg-ty, " ", acc, ", ", ty, " ", val, ", ", nat-to-string index] in
     cpr-emit-insert w2 agg-ty next rest (index + 1)
-ww-flatten-args: list/List Local -> list/List WwParam -> list/List CoreTerm -> Option (list/List CoreTerm)
-ww-flatten-args locals wparams args = case (wparams, args) of
-  ([], []) -> Some []
-  (WwKeep _ _ _ : more-p, arg : more-a) -> (case ww-flatten-args locals more-p more-a of
-    Some rest -> Some (arg : rest)
-    None -> None)
-  (WwUnboxed cname flat llvms : more-p, arg : more-a) ->
-    let k = length-nat flat in
-    let matched = (case erased-constructor-call arg [] of
-          Some (aname, actuals, cargs) | aname == cname && length-nat cargs == k -> Some cargs
-          other -> case arg of
-            CLocal _ _ id _ [] -> (case deferred-constructor id locals of
-              Some (aname, actuals, cargs) | aname == cname && length-nat cargs == k -> Some cargs
-              other2 -> None)
-            other2 -> None) in
-    (case (matched, ww-flatten-args locals more-p more-a) of
-      (Some cargs, Some rest) -> Some (cargs <> rest)
-      other -> None)
-  other -> None
-
 ww-param-llvms: list/List WwParam -> list/List String
 ww-param-llvms wparams = case wparams of
   [] -> []
   (WwKeep _ _ ty) : rest -> ty : (ww-param-llvms rest)
-  (WwUnboxed _ _ llvms) : rest -> llvms <> ww-param-llvms rest
+  (WwUnboxed _ _ llvms _) : rest -> llvms <> ww-param-llvms rest
 
 ww-bind-params: list/List WwParam -> Nat -> (list/List Local, list/List Local)
 ww-bind-params wparams slot = case wparams of
@@ -1486,7 +1394,7 @@ ww-bind-params wparams slot = case wparams of
     let reg = cat ["%arg", nat-to-string slot] in
     let (blocs, broots) = ww-bind-params rest (slot + 1) in
     (blocs, (Discard ty reg) : broots)
-  (WwUnboxed _ flat _) : rest ->
+  (WwUnboxed _ flat _ _) : rest ->
     let (flocs, next-slot) = unboxed-flat-bindings flat slot in
     let froots = ww-flat-roots flat slot in
     let (blocs, broots) = ww-bind-params rest next-slot in

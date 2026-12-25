@@ -1,0 +1,82 @@
+-- expect: run 0
+-- modules: fixture/provider.cinch
+import fixture/provider
+import data/machine (eq-i64, wrapping-add-i64, wrapping-sub-i64)
+
+-- A local product has different selected offsets and reversed arithmetic
+-- operands. Picking the first two fields or swapping them changes the result.
+data Tile | Tile: I64 -> I64 -> I64 -> I64 -> Tile
+
+#[noinline]
+cost: Tile -> I64
+cost (Tile _ b d _) = wrapping-sub-i64 d b
+
+#[noinline]
+local: Tile -> I64
+local tile = wrapping-add-i64 (cost tile) 1
+
+#[noinline]
+score: Packet -> I64
+score (Packet a _ _ d _ _) = wrapping-add-i64 a d
+
+#[noinline]
+bridge: Packet -> I64
+bridge row = wrapping-add-i64 (score row) 1
+
+-- Each arm demands two fields, but the demand is conditional. The caller
+-- must keep both boxes intact until the branch chooses a strict wrapper.
+#[noinline]
+barrier: Bool -> Packet -> Tile -> I64
+barrier enabled row tile = if enabled then bridge row else local tile
+
+#[noinline]
+guarded: Bool -> Packet -> I64
+guarded take row =
+  if take then case row of
+    Packet a _ _ d _ _ -> wrapping-add-i64 a d
+  else 13
+
+#[noinline]
+consume: (Packet -> I64) -> Packet -> I64
+consume f row = case row of
+  Packet a _ _ d _ _ -> wrapping-add-i64 (f row) (wrapping-add-i64 a d)
+
+-- None has no payload to dereference.
+#[noinline]
+optional: Option Packet -> I64
+optional item = case item of
+  None -> 29
+  Some (Packet a _ _ d _ _) -> wrapping-add-i64 a d
+
+#[repr(value)]
+data Cells = { left: I64, right: I64 }
+
+#[noinline]
+update!: Mut Cells -> I64 -> [IO r] I64
+update! p n = do
+  let before = p.left
+  refSet p.left n
+  pure (wrapping-add-i64 before p.left)
+
+main: [IO r] Int
+main = do
+  n <- supply 7
+  let row = produce n
+  let t = local (Tile 2 n 30 40)
+  let tile = Tile n 4 41 2
+  let x = barrier (eq-i64 n 7) row tile
+  let alt = barrier (eq-i64 n 8) row tile
+  let y = guarded (eq-i64 n 7) row
+  let z = guarded (eq-i64 n 8) row
+  let present = optional (if eq-i64 n 7 then Some row else None)
+  let absent = optional (if eq-i64 n 8 then Some row else None)
+  let other = through consume row
+  -- A discarded field must not discard the effect computing its value.
+  unused <- observe 23
+  let direct = score (Packet n unused 3 4 5 6)
+  _ <- observe other
+  withLocal (Cells n 2) (\p -> do
+    changed <- update! p 17
+    pure (if eq-i64 t 24 && eq-i64 alt 38 && eq-i64 x 46 && eq-i64 y 45 && eq-i64 z 13 &&
+          eq-i64 present 45 && eq-i64 absent 29 && eq-i64 direct 11 &&
+          eq-i64 changed 24 && eq-i64 p.left 17 then 0 else 1))

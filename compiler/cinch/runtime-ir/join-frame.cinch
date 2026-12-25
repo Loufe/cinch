@@ -1,0 +1,42 @@
+-- A parBoth invocation borrows each callback through the completion
+-- barrier. An anonymous thunk with entirely raw captures can therefore
+-- live in the caller's frame. Never apply this to escaping lambdas.
+import cinch/runtime-ir/alloc (closure-with, request-demand)
+import cinch/runtime-ir/cache (StubDemand)
+import cinch/runtime-ir/llvm (
+  apply-ret-needs-sret, description-escaped, description-field, request-shape-for,
+  static-header, store-fields
+)
+import cinch/runtime-ir/plan (Writer, cat, fresh, insn-parts, insn5, symbol)
+import cinch/type/syntax (UType)
+import data/list (all, length-nat)
+import data/list as list
+import text/lex/token (Span)
+import text/show (nat-to-string)
+
+export scoped-thunk
+
+-- Only a fully saturated, single argument call. The app stub consumes a
+-- reference. Use the same non-counted header as a static closure so that
+-- duplication, publication and both drops are no-ops. The mark walk stops
+-- at such a header, hence the strict exclusion of all managed captures.
+scoped-thunk: Span -> String -> list/List Nat -> Nat -> list/List UType -> list/List String -> Writer -> (Writer, String)
+scoped-thunk sp name classes result types values w =
+  let saved = length-nat values
+  in if saved > 0 && saved <= 12 && length-nat classes == saved + 1
+        && all (\c -> c == 0) classes && not (apply-ret-needs-sret result) then
+    (case request-shape-for sp classes result w of
+      (planned, shape) | not (description-escaped shape) ->
+        let demanded = request-demand (StubDemand name classes result) planned
+            (one, slot) = fresh demanded "%fslot.action"
+            (two, payload) = fresh one "%action"
+            (three, word) = fresh two "%v"
+            reserved = insn-parts three ["  ", slot, " = alloca [", nat-to-string (4 + saved), " x i64], align 8"]
+            header = nat-to-string (static-header 2 (description-field shape))
+            initialized = insn-parts reserved ["  store i64 ", header, ", ptr ", slot, ", align 8"]
+            addressed = insn5 initialized "  " payload " = getelementptr i64, ptr " slot ", i64 1"
+            code = cat ["ptrtoint (ptr ", symbol (cat [name, ".app"]), " to i64)"]
+            filled = store-fields addressed payload 0 (code : nat-to-string (saved + 1) : nat-to-string saved : values)
+        in (insn5 filled "  " word " = ptrtoint ptr " payload " to i64", word)
+      _ -> closure-with sp name classes result types values w)
+  else closure-with sp name classes result types values w

@@ -1,0 +1,164 @@
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (CApply, CApplyEff, CIf, CInt, CLet, CLocal, CPVar, CUse, CoreTerm)
+import cinch/partial-eval/constant (constant-call)
+import cinch/nominal (GlobalSymbol)
+import cinch/partial-eval/domain (pe-bool-term, pe-bool-ty)
+import cinch/partial-eval/env (pe-build-tables, pe-empty-env, pe-mk-cinch-prim2)
+import cinch/partial-eval/online (pe-term)
+import cinch/lambda-set/analysis (
+  LssCtx, LssDefInfo, LssLam, LssLamKnown, LssLamOpen, LssLamSet, LssState, LssVal, LssCtorKnown, LssDictKnown, lss-closure-is-info
+)
+import cinch/lambda-set/rewrite (lss-rw-term)
+import cinch/lambda-set/selector (prefer-selector, record-selector)
+import cinch/lambda-set/uniform (literal-result)
+import cinch/type (mono)
+import cinch/type/syntax (KEffect, KType, UArg, UCon, UEnd, UFun, UFunEff, URow, UType)
+import data/hash-map (empty, insert)
+import text/lex/token (Span)
+
+sp: Span
+sp = Span 0 0 1 1
+nat: UType
+nat = UCon "Nat" KType
+row: UType
+row = URow (UArg (UCon "IO" KEffect) UEnd)
+fn-ty: UType
+fn-ty = UFunEff nat row nat
+
+info: String -> String -> LssDefInfo
+info name n =
+  let term = CLet sp nat 9 "x" (mono nat) (CInt sp nat "6") (CInt sp nat n)
+  in LssDefInfo name fn-ty 1 [nat] nat True True False (literal-result term) None None
+
+propagated: LssLamSet -> String -> Bool
+propagated choices n =
+  let defs = insert "a" (info "a" "7") (insert "b" (info "b" n) empty)
+      ctx = LssCtx empty defs empty empty empty empty empty empty
+      st = LssState empty empty empty empty empty empty False "" None
+      env = insert 1 (LssVal choices (LssCtorKnown []) (LssDictKnown [])) empty
+      call = CApplyEff sp nat row (CLocal sp fn-ty 1 "f" []) (CInt sp nat "0")
+      t = CLet sp nat 2 "r" (mono nat) call (CLocal sp nat 2 "r" [])
+  in case lss-rw-term ctx st env empty empty empty True 10 0 t of
+    (CLet _ _ 10 _ _ (CApplyEff _ _ _ _ _) (CLet _ _ 2 _ _ (CInt _ _ "7") _), _, 11, _, _) -> True
+    _ -> False
+
+-- Exercise the constant evaluator without front-end normalization,
+-- including inputs that would be unsound to discard.
+word: UType
+word = UCon "I64" KType
+
+number: String -> CoreTerm
+number text = CInt sp word text
+
+arg: CoreTerm
+arg = CLocal sp word 1 "arg" []
+
+at-max: CoreTerm -> Option CoreTerm
+at-max body = constant-call (CoreClause sp [CPVar sp word 1 "arg"] body) [number "9223372036854775807"]
+
+declines: CoreTerm -> Bool
+declines body = case at-max body of
+  None -> True
+  _ -> False
+
+-- A tail callback can receive the result of a nullary producer after
+-- contification. Only a proven producer should make the input constant.
+through-producer: CoreTerm -> Bool
+through-producer body =
+  let producer = CoreDefinition sp "source" (mono word) [] [] [] [CoreClause sp [] body]
+      add = pe-mk-cinch-prim2 sp "cinch.prim.wrappingAddI64" word word word arg (number "12")
+      callback = CoreDefinition sp "target" (mono (UFun word word)) [] [] [] [CoreClause sp [CPVar sp word 1 "arg"] add]
+      tables = pe-build-tables [] [producer, callback]
+      rhs = CUse sp word (GlobalSymbol "source") "value" []
+      head = CUse sp (UFun word word) (GlobalSymbol "target") "value" []
+      term = CLet sp word 2 "x" (mono word) rhs (CApply sp word head (CLocal sp word 2 "x" []))
+  in case pe-term tables pe-empty-env 64 term of
+    CInt _ _ "23" -> True
+    _ -> False
+
+checks: Bool
+checks =
+  let add = pe-mk-cinch-prim2 sp "cinch.prim.wrappingAddI64" word word word arg (number "1")
+      bool = UCon "Bool" KType
+      tmp = CLocal sp word 2 "tmp" []
+      sign = pe-mk-cinch-prim2 sp "cinch.prim.ltI64" word word bool tmp (number "0")
+      nested = CLet sp word 2 "tmp" (mono word) add (CIf sp word sign tmp (number "0"))
+      io-call = CApplyEff sp word row (CLocal sp (UFunEff word row word) 3 "io" []) arg
+      divzero = pe-mk-cinch-prim2 sp "cinch.prim.rawSdivI64" word word word arg (number "0")
+      fake = CUse sp (UFun word (UFun word word)) (GlobalSymbol "cinch.prim.wrappingAddI64") "foreign" []
+      forged = CApply sp word (CApply sp (UFun word word) fake arg) (number "1")
+  in case at-max nested of
+    Some (CInt _ _ "-9223372036854775808") ->
+      declines (CLet sp word 2 "unused" (mono word) io-call (number "7")) &&
+      declines (CLet sp word 2 "unused" (mono word) divzero (number "7")) &&
+      declines forged && declines tmp &&
+      through-producer (number "11") &&
+      (if through-producer (CUse sp word (GlobalSymbol "source") "value" []) then False else True) &&
+      (case constant-call (CoreClause sp [CPVar sp word 1 "arg"] add) [arg] of None -> True; _ -> False)
+    _ -> False
+
+predicate-info: String -> Bool -> LssDefInfo
+predicate-info name result =
+  let body = pe-bool-term sp result
+      clause = CoreClause sp [CPVar sp word 2 "x"] body
+  in LssDefInfo name (UFun word pe-bool-ty) 1 [word] pe-bool-ty True True False (Some body) (Some clause) None
+
+-- Ignoring x does not make evaluating the argument optional. Require one
+-- strict IO binding before the test and the correct target in both polarities.
+one-test: Bool -> Bool
+one-test value =
+  let defs = insert "a" (predicate-info "a" value)
+               (insert "b" (predicate-info "b" (if value then False else True))
+                 (insert "c" (predicate-info "c" value) empty))
+      ctx = LssCtx empty defs empty empty empty empty empty empty
+      st = LssState empty empty empty empty empty empty False "" None
+      choices = LssLamKnown [LssLam "a" 0, LssLam "b" 0, LssLam "c" 0]
+      env = insert 1 (LssVal choices (LssCtorKnown []) (LssDictKnown [])) empty
+      operand = CApplyEff sp word row (CLocal sp (UFunEff word row word) 3 "io" []) (number "1")
+      call = CApply sp pe-bool-ty (CLocal sp (UFun word pe-bool-ty) 1 "f" []) operand
+  in case lss-rw-term ctx st env empty empty empty True 10 0 call of
+    (CLet _ _ 10 _ _ (CApplyEff _ _ _ _ _) (CIf _ _ cond yes no), _, 11, _, _) ->
+      case (lss-closure-is-info cond, yes, no) of
+        (Some (1, "b", None), CUse _ _ (GlobalSymbol "False") _ _, CUse _ _ (GlobalSymbol "True") _ _) -> value
+        (Some (1, "b", None), CUse _ _ (GlobalSymbol "True") _ _, CUse _ _ (GlobalSymbol "False") _ _) -> if value then False else True
+        _ -> False
+    _ -> False
+
+choice: String -> String -> String -> CoreTerm -> CoreTerm
+choice first second index selector =
+  let ty = UFun word word
+      f = (\name -> CUse sp ty (GlobalSymbol name) "value" [])
+      test = (\x n -> pe-mk-cinch-prim2 sp "cinch.prim.eqI64" word word pe-bool-ty x (number n))
+  in CIf sp ty (test arg "0") (f first) (CIf sp ty (test selector index) (f second) (f "a"))
+
+selector-checks: Bool
+selector-checks =
+  let normal = [LssLam "a" 0, LssLam "b" 0, LssLam "c" 0]
+      wanted = choice "c" "b" "1" arg
+      competing = choice "b" "c" "1" arg
+      ranks = record-selector wanted empty
+      keeps = (\index -> case prefer-selector index normal of
+        [LssLam "a" 0, LssLam "b" 0, LssLam "c" 0] -> True
+        _ -> False)
+  in case prefer-selector (record-selector wanted ranks) normal of
+    [LssLam "c" 0, LssLam "b" 0, LssLam "a" 0] ->
+      keeps (record-selector competing ranks) &&
+      keeps (record-selector wanted (record-selector competing empty)) &&
+      keeps (record-selector (choice "c" "b" "2" arg) empty) &&
+      keeps (record-selector (choice "c" "b" "1" (CLocal sp word 2 "other" [])) empty) &&
+      keeps (record-selector (choice "c" "c" "1" arg) empty) &&
+      (case prefer-selector ranks [LssLam "a" 0, LssLam "b" 1, LssLam "c" 0] of
+        [LssLam "a" 0, LssLam "b" 1, LssLam "c" 0] -> True
+        _ -> False)
+    _ -> False
+
+main: [IO] Int
+main =
+  let both = [LssLam "a" 0, LssLam "b" 0]
+  in if propagated (LssLamKnown both) "7" then
+       if propagated (LssLamKnown both) "8" then 2
+       else if propagated (LssLamOpen both) "7" then 3
+       else if propagated (LssLamKnown []) "7" then 4
+       else if propagated (LssLamKnown [LssLam "missing" 0]) "7" then 5
+       else if checks then (if one-test True && one-test False then (if selector-checks then 0 else 8) else 7) else 6
+     else 1

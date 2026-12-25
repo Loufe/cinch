@@ -1,0 +1,54 @@
+-- CT-201. Keep callbacks observable and put a second effect behind a
+-- branch on their result. The driver checks every argument and the order.
+import data/machine (bit-and-i64, eq-i64, wrapping-add-i64, wrapping-sub-i64)
+
+foreign import ccall "uniform_start" begin: [IO] I64
+foreign import ccall "uniform_even" visit-even: I64 -> [IO] I64
+foreign import ccall "uniform_odd" visit-odd: I64 -> [IO] I64
+foreign import ccall "uniform_miss" record-miss: I64 -> [IO] I64
+foreign import ccall "uniform_end" finish: I64 -> [IO] I64
+
+#[noinline]
+left: I64 -> [IO] I64
+left n = do
+  _seen <- visit-even n
+  7
+
+#[noinline]
+right: I64 -> [IO] I64
+right n = do
+  _seen <- visit-odd n
+  {{other}}
+
+-- begin indirect
+#[noinline]
+invoke: (I64 -> [IO] I64) -> I64 -> [IO] I64
+invoke chosen n = do
+  {{binding}} <- chosen n
+  {{consume}}
+
+step: I64 -> [IO] I64
+step n = invoke (if eq-i64 (bit-and-i64 n 1) 0 then left else right) n
+
+-- begin local
+step: I64 -> [IO] I64
+step n = do
+  let chosen = if eq-i64 (bit-and-i64 n 1) 0 then left else right
+  {{binding}} <- chosen n
+  {{consume}}
+
+-- end dispatch
+#[diverges]
+loop: I64 -> I64 -> [IO] I64
+loop n acc =
+  if eq-i64 n 0 then acc
+  else do
+    value <- step n
+    loop (wrapping-sub-i64 n 1) (wrapping-add-i64 acc value)
+
+main: [IO] Int
+main = do
+  count <- begin
+  total <- loop count 0
+  _done <- finish total
+  0

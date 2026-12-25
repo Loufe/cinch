@@ -1,133 +1,320 @@
--- Property definitions inside a `machine` block.
---
---     machine M                    machine M
---       state = S                    state = S
---       #[invariant]        ==>    #[invariant(M)]
---       ok: S -> Bool              ok: S -> Bool
---       ok s = ...                 ok s = ...
---
--- Inside the block, a property's attribute leaves out the machine's name. So
--- the definition's tokens move after the block, with the name filled in, and
--- the parser reads them as ordinary declarations. `#[refines(A)]` and
--- `#[measure(..)]` do not name the machine in either place and stay as written.
-
+-- Machine fields and property definitions share a layout block. Keep the
+-- properties separate until the complete machine is available, then emit the
+-- same signature, contract and ordinary equations as the standalone form.
 import algebra/semigroup
-import cinch/parse/expr (at-boundary)
-import cinch/parse/pattern (parse-value-name)
+import cinch/ast (
+  ContractFormula, DConditional, DContract, DFun, DInlineHint, DMachine,
+  DRefines, DSig, DUnmodeled, Decl, EVar, Expr, MkMachineSyntax, MkRefinesSyntax, TFun, TName,
+  decl-spine
+)
+import cinch/parse/expr (
+  MachineDraft, MkMachineDraft, empty-machine-draft, finish-machine, parse-ctor-name, parse-expr,
+  parse-name-bracket-list
+)
+import cinch/parse/pattern (expect-punct-t, expect-word-t)
+import cinch/parse/pragma (liveness-attribute, parse-sig-or-eq)
 import cinch/parse/token (
-  field-attribute-tail, is-boundary-tok, list-start-span, strip-attr-parens, take-region
+  Fix, attribute-argument, recover-decl, str-nat, strip-attr-parens
 )
-import cinch/parse/type (POk, is-punct-t, sp-of, token-budget)
-import data/bool
-import data/bytes
-import data/list
-import data/nat
-import data/option (None, Option, Some, is-some)
-import data/option as option
-import data/result as result
-import data/string hiding (
-  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
-  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
-)
-import function/combinators (fst, snd)
-import text/lex (LToken, TAttr, TPunct, TVar, Token, lt-token, mk-ltoken)
-import text/lex/token (Span)
-import text/scan (string-contains, string-split-on, string-starts-with, string-strip)
+import cinch/parse/type (PBad, POk, Ps, parse-type, sp-of, token-budget)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import data/list (List, Nil, Cons, all, any, elem, filter-map, foldl, map, partition, reverse)
+import data/option (is-some)
+import text/lex (LToken, Span, TAttr, TEOF, TInt, TPunct, TVar, lt-token, lt-virtual)
+import text/scan (string-drop, string-index-of, string-starts-with, string-strip, string-take)
 
-export hoist-properties
+export machine-property, parse-machine, recurrence-hint
 
--- `body` is the tokens after the machine's `{`. Returns them with the property
--- definitions moved after the `}`, or the place and reason of the first
--- definition or attribute that is not allowed in the block.
-hoist-properties: String -> List LToken -> Bytes -> Result (Span, String) (List LToken)
-hoist-properties machine body src =
-  let (items, end) = split-items (token-budget body src) body
-  in case sort-items machine [] None items of
-    Err problem -> Err problem
-    Ok (clauses, definitions) -> Ok (case end of
-      -- Text right after the `}` is an error. Leave the tokens alone then: the
-      -- definitions moved in between would hide it.
-      close : rest | is-punct-t (lt-token close) "}" && at-boundary rest -> lines clauses <> (close : lines definitions <> rest)
-      _ -> body)
+orphan-measure: Span -> Decl
+orphan-measure site = DUnmodeled site "`#[measure(g)]` has no `#[refines(A)]`: a stuttering rank measures a refinement's silent steps"
 
--- The items of a block, and the tokens from its `}` on. An attribute is an item
--- of its own.
-#[decreases(fuel)]
-split-items: Nat -> List LToken -> (List (List LToken), List LToken)
-split-items fuel toks =
-  if fuel == 0 then ([], toks)
-  else case toks of
-    first : rest | is-attribute (lt-token first) -> add-item [first] (split-items (fuel - 1) (field-attribute-tail rest))
-    _ -> case take-region is-boundary-tok toks of
-      (item, separator : rest) | is-punct-t (lt-token separator) ";" -> add-item item (split-items (fuel - 1) rest)
-      (item, end) -> ([item], end)
+-- A standalone measure modifies a refinement. It must not be discarded
+-- as macro metadata, even if it precedes the view attribute.
+machine-property: List (String, Fix) -> Span -> String -> List String -> Decl -> List Decl -> Option Decl
+machine-property fix site attr modifiers d declarations =
+  let attach = \claim mods -> property-declaration fix site claim mods d declarations
+  in case (strip-attr-parens attr, modifiers) of
+    (Some ("measure", arg), _) | arg == None || arg == Some "" ->
+      Some (DUnmodeled site "`#[measure(g)]` names the stuttering rank function `g`")
+    (Some ("measure", _), [view]) | is-some (attribute-argument "refines" view) -> attach view [attr]
+    (Some ("measure", _), _) -> Some (orphan-measure site)
+    (_, [modifier]) | is-some (attribute-argument "measure" modifier) && not (is-some (attribute-argument "refines" attr)) ->
+      Some (orphan-measure site)
+    _ -> attach attr modifiers
 
-add-item: List LToken -> (List (List LToken), List LToken) -> (List (List LToken), List LToken)
-add-item item split = (item : fst split, snd split)
+-- Keep the named predicate in the program. The model checker evaluates the
+-- same function as callers do, through the ordinary contract elaborator.
+property-declaration: List (String, Fix) -> Span -> String -> List String -> Decl -> List Decl -> Option Decl
+property-declaration fix site attr modifiers d declarations =
+  let property = attribute-argument "invariant" attr
+      live = attribute-argument "liveness" attr
+      deadlock = attribute-argument "deadlock-free" attr
+      refinement = attribute-argument "refines" attr
+      bad = DUnmodeled site "expected a machine property signature"
+  in case (property, live, deadlock, refinement) of
+    (None, None, None, None) -> case (attribute-argument "stable" attr, modifiers, d) of
+      (Some machine, [], DSig _ name (TFun _ _ _)) -> Some (DContract site "stability" name machine [ContractFormula site "stable" (EVar site name)])
+      (Some _, _, _) -> Some bad
+      _ -> None
+    other -> Some (case d of
+      DSig _ name (TFun _ domain _) -> case (other, modifiers) of
+        ((Some machine, _, _, _), []) -> DContract site "safety" name machine [ContractFormula site "always" (EVar site name)]
+        ((_, Some argument, _, _), []) -> case liveness-attribute "liveness" site name argument fix of
+          Ok (machine, clauses) -> DContract site "liveness" name machine clauses
+          Err msg -> DUnmodeled site msg
+        ((_, _, Some machine, _), []) -> DContract site "safety" name machine [ContractFormula site "deadlock_free" (EVar site name)]
+        ((_, _, _, Some target), rest) -> case (domain, rest) of
+          (TName _ state, []) -> machine-view site declarations state target name None
+          (TName _ state, [measure]) -> case attribute-argument "measure" measure of
+            Some rank -> machine-view site declarations state target name (Some (EVar site rank))
+            None -> bad
+          _ -> bad
+        _ -> bad
+      _ -> bad)
 
-is-attribute: Token -> Bool
-is-attribute token = case token of
-  TAttr _ -> True
-  _ -> False
+-- `#[recurrence(M, fair = [...])]` on a machine of this block states
+-- `recur (P)`. The same attribute naming a definition is the depth-bound
+-- form and is left to that reading. The hint carries the target, then the
+-- whole argument on a second line when clauses follow the target.
+recurrence-hint: List (String, Fix) -> Span -> String -> String -> List Decl -> Decl
+recurrence-hint fix site name value declarations =
+  let written = string-drop 11 value
+      (target, argument) = case string-index-of "\n" written of
+        Some cut -> (string-take cut written, string-drop (nat-to-u64-clamped (u64-to-nat-clamped cut + 1)) written)
+        None -> (written, written)
+      names-machine = any (\item -> case unwrap-machine item of DMachine _ declared _ -> declared == target; _ -> False) declarations
+      names-definition = any (\item -> case item of DFun _ declared _ -> declared == target; _ -> False) declarations
+      hint = DInlineHint site name (Ok ("recurrence:" <> target))
+  -- Parse clauses before target lookup can discard them. Keep clauses
+  -- intact for a machine that will only be found during module resolution.
+  in if argument == target && not names-machine then hint
+     else case recurrence-contract fix site name argument of
+       DContract _ _ _ _ _ | not names-machine && names-definition -> hint
+       contract -> contract
 
--- The tokens of the items, with a virtual `;` before each.
-lines: List (List LToken) -> List LToken
-lines = concat-map (\item -> case item of
-  first : _ -> mk-ltoken (sp-of first) True (TPunct ";") : item
-  [] -> [])
+recurrence-contract: List (String, Fix) -> Span -> String -> String -> Decl
+recurrence-contract fix site name argument =
+  let recur = map (\clause -> case clause of
+        ContractFormula at "eventually" body -> ContractFormula at "recur" body
+        other -> other)
+  in case liveness-attribute "recurrence" site name argument fix of
+    Ok (machine, clauses) -> DContract site "recurrence" name machine (recur clauses)
+    Err msg -> DUnmodeled site msg
 
--- Separates the machine's clauses from its property definitions. An item belongs
--- to a definition if an attribute came just before it, or if it starts with a
--- name in `defined`: the equations after an attributed signature carry no
--- attribute of their own. `attribute` is the place of an attribute that still
--- waits for its definition.
-sort-items: String -> List String -> Option Span -> List (List LToken) -> Result (Span, String) (List (List LToken), List (List LToken))
-sort-items machine defined attribute items = case items of
-  [] -> case attribute of
-    Some site -> Err (site, "expected a name after this attribute: the property that it is about")
-    None -> Ok ([], [])
-  [] : rest -> sort-items machine defined attribute rest
-  item : rest ->
-    let
-      add-clause = result/map (\(clauses, definitions) -> (item : clauses, definitions))
-      add-definition = \tokens -> result/map (\(clauses, definitions) -> (clauses, tokens : definitions))
-    in case (map lt-token item, parse-value-name item) of
-      ([TAttr text], _) -> case complete-attribute machine text of
-        Ok complete ->
-          let standalone = mk-ltoken (list-start-span item) False (TAttr complete)
-          in add-definition [standalone] (sort-items machine defined (Some (list-start-span item)) rest)
-        Err message -> Err (list-start-span item, message)
-      (_, POk name _) | is-some attribute || elem name defined -> add-definition item (sort-items machine (name : defined) None rest)
-      (TVar name : _, _) | not (is-clause name) -> Err (list-start-span item, concat-all
-        ["`", name, "` is not a machine clause and has no temporal contract attribute: if it is a property, put one, such as `#[invariant]`, before its signature"])
-      _ -> case attribute of
-        Some site -> Err (site, "expected a name after this attribute: the property that it is about")
-        None -> add-clause (sort-items machine defined None rest)
+unwrap-machine: Decl -> Decl
+unwrap-machine item = case item of
+  DConditional _ _ inner -> unwrap-machine inner
+  _ -> item
 
-is-clause: String -> Bool
-is-clause name = elem name
-  ["state", "init", "actions", "fair", "strong_fair", "fair_each", "strong_fair_each", "symmetry", "max_states", "observe"]
+machine-view: Span -> List Decl -> String -> String -> String -> Option Expr -> Decl
+machine-view site declarations state target name rank =
+  let matches = filter-map (\item -> case unwrap-machine item of
+        DMachine _ machine (MkMachineSyntax (TName _ ty) _ _ _ _ _ _ _) | ty == state -> Some machine
+        _ -> None) declarations
+  in case matches of
+    machine : others | all (\other -> other == machine) others -> DRefines site machine (MkRefinesSyntax target (EVar site name) rank)
+    _ -> DUnmodeled site "a refinement view needs exactly one concrete machine with its domain type"
 
--- The standalone form of an attribute written inside the block: `invariant`
--- becomes `invariant(M)`.
-complete-attribute: String -> String -> Result String String
-complete-attribute machine text = case strip-attr-parens text of
-  None -> Err (concat-all ["attribute `#[", text, "]` has a `(` but does not end with `)`"])
-  Some (family, arguments) ->
-    let
-      written = option/from "" arguments
-      first = case string-split-on "," written of
-        head : _ -> string-strip head
-        [] -> ""
-      within = concat-all ["`#[", family, "]` inside `machine ", machine, "` "]
+-- Each field consumes its own right hand side. Only the block loop advances
+-- to the next item, so fields and properties can be freely interleaved.
+parse-field: String -> List LToken -> Bytes -> List (String, Fix) -> MachineDraft -> Ps MachineDraft
+parse-field field rhs src fix draft = case draft of
+  MkMachineDraft state-ty init-expr actions fair sf fair-each sf-each sym max-st obs ->
+    case field of
+      "state" ->
+        case parse-type rhs src of
+          POk ty tail -> POk (MkMachineDraft (Some ty) init-expr actions fair sf fair-each sf-each sym max-st obs) tail
+          PBad -> PBad
+      "init" ->
+        case parse-expr rhs src fix of
+          POk expr tail -> POk (MkMachineDraft state-ty (Some expr) actions fair sf fair-each sf-each sym max-st obs) tail
+          PBad -> PBad
+      "observe" ->
+        case parse-expr rhs src fix of
+          POk expr tail -> POk (MkMachineDraft state-ty init-expr actions fair sf fair-each sf-each sym max-st (Some expr)) tail
+          PBad -> PBad
+      "actions" ->
+        case parse-name-bracket-list rhs of
+          POk names tail -> POk (MkMachineDraft state-ty init-expr (Some names) fair sf fair-each sf-each sym max-st obs) tail
+          PBad -> PBad
+      "fair" ->
+        case parse-name-bracket-list rhs of
+          POk names tail -> POk (MkMachineDraft state-ty init-expr actions (fair <> names) sf fair-each sf-each sym max-st obs) tail
+          PBad -> PBad
+      "strong_fair" ->
+        case parse-name-bracket-list rhs of
+          POk names tail -> POk (MkMachineDraft state-ty init-expr actions fair (sf <> names) fair-each sf-each sym max-st obs) tail
+          PBad -> PBad
+      "fair_each" ->
+        case parse-name-bracket-list rhs of
+          POk names tail -> POk (MkMachineDraft state-ty init-expr actions fair sf (fair-each <> names) sf-each sym max-st obs) tail
+          PBad -> PBad
+      "strong_fair_each" ->
+        case parse-name-bracket-list rhs of
+          POk names tail -> POk (MkMachineDraft state-ty init-expr actions fair sf fair-each (sf-each <> names) sym max-st obs) tail
+          PBad -> PBad
+      "symmetry" ->
+        case parse-name-bracket-list rhs of
+          POk names tail -> POk (MkMachineDraft state-ty init-expr actions fair sf fair-each sf-each (sym <> names) max-st obs) tail
+          PBad -> PBad
+      "max_states" ->
+        case rhs of
+          Cons tok tail -> case lt-token tok of
+            TInt digits -> POk (MkMachineDraft state-ty init-expr actions fair sf fair-each sf-each sym (Some (str-nat digits)) obs) tail
+            other -> PBad
+          Nil -> PBad
+      _ -> PBad
+
+-- Keep the source span of the attribute for contract errors, independent
+-- of the span of the predicate's signature.
+data Member
+  | Signature: List (Span, String) -> Decl -> Member
+  | Equation: Decl -> Member
+
+-- Preserve the entire clause payload, including commas inside a lambda
+-- or action list. Only the leading argument can be an explicit machine.
+with-target: String -> String -> Result String String
+with-target machine raw = case strip-attr-parens raw of
+  None -> Err "malformed machine property attribute"
+  Some (family, args) ->
+    let body = case args of Some value -> value; None -> ""
+        first = case string-index-of "," body of
+          Some comma -> string-strip (string-take comma body)
+          None -> body
+        named = first /= "" && not (string-starts-with "[" first) && string-index-of "=" first == None
     in case family of
-      "measure" -> Ok text
       "refines" ->
-        if first == machine then
-          Err (concat-all [within, "names ", machine, " as its own abstract target: name the machine that ", machine, " refines"])
-        else Ok text
-      _ | not (elem family ["invariant", "deadlock-free", "stable", "liveness", "recurrence"]) ->
-        Err (within <> "is not a temporal contract attribute: use `#[invariant]`, `#[deadlock-free]`, `#[stable]`, `#[liveness(..)]`, `#[recurrence(..)]`, `#[refines(..)]` or `#[measure(..)]`")
-      _ | written == "" -> Ok (concat-all [family, "(", machine, ")"])
-      _ | string-contains "=" first || string-starts-with "[" first -> Ok (concat-all [family, "(", machine, ", ", written, ")"])
-      _ -> Err (concat-all [within, "takes no machine name: remove `", first, "`"])
+        if first == machine then Err ("`#[refines(" <> machine <> ")]` inside `machine " <> machine <> "` names the machine it is written in as its own abstract target")
+        else if first == "" then Err ("`#[refines]` inside `machine " <> machine <> "` still names the abstract machine it refines: `#[refines(Spec)]`")
+        else Ok raw
+      "measure" -> Ok raw
+      _ ->
+        if not (elem family ["invariant", "stable", "deadlock-free", "liveness", "recurrence"]) then
+          Err ("a property definition carries a temporal contract attribute; found `#[" <> raw <> "]`")
+        else if named then Err ("`#[" <> family <> "]` inside `machine " <> machine <> "` takes no machine name (`" <> first <> "` names a machine a second time)")
+        else if body == "" then Ok (family <> "(" <> machine <> ")")
+        else if family == "liveness" || family == "recurrence" then Ok (family <> "(" <> machine <> ", " <> body <> ")")
+        else Err ("`#[" <> family <> "]` takes no clauses inside a machine")
+
+-- A signature may carry several distinct temporal contracts. Keep the
+-- individual spans and attach a measure solely to its refinement view,
+-- regardless of the order in which the attributes were written.
+data Claim = { site: Span, family: String, text: String }
+
+claims: String -> List (Span, String) -> List String -> List Claim -> Result Decl (List Claim)
+claims target attrs seen acc = case attrs of
+  [] -> Ok (reverse acc)
+  (site, raw) : rest -> case with-target target raw of
+    Err msg -> Err (DUnmodeled site msg)
+    Ok text -> case strip-attr-parens text of
+      None -> Err (DUnmodeled site "malformed machine property attribute")
+      Some (family, _) ->
+        if elem family seen then Err (DUnmodeled site ("two `" <> family <> "` attributes on one construct: duplicate attribute names are an error"))
+        else claims target rest (family : seen) (Claim { site = site, family = family, text = text } : acc)
+
+properties: List (String, Fix) -> Decl -> String -> List (Span, String) -> Decl -> List Decl
+properties fix machine target attrs d = case claims target attrs [] [] of
+  Err bad -> [bad]
+  Ok all-claims ->
+    let (measures, contracts) = partition (\claim -> claim.family == "measure") all-claims
+        attach = \claim ->
+          let mods = if claim.family == "refines" then map (\m -> m.text) measures else []
+          in case (attribute-argument "recurrence" claim.text, d) of
+            (Some argument, DSig _ name (TFun _ _ _)) -> recurrence-contract fix claim.site name argument
+            _ -> case machine-property fix claim.site claim.text mods d [machine] of
+              Some contract -> contract
+              None -> DUnmodeled claim.site "expected a machine property signature with a temporal contract attribute"
+    in case measures of
+      m : _ | not (any (\claim -> claim.family == "refines") contracts) ->
+        [orphan-measure m.site]
+      _ -> map attach contracts
+
+finish: List (String, Fix) -> Span -> String -> MachineDraft -> List Member -> List LToken -> Ps Decl
+finish fix site target draft members rest = case finish-machine site target draft rest of
+  PBad -> PBad
+  POk machine tail -> case members of
+    [] -> POk machine tail
+    _ ->
+      let prepend = \acc member -> case member of
+            Signature attrs d -> d : (properties fix machine target attrs d <> acc)
+            Equation d -> d : acc
+      in POk (decl-spine site (machine : foldl prepend [] members)) tail
+
+attributes: List LToken -> List (Span, String) -> (List (Span, String), List LToken)
+attributes toks attrs = case toks of
+  t : rest -> case lt-token t of
+    TAttr text -> attributes rest ((sp-of t, text) : attrs)
+    TPunct ";" | lt-virtual t -> attributes rest attrs
+    _ -> (reverse attrs, toks)
+  [] -> (reverse attrs, [])
+
+clause-name: String -> Bool
+clause-name key = elem key ["state", "init", "actions", "observe", "fair", "strong_fair", "fair_each", "strong_fair_each", "symmetry", "max_states"]
+
+-- Fairness and symmetry lists accumulate across clauses. A second
+-- definition of a singleton would silently change the system being checked.
+already-defined: String -> MachineDraft -> Bool
+already-defined key draft = case draft of
+  MkMachineDraft state-ty init-expr actions _ _ _ _ _ _ obs -> case key of
+    "state" -> is-some state-ty
+    "init" -> is-some init-expr
+    "actions" -> is-some actions
+    "observe" -> is-some obs
+    _ -> False
+
+has-signature: String -> List Member -> Bool
+has-signature name members = any (\item -> case item of
+  Signature _ (DSig _ declared _) -> name == declared
+  _ -> False) members
+
+-- Recover at the boundary of the entire machine, not at an inner semicolon.
+data Block = {
+  site: Span,
+  target: String,
+  tokens: List LToken,
+  src: Bytes,
+  fix: List (String, Fix),
+}
+
+reject: Block -> Span -> String -> Ps Decl
+reject block site msg = case recover-decl block.tokens of
+  (_, tail) -> POk (DUnmodeled site msg) tail
+
+#[decreases(fuel)]
+items: Nat -> Block -> List LToken -> MachineDraft -> List Member -> Ps Decl
+items fuel block toks draft members =
+  if fuel == 0 then PBad else case toks of
+    [] -> PBad
+    t : rest -> case lt-token t of
+      TPunct ";" -> items (fuel - 1) block rest draft members
+      TPunct "}" -> finish block.fix block.site block.target draft members rest
+      TEOF -> finish block.fix block.site block.target draft members toks
+      TAttr raw -> case attributes rest [(sp-of t, raw)] of
+        (attrs, start) -> case parse-sig-or-eq start block.src block.fix of
+          POk d tail -> items (fuel - 1) block tail draft (Signature attrs d : members)
+          PBad -> reject block (sp-of t) "expected a name after this attribute: the property that it is about"
+      TVar key | already-defined key draft ->
+        reject block (sp-of t) ("duplicate `" <> key <> "` clause in machine declaration")
+      TVar key | clause-name key -> case expect-punct-t rest "=" of
+        PBad -> PBad
+        POk _ rhs -> case parse-field key rhs block.src block.fix draft of
+          PBad -> PBad
+          POk next tail -> items (fuel - 1) block tail next members
+      _ -> case parse-sig-or-eq toks block.src block.fix of
+        POk (DFun sp name equations) tail | has-signature name members ->
+          items (fuel - 1) block tail draft (Equation (DFun sp name equations) : members)
+        _ -> case lt-token t of
+          TVar name -> reject block (sp-of t) ("`" <> name <> "` is a property definition with no temporal contract attribute")
+          _ -> PBad
+
+parse-machine: List LToken -> Bytes -> List (String, Fix) -> Ps Decl
+parse-machine toks src fix = case toks of
+  kw : after-kw -> case parse-ctor-name after-kw of
+    PBad -> PBad
+    POk name after-name ->
+      let after-where = case expect-word-t after-name "where" of POk _ after -> after; PBad -> after-name
+          block = Block { site = sp-of kw, target = name, tokens = toks, src = src, fix = fix }
+      in case expect-punct-t after-where "{" of
+        PBad -> PBad
+        POk _ opened -> items (token-budget opened src + 1) block opened empty-machine-draft []
+  [] -> PBad

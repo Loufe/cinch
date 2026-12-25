@@ -45,7 +45,8 @@ import cinch/target (TargetProfile, host-profile)
 import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition)
 
 import data/hash-map (HashMap)
-import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, claim-shared, constructor, definition-all-parameters, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, writer-program, ww-plan)
+import cinch/runtime-ir/promotion (forward-depth, ww-plan)
+import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, claim-shared, constructor, definition-all-parameters, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, writer-program)
 import cinch/runtime-ir/llvm (class-owner, count-line-class-obj, count-line-leaf, immortal-word, instance-binding, is-immortal-enum-type, is-leaf-drop-type, is-published-monomorphic-dict, is-source-dict-name, method-at, method-own-classes, method-reference, request-shape-for, runtime-source-count, same-classes, unsupported)
 import cinch/runtime-ir/ownership (apply-words, builtin-known, count-line-class, emit-bubble-walk, external-prim-isa-mask, foreign-c-result, foreign-c-type-for, foreign-marshal-one, in-loop-locals, inline-body-shape, lookup-hints, name-listed, program-imported-borrows, typed-call, wide-refusal)
 import cinch/runtime-ir/array (cpr-plan, analyze-worker, definition-has-non-word, definition-result-llvm, par-prefix, pattern-types, peel-arrows, plain-demand, primitive-worker-isa, value-signature)
@@ -138,13 +139,13 @@ index-bindings checked definitions =
       mult-usage = collect-decl-mult-usage (elaboration-declarations elab) hash-map/empty
       datas = elaboration-data elab
       seed-flags = seed-mult-ownership-flags datas (build-data-map-pp datas hash-map/empty) mult-usage hash-map/empty
-      init-own = OwnershipPlan hash-map/empty hash-map/empty hash-map/empty hash-map/empty False seed-flags
+      init-own = OwnershipPlan { ..empty-ownership-plan, concurrent = False, returns-unique = seed-flags }
       origins = foldl (\acc m -> source-origins-of (module-decls m) acc) [] (checked.surface.modules)
   in BindingIndex callable foreigns (collect-function-hints (checked.surface.modules) None) (index-definitions (reverse definitions) hash-map/empty) init-own origins
 with-ownership-plan: OwnershipPlan -> ProgramInfo -> ProgramInfo
-with-ownership-plan plan info = case info of
-  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions old origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request ->
-    ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions plan origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request
+with-ownership-plan plan info =
+  let bindings = info.bindings in
+  ProgramInfo { ..info, bindings = BindingIndex { ..bindings, ownership = plan } }
 program-uses-view-proxies: list/List CoreDefinition -> Bool
 program-uses-view-proxies defs = any (\d -> clauses-use-view-proxies (d.clauses)) defs
 clauses-use-view-proxies: list/List CoreClause -> Bool
@@ -155,23 +156,19 @@ term-uses-view-proxies: CoreTerm -> Bool
 term-uses-view-proxies term = case term of
   CPrimitive _ _ op args -> string-starts-with "view-proxy-" op || term-uses-view-proxies args
   other -> any-runtime-child term-uses-view-proxies term
-same-flag-key: String -> HashMap String Bool -> HashMap String Bool -> Bool
-same-flag-key key a b = case (hash-map/lookup key a, hash-map/lookup key b) of
-  (Some True, Some True) -> True
-  (Some True, _) -> False
-  (_, Some True) -> False
-  _ -> True
+
 same-ownership-plan: list/List CoreDefinition -> OwnershipPlan -> OwnershipPlan -> Bool
-same-ownership-plan definitions left right = case left of
-  OwnershipPlan b1 fb1 c1 a1 m1 u1 -> case right of
-    OwnershipPlan b2 fb2 c2 a2 m2 u2 ->
-      (if m1 then m2 else bool/not m2)
-      && same-flag-key "#allow-cross-module" u1 u2
-      && same-borrow-modes definitions b1 b2
-      && same-bool-maps definitions fb1 fb2
-      && same-bool-maps definitions c1 c2
-      && same-arena-phases definitions a1 a2
-      && same-arena-phases definitions u1 u2
+same-ownership-plan definitions left right =
+  left.concurrent == right.concurrent
+  && left.allow-cross-module == right.allow-cross-module
+  && left.local-lowering == right.local-lowering
+  && left.has-view-proxies == right.has-view-proxies
+  && same-borrow-modes definitions (left.borrows) (right.borrows)
+  && same-bool-maps definitions (left.frame-borrows) (right.frame-borrows)
+  && same-bool-maps definitions (left.consumed) (right.consumed)
+  && same-arena-phases definitions (left.arenas) (right.arenas)
+  && same-arena-phases definitions (left.returns-unique) (right.returns-unique)
+
 prepend-binding: forall a. String -> a -> HashMap String (list/List a) -> HashMap String (list/List a)
 prepend-binding key value entries = case hash-map/lookup key entries of
   Some found -> hash-map/insert key (value : found) entries
@@ -860,6 +857,26 @@ demand-cacheable dirty-names dirty-keys demand =
       DictionaryDemand name classes -> False
       other -> True
 
+-- A private worker's ABI and even the meaning of its scalar positions
+-- depend on its body. Invalidate callers if the callee changes demand,
+-- including edits selecting different fields at the same arity.
+-- A forwarding bridge also depends on its callee's selection. Follow
+-- recorded worker edges, failing closed on a missing unit or a cycle.
+#[decreases(fuel)]
+stale-worker-call: Nat -> HashMap String EmittedUnit -> HashMap String Nat -> Demand -> Bool
+stale-worker-call fuel cache dirty demand =
+  let target = (case plain-demand demand of
+        Demand name (_ : _) | (case hash-map/lookup name dirty of Some _ -> True; None -> False) -> Some name
+        WwDemand name _ -> Some name
+        CprWwDemand name _ -> Some name
+        other -> None) in
+  case target of
+    None -> False
+    Some name -> if fuel == 0 then True else
+      (case (hash-map/lookup name dirty, hash-map/lookup (demand-key demand) cache) of
+        (None, Some unit) -> any (\next -> stale-worker-call (fuel - 1) cache dirty next) (unit.p)
+        other -> True)
+
 -- Both map and parMap preserve input order. Record where to splice
 -- cached units back in, so only misses enter the worker pool and the
 -- results need no second hash index. Positions count all prior waves.
@@ -869,8 +886,8 @@ partition-frontier-cache cache dirty-names dirty-keys frontier pos hits-rev miss
   d : rest ->
     let hit = if demand-cacheable dirty-names dirty-keys d then hash-map/lookup (demand-key d) cache else None in
     case hit of
-      Some unit -> partition-frontier-cache cache dirty-names dirty-keys rest (pos + 1) ((pos, unit) : hits-rev) misses-rev
-      None -> partition-frontier-cache cache dirty-names dirty-keys rest (pos + 1) hits-rev (d : misses-rev)
+      Some unit | hash-map/is-empty dirty-names || bool/not (any (stale-worker-call (forward-depth + 1) cache dirty-names) (unit.p)) -> partition-frontier-cache cache dirty-names dirty-keys rest (pos + 1) ((pos, unit) : hits-rev) misses-rev
+      other -> partition-frontier-cache cache dirty-names dirty-keys rest (pos + 1) hits-rev (d : misses-rev)
 
 data FrontierState = {
   globals: GlobalOutput,
@@ -1222,10 +1239,12 @@ settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-
   let new-concurrent = program-uses-concurrency definitions in
   let imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty in
   let raw-ret-uniq = if allow-cross-def then compute-returns-unique-seeded imported-unique definitions else hash-map/empty in
-  let base-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) raw-ret-uniq in
-  let vp-ret-uniq = if program-uses-view-proxies definitions then hash-map/insert "#has-view-proxies" True base-ret-uniq else base-ret-uniq in
-  let new-ret-uniq = if allow-cross-mod then hash-map/insert "#allow-cross-module" True vp-ret-uniq else hash-map/delete "#allow-cross-module" vp-ret-uniq in
-  let new-ownership = OwnershipPlan new-borrows new-frame-borrows new-consumed new-arenas new-concurrent new-ret-uniq in
+  let new-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) raw-ret-uniq in
+  let new-ownership = OwnershipPlan {
+        borrows = new-borrows, frame-borrows = new-frame-borrows, consumed = new-consumed,
+        arenas = new-arenas, concurrent = new-concurrent, returns-unique = new-ret-uniq,
+        allow-cross-module = allow-cross-mod, local-lowering = bool/not allow-cross-def, has-view-proxies = program-uses-view-proxies definitions
+      } in
   let planned = with-ownership-plan new-ownership planned-tails in
   let usable = case (plan, cache) of
         (NoInline, Some (UnitIrCache old-units old-tails old-ownership old-versions old-count)) ->

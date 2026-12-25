@@ -1,0 +1,42 @@
+import category/foldable (FoldStep, Halt, More)
+import data/bytes
+import data/string (to-bytes)
+import data/machine (eq-i64, wrapping-add-i64, wrapping-sub-i64)
+
+data Demand | Single | Grouped
+data Bundle
+  | Bundle: ((I64 -> I64 -> [IO] FoldStep I64) -> I64 -> I64 -> [IO] I64) ->
+            ((I64 -> I64 -> [IO] FoldStep I64) -> I64 -> I64 -> [IO] I64) -> Bundle
+
+accept: I64 -> I64 -> [IO] FoldStep I64
+accept acc x = do
+  _visited <- ioWrite (to-bytes "v")
+  let total = wrapping-add-i64 acc x
+  if eq-i64 x 3 then Halt total else More total
+
+-- Each read has a visible effect. The third visit stops on the first
+-- lane of the second pair. Even one extra read changes the trace.
+read-one: (I64 -> I64 -> [IO] FoldStep I64) -> I64 -> I64 -> [IO] FoldStep I64
+read-one visit acc n = do
+  _read <- ioWrite (to-bytes "r")
+  if eq-i64 n 0 then Halt acc else visit acc n
+
+#[noinline]
+#[diverges]
+scalar: (I64 -> I64 -> [IO] FoldStep I64) -> I64 -> I64 -> [IO] I64
+scalar f acc n = do
+  _entered <- ioWrite (to-bytes "s")
+  case read-one f acc n of
+    Halt answer -> answer
+    More a -> scalar f a (wrapping-sub-i64 n 1)
+
+#[noinline]
+#[diverges]
+pairs: (I64 -> I64 -> [IO] FoldStep I64) -> I64 -> I64 -> [IO] I64
+pairs f acc n = do
+  _entered <- ioWrite (to-bytes "p")
+  case read-one f acc n of
+    Halt answer -> answer
+    More a -> case read-one f a (wrapping-sub-i64 n 1) of
+      Halt answer -> answer
+      More b -> pairs f b (wrapping-sub-i64 n 2)

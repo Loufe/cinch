@@ -55,7 +55,6 @@ import data/string as string
 
 import cinch/borrow (any-borrowed)
 import cinch/document
-import cinch/ownership (term-uses-id)
 import cinch/target (TargetProfile, host-profile, selection-arch)
 import data/array as array
 import data/array-list (ArrayList, arraylist-empty)
@@ -99,9 +98,8 @@ export irrefutable-fields, is-operation-head, is-val-class, is-value-type, is-wa
   inttoptr-word, join, knot-slot-type, line, line-label, list-at-least-two, list-is-singleton,
   list-non-empty, list-null, load-loop-arguments, local, lookup-imm-bound, imm-word-bound,
   record-imm-bound, loop-metadata, named, nat-to-i64-clamped
-export number, padding-words, pattern-type, program-allows-cross-module, program-arch,
-  program-borrow-modes, program-has-view-proxies, program-ownership, program-returns-unique,
-  program-wasm, program-wasm32,
+export number, padding-words, pattern-type, program-allows-cross-module, program-arch, program-borrow-modes,
+  program-has-view-proxies, program-local-lowering, program-ownership, program-returns-unique, program-wasm, program-wasm32,
   program-word-bits, proof-stage-arities, quant-word-class, raw-integer, recursive-call, refuse,
   render-globals, representation
 export resolve-view-proxy, row-can-yield, row-guarded, runtime-givens, runtime-parameters,
@@ -114,7 +112,7 @@ export strict-value-field, symbol, move-scope-safe, tail-move-call, tail-move-ca
   uniform-owner, val-class-align, val-class-size
 export value-dependencies, value-llvm, value-llvms, value-parameters, wide-scalar, wide-type,
   with-representations, word-aliases-unused, word-class, word-type, worker-definition,
-  worker-linkage, worker-open, writer-program, ww-plan, encode-val-class, ev-runtime-label-hash
+  worker-linkage, worker-open, writer-program, encode-val-class, ev-runtime-label-hash
 
 data CallableBindings = {
   methods: HashMap String (list/List CheckedBinding),
@@ -137,7 +135,7 @@ data BindingIndex = {
   field1: ForeignBindings,
   field2: Option (HashMap String FunctionHints),
   field3: HashMap String WorkerBinding,
-  field4: OwnershipPlan,
+  ownership: OwnershipPlan,
   source-origins: list/List U64,
 }
 -- Keep declaration order for emitted layouts. The indexes are lookup-only,
@@ -499,22 +497,17 @@ foreign-pointer-types: ProgramInfo -> list/List UType
 foreign-pointer-types info = case info of
   ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints definitions borrows origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request -> pointers
 program-ownership: ProgramInfo -> OwnershipPlan
-program-ownership info = case info of
-  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions plan origins) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request -> plan
+program-ownership info = info.bindings.ownership
 program-borrow-modes: ProgramInfo -> HashMap String (list/List Bool)
-program-borrow-modes info = case program-ownership info of
-  OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> borrows
+program-borrow-modes info = (program-ownership info).borrows
 program-returns-unique: ProgramInfo -> HashMap String Bool
-program-returns-unique info = case program-ownership info of
-  OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> ret-uniq
+program-returns-unique info = (program-ownership info).returns-unique
+program-local-lowering: ProgramInfo -> Bool
+program-local-lowering info = (program-ownership info).local-lowering
 program-has-view-proxies: ProgramInfo -> Bool
-program-has-view-proxies info = case hash-map/lookup "#has-view-proxies" (program-returns-unique info) of
-  Some True -> True
-  other -> False
+program-has-view-proxies info = (program-ownership info).has-view-proxies
 program-allows-cross-module: ProgramInfo -> Bool
-program-allows-cross-module info = case hash-map/lookup "#allow-cross-module" (program-returns-unique info) of
-  Some True -> True
-  other -> False
+program-allows-cross-module info = (program-ownership info).allow-cross-module
 exposed-worker: String -> list/List String -> Bool
 exposed-worker name names = elem name names
 worker-linkage: Writer -> String -> String
@@ -1589,83 +1582,7 @@ take-parameter-root returned roots = case roots of
       None -> None
 data WwParam
   | WwKeep: Option Nat -> UType -> String -> WwParam
-  | WwUnboxed: String -> list/List (Option Nat, UType, Nat) -> list/List String -> WwParam
-
-ww-check-product: Writer -> String -> CorePattern -> Option (list/List (Option Nat, UType, Nat), list/List String)
-ww-check-product scoped cname cfields =
-  case (constructor cname (writer-program scoped), flat-pattern-fields cfields 0) of
-    (Some (owner, 0, ctor), Some flat) ->
-      let k = length-nat flat in
-      (case data-declaration owner (writer-program scoped) of
-        Some dd | k >= 1 && k <= 3 && list-is-singleton (core-data-constructors dd) && length-nat (core-constructor-fields ctor) == k ->
-          let uniform = (case core-data-layout dd of UniformData -> True; other -> False) in
-          let ftys = map (\entry -> case entry of (_, fty, _) -> fty) flat in
-          if uniform && bool/not (any (wide-type (scoped.context)) ftys) then
-            Some (flat, value-llvms (scoped.context) ftys)
-          else None
-        other -> None)
-    other -> None
-
-ww-peel-cases: Writer -> list/List (Nat, CorePattern) -> CoreTerm -> (list/List (Nat, String, list/List (Option Nat, UType, Nat), list/List String), CoreTerm)
-ww-peel-cases scoped var-pats body = case body of
-  CCase csp cty (CLocal lsp lty sid sname []) (CAlternative asp (CPConstructor psp pty cname cact csc cfields) arm-body (CAlternativesEnd esp)) ->
-    if any (\(id, _) -> id == sid) var-pats && bool/not (term-uses-id sid arm-body) then
-      (case ww-check-product scoped cname cfields of
-        Some (flat, llvms) ->
-          let (more, inner) = ww-peel-cases scoped (drop-var-pat sid var-pats) arm-body in
-          ((sid, cname, flat, llvms) : more, inner)
-        None -> ([], body))
-    else ([], body)
-  other -> ([], body)
-
-drop-var-pat: Nat -> list/List (Nat, CorePattern) -> list/List (Nat, CorePattern)
-drop-var-pat needle ps = case ps of
-  [] -> []
-  (id, p) : rest -> if id == needle then rest else (id, p) : (drop-var-pat needle rest)
-
-lookup-peeled: Nat -> list/List (Nat, String, list/List (Option Nat, UType, Nat), list/List String) -> Option (String, list/List (Option Nat, UType, Nat), list/List String)
-lookup-peeled needle ps = case ps of
-  [] -> None
-  (id, cname, flat, llvms) : rest -> if id == needle then Some (cname, flat, llvms) else lookup-peeled needle rest
-
-collect-var-pats: list/List CorePattern -> list/List (Nat, CorePattern)
-collect-var-pats pats = case pats of
-  [] -> []
-  (CPVar sp ty id name) : rest -> (id, CPVar sp ty id name) : (collect-var-pats rest)
-  other : rest -> collect-var-pats rest
-
-ww-classify-params: Writer -> list/List CorePattern -> list/List (Nat, String, list/List (Option Nat, UType, Nat), list/List String) -> Option (list/List WwParam, Nat, Bool)
-ww-classify-params scoped pats peeled = case pats of
-  [] -> Some ([], 0, False)
-  p : rest -> case ww-classify-params scoped rest peeled of
-    None -> None
-    Some (more, count, any-u) -> case p of
-      CPVar sp ty id name -> (case lookup-peeled id peeled of
-        Some (cname, flat, llvms) -> Some ((WwUnboxed cname flat llvms) : more, count + length-nat flat, True)
-        None -> if wide-type (scoped.context) ty then None else Some ((WwKeep (Some id) ty (value-llvm (scoped.context) ty)) : more, count + 1, any-u))
-      CPWild sp ty -> if wide-type (scoped.context) ty then None else Some ((WwKeep None ty (value-llvm (scoped.context) ty)) : more, count + 1, any-u)
-      CPConstructor sp ty cname cact csc cfields -> (case ww-check-product scoped cname cfields of
-        Some (flat, llvms) -> Some ((WwUnboxed cname flat llvms) : more, count + length-nat flat, True)
-        None -> None)
-      other -> None
-
-ww-plan: Writer -> CoreDefinition -> list/List Nat -> Option (list/List WwParam, CoreTerm)
-ww-plan w d classes = case definition-context d classes w of
-  None -> None
-  Some ctx ->
-    let scoped = (case ctx of RuntimeContext datas bounds rigids queue inlining -> with-representations bounds rigids w) in
-    if bool/not (scheme-supported (scoped.context) (d.scheme)) then None
-    else if list-non-empty (runtime-givens scoped d) || list-non-empty (definition-value-dependencies scoped d) || list-non-empty (d.openings) then None
-    else case d.clauses of
-      [CoreClause at patterns body] ->
-        let rparams = runtime-parameters patterns in
-        if length-nat (proof-stage-arities patterns 0) /= 1 || list-null rparams then None
-        else
-          let (peeled, inner) = ww-peel-cases scoped (collect-var-pats rparams) body in
-          (case ww-classify-params scoped rparams peeled of
-            Some (wparams, total, True) | total <= 8 -> Some (wparams, inner)
-            other -> None)
-      other -> None
+  | WwUnboxed: String -> list/List (Option Nat, UType, Nat) -> list/List String -> Option (String, Nat) -> WwParam
 
 value-parameters: Nat -> Nat -> list/List String
 value-parameters count index = if count == 0 then [] else (cat ["%arg", nat-to-string index]) : (value-parameters (count - 1) (index + 1))

@@ -467,6 +467,37 @@ fn validate_target_library(
     Ok(metadata)
 }
 
+// The native provider roots an implementation of Dispose for TCP sockets.
+// Its presence alone pulls bounded TCP into the artifact, before the test
+// program is considered. Project only the generated base entry and root
+// requests. User imports and the producer's target checks remain intact.
+fn wasm_base_inputs(entry: &[u8], mut roots: Json) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let source = std::str::from_utf8(entry).map_err(|e| e.to_string())?;
+    let projected: String = source.split_inclusive('\n')
+        .filter(|line| !line.starts_with("import effect/net as BaseM"))
+        .collect();
+    let sections = roots.as_object_mut().ok_or("expected provider roots object")?;
+    for (name, key) in [("units", "symbol"), ("dictionaries", "symbol"), ("methods", "class")] {
+        if let Some(rows) = sections.get_mut(name) {
+            rows.as_array_mut().ok_or("expected provider root array")?.retain(|row| {
+                !row.get_str(key).is_some_and(|s| s.starts_with("effect/net."))
+            });
+        }
+    }
+    Ok((projected.into_bytes(), bootstrap_objects::canonical(&roots)))
+}
+
+#[test]
+fn wasm_base_excludes_native_socket_roots_only() {
+    let roots = json::parse_unique(r#"{"schema":1,"dictionaries":[{"symbol":"effect/net.Dispose_SocketHandle"},{"symbol":"effect/network.Other"}],"units":[]}"#).unwrap();
+    let input = b"import effect/net as BaseM2\nimport effect/network as BaseM3\nexport marker\n";
+    let (entry, projected) = wasm_base_inputs(input, roots).unwrap();
+    assert_eq!(entry, b"import effect/network as BaseM3\nexport marker\n");
+    let text = String::from_utf8(projected).unwrap();
+    assert!(!text.contains("SocketHandle"));
+    assert!(text.contains("effect/network.Other"));
+}
+
 pub fn test_target_inputs(
     ctx: &BootstrapContext,
     directory: &Path,
@@ -536,6 +567,12 @@ pub fn test_target_inputs(
         let prelude_dir = bootstrap::base_library_root(&snapshot);
         (checked_toml(&prelude_dir.join("package.toml"))?, prelude_dir)
     };
+    let projected = if matches!(triple, "wasm32-unknown-unknown" | "wasm64-unknown-unknown") {
+        Some(wasm_base_inputs(entry, checked_json(&roots)?)?)
+    } else {
+        None
+    };
+    let entry = projected.as_ref().map_or(entry, |(source, _)| source.as_slice());
     let clang_name = env::var("CINCH_CLANG").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "clang".into());
     let clang = sys::which(&clang_name).ok_or("missing clang for the requested target")?;
     let version = Command::new(&clang).arg("--version").output().map_err(|e| format!("clang --version: {e}"))?;
@@ -545,6 +582,10 @@ pub fn test_target_inputs(
         Json::Str(clang.to_string_lossy().into_owned()),
         Json::Str(String::from_utf8_lossy(&version.stdout).into_owned()),
     ]);
+    let key_json = match &projected {
+        Some((_, requests)) => Json::Array(vec![key_json, Json::Str(sha256::digest(requests))]),
+        None => key_json,
+    };
     let key = sha256::digest(key_json.to_canonical().as_bytes());
     let mut root = directory.join("target-libraries");
     if let Some(shared) = stage_receipt.and_then(Path::parent).and_then(Path::parent).map(|p| p.join("target-libraries")) {
@@ -570,6 +611,13 @@ pub fn test_target_inputs(
     if !reusable {
         let source = project.join("CinchBaseObject.cinch");
         fs::write(&source, entry).map_err(|e| format!("write {}: {e}", source.display()))?;
+        let roots = if let Some((_, requests)) = &projected {
+            let path = output.join("target-roots.json");
+            fs::write(&path, requests).map_err(|e| format!("write {}: {e}", path.display()))?;
+            path
+        } else {
+            roots
+        };
         let mut command = vec![
             producer.to_string_lossy().into_owned(), "emit-object".into(), source.to_string_lossy().into_owned(),
             "--target".into(), triple.into(), "--interface-package-only".into(),

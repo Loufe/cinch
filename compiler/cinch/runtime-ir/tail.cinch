@@ -1,3 +1,4 @@
+import cinch/runtime-ir/lane-memory (pack-words)
 import algebra/semigroup
 import cinch/borrow (any-borrowed)
 import cinch/core/grind/simplex (core-alternative-covers, erased-pattern)
@@ -39,11 +40,12 @@ import cinch/runtime-ir/array (
   worker-open-isa, worker-uses-arena, ww-bind-params, ww-param-llvms
 )
 import cinch/runtime-ir/cache
+import cinch/runtime-ir/choice (transfer-choice)
 import cinch/runtime-ir/decision-tree (dtree-compile-clauses, dtree-compile-tail)
 import cinch/runtime-ir/discovery
 import cinch/runtime-ir/effect-loop (effect-loop-safe, loop-path, plain, split-lets)
 import cinch/runtime-ir/ev (ev-let-yielding, subst-given-term)
-import cinch/runtime-ir/expr (evidences, expr-hooks, expression, expressions)
+import cinch/runtime-ir/expr (evidences, expr-hooks, expression, expressions, join-hooks)
 import cinch/runtime-ir/foreign (
   CsrArm, CsrPlan, FoldCase, all-raw-flat, borrow-mask-any, cpr-emit-extract, csr-agg-type,
   csr-emit-extract-words, csr-emit-return, csr-match-arm, csr-plan, csr-plan-eq, csr-test-first,
@@ -77,6 +79,7 @@ import cinch/runtime-ir/ownership (
   typed-arguments, typed-call, typed-call-kind, typed-self-tail-call, typed-values, wide-refusal,
   writer-type-is-non-nullary-unique
 )
+import cinch/runtime-ir/promotion (ForwardCall, product-plan, ww-plan)
 import cinch/runtime-ir/plan (
   ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm,
   WorkerBinding, Writer, allocate-loop-arguments, argument-words, arguments, arity, arm-plan, base,
@@ -92,7 +95,7 @@ import cinch/runtime-ir/plan (
   source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, symbol,
   tail-worker-name, take-parameter-root, term-can-yield, term-uses-ev, value-llvm, value-llvms,
   value-parameters, wide-type, with-representations, word-aliases-unused, word-class, word-type,
-  worker-binding, worker-definition, worker-linkage, worker-open, writer-program, ww-plan
+  worker-binding, worker-definition, worker-linkage, worker-open, writer-program
 )
 import cinch/runtime-ir/prim (allocate-constructor-fields)
 import cinch/runtime-ir/value-loop (advance-value-loop, return-indirect, start-value-loop)
@@ -368,20 +371,23 @@ self-loop-result definitions self classes param-llvms result locals roots w fail
             in self-loop-result definitions self classes param-llvms result (bound : locals) (owned : roots) ready failed body
       _ -> self-loop-return definitions result locals roots w failed term)
   CLet _ _ _ _ _ rhs _ | not (plain rhs) -> self-loop-return definitions result locals roots w failed term
-  CLet sp ty id name sc rhs body -> case scheme-params sc of
-    [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-      let (inputs, remaining) = move-result-inputs locals roots w term in
-      (case expression definitions inputs w rhs of
-        (ready, value) ->
-          let bound = Local id (scheme-body sc) value in
-          let scoped = bound : inputs in
-          let owned = (Discard (scheme-body sc) value) : remaining in
-          let (one, cleanup) = fresh ready "tailcleanup" in
-          let emitted = self-loop-result definitions self classes param-llvms result scoped owned one cleanup body
-              released = count-op False (scheme-body sc) value (line-label emitted cleanup)
-          in insn2 released "  br label %" failed)
-      else self-loop-return definitions result locals roots w failed term
-    other -> self-loop-return definitions result locals roots w failed term
+  CLet sp ty id name sc rhs body -> case pack-words definitions w locals term of
+    Some (ready, extended, rest) ->
+      self-loop-result definitions self classes param-llvms result extended roots ready failed rest
+    None -> case scheme-params sc of
+      [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
+        let (inputs, remaining) = move-result-inputs locals roots w term in
+        (case expression definitions inputs w rhs of
+          (ready, value) ->
+            let bound = Local id (scheme-body sc) value in
+            let scoped = bound : inputs in
+            let owned = (Discard (scheme-body sc) value) : remaining in
+            let (one, cleanup) = fresh ready "tailcleanup" in
+            let emitted = self-loop-result definitions self classes param-llvms result scoped owned one cleanup body
+                released = count-op False (scheme-body sc) value (line-label emitted cleanup)
+            in insn2 released "  br label %" failed)
+        else self-loop-return definitions result locals roots w failed term
+      other -> self-loop-return definitions result locals roots w failed term
   CRequire sp ty body -> self-loop-result definitions self classes param-llvms result locals roots w failed body
   CProved sp ty ev body -> self-loop-result definitions self classes param-llvms result locals roots w failed body
   CRefine sp ty ev body -> self-loop-result definitions self classes param-llvms result locals roots w failed body
@@ -486,7 +492,12 @@ csr-fold-csr-case definitions self-name plan self agg-ty locals roots w failed v
     None -> None
 #[diverges]
 csr-result: list/List CoreDefinition -> String -> CsrPlan -> String -> String -> list/List Local -> list/List Local -> Writer -> String -> CoreTerm -> Writer
-csr-result definitions self-name plan self agg-ty locals roots w failed input = let term = remove-tail-alias (late-case locals w input) in case term of
+csr-result definitions self-name plan self agg-ty scope owned start failed input =
+  let original = remove-tail-alias (late-case scope start input)
+      (w, locals, roots, term) = (case transfer-choice (expr-hooks ()) definitions scope owned start original of
+        Some transfer -> transfer
+        None -> (start, scope, owned, original))
+  in case term of
   CIf sp ty test yes no -> case expression definitions locals w test of
     (tested, condition) ->
       let (one, otherwise) = fresh tested "csrno" in
@@ -582,8 +593,8 @@ csr-case-chain definitions self-name plan self agg-ty locals roots w ty value dr
         in csr-case-chain definitions self-name plan self agg-ty locals roots (line-label done failed) ty value drop-scrut rest
   other -> line (refuse w (Span 0 0 1 1) "malformed case alternative spine in CSR worker") "  unreachable"
 -- | Tier 4 direct unboxed product-parameter worker-wrapper (`#ww`):
--- unpacks 1..=3 non-wide field uniform single-constructor product parameters
--- into scalar registers when callers pass saturated constructor arguments.
+-- receives dense small constructor arguments or demanded integer fields
+-- of immutable products, using the same plan as the call site.
 ww-worker: list/List CoreDefinition -> String -> list/List Nat -> Writer -> Writer
 ww-worker definitions name classes w = case worker-definition name w of
   None -> refuse w (Span 0 0 1 1) "WW worker definition is absent"
@@ -594,7 +605,7 @@ ww-worker definitions name classes w = case worker-definition name w of
       Some rigids -> let scoped = with-representations bounds rigids w in
         case ww-plan scoped d classes of
           None -> refuse scoped (Span 0 0 1 1) "WW worker lost its checked product plan"
-          Some (wparams, inner-body) ->
+          Some (wparams, inner-body, forward) ->
             let fllvms = ww-param-llvms wparams in
             let total = length-nat fllvms in
             let params = typed-arguments (typed-values fllvms (value-parameters total 0)) in
@@ -603,7 +614,14 @@ ww-worker definitions name classes w = case worker-definition name w of
             let prefix = self-binding scoped d classes in
             let (blocs, broots) = ww-bind-params wparams 0 in
             let started = runtime-source-bindings blocs (line (line scoped (cat ["define private ", res-llvm, " ", symbol ww-name, "(", join params, ")", llvm-hint scoped name, worker-open scoped])) "entry:") in
-            case (worker-result (expr-hooks ())) definitions (blocs <> prefix) broots started "wwfail" inner-body of
+            let (ready, inputs) = (case forward of
+                  None -> (started, blocs <> prefix)
+                  Some (ForwardCall target key ty) ->
+                    let requested = request-demand (WwDemand target []) started
+                        passed = typed-values fllvms (value-parameters total 0)
+                        (called, value) = typed-call requested "i64" (symbol (cat [target, "#ww"])) passed
+                    in (called, (Borrowed key ty value) : prefix)) in
+            case (worker-result (expr-hooks ())) definitions inputs broots ready "wwfail" inner-body of
               (done, res) -> line (insn4 done "  ret " res-llvm " " res) "}"
 cpr-ww-worker: list/List CoreDefinition -> String -> list/List Nat -> Writer -> Writer
 cpr-ww-worker definitions name classes w = case worker-definition name w of
@@ -613,7 +631,7 @@ cpr-ww-worker definitions name classes w = case worker-definition name w of
     Some bounds -> case definition-rigids d bounds of
       None -> refuse w (Span 0 0 1 1) "CPR-WW worker openings are invalid"
       Some rigids -> let scoped = with-representations bounds rigids w in
-        case (cpr-plan scoped d classes, ww-plan scoped d classes) of
+        case (cpr-plan scoped d classes, product-plan scoped d classes) of
           (Some (ctor, fclasses, fllvms), Some (wparams, inner-body)) ->
             let param-llvms = ww-param-llvms wparams in
             let total = length-nat param-llvms in
@@ -1194,8 +1212,8 @@ tail-result definitions locals roots context w failed input = let term = remove-
         None -> case borrowed-projected-field-root locals w value of
           Some (w1, word, rword) | not (root-word-in-roots rword roots) ->
             tail-rows definitions locals roots context w1 failed (core-type value) word False alternatives
-          _ -> case tuple-input locals w value alternatives of
-            Some input -> tail-chain-input input definitions locals roots context w alternatives
+          _ -> case tuple-input (join-hooks ()) definitions locals w value alternatives of
+            Some (ready, input) -> tail-chain-input input definitions locals roots context ready alternatives
             None ->
               let (locals2, roots2) = move-case-scrut-locals locals roots w value alternatives in
               case expression definitions locals2 w value of
@@ -1204,28 +1222,30 @@ tail-result definitions locals roots context w failed input = let term = remove-
     tail-result definitions locals roots context w failed body
     else (case expression definitions locals w condition of
       (ready, value) -> tail-result definitions locals roots context (continue-if ready value failed) failed body)
-  CLet sp ty id name sc rhs body -> case fuse-scoped-call definitions w term of
-    Some fused -> tail-result definitions locals roots context w failed fused
-    None ->
-      let trmc-matched = (case context of
-            TrmcTail self-name self-classes arity loop mask root-slot hole-slot reuse-tok ->
-              trmc-step-parts w self-name self-classes arity term
-            other -> None) in
-      case trmc-matched of
-        Some step -> emit-tail-trmc-step definitions locals roots context w step
-        None -> (case scheme-params sc of
-          [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-            let (inputs, pending) = move-result-inputs locals roots w term in
-            (case expression definitions inputs w rhs of
-              (ready, value) ->
-                let bound = Local id (scheme-body sc) value in
-                tail-binding definitions inputs pending context ready failed bound (scheme-body sc) value body)
-            else tail-return-ctx definitions locals roots context w failed term
-          other -> if local-function-value rhs && (case scheme-requirements sc of [] -> True; other -> False) then
-            tail-result definitions locals roots context w failed (specialize-local id sc rhs body)
-            else (case bundled-let sp id sc rhs body of
-              Some bundled -> tail-result definitions locals roots context w failed bundled
-              None -> tail-return-ctx definitions locals roots context w failed term))
+  CLet sp ty id name sc rhs body -> case pack-words definitions w locals term of
+    Some (ready, extended, rest) -> tail-result definitions extended roots context ready failed rest
+    None -> case fuse-scoped-call definitions w term of
+      Some fused -> tail-result definitions locals roots context w failed fused
+      None ->
+        let trmc-matched = (case context of
+              TrmcTail self-name self-classes arity loop mask root-slot hole-slot reuse-tok ->
+                trmc-step-parts w self-name self-classes arity term
+              other -> None) in
+        case trmc-matched of
+          Some step -> emit-tail-trmc-step definitions locals roots context w step
+          None -> (case scheme-params sc of
+            [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
+              let (inputs, pending) = move-result-inputs locals roots w term in
+              (case expression definitions inputs w rhs of
+                (ready, value) ->
+                  let bound = Local id (scheme-body sc) value in
+                  tail-binding definitions inputs pending context ready failed bound (scheme-body sc) value body)
+              else tail-return-ctx definitions locals roots context w failed term
+            other -> if local-function-value rhs && (case scheme-requirements sc of [] -> True; other -> False) then
+              tail-result definitions locals roots context w failed (specialize-local id sc rhs body)
+              else (case bundled-let sp id sc rhs body of
+                Some bundled -> tail-result definitions locals roots context w failed bundled
+                None -> tail-return-ctx definitions locals roots context w failed term))
   CWith sp ty given value body ->
     case static-with-instance w value of
       Some (isp, vty, factory, actuals) ->

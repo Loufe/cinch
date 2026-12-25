@@ -1,0 +1,129 @@
+-- CT-202. Evaluate one exact dispatch arm on literal machine values.
+-- No calls into user definitions, no effects and no residual computations.
+import cinch/core/ops (CoreClause)
+import cinch/core/syntax (
+  CApply, CIf, CInt, CLet, CLocal, CPVar, CPWild, CPrimitive, CUse,
+  CorePattern, CoreTerm, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/partial-eval/domain (
+  pe-arg-list, pe-is-false, pe-is-true, pe-is-fixed-word-ty, pe-parse-machine-global
+)
+import cinch/partial-eval/env (PeTables, pe-fold-prim)
+import cinch/partial-eval/scalar (machine-result, same-scalar)
+import cinch/type/syntax (KType, UCon, UType)
+import data/hash-map (HashMap, empty, insert, lookup)
+import data/list as list
+import text/lex/token (Span)
+
+export constant-call, fold-call, fold-nullary
+
+literal: CoreTerm -> Bool
+literal term = case term of
+  CInt _ ty _ -> machine-result ty && pe-is-fixed-word-ty ty
+  CUse _ (UCon "Bool" KType) (GlobalSymbol name) "constructor" [] -> name == "True" || name == "False"
+  _ -> False
+
+-- Bind every parameter, including wildcards. A dynamic capture cannot be
+-- treated as constant even when the closure's code pointer is unique.
+bind-inputs: list/List CorePattern -> list/List CoreTerm -> HashMap Nat CoreTerm -> Option (HashMap Nat CoreTerm)
+bind-inputs pats args env = case (pats, args) of
+  ([], []) -> Some env
+  (pat : rest, arg : more) | literal arg ->
+    case pat of
+      CPVar _ ty key _ | same-scalar ty arg -> bind-inputs rest more (insert key arg env)
+      CPWild _ ty | same-scalar ty arg -> bind-inputs rest more env
+      _ -> None
+  _ -> None
+
+-- Only canonical, compiler-owned machine operations. In particular do
+-- not accept a foreign symbol merely because its spelling looks familiar.
+-- The ordinary folder also implements partial operations and identities.
+-- Require a total opcode and already evaluated operands before using it.
+fold: Span -> UType -> String -> list/List CoreTerm -> Option CoreTerm
+fold sp ty op args = case pe-parse-machine-global op of
+  None -> None
+  Some _ -> case pe-fold-prim empty sp ty op args of
+    Some result | literal result && same-scalar ty result -> Some result
+    _ -> None
+
+-- Bound the depth, and visit each node on the selected path only once.
+-- Strict let RHSs are evaluated even when their binders are unused.
+#[diverges]
+evaluate: Nat -> HashMap Nat CoreTerm -> CoreTerm -> Option CoreTerm
+evaluate depth env term =
+  if depth == 0 then None
+  else if literal term then Some term
+  else case term of
+    CLocal _ ty key _ [] -> case lookup key env of
+      Some value | same-scalar ty value -> Some value
+      _ -> None
+    CLet _ _ key _ _ rhs body -> case evaluate (depth - 1) env rhs of
+      Some value -> evaluate (depth - 1) (insert key value env) body
+      None -> None
+    CIf _ _ cond yes no -> case evaluate (depth - 1) env cond of
+      Some test | pe-is-true test -> evaluate (depth - 1) env yes
+      Some test | pe-is-false test -> evaluate (depth - 1) env no
+      _ -> None
+    CApply sp ty (CUse _ _ (GlobalSymbol op) "intrinsic" []) a ->
+      operands (depth - 1) env sp ty op [a]
+    CApply sp ty (CApply _ _ (CUse _ _ (GlobalSymbol op) "intrinsic" []) a) b ->
+      operands (depth - 1) env sp ty op [a, b]
+    CPrimitive sp ty op packed -> case pe-arg-list packed of
+      Some args -> operands (depth - 1) env sp ty op args
+      None -> None
+    _ -> None
+
+#[diverges]
+operands: Nat -> HashMap Nat CoreTerm -> Span -> UType -> String -> list/List CoreTerm -> Option CoreTerm
+operands depth env sp ty op args = case args of
+  [a] -> case evaluate depth env a of
+    Some x -> fold sp ty op [x]
+    None -> None
+  [a, b] -> case evaluate depth env a of
+    None -> None
+    Some x -> case evaluate depth env b of
+      Some y -> fold sp ty op [x, y]
+      None -> None
+  _ -> None
+
+constant-call: CoreClause -> list/List CoreTerm -> Option CoreTerm
+constant-call clause args = case clause of
+  CoreClause _ pats body -> case bind-inputs pats args empty of
+    None -> None
+    Some env -> case evaluate 48 env body of
+      Some value | same-scalar (core-type body) value -> Some value
+      _ -> None
+
+-- pe-spine also flattens effectful applications. Recheck the spine before
+-- discharging a call, including its type arguments and originating role.
+pure-value-call: CoreTerm -> Bool
+pure-value-call term = case term of
+  CApply _ _ f _ -> pure-value-call f
+  CUse _ _ _ "value" [] -> True
+  _ -> False
+
+lookup-result: PeTables -> UType -> String -> list/List CoreTerm -> Option CoreTerm
+lookup-result tables ty name args = case lookup name (tables.scalar-clauses) of
+  Some clause -> case constant-call clause args of
+    Some value | same-scalar ty value -> Some value
+    _ -> None
+  None -> None
+
+-- Contification can move a constant argument into a nullary producer.
+-- Evaluate the local clause without chasing other top-level references.
+fold-nullary: PeTables -> CoreTerm -> CoreTerm
+fold-nullary tables term = case term of
+  CUse _ ty (GlobalSymbol name) "value" [] | machine-result ty ->
+    case lookup-result tables ty name [] of
+      Some value -> value
+      None -> term
+  _ -> term
+
+fold-call: PeTables -> Span -> UType -> String -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
+fold-call tables sp ty name args call = case pe-fold-prim (tables.ctors) sp ty name args of
+  Some value -> Some value
+  None -> case args of
+    first : _ | literal first && machine-result ty && pure-value-call call ->
+      lookup-result tables ty name args
+    _ -> None

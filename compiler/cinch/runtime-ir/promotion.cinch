@@ -1,0 +1,401 @@
+import algebra/semigroup
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CCase, CInt, CLet, CLocal, CPConstructor, CPVar, CPWild,
+  CUse, CoreConstructor, CoreData, CorePattern,
+  CoreTerm, UniformData, core-constructor-fields, core-data-constructors, core-data-layout,
+  core-data-params, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/ownership (term-uses-id)
+import cinch/partial-eval/domain (
+  pe-is-callable-pure-role, pe-max-nat, pe-parse-machine-global, pe-pats-max-id, pe-term-max-id
+)
+import cinch/runtime-ir/alloc (ExprHooks)
+import cinch/runtime-ir/cache (Discard, Local)
+import cinch/runtime-ir/llvm (load-word, regular-constructor)
+import cinch/runtime-ir/ownership (deferred-constructor, erased-constructor-call)
+import cinch/runtime-ir/plan (
+  RuntimeContext, WorkerBinding, Writer, WwKeep, WwParam, WwUnboxed, constructor, data-declaration,
+  definition-context, definition-value-dependencies, flat-pattern-fields, inttoptr-word,
+  list-is-singleton, list-non-empty, list-null, local, program-has-view-proxies, program-local-lowering,
+  proof-stage-arities, raw-integer, row-guarded, runtime-givens, runtime-parameters,
+  scheme-supported, value-llvm, value-llvms, wide-type, with-representations, worker-binding, writer-program
+)
+import cinch/type (scheme-body, scheme-params, scheme-requirements)
+import cinch/type/syntax (KType, UCon, UFun, UType)
+import data/bool as bool
+import data/list as list
+import data/list (all, any, elem, filter, find, length-nat, map)
+import text/scan (string-split-on)
+import text/show (nat-to-string)
+
+export ForwardCall (..), forward-depth, ww-plan, product-plan, ww-inputs
+
+-- Only fixed, immutable scalar payloads support reading a live box. In
+-- particular no field can require a drop or a view conversion. Pattern
+-- indices are word offsets precisely because every field occupies one word.
+scalar-field: UType -> Bool
+scalar-field ty = case ty of
+  UCon _ KType -> raw-integer ty
+  other -> False
+
+promotable-product: Writer -> CoreData -> CoreConstructor -> Bool
+promotable-product scoped dd ctor =
+  let types = core-constructor-fields ctor in
+  list-non-empty types && length-nat types <= 16 && list-null (core-data-params dd)
+  && (case core-data-layout dd of UniformData -> True; other -> False)
+  && all scalar-field types && regular-constructor dd ctor
+  && bool/not (program-has-view-proxies (writer-program scoped))
+  && (case scoped.globals.source-trace of None -> True; Some _ -> False)
+
+used-field: CoreTerm -> (Option Nat, UType, Nat) -> Bool
+used-field body entry = case entry of
+  (Some key, _, _) -> term-uses-id key body
+  other -> False
+
+field-types: list/List (Option Nat, UType, Nat) -> list/List UType
+field-types fields = map (\entry -> case entry of (_, ty, _) -> ty) fields
+
+ww-check-product: Writer -> String -> CorePattern -> CoreTerm -> Option WwParam
+ww-check-product scoped cname cfields body =
+  case (constructor cname (writer-program scoped), flat-pattern-fields cfields 0) of
+    (Some (owner, 0, ctor), Some flat) ->
+      let k = length-nat flat in
+      (case data-declaration owner (writer-program scoped) of
+        Some dd | k >= 1 && k <= 16 && list-is-singleton (core-data-constructors dd) && length-nat (core-constructor-fields ctor) == k ->
+          let uniform = (case core-data-layout dd of UniformData -> True; other -> False) in
+          let ftys = field-types flat in
+          if bool/not uniform || any (wide-type (scoped.context)) ftys then None else
+          let eligible = all scalar-field ftys && promotable-product scoped dd ctor in
+          let used = if eligible then filter (used-field body) flat else [] in
+          if list-non-empty used && (k <= 3 || length-nat used < k) then
+            Some (WwUnboxed cname used (value-llvms (scoped.context) (field-types used)) (Some (owner, k)))
+          else if k <= 3 then
+            Some (WwUnboxed cname flat (value-llvms (scoped.context) ftys) None)
+          else None
+        other -> None)
+    other -> None
+
+-- Stop at the first intervening expression. A case under a branch or after
+-- an effect is not evidence that the caller may dereference a parameter.
+ww-peel-cases: Writer -> list/List (Nat, CorePattern) -> CoreTerm -> (list/List (Nat, WwParam), CoreTerm)
+ww-peel-cases scoped var-pats body = case body of
+  CCase csp cty (CLocal lsp lty sid sname []) (CAlternative asp (CPConstructor psp pty cname cact csc cfields) arm-body (CAlternativesEnd esp)) ->
+    if bool/not (row-guarded arm-body) && any (\(id, _) -> id == sid) var-pats && bool/not (term-uses-id sid arm-body) then
+      (case ww-check-product scoped cname cfields arm-body of
+        Some param ->
+          let (more, inner) = ww-peel-cases scoped (drop-var-pat sid var-pats) arm-body in
+          ((sid, param) : more, inner)
+        None -> ([], body))
+    else ([], body)
+  other -> ([], body)
+
+drop-var-pat: Nat -> list/List (Nat, CorePattern) -> list/List (Nat, CorePattern)
+drop-var-pat needle ps = case ps of
+  [] -> []
+  (id, p) : rest -> if id == needle then rest else (id, p) : (drop-var-pat needle rest)
+
+lookup-peeled: Nat -> list/List (Nat, WwParam) -> Option WwParam
+lookup-peeled needle ps = case ps of
+  [] -> None
+  (id, param) : rest -> if id == needle then Some param else lookup-peeled needle rest
+
+collect-var-pats: list/List CorePattern -> list/List (Nat, CorePattern)
+collect-var-pats pats = case pats of
+  [] -> []
+  (CPVar sp ty id name) : rest -> (id, CPVar sp ty id name) : (collect-var-pats rest)
+  other : rest -> collect-var-pats rest
+
+-- Named record reads elaborate to separate single-arm cases. Allocate a
+-- distinct ID range per candidate *above* all formals and body binders.
+-- Repeated selections of the same slot therefore share a parameter even
+-- when the source introduces different pattern IDs for every read.
+data ReadSource = {
+  source-id: Nat,
+  source-owner: String,
+  source-ctor: String,
+  source-fields: list/List UType,
+  source-offset: Nat,
+}
+
+read-sources: Writer -> list/List CorePattern -> list/List (Nat, WwParam) -> Nat -> list/List ReadSource
+read-sources scoped pats peeled offset = case pats of
+  [] -> []
+  p : rest ->
+    let source = (case p of
+          CPVar _ (UCon owner KType) key _ -> case lookup-peeled key peeled of
+            Some _ -> None
+            None -> case data-declaration owner (writer-program scoped) of
+              Some dd -> (case core-data-constructors dd of
+                [ctor] | promotable-product scoped dd ctor ->
+                  Some (ReadSource key owner (ctor.constructor-name) (core-constructor-fields ctor) offset)
+                other -> None)
+              None -> None
+          other -> None) in
+    case source of
+      Some product -> product : (read-sources scoped rest peeled (offset + length-nat (product.source-fields)))
+      None -> read-sources scoped rest peeled offset
+
+-- Verify that the result is precisely the selected binder and that its
+-- pattern position corresponds to the declared scalar field.
+read-slot: Nat -> String -> list/List (Option Nat, UType, Nat) -> list/List UType -> Option Nat
+read-slot key result fields types = case (fields, types) of
+  ((Some id, UCon name KType, slot) : more, (UCon declared KType) : rest) | key == id ->
+    if name == declared && declared == result then Some slot else None
+  (_ : more, _ : rest) -> read-slot key result more rest
+  other -> None
+
+-- Only cross operations whose arguments are unconditionally evaluated
+-- and whose execution is total. No alias, handler, closure, conditional,
+-- arbitrary call or partial operation can hide a dereference in this tree.
+rewrite-reads: list/List ReadSource -> Nat -> CoreTerm -> Option CoreTerm
+rewrite-reads sources first term = case term of
+  CCase sp (UCon result KType) (CLocal _ (UCon owner KType) key _ [])
+    (CAlternative _ (CPConstructor _ _ ctor [] _ fields) (CLocal _ ty selected name []) (CAlternativesEnd _)) ->
+      (case find (\source -> (source: ReadSource).source-id == key) sources of
+        Some source | source.source-owner == owner && source.source-ctor == ctor ->
+          (case flat-pattern-fields fields 0 of
+            Some flat | length-nat flat == length-nat (source.source-fields) ->
+              (case read-slot selected result flat (source.source-fields) of
+                Some slot -> Some (CLocal sp ty (first + source.source-offset + slot) name [])
+                None -> None)
+            other -> None)
+        other -> None)
+  CApply sp ty f x -> (case rewrite-reads sources first f of
+    Some function -> (case rewrite-reads sources first x of
+      Some arg -> Some (CApply sp ty function arg)
+      None -> None)
+    None -> None)
+  CUse _ _ (GlobalSymbol symbol) role [] | pe-is-callable-pure-role role symbol ->
+    (case pe-parse-machine-global symbol of Some _ -> Some term; None -> None)
+  CLet sp ty key name sc rhs body | scalar-field (core-type rhs) && list-null (scheme-params sc) && list-null (scheme-requirements sc) ->
+    if any (\source -> (source: ReadSource).source-id == key) sources then None else
+    (case rewrite-reads sources first rhs of
+      Some value -> (case rewrite-reads sources first body of
+        Some inner -> Some (CLet sp ty key name sc value inner)
+        None -> None)
+      None -> None)
+  CLocal _ ty _ _ [] | scalar-field ty -> Some term
+  CInt _ ty _ | scalar-field ty -> Some term
+  other -> None
+
+read-fields: Nat -> Nat -> list/List UType -> list/List (Option Nat, UType, Nat)
+read-fields first index types = case types of
+  [] -> []
+  ty : rest -> (Some (first + index), ty, index) : (read-fields first (index + 1) rest)
+
+-- Keep parameter order independent of the order of reads. Falling back
+-- here also discards the rewritten body, never just one of its binders.
+read-params: Writer -> Nat -> CoreTerm -> list/List ReadSource -> Option (list/List (Nat, WwParam))
+read-params scoped first body sources = case sources of
+  [] -> Some []
+  source : rest -> case read-params scoped first body rest of
+    None -> None
+    Some more ->
+      let fields = read-fields (first + source.source-offset) 0 (source.source-fields)
+          used = filter (used-field body) fields
+          count = length-nat fields in
+      if list-null used then Some more
+      else if count > 3 && length-nat used == count then None
+      else
+        let param = WwUnboxed (source.source-ctor) used (value-llvms (scoped.context) (field-types used)) (Some (source.source-owner, count)) in
+        Some ((source.source-id, param) : more)
+
+named-reads: Writer -> list/List CorePattern -> CoreTerm -> list/List (Nat, WwParam) -> CoreTerm -> (list/List (Nat, WwParam), CoreTerm)
+named-reads scoped pats original peeled inner =
+  let sources = read-sources scoped pats peeled 0 in
+  if list-null sources then (peeled, inner) else
+  let first = pe-max-nat (pe-pats-max-id pats) (pe-term-max-id original) + 1 in
+  case rewrite-reads sources first inner of
+    Some body -> case read-params scoped first body sources of
+      Some selected | list-non-empty selected -> (selected <> peeled, body)
+      other -> (peeled, inner)
+    None -> (peeled, inner)
+
+ww-classify-params: Writer -> list/List CorePattern -> list/List (Nat, WwParam) -> CoreTerm -> Option (list/List WwParam, Nat, Bool)
+ww-classify-params scoped pats peeled body = case pats of
+  [] -> Some ([], 0, False)
+  p : rest -> case ww-classify-params scoped rest peeled body of
+    None -> None
+    Some (more, count, any-u) -> case p of
+      CPVar sp ty id name -> (case lookup-peeled id peeled of
+        Some (WwUnboxed ctor-name flat llvms source) -> Some ((WwUnboxed ctor-name flat llvms source) : more, count + length-nat flat, True)
+        other -> if wide-type (scoped.context) ty then None else Some ((WwKeep (Some id) ty (value-llvm (scoped.context) ty)) : more, count + 1, any-u))
+      CPWild sp ty -> if wide-type (scoped.context) ty then None else Some ((WwKeep None ty (value-llvm (scoped.context) ty)) : more, count + 1, any-u)
+      CPConstructor sp ty cname cact csc cfields -> (case ww-check-product scoped cname cfields body of
+        Some (WwUnboxed ctor-name flat llvms source) -> Some ((WwUnboxed ctor-name flat llvms source) : more, count + length-nat flat, True)
+        other -> None)
+      other -> None
+
+product-plan: Writer -> CoreDefinition -> list/List Nat -> Option (list/List WwParam, CoreTerm)
+product-plan w d classes =
+  if program-local-lowering (writer-program w) then None else scoped-ww-plan w d classes
+
+scoped-ww-plan: Writer -> CoreDefinition -> list/List Nat -> Option (list/List WwParam, CoreTerm)
+scoped-ww-plan w d classes = case definition-context d classes w of
+  None -> None
+  Some ctx ->
+    let scoped = (case ctx of RuntimeContext datas bounds rigids queue inlining -> with-representations bounds rigids w) in
+    if bool/not (scheme-supported (scoped.context) (d.scheme)) then None
+    else if list-non-empty (runtime-givens scoped d) || list-non-empty (definition-value-dependencies scoped d) || list-non-empty (d.openings) then None
+    else case d.clauses of
+      [CoreClause at patterns body] ->
+        let rparams = runtime-parameters patterns in
+        if row-guarded body || length-nat (proof-stage-arities patterns 0) /= 1 || list-null rparams then None
+        else
+          let (matched, arm) = ww-peel-cases scoped (collect-var-pats rparams) body in
+          let (peeled, inner) = named-reads scoped rparams body matched arm in
+          (case ww-classify-params scoped rparams peeled inner of
+            Some (wparams, total, True) | total <= 8 -> Some (wparams, inner)
+            other -> None)
+      other -> None
+
+-- Forwarding is deliberately separate from product decomposition. CPR
+-- consumes only product plans. A forwarding wrapper returns a raw scalar,
+-- and invokes exactly one other worker at the same scalar ABI.
+data ForwardCall = { callee: String, result-id: Nat, result-type: UType }
+
+-- The canonical source symbol uses two escaped components; neither can
+-- contain the separator. Never propagate through an imported object name.
+same-source-module: String -> String -> Bool
+same-source-module caller target = case (string-split-on "." caller, string-split-on "." target) of
+  (["m", home, _], ["m", other, _]) -> home == other
+  other -> False
+
+-- Replace one saturated direct application with a fresh result local.
+-- The subsequent strict scalar check on the entire remainder rejects
+-- another use of the box, any branch, effects, and non-total operations.
+split-forward: Nat -> String -> Nat -> CoreTerm -> Option (ForwardCall, CoreTerm)
+split-forward key owner fresh term = case term of
+  CApply sp ty (CUse _ _ (GlobalSymbol target) "value" []) (CLocal _ (UCon actual KType) id _ [])
+    | id == key && owner == actual && scalar-field ty ->
+      Some (ForwardCall target fresh ty, CLocal sp ty fresh "#forwarded" [])
+  CApply sp ty f x -> (case split-forward key owner fresh f of
+    Some (call, function) -> Some (call, CApply sp ty function x)
+    None -> (case split-forward key owner fresh x of
+      Some (call, arg) -> Some (call, CApply sp ty f arg)
+      None -> None))
+  CLet sp ty id name sc rhs body | id /= key ->
+    (case split-forward key owner fresh rhs of
+      Some (call, value) -> Some (call, CLet sp ty id name sc value body)
+      None -> (case split-forward key owner fresh body of
+        Some (call, inner) -> Some (call, CLet sp ty id name sc rhs inner)
+        None -> None))
+  other -> None
+
+-- Bound search and cache dependency walks independently of program size.
+forward-depth: Nat
+forward-depth = 8
+
+strict-scalar-body: CoreTerm -> Bool
+strict-scalar-body body = case rewrite-reads [] 0 body of Some _ -> True; None -> False
+
+-- A wrapper inherits only physical offsets and types. The callee's local
+-- IDs must not bind anything in the wrapper. Its registers are passed
+-- directly at entry, and only the fresh return binder enters the body.
+forwarded-param: String -> WwParam -> Option WwParam
+forwarded-param owner param = case param of
+  WwUnboxed ctor fields types (Some (actual, count)) | actual == owner ->
+    let slots = map (\(_, ty, index) -> (None, ty, index)) fields in
+    Some (WwUnboxed ctor slots types (Some (owner, count)))
+  other -> None
+
+#[decreases(fuel)]
+plan-chain: Nat -> list/List String -> Writer -> CoreDefinition -> list/List Nat -> Option (list/List WwParam, CoreTerm, Option ForwardCall)
+plan-chain fuel seen w d classes = case product-plan w d classes of
+  Some (params, body) -> Some (params, body, None)
+  None -> if fuel == 0 || list-non-empty classes || program-local-lowering (writer-program w) then None
+    else case (scheme-body (d.scheme), d.clauses) of
+      (UFun (UCon owner KType) result, [CoreClause _ [CPVar _ input key _] body])
+        | scalar-field result && bool/not (scalar-field input)
+          && list-null (scheme-params (d.scheme)) && list-null (scheme-requirements (d.scheme))
+          && list-null (d.givens) && list-null (d.openings) && list-null (d.private-types)
+          && list-null (definition-value-dependencies w d) ->
+        let fresh = pe-max-nat key (pe-term-max-id body) + 1 in
+        (case split-forward key owner fresh body of
+          Some (call, rest) | same-source-module (d.name) (call.callee) && call.callee /= d.name
+            && bool/not (elem (call.callee) seen) && strict-scalar-body rest ->
+            (case worker-binding (call.callee) w of
+              Some (WorkerBinding target False False) ->
+                (case plan-chain (fuel - 1) ((d.name) : seen) w target [] of
+                  Some ([param], inner, _) | strict-scalar-body inner ->
+                    (case forwarded-param owner param of
+                      Some forwarded -> Some ([forwarded], rest, Some call)
+                      None -> None)
+                  other -> None)
+              other -> None)
+          other -> None)
+      other -> None
+
+ww-plan: Writer -> CoreDefinition -> list/List Nat -> Option (list/List WwParam, CoreTerm, Option ForwardCall)
+ww-plan w d classes = plan-chain forward-depth [] w d classes
+
+-- Validate the complete call before writing IR. Later arguments may still
+-- rule out this worker, and the instruction builder cannot be rolled back.
+data WorkerInput
+  | PassArgument: CoreTerm -> WorkerInput
+  | EvaluateOnly: CoreTerm -> WorkerInput
+  | ProjectWord: String -> Nat -> WorkerInput
+
+constructor-inputs: list/List (Option Nat, UType, Nat) -> Nat -> list/List CoreTerm -> list/List WorkerInput
+constructor-inputs fields index args = case args of
+  [] -> []
+  arg : rest ->
+    let used = any (\(_, _, slot) -> slot == index) fields in
+    (if used then PassArgument arg else EvaluateOnly arg) : (constructor-inputs fields (index + 1) rest)
+
+-- Only named live locals can lend a box. A moved or recursive binding
+-- still needs the ordinary call's ownership and initialization protocol.
+product-inputs: list/List Local -> CoreTerm -> String -> list/List (Option Nat, UType, Nat) -> Option (String, Nat) -> Option (list/List WorkerInput)
+product-inputs locals arg cname fields source =
+  let matched = (case erased-constructor-call arg [] of
+        Some ctor -> Some ctor
+        None -> case arg of
+          CLocal _ _ id _ [] -> deferred-constructor id locals
+          other -> None) in
+  case matched of
+    Some (name, _, args) ->
+      let arity = (case source of Some (_, count) -> count; None -> length-nat fields) in
+      if name == cname && length-nat args == arity then Some (constructor-inputs fields 0 args) else None
+    None -> case (source, arg) of
+      (Some (owner, _), CLocal _ (UCon name KType) id _ []) | owner == name ->
+        (case local id locals of
+          Some (UCon actual KType, word) | actual == owner ->
+            Some (map (\(_, _, slot) -> ProjectWord word slot) fields)
+          other -> None)
+      other -> None
+
+prepare-inputs: list/List Local -> list/List WwParam -> list/List CoreTerm -> Option (list/List WorkerInput)
+prepare-inputs locals params args = case (params, args) of
+  ([], []) -> Some []
+  (param : more, arg : rest) ->
+    let inputs = (case param of
+          WwKeep _ _ _ -> Some [PassArgument arg]
+          WwUnboxed cname fields _ source -> product-inputs locals arg cname fields source) in
+    (case (inputs, prepare-inputs locals more rest) of
+      (Some first, Some remaining) -> Some (first <> remaining)
+      other -> None)
+  other -> None
+
+-- Preserve strict constructor evaluation in source order. Only raw words
+-- can be omitted. As in expressions, root earlier owned arguments while
+-- evaluating the rest so a yield or unwind still sees them.
+emit-inputs: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> list/List WorkerInput -> (Writer, list/List String)
+emit-inputs hooks definitions locals w inputs = case inputs of
+  [] -> (w, [])
+  PassArgument term : rest -> case hooks.hook-expr definitions locals w term of
+    (ready, value) -> case emit-inputs hooks definitions ((Discard (core-type term) value) : locals) ready rest of
+      (done, values) -> (done, value : values)
+  EvaluateOnly term : rest -> case hooks.hook-expr definitions locals w term of
+    (ready, _) -> emit-inputs hooks definitions locals ready rest
+  ProjectWord word slot : rest ->
+    let (ready, ptr) = inttoptr-word w word in
+    case load-word ready ptr (nat-to-string slot) of
+      (loaded, value) -> case emit-inputs hooks definitions locals loaded rest of
+        (done, values) -> (done, value : values)
+
+ww-inputs: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> list/List WwParam -> list/List CoreTerm -> Option (Writer, list/List String)
+ww-inputs hooks definitions locals w params args = case prepare-inputs locals params args of
+  None -> None
+  Some inputs -> Some (emit-inputs hooks definitions locals w inputs)

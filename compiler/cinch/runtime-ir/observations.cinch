@@ -1,0 +1,177 @@
+-- Inspect all annotations transformed by Core type substitution. Callers
+-- may distinguish constructor patterns and direct uses from ordinary
+-- type arguments. This is also the dependency walk for family marking.
+import category/foldable (any)
+import cinch/core/ops (CoreClause)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel,
+  CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle,
+  CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope,
+  CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString,
+  CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef,
+  CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse,
+  CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine,
+  CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith,
+  CoreEvidence, CoreGiven, CorePattern, CoreTerm
+
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/type (Requirement, Scheme, scheme-body, scheme-params, scheme-requirements)
+import cinch/type/syntax (KFun, KValue, Kind, Quant, UType)
+import data/list as list
+
+export Observation (..), clauses-mention, givens-mention, openings-mention, observe-all, scheme-observes
+
+data Observation = {
+  pattern-actuals: UType -> list/List UType -> Bool,
+  use-actuals: String -> list/List UType -> Bool,
+}
+
+observe-all: (UType -> Bool) -> Observation
+observe-all pred = Observation (\_ -> any pred) (\_ -> any pred)
+
+kind-observes: (UType -> Bool) -> Kind -> Bool
+kind-observes pred k = case k of
+  KValue ty -> pred ty
+  KFun a b -> kind-observes pred a || kind-observes pred b
+  _ -> False
+
+scheme-observes: (UType -> Bool) -> Scheme -> Bool
+scheme-observes pred sc =
+  any (\q -> kind-observes pred (q.kind)) (scheme-params sc)
+  || any (\r -> case r of Requirement _ ty -> pred ty) (scheme-requirements sc)
+  || pred (scheme-body sc)
+
+given-mentions: (UType -> Bool) -> CoreGiven -> Bool
+given-mentions pred g = case g of CoreGiven _ _ ty -> pred ty
+
+givens-mention: (UType -> Bool) -> list/List CoreGiven -> Bool
+givens-mention pred gs = any (given-mentions pred) gs
+
+#[diverges]
+pattern-mentions: Observation -> (UType -> Bool) -> CorePattern -> Bool
+pattern-mentions obs pred p = case p of
+  CPWild _ ty -> pred ty
+  CPVar _ ty _ _ -> pred ty
+  CPProof _ ty _ _ -> pred ty
+  CPErasedValue _ ty _ _ -> pred ty
+  CPAs _ ty _ _ inner -> pred ty || pattern-mentions obs pred inner
+  CPConstructor _ ty _ actuals ctor fields ->
+    pred ty
+    || (obs.pattern-actuals) ty actuals
+    || pred ctor
+    || pattern-mentions obs pred fields
+  CPInt _ ty _ -> pred ty
+  CPString _ ty _ -> pred ty
+  CPChar _ ty _ -> pred ty
+  CPSymbol _ ty _ -> pred ty
+  CPTuple _ ty fields -> pred ty || pattern-mentions obs pred fields
+  CPField _ x rest -> pattern-mentions obs pred x || pattern-mentions obs pred rest
+  CPDone _ -> False
+
+#[diverges]
+patterns-mention: Observation -> (UType -> Bool) -> list/List CorePattern -> Bool
+patterns-mention obs pred ps = any (pattern-mentions obs pred) ps
+
+#[diverges]
+evidence-mentions: (UType -> Bool) -> (String -> Bool) -> CoreEvidence -> Bool
+evidence-mentions ty-pred inst-pred ev = case ev of
+  CENeeded _ ty scope -> ty-pred ty || givens-mention ty-pred scope
+  CEGiven _ ty _ -> ty-pred ty
+  CECopy _ carrier -> ty-pred carrier
+  CEKernel _ carrier -> ty-pred carrier
+  CEBoxed _ carrier -> ty-pred carrier
+  CENonempty _ carrier -> ty-pred carrier
+  CEShare _ carrier -> ty-pred carrier
+  CEProperty _ ty -> ty-pred ty
+  CEInstance _ ty name actuals args ->
+    inst-pred name
+    || ty-pred ty
+    || any ty-pred actuals
+    || evidence-mentions ty-pred inst-pred args
+  CEArgument _ arg rest -> evidence-mentions ty-pred inst-pred arg || evidence-mentions ty-pred inst-pred rest
+  CEArgumentsEnd _ -> False
+
+evidences-mention: (UType -> Bool) -> (String -> Bool) -> list/List CoreEvidence -> Bool
+evidences-mention ty-pred inst-pred evs = any (evidence-mentions ty-pred inst-pred) evs
+
+#[diverges]
+openings-mention: (UType -> Bool) -> list/List (Nat, UType) -> Bool
+openings-mention pred xs = any (\(_, ty) -> pred ty) xs
+
+#[diverges]
+term-mentions: Observation -> (UType -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreTerm -> Bool
+term-mentions obs ty-pred inst-pred def-pred term = case term of
+  CUse _ ty (GlobalSymbol name) _ actuals -> def-pred name || ty-pred ty || (obs.use-actuals) name actuals
+  CLocal _ ty _ _ actuals -> ty-pred ty || any ty-pred actuals
+  CProofRef _ ty _ _ -> ty-pred ty
+  CProofRefl _ ty -> ty-pred ty
+  CProofSearch _ ty _ _ -> ty-pred ty
+  CProofComb _ ty _ args -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred args
+  CProofTodo _ ty _ -> ty-pred ty
+  CQualifiedUse _ ty (GlobalSymbol name) _ actuals ev ->
+    def-pred name
+    || ty-pred ty
+    || any ty-pred actuals
+    || evidences-mention ty-pred inst-pred ev
+  CMethod _ ty _ _ _ actuals ev ->
+    ty-pred ty
+    || any ty-pred actuals
+    || evidences-mention ty-pred inst-pred ev
+  CInt _ ty _ -> ty-pred ty
+  CString _ ty _ -> ty-pred ty
+  CChar _ ty _ -> ty-pred ty
+  CSymbol _ ty _ -> ty-pred ty
+  CUnit _ ty -> ty-pred ty
+  CApply _ ty f x -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred f || term-mentions obs ty-pred inst-pred def-pred x
+  CApplyEff _ ty row f x -> ty-pred ty || ty-pred row || term-mentions obs ty-pred inst-pred def-pred f || term-mentions obs ty-pred inst-pred def-pred x
+  CErasedApply _ ty row f w -> ty-pred ty || ty-pred row || term-mentions obs ty-pred inst-pred def-pred f || term-mentions obs ty-pred inst-pred def-pred w
+  CDecision _ ty p rhs -> ty-pred ty || ty-pred p || term-mentions obs ty-pred inst-pred def-pred rhs
+  CScope _ ty r ev body -> ty-pred ty || ty-pred r || evidence-mentions ty-pred inst-pred ev || term-mentions obs ty-pred inst-pred def-pred body
+  CMemoScope _ ty r body -> ty-pred ty || ty-pred r || term-mentions obs ty-pred inst-pred def-pred body
+  CSpawn _ ty tok body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred tok || term-mentions obs ty-pred inst-pred def-pred body
+  CJoin _ ty tok body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred tok || term-mentions obs ty-pred inst-pred def-pred body
+  CWith _ ty given val body -> ty-pred ty || ty-pred (given.ty) || term-mentions obs ty-pred inst-pred def-pred val || term-mentions obs ty-pred inst-pred def-pred body
+  CHandler _ ty ops body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred ops || term-mentions obs ty-pred inst-pred def-pred body
+  CHandle _ ty r0 r1 h body -> ty-pred ty || ty-pred r0 || ty-pred r1 || term-mentions obs ty-pred inst-pred def-pred h || term-mentions obs ty-pred inst-pred def-pred body
+  CHandlerOperation _ _ op-qs rty body rest ->
+    openings-mention ty-pred op-qs
+    || ty-pred rty
+    || term-mentions obs ty-pred inst-pred def-pred body
+    || term-mentions obs ty-pred inst-pred def-pred rest
+  CHandlerEnd _ -> False
+  CLambda _ ty pat body -> ty-pred ty || pattern-mentions obs ty-pred pat || term-mentions obs ty-pred inst-pred def-pred body
+  CLet _ ty _ _ sc rhs body -> ty-pred ty || scheme-observes ty-pred sc || term-mentions obs ty-pred inst-pred def-pred rhs || term-mentions obs ty-pred inst-pred def-pred body
+  CRecursiveFunctions _ ty bindings body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred bindings || term-mentions obs ty-pred inst-pred def-pred body
+  CRecursiveValues _ ty r bindings body -> ty-pred ty || ty-pred r || term-mentions obs ty-pred inst-pred def-pred bindings || term-mentions obs ty-pred inst-pred def-pred body
+  CRecursiveBinding _ _ val rest -> term-mentions obs ty-pred inst-pred def-pred val || term-mentions obs ty-pred inst-pred def-pred rest
+  CRecursiveBindingsEnd -> False
+  CIf _ ty cond yes no -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred cond || term-mentions obs ty-pred inst-pred def-pred yes || term-mentions obs ty-pred inst-pred def-pred no
+  CCase _ ty val alts -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred val || term-mentions obs ty-pred inst-pred def-pred alts
+  CTuple _ ty fields -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred fields
+  CPolyElim _ ty val actuals -> ty-pred ty || any ty-pred actuals || term-mentions obs ty-pred inst-pred def-pred val
+  CPolyIntro _ ty _ body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred body
+  CQualIntro _ ty gs body -> ty-pred ty || givens-mention ty-pred gs || term-mentions obs ty-pred inst-pred def-pred body
+  CQualElim _ ty val ev -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred val || evidences-mention ty-pred inst-pred ev
+  CPrimitive _ ty _ args -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred args
+  CProved _ ty _ body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred body
+  CRefine _ ty _ body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred body
+  CRefineProof _ ty witness body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred witness || term-mentions obs ty-pred inst-pred def-pred body
+  CForget _ ty body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred body
+  CCast _ ty body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred body
+  CRequire _ ty body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred body
+  CDischarge _ ty _ _ body -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred body
+  CGuard _ ty guard rhs -> ty-pred ty || term-mentions obs ty-pred inst-pred def-pred guard || term-mentions obs ty-pred inst-pred def-pred rhs
+  CArgument _ x rest -> term-mentions obs ty-pred inst-pred def-pred x || term-mentions obs ty-pred inst-pred def-pred rest
+  CArgumentsEnd _ -> False
+  CAlternative _ pat body rest -> pattern-mentions obs ty-pred pat || term-mentions obs ty-pred inst-pred def-pred body || term-mentions obs ty-pred inst-pred def-pred rest
+  CAlternativesEnd _ -> False
+  CError _ -> False
+
+clause-mentions: Observation -> (UType -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreClause -> Bool
+clause-mentions obs ty-pred inst-pred def-pred clause = case clause of
+  CoreClause _ pats body -> patterns-mention obs ty-pred pats || term-mentions obs ty-pred inst-pred def-pred body
+
+clauses-mention: Observation -> (UType -> Bool) -> (String -> Bool) -> (String -> Bool) -> list/List CoreClause -> Bool
+clauses-mention obs ty-pred inst-pred def-pred clauses = any (clause-mentions obs ty-pred inst-pred def-pred) clauses

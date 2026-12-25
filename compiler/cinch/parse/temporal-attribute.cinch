@@ -7,7 +7,7 @@
 import algebra/semigroup
 import cinch/ast
 import cinch/parse/pattern (inline-attribute)
-import cinch/parse/pragma (liveness-attribute)
+import cinch/parse/machine (machine-property, recurrence-hint)
 import cinch/parse/token (Fix, list-start-span, strip-attr-parens)
 import cinch/parse/type (sp-of)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
@@ -15,7 +15,7 @@ import data/bool
 import data/list
 import data/nat
 import data/option (None, Option, Some)
-import data/result (Ok)
+import data/result (Err, Ok)
 import data/string hiding (
   compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
   load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
@@ -27,7 +27,7 @@ import text/scan (
   string-drop, string-index-of, string-starts-with, string-strip, string-take, string-take-while
 )
 
-export is-contract-attribute, machine-properties, recurrence-hint, unchecked-attributes
+export is-contract-attribute, machine-properties, unchecked-attributes
 
 -- Whether an attribute states a temporal contract, even if it is malformed.
 is-contract-attribute: String -> Bool
@@ -42,75 +42,25 @@ attribute-family attr = string-take-while (\c -> not (elem c ['(', '=', '"', ' '
 -- least one of them is a temporal contract attribute.
 machine-properties: List (String, Fix) -> Span -> List String -> Decl -> List Decl -> List Decl
 machine-properties fix site attrs d declarations =
-  let ranks = filter-map (\attr -> case strip-attr-parens attr of
-        Some ("measure", rank) -> rank
-        _ -> None) attrs
+  let ranks = filter (\attr -> attribute-family attr == "measure") attrs
       families = map attribute-family attrs
       repeated = find (\family -> length-nat (filter (\other -> other == family) families) > 1) families
   in case (repeated, find (\attr -> not (is-contract-attribute attr)) attrs, d) of
     (Some family, _, _) -> [DUnmodeled site (concat-all ["two `", family, "` attributes on one construct"])]
     (_, Some other, _) -> [DUnmodeled site (concat-all ["`#[", other, "]` cannot stand beside a temporal contract attribute: state the contract on a function of its own"])]
-    (_, _, DSig _ name (TFun _ domain _)) ->
-      map (machine-property fix site name domain ranks declarations) (filter (\attr -> attribute-family attr /= "measure") attrs)
+    (_, _, DSig _ name (TFun _ _ _)) ->
+      let attach = \attr -> case attribute-family attr of
+            "recurrence" -> case inline-attribute attr of
+              Some (_, Ok value) -> recurrence-hint fix site name value declarations
+              Some (_, Err message) -> DUnmodeled site message
+              None -> DUnmodeled site "malformed `#[recurrence(..)]`"
+            family -> case machine-property fix site attr (if family == "refines" then ranks else []) d declarations of
+              Some claim -> claim
+              None -> DUnmodeled site (concat-all
+                ["`#[", attr, "]` names no machine: write `#[", family, "(M)]`, or move the definition into the block of the machine"])
+      in if not (is-empty ranks) && not (elem "refines" families) then map attach ranks
+        else map attach (filter (\attr -> attribute-family attr /= "measure") attrs)
     _ -> [DUnmodeled site "a temporal contract attribute belongs above the signature of a function on the state of a machine, such as `ok: State -> Bool`"]
-
-machine-property: List (String, Fix) -> Span -> String -> TypeExpr -> List String -> List Decl -> String -> Decl
-machine-property fix site name domain ranks declarations attr =
-  case strip-attr-parens attr of
-    Some ("invariant", Some machine) -> DContract site "safety" name machine [ContractFormula site "always" (EVar site name)]
-    Some ("deadlock-free", Some machine) -> DContract site "safety" name machine [ContractDeadlockFree site "deadlock_free"]
-    Some ("stable", Some machine) -> DContract site "stability" name machine [ContractFormula site "stable" (EVar site name)]
-    Some ("liveness", Some argument) -> case liveness-attribute site name argument fix of
-      Some (machine, clauses) -> DContract site "liveness" name machine clauses
-      None -> DUnmodeled site "`#[liveness(...)]` names its machine, then the clauses `to`, `assume`, `fair`, `strong_fair`, `fair_each` and `strong_fair_each`"
-    Some ("recurrence", Some _) -> case inline-attribute attr of
-      Some (_, Ok value) -> recurrence-hint fix site name value declarations
-      Some (_, Err message) -> DUnmodeled site message
-      None -> DUnmodeled site "malformed `#[recurrence(..)]`"
-    Some ("refines", Some target) -> case (domain, ranks) of
-      (TName _ state, []) -> machine-view site declarations state target name None
-      (TName _ state, [rank]) -> machine-view site declarations state target name (Some (EVar site rank))
-      _ -> DUnmodeled site "the argument of a refinement view must be the state type of a machine, written as a plain name"
-    Some ("refines", None) -> DUnmodeled site "`#[refines]` must name the abstract machine: `#[refines(Spec)]`"
-    _ -> DUnmodeled site (concat-all
-      ["`#[", attr, "]` names no machine: write `#[", attribute-family attr, "(M)]`, or move the definition into the block of the machine"])
-
--- `#[recurrence(M, fair = [...])]` on a machine of this block states
--- `recur (P)`. The same attribute naming a definition is the depth-bound
--- form and is left to that reading. The hint carries the target, then the
--- whole argument on a second line when clauses follow the target.
-recurrence-hint: List (String, Fix) -> Span -> String -> String -> List Decl -> Decl
-recurrence-hint fix site name value declarations =
-  let written = string-drop 11 value
-      (target, argument) = case string-index-of "\n" written of
-        Some cut -> (string-take cut written, string-drop (nat-to-u64-clamped (u64-to-nat-clamped cut + 1)) written)
-        None -> (written, written)
-      names-machine = any (\(machine, _) -> machine == target) (filter-map machine-of declarations)
-      leads = any (\clause -> case clause of ContractLeadsTo _ _ _ _ -> True; _ -> False)
-      recur = map (\clause -> case clause of
-        ContractFormula at "eventually" body -> ContractFormula at "recur" body
-        other -> other)
-  in if not names-machine then DInlineHint site name (Ok ("recurrence:" <> target))
-  else case liveness-attribute site name argument fix of
-    Some (machine, clauses) | not (leads clauses) -> DContract site "recurrence" name machine (recur clauses)
-    Some _ -> DUnmodeled site "`#[recurrence(...)]` takes no `to` clause: its formula is `[]<> P` (P recurs on every fair run), not `P ~> Q` (use `#[liveness(M, to = Q)]` for leads-to)"
-    None -> DUnmodeled site "`#[recurrence(...)]` names its machine, then the clauses `assume`, `fair`, `strong_fair`, `fair_each` and `strong_fair_each`"
-
-machine-view: Span -> List Decl -> String -> String -> String -> Option Expr -> Decl
-machine-view site declarations state target name rank =
-  let matches = filter-map (\(machine, MkMachineSyntax domain _ _ _ _ _ _ _) -> case domain of
-        TName _ ty | ty == state -> Some machine
-        _ -> None) (filter-map machine-of declarations)
-  in case matches of
-    machine : others | all (\other -> other == machine) others -> DRefines site machine (MkRefinesSyntax target (EVar site name) rank)
-    _ -> DUnmodeled site "a refinement view needs exactly one concrete machine with its domain type"
-
--- The machine that a declaration declares, perhaps under `#[when(..)]`.
-machine-of: Decl -> Option (String, MachineSyntax)
-machine-of d = case d of
-  DMachine _ name syntax -> Some (name, syntax)
-  DConditional _ _ inner -> machine-of inner
-  _ -> None
 
 -- Errors for the runs of attributes in `toks` that hold more contract attributes
 -- than their declarations `ds` state contracts. A module that already has an error

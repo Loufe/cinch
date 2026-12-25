@@ -1,0 +1,52 @@
+-- Machine attributes refer to machines explored in this build. They do
+-- not introduce value bindings or require the target to be re-exported.
+-- Index before resolving any one module so a later namesake matters too.
+import algebra/semigroup
+import cinch/ast (DMachine, Decl, Module, module-decls)
+import cinch/resolve/scope (global-name)
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list as list
+import data/list (filter, foldl, length-nat, map, reverse)
+import data/string (join)
+import text/show (nat-to-string)
+
+export MachineIndex, index-machines, machine-target
+
+data MachineIndex = {
+  targets: HashMap String (list/List (String, String)),
+}
+
+add-spelling: String -> (String, String) -> MachineIndex -> MachineIndex
+add-spelling spelling target index =
+  let previous = case hash-map/lookup spelling (index.targets) of Some found -> found; None -> [] in
+  MachineIndex (hash-map/insert spelling (target : previous) (index.targets))
+
+index-decl: String -> MachineIndex -> Decl -> MachineIndex
+index-decl home index declaration = case declaration of
+  DMachine _ name _ ->
+    let target = (home, name)
+        bare = add-spelling name target index
+        dotted = add-spelling (home <> "." <> name) target bare
+    in add-spelling (home <> "/" <> name) target dotted
+  other -> index
+
+index-machines: list/List Module -> MachineIndex
+index-machines modules =
+  foldl (\index unit -> foldl (index-decl (unit: Module).name) index (module-decls unit))
+    (MachineIndex hash-map/empty) modules
+
+-- Prefer an exact local machine only for bare names. A qualified miss
+-- must not fall through to a similarly spelled machine in another module.
+machine-target: MachineIndex -> String -> String -> Result String (Option String)
+machine-target index home spelling = case hash-map/lookup spelling (index.targets) of
+  None -> Ok None
+  Some matches ->
+    let local = filter (\(owner, name) -> owner == home && name == spelling) matches in
+    let selected = case local of [] -> matches; other -> local in
+    case selected of
+      [(owner, name)] -> Ok (Some (global-name owner name))
+      other ->
+        let choices = map (\(owner, name) -> owner <> "." <> name) (reverse selected) in
+        Err ("E-MACHINE-AMBIGUOUS: `" <> spelling <> "` names " <> nat-to-string (length-nat choices)
+          <> " machines (" <> join choices ", " <> "); qualify the target with its module")

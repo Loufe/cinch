@@ -1,0 +1,82 @@
+-- Compare two complete specializations of the SAME definition. Check the
+-- inputs to every substitution performed by specialize-def-with, including
+-- evidence and nested callee actuals. Thus neither a coincident word class
+-- nor the pretty-printed type of the signature can justify sharing.
+import category/foldable (any)
+import cinch/core/ops (CoreDefinition)
+import cinch/runtime-ir/observations (Observation, clauses-mention, givens-mention, scheme-observes)
+import cinch/type (scheme-params)
+import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, Kind, Quant, UApp, UArg, UBound, UCon,
+  UEnd, UFun, UFunEff, URigid, URow, UTuple, UType)
+import data/list as list
+
+export FamilyShape (..), matching-shape, complete-shape
+
+data FamilyShape = {
+  target: String,
+  substitute: UType -> UType,
+}
+
+-- KValue equality in the type checker admits unifiable carriers. Here
+-- unsupported kinds instead keep separate workers.
+same-kind: Kind -> Kind -> Bool
+same-kind x y = case (x, y) of
+  (KType, KType) -> True
+  (KRegion, KRegion) -> True
+  (KEffect, KEffect) -> True
+  (KProp, KProp) -> True
+  (KRow, KRow) -> True
+  (KFun a b, KFun c d) -> same-kind a c && same-kind b d
+  _ -> False
+
+-- Deliberately closed fragment. In particular do not conflate refinements,
+-- dependent indices, remaining variables, or evidence with different heads.
+same: UType -> UType -> Bool
+same x y = case (x, y) of
+  (UCon a ak, UCon b bk) -> a == b && same-kind ak bk
+  (UApp a b, UApp c d) -> same a c && same b d
+  (UFun a b, UFun c d) -> same a c && same b d
+  (UFunEff a b c, UFunEff d e f) -> same a d && same b e && same c f
+  (URow a, URow b) -> same a b
+  (UTuple a, UTuple b) -> same a b
+  (UArg a b, UArg c d) -> same a c && same b d
+  (UEnd, UEnd) -> True
+  _ -> False
+
+complete-shape: CoreDefinition -> list/List (Option UType) -> Bool
+complete-shape d opts =
+  let qs = scheme-params (d.scheme) in
+  length-nat qs == length-nat opts
+  && not (any (\q -> case q.kind of KType -> False; _ -> True) qs)
+  && not (any (\x -> case x of None -> True; _ -> False) opts)
+  && not (any (\(id, _) -> not (any (\q -> q.id == id) qs)) (d.openings))
+
+-- A recursive reference forwarding every formal unchanged will resolve
+-- to the very representative being selected. Check the instantiated
+-- function type as usual. Swapped, computed and partial vectors must still
+-- agree under substitution, just like calls to any other definition.
+forwards: list/List (Nat, UType) -> list/List Quant -> list/List UType -> Bool
+forwards openings qs xs = case (qs, xs) of
+  ([], []) -> True
+  (q : rest, x : more) ->
+    (case x of
+      UBound id _ KType -> id == q.id
+      URigid id _ _ KType -> (case list/lookup (q.id) openings of
+        Some (URigid rid _ _ KType) -> id == rid
+        _ -> False)
+      _ -> False)
+    && forwards openings rest more
+  _ -> False
+
+matching-shape: CoreDefinition -> (UType -> UType) -> list/List FamilyShape -> Option String
+matching-shape d subst candidates = case candidates of
+  [] -> None
+  FamilyShape name prior : rest ->
+    let differs = (\ty -> not (same (subst ty) (prior ty)))
+        uses = (\callee xs -> any differs xs &&
+          not (callee == d.name && forwards (d.openings) (scheme-params (d.scheme)) xs))
+        obs = Observation (\_ -> any differs) uses
+    in
+    if scheme-observes differs (d.scheme) || givens-mention differs (d.givens)
+       || clauses-mention obs differs (\_ -> False) (\_ -> False) (d.clauses)
+    then matching-shape d subst rest else Some name

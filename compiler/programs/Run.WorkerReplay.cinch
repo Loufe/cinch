@@ -1,0 +1,141 @@
+-- Replay the symbolic step against supplied Core, independent of the search
+-- that proposed the worker. All calls to read and write are opaque IO events.
+import algebra/semigroup
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (CApply, CApplyEff, CIf, CInt, CLet, CLocal, CPVar, CUse, CoreTerm)
+import cinch/nominal (GlobalSymbol)
+import cinch/partial-eval/residual-cost (residual-cost, validate-cost)
+import cinch/partial-eval/simulation (derive-worker, replay-worker)
+import cinch/type (mono)
+import cinch/type/syntax (KEffect, KType, UArg, UCon, UEnd, UFun, UFunEff, URow, UType)
+import data/bool as bool
+import data/hash-map as hash-map
+import data/string as string
+import text/lex/token (Span)
+
+sp: Span
+sp = Span 0 0 1 1
+
+nat: UType
+nat = UCon "Nat" KType
+
+io: UType
+io = URow (UArg (UCon "IO" KEffect) UEnd)
+
+action: UType
+action = UFunEff nat io nat
+
+step: UType
+step = UFun nat nat
+
+value: String -> UType -> CoreTerm
+value name ty = CUse sp ty (GlobalSymbol name) "value" []
+
+input: CoreTerm
+input = CLocal sp nat 0 "n" []
+
+reply: CoreTerm
+reply = CLocal sp nat 1 "read-result" []
+
+zero: CoreTerm
+zero = CInt sp nat "0"
+
+one: CoreTerm
+one = CInt sp nat "1"
+
+event: String -> CoreTerm
+event name = CApplyEff sp nat io (value name action) input
+
+body: String -> String -> CoreTerm -> CoreTerm -> CoreTerm
+body first second result back =
+  let test-ty = UCon "Bool" KType
+      test = CApply sp test-ty (value "done" (UFun nat test-ty)) input
+  in CLet sp nat 1 "read-result" (mono nat) (event first)
+       (CLet sp nat 2 "ignored" (mono nat) (event second)
+         (CIf sp nat test result back))
+
+-- A fixed identity callback disappears from the worker. Its formal and
+-- the loop parameter are in different scopes despite sharing an ID.
+callback: CoreDefinition
+callback = CoreDefinition sp "identity" (mono step) [] [] []
+  [CoreClause sp [CPVar sp nat 0 "n"] input]
+
+fixed: CoreTerm
+fixed = value "identity" step
+
+original: CoreDefinition
+original =
+  let ty = UFun step action
+      f = CLocal sp step 3 "f" []
+      self = CApply sp action (value "source" ty) f
+      back = CApplyEff sp nat io self (CApply sp nat f input)
+  in CoreDefinition sp "source" (mono ty) [] [] []
+    [CoreClause sp [CPVar sp step 3 "f", CPVar sp nat 0 "n"] (body "read" "write" reply back)]
+
+worker: CoreTerm -> CoreDefinition
+worker rhs = CoreDefinition sp "worker" (mono action) [] [] []
+  [CoreClause sp [CPVar sp nat 0 "n"] rhs]
+
+candidate: String -> String -> CoreTerm -> CoreTerm -> CoreTerm
+candidate first second result next =
+  body first second result (CApplyEff sp nat io (value "worker" action) next)
+
+-- Constructing a discarded box is invisible in the value/event trace.
+-- It is still an allocation in the supplied residual definition.
+extra-box: CoreTerm -> CoreTerm
+extra-box rhs =
+  let box = UCon "Box" KType
+      wrap = CUse sp (UFun nat box) (GlobalSymbol "Wrap") "constructor" []
+  in CLet sp nat 4 "dead" (mono box) (CApply sp box wrap input) rhs
+
+derive: CoreDefinition -> Option String
+derive d = derive-worker (hash-map/insert "identity" callback hash-map/empty)
+  original d [fixed] None [fixed, zero] [zero]
+
+replay: CoreDefinition -> CoreTerm -> String -> Bool
+replay d initial trace = replay-worker (hash-map/insert "identity" callback hash-map/empty)
+  original d [fixed] None [fixed, zero] [initial] trace
+
+rejects-damage: CoreDefinition -> String -> Bool
+rejects-damage d trace =
+  let check = replay d zero
+      end = string/length trace
+  in case string/substring-index "Ig4:read" trace of
+    None -> False
+    Some pos ->
+      let before = string/slice trace 0 pos
+          after = string/slice trace (pos + 8) end
+      in 1 <= end && bool/not (check "")
+        && bool/not (check (before <> after))
+        && bool/not (check (before <> "Ig4:reed" <> after))
+        && bool/not (check (before <> "Cg4:read" <> after))
+        && bool/not (check (string/slice trace 0 (end - 1)))
+        && bool/not (check (trace <> trace))
+
+cost-checks: CoreDefinition -> CoreDefinition -> CoreDefinition -> Bool
+cost-checks clean reordered hidden = case (residual-cost clean, residual-cost hidden) of
+  (Some expected, Some larger) ->
+    expected.constructors == 0 && larger.constructors == 1
+      && validate-cost clean expected clean
+      && validate-cost clean expected reordered
+      && bool/not (validate-cost clean larger hidden)
+      && bool/not (validate-cost hidden expected hidden)
+  _ -> False
+
+main: Int
+main =
+  let rhs = candidate "read" "write" reply input
+      valid = worker rhs
+      reordered = worker (candidate "write" "read" reply input)
+      hidden = worker (extra-box rhs)
+  in case (derive valid, derive hidden, derive reordered) of
+    (Some trace, Some more, None) ->
+      if bool/not (replay valid zero trace && replay hidden zero more) then 2
+      else if replay reordered zero trace then 3
+      else if replay valid one trace then 4
+      else if replay (worker (candidate "read" "write" one input)) zero trace then 5
+      else if replay (worker (candidate "read" "write" reply one)) zero trace then 6
+      else if bool/not (rejects-damage valid trace) then 7
+      else if bool/not (cost-checks valid reordered hidden) then 8
+      else 0
+    _ -> 1

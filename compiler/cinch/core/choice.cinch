@@ -1,0 +1,78 @@
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CCase, CIf, CInt, CLet, CLocal, CPConstructor, CPDone,
+  CPInt, CPString, CPChar, CPWild, CUnit, CUse, CoreTerm, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/ownership (term-uses-id)
+import cinch/type (scheme-params, scheme-requirements)
+import cinch/type/syntax (UType)
+
+export choice-value, choice-call, passive
+
+-- A strict choice can leave the selected word held both by its original
+-- parameter and by temporary aliases. Evaluate the whole argument (including
+-- strict lets) before releasing the old ownership. The evaluation yields an
+-- owned word on every path. No callback, guard, binding pattern, field borrow
+-- or deferred work is allowed between selection and the terminal call.
+#[diverges]
+choice-rows: CoreTerm -> Bool
+choice-rows rows = case rows of
+  CAlternativesEnd _ -> True
+  CAlternative _ (CPConstructor _ _ _ _ _ (CPDone _)) arm rest -> choice-value arm && choice-rows rest
+  CAlternative _ (CPInt _ _ _) arm rest -> choice-value arm && choice-rows rest
+  CAlternative _ (CPChar _ _ _) arm rest -> choice-value arm && choice-rows rest
+  CAlternative _ (CPString _ _ _) arm rest -> choice-value arm && choice-rows rest
+  CAlternative _ (CPWild _ _) arm rest -> choice-value arm && choice-rows rest
+  other -> False
+
+-- A strict let that builds the input belongs inside the transfer too.
+-- A constructor spine has no callback or partial consumer to invoke.
+constructor-head: CoreTerm -> Bool
+constructor-head term = case term of
+  CApply _ _ f _ -> constructor-head f
+  CUse _ _ (GlobalSymbol _) "constructor" _ -> True
+  other -> False
+
+#[diverges]
+choice-value: CoreTerm -> Bool
+choice-value term = case term of
+  CLocal _ _ _ _ [] -> True
+  CUse _ _ (GlobalSymbol _) "constructor" _ -> True
+  CApply _ _ f _ -> constructor-head f
+  CIf _ _ _ yes no -> choice-value yes && choice-value no
+  CCase _ _ _ rows -> choice-rows rows
+  other -> False
+
+-- Unit placeholders, integer literals and raw local words may surround the selected
+-- argument. They require no evaluation and cannot keep its owner alive.
+passive: (UType -> Bool) -> CoreTerm -> Bool
+passive raw term = case term of
+  CInt _ _ _ -> True
+  CUnit _ _ -> True
+  CLocal _ ty _ _ [] -> raw ty
+  other -> False
+
+passive-prefix: (UType -> Bool) -> CoreTerm -> Bool
+passive-prefix raw term = case term of
+  CUse _ _ (GlobalSymbol _) "value" _ -> True
+  CApply _ _ f x -> passive raw x && passive-prefix raw f
+  other -> False
+
+-- Isolate the choice and replace it by a fresh variable. Pull strict
+-- bindings into its scope only if the residual call no longer reads them.
+choice-call: (UType -> Bool) -> Nat -> CoreTerm -> Option (CoreTerm, CoreTerm)
+choice-call raw key term = case term of
+  CLet sp _ id name sc rhs body
+    | (case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; _ -> False) && choice-value rhs ->
+    case choice-call raw key body of
+      Some (call, arg) | term-uses-id id arg && not (term-uses-id id call) ->
+        Some (call, CLet sp (core-type arg) id name sc rhs arg)
+      other -> None
+  CApply sp ty fn arg ->
+    if passive raw arg then (case choice-call raw key fn of
+      Some (f, selected) -> Some (CApply sp ty f arg, selected)
+      None -> None)
+    else if choice-value arg && passive-prefix raw fn then
+      Some (CApply sp ty fn (CLocal sp (core-type arg) key "#selected" []), arg)
+    else None
+  other -> None

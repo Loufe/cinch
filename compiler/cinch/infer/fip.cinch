@@ -1,14 +1,16 @@
 import algebra/semigroup
 import cinch/ast (DInlineHint, Decl)
+import cinch/core/choice (choice-call)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
-  CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge,
-  CErasedApply, CForget, CGuard, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor,
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDischarge,
+  CErasedApply, CForget, CGuard, CHandle, CHandler, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor,
   CPField, CPTuple, CPVar, CPolyElim, CPrimitive, CProved, CQualElim, CQualifiedUse,
   CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CString, CSymbol,
   CTuple, CUnit, CUse, CoreData, CorePattern, CoreTerm, NicheData, PolyNicheData, TransparentData,
   UnboxedData, ValueData, core-data-constructors, core-data-layout, recursive-member-use,
-  term-children
+  core-type, term-children
 )
 import cinch/export-type (defining-name)
 import cinch/infer/driver (
@@ -18,7 +20,7 @@ import cinch/infer/driver (
 import cinch/nominal (GlobalSymbol, definition-home, definition-member)
 import cinch/type (Scheme, scheme-body)
 import cinch/type/syntax (
-  Store, UForall, UFun, UFunEff, UPi, UProofFun, UQual, UType, UUsageArrow, UsageAffine, UsageOne,
+  Store, UCon, UForall, UFun, UFunEff, UPi, UProofFun, UQual, UType, UUsageArrow, UsageAffine, UsageOne,
   add-error
 )
 import data/bool as bool
@@ -207,6 +209,19 @@ collect-local-uses-list terms acc = case terms of
   [] -> acc
   first : rest -> collect-local-uses-list rest (collect-local-uses first acc)
 
+-- Check a prefix with its full continuation live. At a join a reference
+-- retained by EITHER arm can alias the next consumer. Only the uses flow
+-- out, never a proof for a local introduced in one of the branches.
+with-later: ArgEnv -> list/List CoreTerm -> ArgEnv
+with-later env pending =
+  ArgEnv env.ae-used-before (collect-local-uses-list pending env.ae-later-used)
+    env.ae-unique-locals env.ae-param-info env.ae-var-roots
+
+after-uses: ArgEnv -> CoreTerm -> ArgEnv
+after-uses env term =
+  ArgEnv (collect-local-uses term env.ae-used-before) env.ae-later-used
+    env.ae-unique-locals env.ae-param-info env.ae-var-roots
+
 -- Reuse may descend into any child. Constructing just the outer cell
 -- gives no guarantee about the tail of a list or the fields of a tuple.
 #[diverges]
@@ -222,6 +237,16 @@ are-deep-unique-args allow-param env all-args rem idx = case rem of
     in is-deep-unique-core allow-param env-sub first
       && are-deep-unique-args allow-param env-next all-args rest (idx + 1)
 
+-- A decision may select an owned result without owning its condition.
+-- Pattern-bound fields do not acquire a freshness proof just by matching.
+#[diverges]
+deep-unique-alts: Bool -> ArgEnv -> CoreTerm -> Bool
+deep-unique-alts allow-param env alts = case alts of
+  CAlternative _ _ body rest ->
+    is-deep-unique-core allow-param env body && deep-unique-alts allow-param env rest
+  CAlternativesEnd _ -> True
+  other -> False
+
 #[diverges]
 is-deep-unique-core: Bool -> ArgEnv -> CoreTerm -> Bool
 is-deep-unique-core allow-param env term = case term of
@@ -232,6 +257,10 @@ is-deep-unique-core allow-param env term = case term of
   CRefineProof _ _ _ inner -> is-deep-unique-core allow-param env inner
   CRequire _ _ inner -> is-deep-unique-core allow-param env inner
   CDischarge _ _ _ _ inner -> is-deep-unique-core allow-param env inner
+  CCase _ _ scrut alts -> deep-unique-alts allow-param (after-uses env scrut) alts
+  CIf _ _ cond yes no ->
+    let branch = after-uses env cond in
+    is-deep-unique-core allow-param branch yes && is-deep-unique-core allow-param branch no
   CTuple _ _ fields ->
     let items = core-args-list fields in
     are-deep-unique-args allow-param env items items 0
@@ -296,24 +325,15 @@ classify-core-arg allow-param env arg arg-idx all-args =
       in
       if is-deep-unique-core allow-param env-arg arg then ArgFreshUnique
       else
-        let (h, _) = unwrap-core-app arg [] in
-        case h of
+        let (h, nested) = unwrap-core-app arg [] in
+        if allow-param && bool/not (are-deep-unique-args True env-arg nested nested 0) then ArgSharedOrBorrowed "<call inputs>"
+        else case h of
           CUse _ _ (GlobalSymbol callee) role _ | role /= "constructor" -> ArgCallResult callee
           CQualifiedUse _ _ (GlobalSymbol callee) role _ _ | role /= "constructor" -> ArgCallResult callee
           other2 -> ArgSharedOrBorrowed "<expr>"
 
-arg-root-of: ArgEnv -> CoreTerm -> Option Nat
-arg-root-of env arg = case arg of
-  CLocal _ _ id _ _ -> hash-map/lookup id env.ae-var-roots
-  other -> None
-
 insert-nat-unique: Nat -> list/List Nat -> list/List Nat
 insert-nat-unique x xs = if elem x xs then xs else x : xs
-
-insert-nats-unique: list/List Nat -> list/List Nat -> list/List Nat
-insert-nats-unique xs acc = case xs of
-  [] -> acc
-  first : rest -> insert-nats-unique rest (insert-nat-unique first acc)
 
 -- ------------------------------------------------------------------
 -- `#[alloc("in-place")]` reused-parameter fixed-point computation
@@ -330,8 +350,7 @@ lookup-reused-params: String -> list/List (String, list/List Nat) -> Option (lis
 lookup-reused-params wanted table = case table of
   [] -> None
   (k, v) : rest ->
-    if k == wanted || ends-with-text wanted ("." <> k) || ends-with-text k ("." <> wanted)
-    then Some v
+    if k == wanted then Some v
     else lookup-reused-params wanted rest
 
 count-cp-fields: CorePattern -> Nat
@@ -383,176 +402,247 @@ bind-pat-field-roots fields root-idx roots = case fields of
     bind-pat-field-roots rest root-idx (bind-pat-root first root-idx roots)
   other -> roots
 
-collect-direct-reused-alts: list/List CoreData -> Option Nat -> CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-collect-direct-reused-alts datas scrut-root alts roots acc = case alts of
-  CAlternative sp pat body rest ->
-    let earned = collect-cp-credits datas pat body []
-        acc1 = (case (scrut-root, earned) of
-          (Some r, _ : _) -> insert-nat-unique r acc
-          other -> acc)
-        roots1 = (case scrut-root of
-          Some r -> bind-pat-root pat r roots
-          None -> roots)
-        acc2 = collect-direct-reused-term datas body roots1 acc1
-    in collect-direct-reused-alts datas scrut-root rest roots acc2
-  other -> acc
+-- Compute a may-consume summary. Roots are the locals derived from ONE
+-- parameter under consideration, including aliases carried by let-bound
+-- expressions and by pattern fields. A composite can depend on several
+-- parameters, so recording only one origin for each local would lose facts.
+data ReusePass = {
+  rp-decls: list/List Decl,
+  rp-datas: list/List CoreData,
+  rp-known: list/List (String, list/List Nat),
+}
+
+depends-on-root: list/List Nat -> CoreTerm -> Bool
+depends-on-root roots term = any (\id -> recursive-member-use id term) roots
+
+-- Reachability of an input through a returned value differs from merely
+-- reading it. In particular a Boolean that selects a list cannot itself
+-- alias the list. The term walk below still checks consuming operations
+-- inside conditions and scrutinees. Unknown expressions may retain every
+-- referenced root.
+#[diverges]
+carries-root: list/List Nat -> CoreTerm -> Bool
+carries-root roots term = case term of
+  CIf _ _ _ yes no -> carries-root roots yes || carries-root roots no
+  CCase _ _ scrut alts -> alts-carry-root roots (carries-root roots scrut) alts
+  CLet _ _ id _ _ rhs body ->
+    let nested = if carries-root roots rhs then insert-nat-unique id roots else roots in
+    carries-root nested body
+  CGuard _ _ _ body -> carries-root roots body
+  CForget _ _ body -> carries-root roots body
+  CCast _ _ body -> carries-root roots body
+  CProved _ _ _ body -> carries-root roots body
+  CRefine _ _ _ body -> carries-root roots body
+  CRefineProof _ _ _ body -> carries-root roots body
+  CRequire _ _ body -> carries-root roots body
+  CDischarge _ _ _ _ body -> carries-root roots body
+  CApply _ _ fn arg -> carries-root roots fn || carries-root roots arg
+  CApplyEff _ _ _ fn arg -> carries-root roots fn || carries-root roots arg
+  CTuple _ _ fields -> any (carries-root roots) (core-args-list fields)
+  other -> depends-on-root roots term
 
 #[diverges]
-collect-direct-reused-term: list/List CoreData -> CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-collect-direct-reused-term datas term roots acc = case term of
-  CCase sp ty scrut alts ->
-    let scrut-root = (case scrut of
-          CLocal _ _ sid _ _ -> hash-map/lookup sid roots
-          other -> None)
-        acc1 = collect-direct-reused-term datas scrut roots acc
-    in collect-direct-reused-alts datas scrut-root alts roots acc1
-  CApply sp ty fn arg -> collect-direct-reused-app datas term roots acc
-  CApplyEff sp ty row fn arg -> collect-direct-reused-app datas term roots acc
-  other -> collect-direct-reused-terms datas (term-children other) roots acc
+alts-carry-root: list/List Nat -> Bool -> CoreTerm -> Bool
+alts-carry-root roots derived alts = case alts of
+  CAlternative _ pat body rest ->
+    let nested = if derived then collect-pat-ids pat roots else roots in
+    carries-root nested body || alts-carry-root roots derived rest
+  other -> False
 
-#[diverges]
-collect-direct-reused-terms: list/List CoreData -> list/List CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-collect-direct-reused-terms datas terms roots acc = case terms of
-  [] -> acc
-  first : rest -> collect-direct-reused-terms datas rest roots (collect-direct-reused-term datas first roots acc)
-
-#[diverges]
-collect-direct-reused-app: list/List CoreData -> CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-collect-direct-reused-app datas term roots acc =
-  let (head, args) = unwrap-core-app term [] in
-  let acc1 = (case (head, args) of
-    (CUse _ _ (GlobalSymbol callee) role _, first : _) ->
-      if role /= "constructor" && core-cow-inplace-callee callee then
-        case first of
-          CLocal _ _ cid _ _ -> (case hash-map/lookup cid roots of
-            Some r -> insert-nat-unique r acc
-            None -> acc)
-          other -> acc
-      else acc
-    (CQualifiedUse _ _ (GlobalSymbol callee) role _ _, first : _) ->
-      if role /= "constructor" && core-cow-inplace-callee callee then
-        case first of
-          CLocal _ _ cid _ _ -> (case hash-map/lookup cid roots of
-            Some r -> insert-nat-unique r acc
-            None -> acc)
-          other -> acc
-      else acc
-    other -> acc)
-  in collect-direct-reused-terms datas args roots acc1
-
-clause-head-param-roots: Nat -> list/List CoreData -> list/List CorePattern -> CoreTerm -> HashMap Nat Nat -> list/List Nat -> (HashMap Nat Nat, list/List Nat)
-clause-head-param-roots idx datas pats body roots acc = case pats of
-  [] -> (roots, acc)
-  p : rest ->
-    let credits = collect-cp-credits datas p body []
-        acc1 = (case credits of
-          _ : _ -> insert-nat-unique idx acc
-          [] -> acc)
-        roots1 = bind-pat-root p idx roots
-    in clause-head-param-roots (idx + 1) datas rest body roots1 acc1
-
-collect-callee-reused-args: list/List Nat -> Nat -> list/List CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-collect-callee-reused-args reused idx args roots acc = case args of
-  [] -> acc
+reuses-argument: list/List Nat -> list/List Nat -> Nat -> list/List CoreTerm -> Bool
+reuses-argument roots params idx args = case args of
+  [] -> False
   first : rest ->
-    let acc1 =
-          if elem idx reused then
-            case first of
-              CLocal _ _ cid _ _ -> (case hash-map/lookup cid roots of
-                Some r -> insert-nat-unique r acc
-                None -> acc)
-              other -> acc
-          else acc
-    in collect-callee-reused-args reused (idx + 1) rest roots acc1
+    (elem idx params && carries-root roots first)
+      || reuses-argument roots params (idx + 1) rest
+
+callee-reuses-root: ReusePass -> list/List Nat -> String -> list/List CoreTerm -> Bool
+callee-reuses-root pass roots callee args =
+  if core-cow-inplace-callee callee then reuses-argument roots [0] 0 args
+  else if decl-is-in-place callee pass.rp-decls then
+    case lookup-reused-params callee pass.rp-known of
+      Some params -> reuses-argument roots params 0 args
+      None -> any (carries-root roots) args
+  else False
 
 #[diverges]
-propagate-reused-term: String -> list/List Decl -> list/List (String, list/List Nat) -> CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-propagate-reused-term self-name ds table term roots acc = case term of
-  CCase sp ty scrut alts ->
-    let scrut-root = (case scrut of
-          CLocal _ _ sid _ _ -> hash-map/lookup sid roots
-          other -> None)
-        acc1 = propagate-reused-term self-name ds table scrut roots acc
-    in propagate-reused-alts self-name ds table scrut-root alts roots acc1
-  CApply sp ty fn arg -> propagate-reused-app self-name ds table term roots acc
-  CApplyEff sp ty row fn arg -> propagate-reused-app self-name ds table term roots acc
-  other -> propagate-reused-terms self-name ds table (term-children other) roots acc
-
-#[diverges]
-propagate-reused-alts: String -> list/List Decl -> list/List (String, list/List Nat) -> Option Nat -> CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-propagate-reused-alts self-name ds table scrut-root alts roots acc = case alts of
-  CAlternative sp pat body rest ->
-    let roots1 = (case scrut-root of
-          Some r -> bind-pat-root pat r roots
-          None -> roots)
-        acc1 = propagate-reused-term self-name ds table body roots1 acc
-    in propagate-reused-alts self-name ds table scrut-root rest roots acc1
-  other -> acc
-
-#[diverges]
-propagate-reused-terms: String -> list/List Decl -> list/List (String, list/List Nat) -> list/List CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-propagate-reused-terms self-name ds table terms roots acc = case terms of
-  [] -> acc
-  first : rest -> propagate-reused-terms self-name ds table rest roots (propagate-reused-term self-name ds table first roots acc)
-
-#[diverges]
-propagate-reused-app: String -> list/List Decl -> list/List (String, list/List Nat) -> CoreTerm -> HashMap Nat Nat -> list/List Nat -> list/List Nat
-propagate-reused-app self-name ds table term roots acc =
+app-reuses-root: ReusePass -> list/List Nat -> CoreTerm -> Bool
+app-reuses-root pass roots term =
   let (head, args) = unwrap-core-app term [] in
-  let acc1 = (case head of
+  let direct = (case head of
     CUse _ _ (GlobalSymbol callee) role _ ->
-      if role /= "constructor" && callee /= self-name && decl-is-in-place callee ds then
-        case lookup-reused-params callee table of
-          Some reused -> collect-callee-reused-args reused 0 args roots acc
-          None -> acc
-      else acc
+      role /= "constructor" && callee-reuses-root pass roots callee args
     CQualifiedUse _ _ (GlobalSymbol callee) role _ _ ->
-      if role /= "constructor" && callee /= self-name && decl-is-in-place callee ds then
-        case lookup-reused-params callee table of
-          Some reused -> collect-callee-reused-args reused 0 args roots acc
-          None -> acc
-      else acc
-    other -> acc)
-  in propagate-reused-terms self-name ds table args roots acc1
+      role /= "constructor" && callee-reuses-root pass roots callee args
+    CMethod _ _ callee _ _ _ _ -> callee-reuses-root pass roots callee args
+    other -> term-reuses-root pass roots head) in
+  direct || any (term-reuses-root pass roots) args
 
-init-reused-params: list/List Decl -> list/List CoreData -> list/List CoreDefinition -> list/List (String, list/List Nat) -> list/List (String, list/List Nat)
-init-reused-params ds datas defs acc = case defs of
+#[diverges]
+alts-reuse-root: ReusePass -> list/List Nat -> Bool -> CoreTerm -> Bool
+alts-reuse-root pass roots derived alts = case alts of
+  CAlternative _ pat body rest ->
+    let nested = if derived then collect-pat-ids pat roots else roots in
+    (derived && length-nat (collect-cp-credits pass.rp-datas pat body []) > 0)
+      || term-reuses-root pass nested body
+      || alts-reuse-root pass roots derived rest
+  other -> False
+
+#[diverges]
+term-reuses-root: ReusePass -> list/List Nat -> CoreTerm -> Bool
+term-reuses-root pass roots term = case term of
+  CLet _ _ id _ _ rhs body ->
+    let nested = if carries-root roots rhs then insert-nat-unique id roots else roots in
+    term-reuses-root pass roots rhs || term-reuses-root pass nested body
+  CCase _ _ scrut alts ->
+    term-reuses-root pass roots scrut || alts-reuse-root pass roots (carries-root roots scrut) alts
+  CApply _ _ _ _ -> app-reuses-root pass roots term
+  CApplyEff _ _ _ _ _ -> app-reuses-root pass roots term
+  other -> any (term-reuses-root pass roots) (term-children other)
+
+-- Uniqueness of a branch result alone is insufficient: until the last
+-- owner of the input is released a consuming worker must copy. Match the
+-- same terminal transfers recognized by lowering. A fresh constructor
+-- selected only by a flag has no earlier owner to release.
+raw-choice-local: UType -> Bool
+raw-choice-local ty = case ty of
+  UCon name _ -> elem name ["Bool", "Unit", "Char", "Symbol", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "F32", "F64"]
+  other -> False
+
+#[diverges]
+raw-outer-uses: list/List Nat -> CoreTerm -> Bool
+raw-outer-uses bound term = case term of
+  CLocal _ ty id _ _ -> elem id bound || raw-choice-local ty
+  CAlternative _ pat body rest ->
+    raw-outer-uses (collect-pat-ids pat bound) body && raw-outer-uses bound rest
+  CLet _ _ id _ _ rhs body -> raw-outer-uses bound rhs && raw-outer-uses (id : bound) body
+  other -> bool/not (any (\child -> bool/not (raw-outer-uses bound child)) (term-children other))
+
+#[diverges]
+owns-choice: list/List Nat -> CoreTerm -> Bool
+owns-choice aliases term = case term of
+  CLocal _ _ id _ _ -> elem id aliases
+  CIf _ _ _ _ _ -> carries-root (collect-local-uses term []) term
+  CCase _ _ _ _ -> carries-root (collect-local-uses term []) term
+  other -> any (owns-choice aliases) (term-children other)
+
+choice-demand: ReusePass -> list/List Nat -> String -> list/List CoreTerm -> Bool
+choice-demand pass aliases name args =
+  if core-cow-inplace-callee name then (case args of
+    first : rest -> owns-choice aliases first
+    [] -> False)
+  else if decl-is-in-place name pass.rp-decls then
+    (case lookup-reused-params name pass.rp-known of
+      Some params -> any (\idx -> case nth-term idx args of
+        Some arg -> owns-choice aliases arg
+        None -> False) params
+      None -> any (owns-choice aliases) args)
+  else False
+
+#[diverges]
+no-suspension: CoreTerm -> Bool
+no-suspension term = case term of
+  CApplyEff _ _ _ _ _ -> False
+  CErasedApply _ _ _ _ _ -> False
+  CHandle _ _ _ _ _ _ -> False
+  CHandler _ _ _ _ -> False
+  CScope _ _ _ _ _ -> False
+  CPrimitive _ _ "thunk-force" _ -> False
+  CUse _ _ _ "operation" _ -> False
+  other -> bool/not (any (\child -> bool/not (no-suspension child)) (term-children other))
+
+#[diverges]
+unproved-call: ReusePass -> list/List Nat -> CoreTerm -> Bool
+unproved-call pass aliases term =
+  let (head, args) = unwrap-core-app term []
+      consumes = (case head of
+        CUse _ _ (GlobalSymbol name) _ _ -> choice-demand pass aliases name args
+        CQualifiedUse _ _ (GlobalSymbol name) _ _ _ -> choice-demand pass aliases name args
+        CMethod _ _ name _ _ _ _ -> choice-demand pass aliases name args
+        other -> unproved-transfer pass aliases False head)
+  in consumes || any (unproved-transfer pass aliases False) args
+
+-- Only local in-place workers have both a demand summary and a known
+-- direct entry point. Leave imported workers and partial calls unproved.
+local-transfer: ReusePass -> CoreTerm -> Bool
+local-transfer pass call = case unwrap-core-app call [] of
+  (CUse _ _ (GlobalSymbol name) "value" _, _) ->
+    bool/not (is-arrow-utype (core-type call)) && (case lookup-reused-params name pass.rp-known of
+      Some _ -> True
+      None -> False)
+  other -> False
+
+#[diverges]
+unproved-transfer: ReusePass -> list/List Nat -> Bool -> CoreTerm -> Bool
+unproved-transfer pass aliases terminal term =
+  let transfer = if terminal then choice-call raw-choice-local (1 + foldl core-max-nat 0 (collect-local-uses term [])) term else None in
+  case transfer of
+    Some (call, selected) | local-transfer pass call && no-suspension term && bool/not (depends-on-root aliases selected) ->
+      unproved-transfer pass aliases False selected
+    other -> case term of
+      CLet _ _ id _ _ rhs body ->
+        let nested = if owns-choice aliases rhs then insert-nat-unique id aliases else aliases
+        -- A prefix not folded into the selected argument keeps its
+        -- owners until after the residual expression has returned.
+        in unproved-transfer pass aliases False rhs || unproved-transfer pass nested False body
+      CCase _ _ value alts ->
+        let retained = (case value of
+              CLocal _ _ id _ _ -> elem id aliases
+              CIf _ _ _ _ _ -> owns-choice aliases value
+              CCase _ _ _ _ -> owns-choice aliases value
+              other2 -> False) in
+        (retained && alts-reuse-root pass [] True alts)
+          || unproved-transfer pass aliases (terminal && raw-outer-uses [] alts && no-suspension alts) value
+          || unproved-transfer pass aliases False alts
+      CApply _ _ _ _ -> unproved-call pass aliases term
+      CApplyEff _ _ _ _ _ -> unproved-call pass aliases term
+      other2 -> any (unproved-transfer pass aliases False) (term-children other2)
+
+check-transfer: Span -> String -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> CoreTerm -> Store -> Store
+check-transfer sp name ds datas known body st =
+  if unproved-transfer (ReusePass ds datas known) [] True body then
+    add-error sp ("allocation contract on " <> name <> ": selected input to in-place callee may be shared or aliased, cannot prove ownership transfer") st
+  else st
+
+clause-reused-params: ReusePass -> Nat -> list/List CorePattern -> CoreTerm -> list/List Nat -> list/List Nat
+clause-reused-params pass idx pats body acc = case pats of
   [] -> acc
-  (CoreDefinition sp name sc openings givens private clauses) : rest ->
-    if decl-is-in-place name ds then
-      let direct = foldl (\cur cl -> case cl of
-            CoreClause csp ps body ->
-              let (roots, cur1) = clause-head-param-roots 0 datas ps body empty cur
-              in collect-direct-reused-term datas body roots cur1) [] clauses
-      in init-reused-params ds datas rest (reused-table-insert name direct acc)
-    else init-reused-params ds datas rest acc
+  p : rest ->
+    let used = elem idx acc || length-nat (collect-cp-credits pass.rp-datas p body []) > 0
+          || term-reuses-root pass (collect-pat-ids p []) body
+        next = if used then insert-nat-unique idx acc else acc
+    in clause-reused-params pass (idx + 1) rest body next
 
+-- Every local entry starts at the empty set. Unknown external summaries
+-- require all arguments. Include recursive calls: a self-call can rotate a
+-- different formal into a consuming position. Each changing pass adds at
+-- least one (definition, parameter) pair, so no arbitrary depth limit is needed.
 step-reused-params: list/List Decl -> list/List CoreData -> list/List CoreDefinition -> list/List (String, list/List Nat) -> Bool -> (list/List (String, list/List Nat), Bool)
 step-reused-params ds datas defs table changed = case defs of
   [] -> (table, changed)
-  (CoreDefinition sp name sc openings givens private clauses) : rest ->
-    if decl-is-in-place name ds then
-      let prev = (case lookup-reused-params name table of Some xs -> xs; None -> []) in
-      let next = foldl (\cur cl -> case cl of
-            CoreClause csp ps body ->
-              let (roots, cur1) = clause-head-param-roots 0 datas ps body empty cur
-              in propagate-reused-term name ds table body roots cur1) prev clauses in
-      let grew = length-nat next > length-nat prev in
-      step-reused-params ds datas rest (reused-table-insert name next table) (changed || grew)
-    else step-reused-params ds datas rest table changed
+  (CoreDefinition _ name _ _ _ _ clauses) : rest ->
+    case lookup-reused-params name table of
+      None -> step-reused-params ds datas rest table changed
+      Some prev ->
+        let pass = ReusePass ds datas table
+            next = foldl (\cur cl -> case cl of
+              CoreClause _ ps body -> clause-reused-params pass 0 ps body cur) prev clauses
+            grew = length-nat next > length-nat prev
+        in step-reused-params ds datas rest (reused-table-insert name next table) (changed || grew)
 
 #[diverges]
-fixpoint-reused-params: Nat -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> list/List (String, list/List Nat) -> list/List (String, list/List Nat)
-fixpoint-reused-params fuel ds datas defs table =
-  if fuel == 0 then table
-  else case step-reused-params ds datas defs table False of
-    (next, True) -> fixpoint-reused-params (fuel - 1) ds datas defs next
+fixpoint-reused-params: list/List Decl -> list/List CoreData -> list/List CoreDefinition -> list/List (String, list/List Nat) -> list/List (String, list/List Nat)
+fixpoint-reused-params ds datas defs table =
+  case step-reused-params ds datas defs table False of
+    (next, True) -> fixpoint-reused-params ds datas defs next
     (next, False) -> next
 
 compute-in-place-reused-params: list/List Decl -> list/List CoreData -> list/List CoreDefinition -> list/List (String, list/List Nat)
 compute-in-place-reused-params ds datas defs =
-  let initial = init-reused-params ds datas defs []
-  in fixpoint-reused-params 16 ds datas defs initial
+  let initial = foldl (\acc d -> case d of
+        CoreDefinition _ name _ _ _ _ _ ->
+          if decl-is-in-place name ds then reused-table-insert name [] acc else acc) [] defs
+  in fixpoint-reused-params ds datas defs initial
 
 -- ------------------------------------------------------------------
 -- Uniqueness checks for reused call-site arguments
@@ -572,6 +662,13 @@ check-bounded-reused-arg sp def-name cap callee arg-idx kind st = case kind of
   ArgSharedOrBorrowed vname ->
     add-error sp ("`#[alloc \"bounded(" <> int-to-string (to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: argument " <> int-to-string (to-int arg-idx) <> " (`" <> vname <> "`) passed to `#[alloc(\"in-place\")]` callee `" <> callee <> "` may be shared or borrowed") st
 
+-- Keep the complete argument list available to sibling alias checks, even
+-- for a separately compiled in-place callee without a local summary.
+argument-indices: Nat -> list/List CoreTerm -> list/List Nat
+argument-indices idx args = case args of
+  [] -> []
+  _ : rest -> idx : argument-indices (idx + 1) rest
+
 check-bounded-in-place-call: Span -> String -> Nat -> list/List Decl -> list/List (String, list/List Nat) -> String -> ArgEnv -> list/List CoreTerm -> Store -> Store
 check-bounded-in-place-call sp def-name cap ds reused-map callee env args st =
   case lookup-reused-params callee reused-map of
@@ -579,7 +676,7 @@ check-bounded-in-place-call sp def-name cap ds reused-map callee env args st =
     Some params ->
       check-bounded-in-place-params sp def-name cap callee env args params st
     None ->
-      check-bounded-in-place-all sp def-name cap callee env args 0 st
+      check-bounded-in-place-params sp def-name cap callee env args (argument-indices 0 args) st
 
 check-bounded-in-place-params: Span -> String -> Nat -> String -> ArgEnv -> list/List CoreTerm -> list/List Nat -> Store -> Store
 check-bounded-in-place-params sp def-name cap callee env args params st = case params of
@@ -592,14 +689,6 @@ check-bounded-in-place-params sp def-name cap callee env args params st = case p
           None ->
             add-error sp ("`#[alloc \"bounded(" <> int-to-string (to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: partial call to `#[alloc(\"in-place\")]` callee `" <> callee <> "` cannot prove reused argument is unique") st)
     in check-bounded-in-place-params sp def-name cap callee env args rest s1
-
-check-bounded-in-place-all: Span -> String -> Nat -> String -> ArgEnv -> list/List CoreTerm -> Nat -> Store -> Store
-check-bounded-in-place-all sp def-name cap callee env args idx st = case args of
-  [] -> st
-  first : rest ->
-    let kind = classify-core-arg False env first idx args
-        s1 = check-bounded-reused-arg sp def-name cap callee idx kind st
-    in check-bounded-in-place-all sp def-name cap callee env rest (idx + 1) s1
 
 check-fip-reused-arg: Span -> String -> list/List Decl -> String -> Nat -> CallArgKind -> Store -> Store
 check-fip-reused-arg sp def-name ds callee arg-idx kind st = case kind of
@@ -618,7 +707,7 @@ check-fip-in-place-call: Span -> String -> list/List Decl -> list/List (String, 
 check-fip-in-place-call sp def-name ds reused-map callee env args st =
   case lookup-reused-params callee reused-map of
     Some params -> check-fip-in-place-params sp def-name ds callee env args params st
-    None -> check-fip-in-place-all sp def-name ds callee env args 0 st
+    None -> check-fip-in-place-params sp def-name ds callee env args (argument-indices 0 args) st
 
 check-fip-in-place-params: Span -> String -> list/List Decl -> String -> ArgEnv -> list/List CoreTerm -> list/List Nat -> Store -> Store
 check-fip-in-place-params sp def-name ds callee env args params st = case params of
@@ -628,16 +717,8 @@ check-fip-in-place-params sp def-name ds callee env args params st = case params
           Some arg ->
             let kind = classify-core-arg True env arg pidx args
             in check-fip-reused-arg sp def-name ds callee pidx kind st
-          None -> st)
+          None -> add-error sp ("`#[alloc(\"in-place\")]` on " <> def-name <> ": partial call to `" <> callee <> "` cannot prove reused argument is unique") st)
     in check-fip-in-place-params sp def-name ds callee env args rest s1
-
-check-fip-in-place-all: Span -> String -> list/List Decl -> String -> ArgEnv -> list/List CoreTerm -> Nat -> Store -> Store
-check-fip-in-place-all sp def-name ds callee env args idx st = case args of
-  [] -> st
-  first : rest ->
-    let kind = classify-core-arg True env first idx args
-        s1 = check-fip-reused-arg sp def-name ds callee idx kind st
-    in check-fip-in-place-all sp def-name ds callee env rest (idx + 1) s1
 
 nth-term: Nat -> list/List CoreTerm -> Option CoreTerm
 nth-term idx terms = case terms of
@@ -676,13 +757,76 @@ eval-bounded-terms def-name cap ds datas reused-map env terms st = case terms of
     let (n2, env2, s2) = eval-bounded-terms def-name cap ds datas reused-map env1 rest s1 in
     (n1 + n2, env2, s2)
 
+-- A guard (including lets floated before it) runs before the matcher
+-- commits to this row. Its cost is paid even when the next row wins.
+-- During that prefix the matcher owns the scrutinees: the next row can
+-- bind the very same fields under different IDs. Only the successful
+-- continuation gets the row's reuse credits and exclusive bindings.
+data GuardCheck
+  | GuardBounded: GuardCheck
+  | GuardOnOk: String -> GuardCheck
+  | GuardInPlace: GuardCheck
+
+has-row-guard: CoreTerm -> Bool
+has-row-guard term = case term of
+  CLet _ _ _ _ _ _ body -> has-row-guard body
+  CRequire _ _ body -> has-row-guard body
+  CGuard _ _ _ _ -> True
+  other -> False
+
+#[diverges]
+guard-cost: GuardCheck -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> CoreTerm -> Store -> (Nat, Store)
+guard-cost mode def-name cap ds datas reused-map env term st = case mode of
+  GuardInPlace ->
+    let (_, _, s1) = check-in-place-term def-name ds datas reused-map env term [] st in (0, s1)
+  GuardOnOk label ->
+    let (n, _, _, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env term st in (n, s1)
+  GuardBounded ->
+    let (n, _, s1) = eval-bounded-term def-name cap ds datas reused-map env term st in (n, s1)
+
+#[diverges]
+guard-prefix: GuardCheck -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> list/List Nat -> CoreTerm -> Store -> (Nat, ArgEnv, CoreTerm, Store)
+guard-prefix mode def-name cap ds datas reused-map env pending term st =
+  let borrowed = ArgEnv env.ae-used-before pending env.ae-unique-locals env.ae-param-info env.ae-var-roots in
+  case term of
+    CRequire _ _ body -> guard-prefix mode def-name cap ds datas reused-map env pending body st
+    CLet _ _ id _ _ rhs body ->
+      let before = with-later borrowed [body]
+          (n, s1) = guard-cost mode def-name cap ds datas reused-map before rhs st
+          unique = if is-deep-unique-core False before rhs then insert-nat-unique id env.ae-unique-locals else remove-id id env.ae-unique-locals
+          next = ArgEnv (collect-local-uses rhs env.ae-used-before) env.ae-later-used unique env.ae-param-info env.ae-var-roots
+          (m, final, selected, s2) = guard-prefix mode def-name cap ds datas reused-map next pending body s1
+      in (n + m, final, selected, s2)
+    CGuard _ _ g body ->
+      let (n, s1) = guard-cost mode def-name cap ds datas reused-map (with-later borrowed [body]) g st
+      in (n, after-uses env g, body, s1)
+    other -> (0, env, term, st)
+
+#[diverges]
+prepare-arm: GuardCheck -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> CorePattern -> Option Nat -> CoreTerm -> CoreTerm -> Store -> (Nat, ArgEnv, CoreTerm, Store)
+prepare-arm mode def-name cap ds datas reused-map env pat scrut-id fallback body st =
+  if has-row-guard body then
+    let later = collect-local-uses fallback env.ae-later-used
+        blocked = (case scrut-id of Some id -> insert-nat-unique id later; None -> later)
+    in guard-prefix mode def-name cap ds datas reused-map env (collect-pat-ids pat blocked) body st
+  else (0, env, body, st)
+
+#[diverges]
+prepare-clause: GuardCheck -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> list/List CorePattern -> CoreTerm -> Store -> (Nat, ArgEnv, CoreTerm, Store)
+prepare-clause mode def-name cap ds datas reused-map env pats body st =
+  if has-row-guard body then
+    let pending = foldl (\acc pat -> collect-pat-ids pat acc) env.ae-later-used pats
+    in guard-prefix mode def-name cap ds datas reused-map env pending body st
+  else (0, env, body, st)
+
 #[diverges]
 eval-bounded-alts: String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> CoreTerm -> Store -> (Nat, Store)
 eval-bounded-alts def-name cap ds datas reused-map env alts st = case alts of
   CAlternative sp pat body rest ->
-    let (n1, _, s1) = eval-bounded-term def-name cap ds datas reused-map env body st in
+    let (ng, ready, selected, s0) = prepare-arm GuardBounded def-name cap ds datas reused-map env pat None rest body st in
+    let (n1, _, s1) = eval-bounded-term def-name cap ds datas reused-map ready selected s0 in
     let (n2, s2) = eval-bounded-alts def-name cap ds datas reused-map env rest s1 in
-    (core-max-nat n1 n2, s2)
+    (ng + core-max-nat n1 n2, s2)
   other -> (0, st)
 
 #[diverges]
@@ -693,17 +837,18 @@ eval-bounded-term def-name cap ds datas reused-map env term st = case term of
   CApply sp ty fn arg -> eval-bounded-app sp def-name cap ds datas reused-map env term st
   CApplyEff sp ty row fn arg -> eval-bounded-app sp def-name cap ds datas reused-map env term st
   CIf sp ty cond t1 t2 ->
-    let (nc, env1, s1) = eval-bounded-term def-name cap ds datas reused-map env cond st in
+    let (nc, _, s1) = eval-bounded-term def-name cap ds datas reused-map (with-later env [t1, t2]) cond st
+        env1 = after-uses env cond in
     let (nt, _, s2) = eval-bounded-term def-name cap ds datas reused-map env1 t1 s1 in
     let (ne, _, s3) = eval-bounded-term def-name cap ds datas reused-map env1 t2 s2 in
-    (nc + core-max-nat nt ne, env1, s3)
+    (nc + core-max-nat nt ne, after-uses env term, s3)
   CCase sp ty scrut alts ->
     let alt-ids = collect-local-uses alts env.ae-later-used in
     let env-sc = ArgEnv env.ae-used-before alt-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots in
     let (ns, env1, s1) = eval-bounded-term def-name cap ds datas reused-map env-sc scrut st in
     let env-alt = ArgEnv env1.ae-used-before env.ae-later-used env.ae-unique-locals env.ae-param-info env.ae-var-roots in
     let (na, s2) = eval-bounded-alts def-name cap ds datas reused-map env-alt alts s1 in
-    (ns + na, env-alt, s2)
+    (ns + na, after-uses env term, s2)
   CLet sp ty id name sc rhs body ->
     let body-ids = remove-id id (collect-local-uses body env.ae-later-used) in
     let env-rhs = ArgEnv env.ae-used-before body-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots in
@@ -720,12 +865,13 @@ eval-bounded-term def-name cap ds datas reused-map env term st = case term of
     let (n2, env2, s2) = eval-bounded-term def-name cap ds datas reused-map env-body body s1 in
     (n1 + n2, env2, s2)
   CGuard sp ty g body ->
-    let (n1, env1, s1) = eval-bounded-term def-name cap ds datas reused-map env g st in
+    let (n1, _, s1) = eval-bounded-term def-name cap ds datas reused-map (with-later env [body]) g st
+        env1 = after-uses env g in
     let (n2, env2, s2) = eval-bounded-term def-name cap ds datas reused-map env1 body s1 in
     (n1 + n2, env2, s2)
   CTuple sp ty fields ->
     let items = core-args-list fields in
-    let (n1, env1, s1) = eval-bounded-terms def-name cap ds datas reused-map env items st in
+    let (n1, env1, s1) = eval-bounded-args-with-siblings def-name cap ds datas reused-map env items items 0 st in
     (n1 + (if length-nat items == 0 then 0 else 1), env1, s1)
   CLambda sp ty pat body ->
     let (nb, env1, s1) = eval-bounded-term def-name cap ds datas reused-map env body st in
@@ -734,7 +880,7 @@ eval-bounded-term def-name cap ds datas reused-map env term st = case term of
     else (1, env1, s1)
   CPrimitive sp ty op args ->
     let items = core-args-list args in
-    let (na, env1, s1) = eval-bounded-terms def-name cap ds datas reused-map env items st in
+    let (na, env1, s1) = eval-bounded-args-with-siblings def-name cap ds datas reused-map env items items 0 st in
     (na + (if core-allocating-prim op then 1 else 0), env1, s1)
   CRecursiveValues sp ty reg binds body ->
     let (nb, env1, s1) = eval-bounded-term def-name cap ds datas reused-map env body st in
@@ -821,10 +967,12 @@ eval-bounded-clauses-loop: String -> Nat -> list/List Bool -> list/List Decl -> 
 eval-bounded-clauses-loop def-name cap lin-flags ds datas reused-map clauses st = case clauses of
   [] -> (0, st)
   (CoreClause sp ps body) : rest ->
+    let initial = check-transfer sp def-name ds datas reused-map body st in
     let env = init-param-env-from-pats 0 lin-flags ps empty-arg-env in
-    let (n1, _, s1) = eval-bounded-term def-name cap ds datas reused-map env body st in
+    let (ng, ready, selected, s0) = prepare-clause GuardBounded def-name cap ds datas reused-map env ps body initial in
+    let (n1, _, s1) = eval-bounded-term def-name cap ds datas reused-map ready selected s0 in
     let (n2, s2) = eval-bounded-clauses-loop def-name cap lin-flags ds datas reused-map rest s1 in
-    (core-max-nat n1 n2, s2)
+    (ng + core-max-nat n1 n2, s2)
 
 -- ------------------------------------------------------------------
 -- `#[alloc("in-place")]` credit-accounting + call-site uniqueness
@@ -839,31 +987,31 @@ consume-in-place-credit arity credits = case credits of
       Some remaining -> Some (c : remaining)
       None -> None
 
-cow-call-target-local: CoreTerm -> Option (Span, String, Nat, String)
-cow-call-target-local term =
-  let (head, args) = unwrap-core-app term [] in
-  let callee-info = (case head of
-    CUse hsp _ (GlobalSymbol callee) role _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
-    CQualifiedUse hsp _ (GlobalSymbol callee) role _ _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
-    other -> None) in
-  case (callee-info, args) of
-    (Some (hsp, callee), first : _) -> (case first of
-      CLocal _ _ cid cname _ -> Some (hsp, callee, cid, cname)
-      other -> None)
-    other -> None
+-- Check the actual consuming operation, not just the special case of a
+-- let-bound call whose first argument is mentioned again in its body.
+-- This also sees aliases in sibling arguments and captured by callbacks.
+check-cow-target: Span -> String -> String -> ArgEnv -> list/List CoreTerm -> Store -> Store
+check-cow-target sp def-name callee env args st =
+  let msg = "`#[alloc(\"in-place\")]` on " <> def-name <> ": copy-on-write call `" <> callee <> "` " in
+  case args of
+    [] -> add-error sp (msg <> "is missing its consuming argument") st
+    first : rest -> case classify-core-arg True env first 0 args of
+      ArgParam _ _ _ -> st
+      ArgFreshUnique -> st
+      ArgUniqueLocal _ -> st
+      ArgAliased name -> add-error sp (msg <> "on aliased container `" <> name <> "` forces a copy instead of in-place update") st
+      other -> add-error sp (msg <> "may copy a shared or aliased container") st
 
 #[diverges]
 check-in-place-cow-args: String -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> Option Nat -> Nat -> list/List CoreTerm -> list/List Nat -> Store -> (list/List Nat, ArgEnv, Store)
 check-in-place-cow-args def-name ds datas reused-map env cb-idx idx args credits st = case args of
   [] -> (credits, env, st)
   first : rest ->
-    let (c1, env1, s1) = (case cb-idx of
-      Some wanted -> if wanted == idx then (case first of
-        CLambda lsp lty lpat lbody -> check-in-place-term def-name ds datas reused-map env lbody credits st
-        other -> check-in-place-term def-name ds datas reused-map env first credits st)
-        else check-in-place-term def-name ds datas reused-map env first credits st
-      None -> check-in-place-term def-name ds datas reused-map env first credits st) in
-    check-in-place-cow-args def-name ds datas reused-map env1 cb-idx (idx + 1) rest c1 s1
+    let current = (case (cb-idx, first) of
+          (Some wanted, CLambda _ _ _ body) -> if wanted == idx then body else first
+          other -> first) in
+    let (c1, _, s1) = check-in-place-term def-name ds datas reused-map (with-later env rest) current credits st in
+    check-in-place-cow-args def-name ds datas reused-map (after-uses env first) cb-idx (idx + 1) rest c1 s1
 
 #[diverges]
 check-in-place-args-with-siblings: String -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> list/List CoreTerm -> list/List CoreTerm -> Nat -> list/List Nat -> Store -> (list/List Nat, ArgEnv, Store)
@@ -886,20 +1034,47 @@ check-in-place-terms def-name ds datas reused-map env terms credits st = case te
     let (c1, env1, s1) = check-in-place-term def-name ds datas reused-map env first credits st in
     check-in-place-terms def-name ds datas reused-map env1 rest c1 s1
 
+-- An as-pattern may name both the entire owner and a reachable field.
+-- Neither spelling can transfer sole ownership while both are live.
+pattern-aliases: CoreTerm -> CorePattern -> list/List Nat -> list/List Nat
+pattern-aliases body pat acc = case pat of
+  CPAs _ _ id _ inner ->
+    if recursive-member-use id body && depends-on-root (collect-pat-ids inner []) body
+    then collect-pat-ids pat acc else pattern-aliases body inner acc
+  CPConstructor _ _ _ _ _ fields -> pattern-aliases body fields acc
+  CPTuple _ _ fields -> pattern-aliases body fields acc
+  CPField _ first rest -> pattern-aliases body rest (pattern-aliases body first acc)
+  other -> acc
+
+with-pattern-aliases: ArgEnv -> list/List CorePattern -> CoreTerm -> ArgEnv
+with-pattern-aliases env pats body =
+  let blocked = foldl (\acc pat -> pattern-aliases body pat acc) env.ae-used-before pats
+  in ArgEnv blocked env.ae-later-used env.ae-unique-locals env.ae-param-info env.ae-var-roots
+
 #[diverges]
 check-in-place-alts: String -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> Option Nat -> Option Nat -> CoreTerm -> list/List Nat -> Store -> Store
 check-in-place-alts def-name ds datas reused-map env scrut-id scrut-root alts credits st = case alts of
   CAlternative sp pat body rest ->
-    let earned = (case scrut-id of
-      Some sid ->
-        if elem sid env.ae-used-before || recursive-member-use sid body then []
-        else collect-cp-credits datas pat body []
-      None -> []) in
+    let owned = (case scrut-id of
+          Some sid -> bool/not (elem sid env.ae-used-before || elem sid env.ae-later-used || recursive-member-use sid body)
+            && (elem sid env.ae-unique-locals || (case scrut-root of Some _ -> True; None -> False))
+          None -> False) in
+    let earned = if owned then collect-cp-credits datas pat body [] else [] in
     let roots1 = (case scrut-root of
-      Some r -> bind-pat-root pat r env.ae-var-roots
-      None -> env.ae-var-roots) in
-    let env-arm = ArgEnv env.ae-used-before env.ae-later-used env.ae-unique-locals env.ae-param-info roots1 in
-    let (_, _, s1) = check-in-place-term def-name ds datas reused-map env-arm body (earned <> credits) st in
+          Some r -> bind-pat-root pat r env.ae-var-roots
+          None -> env.ae-var-roots) in
+    let fields = collect-pat-ids pat [] in
+    let blocked = if owned then env.ae-used-before else
+          let shared = add-unique-ids fields env.ae-used-before in
+          case scrut-id of
+            Some sid -> if depends-on-root fields body then insert-nat-unique sid shared else shared
+            None -> shared in
+    let unique = (case scrut-root of
+          None -> if owned then collect-pat-ids pat env.ae-unique-locals else env.ae-unique-locals
+          Some _ -> env.ae-unique-locals) in
+    let env-arm = with-pattern-aliases (ArgEnv blocked env.ae-later-used unique env.ae-param-info roots1) [pat] body in
+    let (_, ready, selected, s0) = prepare-arm GuardInPlace def-name 0 ds datas reused-map env-arm pat scrut-id rest body st in
+    let (_, _, s1) = check-in-place-term def-name ds datas reused-map ready selected (earned <> credits) s0 in
     check-in-place-alts def-name ds datas reused-map env scrut-id scrut-root rest credits s1
   other -> st
 
@@ -911,10 +1086,11 @@ check-in-place-term def-name ds datas reused-map env term credits st = case term
   CApply sp ty fn arg -> check-in-place-app sp def-name ds datas reused-map env term credits st
   CApplyEff sp ty row fn arg -> check-in-place-app sp def-name ds datas reused-map env term credits st
   CIf sp ty cond t1 t2 ->
-    let (c1, env1, s1) = check-in-place-term def-name ds datas reused-map env cond credits st in
+    let (c1, _, s1) = check-in-place-term def-name ds datas reused-map (with-later env [t1, t2]) cond credits st
+        env1 = after-uses env cond in
     let (_, _, s2) = check-in-place-term def-name ds datas reused-map env1 t1 c1 s1 in
     let (_, _, s3) = check-in-place-term def-name ds datas reused-map env1 t2 c1 s2 in
-    ([], env1, s3)
+    ([], after-uses env term, s3)
   CCase sp ty scrut alts ->
     let (scrut-id, scrut-root, c1, env1, s1) = (case scrut of
       CLocal lsp lty sid sname sact ->
@@ -924,17 +1100,11 @@ check-in-place-term def-name ds datas reused-map env term credits st = case term
         let env-sc = ArgEnv env.ae-used-before alt-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots in
         let (cs, es, ss) = check-in-place-term def-name ds datas reused-map env-sc scrut credits st in
         (None, None, cs, ArgEnv es.ae-used-before env.ae-later-used env.ae-unique-locals env.ae-param-info env.ae-var-roots, ss)) in
-    ([], env1, check-in-place-alts def-name ds datas reused-map env1 scrut-id scrut-root alts c1 s1)
+    ([], after-uses env term, check-in-place-alts def-name ds datas reused-map env1 scrut-id scrut-root alts c1 s1)
   CLet sp ty id name sc rhs body ->
-    let s0 = (case cow-call-target-local rhs of
-      Some (hsp, callee, cid, cname) ->
-        if recursive-member-use cid body then
-          add-error hsp ("`#[alloc(\"in-place\")]` on " <> def-name <> " asserts in-place execution: copy-on-write call `" <> callee <> "` on aliased container `" <> cname <> "` forces a copy instead of in-place update") st
-        else st
-      None -> st) in
     let body-ids = remove-id id (collect-local-uses body env.ae-later-used) in
     let env-rhs = ArgEnv env.ae-used-before body-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots in
-    let (c1, env1, s1) = check-in-place-term def-name ds datas reused-map env-rhs rhs credits s0 in
+    let (c1, env1, s1) = check-in-place-term def-name ds datas reused-map env-rhs rhs credits st in
     let uniq1 =
           if is-deep-unique-core True env-rhs rhs then insert-nat-unique id env.ae-unique-locals
           else case rhs of
@@ -946,7 +1116,8 @@ check-in-place-term def-name ds datas reused-map env term credits st = case term
     let env-body = ArgEnv (remove-id id env1.ae-used-before) env.ae-later-used uniq1 env.ae-param-info env.ae-var-roots in
     check-in-place-term def-name ds datas reused-map env-body body c1 s1
   CGuard sp ty g body ->
-    let (c1, env1, s1) = check-in-place-term def-name ds datas reused-map env g credits st in
+    let (c1, _, s1) = check-in-place-term def-name ds datas reused-map (with-later env [body]) g credits st
+        env1 = after-uses env g in
     check-in-place-term def-name ds datas reused-map env1 body c1 s1
   CTuple sp ty fields ->
     let items = core-args-list fields in
@@ -977,7 +1148,7 @@ check-in-place-app sp def-name ds datas reused-map env term credits st =
   case head of
     CUse hsp hty (GlobalSymbol callee) role actuals ->
       if role /= "constructor" && core-cow-inplace-callee callee then
-        check-in-place-cow-args def-name ds datas reused-map env (core-cow-callback-index callee) 0 args credits st
+        check-in-place-cow-args def-name ds datas reused-map env (core-cow-callback-index callee) 0 args credits (check-cow-target hsp def-name callee env args st)
       else
         let (c1, env1, s1) = check-in-place-args-with-siblings def-name ds datas reused-map env args args 0 credits st in
         let arity = length-nat args in
@@ -992,7 +1163,7 @@ check-in-place-app sp def-name ds datas reused-map env term credits st =
         else (c1, env1, add-error hsp ("`#[alloc(\"in-place\")]` on " <> def-name <> " asserts in-place execution: callee `" <> callee <> "` is not verified `#[no-alloc]` or `#[alloc(\"in-place\")]`") s1)
     CQualifiedUse hsp hty (GlobalSymbol callee) role actuals evs ->
       if role /= "constructor" && core-cow-inplace-callee callee then
-        check-in-place-cow-args def-name ds datas reused-map env (core-cow-callback-index callee) 0 args credits st
+        check-in-place-cow-args def-name ds datas reused-map env (core-cow-callback-index callee) 0 args credits (check-cow-target hsp def-name callee env args st)
       else
         let (c1, env1, s1) = check-in-place-args-with-siblings def-name ds datas reused-map env args args 0 credits st in
         let arity = length-nat args in
@@ -1026,9 +1197,11 @@ check-in-place-clauses-loop: String -> list/List Bool -> list/List Decl -> list/
 check-in-place-clauses-loop def-name lin-flags ds datas reused-map clauses st = case clauses of
   [] -> st
   (CoreClause sp ps body) : rest ->
+    let initial = check-transfer sp def-name ds datas reused-map body st in
     let earned = collect-clause-pat-credits datas ps body [] in
-    let env = init-param-env-from-pats 0 lin-flags ps empty-arg-env in
-    let (_, _, s1) = check-in-place-term def-name ds datas reused-map env body earned st in
+    let env = with-pattern-aliases (init-param-env-from-pats 0 lin-flags ps empty-arg-env) ps body in
+    let (_, ready, selected, s0) = prepare-clause GuardInPlace def-name 0 ds datas reused-map env ps body initial in
+    let (_, _, s1) = check-in-place-term def-name ds datas reused-map ready selected earned s0 in
     check-in-place-clauses-loop def-name lin-flags ds datas reused-map rest s1
 
 -- ------------------------------------------------------------------
@@ -1235,15 +1408,16 @@ eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env terms st = 
 #[diverges]
 eval-on-ok-alts: Bool -> Nat -> String -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> ArgEnv -> CoreTerm -> Store -> (Nat, Bool, Store)
 eval-on-ok-alts in-tail prefix-cost def-name label cap ds datas reused-map env alts st = case alts of
-  CAlternative _ _ body rest ->
-    let (n1, ok1, _, s1) = eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env body st
-        (n2, ok2, s2) = eval-on-ok-alts in-tail prefix-cost def-name label cap ds datas reused-map env rest s1
+  CAlternative _ pat body rest ->
+    let (ng, ready, selected, s0) = prepare-arm (GuardOnOk label) def-name cap ds datas reused-map env pat None rest body st
+        (n1, ok1, _, s1) = eval-on-ok-term in-tail (prefix-cost + ng) def-name label cap ds datas reused-map ready selected s0
+        (n2, ok2, s2) = eval-on-ok-alts in-tail (prefix-cost + ng) def-name label cap ds datas reused-map env rest s1
         best =
           if ok1 && ok2 then core-max-nat n1 n2
           else if ok1 then n1
           else if ok2 then n2
           else core-max-nat n1 n2
-    in (best, ok1 || ok2, s2)
+    in (ng + best, ok1 || ok2, s2)
   other -> (0, False, st)
 
 #[diverges]
@@ -1267,7 +1441,8 @@ eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env t
     CApply sp _ _ _ -> eval-on-ok-app in-tail prefix-cost sp def-name label cap ds datas reused-map env term st
     CApplyEff sp _ _ _ _ -> eval-on-ok-app in-tail prefix-cost sp def-name label cap ds datas reused-map env term st
     CIf _ _ cond t1 t2 ->
-      let (nc, _, env1, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env cond st
+      let (nc, _, _, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map (with-later env [t1, t2]) cond st
+          env1 = after-uses env cond
           p1 = prefix-cost + nc
           (nt, okt, _, s2) = eval-on-ok-term in-tail p1 def-name label cap ds datas reused-map env1 t1 s1
           (ne, oke, _, s3) = eval-on-ok-term in-tail p1 def-name label cap ds datas reused-map env1 t2 s2
@@ -1276,14 +1451,14 @@ eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env t
             else if okt then nt
             else if oke then ne
             else core-max-nat nt ne
-      in (nc + branch-cost, okt || oke, env1, s3)
+      in (nc + branch-cost, okt || oke, after-uses env term, s3)
     CCase _ _ scrut alts ->
       let alt-ids = collect-local-uses alts env.ae-later-used
           env-sc = ArgEnv env.ae-used-before alt-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots
           (ns, _, env1, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env-sc scrut st
           env-alt = ArgEnv env1.ae-used-before env.ae-later-used env.ae-unique-locals env.ae-param-info env.ae-var-roots
           (na, oka, s2) = eval-on-ok-alts in-tail (prefix-cost + ns) def-name label cap ds datas reused-map env-alt alts s1
-      in (ns + na, oka, env-alt, s2)
+      in (ns + na, oka, after-uses env term, s2)
     CLet _ _ id _ _ rhs body ->
       let body-ids = remove-id id (collect-local-uses body env.ae-later-used)
           env-rhs = ArgEnv env.ae-used-before body-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots
@@ -1300,12 +1475,13 @@ eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env t
           (n2, ok2, env2, s2) = eval-on-ok-term in-tail (prefix-cost + n1) def-name label cap ds datas reused-map env-body body s1
       in (n1 + n2, ok2, env2, s2)
     CGuard _ _ g body ->
-      let (n1, _, env1, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map env g st
+      let (n1, _, _, s1) = eval-on-ok-term False 0 def-name label cap ds datas reused-map (with-later env [body]) g st
+          env1 = after-uses env g
           (n2, ok2, env2, s2) = eval-on-ok-term in-tail (prefix-cost + n1) def-name label cap ds datas reused-map env1 body s1
       in (n1 + n2, ok2, env2, s2)
     CTuple _ _ fields ->
       let items = core-args-list fields
-          (n1, env1, s1) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env items st
+          (n1, env1, s1) = eval-on-ok-non-tail-args def-name label cap ds datas reused-map env items items 0 st
       in (n1 + (if length-nat items == 0 then 0 else 1), True, env1, s1)
     CLambda sp _ _ body ->
       let s0 = check-non-tail-no-reentry def-name label body st
@@ -1315,7 +1491,7 @@ eval-on-ok-term in-tail prefix-cost def-name label cap ds datas reused-map env t
       else (1, True, env1, s1)
     CPrimitive _ _ op args ->
       let items = core-args-list args
-          (na, env1, s1) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env items st
+          (na, env1, s1) = eval-on-ok-non-tail-args def-name label cap ds datas reused-map env items items 0 st
       in (na + (if core-allocating-prim op then 1 else 0), True, env1, s1)
     CRecursiveValues _ _ _ binds body ->
       let (nb1, env1, s1) = eval-on-ok-non-tail-terms def-name label cap ds datas reused-map env [binds] st
@@ -1383,24 +1559,26 @@ eval-on-ok-callee in-tail prefix-cost hsp def-name label cap ds reused-map calle
       else if core-zero-alloc-callee callee then (na, True, env-after, st)
       else (na, True, env-after, add-error hsp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " asserts bounded allocation on success: callee `" <> callee <> "` has no verified allocation bound") st)
 
-eval-bounded-on-ok-clauses-loop: String -> String -> Nat -> list/List Bool -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> list/List CoreClause -> Store -> (Nat, Bool, Store)
-eval-bounded-on-ok-clauses-loop def-name label cap lin-flags ds datas reused-map clauses st = case clauses of
+eval-bounded-on-ok-clauses-loop: Nat -> String -> String -> Nat -> list/List Bool -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> list/List CoreClause -> Store -> (Nat, Bool, Store)
+eval-bounded-on-ok-clauses-loop prefix-cost def-name label cap lin-flags ds datas reused-map clauses st = case clauses of
   [] -> (0, False, st)
-  (CoreClause _ ps body) : rest ->
+  (CoreClause sp ps body) : rest ->
+    let initial = check-transfer sp def-name ds datas reused-map body st in
     let env = init-param-env-from-pats 0 lin-flags ps empty-arg-env
-        (n1, ok1, _, s1) = eval-on-ok-term True 0 def-name label cap ds datas reused-map env body st
-        (n2, ok2, s2) = eval-bounded-on-ok-clauses-loop def-name label cap lin-flags ds datas reused-map rest s1
+        (ng, ready, selected, s0) = prepare-clause (GuardOnOk label) def-name cap ds datas reused-map env ps body initial
+        (n1, ok1, _, s1) = eval-on-ok-term True (prefix-cost + ng) def-name label cap ds datas reused-map ready selected s0
+        (n2, ok2, s2) = eval-bounded-on-ok-clauses-loop (prefix-cost + ng) def-name label cap lin-flags ds datas reused-map rest s1
         best =
           if ok1 && ok2 then core-max-nat n1 n2
           else if ok1 then n1
           else if ok2 then n2
           else core-max-nat n1 n2
-    in (best, ok1 || ok2, s2)
+    in (ng + best, ok1 || ok2, s2)
 
 eval-bounded-on-ok-clauses: Span -> String -> String -> Nat -> Scheme -> list/List Decl -> list/List CoreData -> list/List (String, list/List Nat) -> list/List CoreClause -> Store -> Store
 eval-bounded-on-ok-clauses sp def-name label cap sc ds datas reused-map clauses st =
   let lin-flags = extract-linear-params (scheme-body sc)
-      (measured, has-ok, s1) = eval-bounded-on-ok-clauses-loop def-name label cap lin-flags ds datas reused-map clauses st
+      (measured, has-ok, s1) = eval-bounded-on-ok-clauses-loop 0 def-name label cap lin-flags ds datas reused-map clauses st
       s2 =
         if bool/not has-ok then
           add-error sp ("`#[alloc \"" <> label <> "\"]` on " <> def-name <> " requires at least one reachable non-error return path") s1

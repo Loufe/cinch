@@ -1,0 +1,71 @@
+-- expect: run 0
+import data/bytes
+import data/string (to-bytes)
+import data/machine (eq-i64, wrapping-add-i64, wrapping-mul-i64, wrapping-sub-i64)
+
+data Step
+  | End: Step
+  | Emit: I64 -> I64 -> Step
+
+data Reply
+  | Next: I64 -> Reply
+  | Stop: I64 -> Reply
+
+#[diverges]
+drain: (I64 -> Step) -> (I64 -> I64 -> Reply) -> I64 -> I64 -> I64
+drain pull consume acc n = case pull n of
+  End -> acc
+  Emit x rest -> case consume acc x of
+    Next b -> drain pull consume b rest
+    Stop b -> b
+
+bump: I64 -> I64
+bump n = wrapping-add-i64 n 1
+
+advance: (I64 -> I64) -> I64 -> Step
+advance f n = if eq-i64 n 0 then End else Emit (f n) (wrapping-sub-i64 n 1)
+
+-- Make the result sensitive to the order of steps within a chunk.
+add: I64 -> I64 -> Reply
+add acc x = Next (wrapping-add-i64 (wrapping-mul-i64 acc 3) x)
+
+cut: I64 -> I64 -> Reply
+cut acc x = if eq-i64 x 5 then Stop acc else Next (wrapping-add-i64 acc x)
+
+#[noinline]
+all-items: I64 -> I64
+all-items n = drain (advance bump) add 0 n
+
+#[noinline]
+prefix: I64 -> I64
+prefix n = drain (advance bump) cut 0 n
+
+-- A pull after Stop would print an extra marker, even if its value
+-- were discarded. The final End probe is observable as well.
+sample: (I64 -> I64) -> I64 -> [IO] Step
+sample f n = do
+  _written <- ioWrite (to-bytes (if eq-i64 n 0 then "!" else if eq-i64 n 3 then "x" else "."))
+  advance f n
+
+#[diverges]
+inspect: (I64 -> [IO] Step) -> (I64 -> I64 -> Reply) -> I64 -> I64 -> [IO] I64
+inspect pull consume acc n = do
+  step <- pull n
+  case step of
+    End -> acc
+    Emit x rest -> case consume acc x of
+      Next b -> inspect pull consume b rest
+      Stop b -> b
+
+main: [IO] Int
+main = do
+  first <- inspect (sample bump) cut 0 4
+  later <- inspect (sample bump) cut 0 7
+  complete <- inspect (sample bump) add 0 3
+  if eq-i64 first 0 && eq-i64 later 21 && eq-i64 complete 47 &&
+     eq-i64 (all-items 0) 0 && eq-i64 (all-items 1) 2 &&
+     eq-i64 (all-items 2) 11 && eq-i64 (all-items 3) 47 &&
+     eq-i64 (all-items 4) 182 && eq-i64 (all-items 5) 668 &&
+     eq-i64 (all-items 6) 2369 && eq-i64 (all-items 7) 8201 &&
+     eq-i64 (all-items 8) 27884 && eq-i64 (all-items 9) 93494 &&
+     eq-i64 (prefix 4) 0 && eq-i64 (prefix 7) 21 then 0 else 1

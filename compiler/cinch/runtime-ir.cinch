@@ -12,7 +12,8 @@ import cinch/runtime-ir/discovery
 import cinch/elaboration (elaboration-core, elaboration-data, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-bindings, elaboration-type-families, elaboration-promoted-fns, CheckedBinding, checked-name, checked-scheme, checked-foreign-plan, checked-c-exports, checked-intrinsic-symbol)
 import cinch/object (LssTarget, LssUnitSummary, ResultCprContract, ResultCsrContract, RuntimeObject, llvm-object-symbol)
 import cinch/ad (lower-ad-program, lower-ad-program-with-source)
-import cinch/partial-eval (LssStats, lss-compute-export-summaries, lss-stats-summary, partial-eval-program-with-scope-object-inline-hints-stats-and-source)
+import cinch/partial-eval/worker-check (WorkerReplay)
+import cinch/partial-eval (worker-journal, LssStats, lss-compute-export-summaries, lss-stats-summary, partial-eval-program-with-scope-object-inline-hints-stats-and-source)
 import cinch/lowering-scope (lowering-scope-allows-cross-def)
 import cinch/core/syntax (CApply, CLocal, CPVar, CUse, CoreConstructor, CoreData, CoreGiven, CorePattern, CoreTerm, UnpackedRecord, core-constructor-fields, core-data-constructors, core-data-layout, core-data-name, core-data-params, core-type)
 import cinch/core/ops (CoreClause, CoreDefinition, index-core-defs, opening-value-types)
@@ -56,9 +57,10 @@ import cinch/runtime-ir/alloc (closure, demand-worker, request-demand)
 import cinch/runtime-ir/tail (worker)
 import cinch/runtime-ir/workers (workers)
 import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-tuned)
+import cinch/runtime-ir/family-cache (family-cache-filter)
 import cinch/runtime-ir/family-spec (family-layout-errors, specialize-family-layout)
 
-export LssStats, library-partial-facts, discover-benchmarks, discover-tests, emit-runtime-bench-harness-for-profile-tuned, emit-runtime-library-artifact-for-profile, emit-runtime-library-artifact-for-profile-tuned, emit-runtime-library-artifact-for-profile-tuned-with-source, emit-runtime-library-artifact-for-target, emit-runtime-library-artifact-with-object, emit-runtime-library-artifact-with-object-mode, emit-runtime-library-object-with-object, emit-runtime-library-object-with-object-mode, emit-runtime-program, emit-runtime-program-counting, emit-runtime-program-counting-mode, emit-runtime-program-for-profile, emit-runtime-program-for-profile-cached, emit-runtime-program-for-profile-tuned, emit-runtime-program-for-profile-tuned-with-source, emit-runtime-program-for-profile-tuned-with-stats, emit-runtime-program-for-target, emit-runtime-program-mode, emit-runtime-program-with-object, emit-runtime-program-with-object-mode, emit-runtime-test-harness-for-profile-tuned, lss-stats-summary, runtime-library-default-roots, runtime-library-unit-roots
+export program-worker-journal, LssStats, library-partial-facts, discover-benchmarks, discover-tests, emit-runtime-bench-harness-for-profile-tuned, emit-runtime-library-artifact-for-profile, emit-runtime-library-artifact-for-profile-tuned, emit-runtime-library-artifact-for-profile-tuned-with-source, emit-runtime-library-artifact-for-target, emit-runtime-library-artifact-with-object, emit-runtime-library-artifact-with-object-mode, emit-runtime-library-object-with-object, emit-runtime-library-object-with-object-mode, emit-runtime-program, emit-runtime-program-counting, emit-runtime-program-counting-mode, emit-runtime-program-for-profile, emit-runtime-program-for-profile-cached, emit-runtime-program-for-profile-tuned, emit-runtime-program-for-profile-tuned-with-source, emit-runtime-program-for-profile-tuned-with-stats, emit-runtime-program-for-target, emit-runtime-program-mode, emit-runtime-program-with-object, emit-runtime-program-with-object-mode, emit-runtime-test-harness-for-profile-tuned, lss-stats-summary, runtime-library-default-roots, runtime-library-unit-roots
 
 library-root-shape: Writer -> CoreDefinition -> list/List Nat -> Option (list/List Nat, Nat)
 library-root-shape w d classes = case definition-context d classes w of
@@ -745,6 +747,27 @@ emit-runtime-program-for-caps-cached-with-source source-request tuning header ca
     Err errors -> Err errors
     Ok (ir, next-cache, emitted-n, reused-n, _, emission) -> Ok (ir, next-cache, emitted-n, reused-n, emission)
 
+-- Reconstruct the whole-program PE input before devirtualization.
+program-worker-journal: CompileTuning -> TargetProfile -> Bool -> CheckedProgram -> list/List WorkerReplay
+program-worker-journal tuning profile reclaim checked =
+  let caps = target-caps-of-profile profile in
+  let typed = checked.elaboration in
+  let datas = elaboration-data typed in
+  let (spec-instances, raw-core) = specialize-family-layout datas (elaboration-type-families typed) (elaboration-promoted-fns typed) (elaboration-instances typed) (elaboration-core typed) in
+  let inst-defs = instance-definitions spec-instances in
+  let raw-definitions = raw-core <> inst-defs in
+  let binding-names = list/map checked-name (elaboration-bindings typed) in
+  let (ad-definitions, ad-source) = lower-ad-program-with-source None datas (elaboration-type-families typed) (elaboration-promoted-fns typed) binding-names raw-definitions in
+  let exports = checked-c-exports (elaboration-bindings typed) in
+  let opaque-roots = list/map definition-name inst-defs <> list/map (\pair -> case pair of (n, _) -> n) exports in
+  let scope = tuning-lowering-scope tuning in
+  let inline-hints = collect-inline-hints (checked.surface.modules) hash-map/empty in
+  let reduction = prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed) in
+  let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] None None (elaboration-effects typed) hash-map/empty reclaim caps reduction ad-source) in
+  if lowering-scope-allows-cross-def scope then
+    worker-journal inline-hints datas spec-instances opaque-roots (specialize-handlers True handler-info (elaboration-effects typed) ad-definitions)
+  else []
+
 emit-runtime-program-for-caps-cached-with-stats-and-source: Option SourceEmissionRequest -> CompileTuning -> String -> TargetCaps -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Option UnitIrCache -> HashMap String Nat -> Result (list/List Diagnostic) (String, UnitIrCache, Nat, Nat, LssStats, Option SourceEmission)
 emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning header caps inlining debug reclaim checked provider cache dirty-names =
   let wasm = is-wasm-arch (caps.caps-arch) in
@@ -752,6 +775,10 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let datas = elaboration-data typed in
   let layout-errors = family-layout-errors (elaboration-classes typed) (elaboration-type-families typed) (elaboration-promoted-fns typed) (elaboration-instances typed) (elaboration-core typed) in
   let (spec-instances, raw-core) = specialize-family-layout datas (elaboration-type-families typed) (elaboration-promoted-fns typed) (elaboration-instances typed) (elaboration-core typed) in
+  let prune = family-cache-filter (case cache of None -> False; Some _ -> True)
+        (length-nat spec-instances /= length-nat (elaboration-instances typed))
+        (length-nat (elaboration-core typed)) raw-core in
+  let unit-cache = case cache of None -> None; Some units -> Some (prune units) in
   let inst-defs = instance-definitions spec-instances in
   let raw-definitions = raw-core <> inst-defs in
   let binding-names = list/map checked-name (elaboration-bindings typed) in
@@ -771,19 +798,19 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let concurrent = program-uses-concurrency definitions in
   let append-stats = (\res -> case res of
         Err e -> Err e
-        Ok (ir, nc, em, ru, ems) -> Ok (ir, nc, em, ru, lss-stats, ems)) in
+        Ok (ir, nc, em, ru, ems) -> Ok (ir, prune nc, em, ru, lss-stats, ems)) in
   case (layout-errors, runtime-entry (elaboration-core typed) None) of
     (e : more, _) -> Err (list/map (\pair -> case pair of (sp, msg) -> Diagnostic "bootstrap.runtime-ir" sp msg) (e : more))
     ([], Err errors) -> Err errors
     ([], Ok None) -> (case exports of
       [] -> Err [Diagnostic "bootstrap.runtime-ir" (Span 0 0 1 1) "runtime entry has no main definition"]
-      other -> case settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-names of
+      other -> case settled-workers-with-plan-cached tuning plan definitions roots info unit-cache dirty-names of
         (settled, next-cache, emitted-n, reused-n) -> append-stats (finish-runtime-program-with-source (module-ir-header header checked) debug concurrent info definitions exports settled next-cache emitted-n reused-n ""))
     ([], Ok (Some d)) -> case entry-mode d of
       None -> Err [Diagnostic "bootstrap.runtime-ir" (Span 0 0 1 1) "runtime entry must be main :: Int or Unit -> Int, optionally effectful, without external evidence"]
       Some mode -> let name = d.name in
         let (alloc-init, is-pool, hook-roots) = resolve-global-alloc-init (checked.surface.modules) definitions name in
-        case settled-workers-with-plan-cached tuning plan definitions (((name, []) : hook-roots) <> roots) info cache dirty-names of
+        case settled-workers-with-plan-cached tuning plan definitions (((name, []) : hook-roots) <> roots) info unit-cache dirty-names of
           (settled, next-cache, emitted-n, reused-n) ->
             let ready = case constructor name info of Some found -> workers definitions (demand-worker name [] settled); None -> settled in
             append-stats (finish-runtime-program-with-source (module-ir-header header checked) debug concurrent info definitions exports (runtime-source-entry d mode ready) next-cache emitted-n reused-n (entry-with-alloc wasm name mode reclaim alloc-init is-pool))

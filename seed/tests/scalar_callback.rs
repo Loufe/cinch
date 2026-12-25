@@ -97,11 +97,18 @@ fn materialize_only_on_escape() {
                 } else {
                     "worker.combine"
                 };
-                let encoded: String = callee.bytes().map(|b| format!("\\{b:02X}")).collect();
-                assert!(
-                    body.contains(&format!("{encoded}\"(i64 %arg1, i64 %arg2, i64 %arg0)")),
-                    "{body}"
-                );
+                // Ownership lowering may select the borrowed worker. Both
+                // entries must receive the scalar captures in this order.
+                let direct = ["", ".lent"].iter().any(|suffix| {
+                    let encoded: String = format!("{callee}{suffix}")
+                        .bytes()
+                        .map(|b| format!("\\{b:02X}"))
+                        .collect();
+                    body.contains(&format!(
+                        "call i64 @\"{encoded}\"(i64 %arg1, i64 %arg2, i64 %arg0)"
+                    ))
+                });
+                assert!(direct, "{body}");
             }
         }
         let (_, escaped) = run("both", renamed, false);

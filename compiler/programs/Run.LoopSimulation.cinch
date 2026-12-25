@@ -1,5 +1,6 @@
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (CApply, CIf, CInt, CLet, CLocal, CPVar, CUse, CoreTerm)
+import cinch/nominal (GlobalSymbol)
 import cinch/partial-eval/simulation (validate-worker)
 import cinch/type (mono)
 import cinch/type/syntax (KType, UCon, UFun, UType)
@@ -28,14 +29,14 @@ reply: CoreTerm
 reply = CLocal sp nat 1 "x" []
 
 call: String -> CoreTerm -> CoreTerm
-call name x = CApply sp nat (CUse sp (UFun nat nat) name "value" []) x
+call name x = CApply sp nat (CUse sp (UFun nat nat) (GlobalSymbol name) "value" []) x
 
-loop-body: String -> String -> String -> CoreTerm -> CoreTerm -> CoreDefinition
+loop-body: String -> CoreTerm -> CoreTerm -> CoreTerm -> CoreTerm -> CoreDefinition
 loop-body name first second result next =
-  let test = CApply sp (UCon "Bool" KType) (CUse sp (UFun nat (UCon "Bool" KType)) "done" "value" []) argument
+  let test = CApply sp (UCon "Bool" KType) (CUse sp (UFun nat (UCon "Bool" KType)) (GlobalSymbol "done") "value" []) argument
       branch = CIf sp nat test result (call name next)
-      body = CLet sp nat 1 "x" (mono nat) (call first argument)
-        (CLet sp nat 2 "y" (mono nat) (call second argument) branch)
+      body = CLet sp nat 1 "x" (mono nat) first
+        (CLet sp nat 2 "y" (mono nat) second branch)
   in CoreDefinition sp name (mono (UFun nat nat)) [] [] [] [CoreClause sp [CPVar sp nat 0 "n"] body]
 
 -- The source carries a callback across the back edge. The source and
@@ -45,30 +46,41 @@ source-loop =
   let callback = UFun nat nat
       ty = UFun callback callback
       f = CLocal sp callback 3 "f" []
-      test = CApply sp (UCon "Bool" KType) (CUse sp (UFun nat (UCon "Bool" KType)) "done" "value" []) argument
-      recur = CApply sp callback (CUse sp ty "source" "value" []) f
+      test = CApply sp (UCon "Bool" KType) (CUse sp (UFun nat (UCon "Bool" KType)) (GlobalSymbol "done") "value" []) argument
+      recur = CApply sp callback (CUse sp ty (GlobalSymbol "source") "value" []) f
       branch = CIf sp nat test reply (CApply sp nat recur argument)
       body = CLet sp nat 1 "x" (mono nat) (CApply sp nat f argument)
         (CLet sp nat 2 "y" (mono nat) (call "write" argument) branch)
   in CoreDefinition sp "source" (mono ty) [] [] []
     [CoreClause sp [CPVar sp callback 3 "f", CPVar sp nat 0 "n"] body]
 
-accepts: CoreDefinition -> CoreTerm -> Bool
-accepts worker initial =
+accepts: CoreTerm -> CoreDefinition -> CoreTerm -> Bool
+accepts callback worker initial =
   let ty = UFun nat nat
-      fixed = CUse sp ty "action" "value" []
+      fixed = CUse sp ty (GlobalSymbol "action") "value" []
       action = CoreDefinition sp "action" (mono ty) [] [] []
-        [CoreClause sp [CPVar sp nat 0 "n"] (call "read" argument)]
+        [CoreClause sp [CPVar sp nat 0 "n"] callback]
       defs = hash-map/insert "action" action empty
   in validate-worker defs source-loop worker [fixed] None [fixed, zero] [initial]
 
 main: Int
 main =
-  let candidate = loop-body "worker" "read" "write"
+  let read = call "read" argument
+      write = call "write" argument
+      candidate = loop-body "worker" read write
       valid = candidate reply argument
-  in if accepts valid zero
-    && bool/not (accepts valid one)
-    && bool/not (accepts (loop-body "worker" "write" "read" reply argument) zero)
-    && bool/not (accepts (candidate (CLocal sp nat 2 "y" []) argument) zero)
-    && bool/not (accepts (candidate reply one) zero)
-    then 0 else 1
+      reordered = loop-body "worker" write read reply argument
+      skipped = loop-body "worker" argument write reply argument
+      plain = accepts read
+      -- This binding is part of the callback, not an argument wrapper.
+      -- Skipping it would erase the first observable call and return n.
+      leading = accepts (CLet sp nat 9 "observed" (mono nat) read (CLocal sp nat 9 "observed" []))
+  in if leading skipped zero then 2
+    else if plain valid zero
+      && bool/not (plain valid one)
+      && bool/not (plain reordered zero)
+      && bool/not (plain (candidate (CLocal sp nat 2 "y" []) argument) zero)
+      && bool/not (plain (candidate reply one) zero)
+      && leading valid zero
+      && bool/not (leading reordered zero)
+      then 0 else 1

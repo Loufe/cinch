@@ -24,11 +24,11 @@ import cinch/index
 import cinch/instance
 import cinch/nominal (global-data-core-err, global-data-core-ok, global-data-core-result)
 import cinch/object (LentContract, llvm-object-symbol, object-variant)
-import cinch/ownership (arm-has-reuse-alloc, term-uses-id)
+import cinch/ownership (arm-has-reuse-alloc, clauses-call-self, term-uses-id)
 import cinch/report
 import cinch/runtime-ir/array (
   TrmcStep, array-list-abi, cpr-emit-insert, inline-admitted, runtime-source-result, same-nat-list,
-  self-tail-present, trmc-step-parts, unboxed-flat-bindings
+  trmc-step-parts, unboxed-flat-bindings
 )
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -105,8 +105,7 @@ export move-cpr-inputs, move-cpr-inputs-masked, move-call-inputs, move-result-in
 scalar: UType -> Bool
 scalar ty = number ty || named ty "Bool" || named ty "Unit" || raw-integer ty || named ty "Char"
 program-frame-borrows: ProgramInfo -> HashMap String (list/List Bool)
-program-frame-borrows info = case program-ownership info of
-  OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> frame-borrows
+program-frame-borrows info = (program-ownership info).frame-borrows
 with-versions: list/List MethodVersion -> ProgramInfo -> ProgramInfo
 with-versions versions info = case info of ProgramInfo datas descriptions instances bindings old provider exposed effects tail-groups reclaim wasm32 reduction source-request -> ProgramInfo datas descriptions instances bindings versions provider exposed effects tail-groups reclaim wasm32 reduction source-request
 -- Whether this emission counts references (`--no-reclaim` and
@@ -1211,7 +1210,11 @@ csr-plan-depth fuel ancestors w d classes = case definition-context d classes w 
       (CoreClause at patterns body) : rest ->
         if length-nat (proof-stage-arities patterns 0) /= 1 || list-null (runtime-parameters patterns) then None
         else
-          let recursive = self-tail-present (d.name) classes (length-nat (definition-parameters d)) (d.clauses) in
+          -- A constructor can hide recursion in a field. In the sum
+          -- worker the matching parent stays alive until the return,
+          -- preventing a recursive consumer from reusing its children.
+          -- Preserve the ordinary consuming entry for managed results.
+          let recursive = clauses-call-self (d.name) (d.clauses) in
           (case csr-clauses-leaves fuel ancestors scoped (d.name) (d.clauses) of
           Some (ctors, p0 : more-plans) ->
             if (not recursive || csr-scalar-arms (p0.arm0) (p0.arm1)) && csr-all-plans-eq p0 more-plans && csr-ctors-match-plan scoped p0 ctors then Some p0 else None

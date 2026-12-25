@@ -222,9 +222,23 @@ fn export_summaries_follow_late_local_and_imported_callees() {
     }
 }
 
+fn layer_descriptor(suite: &Suite, manifest: &Json, name: &str, id: &str) -> Json {
+    use cinch_bootstrap::{module_build::delta_of, pack_interfaces::PackedInterfaces, sha256};
+    let bytes = fs::read(suite.path(&format!("{id}.cpk"))).unwrap();
+    let mut package = PackedInterfaces::parse(&bytes).unwrap();
+    let identity = &package.documents().unwrap()[0].1;
+    let delta = delta_of(name, identity, &package.metadata().unwrap(), manifest).unwrap();
+    suite.source(&format!("{id}.json"), &delta.to_canonical());
+    json::obj([
+        ("key", Json::Str(sha256::digest(&bytes))),
+        ("cpk", Json::Str(format!("{id}.cpk"))),
+        ("delta", Json::Str(format!("{id}.json"))),
+    ])
+}
+
 #[test]
 fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
-    use cinch_bootstrap::{module_build::delta_of, pack_interfaces::PackedInterfaces, sha256};
+    use cinch_bootstrap::pack_interfaces::PackedInterfaces;
     let suite = Suite::new();
     let fixture = |name: &str| suite.fixture("private_constructor_interfaces", name);
     let base = fs::read(suite.path("provider.cpk")).unwrap();
@@ -242,16 +256,7 @@ fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
     let mut make_layer = |name: &str, id: &str, variant: &str| {
         suite.source(&format!("{name}.cinch"), &fixture(variant));
         assert_eq!(compile(name, id, vec![]), 0);
-        let bytes = fs::read(suite.path(&format!("{id}.cpk"))).unwrap();
-        let mut package = PackedInterfaces::parse(&bytes).unwrap();
-        let identity = &package.documents().unwrap()[0].1;
-        let delta = delta_of(name, identity, &package.metadata().unwrap(), &manifest).unwrap();
-        suite.source(&format!("{id}.json"), &delta.to_canonical());
-        json::obj([
-            ("key", Json::Str(sha256::digest(&bytes))),
-            ("cpk", Json::Str(format!("{id}.cpk"))),
-            ("delta", Json::Str(format!("{id}.json"))),
-        ])
+        layer_descriptor(&suite, &manifest, name, id)
     };
     let side = make_layer("side", "side", "runtime_leaf");
     let int = make_layer("leaf", "int", "runtime_leaf");
@@ -434,6 +439,62 @@ fn preview_checks_before_abi_and_survives_cancellation() {
     for ext in ["ll", "cpk"] {
         let read = |name: &str| fs::read(suite.path(&format!("{name}.{ext}"))).unwrap();
         assert!(read("early") == read("normal"));
+    }
+    child.stdin.take();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn resolved_family_survives_removing_and_replacing_the_provider() {
+    use cinch_bootstrap::pack_interfaces::PackedInterfaces;
+    let suite = Suite::new();
+    let base = fs::read(suite.path("provider.cpk")).unwrap();
+    let manifest = PackedInterfaces::parse(&base)
+        .unwrap()
+        .full_metadata()
+        .unwrap();
+    let mut child = worker(&suite);
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(replies.next().unwrap().unwrap(), "ready");
+    let provider = suite.fixture("serve_object_tests", "family_provider");
+    let mut publish = |id: &str, source: &str| {
+        let path = suite.source("palette.cinch", source);
+        assert_eq!(
+            compile_layer(&mut child, &mut replies, "palette", id, vec![]),
+            0
+        );
+        fs::remove_file(path).unwrap();
+        layer_descriptor(&suite, &manifest, "palette", id)
+    };
+    let original = publish("same", &provider);
+    let changed = publish(
+        "different",
+        &provider.replace("F Blue = I64", "F Blue = Bool"),
+    );
+    // The client imports convert but does not name F. Its resolved signature
+    // must find the current provider's family equations through the contract.
+    suite.source(
+        "Main.cinch",
+        &suite.fixture("serve_object_tests", "family_client"),
+    );
+    for (layer, status) in [(&original, 0), (&changed, 4), (&original, 0)] {
+        let request = json::obj([
+            ("name", Json::Str("Main".into())),
+            ("source", Json::Str("Main.cinch".into())),
+            ("ir", Json::Str("client.ll".into())),
+            ("client", Json::Str("release-ir".into())),
+            ("layers", Json::Array(vec![layer.clone()])),
+        ]);
+        writeln!(child.stdin.as_mut().unwrap(), "{}", request.to_canonical()).unwrap();
+        let reply = json::parse_unique(&replies.next().unwrap().unwrap()).unwrap();
+        let error = fs::read_to_string(suite.path("client.ll.diagnostics")).unwrap();
+        assert_eq!(reply.get_i64("status"), Some(status), "{error}");
+        if status != 0 {
+            assert!(
+                error.contains("Bool") && error.contains("integer literal"),
+                "{error}"
+            );
+        }
     }
     child.stdin.take();
     assert!(child.wait().unwrap().success());

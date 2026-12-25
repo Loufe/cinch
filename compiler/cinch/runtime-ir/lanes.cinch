@@ -1,0 +1,122 @@
+-- Straight-line packing over raw words. All operands must already exist
+-- outside the group. In particular no lane can consume a sibling's result.
+import cinch/builtin (scalar-intrinsic)
+import cinch/core/syntax (CApply, CInt, CLet, CLocal, CUse, CoreTerm, core-type)
+import cinch/nominal (GlobalSymbol)
+import cinch/runtime-ir/cache (Local)
+import cinch/runtime-ir/llvm (program-foreign-binding)
+import cinch/runtime-ir/plan (Writer, fresh, insn-parts, local, writer-program)
+import cinch/type (scheme-body, scheme-params, scheme-requirements)
+import cinch/type/syntax (UCon, UType)
+import data/list as list
+import text/show (nat-to-string)
+
+export pack-lanes, gather, scatter, fresh-binder
+
+raw: UType -> Bool
+raw t = case t of
+  UCon "U32" _ -> True
+  _ -> False
+
+packable: String -> Bool
+packable op = op == "add" || op == "sub" || op == "mul" || op == "xor" || op == "and" || op == "or"
+
+-- Only canonical, pure scalar intrinsics. Foreign bindings take precedence
+-- over builtin names in the expression emitter and must keep their ABI checks.
+operation: Writer -> String -> Option String
+operation w name = case program-foreign-binding name (writer-program w) of
+  None -> case scalar-intrinsic name of
+    Some scalar | packable (scalar.operation-code) && scalar.operation-result.shape-name == "U32" ->
+      (case scalar.operation-arguments of
+        [a, b] | a.shape-name == "U32" && b.shape-name == "U32" -> Some (scalar.operation-code)
+        _ -> None)
+    _ -> None
+  _ -> None
+
+data Lane
+  | Word: String -> Lane
+  | Op: String -> Lane -> Lane -> Lane
+
+read-lane: Writer -> list/List Local -> Nat -> CoreTerm -> Option Lane
+read-lane w locals fuel term =
+  if not (raw (core-type term)) then None else case term of
+    CInt _ _ n -> Some (Word n)
+    CLocal _ _ id _ [] -> case local id locals of
+      Some (t, value) | raw t -> Some (Word value)
+      _ -> None
+    CApply _ _ (CApply _ _ (CUse _ _ (GlobalSymbol name) "intrinsic" []) x) y | fuel > 0 ->
+      (case operation w name of
+        Some opcode -> case (read-lane w locals (fuel - 1) x, read-lane w locals (fuel - 1) y) of
+          (Some a, Some b) -> Some (Op opcode a b)
+          _ -> None
+        _ -> None)
+    _ -> None
+
+gather: Writer -> String -> Nat -> list/List String -> (Writer, String)
+gather w prior index values = case values of
+  [] -> (w, prior)
+  x : rest ->
+    let (one, short) = fresh w "%lane"
+        (two, packed) = fresh one "%pack"
+        cut = insn-parts two ["  ", short, " = trunc i64 ", x, " to i32"]
+        next = insn-parts cut ["  ", packed, " = insertelement <4 x i32> ", prior, ", i32 ", short, ", i32 ", nat-to-string index]
+    in gather next packed (index + 1) rest
+
+-- Check the entire shape before touching the instruction buffer.
+data Pack
+  | Inputs: list/List String -> Pack
+  | Binary: String -> Pack -> Pack -> Pack
+
+transpose: Lane -> Lane -> Lane -> Lane -> Option Pack
+transpose a b c d = case (a, b, c, d) of
+  (Word x, Word y, Word z, Word t) -> Some (Inputs [x, y, z, t])
+  (Op op a0 a1, Op f b0 b1, Op g c0 c1, Op h d0 d1) | op == f && op == g && op == h ->
+    (case (transpose a0 b0 c0 d0, transpose a1 b1 c1 d1) of
+      (Some left, Some right) -> Some (Binary op left right)
+      _ -> None)
+  _ -> None
+
+emit: Writer -> Pack -> (Writer, String)
+emit w pack = case pack of
+  Inputs words -> gather w "poison" 0 words
+  Binary op left right ->
+    let (one, x) = emit w left
+        (two, y) = emit one right
+        (three, result) = fresh two "%packed"
+    in (insn-parts three ["  ", result, " = ", op, " <4 x i32> ", x, ", ", y], result)
+
+scatter: Writer -> list/List Local -> String -> Nat -> list/List (Nat, UType) -> (Writer, list/List Local)
+scatter w locals value index bindings = case bindings of
+  [] -> (w, locals)
+  (id, ty) : rest ->
+    let (one, short) = fresh w "%lane"
+        (two, word) = fresh one "%word"
+        extracted = insn-parts two ["  ", short, " = extractelement <4 x i32> ", value, ", i32 ", nat-to-string index]
+        ready = insn-parts extracted ["  ", word, " = zext i32 ", short, " to i64"]
+    in scatter ready (Local id ty word : locals) value (index + 1) rest
+
+fresh-binder: Nat -> list/List Local -> list/List (Nat, UType) -> Bool
+fresh-binder id locals ids = case local id locals of
+  Some _ -> False
+  None -> case ids of
+    [] -> True
+    (prior, _) : rest -> not (prior == id) && fresh-binder id [] rest
+
+group: Writer -> list/List Local -> Nat -> CoreTerm -> list/List (Nat, UType) -> list/List Lane -> Option (Writer, list/List Local, CoreTerm)
+group w locals fuel term ids lanes = case (fuel, lanes, term) of
+  (0, [d, c, b, a], _) -> case transpose a b c d of
+    Some pack -> let (ready, packed) = emit w pack in case scatter ready locals packed 0 (list/reverse ids) of
+      (done, extended) -> Some (done, extended, term)
+    None -> None
+  (_, _, CLet _ _ id _ sc rhs@(CApply _ _ _ _) body) | fuel > 0 && raw (scheme-body sc) ->
+    (case (scheme-params sc, scheme-requirements sc) of
+      ([], []) -> case read-lane w locals 3 rhs of
+        Some lane | fresh-binder id locals ids -> group w locals (fuel - 1) body ((id, scheme-body sc) : ids) (lane : lanes)
+        _ -> None
+      _ -> None)
+  _ -> None
+
+pack-lanes: Writer -> list/List Local -> CoreTerm -> Option (Writer, list/List Local, CoreTerm)
+pack-lanes w locals term = case w.globals.source-trace of
+  None -> group w locals 4 term [] []
+  _ -> None

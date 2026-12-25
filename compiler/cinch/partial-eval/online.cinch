@@ -33,12 +33,13 @@ import cinch/partial-eval/domain (pe-term-nodes, pe-trunc-u64, pe-ty-scalar-bits
 import cinch/partial-eval/domain (pe-u64-div, pe-u64-max, pe-unit-ty, pe-unwrap-identity-term, pe-zero-for-ty)
 import cinch/partial-eval/env (PeEnv, PeFactory, PeTables, PeWrapper, pe-branch-gvn-cmp, pe-dom-binop, pe-dom-conv, pe-dom-eval-cmp)
 import cinch/partial-eval/env (pe-dom-refine-bitmask, pe-dom-refine-cmp, pe-dom-unop, pe-empty-env, pe-env-resolve)
+import cinch/partial-eval/constant (fold-call, fold-nullary)
 import cinch/partial-eval/env (pe-fold-divrem-machine-op, pe-fold-prim, pe-gvn-atom, pe-gvn-key, pe-insert-doms, pe-insert-vals)
 import cinch/partial-eval/env (pe-invert-cmp-op, pe-is-cinch-prim-unsigned, pe-is-from-list-list, pe-is-wild-marker, pe-max-vals-id)
 import cinch/partial-eval/env (pe-mk-cinch-prim2, pe-shift-term, pe-unwrap-not, pe-wild-marker)
 import cinch/partial-eval/aegraph (pe-aegraph-simplify, pe-is-aegraph-expr)
 
-export pe-ev-arg-list, pe-ev-is-instance, pe-ev-is-static, pe-pat-fields-list, pe-restore-call, pe-static-view, pe-subst-evidences-body, pe-subst-given-term, pe-term, pe-wrap-lets
+export pe-ev-arg-list, pe-ev-is-instance, pe-ev-is-static, pe-pat-fields-list, pe-restore-call, pe-static-clause, pe-static-view, pe-subst-evidences-body, pe-subst-given-term, pe-term, pe-wrap-lets
 
 pe-branch-gvn-call: Span -> HashMap Nat CoreTerm -> CoreTerm -> list/List CoreTerm -> HashMap String CoreTerm -> HashMap String CoreTerm -> (HashMap String CoreTerm, HashMap String CoreTerm)
 pe-branch-gvn-call sp env head args y0 n0 = case args of
@@ -844,6 +845,7 @@ pe-term: PeTables -> PeEnv -> Nat -> CoreTerm -> CoreTerm
 pe-term tables env fuel term =
   if fuel == 0 then term
   else case term of
+    CUse _ _ _ _ _ -> fold-nullary tables term
     CLocal sp ty id name [] ->
       let resolved = pe-env-resolve 8 (env.vals) term in
       if pe-is-scalar-const resolved || pe-is-known-func (tables.arities) resolved || pe-is-closed-method resolved then resolved
@@ -1230,22 +1232,31 @@ pe-subst-evidences-body givens evidence body = case (givens, evidence) of
     else None
   _ -> None
 
-pe-static-view: Span -> Nat -> CoreDefinition -> list/List UType -> list/List CoreEvidence -> list/List CoreTerm -> Option CoreTerm
-pe-static-view sp off d actuals evidence args = case d.clauses of
-  [CoreClause csp pats body] | length-nat args >= length-nat pats && pe-types-closed actuals ->
-    let arity = length-nat pats in
+-- Keep lexical parameters separate from argument substitution. The
+-- simulator binds evaluated values by id, independent of inliner choices.
+pe-static-clause: CoreDefinition -> list/List UType -> list/List CoreEvidence -> Option (list/List (Nat, String, UType), CoreTerm)
+pe-static-clause d actuals evidence = case d.clauses of
+  [CoreClause csp pats body] | pe-types-closed actuals ->
     case (pe-normalize-clause-pats csp 950000000 pats body, view-substitution (d.openings) actuals) of
       (Some (params, norm-body), Some pairs) ->
         let subst = substitute-rigid-types pairs
             concrete = map (\(id, name, ty) -> (id, name, subst ty)) params
         in case pe-subst-evidences-body (d.givens) evidence (map-term-types subst norm-body) of
-          Some result ->
-            let bound = pe-bind-factory-args sp off concrete (take arity args) (pe-shift-term off result)
-                extra = drop arity args
-            in if length-nat extra == 0 then Some bound
-               else pe-rebuild-spine sp bound extra
+          Some result -> Some (concrete, result)
           None -> None
       _ -> None
+  _ -> None
+
+pe-static-view: Span -> Nat -> CoreDefinition -> list/List UType -> list/List CoreEvidence -> list/List CoreTerm -> Option CoreTerm
+pe-static-view sp off d actuals evidence args = case d.clauses of
+  [CoreClause _ pats _] | length-nat args >= length-nat pats ->
+    case pe-static-clause d actuals evidence of
+      Some (params, body) ->
+        let arity = length-nat pats
+            bound = pe-bind-factory-args sp off params (take arity args) (pe-shift-term off body)
+            extra = drop arity args
+        in if length-nat extra == 0 then Some bound else pe-rebuild-spine sp bound extra
+      None -> None
   _ -> None
 
 pe-resolve-partial-head: PeTables -> PeEnv -> CoreTerm -> Option CoreTerm
@@ -1325,7 +1336,7 @@ pe-app tables env fuel sp ty row-opt f x =
               other2 -> rebuilt)
           else
           -- 2. Constant fold pure primitive/builtin calls, aegraph rewrites, and KnownBits pruning.
-          (case pe-fold-prim (tables.ctors) sp ty uname args of
+          (case fold-call tables sp ty uname args rebuilt of
             Some folded -> folded
             None ->
               let (ae-changed, ae-folded) = case row-opt of

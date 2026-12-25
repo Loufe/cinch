@@ -1422,11 +1422,11 @@ foldl: forall a b. (b -> a -> b) -> b -> Vector a -> b
 foldl f acc v = case v of
   Empty -> acc
   SmallLeaf elems len -> leaf-foldl f acc elems 0 len
-  Tree _ _ head hlen root tail tlen ->
+  Tree _ shift head hlen root tail tlen ->
     let acc1 = (case head of
       NoBuf -> acc
       HasBuf h -> leaf-foldl f acc h (vec-head-first-slot hlen) vec-branch) in
-    let acc2 = node-foldl f acc1 root in
+    let acc2 = node-foldl f acc1 root (to-nat shift) in
     case tail of
       NoBuf -> acc2
       HasBuf t -> leaf-foldl f acc2 t 0 tlen
@@ -1436,31 +1436,33 @@ leaf-foldl f acc elems i end =
   if lt-u64 i end then leaf-foldl f (f acc (slots-read elems i)) elems (inc i) end
   else acc
 
-node-foldl: forall a b. (b -> a -> b) -> b -> Node a -> b
-node-foldl f acc node = case node of
+-- A branch spends at least one bit of the root shift per level, so
+-- the shift bounds the number of descents through child arrays. Within
+-- a branch, remaining counts unvisited children in either direction.
+-- Both measures are natural numbers. The slot index stays a machine word.
+node-foldl: forall a b. (b -> a -> b) -> b -> Node a -> Nat -> b
+node-foldl f acc node levels = case node of
   Leaf elems n -> leaf-foldl f acc elems 0 n
-  DenseBranch ch count -> case children-foldl f acc ch 0 count of
-    Some res -> res
-    None -> acc
-  RelaxedBranch _ ch count -> case children-foldl f acc ch 0 count of
-    Some res -> res
-    None -> acc
+  DenseBranch ch count -> children-foldl f acc ch 0 (to-nat count) levels
+  RelaxedBranch _ ch count -> children-foldl f acc ch 0 (to-nat count) levels
 
-#[diverges]
-children-foldl: forall a b. (b -> a -> b) -> b -> Array (Node a) -> U64 -> U64 -> Option b
-children-foldl f acc ch i count =
-  if lt-u64 i count then children-foldl f (node-foldl f acc (slots-read ch i)) ch (inc i) count
-  else Some acc
+children-foldl: forall a b. (b -> a -> b) -> b -> Array (Node a) -> U64 -> Nat -> Nat -> b
+children-foldl f acc ch i remaining levels =
+  if remaining == 0 then acc
+  else if levels == 0 then acc
+  else
+    let next = node-foldl f acc (slots-read ch i) (levels - 1)
+    in children-foldl f next ch (inc i) (remaining - 1) levels
 
 foldr: forall a b. (a -> b -> b) -> b -> Vector a -> b
 foldr f acc v = case v of
   Empty -> acc
   SmallLeaf elems len -> leaf-foldr f acc elems 0 len
-  Tree _ _ head hlen root tail tlen ->
+  Tree _ shift head hlen root tail tlen ->
     let acc1 = (case tail of
       NoBuf -> acc
       HasBuf t -> leaf-foldr f acc t 0 tlen) in
-    let acc2 = node-foldr f acc1 root in
+    let acc2 = node-foldr f acc1 root (to-nat shift) in
     case head of
       NoBuf -> acc2
       HasBuf h -> leaf-foldr f acc2 h (vec-head-first-slot hlen) vec-branch
@@ -1472,23 +1474,21 @@ leaf-foldr f acc elems lo hi =
     let i = dec hi in
     leaf-foldr f (f (slots-read elems i) acc) elems lo i
 
-node-foldr: forall a b. (a -> b -> b) -> b -> Node a -> b
-node-foldr f acc node = case node of
+node-foldr: forall a b. (a -> b -> b) -> b -> Node a -> Nat -> b
+node-foldr f acc node levels = case node of
   Leaf elems n -> leaf-foldr f acc elems 0 n
-  DenseBranch ch count -> case children-foldr f acc ch count of
-    Some res -> res
-    None -> acc
-  RelaxedBranch _ ch count -> case children-foldr f acc ch count of
-    Some res -> res
-    None -> acc
+  DenseBranch ch count -> children-foldr f acc ch count (to-nat count) levels
+  RelaxedBranch _ ch count -> children-foldr f acc ch count (to-nat count) levels
 
-#[diverges]
-children-foldr: forall a b. (a -> b -> b) -> b -> Array (Node a) -> U64 -> Option b
-children-foldr f acc ch n =
-  if eq-u64 n 0 then Some acc
+children-foldr: forall a b. (a -> b -> b) -> b -> Array (Node a) -> U64 -> Nat -> Nat -> b
+children-foldr f acc ch end remaining levels =
+  if remaining == 0 then acc
+  else if levels == 0 then acc
   else
-    let i = dec n in
-    children-foldr f (node-foldr f acc (slots-read ch i)) ch i
+    let
+      i = dec end
+      next = node-foldr f acc (slots-read ch i) (levels - 1)
+    in children-foldr f next ch i (remaining - 1) levels
 
 map: forall a b. (a -> b) -> Vector a -> Vector b
 map f v = case v of

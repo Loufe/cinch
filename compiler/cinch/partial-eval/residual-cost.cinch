@@ -1,0 +1,131 @@
+-- Structural replay for a single residual worker. The inventory covers one
+-- copy of the executable Core body, including strict unused bindings, both
+-- arms of every choice and the bodies of delayed code. Summing sites rather
+-- than taking a branch maximum exposes additions to a smaller arm too.
+--
+-- This does not price execution frequency, layouts, reuse or callee bodies.
+-- In particular, two different opaque calls may have the same inventory.
+-- The independent semantic replay must establish their identity and order.
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast,
+  CChar, CDischarge, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf,
+  CInt, CLambda, CLet, CLocal, CMethod, CPrimitive, CProved, CQualifiedUse, CRefine, CRefineProof,
+  CRequire, CString, CTuple, CUnit, CUse, CoreTerm, core-term-children
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/type (arrow-shape)
+import cinch/type/syntax (UFun, UFunEff, UType)
+import data/list (length-nat)
+import data/list as list
+
+export ResidualCost (..), residual-cost, validate-cost, within-cost
+
+data ResidualCost = {
+  nodes: Nat,
+  constructors: Nat,
+  tuples: Nat,
+  closures: Nat,
+  opaque-sites: Nat,
+}
+
+within-cost: ResidualCost -> ResidualCost -> Bool
+within-cost actual bound =
+  actual.nodes <= bound.nodes
+    && actual.constructors <= bound.constructors
+    && actual.tuples <= bound.tuples
+    && actual.closures <= bound.closures
+    && actual.opaque-sites <= bound.opaque-sites
+
+add-cost: ResidualCost -> ResidualCost -> ResidualCost
+add-cost a b = ResidualCost (a.nodes + b.nodes) (a.constructors + b.constructors)
+  (a.tuples + b.tuples) (a.closures + b.closures) (a.opaque-sites + b.opaque-sites)
+
+-- A function-valued application may leave a partial closure. Only the
+-- outermost application in the spine is a separate result site.
+application: Nat -> UType -> ResidualCost
+application supplied ty = case arrow-shape ty of
+  UFun _ _ | supplied == 0 -> ResidualCost 1 0 0 1 0
+  UFunEff _ _ _ | supplied == 0 -> ResidualCost 1 0 0 1 0
+  _ -> ResidualCost 1 0 0 0 0
+
+-- Count each applied constructor head once, independent of its spelling
+-- and arity. A bare tag is not an applied constructor. Keep references
+-- to other globals opaque even when their bodies could be unfolded.
+site: String -> Nat -> Nat -> CoreTerm -> Option ResidualCost
+site worker arity supplied term =
+  -- Indirect applications (including computed heads) also stay opaque.
+  let applied = if supplied == 0 then 0 else 1
+      plain = ResidualCost 1 0 0 0 applied
+      unknown = ResidualCost 1 0 0 0 1 in
+  case term of
+    CUse _ _ _ "constructor" _ -> Some (ResidualCost 1 applied 0 0 0)
+    CQualifiedUse _ _ _ "constructor" _ _ -> Some (ResidualCost 1 applied 0 0 1)
+    CUse _ _ (GlobalSymbol name) "value" _ | name == worker && supplied == arity ->
+      Some (ResidualCost 1 0 0 0 0)
+    CUse _ _ _ _ _ -> Some unknown
+    CQualifiedUse _ _ _ _ _ _ -> Some unknown
+    CMethod _ _ _ _ _ _ _ -> Some unknown
+    CPrimitive _ _ _ _ -> Some unknown
+    CHandle _ _ _ _ _ _ -> Some unknown
+    CHandler _ _ _ _ -> Some unknown
+    CHandlerOperation _ _ _ _ _ _ -> Some unknown
+    CHandlerEnd _ -> Some plain
+    CLambda _ _ _ _ -> Some (ResidualCost 1 0 0 1 applied)
+    CTuple _ _ _ -> Some (ResidualCost 1 0 1 0 applied)
+    CLocal _ _ _ _ _ -> Some plain
+    CLet _ _ _ _ _ _ _ -> Some plain
+    CIf _ _ _ _ _ -> Some plain
+    CCase _ _ _ _ -> Some plain
+    CAlternative _ _ _ _ -> Some plain
+    CAlternativesEnd _ -> Some plain
+    CGuard _ _ _ _ -> Some plain
+    CArgument _ _ _ -> Some plain
+    CArgumentsEnd _ -> Some plain
+    CDischarge _ _ _ _ _ -> Some plain
+    CRequire _ _ _ -> Some plain
+    CProved _ _ _ _ -> Some plain
+    CForget _ _ _ -> Some plain
+    CCast _ _ _ -> Some plain
+    CRefine _ _ _ _ -> Some plain
+    CRefineProof _ _ _ _ -> Some plain
+    CInt _ _ _ -> Some plain
+    CString _ _ _ -> Some plain
+    CChar _ _ _ -> Some plain
+    CUnit _ _ -> Some plain
+    _ -> None
+
+#[diverges]
+measure: String -> Nat -> Nat -> CoreTerm -> Option ResidualCost
+measure worker arity supplied term =
+  let spine = \ty f x -> case measure worker arity (supplied + 1) f of
+        Some head -> children worker arity (add-cost head (application supplied ty)) [x]
+        None -> None
+  in case term of
+    CApply _ ty f x -> spine ty f x
+    CApplyEff _ ty _ f x -> spine ty f x
+    _ -> case site worker arity supplied term of
+      Some cost -> children worker arity cost (core-term-children term)
+      None -> None
+
+#[diverges]
+children: String -> Nat -> ResidualCost -> list/List CoreTerm -> Option ResidualCost
+children worker arity acc terms = case terms of
+  [] -> Some acc
+  x : rest -> case measure worker arity 0 x of
+    Some cost -> children worker arity (add-cost acc cost) rest
+    None -> None
+
+residual-cost: CoreDefinition -> Option ResidualCost
+residual-cost worker = case worker.clauses of
+  [CoreClause _ params body] -> measure worker.name (length-nat params) 0 body
+  _ -> None
+
+-- Only a compiler-owned reference can establish the ceiling. An untrusted
+-- claim may tighten it, never expand it. Fresh binder ids have no weight.
+validate-cost: CoreDefinition -> ResidualCost -> CoreDefinition -> Bool
+validate-cost reference claim worker = case residual-cost reference of
+  Some ceiling | within-cost claim ceiling -> case residual-cost worker of
+    Some actual -> within-cost actual claim
+    None -> False
+  _ -> False

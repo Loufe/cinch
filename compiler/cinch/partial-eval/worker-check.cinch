@@ -1,0 +1,49 @@
+-- | Admission boundary for a specialized recursive loop and its invocation.
+-- The optional journal retains compiler-owned inputs only on an audit run.
+import cinch/core/ops (CoreDefinition, rewrite-term-equal)
+import cinch/core/syntax (CUse, CoreTerm)
+import cinch/nominal (GlobalSymbol)
+import cinch/partial-eval/domain (pe-rebuild-spine)
+import cinch/partial-eval/residual-cost (residual-cost, within-cost)
+import cinch/partial-eval/simulation (validate-worker)
+import cinch/type (scheme-body)
+import data/hash-map (HashMap)
+import data/list as list
+import text/lex/token (Span)
+
+export LoopCut (..), WorkerReplay (..), admit-worker, exact-entry
+
+data LoopCut = {
+  source: CoreDefinition,
+  fixed: list/List CoreTerm,
+  tag: Option CoreTerm,
+  arguments: list/List CoreTerm,
+  inputs: list/List CoreTerm,
+  proposal: CoreDefinition,
+}
+
+data WorkerReplay = {
+  definitions: HashMap String CoreDefinition,
+  cut: LoopCut,
+  worker: CoreDefinition,
+  invocation: CoreTerm,
+}
+
+-- Check the whole spine, including the target, effectful applications,
+-- and argument order. The caller cannot supply a different entry vector.
+exact-entry: Span -> CoreDefinition -> list/List CoreTerm -> CoreTerm -> Bool
+exact-entry sp worker inputs invocation =
+  let callee = CUse sp (scheme-body worker.scheme) (GlobalSymbol worker.name) "value" [] in
+  case pe-rebuild-spine sp callee inputs of
+    Some expected -> rewrite-term-equal [] expected invocation
+    None -> False
+
+-- The proposal was checked before reduction. Check the actual clone after
+-- reduction and freshening before publishing any call, memo entry or clone.
+admit-worker: HashMap String CoreDefinition -> Span -> LoopCut -> CoreDefinition -> CoreTerm -> Bool
+admit-worker defs sp cut worker invocation =
+  cut.proposal.name == worker.name && exact-entry sp worker cut.inputs invocation
+    && (case (residual-cost cut.proposal, residual-cost worker) of
+      (Some limit, Some actual) -> within-cost actual limit
+      _ -> False)
+    && validate-worker defs cut.source worker cut.fixed cut.tag cut.arguments cut.inputs

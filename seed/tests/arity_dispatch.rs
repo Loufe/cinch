@@ -2,18 +2,10 @@
 mod common;
 
 use common::cinch_corpus::{project_files, source};
-use sha2::{Digest, Sha256};
-use std::{env, fs, path::Path, process::Command};
+use std::process::Command;
 
-fn checked(command: &mut Command) -> std::process::Output {
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{command:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
+#[path = "common/separate_provider.rs"]
+mod separate_provider;
 
 fn run(case: &str, renamed: bool, output: &[u8]) -> (String, usize) {
     let files = project_files("arity_dispatch", source("arity_dispatch", case));
@@ -34,61 +26,7 @@ fn run(case: &str, renamed: bool, output: &[u8]) -> (String, usize) {
     let refs: Vec<_> = inputs.iter().map(|(p, s)| (*p, s.as_str())).collect();
     let dir = common::project("arity_dispatch", &refs);
     let exe = dir.join("program");
-    if let Some(frontend) = common::external_frontend::configured().unwrap() {
-        // A project build may propagate the provider's callback back into
-        // the client. Seal the provider first to keep its argument opaque.
-        let objects = env::var_os("CINCH_TEST_OBJECTS").unwrap();
-        let base: serde_json::Value = serde_json::from_slice(&fs::read(&objects).unwrap()).unwrap();
-        let file = "fixture/bridge.cinch";
-        let compile = |mode: &str| {
-            let mut command = Command::new(&frontend.compiler);
-            command
-                .current_dir(&dir)
-                .args([mode, "--interfaces"])
-                .env("CINCH_RC_DEBUG", "0")
-                .env("CINCH_HEAP_LIMIT", "512M");
-            command
-        };
-        checked(
-            compile("--emit-object")
-                .arg(&frontend.interfaces)
-                .arg("--objects")
-                .arg(&objects)
-                .args([file, "provider.ll", "provider.o", "provider.cpk"]),
-        );
-        fs::remove_file(dir.join(file)).unwrap();
-        let object = dir.join("provider.o");
-        let metadata = dir.join("provider.cpk");
-        let digest = |file: &Path| format!("{:x}", Sha256::digest(fs::read(file).unwrap()));
-        let config = serde_json::json!({
-            "schema": 1, "target": base["target"],
-            "object": object, "object_sha256": digest(&object),
-            "metadata": metadata, "metadata_sha256": digest(&metadata)
-        });
-        fs::write(dir.join("objects.json"), config.to_string()).unwrap();
-        checked(compile("--emit-ir").args([
-            "provider.cpk",
-            "--objects",
-            "objects.json",
-            "Main.cinch",
-            "program.ll",
-        ]));
-        let mut link = Command::new(env::var_os("CINCH_CLANG").unwrap_or_else(|| "clang".into()));
-        link.current_dir(&dir)
-            .args(["-O2", "program.ll", "provider.o"])
-            .arg(env::var_os("CINCH_TEST_RUNTIME_ARCHIVE").unwrap())
-            .args(["-o", "program"]);
-        if cfg!(target_os = "linux") {
-            link.args(["-ldl", "-lpthread", "-lm"]);
-        }
-        checked(&mut link);
-    } else {
-        let profile = cinch::core::TargetProfile::native();
-        assert_eq!(
-            common::build_executable_with_profile(&dir, "Main.cinch", &exe, &profile).unwrap(),
-            0
-        );
-    }
+    separate_provider::build(&dir, "fixture/bridge.cinch");
     let out = Command::new(&exe)
         .env("CINCH_LEAK_CHECK", "1")
         .env("CINCH_RC_DEBUG", "1")

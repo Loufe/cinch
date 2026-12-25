@@ -1,0 +1,79 @@
+-- CT-203. Discharge predicate dispatch only after every target is known.
+import cinch/core/ops (CoreClause)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CIf, CPWild, CUse, CoreTerm
+)
+import cinch/lambda-set/analysis (
+  LssCtx, LssLam, lss-build-closure-cond
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/partial-eval/constant (constant-call)
+import cinch/partial-eval/domain (pe-bool-term, pe-bool-ty)
+import cinch/type/syntax (KType, UCon, UType)
+import data/bool (not)
+import data/hash-map (lookup)
+import data/list as list
+import data/list (length-nat)
+import text/lex/token (Span)
+
+export unique-predicate, opposite-literals, compact-predicate
+
+truth: CoreTerm -> Option Bool
+truth term = case term of
+  CUse _ (UCon "Bool" KType) (GlobalSymbol "True") "constructor" [] -> Some True
+  CUse _ (UCon "Bool" KType) (GlobalSymbol "False") "constructor" [] -> Some False
+  _ -> None
+
+opposite-literals: CoreTerm -> CoreTerm -> Bool
+opposite-literals yes no = case (truth yes, truth no) of
+  (Some True, Some False) -> True
+  (Some False, Some True) -> True
+  _ -> False
+
+-- The caller has already bound the closure and every nontrivial argument
+-- in evaluation order. A literal body may ignore dynamic scalar inputs.
+-- For computed results require the complete CT-202 evaluation proof.
+answer: LssCtx -> list/List CoreTerm -> LssLam -> Option Bool
+answer ctx args lam = case lookup (lam.fn-name) (ctx.defs-info) of
+  Some info | lam.env-len + length-nat args == info.arity ->
+    case info.predicate of
+      Some clause -> case clause of
+        CoreClause _ _ body -> case truth body of
+          Some b -> Some b
+          None -> case constant-call clause args of
+            Some result -> truth result
+            None -> None
+      None -> None
+  _ -> None
+
+partition: LssCtx -> list/List CoreTerm -> list/List LssLam -> list/List LssLam -> list/List LssLam -> Option (LssLam, Bool)
+partition ctx args targets yes no = case targets of
+  [] -> case (yes, no) of
+    ([single], _ : _) -> Some (single, True)
+    (_ : _, [single]) -> Some (single, False)
+    _ -> None
+  first : rest -> case answer ctx args first of
+    None -> None
+    Some True -> partition ctx args rest (first : yes) no
+    Some False -> partition ctx args rest yes (first : no)
+
+unique-predicate: LssCtx -> Span -> UType -> CoreTerm -> list/List CoreTerm -> list/List LssLam -> Bool -> Bool -> Option CoreTerm
+unique-predicate ctx sp ty clo args targets exhaustive distinct-names = case ty of
+  UCon "Bool" KType | exhaustive ->
+    case partition ctx args targets [] [] of
+      Some (lam, value) -> case lookup (lam.fn-name) (ctx.defs-info) of
+        Some info ->
+          let fn = CUse sp (info.def-ty) (GlobalSymbol (lam.fn-name)) "value" []
+              cond = lss-build-closure-cond sp clo fn lam distinct-names
+          in Some (CIf sp pe-bool-ty cond (pe-bool-term sp value) (pe-bool-term sp (not value)))
+        None -> None
+      None -> None
+  _ -> None
+
+-- Web planning needs all alternatives to preserve the unboxed family.
+-- Restore the one-test shape once it has assigned constructor tags.
+compact-predicate: CoreTerm -> UType -> CoreTerm -> CoreTerm
+compact-predicate original ty alts = case (original, alts) of
+  (CIf sp _ _ yes no, CAlternative _ pat _ _) | opposite-literals yes no ->
+    CAlternative sp pat yes (CAlternative sp (CPWild sp ty) no (CAlternativesEnd sp))
+  _ -> alts

@@ -1,0 +1,68 @@
+-- expect: run 0
+import data/nat
+import data/result (Result, Ok, Err)
+import effect/parallel (Command, Finish, Cancel, Run, Outcome, Finished, Cancelled, Failed, rounds)
+
+-- A speculative launch after a terminal decision never returns. The test
+-- runner has a timeout so it can also detect this regression for pure work.
+#[diverges]
+forbidden: Unit -> Nat
+forbidden u = forbidden u
+
+left: Nat -> Nat -> Result Nat Nat
+left failure state =
+  if state == failure then Err 31 else Ok (state + 2)
+
+right: Nat -> Nat -> Result Nat Nat
+right failure state =
+  if state == failure then Err 47 else Ok (state + 9)
+
+work: Nat -> Nat -> Nat -> Nat -> (Result Nat Nat, Result Nat Nat)
+work end first second state =
+  if state >= end || state > first || state > second then (Ok (forbidden ()), Ok 0)
+  else parBoth (\() -> left first state) (\() -> right second state)
+
+commit: Nat -> Nat -> Nat -> Nat
+commit state a b = if a == state + 2 && b == state + 9 then state + 1 else 999
+
+decide: Nat -> Bool -> Nat -> Command
+decide end cancel state =
+  if state < end then Run else if cancel then Cancel else Finish
+
+run: Nat -> Bool -> Nat -> Nat -> Outcome Nat Nat
+run end cancel first second =
+  rounds (decide end cancel) (work end first second) commit 0
+
+-- Use unlike result types, including a heap-sized number on the left.
+mixed: Nat -> (Result Nat Nat, Result Nat Bool)
+mixed n = parBoth (\() -> Ok (n + 100000000000000000000)) (\() -> Ok (n < 5))
+
+apply: Nat -> Nat -> Bool -> Nat
+apply n value ready = if ready && value == n + 100000000000000000000 then n + 1 else 999
+
+finished: Nat -> Outcome Nat Nat -> Bool
+finished expected result = case result of
+  Finished n -> n == expected
+  _ -> False
+
+cancelled: Nat -> Outcome Nat Nat -> Bool
+cancelled expected result = case result of
+  Cancelled n -> n == expected
+  _ -> False
+
+failed: Nat -> Nat -> Outcome Nat Nat -> Bool
+failed expected code result = case result of
+  Failed n problem -> n == expected && code == problem
+  _ -> False
+
+main: Int
+main =
+  if finished 0 (run 0 False 0 0)
+    && cancelled 0 (run 0 True 0 0)
+    && finished 9 (run 9 False 10 10)
+    && cancelled 3 (run 3 True 3 3)
+    && failed 2 31 (run 9 False 2 7)
+    && failed 2 47 (run 9 False 7 2)
+    && failed 4 31 (run 9 False 4 4)
+    && finished 5 (rounds (decide 5 False) mixed apply 0)
+  then 0 else 1

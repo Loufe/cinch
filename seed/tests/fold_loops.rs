@@ -430,7 +430,7 @@ fn yielding_callback_keeps_its_handler_and_skips() {
         for driver in ["fold$2dsteps", "fold$2dpull"] {
             let direct = roots
                 .iter()
-                .filter(|name| name.contains(driver))
+                .filter(|name| matches_driver(name, driver))
                 .any(|name| {
                     definitions
                         .get(name)
@@ -464,6 +464,46 @@ fn one_consumer_runs_on_producers_lists_and_effectful_pulls() {
     assert_eq!(output, concat!("xx", "xx", "rrxrxr", "r"));
 }
 
+// The seed spells these drivers fold-pull and fold-steps. A separately
+// compiled stream/fold qualifies the member with its encoded module path.
+// Match both at the entry and on the way through any worker or tail stub.
+fn matches_driver(name: &str, driver: &str) -> bool {
+    match driver {
+        "fold$2dpull" => ["fold-pull", "fold$2dpull", "stream$2ffold$2epull"],
+        "fold$2dsteps" => ["fold-steps", "fold$2dsteps", "stream$2ffold$2esteps"],
+        _ => return name.contains(driver),
+    }
+    .iter()
+    .any(|stem| {
+        name.match_indices(*stem).any(|(start, _)| {
+            let suffix = &name[start + stem.len()..];
+            suffix.is_empty() || suffix.starts_with(['$', '#', '.'])
+        })
+    })
+}
+
+#[test]
+fn fold_driver_names_distinguish_qualified_workers_from_callbacks() {
+    for name in [
+        "cinch.fold-pull",
+        "cinch.typed.m.Main.fold$2dpull$worker1",
+        "cinch.typed.i.stream$2ffold$2epull$pe0$pe1$pe2#loop",
+    ] {
+        assert!(matches_driver(name, "fold$2dpull"), "{name}");
+        assert!(!matches_driver(name, "fold$2dsteps"), "{name}");
+    }
+    let steps = "cinch.typed.i.stream$2ffold$2esteps$pe0$pe1$pe2#loop";
+    assert!(matches_driver(steps, "fold$2dsteps"));
+    assert!(!matches_driver(steps, "fold$2dpull"));
+    for name in [
+        "cinch.typed.m.Main.pull",
+        "cinch.typed.i.other$2ffold$2epull",
+        "cinch.typed.i.stream$2ffold$2epuller",
+    ] {
+        assert!(!matches_driver(name, "fold$2dpull"), "{name}");
+    }
+}
+
 fn driver_cycle<'a>(ir: &'a str, driver: &str) -> Vec<&'a str> {
     cycle_lines(driver_body(ir, driver)).unwrap()
 }
@@ -472,7 +512,7 @@ fn driver_body<'a>(ir: &'a str, driver: &str) -> &'a str {
     let defs = definitions(ir);
     let mut pending: Vec<_> = entry_calls(&defs)
         .into_iter()
-        .filter(|n| n.contains(driver))
+        .filter(|n| matches_driver(n, driver))
         .collect();
     let mut seen = BTreeSet::new();
     while let Some(name) = pending.pop() {
@@ -483,7 +523,7 @@ fn driver_body<'a>(ir: &'a str, driver: &str) -> &'a str {
         if cycle_lines(body).is_some() {
             return body;
         }
-        pending.extend(calls(body).filter(|n| n.contains(driver)));
+        pending.extend(calls(body).filter(|n| matches_driver(n, driver)));
     }
     panic!("no reachable back edge for {driver}")
 }
@@ -527,8 +567,7 @@ fn pipeline() {
 // An immediate Nat literal is distinguishable even from a boxed operand.
 fn require_direct_comparisons(ir: &str, drivers: &[&str], expected: &[(&str, u64, usize)]) {
     for &driver in drivers {
-        let plain = driver.replace("$2d", "-");
-        let cycle = driver_cycle(ir, if ir.contains(driver) { driver } else { &plain });
+        let cycle = driver_cycle(ir, driver);
         require_cycle_comparisons(driver, &cycle, expected);
     }
 }
@@ -697,7 +736,8 @@ fn check_operation_cycles(ir: &str, drivers: &[&str]) {
     for &driver in drivers {
         let cycle = cycle_calls(&driver_cycle(ir, driver));
         for op in &cycle {
-            for forbidden in ["cinch_ev_", ".checked", ".visit", "alloc", "apply", driver] {
+            assert!(!matches_driver(op, driver), "{driver}: {cycle:?}");
+            for forbidden in ["cinch_ev_", ".checked", ".visit", "alloc", "apply"] {
                 assert!(!op.contains(forbidden), "{driver}: {cycle:?}");
             }
         }
@@ -1671,5 +1711,59 @@ fn multi_arg_three_way_and_cross_version_transfer_loops_specialize() {
             !lines.iter().any(|l| l.contains("%cloeq") && l.contains("icmp eq")),
             "{name} still tests closure tag inside hot loop"
         );
+    }
+}
+
+#[test]
+fn countdown_preserves_order_short_tails_and_exact_pull_demand() {
+    // The rolling accumulator checks element order at lengths 0 through 9.
+    // The effectful producer marks n == 3 with 'x'. Both cuts stop at
+    // n == 4, so only the complete run may print 'x' or the End marker.
+    let (exit, output, ir) = run_fixture("countdown");
+    assert_eq!(exit, 0);
+    assert_eq!(output, [".", "....", "x..!"].concat());
+    check_fused_drains(&ir, &["all-items", "prefix"], Some(2));
+}
+
+#[test]
+fn simulated_callback_keeps_user_lets_and_forwarded_fields() {
+    let (exit, output, ir) = run_fixture("clause_bindings");
+    assert_eq!((exit, output.as_str()), (0, ""));
+    check_fused_drains(&ir, &["factory", "direct"], None);
+}
+
+// Follow only the pure drains called from the named entries. The effectful
+// drain may still need a closure, and a scalar worker may have a tail stub.
+fn check_fused_drains(ir: &str, entries: &[&str], arity: Option<usize>) {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    let defs = definitions(ir);
+    let is_drain = |name: &str| name.starts_with("cinch.typed.m.Main.drain$worker");
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let name = format!("cinch.typed.m.Main.{}", entry.replace('-', "$2d"));
+        let body = defs[name.as_str()];
+        let worker = calls(body)
+            .find(|callee| is_drain(callee))
+            .unwrap_or_else(|| panic!("no direct fused drain in {body}"));
+        if let Some(expected) = arity {
+            let signature = defs[worker].lines().next().unwrap();
+            let params = signature.split_once('(').unwrap().1.split_once(')').unwrap().0;
+            assert_eq!(params.split(',').count(), expected, "{signature}");
+            assert!(params.split(',').all(|p| p.trim().starts_with("i64 ")), "{signature}");
+        }
+        let mut pending = vec![body];
+        while let Some(body) = pending.pop() {
+            for callee in calls(body) {
+                assert!(
+                    !allocation(callee) && callee != "__apply" && !callee.starts_with("cinch.typed.rc."),
+                    "{name} still uses {callee} in {body}"
+                );
+                if is_drain(callee) && seen.insert(callee) {
+                    pending.push(defs[callee]);
+                }
+            }
+        }
     }
 }

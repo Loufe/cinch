@@ -1,0 +1,61 @@
+-- Family representatives depend on demand order. Changing one caller can
+-- retarget a different, unedited caller. Keep the resident cache for the
+-- part of the original definition graph independent of generated workers.
+import cinch/core/ops (CoreDefinition, index-core-defs)
+import cinch/runtime-ir/cache (UnitIrCache, empty-unit-ir-cache)
+import cinch/runtime-ir/observations (clauses-mention, observe-all)
+import cinch/type/syntax (UType)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (drop, foldl, take)
+import data/list as list
+
+export family-cache-filter
+
+marked: HashMap String CoreDefinition -> String -> Bool
+marked index name = case hash-map/lookup name index of Some _ -> True; None -> False
+
+-- Include every source dependency, even if a later optimization removes
+-- the call. A dictionary can hide further edges. Keep it out of the
+-- independent set unless the whole graph is free of family workers.
+ignore-type: UType -> Bool
+ignore-type _ = False
+
+extend-affected: HashMap String CoreDefinition -> CoreDefinition -> HashMap String CoreDefinition
+extend-affected index d =
+  if marked index (d.name) then index else
+  if clauses-mention (observe-all ignore-type) ignore-type (\_ -> True) (marked index) (d.clauses)
+  then hash-map/insert (d.name) d index else index
+
+#[decreases(fuel)]
+closure: Nat -> list/List CoreDefinition -> HashMap String CoreDefinition -> HashMap String CoreDefinition
+closure fuel defs index =
+  if fuel == 0 then index else
+  let next = foldl extend-affected index defs in
+  if hash-map/size next == hash-map/size index then next else closure (fuel - 1) defs next
+
+restrict: HashMap String CoreDefinition -> HashMap String CoreDefinition -> UnitIrCache -> UnitIrCache
+restrict originals affected cache = case cache of
+  UnitIrCache units tails ownership [] count ->
+    let keep = (\acc pair -> case pair of
+          (name, unit) -> if marked originals name && not (marked affected name)
+            then hash-map/insert name unit acc else acc)
+        retained = foldl keep empty (hash-map/to-list units)
+    in
+    UnitIrCache retained tails ownership [] (hash-map/size retained)
+  _ -> empty-unit-ir-cache
+
+-- Apply at both cache boundaries. On removal the old filter has already
+-- excluded the old graph. On insertion the new filter excludes the new
+-- graph. Only ordinary named units qualify, so lifted copies, nested
+-- lambdas and special entry points cannot bypass dependency tracking.
+family-cache-filter: Bool -> Bool -> Nat -> list/List CoreDefinition -> UnitIrCache -> UnitIrCache
+family-cache-filter resident changed-instances original-count defs =
+  if not resident then (\c -> c)
+  else if changed-instances then (\_ -> empty-unit-ir-cache)
+  else if length-nat defs == original-count then (\c -> c)
+  else
+    let originals = take original-count defs
+        generated = index-core-defs (drop original-count defs) empty
+        affected = closure original-count originals generated
+    in restrict (index-core-defs originals empty) affected
