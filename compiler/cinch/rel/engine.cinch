@@ -18,7 +18,7 @@ import cinch/ast (
   TName, TTuple, TUnpackField, TypeExpr, decl-spine, decls-of, module-decls
 )
 import cinch/ast as ast
-import cinch/meta/eval (MetaEvalState, MetaFnEnv, apply-meta-val, eval-meta-expr, eval-rule-body)
+import cinch/meta/eval (MetaEvalState, MetaFnEnv, apply-meta-val, eval-meta-expr, eval-rule-body, visible-definitions)
 import cinch/meta/tables (reflect-generated-instances)
 import cinch/meta/types (
   MVBool, MVChar, MVCon, MVInt, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString,
@@ -294,22 +294,24 @@ meta-tables-exports =
   , "tests", "artifacts", "open-variants"
   ]
 
-build-mod-table-scope: Module -> List TableDefInfo -> HashMap String String
-build-mod-table-scope m all-tables =
+build-mod-table-scope: MetaFnEnv -> Module -> HashMap String Bool -> HashMap String String
+build-mod-table-scope fn-env m table-keys =
   let mname = m.name
       ds = module-decls m
-      base0 = foldl (\acc td ->
-        let acc1 = hash-map/insert td.td-key td.td-key acc
-        in if td.td-mod == mname then hash-map/insert td.td-name td.td-key acc1 else acc1) empty all-tables
+      base0 = foldl (\acc (name, key) ->
+        case hash-map/lookup key table-keys of
+          Some _ -> hash-map/insert name key acc
+          None -> acc) empty (to-list (visible-definitions fn-env mname))
+
       base1 = foldl (\acc ex ->
         let canon = normalize-table-name ("meta/tables/" <> ex)
         in acc
           |> hash-map/insert ("meta/tables/" <> ex) canon
           |> hash-map/insert ("tables/" <> ex) canon) base0 meta-tables-exports
-  in foldl (add-import-tables all-tables) base1 ds
+  in foldl add-meta-import base1 ds
 
-add-import-tables: List TableDefInfo -> HashMap String String -> Decl -> HashMap String String
-add-import-tables all-tables acc d = case d of
+add-meta-import: HashMap String String -> Decl -> HashMap String String
+add-meta-import acc d = case d of
   DImport _ path _ alias-opt members hidden _ ->
     if path == "meta/tables" then
       let acc-al = case alias-opt of
@@ -323,19 +325,8 @@ add-import-tables all-tables acc d = case d of
                Some (_, Some ren) -> hash-map/insert ren (normalize-table-name ("meta/tables/" <> ex)) m
                Some (_, None) -> hash-map/insert ex (normalize-table-name ("meta/tables/" <> ex)) m
                None -> m) acc-al meta-tables-exports
-    else
-      let from-mod = filter (\td -> td.td-mod == path) all-tables
-          acc-al = case alias-opt of
-            Some al -> foldl (\m td -> hash-map/insert (al <> "/" <> td.td-name) td.td-key m) acc from-mod
-            None -> acc
-      in foldl (\m td ->
-           if elem td.td-name hidden then m
-           else case members of
-             [] -> if (case alias-opt of Some _ -> False; None -> True) then hash-map/insert td.td-name td.td-key m else m
-             _ -> case find (\(mn, _) -> mn == td.td-name) members of
-               Some (_, Some ren) -> hash-map/insert ren td.td-key m
-               Some (_, None) -> hash-map/insert td.td-name td.td-key m
-               None -> m) acc-al from-mod
+    else acc
+
   _ -> acc
 
 resolve-in-scope: HashMap String String -> String -> Option String
@@ -1298,7 +1289,8 @@ run-rel-pipeline:
 run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
   let ms = prog.modules
       (tables, attr-defs) = discover-all-tables ms
-      mod-scopes = foldl (\acc m -> hash-map/insert m.name (build-mod-table-scope m tables) acc) empty ms
+      table-keys = foldl (\acc td -> hash-map/insert td.td-key True acc) empty tables
+      mod-scopes = foldl (\acc m -> hash-map/insert m.name (build-mod-table-scope fn-env m table-keys) acc) empty ms
       -- Pre-register every discovered table (preserving any rows already loaded by `table/from-json`)
       store1 = foldl (\st td ->
         case td.td-kind of
@@ -1334,10 +1326,10 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
         case resolve-in-scope sc raw of
           Some tk -> Some tk
           None ->
-            let cand-q = mname <> "/" <> raw
-            in if elem raw q-keys then Some raw
-               else if elem cand-q q-keys then Some cand-q
-               else None
+            case hash-map/lookup (join "/" (string-split-on "." raw)) (visible-definitions fn-env mname) of
+              Some key | elem key q-keys -> Some key
+              _ -> None
+
       ins-edges = concat-map (\mi ->
         case mi.mi-tbl-key of
           Some tk -> extract-rel-edges tk (resolve-node mi.mi-mod) EdgePos "meta insert" mi.mi-rows-expr

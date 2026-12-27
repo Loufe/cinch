@@ -159,3 +159,9 @@ fn index_planning_preserves_ordinary_functions_and_local_binders() {
     assert_runs_zero("local_probe_names");
     assert_runs_zero("shadowed_table");
 }
+
+#[test]
+fn imported_tables_and_query_calls_keep_their_defining_module() {
+    assert_runs_zero("imported_relations");
+    assert_runs_zero("renamed_relations");
+}

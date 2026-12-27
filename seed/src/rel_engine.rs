@@ -1199,72 +1199,52 @@ fn canon_meta_table(export_name: &str) -> String {
     format!("meta/tables/{export_name}")
 }
 
-fn build_mod_table_scope(m: &Module, all_tables: &[TableDefInfo]) -> HashMap<String, String> {
-    let mname = m.name.text.as_str();
-    let mut scope: HashMap<String, String> = HashMap::new();
-    for td in all_tables {
-        scope.insert(td.key.clone(), td.key.clone());
-        if td.mod_name == mname {
-            scope.insert(td.name.clone(), td.key.clone());
-        }
-    }
-    for ex in META_TABLES_EXPORTS {
-        let canon = canon_meta_table(ex);
-        scope.insert(format!("meta/tables/{ex}"), canon.clone());
-        scope.insert(format!("tables/{ex}"), canon);
-    }
+type ValueScope = HashMap<String, String>;
 
+/// Build a module's spelling-to-definition map before evaluating anything.
+/// The seed runs this pass before the checker has installed module surfaces.
+/// Only direct source imports and the intrinsic reflection tables participate.
+fn value_scope(m: &Module, members: &HashMap<&str, Vec<&str>>) -> ValueScope {
+    let mut scope = ValueScope::new();
+    for ex in META_TABLES_EXPORTS {
+        scope.insert(canon_meta_table(ex), canon_meta_table(ex));
+        scope.insert(format!("tables/{ex}"), canon_meta_table(ex));
+    }
     for imp in &m.imports {
         let path = imp.path.parts().join("/");
-        let hidden: HashSet<&str> = imp.hidden.iter().map(|h| h.text.as_str()).collect();
-        if path == "meta/tables" {
-            if let Some(al) = &imp.alias {
-                for ex in META_TABLES_EXPORTS {
-                    scope.insert(format!("{}/{ex}", al.text), canon_meta_table(ex));
-                }
-            }
-            for ex in META_TABLES_EXPORTS {
-                if hidden.contains(ex) {
-                    continue;
-                }
-                if imp.members.is_empty() {
-                    if imp.alias.is_none() {
-                        scope.insert((*ex).to_string(), canon_meta_table(ex));
-                    }
-                } else if let Some(mem) = imp.members.iter().find(|mm| mm.name.text == *ex) {
-                    let bound = mem
-                        .as_name
-                        .as_ref()
-                        .map(|a| a.text.clone())
-                        .unwrap_or_else(|| (*ex).to_string());
-                    scope.insert(bound, canon_meta_table(ex));
-                }
-            }
+        let names = if path == "meta/tables" {
+            META_TABLES_EXPORTS
+        } else if let Some(names) = members.get(path.as_str()) {
+            names.as_slice()
         } else {
-            let from_mod: Vec<&TableDefInfo> =
-                all_tables.iter().filter(|td| td.mod_name == path).collect();
-            if let Some(al) = &imp.alias {
-                for td in &from_mod {
-                    scope.insert(format!("{}/{}", al.text, td.name), td.key.clone());
-                }
+            continue;
+        };
+        let qualifier = imp.alias.as_ref().map_or_else(|| last_seg(&path), |a| &a.text);
+        for &name in names {
+            if imp.hidden.iter().any(|h| h.text == name) {
+                continue;
             }
-            for td in &from_mod {
-                if hidden.contains(td.name.as_str()) {
-                    continue;
-                }
-                if imp.members.is_empty() {
-                    if imp.alias.is_none() {
-                        scope.insert(td.name.clone(), td.key.clone());
-                    }
-                } else if let Some(mem) = imp.members.iter().find(|mm| mm.name.text == td.name) {
-                    let bound = mem
-                        .as_name
-                        .as_ref()
-                        .map(|a| a.text.clone())
-                        .unwrap_or_else(|| td.name.clone());
-                    scope.insert(bound, td.key.clone());
-                }
+            let local = if imp.members.is_empty() {
+                name
+            } else if let Some(item) = imp.members.iter().find(|i| i.name.text == name) {
+                item.as_name.as_ref().map_or(name, |a| a.text.as_str())
+            } else {
+                continue;
+            };
+            let key = format!("{path}/{name}");
+            scope.insert(format!("{qualifier}/{local}"), key.clone());
+            scope.insert(format!("{path}/{local}"), key.clone());
+            if imp.alias.is_none() || !imp.members.is_empty() {
+                scope.insert(local.to_owned(), key);
             }
+        }
+    }
+    // Local declarations have precedence over imported names.
+    if let Some(names) = members.get(m.name.text.as_str()) {
+        for &name in names {
+            let key = format!("{}/{name}", m.name.text);
+            scope.insert(name.to_owned(), key.clone());
+            scope.insert(key.clone(), key);
         }
     }
     scope
@@ -1637,7 +1617,7 @@ fn mk_unit_witness_decls(sp: Span, wname: &str, call_term: Term) -> Vec<Decl> {
 
 struct EvalCtx<'a> {
     store: &'a BTreeMap<String, Vec<RelVal>>,
-    mod_scopes: &'a HashMap<String, HashMap<String, String>>,
+    values: &'a HashMap<String, ValueScope>,
     fn_defs: &'a HashMap<String, Vec<Equation>>,
     query_defs: &'a HashMap<String, QueryDefInfo>,
     query_memo: HashMap<(String, Vec<RelVal>), RelVal>,
@@ -1704,37 +1684,20 @@ impl<'a> EvalCtx<'a> {
                         return v.clone();
                     }
                 }
-                if let Some(sc) = self.mod_scopes.get(mod_name) {
-                    if let Some(tkey) = resolve_in_scope(sc, &raw) {
-                        if let Some(rows) = self.store.get(&tkey) {
-                            return RelVal::List(rows.clone());
+                if let Some(key) = self.values.get(mod_name).and_then(|sc| sc.get(&raw)) {
+                    if let Some(rows) = self.store.get(key) {
+                        return RelVal::List(rows.clone());
+                    }
+                    if self.query_defs.contains_key(key) {
+                        return self.eval_query_call(f1, key, Vec::new());
+                    }
+                    if let Some(eqs) = self.fn_defs.get(key) {
+                        if eqs.len() == 1 && eqs[0].pats.is_empty() {
+                            let owner = key.rsplit_once('/').map_or(mod_name, |(m, _)| m);
+                            return self.eval_eq_body(f1, owner, &[], &eqs[0]);
                         }
+                        return RelVal::Builtin(format!("__userfn:{key}"), Vec::new());
                     }
-                }
-                let local_key = format!("{mod_name}/{raw}");
-                if self.query_defs.contains_key(&local_key) {
-                    return self.eval_query_call(f1, &local_key, Vec::new());
-                }
-                if self.query_defs.contains_key(&raw) {
-                    return self.eval_query_call(f1, &raw, Vec::new());
-                }
-                if let Some(eqs) = self.fn_defs.get(&local_key).or_else(|| self.fn_defs.get(&raw)) {
-                    if eqs.len() == 1 && eqs[0].pats.is_empty() {
-                        let owner = if self.fn_defs.contains_key(&local_key) {
-                            mod_name.to_string()
-                        } else {
-                            raw.rsplit_once('/').map(|(m, _)| m.to_string()).unwrap_or_else(|| mod_name.to_string())
-                        };
-                        return self.eval_eq_body(f1, &owner, env, &eqs[0]);
-                    }
-                    return RelVal::Builtin(
-                        if self.fn_defs.contains_key(&local_key) {
-                            format!("__userfn:{local_key}")
-                        } else {
-                            format!("__userfn:{raw}")
-                        },
-                        Vec::new(),
-                    );
                 }
                 RelVal::Builtin(raw, Vec::new())
             }
@@ -1839,16 +1802,13 @@ impl<'a> EvalCtx<'a> {
                     if hname == "__cinch_local_query__" && args.len() == 1 {
                         return self.eval(f1, mod_name, env, args[0]);
                     }
-                    let local_q = format!("{mod_name}/{hname}");
-                    if self.query_defs.contains_key(&local_q) {
-                        let avs: Vec<RelVal> =
-                            args.iter().map(|a| self.eval(f1, mod_name, env, a)).collect();
-                        return self.eval_query_call(f1, &local_q, avs);
-                    }
-                    if self.query_defs.contains_key(&hname) {
-                        let avs: Vec<RelVal> =
-                            args.iter().map(|a| self.eval(f1, mod_name, env, a)).collect();
-                        return self.eval_query_call(f1, &hname, avs);
+                    if !env.iter().any(|(name, _)| name == &hname) {
+                        if let Some(key) = self.values.get(mod_name).and_then(|sc| sc.get(&hname))
+                            .filter(|key| self.query_defs.contains_key(*key))
+                        {
+                            let avs = args.iter().map(|a| self.eval(f1, mod_name, env, a)).collect();
+                            return self.eval_query_call(f1, key, avs);
+                        }
                     }
                 }
                 let mut cur = self.eval(f1, mod_name, env, head);
@@ -4637,10 +4597,25 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         .iter()
         .map(|q| (q.key.clone(), q.clone()))
         .collect();
-    let mod_scopes: HashMap<String, HashMap<String, String>> = modules
-        .iter()
-        .map(|m| (m.name.text.clone(), build_mod_table_scope(m, &tables)))
+    let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
+    for key in fn_defs.keys().chain(qdef_map.keys()) {
+        if let Some((owner, name)) = key.rsplit_once('/') {
+            members.entry(owner).or_default().push(name);
+        }
+    }
+    let values: HashMap<_, _> = modules.iter()
+        .map(|m| (m.name.text.clone(), value_scope(m, &members)))
         .collect();
+    // Insert targets, attributes and indexing require a table. Keep the
+    // resolved definition, including its owner, when projecting that subset.
+    let table_keys: HashSet<_> = tables.iter().map(|td| td.key.as_str()).collect();
+    let mod_scopes: HashMap<String, ValueScope> = values.iter().map(|(home, scope)| {
+        let tables = scope.iter()
+            .filter(|(_, key)| key.starts_with("meta/tables/") || table_keys.contains(key.as_str()))
+            .map(|(name, key)| (name.clone(), key.clone()))
+            .collect();
+        (home.clone(), tables)
+    }).collect();
 
     // 2. Initialize compile-time relational store (`meta/tables/*` + `table/from-json` + `table/from-list`).
     let mut store: BTreeMap<String, Vec<RelVal>> = BTreeMap::new();
@@ -4655,7 +4630,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             TableKind::FromList(list_e) => {
                 let mut ecx = EvalCtx {
                     store: &store,
-                    mod_scopes: &mod_scopes,
+                    values: &values,
                     fn_defs: &fn_defs,
                     query_defs: &qdef_map,
                     query_memo: HashMap::new(),
@@ -4749,7 +4724,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
 
         let mut ecx = EvalCtx {
             store: &store,
-            mod_scopes: &mod_scopes,
+            values: &values,
             fn_defs: &fn_defs,
             query_defs: &qdef_map,
             query_memo: HashMap::new(),
@@ -4865,14 +4840,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 return Some(tk);
             }
         }
-        let cand_q = format!("{mname}/{raw}");
-        if q_keys.contains(raw) {
-            Some(raw.to_string())
-        } else if q_keys.contains(&cand_q) {
-            Some(cand_q)
-        } else {
-            None
-        }
+        values.get(mname)?.get(raw).filter(|key| q_keys.contains(*key)).cloned()
     };
 
     let mut meta_edges: Vec<RelEdge> = Vec::new();
@@ -4938,7 +4906,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 let rows = {
                     let mut ecx = EvalCtx {
                         store: &store,
-                        mod_scopes: &mod_scopes,
+                        values: &values,
                         fn_defs: &fn_defs,
                         query_defs: &qdef_map,
                         query_memo: HashMap::new(),
@@ -4961,7 +4929,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     let rows = {
                         let mut ecx = EvalCtx {
                             store: &store,
-                            mod_scopes: &mod_scopes,
+                            values: &values,
                             fn_defs: &fn_defs,
                             query_defs: &qdef_map,
                             query_memo: HashMap::new(),
@@ -4996,7 +4964,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             let rows = store.get(&td.key).cloned().unwrap_or_default();
             let mut ecx = EvalCtx {
                 store: &store,
-                mod_scopes: &mod_scopes,
+                values: &values,
                 fn_defs: &fn_defs,
                 query_defs: &qdef_map,
                 query_memo: HashMap::new(),
