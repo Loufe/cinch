@@ -668,6 +668,19 @@ is-insertable-table-key tables tk =
     Some td -> td.td-is-open
     None -> True
 
+-- A successful stratum has observed a full round without growth.
+-- Only this result can feed the next stratum or static table emission.
+meta-round-limit: Nat
+meta-round-limit = 128
+
+solve-strata: (List String -> MetaTableStore -> Option MetaTableStore) -> MetaTableStore -> List RelScc -> Result (List String) MetaTableStore
+solve-strata solve store sccs = case sccs of
+  [] -> Ok store
+  scc : rest -> case solve scc.scc-nodes store of
+    None -> Err scc.scc-nodes
+    Some stable -> solve-strata solve stable rest
+
+
 #[diverges]
 run-scc-fixpoint:
   Nat ->
@@ -679,9 +692,9 @@ run-scc-fixpoint:
   List MetaInsertInfo ->
   List LegacyRuleItem ->
   MetaTableStore ->
-  MetaTableStore
+  Option MetaTableStore
 run-scc-fixpoint rounds-left fn-env ms parse-insts scc-nodes tables inserts rules store =
-  if rounds-left == 0 then store
+  if rounds-left == 0 then None
   else
     let before = table-total-rows store
         s1 = foldl (\acc mi ->
@@ -704,7 +717,7 @@ run-scc-fixpoint rounds-left fn-env ms parse-insts scc-nodes tables inserts rule
             reflect-generated-instances ms (parse-insts (table-rows "compiler/InstanceDecl" s3)) s3
           else s3
         after = table-total-rows s4
-    in if after == before then s4
+    in if after == before then Some s4
        else run-scc-fixpoint (saturating-sub rounds-left 1) fn-env ms parse-insts scc-nodes tables inserts rules s4
 
 -- Check `table/open-keyed` duplicate-key conflicts (`E-META-CONFLICT`).
@@ -1295,30 +1308,36 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       sccs = stratify-graph all-nodes all-edges
       meta-only-sccs = filter (\scc -> any (\n -> not (elem n q-keys)) scc.scc-nodes) sccs
       meta-strat-errs = check-stratification "E-META-STRATIFY" meta-only-sccs all-edges
-      -- Evaluate strata bottom-up to least fixed point when stratified
-      store3 =
-        if (case meta-strat-errs of [] -> True; _ -> False) then
-          foldl (\st scc ->
-            run-scc-fixpoint 64 fn-env ms parse-insts scc.scc-nodes tables valid-inserts legacy-rules st) store2 sccs
-        else store2
-      conflict-errs = check-keyed-conflicts fn-env tables store3
-      -- Lower runtime `query` functions (optimizing `do` comprehensions and lifting `guard` -> `by` first!)
-      (lowered-ms, query-strat-errs) = lower-module-queries ms
-      -- Discover projected `.col` columns (including newly lifted `by` calls!), build `.rodata` CSR tables, and fuse `by-csr` / `one-by-csr`
-      (rec-schemas, rec-fsets) = collect-rec-ctor-maps lowered-ms
-      proj-cols = collect-all-projected-cols mod-scopes tables lowered-ms
-      (rodata-map, csr-specs) = build-rodata-tables rec-schemas rec-fsets proj-cols tables store3
-      final-ms = map (\m ->
-        if is-stdlib-rel-mod m.name then m
-        else
-          let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
-              res = \raw -> resolve-in-scope sc raw
-              mds = module-decls m
-              sigs = collect-mod-sigs mds empty
-              ds1 = rewrite-mod-rel-decls is-late-lint m.name sigs res rodata-map csr-specs mds
-              attr-hints = map typed-attr-hint-decl (filter (\a -> a.tad-mod == m.name) attr-defs)
-              wits = case hash-map/lookup m.name wit-map1 of Some ws -> ws; None -> []
-              ds2 = ensure-rel-helper-imports m.span (attr-hints <> ds1 <> wits)
-          in Module m.span m.name (decl-spine m.span ds2)) lowered-ms
-      all-errs = attr-errs <> ins-errs <> meta-strat-errs <> conflict-errs <> query-strat-errs
-  in (Program prog.span final-ms, store3, all-errs)
+      solve = \nodes store -> run-scc-fixpoint meta-round-limit fn-env ms parse-insts nodes tables valid-inserts legacy-rules store
+      prior-errors = attr-errs <> ins-errs <> meta-strat-errs
+  in case meta-strat-errs of
+    _ : _ -> (prog, store0, prior-errors)
+    [] -> case solve-strata solve store2 sccs of
+      Err nodes ->
+        let site = case find (\td -> elem td.td-key nodes) tables of
+              Some td -> td.td-span
+              None -> prog.span
+            message = "E-META-CONVERGENCE: " <> join ", " nodes <> " still growing after " <> nat-to-string meta-round-limit <> " rounds"
+        in (prog, store0, prior-errors <> [Diagnostic "bootstrap.meta" site message])
+      Ok store3 ->
+        let conflict-errs = check-keyed-conflicts fn-env tables store3
+            -- Lower runtime `query` functions (optimizing `do` comprehensions and lifting `guard` -> `by` first!)
+            (lowered-ms, query-strat-errs) = lower-module-queries ms
+            -- Discover projected `.col` columns (including newly lifted `by` calls!), build `.rodata` CSR tables, and fuse `by-csr` / `one-by-csr`
+            (rec-schemas, rec-fsets) = collect-rec-ctor-maps lowered-ms
+            proj-cols = collect-all-projected-cols mod-scopes tables lowered-ms
+            (rodata-map, csr-specs) = build-rodata-tables rec-schemas rec-fsets proj-cols tables store3
+            final-ms = map (\m ->
+              if is-stdlib-rel-mod m.name then m
+              else
+                let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
+                    res = \raw -> resolve-in-scope sc raw
+                    mds = module-decls m
+                    sigs = collect-mod-sigs mds empty
+                    ds1 = rewrite-mod-rel-decls is-late-lint m.name sigs res rodata-map csr-specs mds
+                    attr-hints = map typed-attr-hint-decl (filter (\a -> a.tad-mod == m.name) attr-defs)
+                    wits = case hash-map/lookup m.name wit-map1 of Some ws -> ws; None -> []
+                    ds2 = ensure-rel-helper-imports m.span (attr-hints <> ds1 <> wits)
+                in Module m.span m.name (decl-spine m.span ds2)) lowered-ms
+            all-errs = prior-errors <> conflict-errs <> query-strat-errs
+        in (Program prog.span final-ms, store3, all-errs)

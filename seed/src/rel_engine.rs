@@ -31,6 +31,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+// The last round must observe no growth. Never publish a prefix as a table.
+const META_ROUND_LIMIT: usize = 128;
+
 const CSR_MAGIC_U32: u32 = 0x5444_4958; // "XIDT" little-endian
 const FNV64_OFFSET: u64 = 14_695_981_039_346_656_037;
 const FNV64_PRIME: u64 = 1_099_511_628_211;
@@ -2233,7 +2236,14 @@ impl<'a> EvalCtx<'a> {
             }
             ("any?", [src]) => RelVal::Bool(!coerce_val_to_rows(src.clone()).is_empty()),
             ("none?", [src]) => RelVal::Bool(coerce_val_to_rows(src.clone()).is_empty()),
-            ("count" | "length" | "length-nat", [src]) => {
+            ("count", [src]) => {
+                let mut distinct = Vec::new();
+                for row in coerce_val_to_rows(src.clone()) {
+                    push_unique_val(&mut distinct, row);
+                }
+                RelVal::Int(distinct.len() as i128)
+            }
+            ("length" | "length-nat", [src]) => {
                 RelVal::Int(coerce_val_to_rows(src.clone()).len() as i128)
             }
             ("one", [src]) => {
@@ -5656,8 +5666,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
 
     for scc in &meta_sccs {
         let scc_set: HashSet<&str> = scc.nodes.iter().map(String::as_str).collect();
-        for _round in 0..64 {
-            let mut grew = false;
+        for round in 1..=META_ROUND_LIMIT {
+            let mut growth_site = None;
             for mi in &inserts {
                 let Some(tk) = &mi.tbl_key else { continue };
                 if !scc_set.contains(tk.as_str()) || !is_insertable(tk) {
@@ -5677,7 +5687,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 let bucket = store.entry(tk.clone()).or_default();
                 for r in rows {
                     if push_unique_val(bucket, r) {
-                        grew = true;
+                        growth_site = Some(mi.span);
                     }
                 }
             }
@@ -5700,13 +5710,20 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     let bucket = store.entry(td.key.clone()).or_default();
                     for r in rows {
                         if push_unique_val(bucket, r) {
-                            grew = true;
+                            growth_site = Some(td.span);
                         }
                     }
                 }
             }
-            if !grew {
-                break;
+            let Some(site) = growth_site else { break };
+            if round == META_ROUND_LIMIT {
+                return Err(Error::at(
+                    site,
+                    format!(
+                        "E-META-CONVERGENCE: {} still growing after {META_ROUND_LIMIT} rounds",
+                        scc.nodes.join(", ")
+                    ),
+                ));
             }
         }
     }
