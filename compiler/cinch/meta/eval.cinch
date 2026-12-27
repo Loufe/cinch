@@ -55,7 +55,7 @@ export dedup-meta-vals
 export kebab-case-str, pascal-case-str
 
 data QueryVisit = {
-  qv-key: String,
+  qv-key: Nat,
   qv-orig: String,
   qv-fname: String,
   qv-args: List MetaVal,
@@ -66,8 +66,8 @@ data MetaFnEnv = {
   fn-clauses: HashMap String (String, List (List Pat, Expr)),
   query-fns: HashMap String Bool,
   query-in-loop: Bool,
-  query-active: List String,
-  query-memo: HashMap String MetaVal,
+  query-active: List Nat,
+  query-memo: HashMap Nat MetaVal,
   query-visited: List QueryVisit,
 }
 
@@ -120,10 +120,7 @@ insert-fn-clauses mname name clauses acc =
 
 insert-query-mark: String -> String -> HashMap String Bool -> HashMap String Bool
 insert-query-mark mname name qacc =
-  qacc
-    |> hash-map/insert (mname <> "/" <> name) True
-    |> hash-map/insert (mname <> "." <> name) True
-    |> hash-map/insert name True
+  hash-map/insert (mname <> "/" <> name) True qacc
 
 #[diverges]
 collect-fn-decls:
@@ -178,13 +175,9 @@ fn-defined-in mname name fn-env = case hash-map/lookup (mname <> "." <> name) (f
 
 is-query-fn: String -> String -> MetaFnEnv -> Bool
 is-query-fn orig fname fn-env =
-  let qmap = fn-env.query-fns
-      short = last-qual-seg fname
-  in case hash-map/lookup (orig <> "/" <> short) qmap of
+  case hash-map/lookup (orig <> "/" <> last-qual-seg fname) (fn-env.query-fns) of
     Some True -> True
-    _ -> case hash-map/lookup fname qmap of
-      Some True -> True
-      _ -> False
+    _ -> False
 
 last-qual-seg: String -> String
 last-qual-seg s = last-str (string-split-on "/" (last-dot-seg s)) s
@@ -662,18 +655,23 @@ dedup-meta-loop xs seen = case xs of
     if any (meta-val-eq x) seen then dedup-meta-loop rest seen
     else dedup-meta-loop rest (x : seen)
 
-set-fn-loop-state: Bool -> List String -> HashMap String MetaVal -> List QueryVisit -> MetaFnEnv -> MetaFnEnv
+set-fn-loop-state: Bool -> List Nat -> HashMap Nat MetaVal -> List QueryVisit -> MetaFnEnv -> MetaFnEnv
 set-fn-loop-state in-loop active memo visited fn-env =
   MetaFnEnv (fn-env.fn-clauses) (fn-env.query-fns) in-loop active memo visited
 
-query-call-key: String -> String -> List MetaVal -> String
-query-call-key orig fname args =
-  orig <> "/" <> last-qual-seg fname <> "(" <> join "|" (map meta-val-render args) <> ")"
-
-record-query-visit: QueryVisit -> List QueryVisit -> List QueryVisit
-record-query-visit qv xs =
-  if any (\x -> x.qv-key == qv.qv-key) xs then xs
-  else xs <> [qv]
+-- Within a solve the visit list only grows. Give each distinct call a
+-- dense slot, shared by the active stack, worklist and answer memo.
+-- Rendering loses argument boundaries, for example ("a|b","c") and ("a","b|c").
+intern-query-call:
+  String -> String -> List MetaVal -> List (List Pat, Expr) -> List QueryVisit -> (Nat, List QueryVisit)
+intern-query-call orig fname args clauses visits =
+  let member = last-qual-seg fname
+      same-call = \v -> v.qv-orig == orig && v.qv-fname == member && meta-val-eq (MVTuple v.qv-args) (MVTuple args)
+  in case find same-call visits of
+    Some v -> (v.qv-key, visits)
+    None ->
+      let slot = list-len-qv visits
+      in (slot, visits <> [QueryVisit slot orig member args clauses])
 
 normalize-query-out: MetaVal -> MetaVal
 normalize-query-out v = case v of
@@ -699,19 +697,17 @@ eval-fn-invocation fuel st orig fname args clauses =
     case eval-clo-clauses fuel fn-st args clauses of
       (v, s1) -> (v, MetaEvalState (s1.eval-fns) (s1.eval-tables) (st.eval-site))
   else
-    let ckey = query-call-key orig fname args
-        fenv = st.eval-fns
+    let fenv = st.eval-fns
     in if fenv.query-in-loop then
+         let (ckey, vis1) = intern-query-call orig fname args clauses (fenv.query-visited) in
          case hash-map/lookup ckey (fenv.query-memo) of
-           Some cached | not (is-empty-strs (fenv.query-active)) ->
+           Some cached | not (is-empty-stack (fenv.query-active)) ->
              (cached, st)
            _ ->
              if elem ckey (fenv.query-active) then
                (MVUnit, st)
              else
-               let qv = QueryVisit ckey orig (last-qual-seg fname) args clauses
-                   vis1 = record-query-visit qv (fenv.query-visited)
-                   act1 = ckey : (fenv.query-active)
+               let act1 = ckey : (fenv.query-active)
                    fenv1 = set-fn-loop-state True act1 (fenv.query-memo) vis1 fenv
                    fn-st = MetaEvalState fenv1 (st.eval-tables) (MetaSiteCtx orig ((st.eval-site).site-span))
                    (raw-v, s1) = eval-clo-clauses fuel fn-st args clauses
@@ -721,8 +717,8 @@ eval-fn-invocation fuel st orig fname args clauses =
                    fenv2 = set-fn-loop-state True (fenv.query-active) memo2 (s1-fenv.query-visited) s1-fenv
                in (merged-v, MetaEvalState fenv2 (s1.eval-tables) (st.eval-site))
        else
-         let root-qv = QueryVisit ckey orig (last-qual-seg fname) args clauses
-             fenv0 = set-fn-loop-state True [] empty [root-qv] fenv
+         let (ckey, initial) = intern-query-call orig fname args clauses []
+             fenv0 = set-fn-loop-state True [] empty initial fenv
              st0 = MetaEvalState fenv0 (st.eval-tables) (st.eval-site)
              (_, st1) = eval-fn-invocation fuel st0 orig fname args clauses
              st2 = run-query-fixpoint-rounds 64 fuel st1
@@ -732,8 +728,8 @@ eval-fn-invocation fuel st orig fname args clauses =
              clean-fenv = set-fn-loop-state False [] empty [] (st2.eval-fns)
          in (final-v, MetaEvalState clean-fenv (st2.eval-tables) (st.eval-site))
 
-is-empty-strs: List String -> Bool
-is-empty-strs xs = case xs of [] -> True; _ -> False
+is-empty-stack: List Nat -> Bool
+is-empty-stack xs = case xs of [] -> True; _ -> False
 
 #[diverges]
 run-query-fixpoint-rounds: Nat -> Nat -> MetaEvalState -> MetaEvalState

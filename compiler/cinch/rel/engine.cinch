@@ -14,7 +14,7 @@ import cinch/ast (
   DInstance, DMeta, DOpaque, DOpenData, DRecord, DRefine, DSig, DTypeSlots, Decl, EApp, EArg,
   EArgsEnd, ECon, EList, ELitChar, ELitInt, ELitStr, ELitSym, ENeg, EOptic, EOpticEnd, ERecord,
   ERecordField, ERecordInit, ERecordSpread, ETuple, EUnit, EVar, Expr, MetaInsert, MetaLint,
-  MetaRule, Module, OpticField, Pat, Program, TApp, TArg, TArgsEnd, TAttrField, TEvidenceField,
+  MetaRule, Module, OpticField, PVar, Pat, Program, TApp, TArg, TArgsEnd, TAttrField, TEvidenceField,
   TName, TTuple, TUnpackField, TypeExpr, decl-spine, decls-of, module-decls
 )
 import cinch/ast as ast
@@ -34,7 +34,7 @@ import cinch/rel/plan (
 import cinch/rel/stratify (check-stratification, extract-rel-edges, stratify-graph)
 import cinch/rel/types (
   CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
-  CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, RelEdge, RelScc,
+  CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, ProbeScope, RelEdge, RelScc,
   TableDefInfo, TableKind, TblAttr, TblAttrDefaults, TblClose, TblFromJson, TblFromList, TblOpen,
   TblOpenKeyed, TypedAttrDef
 )
@@ -175,49 +175,83 @@ extract-one-target-str e = case e of
   EVar _ vname -> Some (last-seg vname)
   _ -> None
 
-classify-table-rhs: Option TypeExpr -> Expr -> Option (Bool, TableKind)
-classify-table-rhs sig-opt rhs =
-  let has-tbl-sig = case parse-table-sig sig-opt of Some _ -> True; None -> False
-      sig-open = case parse-table-sig sig-opt of Some (o, _) -> o; None -> False
-  in case rhs of
-    EVar _ fn
-      | fn == "table/open" || fn == "data/table/open" || fn == "data/table.open"
-        || (has-tbl-sig && last-seg fn == "open") ->
-      Some (True, TblOpen)
-    EApp _ (EVar _ fn) key-e
-      | fn == "table/open-keyed" || fn == "data/table/open-keyed" || fn == "data/table.open-keyed"
-        || last-seg fn == "open-keyed" ->
-      Some (True, TblOpenKeyed key-e)
-    EApp _ (EVar _ fn) src-e
-      | fn == "table/close" || fn == "data/table/close" || fn == "data/table.close"
-        || (has-tbl-sig && last-seg fn == "close") ->
-      Some (False, TblClose src-e)
-    EApp _ (EVar _ fn) (ELitStr _ path)
-      | fn == "table/from-json" || fn == "data/table/from-json" || fn == "data/table.from-json"
-        || (has-tbl-sig && last-seg fn == "from-json") ->
-      Some (False, TblFromJson path)
-    EApp _ (EVar _ fn) list-e
-      | fn == "table/from-list" || fn == "data/table/from-list" || fn == "data/table.from-list"
-        || (has-tbl-sig && not sig-open && last-seg fn == "from-list") ->
-      Some (False, TblFromList list-e)
-    EApp _ (EVar _ fn) targets-e
-      | fn == "meta/attr/attr" || fn == "attr/attr" || fn == "meta/attr.attr"
-        || (has-tbl-sig && last-seg fn == "attr") ->
-      Some (False, TblAttr (extract-target-strs targets-e))
-    EApp _ (EApp _ (EVar _ fn) def-e) targets-e
-      | fn == "meta/attr/attr-defaults" || fn == "attr/attr-defaults" || fn == "meta/attr.attr-defaults"
-        || last-seg fn == "attr-defaults" ->
-      Some (False, TblAttrDefaults def-e (extract-target-strs targets-e))
-    _ -> None
+-- Resolve the builder identity before inspecting its arguments. Keep import
+-- spellings and local shadowing out of the table classification rules.
+data TableBuilder
+  | BuildOpen: TableBuilder
+  | BuildKeyed: TableBuilder
+  | BuildClose: TableBuilder
+  | BuildJson: TableBuilder
+  | BuildList: TableBuilder
+  | BuildAttr: TableBuilder
+  | BuildDefaults: TableBuilder
+
+builder-exports: String -> List (String, TableBuilder)
+builder-exports path = case path of
+  "data/table" ->
+    [ ("open", BuildOpen), ("open-keyed", BuildKeyed), ("close", BuildClose)
+    , ("from-json", BuildJson), ("from-list", BuildList)
+    ]
+  "meta/attr" -> [("attr", BuildAttr), ("attr-defaults", BuildDefaults)]
+  _ -> []
+
+add-builder-import: HashMap String TableBuilder -> Decl -> HashMap String TableBuilder
+add-builder-import scope d = case d of
+  DImport _ path _ alias-opt members hidden _ ->
+    foldl (\acc (name, builder) ->
+      if elem name hidden then acc
+      else case alias-opt of
+        Some al -> hash-map/insert (al <> "/" <> name) builder acc
+        None -> case members of
+          [] -> hash-map/insert name builder acc
+          _ -> case find (\(mn, _) -> mn == name) members of
+            Some (_, Some renamed) -> hash-map/insert renamed builder acc
+            Some (_, None) -> hash-map/insert name builder acc
+            None -> acc) scope (builder-exports path)
+  _ -> scope
 
 #[diverges]
-discover-mod-tables: String -> HashMap String TypeExpr -> List Decl -> (List TableDefInfo, List TypedAttrDef)
-discover-mod-tables mname sigs ds = case ds of
+shadow-builders: List Decl -> HashMap String TableBuilder -> HashMap String TableBuilder
+shadow-builders ds scope = case ds of
+  [] -> scope
+  DFun _ nm _ : rest -> shadow-builders rest (hash-map/delete nm scope)
+  DDecl _ a b : rest -> shadow-builders (a : b : rest) scope
+  DGeneratedGroup _ _ _ inner : rest -> shadow-builders (decls-of inner <> rest) scope
+  _ : rest -> shadow-builders rest scope
+
+table-builders: List Decl -> HashMap String TableBuilder
+table-builders ds = shadow-builders ds (foldl add-builder-import empty ds)
+
+lookup-builder: HashMap String TableBuilder -> String -> Option TableBuilder
+lookup-builder builders fn = hash-map/lookup (join "/" (string-split-on "." fn)) builders
+
+classify-table-rhs: HashMap String TableBuilder -> Expr -> Option (Bool, TableKind)
+classify-table-rhs builders rhs = case rhs of
+  EVar _ fn -> case lookup-builder builders fn of
+    Some BuildOpen -> Some (True, TblOpen)
+    _ -> None
+  EApp _ (EVar _ fn) arg -> case lookup-builder builders fn of
+    Some BuildKeyed -> Some (True, TblOpenKeyed arg)
+    Some BuildClose -> Some (False, TblClose arg)
+    Some BuildJson -> case arg of
+      ELitStr _ path -> Some (False, TblFromJson path)
+      _ -> None
+    Some BuildList -> Some (False, TblFromList arg)
+    Some BuildAttr -> Some (False, TblAttr (extract-target-strs arg))
+    _ -> None
+  EApp _ (EApp _ (EVar _ fn) def-e) targets-e -> case lookup-builder builders fn of
+    Some BuildDefaults -> Some (False, TblAttrDefaults def-e (extract-target-strs targets-e))
+    _ -> None
+  _ -> None
+
+#[diverges]
+discover-mod-tables: String -> HashMap String TableBuilder -> HashMap String TypeExpr -> List Decl -> (List TableDefInfo, List TypedAttrDef)
+discover-mod-tables mname builders sigs ds = case ds of
   [] -> ([], [])
   DFun sp nm [([], rhs)] : rest ->
     let sig-opt = hash-map/lookup nm sigs
-        (more-ts, more-as) = discover-mod-tables mname sigs rest
-    in case classify-table-rhs sig-opt rhs of
+        (more-ts, more-as) = discover-mod-tables mname builders sigs rest
+    in case classify-table-rhs builders rhs of
       None -> (more-ts, more-as)
       Some (is-open, kind) ->
         let row-ty = case parse-table-sig sig-opt of Some (_, rty) -> Some rty; None -> None
@@ -232,12 +266,12 @@ discover-mod-tables mname sigs ds = case ds of
                 in [TypedAttrDef mname nm tkey sp pty is-u (Some def-e) tgts]
               _ -> []
         in (td : more-ts, extra-attr <> more-as)
-  DDecl _ a b : rest -> discover-mod-tables mname sigs (a : b : rest)
+  DDecl _ a b : rest -> discover-mod-tables mname builders sigs (a : b : rest)
   DGeneratedGroup _ owner _ inner : rest ->
     if owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__" then
-      discover-mod-tables mname sigs rest
-    else discover-mod-tables mname sigs (decls-of inner <> rest)
-  _ : rest -> discover-mod-tables mname sigs rest
+      discover-mod-tables mname builders sigs rest
+    else discover-mod-tables mname builders sigs (decls-of inner <> rest)
+  _ : rest -> discover-mod-tables mname builders sigs rest
 
 discover-all-tables: List Module -> (List TableDefInfo, List TypedAttrDef)
 discover-all-tables ms = case ms of
@@ -248,7 +282,7 @@ discover-all-tables ms = case ms of
     else
       let ds = module-decls m
           sigs = collect-mod-sigs ds empty
-          (ts1, as1) = discover-mod-tables m.name sigs ds
+          (ts1, as1) = discover-mod-tables m.name (table-builders ds) sigs ds
       in (ts1 <> ts2, as1 <> as2)
 
 -- Build per-module table/attribute name resolution map (`raw` -> canonical table key).
@@ -668,6 +702,18 @@ is-insertable-table-key tables tk =
     Some td -> td.td-is-open
     None -> True
 
+-- A successful stratum has observed a full round without growth.
+-- Only this result can feed the next stratum or static table emission.
+meta-round-limit: Nat
+meta-round-limit = 128
+
+solve-strata: (List String -> MetaTableStore -> Option MetaTableStore) -> MetaTableStore -> List RelScc -> Result (List String) MetaTableStore
+solve-strata solve store sccs = case sccs of
+  [] -> Ok store
+  scc : rest -> case solve scc.scc-nodes store of
+    None -> Err scc.scc-nodes
+    Some stable -> solve-strata solve stable rest
+
 #[diverges]
 run-scc-fixpoint:
   Nat ->
@@ -679,9 +725,9 @@ run-scc-fixpoint:
   List MetaInsertInfo ->
   List LegacyRuleItem ->
   MetaTableStore ->
-  MetaTableStore
+  Option MetaTableStore
 run-scc-fixpoint rounds-left fn-env ms parse-insts scc-nodes tables inserts rules store =
-  if rounds-left == 0 then store
+  if rounds-left == 0 then None
   else
     let before = table-total-rows store
         s1 = foldl (\acc mi ->
@@ -704,7 +750,7 @@ run-scc-fixpoint rounds-left fn-env ms parse-insts scc-nodes tables inserts rule
             reflect-generated-instances ms (parse-insts (table-rows "compiler/InstanceDecl" s3)) s3
           else s3
         after = table-total-rows s4
-    in if after == before then s4
+    in if after == before then Some s4
        else run-scc-fixpoint (saturating-sub rounds-left 1) fn-env ms parse-insts scc-nodes tables inserts rules s4
 
 -- Check `table/open-keyed` duplicate-key conflicts (`E-META-CONFLICT`).
@@ -1077,7 +1123,7 @@ reify-record-fields sp mname attached-val-ty rec-fsets fs = case fs of
       (Some ve, Some re) -> Some (ERecordField sp k ve re)
       _ -> None
 
--- Discover projected columns across all modules and build `.rodata` CSR index specs.
+-- Index explicit probes against the converged rows.
 extract-keyed-col: TableKind -> Option String
 extract-keyed-col kind = case kind of
   TblOpenKeyed (EOptic _ (OpticField col) (EOpticEnd _)) -> Some col
@@ -1090,17 +1136,33 @@ dedup-str-pairs xs seen = case xs of
     if any (\(sa, sb) -> sa == a && sb == b) seen then dedup-str-pairs rest seen
     else dedup-str-pairs rest ((a, b) : seen)
 
+probe-scope: HashMap String String -> List Decl -> ProbeScope
+probe-scope tables ds = ProbeScope (filter-map qualified-by ds) tables
+
+qualified-by: Decl -> Option String
+qualified-by d = case d of
+  DImport _ "data/query" _ (Some al) [] hidden _ | not (elem "by" hidden) -> Some (al <> "/by")
+  _ -> None
+
+-- Unknown patterns conservatively keep the source call.
+probe-safe-param: ProbeScope -> Pat -> Bool
+probe-safe-param scope pat = case pat of
+  PVar _ nm -> case hash-map/lookup nm scope.probe-tables of
+    Some _ -> False
+    None -> True
+  _ -> False
+
 collect-all-projected-cols: HashMap String (HashMap String String) -> List TableDefInfo -> List Module -> List (String, String)
 collect-all-projected-cols mod-scopes tables ms =
   let from-exprs = concat-map (\m ->
         let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
-            res = \raw -> resolve-in-scope sc raw
-        in collect-mod-projected res (module-decls m)) ms
+            probes = probe-scope sc (module-decls m)
+        in collect-mod-projected probes (module-decls m)) ms
       from-keyed = filter-map (\td -> case extract-keyed-col td.td-kind of Some c -> Some (td.td-key, c); None -> None) tables
   in dedup-str-pairs (from-keyed <> from-exprs) []
 
 #[diverges]
-collect-mod-projected: (String -> Option String) -> List Decl -> List (String, String)
+collect-mod-projected: ProbeScope -> List Decl -> List (String, String)
 collect-mod-projected res ds = case ds of
   [] -> []
   DFun _ _ clauses : rest ->
@@ -1179,19 +1241,19 @@ rewrite-mod-rel-decls:
   (Expr -> Bool) ->
   String ->
   HashMap String TypeExpr ->
-  (String -> Option String) ->
+  ProbeScope ->
   HashMap String Expr ->
   List IndexedTableSpec ->
   List Decl ->
   List Decl
-rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs ds = case ds of
+rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs ds = case ds of
   [] -> []
   d @(DMeta _ (MetaInsert _ _ _ rows-e)) : rest ->
     if is-late-lint rows-e then
-      d : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+      d : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
     else
       -- Stripped after compile-time evaluation and witness generation.
-      rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+      rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DFun sp nm clauses : rest ->
     let tkey = mname <> "/" <> nm in
     case hash-map/lookup tkey rodata-map of
@@ -1202,23 +1264,25 @@ rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs d
                 in [DSig sp wnm sig-ty, DFun sp wnm clauses]
               None -> []
         in (DFun sp nm [([], rodata-rhs)] : init-wit)
-             <> rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+             <> rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
       None ->
-        let clauses1 = map (\(ps, b) -> (ps, rewrite-csr-probes resolve-tbl csr-specs b)) clauses
-        in DFun sp nm clauses1 : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+        let clauses1 = map (\(ps, b) ->
+              if all (probe-safe-param probes) ps then (ps, rewrite-csr-probes probes csr-specs b)
+              else (ps, b)) clauses
+        in DFun sp nm clauses1 : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DInstance sp imp nm ps capp body : rest ->
-    let bds = rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs (decls-of body)
-    in DInstance sp imp nm ps capp (decl-spine sp bds) : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+    let bds = rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (decls-of body)
+    in DInstance sp imp nm ps capp (decl-spine sp bds) : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DGeneratedGroup sp owner tag inner : rest ->
     if owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__" then
-      DGeneratedGroup sp owner tag inner : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+      DGeneratedGroup sp owner tag inner : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
     else
-      let ids = rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs (decls-of inner)
-      in DGeneratedGroup sp owner tag (decl-spine sp ids) : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+      let ids = rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (decls-of inner)
+      in DGeneratedGroup sp owner tag (decl-spine sp ids) : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DDecl _ a b : rest ->
-    rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs (a : b : rest)
+    rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (a : b : rest)
   d : rest ->
-    d : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+    d : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
 
 -- ---------------------------------------------------------------------------
 -- 6. Public Entry Point: `run-rel-pipeline`
@@ -1295,30 +1359,36 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       sccs = stratify-graph all-nodes all-edges
       meta-only-sccs = filter (\scc -> any (\n -> not (elem n q-keys)) scc.scc-nodes) sccs
       meta-strat-errs = check-stratification "E-META-STRATIFY" meta-only-sccs all-edges
-      -- Evaluate strata bottom-up to least fixed point when stratified
-      store3 =
-        if (case meta-strat-errs of [] -> True; _ -> False) then
-          foldl (\st scc ->
-            run-scc-fixpoint 64 fn-env ms parse-insts scc.scc-nodes tables valid-inserts legacy-rules st) store2 sccs
-        else store2
-      conflict-errs = check-keyed-conflicts fn-env tables store3
-      -- Lower runtime `query` functions (optimizing `do` comprehensions and lifting `guard` -> `by` first!)
-      (lowered-ms, query-strat-errs) = lower-module-queries ms
-      -- Discover projected `.col` columns (including newly lifted `by` calls!), build `.rodata` CSR tables, and fuse `by-csr` / `one-by-csr`
-      (rec-schemas, rec-fsets) = collect-rec-ctor-maps lowered-ms
-      proj-cols = collect-all-projected-cols mod-scopes tables lowered-ms
-      (rodata-map, csr-specs) = build-rodata-tables rec-schemas rec-fsets proj-cols tables store3
-      final-ms = map (\m ->
-        if is-stdlib-rel-mod m.name then m
-        else
-          let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
-              res = \raw -> resolve-in-scope sc raw
-              mds = module-decls m
-              sigs = collect-mod-sigs mds empty
-              ds1 = rewrite-mod-rel-decls is-late-lint m.name sigs res rodata-map csr-specs mds
-              attr-hints = map typed-attr-hint-decl (filter (\a -> a.tad-mod == m.name) attr-defs)
-              wits = case hash-map/lookup m.name wit-map1 of Some ws -> ws; None -> []
-              ds2 = ensure-rel-helper-imports m.span (attr-hints <> ds1 <> wits)
-          in Module m.span m.name (decl-spine m.span ds2)) lowered-ms
-      all-errs = attr-errs <> ins-errs <> meta-strat-errs <> conflict-errs <> query-strat-errs
-  in (Program prog.span final-ms, store3, all-errs)
+      solve = \nodes store -> run-scc-fixpoint meta-round-limit fn-env ms parse-insts nodes tables valid-inserts legacy-rules store
+      prior-errors = attr-errs <> ins-errs <> meta-strat-errs
+  in case meta-strat-errs of
+    _ : _ -> (prog, store0, prior-errors)
+    [] -> case solve-strata solve store2 sccs of
+      Err nodes ->
+        let site = case find (\td -> elem td.td-key nodes) tables of
+              Some td -> td.td-span
+              None -> prog.span
+            message = "E-META-CONVERGENCE: " <> join ", " nodes <> " still growing after " <> nat-to-string meta-round-limit <> " rounds"
+        in (prog, store0, prior-errors <> [Diagnostic "bootstrap.meta" site message])
+      Ok store3 ->
+        let conflict-errs = check-keyed-conflicts fn-env tables store3
+            -- Lower recursion only after the meta tables have stabilized.
+            (lowered-ms, query-strat-errs) = lower-module-queries ms
+            -- Build static indexes for explicit probes against the converged rows.
+            (rec-schemas, rec-fsets) = collect-rec-ctor-maps lowered-ms
+            proj-cols = collect-all-projected-cols mod-scopes tables lowered-ms
+            (rodata-map, csr-specs) = build-rodata-tables rec-schemas rec-fsets proj-cols tables store3
+            final-ms = map (\m ->
+              if is-stdlib-rel-mod m.name then m
+              else
+                let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
+                    mds = module-decls m
+                    probes = probe-scope sc mds
+                    sigs = collect-mod-sigs mds empty
+                    ds1 = rewrite-mod-rel-decls is-late-lint m.name sigs probes rodata-map csr-specs mds
+                    attr-hints = map typed-attr-hint-decl (filter (\a -> a.tad-mod == m.name) attr-defs)
+                    wits = case hash-map/lookup m.name wit-map1 of Some ws -> ws; None -> []
+                    ds2 = ensure-rel-helper-imports m.span (attr-hints <> ds1 <> wits)
+                in Module m.span m.name (decl-spine m.span ds2)) lowered-ms
+            all-errs = prior-errors <> conflict-errs <> query-strat-errs
+        in (Program prog.span final-ms, store3, all-errs)

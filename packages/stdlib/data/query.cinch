@@ -1,7 +1,7 @@
 -- Data.Query: relational comprehension monad (`Query a`), `IntoQuery` inputs,
 -- `.field`-friendly `by` indexed probes, monotone semilattice aggregators
 -- (`min`, `max`, `fold`, `fold-widen`), stratified groupings (`none?`, `count`,
--- `group-by`, `sort-by`), and bump-arena-scoped semi-naive + WCOJ runtime
+-- `group-by`, `sort-by`), and bump-arena-scoped semi-naive and explicit triangle runtime
 -- fixed-point solvers for `query` definitions.
 
 import algebra/arithmetic
@@ -34,7 +34,7 @@ export QuerySequencing, SeqQuery, pure, bind
 export IntoQuery, into-query
 export IntoQuery_Query, IntoQuery_List, IntoQuery_Option, IntoQuery_Set, IntoQuery_Table
 export Semigroup_Query, Monoid_Query, Functor_Query, Applicative_Query, Monad_Query, Foldable_Query
-export empty, singleton, union, each, by, by-csr, one-by-csr, guard
+export empty, singleton, union, each, by, by-index, by-csr, one-by-csr, guard
 export any?, none?, count, one, to-list, to-set
 export min, max, fold, fold-widen, group-by, sort-by
 export solve-nullary-fixpoint, solve-nullary-seminaive, solve-unary-fixpoint, solve-mutual-nullary
@@ -153,7 +153,7 @@ each xs = mk-query (foldable/to-list xs)
 
 -- Filter / probe a query source where `proj row == want` (works with `.field`
 -- optics, `.a.b` paths, and composite-key lambdas `(\r -> (r.k1, r.k2))`).
--- Lowered to O(1) CSR `.rodata` hash probes or semi-naive hash joins by `RelPlan`.
+-- The compiler may index a qualified probe over a known static table.
 by: forall f a k. (iq: IntoQuery f, ek: Eq k) => (a -> k) -> k -> f a -> Query a
 by proj want src =
   mk-query (filter-by-eq proj want (query-rows (into-query src)) Nil)
@@ -165,7 +165,11 @@ filter-by-eq proj want xs acc = case xs of
     if proj r == want then filter-by-eq proj want rest (Cons r acc)
     else filter-by-eq proj want rest acc
 
--- Specialized O(1) `.rodata` / CSR hash-indexed probe emitted by the query planner.
+-- Keep the key expression single-use when lowering a static probe.
+by-index: forall mode a k. (ek: Eq k) => String -> (k -> U64) -> (a -> k) -> k -> Table mode a -> Query a
+by-index col hash-key proj want tbl = by-csr col (hash-key want) proj want tbl
+
+-- Explicit probe with a precomputed hash.
 by-csr: forall mode a k. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> Table mode a -> Query a
 by-csr col kh proj want tbl = mk-query (probe-csr col kh proj want tbl)
 
@@ -175,7 +179,7 @@ one-by-csr col kh proj want map-fn tbl = case probe-csr-one col kh proj want tbl
   None -> None
   Some row -> Some (map-fn row)
 
--- Filter rows in a `do` comprehension; `RelPlan` splits `&&` and lifts equalities into hash joins.
+-- Filter rows at this point in the comprehension.
 guard: Bool -> Query Unit
 guard cond = if cond then mk-query (Cons () Nil) else mk-query Nil
 
@@ -613,9 +617,8 @@ solve-unary-fold-widen max-iters threshold widen-fn seed-key body-step =
     None -> bot
 
 -- ---------------------------------------------------------------------------
--- Worst-Case Optimal Join (Leapfrog sorted-intersection) for 3-way cyclic
--- triangle joins `R1(a, b) /\ R2(b, c) /\ R3(a, c)` in O(E^{1.5}) without
--- materializing O(E^2) two-hop paths.
+-- Explicit sorted-intersection helper for triangle joins with a single
+-- ordered key type. Ordinary comprehensions can have distinct key types.
 -- ---------------------------------------------------------------------------
 
 #[decreases(fuel)]

@@ -6,7 +6,7 @@
 //! `where`-local, cyclic Magic-Set demand pruning, 2-relation mutual recursion,
 //! stratified negation, `E-QUERY-STRATIFY`, `E-META-STRATIFY`, `E-META-TARGET`,
 //! `E-META-CONFLICT`), monotone semilattice summaries (`query/min`, `query/max`),
-//! 3-way cyclic Leapfrog WCOJ triangles, Bancilhon multi-premise semi-naive deltas,
+//! 3-way cyclic triangles, Bancilhon multi-premise semi-naive deltas,
 //! zero-keyword typed attributes (`meta/attr`, `meta/attr-defaults`), and immortal
 //! `.rodata` `KIND_ARRAY` + `XIDT` CSR hash-index emission.
 //!
@@ -76,7 +76,7 @@ fn monotone_semilattice_shortest_and_longest_paths() {
 }
 
 #[test]
-fn leapfrog_wcoj_triangles_and_bancilhon_multi_premise_seminaive() {
+fn triangles_and_bancilhon_multi_premise_seminaive() {
     assert_runs_zero("wcoj_triangles_and_seminaive");
 }
 
@@ -126,4 +126,36 @@ fn rodata_static_tables_and_xidt_csr_hash_index_emission() {
             );
         }
     }
+}
+
+#[test]
+fn meta_tables_must_reach_a_fixed_point() {
+    assert_runs_zero("meta_finite_chain");
+    assert_refused_with("meta_unbounded_chain", "E-META-CONVERGENCE");
+}
+
+#[test]
+fn meta_and_runtime_count_the_same_distinct_rows() {
+    assert_runs_zero("distinct_meta_count");
+}
+
+#[test]
+fn ordinary_names_do_not_select_table_constructors() {
+    assert_runs_zero("local_table_names");
+}
+
+#[test]
+fn a_triangle_can_have_three_different_key_types() {
+    assert_runs_zero("heterogeneous_triangle");
+}
+
+#[test]
+fn recursive_arguments_preserve_value_boundaries() {
+    assert_runs_zero("query_argument_identity");
+}
+
+#[test]
+fn index_planning_preserves_ordinary_functions_and_local_binders() {
+    assert_runs_zero("local_probe_names");
+    assert_runs_zero("shadowed_table");
 }
