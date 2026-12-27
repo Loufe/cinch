@@ -175,49 +175,83 @@ extract-one-target-str e = case e of
   EVar _ vname -> Some (last-seg vname)
   _ -> None
 
-classify-table-rhs: Option TypeExpr -> Expr -> Option (Bool, TableKind)
-classify-table-rhs sig-opt rhs =
-  let has-tbl-sig = case parse-table-sig sig-opt of Some _ -> True; None -> False
-      sig-open = case parse-table-sig sig-opt of Some (o, _) -> o; None -> False
-  in case rhs of
-    EVar _ fn
-      | fn == "table/open" || fn == "data/table/open" || fn == "data/table.open"
-        || (has-tbl-sig && last-seg fn == "open") ->
-      Some (True, TblOpen)
-    EApp _ (EVar _ fn) key-e
-      | fn == "table/open-keyed" || fn == "data/table/open-keyed" || fn == "data/table.open-keyed"
-        || last-seg fn == "open-keyed" ->
-      Some (True, TblOpenKeyed key-e)
-    EApp _ (EVar _ fn) src-e
-      | fn == "table/close" || fn == "data/table/close" || fn == "data/table.close"
-        || (has-tbl-sig && last-seg fn == "close") ->
-      Some (False, TblClose src-e)
-    EApp _ (EVar _ fn) (ELitStr _ path)
-      | fn == "table/from-json" || fn == "data/table/from-json" || fn == "data/table.from-json"
-        || (has-tbl-sig && last-seg fn == "from-json") ->
-      Some (False, TblFromJson path)
-    EApp _ (EVar _ fn) list-e
-      | fn == "table/from-list" || fn == "data/table/from-list" || fn == "data/table.from-list"
-        || (has-tbl-sig && not sig-open && last-seg fn == "from-list") ->
-      Some (False, TblFromList list-e)
-    EApp _ (EVar _ fn) targets-e
-      | fn == "meta/attr/attr" || fn == "attr/attr" || fn == "meta/attr.attr"
-        || (has-tbl-sig && last-seg fn == "attr") ->
-      Some (False, TblAttr (extract-target-strs targets-e))
-    EApp _ (EApp _ (EVar _ fn) def-e) targets-e
-      | fn == "meta/attr/attr-defaults" || fn == "attr/attr-defaults" || fn == "meta/attr.attr-defaults"
-        || last-seg fn == "attr-defaults" ->
-      Some (False, TblAttrDefaults def-e (extract-target-strs targets-e))
-    _ -> None
+-- Resolve the builder identity before inspecting its arguments. Keep import
+-- spellings and local shadowing out of the table classification rules.
+data TableBuilder
+  | BuildOpen: TableBuilder
+  | BuildKeyed: TableBuilder
+  | BuildClose: TableBuilder
+  | BuildJson: TableBuilder
+  | BuildList: TableBuilder
+  | BuildAttr: TableBuilder
+  | BuildDefaults: TableBuilder
+
+builder-exports: String -> List (String, TableBuilder)
+builder-exports path = case path of
+  "data/table" ->
+    [ ("open", BuildOpen), ("open-keyed", BuildKeyed), ("close", BuildClose)
+    , ("from-json", BuildJson), ("from-list", BuildList)
+    ]
+  "meta/attr" -> [("attr", BuildAttr), ("attr-defaults", BuildDefaults)]
+  _ -> []
+
+add-builder-import: HashMap String TableBuilder -> Decl -> HashMap String TableBuilder
+add-builder-import scope d = case d of
+  DImport _ path _ alias-opt members hidden _ ->
+    foldl (\acc (name, builder) ->
+      if elem name hidden then acc
+      else case alias-opt of
+        Some al -> hash-map/insert (al <> "/" <> name) builder acc
+        None -> case members of
+          [] -> hash-map/insert name builder acc
+          _ -> case find (\(mn, _) -> mn == name) members of
+            Some (_, Some renamed) -> hash-map/insert renamed builder acc
+            Some (_, None) -> hash-map/insert name builder acc
+            None -> acc) scope (builder-exports path)
+  _ -> scope
 
 #[diverges]
-discover-mod-tables: String -> HashMap String TypeExpr -> List Decl -> (List TableDefInfo, List TypedAttrDef)
-discover-mod-tables mname sigs ds = case ds of
+shadow-builders: List Decl -> HashMap String TableBuilder -> HashMap String TableBuilder
+shadow-builders ds scope = case ds of
+  [] -> scope
+  DFun _ nm _ : rest -> shadow-builders rest (hash-map/delete nm scope)
+  DDecl _ a b : rest -> shadow-builders (a : b : rest) scope
+  DGeneratedGroup _ _ _ inner : rest -> shadow-builders (decls-of inner <> rest) scope
+  _ : rest -> shadow-builders rest scope
+
+table-builders: List Decl -> HashMap String TableBuilder
+table-builders ds = shadow-builders ds (foldl add-builder-import empty ds)
+
+lookup-builder: HashMap String TableBuilder -> String -> Option TableBuilder
+lookup-builder builders fn = hash-map/lookup (join "/" (string-split-on "." fn)) builders
+
+classify-table-rhs: HashMap String TableBuilder -> Expr -> Option (Bool, TableKind)
+classify-table-rhs builders rhs = case rhs of
+  EVar _ fn -> case lookup-builder builders fn of
+    Some BuildOpen -> Some (True, TblOpen)
+    _ -> None
+  EApp _ (EVar _ fn) arg -> case lookup-builder builders fn of
+    Some BuildKeyed -> Some (True, TblOpenKeyed arg)
+    Some BuildClose -> Some (False, TblClose arg)
+    Some BuildJson -> case arg of
+      ELitStr _ path -> Some (False, TblFromJson path)
+      _ -> None
+    Some BuildList -> Some (False, TblFromList arg)
+    Some BuildAttr -> Some (False, TblAttr (extract-target-strs arg))
+    _ -> None
+  EApp _ (EApp _ (EVar _ fn) def-e) targets-e -> case lookup-builder builders fn of
+    Some BuildDefaults -> Some (False, TblAttrDefaults def-e (extract-target-strs targets-e))
+    _ -> None
+  _ -> None
+
+#[diverges]
+discover-mod-tables: String -> HashMap String TableBuilder -> HashMap String TypeExpr -> List Decl -> (List TableDefInfo, List TypedAttrDef)
+discover-mod-tables mname builders sigs ds = case ds of
   [] -> ([], [])
   DFun sp nm [([], rhs)] : rest ->
     let sig-opt = hash-map/lookup nm sigs
-        (more-ts, more-as) = discover-mod-tables mname sigs rest
-    in case classify-table-rhs sig-opt rhs of
+        (more-ts, more-as) = discover-mod-tables mname builders sigs rest
+    in case classify-table-rhs builders rhs of
       None -> (more-ts, more-as)
       Some (is-open, kind) ->
         let row-ty = case parse-table-sig sig-opt of Some (_, rty) -> Some rty; None -> None
@@ -232,12 +266,12 @@ discover-mod-tables mname sigs ds = case ds of
                 in [TypedAttrDef mname nm tkey sp pty is-u (Some def-e) tgts]
               _ -> []
         in (td : more-ts, extra-attr <> more-as)
-  DDecl _ a b : rest -> discover-mod-tables mname sigs (a : b : rest)
+  DDecl _ a b : rest -> discover-mod-tables mname builders sigs (a : b : rest)
   DGeneratedGroup _ owner _ inner : rest ->
     if owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__" then
-      discover-mod-tables mname sigs rest
-    else discover-mod-tables mname sigs (decls-of inner <> rest)
-  _ : rest -> discover-mod-tables mname sigs rest
+      discover-mod-tables mname builders sigs rest
+    else discover-mod-tables mname builders sigs (decls-of inner <> rest)
+  _ : rest -> discover-mod-tables mname builders sigs rest
 
 discover-all-tables: List Module -> (List TableDefInfo, List TypedAttrDef)
 discover-all-tables ms = case ms of
@@ -248,7 +282,7 @@ discover-all-tables ms = case ms of
     else
       let ds = module-decls m
           sigs = collect-mod-sigs ds empty
-          (ts1, as1) = discover-mod-tables m.name sigs ds
+          (ts1, as1) = discover-mod-tables m.name (table-builders ds) sigs ds
       in (ts1 <> ts2, as1 <> as2)
 
 -- Build per-module table/attribute name resolution map (`raw` -> canonical table key).

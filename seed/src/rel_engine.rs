@@ -324,7 +324,6 @@ fn decl_needs_rel(d: &Decl) -> bool {
         Decl::Equation { modifier, eq } => {
             modifier.as_ref().is_some_and(|m| m.text == "query")
                 || equation_has_local_query(eq)
-                || classify_table_rhs(None, &eq.body).is_some()
                 || term_mentions_rel_do(&eq.body)
         }
         Decl::Attributed { attrs, inner } => {
@@ -1037,75 +1036,82 @@ fn extract_target_strs(term: &Term) -> Vec<String> {
     }
 }
 
-fn classify_table_rhs(sig: Option<&Type>, rhs: &Term) -> Option<(bool, TableKind)> {
-    let tbl_sig = parse_table_sig(sig);
-    let has_tbl_sig = tbl_sig.is_some();
-    let sig_open = tbl_sig.as_ref().is_some_and(|(o, _)| *o);
+// Resolve the small set of table builders once per module. Only this stage
+// sees import spellings. Discovery consumes a builder identity and arguments.
+#[derive(Clone, Copy)]
+enum TableBuilder {
+    Open,
+    OpenKeyed,
+    Close,
+    FromJson,
+    FromList,
+    Attr,
+    AttrDefaults,
+}
 
+fn table_builders(m: &Module) -> HashMap<String, TableBuilder> {
+    use TableBuilder::*;
+    let mut scope = HashMap::new();
+    for imp in &m.imports {
+        let path = imp.path.parts().join("/");
+        let exports: &[(&str, TableBuilder)] = match path.as_str() {
+            "data/table" => &[
+                ("open", Open),
+                ("open-keyed", OpenKeyed),
+                ("close", Close),
+                ("from-json", FromJson),
+                ("from-list", FromList),
+            ],
+            "meta/attr" => &[("attr", Attr), ("attr-defaults", AttrDefaults)],
+            _ => continue,
+        };
+        for &(name, builder) in exports {
+            if imp.hidden.iter().any(|n| n.text == name) {
+                continue;
+            }
+            let member = imp.members.iter().find(|mem| mem.name.text == name);
+            if !imp.members.is_empty() && member.is_none() {
+                continue;
+            }
+            let visible = member
+                .and_then(|mem| mem.as_name.as_ref())
+                .map_or(name, |n| n.text.as_str());
+            let binding = match &imp.alias {
+                Some(alias) => format!("{}/{visible}", alias.text),
+                None => visible.to_owned(),
+            };
+            scope.insert(binding, builder);
+        }
+    }
+    for mut decl in &m.decls {
+        while let Decl::Attributed { inner, .. } = decl {
+            decl = inner;
+        }
+        if let Decl::Equation { eq, .. } = decl {
+            scope.remove(&eq.name.text);
+        }
+    }
+    scope
+}
+
+fn classify_table_rhs(
+    builders: &HashMap<String, TableBuilder>,
+    rhs: &Term,
+) -> Option<(bool, TableKind)> {
+    use TableBuilder::*;
     let (head, args) = flatten_call(rhs);
-    let fn_name = head_var_name(head)?;
-    let short = last_seg(&fn_name);
-
-    match (fn_name.as_str(), short, args.as_slice()) {
-        (f, s, [])
-            if f == "table/open"
-                || f == "data/table/open"
-                || f == "data/table.open"
-                || (has_tbl_sig && s == "open") =>
-        {
-            Some((true, TableKind::Open))
-        }
-        (f, s, [key_e])
-            if f == "table/open-keyed"
-                || f == "data/table/open-keyed"
-                || f == "data/table.open-keyed"
-                || s == "open-keyed" =>
-        {
-            Some((true, TableKind::OpenKeyed((*key_e).clone())))
-        }
-        (f, s, [src_e])
-            if f == "table/close"
-                || f == "data/table/close"
-                || f == "data/table.close"
-                || (has_tbl_sig && s == "close") =>
-        {
-            Some((false, TableKind::Close((*src_e).clone())))
-        }
-        (f, s, [Term::Str(path, _)])
-            if f == "table/from-json"
-                || f == "data/table/from-json"
-                || f == "data/table.from-json"
-                || (has_tbl_sig && s == "from-json") =>
-        {
-            Some((false, TableKind::FromJson(path.clone())))
-        }
-        (f, s, [list_e])
-            if f == "table/from-list"
-                || f == "data/table/from-list"
-                || f == "data/table.from-list"
-                || (has_tbl_sig && !sig_open && s == "from-list") =>
-        {
-            Some((false, TableKind::FromList((*list_e).clone())))
-        }
-        (f, s, [targets_e])
-            if f == "meta/attr/attr"
-                || f == "attr/attr"
-                || f == "meta/attr.attr"
-                || (has_tbl_sig && s == "attr") =>
-        {
-            Some((false, TableKind::Attr(extract_target_strs(targets_e))))
-        }
-        (f, s, [def_e, targets_e])
-            if f == "meta/attr/attr-defaults"
-                || f == "attr/attr-defaults"
-                || f == "meta/attr.attr-defaults"
-                || s == "attr-defaults" =>
-        {
-            Some((
-                false,
-                TableKind::AttrDefaults((*def_e).clone(), extract_target_strs(targets_e)),
-            ))
-        }
+    let name = head_var_name(head)?.replace('.', "/");
+    match (*builders.get(&name)?, args.as_slice()) {
+        (Open, []) => Some((true, TableKind::Open)),
+        (OpenKeyed, [key]) => Some((true, TableKind::OpenKeyed((*key).clone()))),
+        (Close, [src]) => Some((false, TableKind::Close((*src).clone()))),
+        (FromJson, [Term::Str(path, _)]) => Some((false, TableKind::FromJson(path.clone()))),
+        (FromList, [rows]) => Some((false, TableKind::FromList((*rows).clone()))),
+        (Attr, [targets]) => Some((false, TableKind::Attr(extract_target_strs(targets)))),
+        (AttrDefaults, [def, targets]) => Some((
+            false,
+            TableKind::AttrDefaults((*def).clone(), extract_target_strs(targets)),
+        )),
         _ => None,
     }
 }
@@ -1124,6 +1130,7 @@ fn collect_mod_sigs(decls: &[Decl], out: &mut HashMap<String, Type>) {
 
 fn discover_mod_tables(
     mname: &str,
+    builders: &HashMap<String, TableBuilder>,
     sigs: &HashMap<String, Type>,
     decls: &[Decl],
     tables: &mut Vec<TableDefInfo>,
@@ -1133,7 +1140,7 @@ fn discover_mod_tables(
         match d {
             Decl::Equation { eq, .. } if eq.pats.is_empty() && eq.guard.is_none() => {
                 let sig = sigs.get(&eq.name.text);
-                if let Some((is_open, kind)) = classify_table_rhs(sig, &eq.body) {
+                if let Some((is_open, kind)) = classify_table_rhs(builders, &eq.body) {
                     let row_ty = parse_table_sig(sig).map(|(_, rty)| rty);
                     let key = format!("{mname}/{}", eq.name.text);
                     match &kind {
@@ -1173,7 +1180,7 @@ fn discover_mod_tables(
                 }
             }
             Decl::Attributed { inner, .. } => {
-                discover_mod_tables(mname, sigs, std::slice::from_ref(inner), tables, attrs);
+                discover_mod_tables(mname, builders, sigs, std::slice::from_ref(inner), tables, attrs);
             }
             _ => {}
         }
@@ -4745,7 +4752,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         }
         let mut sigs = HashMap::new();
         collect_mod_sigs(&m.decls, &mut sigs);
-        discover_mod_tables(&m.name.text, &sigs, &m.decls, &mut tables, &mut attr_defs);
+        let builders = table_builders(m);
+        discover_mod_tables(&m.name.text, &builders, &sigs, &m.decls, &mut tables, &mut attr_defs);
         all_qdefs.extend(collect_module_query_defs(m));
 
         for d in &m.decls {
