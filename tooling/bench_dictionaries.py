@@ -54,14 +54,18 @@ link{i} token x = {target} token x
 
 """
             target = f"link{i}"
-    workers = ["loop", "alternate"] if case == "mutual" else ["loop"]
-    for name in workers:
+    workers = ["loop"]
+    if case == "mutual":
+        workers.append("alternate")
+    elif case == "cycle":
+        workers.extend(f"phase{i}" for i in range(1, 8))
+    for name, successor in zip(workers, workers[1:] + workers[:1]):
         src += f"""#[noinline]
 #[diverges]
 {name}: {param} -> I64 -> I64 -> I64
 {name} token n x =
   if n == 0 then x
-  else {workers[-1-workers.index(name)]} token (wrapping-sub-i64 n 1) ({target} token x)
+  else {successor} token (wrapping-sub-i64 n 1) ({target} token x)
 
 """
     return src + f"""#[diverges]
@@ -122,6 +126,7 @@ def incremental(work, compiler, flags, source, runs):
     edit = source.replace("then 0 else 1", "then 0 else 9")
     assert edit != source
     times = []
+    previous = None
     with subprocess.Popen([compiler, "--serve-ir", *flags, src, "edit.ll"], cwd=work,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
@@ -135,6 +140,10 @@ def incremental(work, compiler, flags, source, runs):
                 if proc.stdout.readline() != "0\n":
                     raise RuntimeError(f"resident compile failed in {work}")
                 times.append(time.perf_counter_ns() - start)
+                current = (work / "edit.ll").read_bytes()
+                if current == previous:
+                    raise RuntimeError(f"resident compile ignored body edit in {work}")
+                previous = current
         finally:
             proc.stdin.close()
             src.write_text(source)
@@ -168,7 +177,9 @@ def build(work, compiler, stage, source, repeats):
 
 
 def main():
+    cases = ["recursive", "nested", "chain", "mutual", "cycle", "atomic1", "atomic2", "atomic4"]
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cases", nargs="+", choices=cases, default=cases)
     parser.add_argument("baseline", type=Path, help="Stage 3 directory with provider")
     parser.add_argument("candidate", type=Path, help="Stage 3 directory")
     parser.add_argument("out", type=Path)
@@ -183,8 +194,11 @@ def main():
     refs = ROOT / "benchmarks/dictionaries"
     run(out, "rustc", "-O", refs / "atomic.rs", "-o", "rust")
     run(out, "clang++", "-std=c++17", "-O3", "-pthread", refs / "atomic.cpp", "-o", "cpp")
+    (out / "config.json").write_text(json.dumps(
+        {key: str(value) if isinstance(value, Path) else value
+         for key, value in vars(args).items()}, indent=2) + "\n")
     rng = random.Random(675)
-    for case in ["recursive", "nested", "chain", "mutual", "atomic1", "atomic2", "atomic4"]:
+    for case in args.cases:
         workers = int(case[-1]) if case.startswith("atomic") else 1
         items = {}
         for generic in [True, False]:

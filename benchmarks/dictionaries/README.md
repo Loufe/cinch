@@ -40,6 +40,8 @@ without claims of progress guarantees beyond the implementations inspected.
   Compare identical payloads, capacities, delivery, producer/consumer splits,
   ordering, contention, lifetime and retry policies before ranking libraries.
 
+See [validation and benchmark results](results.md).
+
 ## Paired measurements on Linux
 
 Build two isolated checkouts with `tooling/bootstrap.sh --no-pgo -j 4 check`.
@@ -47,7 +49,7 @@ From the candidate checkout run
 
 ```sh
 python3 tooling/bench_dictionaries.py ../baseline/build/bootstrap/stage3 \
-    build/bootstrap/stage3 build/dict-results --builds 3 --runs 7 --count 2000000
+    build/bootstrap/stage3 build/dict-results --builds 3 --runs 7 --count 8000000
 ```
 
 The baseline provider, interface and runtime stay fixed. Each case directory
@@ -61,7 +63,8 @@ Text size sums the client's executable text sections before linking.
 
 The generic and monomorphic variants use the same recurrence or shared atomic
 increment count. The chain has ten forwarding functions, mutual recursion
-alternates between two functions, and the nested case uses two instance layers.
+alternates between two functions, the long cycle traverses eight, and the
+nested case uses two instance layers.
 Checksums and final counts must match. Times are end-to-end including process
 and worker startup, with one warmup, randomized paired order and no CPU pinning.
 Atomic tests use one relaxed I64 cell and discard the old value. One worker
