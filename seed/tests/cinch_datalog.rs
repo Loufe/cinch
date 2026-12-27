@@ -127,3 +127,24 @@ fn rodata_static_tables_and_xidt_csr_hash_index_emission() {
         }
     }
 }
+
+#[test]
+fn meta_tables_must_reach_a_fixed_point() {
+    assert_runs_zero("meta_finite_chain");
+    assert_refused_with("meta_unbounded_chain", "E-META-CONVERGENCE");
+}
+
+#[test]
+fn meta_and_runtime_count_the_same_distinct_rows() {
+    assert_runs_zero("distinct_meta_count");
+}
+
+#[test]
+fn ordinary_names_do_not_select_table_constructors() {
+    assert_runs_zero("local_table_names");
+}
+
+#[test]
+fn a_triangle_can_have_three_different_key_types() {
+    assert_runs_zero("heterogeneous_triangle");
+}
