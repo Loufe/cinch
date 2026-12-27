@@ -15,7 +15,7 @@
 //!   Magic-Set demand memoization, mutual recursion, and monotone semilattice
 //!   `min` / `max` / `fold` / `fold-widen`).
 //! - `.rodata` `XIDT` (`0x54444958`) open-addressed CSR hash-index slab encoding,
-//!   immortal `from-rodata` reification, and `by-csr` / `one-by-csr` probe fusion.
+//!   immortal `from-rodata` reification, and qualified `by` probe lowering.
 
 use crate::ast::{
     Alt, AltArm, Attribute, ConPath, DataBody, Decl, DoStmt, Equation, Import,
@@ -204,10 +204,6 @@ fn mk_app(fn_term: Term, mut new_args: Vec<Term>, sp: Span) -> Term {
         }
         other => Term::App(Box::new(other), new_args, sp),
     }
-}
-
-fn mk_field_optic(col: &str, sp: Span) -> Term {
-    Term::Optic(vec![OpticSeg::Field(Name::new(col, sp))], sp)
 }
 
 fn q_helper(member: &str, sp: Span) -> Term {
@@ -2687,25 +2683,47 @@ fn extract_field_getter(term: &Term) -> Option<String> {
     }
 }
 
-/// Match `by (.col) want src` or `src |> by (.col) want`.
-fn match_by_call(term: &Term) -> Option<(Span, String, Term, Term)> {
-    let (head, args) = flatten_call(term);
-    if is_named_call("by", head) && args.len() == 3 {
-        let col = extract_field_getter(args[0])?;
-        return Some((term.span(), col, args[1].clone(), args[2].clone()));
-    }
-    None
+// Only a directly qualified data/query import proves the callee here.
+// Unqualified calls remain generic until lexical resolution is available.
+struct ProbeScope<'a> {
+    tables: &'a HashMap<String, String>,
+    by_names: Vec<String>,
 }
 
-fn match_pure_stmt(stmt: &DoStmt) -> Option<(Span, Term)> {
-    let DoStmt::Expr { term, span } = stmt else {
-        return None;
-    };
-    let (head, args) = flatten_call(term);
-    if (is_named_call("pure", head) || is_named_call("singleton", head)) && args.len() == 1 {
-        Some((*span, args[0].clone()))
-    } else {
-        None
+struct IndexProbe<'t> {
+    table_key: String,
+    column: String,
+    project: &'t Term,
+    want: &'t Term,
+    source: &'t Term,
+}
+
+impl<'a> ProbeScope<'a> {
+    fn new(m: &Module, tables: &'a HashMap<String, String>) -> Self {
+        let by_names = m.imports.iter().filter_map(|imp| {
+            let alias = imp.alias.as_ref()?;
+            if imp.path.parts().join("/") != "data/query"
+                || imp.hidden.iter().any(|n| n.text == "by")
+                || !imp.members.is_empty()
+            {
+                return None;
+            }
+            Some(format!("{}/by", alias.text))
+        }).collect();
+        Self { tables, by_names }
+    }
+
+    fn probe<'t>(&self, term: &'t Term) -> Option<IndexProbe<'t>> {
+        let (head, args) = flatten_call(term);
+        let [project, want, table] = args.as_slice() else { return None };
+        let Term::Var(callee) = head else { return None };
+        if !self.by_names.contains(&var_path_string(callee)) {
+            return None;
+        }
+        let Term::Var(source) = table else { return None };
+        let key = resolve_in_scope(self.tables, &var_path_string(source))?;
+        let col = extract_field_getter(project)?;
+        Some(IndexProbe { table_key: key, column: col, project, want, source: table })
     }
 }
 
@@ -4279,58 +4297,55 @@ fn reify_rel_val(
 
 #[crate::grows_stack]
 fn collect_indexed_columns(
-    resolve_tbl: &dyn Fn(&str) -> Option<String>,
+    scope: &ProbeScope<'_>,
     term: &Term,
     out: &mut Vec<(String, String)>,
 ) {
-    if let Some((_, col, _, Term::Var(vp))) = match_by_call(term) {
-        let raw = var_path_string(&vp);
-        if let Some(tkey) = resolve_tbl(&raw) {
-            let pair = (tkey, col);
-            if !out.contains(&pair) {
-                out.push(pair);
-            }
+    if let Some(probe) = scope.probe(term) {
+        let pair = (probe.table_key, probe.column);
+        if !out.contains(&pair) {
+            out.push(pair);
         }
     }
     match term {
         Term::App(f, args, _) => {
-            collect_indexed_columns(resolve_tbl, f, out);
+            collect_indexed_columns(scope, f, out);
             for a in args {
-                collect_indexed_columns(resolve_tbl, a, out);
+                collect_indexed_columns(scope, a, out);
             }
         }
         Term::Lam(_, b, _)
         | Term::Ann(b, _, _)
         | Term::Neg(b, _)
         | Term::Proj(b, _, _)
-        | Term::TypeApp(b, _, _) => collect_indexed_columns(resolve_tbl, b, out),
+        | Term::TypeApp(b, _, _) => collect_indexed_columns(scope, b, out),
         Term::Let(ds, b, _) | Term::Letrec(ds, b, _) => {
             for ld in ds {
                 if let LocalDecl::Eq { body, .. }
                 | LocalDecl::Bind { body, .. }
                 | LocalDecl::Lazy { body, .. } = ld
                 {
-                    collect_indexed_columns(resolve_tbl, body, out);
+                    collect_indexed_columns(scope, body, out);
                 }
             }
-            collect_indexed_columns(resolve_tbl, b, out);
+            collect_indexed_columns(scope, b, out);
         }
         Term::If { cond, then, els, .. } => {
-            collect_indexed_columns(resolve_tbl, cond, out);
-            collect_indexed_columns(resolve_tbl, then, out);
-            collect_indexed_columns(resolve_tbl, els, out);
+            collect_indexed_columns(scope, cond, out);
+            collect_indexed_columns(scope, then, out);
+            collect_indexed_columns(scope, els, out);
         }
         Term::Case(scrut, alts, _) => {
-            collect_indexed_columns(resolve_tbl, scrut, out);
+            collect_indexed_columns(scope, scrut, out);
             for a in alts {
                 if let Some(arm) = a.as_arm() {
-                    collect_indexed_columns(resolve_tbl, &arm.body, out);
+                    collect_indexed_columns(scope, &arm.body, out);
                 }
             }
         }
         Term::Tuple(xs, _) | Term::List(xs, _) => {
             for x in xs {
-                collect_indexed_columns(resolve_tbl, x, out);
+                collect_indexed_columns(scope, x, out);
             }
         }
         Term::Do { stmts, .. } => {
@@ -4339,7 +4354,7 @@ fn collect_indexed_columns(
                     DoStmt::Bind { term: t, .. }
                     | DoStmt::Using { term: t, .. }
                     | DoStmt::Expr { term: t, .. } => {
-                        collect_indexed_columns(resolve_tbl, t, out);
+                        collect_indexed_columns(scope, t, out);
                     }
                     DoStmt::Let { decls, .. } => {
                         for ld in decls {
@@ -4347,7 +4362,7 @@ fn collect_indexed_columns(
                             | LocalDecl::Bind { body, .. }
                             | LocalDecl::Lazy { body, .. } = ld
                             {
-                                collect_indexed_columns(resolve_tbl, body, out);
+                                collect_indexed_columns(scope, body, out);
                             }
                         }
                     }
@@ -4370,182 +4385,37 @@ fn lookup_table_csr_col(
         .and_then(|it| it.cols.iter().find(|(c, _)| c == col).map(|(_, sc)| *sc))
 }
 
-fn match_one_call(term: &Term) -> Option<(Span, Term)> {
-    let (head, args) = flatten_call(term);
-    if is_named_call("one", head) && args.len() == 1 {
-        Some((term.span(), args[0].clone()))
-    } else {
-        None
-    }
-}
-
-fn match_single_by_do(term: &Term) -> Option<(Span, String, Term, VarPath, String, Term)> {
-    let Term::Do { stmts, .. } = term else {
-        return None;
-    };
-    if stmts.len() != 2 {
-        return None;
-    }
-    let DoStmt::Bind {
-        pat: Pat::Var(binder, _),
-        term: by_e,
-        fallible: false,
-        ..
-    } = &stmts[0]
-    else {
-        return None;
-    };
-    let (bsp, col, want_e, Term::Var(tbl_vp)) = match_by_call(by_e)? else {
-        return None;
-    };
-    let (_, out_e) = match_pure_stmt(&stmts[1])?;
-    Some((bsp, col, want_e, tbl_vp, binder.text.clone(), out_e))
-}
-
+// Keep the surrounding one, do and pure applications intact. None of those
+// bindings is established by recognizing the inner probe.
 #[crate::grows_stack]
 fn rewrite_csr_probes(
-    resolve_tbl: &dyn Fn(&str) -> Option<String>,
+    scope: &ProbeScope<'_>,
     specs: &[IndexedTableSpec],
     term: &Term,
 ) -> Term {
-    if let Some((osp, inner)) = match_one_call(term) {
-        if let Some((bsp, col, want_e, tbl_vp, binder, out_e)) = match_single_by_do(&inner) {
-            let raw_tbl = var_path_string(&tbl_vp);
-            if let Some(tkey) = resolve_tbl(&raw_tbl) {
-                if let Some(sc) = lookup_table_csr_col(&tkey, &col, specs) {
-                    let want1 = rewrite_csr_probes(resolve_tbl, specs, &want_e);
-                    let out1 = rewrite_csr_probes(resolve_tbl, specs, &out_e);
-                    let kh = mk_app(t_helper(sc.hash_helper(), bsp), vec![want1.clone()], bsp);
-                    let map_fn = Term::Lam(
-                        vec![Pat::Var(Name::new(&binder, osp), osp)],
-                        Box::new(out1),
-                        osp,
-                    );
-                    return mk_app(
-                        q_helper("one-by-csr", osp),
-                        vec![
-                            Term::Str(col.clone(), bsp),
-                            kh,
-                            mk_field_optic(&col, bsp),
-                            want1,
-                            map_fn,
-                            Term::Var(tbl_vp),
-                        ],
-                        osp,
-                    );
-                }
-            }
-        }
-        if let Some((bsp, col, want_e, Term::Var(tbl_vp))) = match_by_call(&inner) {
-            let raw_tbl = var_path_string(&tbl_vp);
-            if let Some(tkey) = resolve_tbl(&raw_tbl) {
-                if let Some(sc) = lookup_table_csr_col(&tkey, &col, specs) {
-                    let want1 = rewrite_csr_probes(resolve_tbl, specs, &want_e);
-                    let kh = mk_app(t_helper(sc.hash_helper(), bsp), vec![want1.clone()], bsp);
-                    let id_fn = Term::Lam(
-                        vec![Pat::Var(Name::new("__r", osp), osp)],
-                        Box::new(mk_var(None, "__r", osp)),
-                        osp,
-                    );
-                    return mk_app(
-                        q_helper("one-by-csr", osp),
-                        vec![
-                            Term::Str(col.clone(), bsp),
-                            kh,
-                            mk_field_optic(&col, bsp),
-                            want1,
-                            id_fn,
-                            Term::Var(tbl_vp),
-                        ],
-                        osp,
-                    );
-                }
-            }
-        }
-    }
-
-    if let Some((bsp, col, want_e, Term::Var(tbl_vp))) = match_by_call(term) {
-        let raw_tbl = var_path_string(&tbl_vp);
-        if let Some(tkey) = resolve_tbl(&raw_tbl) {
-            if let Some(sc) = lookup_table_csr_col(&tkey, &col, specs) {
-                let want1 = rewrite_csr_probes(resolve_tbl, specs, &want_e);
-                let kh = mk_app(t_helper(sc.hash_helper(), bsp), vec![want1.clone()], bsp);
-                return mk_app(
-                    q_helper("by-csr", bsp),
-                    vec![
-                        Term::Str(col.clone(), bsp),
-                        kh,
-                        mk_field_optic(&col, bsp),
-                        want1,
-                        Term::Var(tbl_vp),
-                    ],
-                    bsp,
-                );
-            }
+    if let Some(probe) = scope.probe(term) {
+        if let Some(sc) = lookup_table_csr_col(&probe.table_key, &probe.column, specs) {
+            let sp = term.span();
+            return mk_app(
+                q_helper("by-index", sp),
+                vec![
+                    Term::Str(probe.column, sp),
+                    t_helper(sc.hash_helper(), sp),
+                    probe.project.clone(),
+                    rewrite_csr_probes(scope, specs, probe.want),
+                    probe.source.clone(),
+                ],
+                sp,
+            );
         }
     }
 
     match term {
         Term::App(f, args, sp) => Term::App(
-            Box::new(rewrite_csr_probes(resolve_tbl, specs, f)),
+            Box::new(rewrite_csr_probes(scope, specs, f)),
             args.iter()
-                .map(|a| rewrite_csr_probes(resolve_tbl, specs, a))
+                .map(|a| rewrite_csr_probes(scope, specs, a))
                 .collect(),
-            *sp,
-        ),
-        Term::Lam(ps, b, sp) => Term::Lam(
-            ps.clone(),
-            Box::new(rewrite_csr_probes(resolve_tbl, specs, b)),
-            *sp,
-        ),
-        Term::Let(ds, b, sp) => Term::Let(
-            ds.iter()
-                .map(|ld| match ld {
-                    LocalDecl::Eq {
-                        name,
-                        pats,
-                        body,
-                        span: s,
-                    } => LocalDecl::Eq {
-                        name: name.clone(),
-                        pats: pats.clone(),
-                        body: rewrite_csr_probes(resolve_tbl, specs, body),
-                        span: *s,
-                    },
-                    LocalDecl::Bind { pat, body, span: s } => LocalDecl::Bind {
-                        pat: pat.clone(),
-                        body: rewrite_csr_probes(resolve_tbl, specs, body),
-                        span: *s,
-                    },
-                    other => other.clone(),
-                })
-                .collect(),
-            Box::new(rewrite_csr_probes(resolve_tbl, specs, b)),
-            *sp,
-        ),
-        Term::Letrec(ds, b, sp) => Term::Letrec(
-            ds.iter()
-                .map(|ld| match ld {
-                    LocalDecl::Eq {
-                        name,
-                        pats,
-                        body,
-                        span: s,
-                    } => LocalDecl::Eq {
-                        name: name.clone(),
-                        pats: pats.clone(),
-                        body: rewrite_csr_probes(resolve_tbl, specs, body),
-                        span: *s,
-                    },
-                    LocalDecl::Bind { pat, body, span: s } => LocalDecl::Bind {
-                        pat: pat.clone(),
-                        body: rewrite_csr_probes(resolve_tbl, specs, body),
-                        span: *s,
-                    },
-                    other => other.clone(),
-                })
-                .collect(),
-            Box::new(rewrite_csr_probes(resolve_tbl, specs, b)),
             *sp,
         ),
         Term::If {
@@ -4557,43 +4427,23 @@ fn rewrite_csr_probes(
             else_attrs,
             span,
         } => Term::If {
-            cond: Box::new(rewrite_csr_probes(resolve_tbl, specs, cond)),
-            then: Box::new(rewrite_csr_probes(resolve_tbl, specs, then)),
-            els: Box::new(rewrite_csr_probes(resolve_tbl, specs, els)),
+            cond: Box::new(rewrite_csr_probes(scope, specs, cond)),
+            then: Box::new(rewrite_csr_probes(scope, specs, then)),
+            els: Box::new(rewrite_csr_probes(scope, specs, els)),
             cond_attrs: cond_attrs.clone(),
             then_attrs: then_attrs.clone(),
             else_attrs: else_attrs.clone(),
             span: *span,
         },
-        Term::Case(scrut, alts, sp) => Term::Case(
-            Box::new(rewrite_csr_probes(resolve_tbl, specs, scrut)),
-            alts.iter()
-                .map(|a| match a {
-                    Alt::Arm(arm) => Alt::Arm(AltArm {
-                        attrs: arm.attrs.clone(),
-                        pat: arm.pat.clone(),
-                        guard: arm
-                            .guard
-                            .as_ref()
-                            .map(|g| rewrite_csr_probes(resolve_tbl, specs, g)),
-                        guard_attrs: arm.guard_attrs.clone(),
-                        body: rewrite_csr_probes(resolve_tbl, specs, &arm.body),
-                        span: arm.span,
-                    }),
-                    other => other.clone(),
-                })
-                .collect(),
-            *sp,
-        ),
         Term::Tuple(xs, sp) => Term::Tuple(
             xs.iter()
-                .map(|x| rewrite_csr_probes(resolve_tbl, specs, x))
+                .map(|x| rewrite_csr_probes(scope, specs, x))
                 .collect(),
             *sp,
         ),
         Term::List(xs, sp) => Term::List(
             xs.iter()
-                .map(|x| rewrite_csr_probes(resolve_tbl, specs, x))
+                .map(|x| rewrite_csr_probes(scope, specs, x))
                 .collect(),
             *sp,
         ),
@@ -4605,20 +4455,21 @@ fn rewrite_csr_probes(
             provider: provider.clone(),
             stmts: stmts
                 .iter()
-                .map(|s| match s {
+                .enumerate()
+                .map(|(i, s)| match s {
                     DoStmt::Bind {
                         pat,
                         term: t,
                         fallible,
                         span: bsp,
-                    } => DoStmt::Bind {
+                    } if i == 0 => DoStmt::Bind {
                         pat: pat.clone(),
-                        term: rewrite_csr_probes(resolve_tbl, specs, t),
+                        term: rewrite_csr_probes(scope, specs, t),
                         fallible: *fallible,
                         span: *bsp,
                     },
-                    DoStmt::Expr { term: t, span: esp } => DoStmt::Expr {
-                        term: rewrite_csr_probes(resolve_tbl, specs, t),
+                    DoStmt::Expr { term: t, span: esp } if i == 0 => DoStmt::Expr {
+                        term: rewrite_csr_probes(scope, specs, t),
                         span: *esp,
                     },
                     other => other.clone(),
@@ -5346,7 +5197,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     }
 
     // 8. Discover projected columns across lowered modules, precompute `.rodata` `XIDT` CSR
-    //    hash-index slabs, reify `Table` bindings, and fuse `by-csr` / `one-by-csr`!
+    //    hash-index slabs, reify `Table` bindings, and lower qualified index probes.
     let (rec_schemas, rec_fsets) = collect_rec_schemas(modules);
     let mut proj_cols: Vec<(String, String)> = Vec::new();
     for td in &tables {
@@ -5366,16 +5217,16 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let Some(sc) = mod_scopes.get(&m.name.text) else {
             continue;
         };
-        let res = |raw: &str| resolve_in_scope(sc, raw);
+        let probes = ProbeScope::new(m, sc);
         for d in &m.decls {
             if let Decl::Equation { eq, .. } = d {
-                collect_indexed_columns(&res, &eq.body, &mut proj_cols);
+                collect_indexed_columns(&probes, &eq.body, &mut proj_cols);
                 for ld in &eq.locals {
                     if let LocalDecl::Eq { body, .. }
                     | LocalDecl::Bind { body, .. }
                     | LocalDecl::Lazy { body, .. } = ld
                     {
-                        collect_indexed_columns(&res, body, &mut proj_cols);
+                        collect_indexed_columns(&probes, body, &mut proj_cols);
                     }
                 }
             }
@@ -5451,7 +5302,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         }
     }
 
-    // 9. Rewrite table RHSs to `.rodata` terms, fuse `by-csr` / `one-by-csr`, splice generated
+    // 9. Rewrite table RHSs to `.rodata` terms, lower index probes, splice generated
     //    declarations + witnesses, and ensure hygienic `__cinch_rel_*` helper imports!
     for m in modules.iter_mut() {
         if is_stdlib_rel_mod(&m.name.text) {
@@ -5460,7 +5311,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let mname = m.name.text.clone();
         let empty_sc = HashMap::new();
         let sc = mod_scopes.get(&mname).unwrap_or(&empty_sc);
-        let res = |raw: &str| resolve_in_scope(sc, raw);
+        let probes = ProbeScope::new(m, sc);
 
         for d in &mut m.decls {
             let mut target = d;
@@ -5472,18 +5323,10 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 let eq_mut = Arc::make_mut(eq);
                 if let Some(ro_rhs) = rodata_map.get(&tkey) {
                     eq_mut.body = ro_rhs.clone();
-                } else {
-                    eq_mut.body = rewrite_csr_probes(&res, &csr_specs, &eq_mut.body);
-                    for ld in &mut eq_mut.locals {
-                        match ld {
-                            LocalDecl::Eq { body, .. }
-                            | LocalDecl::Bind { body, .. }
-                            | LocalDecl::Lazy { body, .. } => {
-                                *body = rewrite_csr_probes(&res, &csr_specs, body);
-                            }
-                            LocalDecl::Sig { .. } => {}
-                        }
-                    }
+                } else if eq_mut.locals.is_empty() && eq_mut.pats.iter().all(|pat| {
+                    matches!(pat, Pat::Var(n, _) if !sc.contains_key(&n.text))
+                }) {
+                    eq_mut.body = rewrite_csr_probes(&probes, &csr_specs, &eq_mut.body);
                 }
             }
         }

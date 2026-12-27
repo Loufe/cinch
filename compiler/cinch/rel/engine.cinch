@@ -14,7 +14,7 @@ import cinch/ast (
   DInstance, DMeta, DOpaque, DOpenData, DRecord, DRefine, DSig, DTypeSlots, Decl, EApp, EArg,
   EArgsEnd, ECon, EList, ELitChar, ELitInt, ELitStr, ELitSym, ENeg, EOptic, EOpticEnd, ERecord,
   ERecordField, ERecordInit, ERecordSpread, ETuple, EUnit, EVar, Expr, MetaInsert, MetaLint,
-  MetaRule, Module, OpticField, Pat, Program, TApp, TArg, TArgsEnd, TAttrField, TEvidenceField,
+  MetaRule, Module, OpticField, PVar, Pat, Program, TApp, TArg, TArgsEnd, TAttrField, TEvidenceField,
   TName, TTuple, TUnpackField, TypeExpr, decl-spine, decls-of, module-decls
 )
 import cinch/ast as ast
@@ -34,7 +34,7 @@ import cinch/rel/plan (
 import cinch/rel/stratify (check-stratification, extract-rel-edges, stratify-graph)
 import cinch/rel/types (
   CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
-  CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, RelEdge, RelScc,
+  CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, ProbeScope, RelEdge, RelScc,
   TableDefInfo, TableKind, TblAttr, TblAttrDefaults, TblClose, TblFromJson, TblFromList, TblOpen,
   TblOpenKeyed, TypedAttrDef
 )
@@ -1136,17 +1136,33 @@ dedup-str-pairs xs seen = case xs of
     if any (\(sa, sb) -> sa == a && sb == b) seen then dedup-str-pairs rest seen
     else dedup-str-pairs rest ((a, b) : seen)
 
+probe-scope: HashMap String String -> List Decl -> ProbeScope
+probe-scope tables ds = ProbeScope (filter-map qualified-by ds) tables
+
+qualified-by: Decl -> Option String
+qualified-by d = case d of
+  DImport _ "data/query" _ (Some al) [] hidden _ | not (elem "by" hidden) -> Some (al <> "/by")
+  _ -> None
+
+-- Unknown patterns conservatively keep the source call.
+probe-safe-param: ProbeScope -> Pat -> Bool
+probe-safe-param scope pat = case pat of
+  PVar _ nm -> case hash-map/lookup nm scope.probe-tables of
+    Some _ -> False
+    None -> True
+  _ -> False
+
 collect-all-projected-cols: HashMap String (HashMap String String) -> List TableDefInfo -> List Module -> List (String, String)
 collect-all-projected-cols mod-scopes tables ms =
   let from-exprs = concat-map (\m ->
         let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
-            res = \raw -> resolve-in-scope sc raw
-        in collect-mod-projected res (module-decls m)) ms
+            probes = probe-scope sc (module-decls m)
+        in collect-mod-projected probes (module-decls m)) ms
       from-keyed = filter-map (\td -> case extract-keyed-col td.td-kind of Some c -> Some (td.td-key, c); None -> None) tables
   in dedup-str-pairs (from-keyed <> from-exprs) []
 
 #[diverges]
-collect-mod-projected: (String -> Option String) -> List Decl -> List (String, String)
+collect-mod-projected: ProbeScope -> List Decl -> List (String, String)
 collect-mod-projected res ds = case ds of
   [] -> []
   DFun _ _ clauses : rest ->
@@ -1225,19 +1241,19 @@ rewrite-mod-rel-decls:
   (Expr -> Bool) ->
   String ->
   HashMap String TypeExpr ->
-  (String -> Option String) ->
+  ProbeScope ->
   HashMap String Expr ->
   List IndexedTableSpec ->
   List Decl ->
   List Decl
-rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs ds = case ds of
+rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs ds = case ds of
   [] -> []
   d @(DMeta _ (MetaInsert _ _ _ rows-e)) : rest ->
     if is-late-lint rows-e then
-      d : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+      d : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
     else
       -- Stripped after compile-time evaluation and witness generation.
-      rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+      rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DFun sp nm clauses : rest ->
     let tkey = mname <> "/" <> nm in
     case hash-map/lookup tkey rodata-map of
@@ -1248,23 +1264,25 @@ rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs d
                 in [DSig sp wnm sig-ty, DFun sp wnm clauses]
               None -> []
         in (DFun sp nm [([], rodata-rhs)] : init-wit)
-             <> rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+             <> rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
       None ->
-        let clauses1 = map (\(ps, b) -> (ps, rewrite-csr-probes resolve-tbl csr-specs b)) clauses
-        in DFun sp nm clauses1 : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+        let clauses1 = map (\(ps, b) ->
+              if all (probe-safe-param probes) ps then (ps, rewrite-csr-probes probes csr-specs b)
+              else (ps, b)) clauses
+        in DFun sp nm clauses1 : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DInstance sp imp nm ps capp body : rest ->
-    let bds = rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs (decls-of body)
-    in DInstance sp imp nm ps capp (decl-spine sp bds) : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+    let bds = rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (decls-of body)
+    in DInstance sp imp nm ps capp (decl-spine sp bds) : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DGeneratedGroup sp owner tag inner : rest ->
     if owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__" then
-      DGeneratedGroup sp owner tag inner : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+      DGeneratedGroup sp owner tag inner : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
     else
-      let ids = rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs (decls-of inner)
-      in DGeneratedGroup sp owner tag (decl-spine sp ids) : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+      let ids = rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (decls-of inner)
+      in DGeneratedGroup sp owner tag (decl-spine sp ids) : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DDecl _ a b : rest ->
-    rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs (a : b : rest)
+    rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (a : b : rest)
   d : rest ->
-    d : rewrite-mod-rel-decls is-late-lint mname sigs resolve-tbl rodata-map csr-specs rest
+    d : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
 
 -- ---------------------------------------------------------------------------
 -- 6. Public Entry Point: `run-rel-pipeline`
@@ -1364,10 +1382,10 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
               if is-stdlib-rel-mod m.name then m
               else
                 let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
-                    res = \raw -> resolve-in-scope sc raw
                     mds = module-decls m
+                    probes = probe-scope sc mds
                     sigs = collect-mod-sigs mds empty
-                    ds1 = rewrite-mod-rel-decls is-late-lint m.name sigs res rodata-map csr-specs mds
+                    ds1 = rewrite-mod-rel-decls is-late-lint m.name sigs probes rodata-map csr-specs mds
                     attr-hints = map typed-attr-hint-decl (filter (\a -> a.tad-mod == m.name) attr-defs)
                     wits = case hash-map/lookup m.name wit-map1 of Some ws -> ws; None -> []
                     ds2 = ensure-rel-helper-imports m.span (attr-hints <> ds1 <> wits)

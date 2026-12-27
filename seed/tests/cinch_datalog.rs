@@ -153,3 +153,9 @@ fn a_triangle_can_have_three_different_key_types() {
 fn recursive_arguments_preserve_value_boundaries() {
     assert_runs_zero("query_argument_identity");
 }
+
+#[test]
+fn index_planning_preserves_ordinary_functions_and_local_binders() {
+    assert_runs_zero("local_probe_names");
+    assert_runs_zero("shadowed_table");
+}
