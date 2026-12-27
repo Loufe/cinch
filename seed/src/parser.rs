@@ -1598,6 +1598,17 @@ impl<'a> Parser<'a> {
             {
                 Ok(Decl::Static(self.parse_static()?))
             }
+            Tok::VarId(s) if s == "query" && self.at_query_fn_modifier() => {
+                let qspan = self.bump().span;
+                let mut decl = self.parse_sig_or_equation()?;
+                match &mut decl {
+                    Decl::ValueSig { modifier, .. } | Decl::Equation { modifier, .. } => {
+                        *modifier = Some(Name::new("query", qspan));
+                    }
+                    _ => {}
+                }
+                Ok(decl)
+            }
             Tok::VarId(_) | Tok::LParen => self.parse_sig_or_equation(),
             _ if self.at_splice() => self.parse_sig_or_equation(),
             t if modifier_name(&t).is_some() => self.parse_sig_or_equation(),
@@ -4022,6 +4033,18 @@ impl<'a> Parser<'a> {
                 let body = self.parse_term()?;
                 Ok(MetaDecl::Test { name: test_name, body, span })
             }
+            Tok::VarId(s) if s == "insert" => {
+                if scoped {
+                    return Err(self.err("`scoped` only applies to `meta rule`, `meta lint`, and `fact`"));
+                }
+                self.bump();
+                let table = self.parse_atom()?;
+                if self.at(&Tok::Dollar) {
+                    self.bump();
+                }
+                let rows = self.parse_term()?;
+                Ok(MetaDecl::Insert { table, rows, span })
+            }
             _ => {
                 if scoped {
                     return Err(self.err("`scoped` only applies to `meta rule`, `meta lint`, and `fact`"));
@@ -4504,6 +4527,98 @@ impl<'a> Parser<'a> {
 
     // ------------------------------------------------------ local blocks
 
+    fn at_query_fn_modifier(&self) -> bool {
+        if !matches!(self.peek_tok(), Tok::VarId(s) if s == "query") {
+            return false;
+        }
+        let after_name = match self.peek_tok_at(1) {
+            Some(Tok::VarId(n)) if n != "_" => 2usize,
+            Some(Tok::LParen)
+                if matches!(self.peek_tok_at(2), Some(Tok::Op(_)))
+                    && matches!(self.peek_tok_at(3), Some(Tok::RParen)) =>
+            {
+                4usize
+            }
+            _ => return false,
+        };
+        if matches!(self.peek_tok_at(after_name), Some(Tok::Colon)) {
+            return true;
+        }
+        // Check that this enclosing `{ ... }` block has no `query:` value signature
+        // (which declares a function literally named `query`), and that the current
+        // item contains `=` at delimiter depth 0.
+        let mut block_start = 0usize;
+        let mut bdepth = 0i32;
+        let mut back = self.pos;
+        while back > 0 {
+            back -= 1;
+            match &self.toks[back].tok {
+                Tok::RBrace => bdepth += 1,
+                Tok::LBrace => {
+                    if bdepth == 0 {
+                        block_start = back + 1;
+                        break;
+                    }
+                    bdepth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let mut i = block_start;
+        let mut d = 0i32;
+        let mut at_item_head = true;
+        while i < self.toks.len() {
+            match &self.toks[i].tok {
+                Tok::LBrace => {
+                    d += 1;
+                    at_item_head = false;
+                }
+                Tok::RBrace => {
+                    if d == 0 {
+                        break;
+                    }
+                    d -= 1;
+                    at_item_head = false;
+                }
+                Tok::Semicolon if d == 0 => {
+                    at_item_head = true;
+                }
+                Tok::Attr { .. } if d == 0 && at_item_head => {}
+                Tok::VarId(w) if d == 0 && at_item_head && w == "query" => {
+                    if i + 1 < self.toks.len() && matches!(self.toks[i + 1].tok, Tok::Colon) {
+                        return false;
+                    }
+                    at_item_head = false;
+                }
+                _ => {
+                    if d == 0 {
+                        at_item_head = false;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mut j = self.pos + after_name;
+        let mut pdepth = 0i32;
+        while j < self.toks.len() {
+            match &self.toks[j].tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => pdepth += 1,
+                Tok::RParen | Tok::RBracket => pdepth = (pdepth - 1).max(0),
+                Tok::RBrace => {
+                    if pdepth == 0 {
+                        break;
+                    }
+                    pdepth -= 1;
+                }
+                Tok::Semicolon if pdepth == 0 => break,
+                Tok::Equals if pdepth == 0 => return true,
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
     #[crate::grows_stack]
     fn parse_local_decl(&mut self) -> Result<LocalDecl> {
         if self.parse_modifier()?.is_some() {
@@ -4511,19 +4626,49 @@ impl<'a> Parser<'a> {
                 "modifiers on local declarations are not supported in the bootstrap slice",
             ));
         }
+        let is_local_query = self.at_query_fn_modifier();
+        let qspan = self.peek().span;
+        if is_local_query {
+            self.bump();
+        }
         let span = self.peek().span;
+        let wrap_local_query = |decl: LocalDecl| -> LocalDecl {
+            if !is_local_query {
+                return decl;
+            }
+            match decl {
+                LocalDecl::Sig { mut name, ty, span } => {
+                    name.text = format!("$query${}", name.text);
+                    LocalDecl::Sig { name, ty, span }
+                }
+                LocalDecl::Eq { name, pats, body, span } => LocalDecl::Eq {
+                    name,
+                    pats,
+                    body: Term::App(
+                        Box::new(Term::Var(VarPath {
+                            quals: Vec::new(),
+                            name: Name::new("__cinch_local_query__", qspan),
+                        })),
+                        vec![body],
+                        qspan,
+                    ),
+                    span,
+                },
+                other => other,
+            }
+        };
         match self.peek_tok().clone() {
             Tok::VarId(s) if s != "_" => match self.peek_tok_at(1) {
                 Some(Tok::Colon) => {
                     let name = self.parse_value_name()?;
                     self.bump();
                     let ty = self.parse_type()?;
-                    Ok(LocalDecl::Sig { name, ty, span })
+                    Ok(wrap_local_query(LocalDecl::Sig { name, ty, span }))
                 }
                 Some(Tok::Op(op)) if op == ":" => Err(self.err(
                     "type signature colon `:` must immediately follow the local name without a space",
                 )),
-                Some(Tok::At) => {
+                Some(Tok::At) if !is_local_query => {
                     let pat = self.parse_pattern()?;
                     self.expect(&Tok::Equals, "`=`")?;
                     let body = self.parse_term()?;
@@ -4531,21 +4676,21 @@ impl<'a> Parser<'a> {
                 }
                 Some(Tok::Equals) => {
                     let name = self.parse_value_name()?;
-                    self.parse_equation_rest(name, false).map(|eq| LocalDecl::Eq {
+                    self.parse_equation_rest(name, false).map(|eq| wrap_local_query(LocalDecl::Eq {
                         name: eq.name,
                         pats: eq.pats,
                         body: eq.body,
                         span,
-                    })
+                    }))
                 }
                 _ => {
                     let name = self.parse_value_name()?;
-                    self.parse_equation_rest(name, false).map(|eq| LocalDecl::Eq {
+                    self.parse_equation_rest(name, false).map(|eq| wrap_local_query(LocalDecl::Eq {
                         name: eq.name,
                         pats: eq.pats,
                         body: eq.body,
                         span,
-                    })
+                    }))
                 }
             },
             Tok::LParen => {
@@ -4556,7 +4701,7 @@ impl<'a> Parser<'a> {
                     if self.at(&Tok::Colon) {
                         self.bump();
                         let ty = self.parse_type()?;
-                        Ok(LocalDecl::Sig { name, ty, span })
+                        Ok(wrap_local_query(LocalDecl::Sig { name, ty, span }))
                     } else if matches!(self.peek_tok(), Tok::Op(op) if op == ":") {
                         Err(self.err(
                             "type signature colon `:` must immediately follow the local name without a space",
@@ -8675,6 +8820,10 @@ fn resolve_module_decl(d: &mut Decl, fix: &FixityTable) -> Result<()> {
                 if let Some(src) = source {
                     resolve_term(src, fix)?;
                 }
+            }
+            MetaDecl::Insert { table, rows, .. } => {
+                resolve_term(table, fix)?;
+                resolve_term(rows, fix)?;
             }
         },
         Decl::Foreign(f) => resolve_type(&mut f.ty, fix)?,

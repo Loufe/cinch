@@ -72,12 +72,25 @@ collect-snapshot-specs prog = concat-map (\m -> collect-decl-snaps ((m: Module).
 is-derive-req-stub: String -> Bool
 is-derive-req-stub owner = owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__"
 
+match-from-json-call: Expr -> Option String
+match-from-json-call rhs = case rhs of
+  EApp _ (EVar _ fn) (ELitStr _ path)
+    | fn == "from-json" || string-ends-with "/from-json" fn || string-ends-with ".from-json" fn ->
+    Some path
+  _ -> None
+
 #[diverges]
 collect-decl-snaps: String -> List Decl -> List SnapshotSpec
 collect-decl-snaps mname ds = case ds of
   [] -> []
   DMeta _ (MetaSnapshot sp sname _ table-opt (Some (ELitStr _ path))) : rest ->
     (SnapshotSpec mname sp sname table-opt path) : collect-decl-snaps mname rest
+  DFun sp sname [([], rhs)] : rest ->
+    case match-from-json-call rhs of
+      Some path -> (SnapshotSpec mname sp sname (Some (mname <> "/" <> sname)) path) : collect-decl-snaps mname rest
+      None -> collect-decl-snaps mname rest
+  DDecl _ a b : rest ->
+    collect-decl-snaps mname (a : b : rest)
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
     collect-decl-snaps mname (decls-of inner <> rest)
   _ : rest -> collect-decl-snaps mname rest
@@ -85,21 +98,55 @@ collect-decl-snaps mname ds = case ds of
 collect-snapshot-paths: Program -> List String
 collect-snapshot-paths prog = map (\s -> s.snap-path) (collect-snapshot-specs prog)
 
--- | Index declared `meta table` schemas by both short name and qualified name.
+-- | Index declared `meta table` and `Table mode RowRecord` schemas by both short name and qualified name.
 collect-table-schemas: Program -> HashMap String (List (String, TypeExpr))
-collect-table-schemas prog = foldl (\acc m -> collect-schema-decls ((m: Module).name) (module-decls m) acc) empty (prog.modules)
+collect-table-schemas prog =
+  let rec-defs = foldl (\acc m -> collect-record-defs ((m: Module).name) (module-decls m) acc) empty (prog.modules)
+  in foldl (\acc m -> collect-schema-decls rec-defs ((m: Module).name) (module-decls m) acc) rec-defs (prog.modules)
 
 #[diverges]
-collect-schema-decls: String -> List Decl -> HashMap String (List (String, TypeExpr)) -> HashMap String (List (String, TypeExpr))
-collect-schema-decls mname ds acc = case ds of
+collect-record-defs: String -> List Decl -> HashMap String (List (String, TypeExpr)) -> HashMap String (List (String, TypeExpr))
+collect-record-defs mname ds acc = case ds of
+  [] -> acc
+  DRecord _ rname _ fields : rest ->
+    collect-record-defs mname rest (hash-map/insert (mname <> "/" <> rname) fields (hash-map/insert rname fields acc))
+  DDecl _ a b : rest -> collect-record-defs mname (a : b : rest) acc
+  DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
+    collect-record-defs mname (decls-of inner <> rest) acc
+  _ : rest -> collect-record-defs mname rest acc
+
+extract-table-row-type-name: TypeExpr -> Option String
+extract-table-row-type-name ty = case ty of
+  TApp _ _ (TArg _ (TName _ r) (TArgsEnd _)) -> Some r
+  TApp _ _ (TArg _ _ (TArg _ (TName _ r) (TArgsEnd _))) -> Some r
+  _ -> None
+
+#[diverges]
+collect-schema-decls:
+  HashMap String (List (String, TypeExpr)) ->
+  String ->
+  List Decl ->
+  HashMap String (List (String, TypeExpr)) ->
+  HashMap String (List (String, TypeExpr))
+collect-schema-decls rec-defs mname ds acc = case ds of
   [] -> acc
   DMeta _ (MetaTable _ name fields) : rest ->
     let acc1 = hash-map/insert name fields acc
         acc2 = hash-map/insert (mname <> "/" <> name) fields acc1
-    in collect-schema-decls mname rest acc2
+    in collect-schema-decls rec-defs mname rest acc2
+  DSig _ name ty : rest ->
+    let acc1 = case extract-table-row-type-name ty of
+          Some rname -> case hash-map/lookup (mname <> "/" <> rname) rec-defs of
+            Some fs -> hash-map/insert (mname <> "/" <> name) fs (hash-map/insert name fs acc)
+            None -> case hash-map/lookup rname rec-defs of
+              Some fs -> hash-map/insert (mname <> "/" <> name) fs (hash-map/insert name fs acc)
+              None -> acc
+          None -> acc
+    in collect-schema-decls rec-defs mname rest acc1
+  DDecl _ a b : rest -> collect-schema-decls rec-defs mname (a : b : rest) acc
   DGeneratedGroup _ owner _ inner : rest | not (is-derive-req-stub owner) ->
-    collect-schema-decls mname (decls-of inner <> rest) acc
-  _ : rest -> collect-schema-decls mname rest acc
+    collect-schema-decls rec-defs mname (decls-of inner <> rest) acc
+  _ : rest -> collect-schema-decls rec-defs mname rest acc
 
 -- | Populate all `snapshot` declarations from preloaded file bytes.
 populate-snapshots: Program -> HashMap String Bytes -> MetaTableStore -> (MetaTableStore, List Diagnostic)

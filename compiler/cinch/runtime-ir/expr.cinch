@@ -14,20 +14,18 @@ import cinch/core/syntax (
   CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple,
   CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm,
   NicheNullary, NichePacked, UnboxedData, UnpackedRecord, ValueData, ValueField,
-  core-constructor-fields, core-data-layout, core-data-params, core-type, evidence-type,
-  handler-is-evidence, recursive-member-use
+  core-constructor-fields, core-data-layout, core-data-params, core-effects, core-type,
+  evidence-type, handler-is-evidence, recursive-member-use
 )
-import cinch/core/syntax (core-effects)
 import cinch/document
 import cinch/elaboration (checked-conditional-target, checked-name, checked-role, checked-scheme)
 import cinch/foreign
 import cinch/index
 import cinch/instance
 import cinch/nominal (
-  global-data-core-cons, global-data-core-result, global-data-string-length, interface-global,
-  source-global
+  GlobalSymbol, global-data-core-cons, global-data-core-result, global-data-string-length,
+  interface-global, source-global
 )
-import cinch/nominal (GlobalSymbol)
 import cinch/object (
   LentContract, RuntimeUnit, llvm-object-symbol, object-conditional-unit, object-dictionary,
   object-exported-unit, object-family, object-variant
@@ -35,14 +33,13 @@ import cinch/object (
 import cinch/ownership (term-is-unique-alloc)
 import cinch/report
 import cinch/runtime-ir/alloc (
-  named-allocation, ExprHooks, allocate, allocate-typed, borrowed-operand, borrowed-projected-field-word, bundled-let,
+  ExprHooks, allocate, allocate-typed, borrowed-operand, borrowed-projected-field-word, bundled-let,
   captures-from-patterns, closure, closure-with, decimal, demand-worker, emit-load-at, emit-memcmp-eq,
   eval-borrow-args, foreign-result-word, fresh-scoped, fuse-scoped-call, given-uses, inline-int-mul,
-  inline-nat-mul, request-demand, self-context-uses, self-values-used, shaped-allocation,
-  simple-word-let, specialize-local, static-closure-with, store-typed-slots, string-literal,
-  symbol-literal
+  inline-nat-mul, named-allocation, register-site, request-demand, self-context-uses,
+  self-values-used, shaped-allocation, simple-word-let, specialize-local, static-closure-with,
+  store-typed-slots, string-literal, symbol-literal, trace-site, try-rodata-call
 )
-import cinch/runtime-ir/alloc (register-site, trace-site)
 import cinch/runtime-ir/array (
   analyze-worker, any-val-term, args-have-frame-borrowed, capture-types, capture-values, class-llvm,
   class-method-slots, copy-closure-bytes, copy-givens, def-isa-mask, definition-result-llvm,
@@ -94,20 +91,19 @@ import cinch/runtime-ir/ownership (
   ImportedBinary, ImportedConstant, ImportedLocal, ImportedNot, ImportedOperations, any-wide-term,
   apply-one, apply-word-batch, apply-words, borrowed-local-word, builtin-known, compare-word,
   constructor-call-context, count-line, deferred-constructor, deferred-let, deferred-value,
-  drop-bools, drop-if, drop-locals, drop-terms, emit-niche-encode, emit-niche-pack,
-  emit-using-close, emit-yield-guard, erased-constructor-call, external-prim-isa-mask,
-  foreign-abi-coherent, foreign-argument-types, foreign-c-result, foreign-marshal,
-  foreign-symbol-plans, given-borrow-drops, imported-total-body, inline-abi-agrees,
-  inline-arithmetic, inline-bytes-eq, inline-fused-num-cmp, inline-int-divrem,
+  drop-bools, drop-if, drop-locals, drop-terms, emit-bubble-walk, emit-niche-encode,
+  emit-niche-pack, emit-using-close, emit-yield-guard, emit-yield-guard-with,
+  erased-constructor-call, external-prim-isa-mask, foreign-abi-coherent, foreign-argument-types,
+  foreign-c-result, foreign-marshal, foreign-symbol-plans, given-borrow-drops, imported-total-body,
+  inline-abi-agrees, inline-arithmetic, inline-bytes-eq, inline-fused-num-cmp, inline-int-divrem,
   inline-known-binary-op, inline-known-unary, inline-known-unary-op, inline-linear,
   inline-nat-divrem, inline-nat-sub, inline-operation, inline-ordering, inline-sort, inline-sorts,
-  inline-string-cmp, isa-mask-covers, knot-local, knot-read, local-isa-scope, nat-to-hex,
-  native-classes, pad-word-args, primitive-immediate-arguments, request-tuple-shape,
+  inline-string-cmp, isa-mask-covers, known-method-sym, knot-local, knot-read, local-isa-scope,
+  nat-to-hex, native-classes, pad-word-args, primitive-immediate-arguments, request-tuple-shape,
   resolve-foreign-target, split-atomic-args, symbol-for-dictionary, take-bools, take-terms,
   term-fields, term-types, typed-arguments, typed-call, typed-values, wide-refusal,
   writer-capture-list-deep-unique, writer-type-is-deep-unique
 )
-import cinch/runtime-ir/ownership (emit-bubble-walk, emit-yield-guard-with, known-method-sym)
 import cinch/runtime-ir/promotion (ww-inputs, ww-plan)
 import cinch/runtime-ir/phantom (direct-classes)
 import cinch/runtime-ir/region-mut (lower-inline-run-mut, try-var-cell-call)
@@ -144,9 +140,8 @@ import cinch/type/subst (type-kind, typed-index-admissible, typed-index-carrier)
 import cinch/type/syntax (
   BufferLength, KType, Quant, UCon, UEnd, UForall, UFun, UIndex, UIndexByteLength, UIndexCall,
   UIndexConstructor, UIndexForget, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength,
-  UType, WordToNat, carrier-tree, index-of-type, quants-list, type-text, value-carrier
+  URow, UType, WordToNat, carrier-tree, index-of-type, quants-list, type-text, value-carrier
 )
-import cinch/type/syntax (URow)
 import data/array as data-array
 import data/bytes (len)
 import data/bytes as bytes
@@ -515,12 +510,13 @@ application definitions locals w sp term f x = case head term of
                     && external-call-compatible w unit method-sc then
                     (let noted = note-version owner slot own-codes w in
                      if ctx-arity == 0 && length-nat args == ulen then
-                       if string-starts-with "data/from-list.FromList_List.from-list" (unit.symbol) then
+                       if string-starts-with "data/from-list.FromList_List.from-list" (unit.symbol) || string-starts-with "data/list.FromList_List.from-list" (unit.symbol) then
                          (case args of [xs] -> expression definitions locals noted xs; other -> external-call-unit definitions locals noted sp unit method-sc [] args)
-                       else
-                       (case inline-total definitions locals noted (imported-native-body (unit.symbol) (writer-program w)) unit method-sc [] args of
-                         Some lowered -> lowered
-                         None -> external-call-unit definitions locals noted sp unit method-sc [] args)
+                       else case (try-rodata-call (expr-hooks ())) definitions locals noted sp (unit.symbol) [] [] args of
+                         Some ro -> ro
+                         None -> (case inline-total definitions locals noted (imported-native-body (unit.symbol) (writer-program w)) unit method-sc [] args of
+                           Some lowered -> lowered
+                           None -> external-call-unit definitions locals noted sp unit method-sc [] args)
                      else
                        (case evidence-values definitions locals noted subdicts of
                          (ready, givens) -> external-call-unit definitions locals ready sp unit method-sc givens args))
@@ -676,7 +672,9 @@ box-gadt-constructor definitions locals w sp d cctx c tag args =
 direct-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List CoreTerm -> (Writer, String)
 direct-call definitions locals w sp name actuals args = call-name definitions locals w sp name actuals [] args
 call-name: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
-call-name definitions locals w sp name actuals givens args = if (case program-foreign-binding name (writer-program w) of Some plan -> True; None -> False) then foreign-call definitions locals w sp name givens args else if (case mvar-plan name of Some plan -> True; None -> False) then (mvar-call (expr-hooks ())) definitions locals w sp name actuals givens args else if (case array-plan name of Some plan -> True; None -> False) then (array-call (expr-hooks ())) definitions locals w sp name actuals givens args else if builtin-known name then (builtin-call (expr-hooks ())) definitions locals w sp name actuals givens args else
+call-name definitions locals w sp name actuals givens args = if (case program-foreign-binding name (writer-program w) of Some _ -> True; None -> False) then foreign-call definitions locals w sp name givens args else (case (try-rodata-call (expr-hooks ())) definitions locals w sp name actuals givens args of Some ro -> ro; None -> call-name-rest definitions locals w sp name actuals givens args)
+call-name-rest: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
+call-name-rest definitions locals w sp name actuals givens args = if (case mvar-plan name of Some plan -> True; None -> False) then (mvar-call (expr-hooks ())) definitions locals w sp name actuals givens args else if (case array-plan name of Some plan -> True; None -> False) then (array-call (expr-hooks ())) definitions locals w sp name actuals givens args else if builtin-known name then (builtin-call (expr-hooks ())) definitions locals w sp name actuals givens args else
   case instance-named name ((writer-program w).instances) of
     Some factory -> case scheme-classes (w.context) (scheme-params (factory.scheme)) actuals of
       Some classes -> if (case args of [] -> True; other -> False) && length-nat givens == length-nat (scheme-requirements (factory.scheme)) then
@@ -845,11 +843,13 @@ external-call definitions locals w sp name actuals givens args = case (writer-pr
 -- reaches.
 inline-external: list/List CoreDefinition -> list/List Local -> Writer -> String -> RuntimeUnit -> Scheme -> list/List String -> list/List CoreTerm -> Option (Writer, String)
 inline-external definitions locals w name unit sc givens args =
-  if (name == "data/from-list.FromList_List.from-list" || display-global-name name == "data/from-list.FromList_List.from-list" || string-starts-with "data/from-list.FromList_List.from-list" (unit.symbol)) && length-nat givens == 0 then
+  if (name == "data/from-list.FromList_List.from-list" || name == "data/list.FromList_List.from-list" || display-global-name name == "data/from-list.FromList_List.from-list" || display-global-name name == "data/list.FromList_List.from-list" || string-starts-with "data/from-list.FromList_List.from-list" (unit.symbol) || string-starts-with "data/list.FromList_List.from-list" (unit.symbol)) && length-nat givens == 0 then
     (case args of
       [xs] -> Some (expression definitions locals w xs)
       other -> None)
-  else inline-total definitions locals w (imported-total-body name (writer-program w)) unit sc givens args
+  else case (try-rodata-call (expr-hooks ())) definitions locals w (Span 0 0 1 1) name [] givens args of
+    Some ro -> Some ro
+    None -> inline-total definitions locals w (imported-total-body name (writer-program w)) unit sc givens args
 -- The same for a unit whose body was found: a value's by its checked
 -- name, a closed instance method's by the unit it resolved to.
 --

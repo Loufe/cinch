@@ -1892,6 +1892,12 @@ fn scan_source_tokens_inner(
     // wraps loads no module and contributes no dependency (modules
     // specification section 11; surface syntax v2 section 14 spells the
     // condition as an attribute).
+    let has_query_fn_sig = tokens.windows(2).any(|w| {
+        matches!(
+            (&w[0].tok, &w[1].tok),
+            (lexer::Tok::VarId(q), lexer::Tok::Colon) if q == "query"
+        )
+    });
     let mut pending_when: Option<bool> = None;
     let mut i = 0usize;
 
@@ -2006,6 +2012,28 @@ fn scan_source_tokens_inner(
                 for name in ["effect/throw", "data/trace", "data/option", "data/list"] {
                     if !target.iter().any(|m| m == name) {
                         target.push(name.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            tok if ((matches!(tok, lexer::Tok::Meta)
+                && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::VarId(w)) if w == "insert"))
+                || (at_decl_boundary
+                    && !has_query_fn_sig
+                    && matches!(tok, lexer::Tok::VarId(q) if q == "query")
+                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::VarId(_))))) =>
+            {
+                if brace_depth == 1 && block_stack.is_empty() {
+                    has_top_level_non_module = true;
+                }
+                if base_declares_module("data/query") {
+                    let target = if let Some(&(block_idx, _)) = block_stack.last() {
+                        &mut module_blocks[block_idx].derive_imports
+                    } else {
+                        &mut root_derive_imports
+                    };
+                    if !target.iter().any(|m| m == "data/query") {
+                        target.push("data/query".to_owned());
                     }
                 }
                 i += 1;
@@ -2308,6 +2336,19 @@ fn implicit_rule_imports(decl: &crate::ast::Decl, out: &mut Vec<String>) {
                 push(base_declares_module(&module).then_some(module));
             }
             implicit_rule_imports(inner, out);
+        }
+        Decl::Meta(crate::ast::MetaDecl::Insert { .. }) => {
+            push(base_declares_module("data/query").then(|| "data/query".to_string()));
+        }
+        Decl::ValueSig { modifier: Some(m), .. } if m.text == "query" => {
+            push(base_declares_module("data/query").then(|| "data/query".to_string()));
+        }
+        Decl::Equation { modifier, eq } => {
+            if modifier.as_ref().is_some_and(|m| m.text == "query")
+                || crate::rel_engine::equation_has_local_query(eq)
+            {
+                push(base_declares_module("data/query").then(|| "data/query".to_string()));
+            }
         }
         _ => {}
     }

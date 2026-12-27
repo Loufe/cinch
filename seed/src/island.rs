@@ -856,6 +856,10 @@ fn collect_in_decl(d: &Decl, out: &mut Vec<ExtractedIsland>) {
                     collect_in_local(l, out);
                 }
             }
+            MetaDecl::Insert { table, rows, .. } => {
+                collect_in_term(table, out);
+                collect_in_term(rows, out);
+            }
             _ => {}
         },
         Decl::Attributed { inner, .. } => collect_in_decl(inner, out),

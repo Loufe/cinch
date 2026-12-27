@@ -24,8 +24,8 @@ import data/string as string
 import function/combinators (($))
 import text/lex/token (Span)
 import text/scan (
-  join, string-drop, string-ends-with, string-index-of, string-split-on, string-starts-with,
-  string-strip, string-take, string-take-while
+  join, string-contains, string-drop, string-ends-with, string-index-of, string-split-on,
+  string-starts-with, string-strip, string-take, string-take-while
 )
 import text/show (nat-to-string)
 
@@ -50,6 +50,7 @@ data DeclSite
   | SiteData: DeclSite
   | SiteRecord: DeclSite
   | SiteField: DeclSite
+  | SiteCtor: DeclSite
   | SiteModule: DeclSite
   | SiteEffect: DeclSite
   | SiteSignature: DeclSite
@@ -61,6 +62,10 @@ data DeclSite
 
 data UserAttr = {
   name: String,
+  owner-mod: String,
+  is-typed-table: Bool,
+  has-defaults: Bool,
+  is-unit-payload: Bool,
   params: List (String, Option TypeExpr),
   payload: Option TypeExpr,
   targets: List AttrTarget,
@@ -72,63 +77,189 @@ diag sp msg = Diagnostic "bootstrap.resolve" sp msg
 -- Validate all unlowered module, declaration, and field attributes in `modules`.
 validate-program-attributes: List Module -> List Diagnostic
 validate-program-attributes modules =
-  let (uattrs, rev-names) = foldl collect-module-user-attrs (empty, []) modules
+  let (global-legacy, all-typed, rev-names) = foldl collect-module-user-attrs (empty, [], []) modules
       unames = reverse rev-names
-  in concat-map (\m -> validate-decls uattrs unames (module-decls m)) modules
+  in concat-map (\m ->
+    let mod-uattrs = build-module-attr-scope m global-legacy all-typed
+    in validate-decls mod-uattrs unames (module-decls m)) modules
 
-collect-module-user-attrs: (HashMap String UserAttr, List String) -> Module -> (HashMap String UserAttr, List String)
-collect-module-user-attrs acc m = collect-decl-user-attrs acc (module-decls m)
+insert-qual-attr: String -> String -> UserAttr -> HashMap String UserAttr -> HashMap String UserAttr
+insert-qual-attr prefix aname ua m =
+  let dotted-prefix = join "." (string-split-on "/" prefix)
+      slashed-prefix = join "/" (string-split-on "." prefix)
+  in hash-map/insert (dotted-prefix <> "." <> aname) ua (hash-map/insert (slashed-prefix <> "/" <> aname) ua m)
+
+build-module-attr-scope: Module -> HashMap String UserAttr -> List UserAttr -> HashMap String UserAttr
+build-module-attr-scope m base-map typed-list =
+  let ds = module-decls m
+      with-own = foldl (\acc ua ->
+        let acc1 = insert-qual-attr ua.owner-mod ua.name ua acc
+        in if ua.owner-mod == m.name then hash-map/insert ua.name ua acc1 else acc1) base-map typed-list
+  in foldl (add-imported-typed-attrs typed-list) with-own ds
+
+add-imported-typed-attrs: List UserAttr -> HashMap String UserAttr -> Decl -> HashMap String UserAttr
+add-imported-typed-attrs typed-list acc d = case d of
+  DImport _ path _ alias-opt members hidden _ ->
+    let from-mod = filter (\ua -> ua.owner-mod == path) typed-list
+        with-alias = case alias-opt of
+          Some al -> foldl (\m ua -> insert-qual-attr al ua.name ua m) acc from-mod
+          None -> acc
+    in foldl (\m ua ->
+      if elem ua.name hidden then m
+      else case members of
+        [] -> if (case alias-opt of Some _ -> False; None -> True) then hash-map/insert ua.name ua m else m
+        _ -> case find (\(mn, _) -> mn == ua.name) members of
+          Some (_, Some renamed) -> hash-map/insert renamed ua m
+          Some (_, None) -> hash-map/insert ua.name ua m
+          None -> m) with-alias from-mod
+  _ -> acc
+
+collect-module-user-attrs: (HashMap String UserAttr, List UserAttr, List String) -> Module -> (HashMap String UserAttr, List UserAttr, List String)
+collect-module-user-attrs acc m =
+  let ds = module-decls m
+      sigs = collect-decl-sigs ds empty
+  in collect-decl-user-attrs m.name sigs acc ds
 
 #[diverges]
-collect-decl-user-attrs: (HashMap String UserAttr, List String) -> List Decl -> (HashMap String UserAttr, List String)
-collect-decl-user-attrs acc ds = case ds of
+collect-decl-sigs: List Decl -> HashMap String TypeExpr -> HashMap String TypeExpr
+collect-decl-sigs ds acc = case ds of
+  [] -> acc
+  DSig _ n ty : rest -> collect-decl-sigs rest (hash-map/insert n ty acc)
+  DDecl _ first tail : rest -> collect-decl-sigs (first : tail : rest) acc
+  DGeneratedGroup _ _ _ inner : rest -> collect-decl-sigs (decls-of inner <> rest) acc
+  _ : rest -> collect-decl-sigs rest acc
+
+extract-attached-payload: Option TypeExpr -> (Option TypeExpr, Bool)
+extract-attached-payload sig-opt = case sig-opt of
+  Some (TApp _ _ args) ->
+    let last-arg = last-type-arg args in
+    case last-arg of
+      Some (TApp _ (TName _ head) inner-args) | string-ends-with "Attached" head ->
+        case last-type-arg inner-args of
+          Some pty -> (Some pty, is-unit-type-expr pty)
+          None -> (None, False)
+      _ -> (None, False)
+  _ -> (None, False)
+
+last-type-arg: TypeExpr -> Option TypeExpr
+last-type-arg args = case args of
+  TArg _ x (TArgsEnd _) -> Some x
+  TArg _ _ rest -> last-type-arg rest
+  _ -> None
+
+is-unit-type-expr: TypeExpr -> Bool
+is-unit-type-expr ty = case ty of
+  TName _ "Unit" -> True
+  TName _ "()" -> True
+  TTuple _ (TArgsEnd _) -> True
+  _ -> False
+
+is-meta-attr-ctor-fn: Expr -> Option (Bool, Expr)
+is-meta-attr-ctor-fn rhs = case rhs of
+  EApp _ (EVar _ fn) targets-e | fn == "attr" || string-ends-with "/attr" fn || string-ends-with ".attr" fn ->
+    Some (False, targets-e)
+  EApp _ (EApp _ (EVar _ fn) _) targets-e | fn == "attr-defaults" || string-ends-with "/attr-defaults" fn || string-ends-with ".attr-defaults" fn ->
+    Some (True, targets-e)
+  _ -> None
+
+extract-expr-targets: Expr -> List AttrTarget
+extract-expr-targets expr = case expr of
+  EList _ items -> filter-map extract-one-target-ctor (exprs-from-arg-spine items)
+  _ -> []
+
+exprs-from-arg-spine: Expr -> List Expr
+exprs-from-arg-spine sp = case sp of
+  EArg _ x rest -> x : exprs-from-arg-spine rest
+  _ -> []
+
+extract-one-target-ctor: Expr -> Option AttrTarget
+extract-one-target-ctor e = case e of
+  ECon _ cname _ -> parse-attr-target cname
+  EVar _ vname -> parse-attr-target vname
+  _ -> None
+
+#[diverges]
+collect-decl-user-attrs: String -> HashMap String TypeExpr -> (HashMap String UserAttr, List UserAttr, List String) -> List Decl -> (HashMap String UserAttr, List UserAttr, List String)
+collect-decl-user-attrs mod-name sigs acc ds = case ds of
   [] -> acc
   DMeta _ (MetaAttr _ aname ps payload raw-targets) : rest ->
     let
-      (uattrs, names) = acc
+      (uattrs, tlist, names) = acc
       parsed-targets = case filter-map parse-attr-target raw-targets of
         [] -> [TargetAny]
         ts -> ts
       param-specs = map (\(TypeParam _ pname ann _) -> (pname, ann)) ps
-      entry = UserAttr { name = aname, params = param-specs, payload = payload, targets = parsed-targets }
+      entry = UserAttr { name = aname, owner-mod = mod-name, is-typed-table = False, has-defaults = False, is-unit-payload = False, params = param-specs, payload = payload, targets = parsed-targets }
       next-names = if elem aname names then names else aname : names
-    in collect-decl-user-attrs (hash-map/insert aname entry uattrs, next-names) rest
+    in collect-decl-user-attrs mod-name sigs (hash-map/insert aname entry uattrs, tlist, next-names) rest
+  DFun _ aname [([], rhs)] : rest | (case is-meta-attr-ctor-fn rhs of Some _ -> True; None -> False) ->
+    case is-meta-attr-ctor-fn rhs of
+      Some (has-def, targets-e) ->
+        let (uattrs, tlist, names) = acc
+            parsed-targets = case extract-expr-targets targets-e of [] -> [TargetAny]; ts -> ts
+            (pty, is-unit) = extract-attached-payload (hash-map/lookup aname sigs)
+            entry = UserAttr { name = aname, owner-mod = mod-name, is-typed-table = True, has-defaults = has-def, is-unit-payload = is-unit, params = [], payload = pty, targets = parsed-targets }
+            next-names = if elem aname names then names else aname : names
+        in collect-decl-user-attrs mod-name sigs (uattrs, entry : tlist, next-names) rest
+      None -> collect-decl-user-attrs mod-name sigs acc rest
+  DInlineHint _ aname (Ok hint) : rest | string-starts-with "typed-attr:" hint ->
+    let (uattrs, tlist, names) = acc
+        body = string-drop 11 hint
+        parts = string-split-on ":" body
+        (flags, raw-csv) = case parts of f : c : _ -> (f, c); [c] -> ("plain", c); [] -> ("plain", "")
+        has-def = string-contains "defaults" flags
+        is-unit = string-contains "unit" flags
+        parsed-targets = case filter-map parse-attr-target (string-split-on "," raw-csv) of [] -> [TargetAny]; ts -> ts
+        (pty, _) = extract-attached-payload (hash-map/lookup aname sigs)
+        entry = UserAttr { name = aname, owner-mod = mod-name, is-typed-table = True, has-defaults = has-def, is-unit-payload = is-unit, params = [], payload = pty, targets = parsed-targets }
+        next-names = if elem aname names then names else aname : names
+    in collect-decl-user-attrs mod-name sigs (uattrs, entry : tlist, next-names) rest
   DConditional _ _ inner : rest ->
-    collect-decl-user-attrs (collect-decl-user-attrs acc [inner]) rest
+    collect-decl-user-attrs mod-name sigs (collect-decl-user-attrs mod-name sigs acc [inner]) rest
   DGeneratedGroup _ _ _ inner : rest ->
-    collect-decl-user-attrs (collect-decl-user-attrs acc (decls-of inner)) rest
+    collect-decl-user-attrs mod-name sigs (collect-decl-user-attrs mod-name sigs acc (decls-of inner)) rest
   DDecl _ first tail : rest ->
-    collect-decl-user-attrs acc (first : tail : rest)
-  _ : rest -> collect-decl-user-attrs acc rest
+    collect-decl-user-attrs mod-name sigs acc (first : tail : rest)
+  _ : rest -> collect-decl-user-attrs mod-name sigs acc rest
 
 parse-attr-target: String -> Option AttrTarget
-parse-attr-target raw = case string-strip raw of
-  "Function" -> Some TargetFunction
-  "fn" -> Some TargetFunction
-  "Fn" -> Some TargetFunction
-  "Type" -> Some TargetType
-  "type" -> Some TargetType
-  "Data" -> Some TargetData
-  "data" -> Some TargetData
-  "Record" -> Some TargetRecord
-  "record" -> Some TargetRecord
-  "Field" -> Some TargetField
-  "field" -> Some TargetField
-  "Ctor" -> Some TargetCtor
-  "ctor" -> Some TargetCtor
-  "Module" -> Some TargetModule
-  "module" -> Some TargetModule
-  "Effect" -> Some TargetEffect
-  "effect" -> Some TargetEffect
-  "Signature" -> Some TargetSignature
-  "signature" -> Some TargetSignature
-  "Instance" -> Some TargetInstance
-  "instance" -> Some TargetInstance
-  "Decl" -> Some TargetAny
-  "decl" -> Some TargetAny
-  "Any" -> Some TargetAny
-  "any" -> Some TargetAny
-  _ -> None
+parse-attr-target raw =
+  let stripped = string-strip raw
+      s = last-type-segment stripped
+  in case s of
+    "Function" -> Some TargetFunction
+    "OnFunction" -> Some TargetFunction
+    "fn" -> Some TargetFunction
+    "Fn" -> Some TargetFunction
+    "Type" -> Some TargetType
+    "OnType" -> Some TargetType
+    "type" -> Some TargetType
+    "Data" -> Some TargetData
+    "data" -> Some TargetData
+    "Record" -> Some TargetRecord
+    "record" -> Some TargetRecord
+    "Field" -> Some TargetField
+    "OnField" -> Some TargetField
+    "field" -> Some TargetField
+    "Ctor" -> Some TargetCtor
+    "Constructor" -> Some TargetCtor
+    "OnConstructor" -> Some TargetCtor
+    "ctor" -> Some TargetCtor
+    "Module" -> Some TargetModule
+    "OnModule" -> Some TargetModule
+    "module" -> Some TargetModule
+    "Effect" -> Some TargetEffect
+    "effect" -> Some TargetEffect
+    "Signature" -> Some TargetSignature
+    "signature" -> Some TargetSignature
+    "Instance" -> Some TargetInstance
+    "OnInstance" -> Some TargetInstance
+    "instance" -> Some TargetInstance
+    "Decl" -> Some TargetAny
+    "decl" -> Some TargetAny
+    "Any" -> Some TargetAny
+    "any" -> Some TargetAny
+    _ -> None
 
 describe-target: AttrTarget -> String
 describe-target tgt = case tgt of
@@ -152,7 +283,7 @@ site-matches-target site tgt = case tgt of
   TargetData -> case site of SiteData -> True; SiteRecord -> True; _ -> False
   TargetRecord -> case site of SiteRecord -> True; _ -> False
   TargetField -> case site of SiteField -> True; _ -> False
-  TargetCtor -> False
+  TargetCtor -> case site of SiteCtor -> True; _ -> False
   TargetModule -> case site of SiteModule -> True; _ -> False
   TargetEffect -> case site of SiteEffect -> True; _ -> False
   TargetSignature -> case site of SiteSignature -> True; _ -> False
@@ -286,13 +417,13 @@ validate-one-decl uattrs unames d = case d of
   DClass _ _ _ body ->
     validate-decls uattrs unames (decls-of body)
   DRecord _ _ _ fields ->
-    concat-map (\(_, ty) -> validate-field-type-attrs uattrs unames ty) fields
+    concat-map (\(_, ty) -> validate-field-type-attrs SiteField uattrs unames ty) fields
   DData _ _ _ ctors ->
-    concat-map (\(_, ty) -> validate-field-type-attrs uattrs unames ty) ctors
+    concat-map (\(_, ty) -> validate-field-type-attrs SiteCtor uattrs unames ty) ctors
   DOpenData _ _ _ _ ctors ->
-    concat-map (\(_, ty) -> validate-field-type-attrs uattrs unames ty) ctors
+    concat-map (\(_, ty) -> validate-field-type-attrs SiteCtor uattrs unames ty) ctors
   DExtend _ _ ctors ->
-    concat-map (\(_, ty) -> validate-field-type-attrs uattrs unames ty) ctors
+    concat-map (\(_, ty) -> validate-field-type-attrs SiteCtor uattrs unames ty) ctors
   DDecl _ first tail ->
     validate-one-decl uattrs unames first <> validate-one-decl uattrs unames tail
   _ -> []
@@ -313,14 +444,14 @@ check-duplicate-attrs attrs seen = case attrs of
       else check-duplicate-attrs rest (name : seen)
 
 #[diverges]
-validate-field-type-attrs: HashMap String UserAttr -> List String -> TypeExpr -> List Diagnostic
-validate-field-type-attrs uattrs unames ty = case ty of
+validate-field-type-attrs: DeclSite -> HashMap String UserAttr -> List String -> TypeExpr -> List Diagnostic
+validate-field-type-attrs member-site uattrs unames ty = case ty of
   TAttrField sp raw inner ->
-    validate-field-attr uattrs unames sp raw <> validate-field-type-attrs uattrs unames inner
+    validate-member-attr member-site uattrs unames sp raw <> validate-field-type-attrs member-site uattrs unames inner
   TUnpackField _ _ inner ->
-    validate-field-type-attrs uattrs unames inner
+    validate-field-type-attrs member-site uattrs unames inner
   TEvidenceField _ _ inner ->
-    validate-field-type-attrs uattrs unames inner
+    validate-field-type-attrs member-site uattrs unames inner
   _ -> []
 
 builtin-module-attrs: List String
@@ -445,21 +576,27 @@ validate-module-attr uattrs unames sp raw = case parse-raw-attr raw of
           , ": a module header carries `#[profile \"jpl\"]`, `#[deny-warnings]`, `#[global-allocator(...)]`, `#[hotpatch(...)]`, `#[allow(...)]`, `#[deny(...)]`, `#[meta(...)]`, or an attribute declared with `meta attr ", name, " on Module`"
           ])]
 
-validate-field-attr: HashMap String UserAttr -> List String -> Span -> String -> List Diagnostic
-validate-field-attr uattrs unames sp raw = case parse-raw-attr raw of
+validate-member-attr: DeclSite -> HashMap String UserAttr -> List String -> Span -> String -> List Diagnostic
+validate-member-attr member-site uattrs unames sp raw = case parse-raw-attr raw of
   Err msg -> [diag sp msg]
   Ok (name, args-opt) ->
-    if name == "redact" then
-      if has-nonempty-arg args-opt then [diag sp "`#[redact]` takes no arguments"] else []
-    else if elem name ["repr", "json", "meta", "allow", "deny", "key", "check", "foreign-key", "private", "fmt-skip", "fmt_skip"] then
-      []
-    else case hash-map/lookup name uattrs of
-      Some uattr -> validate-user-attr uattr SiteField sp args-opt
-      None ->
-        if elem name builtin-decl-attr-names then
-          [diag sp (concat-all ["`#[", name, "]` is not admitted on a record field"])]
-        else
-          [unknown-attr-diag unames sp name]
+    case hash-map/lookup name uattrs of
+      Some uattr | uattr.is-typed-table -> validate-user-attr uattr member-site sp args-opt
+      _ ->
+        if name == "redact" && (case member-site of SiteField -> True; _ -> False) then
+          if has-nonempty-arg args-opt then [diag sp "`#[redact]` takes no arguments"] else []
+        else if elem name ["repr", "json", "meta", "allow", "deny", "key", "check", "foreign-key", "private", "fmt-skip", "fmt_skip"] && (case member-site of SiteField -> True; _ -> False) then
+          []
+        else if elem name ["json", "tag", "meta", "allow", "deny", "fmt-skip", "fmt_skip"] && (case member-site of SiteCtor -> True; _ -> False) then
+          []
+        else case hash-map/lookup name uattrs of
+          Some uattr -> validate-user-attr uattr member-site sp args-opt
+          None ->
+            let site-label = case member-site of SiteCtor -> "a constructor"; _ -> "a record field" in
+            if elem name builtin-decl-attr-names then
+              [diag sp (concat-all ["`#[", name, "]` is not admitted on ", site-label])]
+            else
+              [unknown-attr-diag unames sp name]
 
 unknown-attr-diag: List String -> Span -> String -> Diagnostic
 unknown-attr-diag unames sp name =
@@ -522,10 +659,13 @@ validate-decl-attr uattrs unames site sp raw = case parse-raw-attr raw of
       else if is-paren-nonempty raw "derive" then []
       else [diag sp "`#[derive(...)]` expects a parenthesized list of class names"]
     "json" ->
-      if not (is-type-site site) then
-        [diag sp "`#[json(...)]` attaches to a `data` or `record` declaration or to a record field"]
-      else if is-paren-nonempty raw "json" then []
-      else [diag sp "`#[json(...)]` expects a parenthesized list of options"]
+      case hash-map/lookup "json" uattrs of
+        Some uattr | uattr.is-typed-table -> validate-user-attr uattr site sp args-opt
+        _ ->
+          if not (is-type-site site) then
+            [diag sp "`#[json(...)]` attaches to a `data` or `record` declaration or to a record field"]
+          else if is-paren-nonempty raw "json" then []
+          else [diag sp "`#[json(...)]` expects a parenthesized list of options"]
     "capability" ->
       if not (is-type-site site) then
         [diag sp "`#[capability]` attaches to a `data` or `record` declaration"]
@@ -625,7 +765,9 @@ validate-decl-attr-tail uattrs unames site sp raw name args-opt =
       Some uattr -> validate-user-attr uattr site sp args-opt
       None -> []
   else if elem name ["key", "check", "foreign-key", "private", "lsp-badge", "widen-after", "check-conflicts", "unchecked-lattice", "allow", "deny", "materialize", "meta-limit", "safe", "noalloc", "zero-assumptions", "fmt-skip", "fmt_skip"] then
-    []
+    case hash-map/lookup name uattrs of
+      Some uattr | uattr.is-typed-table -> validate-user-attr uattr site sp args-opt
+      _ -> []
   else case hash-map/lookup name uattrs of
     Some uattr -> validate-user-attr uattr site sp args-opt
     None -> [unknown-attr-diag unames sp name]
@@ -667,9 +809,15 @@ validate-user-attr uattr site sp args-opt =
     site-ok = is-empty uattr.targets || any (site-matches-target site) uattr.targets
   in if not site-ok then
     let
-      form = if no-params then concat-all ["#[", uattr.name, "]"] else concat-all ["#[", uattr.name, "(...)]"]
+      form = if uattr.is-unit-payload || (not uattr.is-typed-table && no-params) then concat-all ["#[", uattr.name, "]"] else concat-all ["#[", uattr.name, "(...)]"]
       allowed = join " or to " (map describe-target uattr.targets)
     in [diag sp (concat-all ["`", form, "` attaches to ", allowed])]
+  else if uattr.is-typed-table then
+    if uattr.is-unit-payload && raw-args /= "" && raw-args /= "()" then
+      [diag sp (concat-all ["`#[", uattr.name, "]` takes no arguments"])]
+    else if not uattr.is-unit-payload && not uattr.has-defaults && raw-args == "" then
+      [diag sp (concat-all ["`#[", uattr.name, "]` requires a payload argument"])]
+    else []
   else if no-params then
     if raw-args /= "" then [diag sp (concat-all ["`#[", uattr.name, "]` takes no arguments"])]
     else []

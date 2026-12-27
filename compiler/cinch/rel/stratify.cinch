@@ -1,0 +1,368 @@
+-- | cinch/rel/stratify: Tarjan strongly connected components and polarity-aware
+-- relational stratification checker (`E-QUERY-STRATIFY` and `E-META-STRATIFY`).
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  EAlt, EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, ECase, ECon, EDo, EDoLet, EIf, ELam,
+  ELet, ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject, ERecord,
+  ERecordField, ERecordInit, ERecordSpread, ETuple, ETypeApp, EVar, Expr
+)
+import cinch/rel/types (EdgeNeg, EdgePolarity, EdgePos, RelEdge, RelScc)
+import cinch/report (Diagnostic)
+import data/bool (not)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (Cons, List, Nil, any, concat-map, elem, filter, foldl, map, reverse)
+import data/nat
+import data/option (None, Option, Some)
+import text/lex/token (Span)
+import text/scan (join, string-ends-with, string-split-on)
+
+export extract-rel-edges, stratify-graph, check-stratification
+
+-- Classify whether a function callee introduces a negative/blocking stratification barrier.
+neg-barrier-op: Expr -> Option String
+neg-barrier-op fn-expr = case fn-expr of
+  EVar _ raw -> classify-neg-name raw
+  ETypeApp _ inner _ -> neg-barrier-op inner
+  _ -> None
+
+classify-neg-name: String -> Option String
+classify-neg-name raw =
+  let base = last-seg raw in
+  if base == "none?" then Some "none?"
+  else if base == "count" then Some "count"
+  else if base == "group-by" then Some "group-by"
+  else if base == "sort-by" then Some "sort-by"
+  else if base == "to-list" && is-query-qual raw then Some "query/to-list"
+  else if base == "to-set" && is-query-qual raw then Some "query/to-set"
+  else None
+
+is-query-qual: String -> Bool
+is-query-qual raw =
+  raw == "query/to-list"
+    || raw == "query/to-set"
+    || raw == "data/query/to-list"
+    || raw == "data/query/to-set"
+    || string-ends-with "data/query.to-list" raw
+    || string-ends-with "data/query.to-set" raw
+
+is-not-fn: Expr -> Bool
+is-not-fn fn-expr = case fn-expr of
+  EVar _ raw ->
+    let b = last-seg raw in b == "not"
+  _ -> False
+
+is-any-call: Expr -> Bool
+is-any-call expr = case expr of
+  EApp _ (EVar _ raw) _ -> last-seg raw == "any?"
+  EBin _ "|>" _ (EVar _ raw) -> last-seg raw == "any?"
+  _ -> False
+
+last-seg: String -> String
+last-seg s =
+  let p1 = last-of s (string-split-on "/" s)
+  in last-of p1 (string-split-on "." p1)
+
+last-of: String -> List String -> String
+last-of fallback xs = case xs of
+  [] -> fallback
+  [x] -> x
+  _ : rest -> last-of fallback rest
+
+combine-pol: EdgePolarity -> EdgePolarity -> EdgePolarity
+combine-pol p1 p2 = case (p1, p2) of
+  (EdgeNeg, _) -> EdgeNeg
+  (_, EdgeNeg) -> EdgeNeg
+  _ -> EdgePos
+
+-- Extract all positive and negative dependency edges from `from-key` inside `expr`.
+-- `resolve-ref` maps a raw identifier/path in `from-key`'s scope to a canonical node key.
+#[diverges]
+extract-rel-edges: String -> (String -> Option String) -> EdgePolarity -> String -> Expr -> List RelEdge
+extract-rel-edges from-key resolve-ref pol cur-op expr = case expr of
+  EVar sp raw ->
+    case resolve-ref raw of
+      Some dest-key -> [RelEdge from-key dest-key pol cur-op sp]
+      None -> []
+  ECon sp raw args ->
+    let head-edges = case resolve-ref raw of
+          Some dest-key -> [RelEdge from-key dest-key pol cur-op sp]
+          None -> []
+    in head-edges <> extract-rel-edges from-key resolve-ref pol cur-op args
+  ERecord sp raw fields ->
+    let head-edges = case resolve-ref raw of
+          Some dest-key -> [RelEdge from-key dest-key pol cur-op sp]
+          None -> []
+    in head-edges <> extract-rel-edges from-key resolve-ref pol cur-op fields
+  ERecordField _ _ val rest ->
+    extract-rel-edges from-key resolve-ref pol cur-op val
+      <> extract-rel-edges from-key resolve-ref pol cur-op rest
+  ERecordInit _ _ val-opt rest ->
+    let ve = case val-opt of Some v -> extract-rel-edges from-key resolve-ref pol cur-op v; None -> []
+    in ve <> extract-rel-edges from-key resolve-ref pol cur-op rest
+  ERecordSpread _ base fields ->
+    extract-rel-edges from-key resolve-ref pol cur-op base
+      <> extract-rel-edges from-key resolve-ref pol cur-op fields
+  EProject _ base _ ->
+    extract-rel-edges from-key resolve-ref pol cur-op base
+  EApp _ fn arg ->
+    if is-not-fn fn && is-any-call arg then
+      extract-rel-edges from-key resolve-ref EdgeNeg "not (any? ...)" arg
+    else case neg-barrier-op fn of
+      Some bop ->
+        extract-rel-edges from-key resolve-ref pol cur-op fn
+          <> extract-rel-edges from-key resolve-ref EdgeNeg bop arg
+      None ->
+        case fn of
+          EApp _ fn2 arg1 ->
+            case neg-barrier-op fn2 of
+              Some bop2 ->
+                extract-rel-edges from-key resolve-ref pol cur-op fn2
+                  <> extract-rel-edges from-key resolve-ref pol cur-op arg1
+                  <> extract-rel-edges from-key resolve-ref EdgeNeg bop2 arg
+              None ->
+                extract-rel-edges from-key resolve-ref pol cur-op fn
+                  <> extract-rel-edges from-key resolve-ref pol cur-op arg
+          _ ->
+            extract-rel-edges from-key resolve-ref pol cur-op fn
+              <> extract-rel-edges from-key resolve-ref pol cur-op arg
+  EBin _ op lhs rhs ->
+    if op == "|>" then
+      case neg-barrier-op rhs of
+        Some bop ->
+          extract-rel-edges from-key resolve-ref EdgeNeg bop lhs
+            <> extract-rel-edges from-key resolve-ref pol cur-op rhs
+        None ->
+          case rhs of
+            EApp _ rfn rarg ->
+              case neg-barrier-op rfn of
+                Some bop2 ->
+                  extract-rel-edges from-key resolve-ref EdgeNeg bop2 lhs
+                    <> extract-rel-edges from-key resolve-ref pol cur-op rarg
+                None ->
+                  extract-rel-edges from-key resolve-ref pol cur-op lhs
+                    <> extract-rel-edges from-key resolve-ref pol cur-op rhs
+            _ ->
+              extract-rel-edges from-key resolve-ref pol cur-op lhs
+                <> extract-rel-edges from-key resolve-ref pol cur-op rhs
+    else if op == "$" then
+      case neg-barrier-op lhs of
+        Some bop ->
+          extract-rel-edges from-key resolve-ref EdgeNeg bop rhs
+        None ->
+          extract-rel-edges from-key resolve-ref pol cur-op lhs
+            <> extract-rel-edges from-key resolve-ref pol cur-op rhs
+    else
+      extract-rel-edges from-key resolve-ref pol cur-op lhs
+        <> extract-rel-edges from-key resolve-ref pol cur-op rhs
+  ENeg _ inner -> extract-rel-edges from-key resolve-ref pol cur-op inner
+  ELam _ _ body -> extract-rel-edges from-key resolve-ref pol cur-op body
+  ELet _ binds body ->
+    extract-rel-edges from-key resolve-ref pol cur-op binds
+      <> extract-rel-edges from-key resolve-ref pol cur-op body
+  ELetRec _ binds body ->
+    extract-rel-edges from-key resolve-ref pol cur-op binds
+      <> extract-rel-edges from-key resolve-ref pol cur-op body
+  ELetScope _ body -> extract-rel-edges from-key resolve-ref pol cur-op body
+  ELocalGroup _ binds body ->
+    extract-rel-edges from-key resolve-ref pol cur-op binds
+      <> extract-rel-edges from-key resolve-ref pol cur-op body
+  ELocalStrict _ _ rhs rest ->
+    extract-rel-edges from-key resolve-ref pol cur-op rhs
+      <> extract-rel-edges from-key resolve-ref pol cur-op rest
+  ELocalMemo _ _ rhs rest ->
+    extract-rel-edges from-key resolve-ref pol cur-op rhs
+      <> extract-rel-edges from-key resolve-ref pol cur-op rest
+  EBinding _ _ rhs rest ->
+    extract-rel-edges from-key resolve-ref pol cur-op rhs
+      <> extract-rel-edges from-key resolve-ref pol cur-op rest
+  EIf _ c y n ->
+    extract-rel-edges from-key resolve-ref pol cur-op c
+      <> extract-rel-edges from-key resolve-ref pol cur-op y
+      <> extract-rel-edges from-key resolve-ref pol cur-op n
+  ECase _ scrut alts ->
+    extract-rel-edges from-key resolve-ref pol cur-op scrut
+      <> extract-rel-edges from-key resolve-ref pol cur-op alts
+  EAlt _ _ body rest ->
+    extract-rel-edges from-key resolve-ref pol cur-op body
+      <> extract-rel-edges from-key resolve-ref pol cur-op rest
+  EAnn _ inner _ -> extract-rel-edges from-key resolve-ref pol cur-op inner
+  ETypeApp _ inner _ -> extract-rel-edges from-key resolve-ref pol cur-op inner
+  EDo _ stmts -> extract-rel-edges from-key resolve-ref pol cur-op stmts
+  EBind _ _ rhs -> extract-rel-edges from-key resolve-ref pol cur-op rhs
+  EDoLet _ _ binds -> extract-rel-edges from-key resolve-ref pol cur-op binds
+  ETuple _ items -> extract-rel-edges from-key resolve-ref pol cur-op items
+  EList _ items -> extract-rel-edges from-key resolve-ref pol cur-op items
+  EArg _ x rest ->
+    extract-rel-edges from-key resolve-ref pol cur-op x
+      <> extract-rel-edges from-key resolve-ref pol cur-op rest
+  EArgsEnd _ -> []
+  _ -> []
+
+-- ---------------------------------------------------------------------------
+-- Tarjan's Strongly Connected Components (returns bottom-up dependency order:
+-- callees / lower strata appear BEFORE callers / higher strata).
+-- ---------------------------------------------------------------------------
+
+data TarjanState = {
+  ts-next-idx: Nat,
+  ts-indices: HashMap String Nat,
+  ts-lowlink: HashMap String Nat,
+  ts-on-stack: HashMap String Bool,
+  ts-stack: List String,
+  ts-sccs: List (List String),
+}
+
+init-tarjan: TarjanState
+init-tarjan = TarjanState 0 empty empty empty [] []
+
+neighbors-of: String -> List RelEdge -> List String
+neighbors-of u edges =
+  foldl (\acc e ->
+    if e.edge-from == u && not (elem e.edge-dest acc) then e.edge-dest : acc
+    else acc) [] edges |> reverse
+
+is-visited: String -> TarjanState -> Bool
+is-visited u st = case hash-map/lookup u st.ts-indices of
+  Some _ -> True
+  None -> False
+
+is-on-stack: String -> TarjanState -> Bool
+is-on-stack u st = case hash-map/lookup u st.ts-on-stack of
+  Some True -> True
+  _ -> False
+
+get-nat-or: Nat -> String -> HashMap String Nat -> Nat
+get-nat-or def k m = case hash-map/lookup k m of
+  Some v -> v
+  None -> def
+
+min-nat: Nat -> Nat -> Nat
+min-nat a b = if a < b then a else b
+
+pop-scc-until: String -> List String -> HashMap String Bool -> List String -> (List String, List String, HashMap String Bool)
+pop-scc-until root stk on-stk acc = case stk of
+  [] -> (reverse acc, [], on-stk)
+  top : rest ->
+    let on1 = hash-map/insert top False on-stk
+        acc1 = top : acc
+    in if top == root then (reverse acc1, rest, on1)
+       else pop-scc-until root rest on1 acc1
+
+#[diverges]
+tarjan-dfs: List String -> List RelEdge -> String -> TarjanState -> TarjanState
+tarjan-dfs all-nodes edges u st0 =
+  let idx = st0.ts-next-idx
+      st1 = TarjanState
+        (idx + 1)
+        (hash-map/insert u idx st0.ts-indices)
+        (hash-map/insert u idx st0.ts-lowlink)
+        (hash-map/insert u True st0.ts-on-stack)
+        (u : st0.ts-stack)
+        st0.ts-sccs
+      nbrs = filter (\v -> elem v all-nodes) (neighbors-of u edges)
+      st2 = tarjan-visit-nbrs all-nodes edges u nbrs st1
+      u-idx = get-nat-or 0 u st2.ts-indices
+      u-low = get-nat-or 0 u st2.ts-lowlink
+  in if u-low == u-idx then
+       let (comp, rest-stk, next-on) = pop-scc-until u st2.ts-stack st2.ts-on-stack []
+       in TarjanState st2.ts-next-idx st2.ts-indices st2.ts-lowlink next-on rest-stk (comp : st2.ts-sccs)
+     else st2
+
+#[diverges]
+tarjan-visit-nbrs: List String -> List RelEdge -> String -> List String -> TarjanState -> TarjanState
+tarjan-visit-nbrs all-nodes edges u nbrs st = case nbrs of
+  [] -> st
+  v : rest ->
+    if not (is-visited v st) then
+      let st1 = tarjan-dfs all-nodes edges v st
+          u-low = get-nat-or 0 u st1.ts-lowlink
+          v-low = get-nat-or 0 v st1.ts-lowlink
+          st2 = TarjanState st1.ts-next-idx st1.ts-indices (hash-map/insert u (min-nat u-low v-low) st1.ts-lowlink) st1.ts-on-stack st1.ts-stack st1.ts-sccs
+      in tarjan-visit-nbrs all-nodes edges u rest st2
+    else if is-on-stack v st then
+      let u-low = get-nat-or 0 u st.ts-lowlink
+          v-idx = get-nat-or 0 v st.ts-indices
+          st1 = TarjanState st.ts-next-idx st.ts-indices (hash-map/insert u (min-nat u-low v-idx) st.ts-lowlink) st.ts-on-stack st.ts-stack st.ts-sccs
+      in tarjan-visit-nbrs all-nodes edges u rest st1
+    else
+      tarjan-visit-nbrs all-nodes edges u rest st
+
+has-self-edge: String -> List RelEdge -> Bool
+has-self-edge u edges = any (\e -> e.edge-from == u && e.edge-dest == u) edges
+
+number-sccs: Nat -> List RelEdge -> List (List String) -> List RelScc
+number-sccs idx edges comps = case comps of
+  [] -> []
+  comp : rest ->
+    let is-rec = case comp of
+          [] -> False
+          [single] -> has-self-edge single edges
+          _ -> True
+    in RelScc idx comp is-rec : number-sccs (idx + 1) edges rest
+
+-- Compute topological bottom-up SCCs over `nodes` and `edges`.
+-- Note: Tarjan pushes each completed child/callee SCC onto `ts-sccs` BEFORE its
+-- caller SCC finishes, so `reverse st-final.ts-sccs` puts lower strata (callees)
+-- first and dependents (callers) after!
+stratify-graph: List String -> List RelEdge -> List RelScc
+stratify-graph nodes edges =
+  let st-final = foldl (\st u -> if is-visited u st then st else tarjan-dfs nodes edges u st) init-tarjan nodes
+  in number-sccs 0 edges (reverse st-final.ts-sccs)
+
+-- ---------------------------------------------------------------------------
+-- Negative-cycle verification (`E-QUERY-STRATIFY` / `E-META-STRATIFY`)
+-- ---------------------------------------------------------------------------
+
+is-neg-pol: EdgePolarity -> Bool
+is-neg-pol p = case p of
+  EdgeNeg -> True
+  EdgePos -> False
+
+-- BFS/DFS shortest path inside `comp` from `start` to `goal` to print an exact cycle trace.
+#[diverges]
+find-scc-path: Nat -> List String -> List RelEdge -> String -> String -> List String -> Option (List (String, String, String))
+find-scc-path fuel comp edges cur goal visited =
+  if fuel == 0 then None
+  else if cur == goal then Some []
+  else
+    let out-edges = filter (\e -> e.edge-from == cur && elem e.edge-dest comp && not (elem e.edge-dest visited)) edges
+    in try-path-edges (saturating-sub fuel 1) comp edges out-edges goal (cur : visited)
+
+#[diverges]
+try-path-edges: Nat -> List String -> List RelEdge -> List RelEdge -> String -> List String -> Option (List (String, String, String))
+try-path-edges fuel comp edges candidates goal visited = case candidates of
+  [] -> None
+  e : rest ->
+    let tag = if is-neg-pol e.edge-pol then "-:" <> e.edge-op else "+"
+    in case find-scc-path fuel comp edges e.edge-dest goal visited of
+      Some suffix -> Some ((e.edge-from, tag, e.edge-dest) : suffix)
+      None -> try-path-edges fuel comp edges rest goal visited
+
+format-cycle-trace: RelEdge -> List String -> List RelEdge -> String
+format-cycle-trace neg-edge comp edges =
+  let u = neg-edge.edge-from
+      v = neg-edge.edge-dest
+      neg-step = u <> " ->[-:" <> neg-edge.edge-op <> "] " <> v
+  in if u == v then neg-step
+     else case find-scc-path 32 comp edges v u [] of
+       None -> neg-step <> " ->[+] " <> u
+       Some steps ->
+         let tail-str = join " " (map (\(_, tag, dst) -> "->[" <> tag <> "] " <> dst) steps)
+         in neg-step <> " " <> tail-str
+
+check-scc-neg: String -> List RelEdge -> RelScc -> List Diagnostic
+check-scc-neg err-code edges scc =
+  let comp = scc.scc-nodes
+      bad-edges = filter (\e -> is-neg-pol e.edge-pol && elem e.edge-from comp && elem e.edge-dest comp) edges
+  in case bad-edges of
+    [] -> []
+    first-bad : _ ->
+      let trace = format-cycle-trace first-bad comp edges
+          msg = err-code <> ": unstratifiable negative/aggregate cycle across `" <> first-bad.edge-op <> "` (" <> trace <> ")"
+      in [Diagnostic "bootstrap.rel" first-bad.edge-span msg]
+
+check-stratification: String -> List RelScc -> List RelEdge -> List Diagnostic
+check-stratification err-code sccs edges =
+  concat-map (check-scc-neg err-code edges) sccs

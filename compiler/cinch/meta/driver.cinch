@@ -11,9 +11,9 @@ import cinch/ast (
   EApp, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EFamilyCon,
   EIf, ELam, ELet, ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject,
   EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, ETypeApp, EVar, Expr,
-  FactCell, FactRow, MetaFact, MetaFnEq, MetaFnSig, MetaLattice, MetaLint, MetaRule, Module, Pat,
-  Program, TApp, TForall, TFun, TFunEff, TName, TUsageArrow, TUsing, TypeExpr, TypeParam,
-  decl-spine, decls-of, module-decls
+  FactCell, FactRow, MetaFact, MetaFnEq, MetaFnSig, MetaInsert, MetaLattice, MetaLint, MetaRule,
+  Module, Pat, Program, TApp, TForall, TFun, TFunEff, TName, TUsageArrow, TUsing, TypeExpr,
+  TypeParam, decl-spine, decls-of, module-decls
 )
 import cinch/ast as ast
 import cinch/core/ops (CoreDefinition)
@@ -27,14 +27,15 @@ import cinch/meta/tables (
 )
 import cinch/meta/tables (populate-resolved-instances, reflect-generated-instances)
 import cinch/meta/types (
-  MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVList, MVModulePath, MVNat, MVSpan, MVString,
-  MVSymbol, MVTypeDeclAst, MVTypeExpr, MVValueDeclAst, MetaSiteCtx, MetaTableStore, MetaVal,
-  empty-table-store, has-meta-work, meta-val-eq, table-insert-row, table-replace-rows, table-rows,
-  table-total-rows
+  MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVList, MVModulePath, MVNat, MVOption, MVSpan,
+  MVString, MVSymbol, MVTypeDeclAst, MVTypeExpr, MVValueDeclAst, MetaSiteCtx, MetaTableStore,
+  MetaVal, empty-table-store, has-meta-work, meta-val-eq, table-insert-row, table-insert-val,
+  table-replace-rows, table-rows, table-total-rows
 )
 import cinch/meta/types (normalize-table-name)
 import cinch/parse (parse-generated-declarations)
 import cinch/parse/token (Fix)
+import cinch/rel/engine (run-rel-pipeline)
 import cinch/report (Diagnostic)
 import data/bool (not)
 import data/bytes
@@ -90,8 +91,8 @@ data MetaOutput = {
   mo-errors: List Diagnostic,
 }
 
--- | Execute all Step 1/2 relational rules and return the converged table store
--- alongside the rewritten program, notes, and diagnostics.
+-- | Execute all Step 1/2 relational rules, `meta insert` strata, `meta/attr` tables,
+-- `.rodata` CSR table reification, and runtime `query` lowering.
 run-meta-inspection: Program -> HashMap String Bytes -> (Program, MetaTableStore, List String, List Diagnostic)
 run-meta-inspection prog loaded-snaps =
   if not (has-meta-work prog) then (prog, empty-table-store, [], [])
@@ -102,9 +103,10 @@ run-meta-inspection prog loaded-snaps =
     let quote-args-errs = check-typed-quote-args-mods (prog.modules) []
         allow-gov-errs = check-inline-allow-governance loaded-snaps (prog.modules)
         store2 = insert-fact-decls fn-env prog store1
-        store3 = run-rules-fixpoint 8 fn-env (prog.modules) store2
+        parse-gen-insts = \rows -> filter-map generated-instances (tag-origin-rows (prog.modules) rows)
+        (rel-prog, store3, rel-errs) = run-rel-pipeline fn-env reads-resolution parse-gen-insts prog store2
         cap-errs = check-manifest-capabilities loaded-snaps store3
-    in case materialize-sinks fn-env prog store3 (snap-errs <> quote-args-errs <> allow-gov-errs <> cap-errs) of
+    in case materialize-sinks fn-env rel-prog store3 (snap-errs <> quote-args-errs <> allow-gov-errs <> rel-errs <> cap-errs) of
       (updated, notes, errors) ->
         if not (any (\m -> any late-lint (module-decls m)) (updated.modules)) then (updated, store3, notes, errors)
         else let frozen = filter-map freeze-input (to-list loaded-snaps)
@@ -133,7 +135,7 @@ reads-resolution expr = case expr of
   EBind _ _ rhs -> reads-resolution rhs
   EApp _ fn arg -> reads-resolution fn || reads-resolution arg
   EBin _ _ l r -> reads-resolution l || reads-resolution r
-  EVar _ n -> normalize-table-name n == "meta/resolved-instances"
+  EVar _ n -> normalize-table-name n == "meta/resolved-instances" || n == "resolved-instances"
   ECon _ n _ -> normalize-table-name n == "meta/resolved-instances"
   ERecord _ n _ -> normalize-table-name n == "meta/resolved-instances"
   _ -> False
@@ -141,6 +143,7 @@ reads-resolution expr = case expr of
 late-lint: Decl -> Bool
 late-lint d = case d of
   DMeta _ (MetaLint _ _ _ body _) -> reads-resolution body
+  DMeta _ (MetaInsert _ _ _ rows-e) -> reads-resolution rows-e
   _ -> False
 
 retain-lint-inputs: List (String, String) -> Module -> Module
@@ -153,12 +156,29 @@ retain-lint-input: List (String, String) -> Decl -> Decl
 retain-lint-input snaps d = case d of
   DMeta sp (MetaLint s scoped n body _) | reads-resolution body ->
     DMeta sp (MetaLint s scoped n body (Some snaps))
+  DMeta sp (MetaInsert s scoped tbl-e rows-e) | reads-resolution rows-e ->
+    let wrapped = EApp sp (EApp sp (EVar sp "__late_meta_insert__") tbl-e) rows-e
+    in DMeta sp (MetaLint s scoped "__late_insert__" wrapped (Some snaps))
   _ -> d
 
 resolution-lints: Module -> List (String, Span, Expr, List (String, String))
 resolution-lints m = filter-map (\d -> case d of
   DMeta sp (MetaLint _ _ _ body (Some snaps)) -> Some (m.name, sp, body, snaps)
   _ -> None) (module-decls m)
+
+eval-late-lint-item: MetaFnEnv -> MetaTableStore -> (String, Span, Expr, List (String, String)) -> MetaTableStore
+eval-late-lint-item env store (owner, sp, body, _) = case body of
+  EApp _ (EApp _ (EVar _ "__late_meta_insert__") tbl-e) rows-e ->
+    let tname = case tbl-e of
+          EVar _ raw ->
+            let norm = normalize-table-name raw
+            in if norm == "diagnostics" then "compiler/Diagnostic" else norm
+          _ -> "compiler/Diagnostic"
+        st = MetaEvalState env store (MetaSiteCtx owner sp)
+        (mv, _) = eval-meta-expr 20000 st [] rows-e
+        vals = case mv of MVList xs -> xs; MVOption (Some x) -> [x]; _ -> []
+    in foldl (\acc v -> table-insert-val owner tname v acc) store vals
+  _ -> eval-rule-body 20000 (MetaEvalState env store (MetaSiteCtx owner sp)) body
 
 run-resolution-lints: Program -> List CoreDefinition -> List Diagnostic
 run-resolution-lints prog defs =
@@ -173,8 +193,7 @@ run-resolution-lints prog defs =
           facts = insert-fact-decls env prog reflected
           rules = run-rules-fixpoint 8 env (prog.modules) facts
           rows = populate-resolved-instances defs rules
-          checked = foldl (\store (owner, sp, body, _) ->
-            eval-rule-body 20000 (MetaEvalState env store (MetaSiteCtx owner sp)) body) rows lints
+          checked = foldl (eval-late-lint-item env) rows lints
           (_, diagnostics) = collect-diag-rows (table-rows "compiler/Diagnostic" checked) [] []
       in errors <> check-manifest-capabilities snaps checked <> diagnostics
 

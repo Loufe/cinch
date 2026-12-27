@@ -1553,6 +1553,10 @@ impl Decl {
                     for (_, val) in options { val.visit_types_mut(visit); }
                     if let Some(src) = source { src.visit_types_mut(visit); }
                 }
+                MetaDecl::Insert { table, rows, .. } => {
+                    table.visit_types_mut(visit);
+                    rows.visit_types_mut(visit);
+                }
             },
             Decl::ValueSig { ty, .. } => ty.visit_mut(visit),
             Decl::Equation { eq, .. } => std::sync::Arc::make_mut(eq).visit_types_mut(visit),
@@ -2058,6 +2062,11 @@ pub enum MetaDecl {
         source: Option<Term>,
         span: Span,
     },
+    Insert {
+        table: Term,
+        rows: Term,
+        span: Span,
+    },
 }
 
 impl MetaDecl {
@@ -2072,7 +2081,8 @@ impl MetaDecl {
             | MetaDecl::FnSig { span, .. }
             | MetaDecl::Fact { span, .. }
             | MetaDecl::UseMeta { span, .. }
-            | MetaDecl::Snapshot { span, .. } => *span,
+            | MetaDecl::Snapshot { span, .. }
+            | MetaDecl::Insert { span, .. } => *span,
             MetaDecl::FnEq { eq } => eq.span,
         }
     }
@@ -2940,6 +2950,10 @@ pub fn collect_decl_refs(d: &Decl, out: &mut Vec<RefSite>) {
                     out.push(ref_of_path(RefKind::Type, &t.segments, t.span()));
                 }
                 if let Some(s) = source { collect_term_refs(s, out); }
+            }
+            MetaDecl::Insert { table, rows, .. } => {
+                collect_term_refs(table, out);
+                collect_term_refs(rows, out);
             }
         },
         Decl::Prop(p) => {
@@ -4825,6 +4839,11 @@ fn hyg_decl_scoped(d: &Decl, cx: &mut HygCx, sc: &mut HygScope) -> Result<Decl> 
                         span: *span,
                     }
                 }
+                MetaDecl::Insert { table, rows, span } => MetaDecl::Insert {
+                    table: hyg_term(table, cx, sc)?,
+                    rows: hyg_term(rows, cx, sc)?,
+                    span: *span,
+                },
             };
             Decl::Meta(meta)
         }
@@ -5883,6 +5902,11 @@ pub fn subst_holes_decl(d: &Decl, vals: &[Term]) -> Decl {
                     source: source.as_ref().map(|s| subst_holes(s, vals)),
                     span: *span,
                 },
+                MetaDecl::Insert { table, rows, span } => MetaDecl::Insert {
+                    table: subst_holes(table, vals),
+                    rows: subst_holes(rows, vals),
+                    span: *span,
+                },
                 MetaDecl::Lattice { .. } | MetaDecl::Attr { .. } | MetaDecl::FnSig { .. } => meta.clone(),
             };
             Decl::Meta(meta)
@@ -6564,6 +6588,10 @@ fn collect_decl_holes_inner(d: &mut Decl, holes: &mut Vec<HoleExpr>, name_holes:
             MetaDecl::Snapshot { options, source, .. } => {
                 for (_, val) in options { collect_template_holes_with_macros(val, holes, false); }
                 if let Some(s) = source { collect_template_holes_with_macros(s, holes, false); }
+            }
+            MetaDecl::Insert { table, rows, .. } => {
+                collect_template_holes_with_macros(table, holes, false);
+                collect_template_holes_with_macros(rows, holes, false);
             }
             MetaDecl::Lattice { .. } | MetaDecl::Attr { .. } => {}
         },

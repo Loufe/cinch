@@ -1,0 +1,1205 @@
+-- | cinch/rel/plan: relational comprehension optimizer (conjunction splitting,
+-- filter pushdown, equi-join `by` lifting, `W-QUERY-CARTESIAN` detection,
+-- 3-way cyclic Leapfrog WCOJ triangle lowering), `.rodata` CSR probe + `one`
+-- fusion, and stratified runtime `query` fixed-point lowering.
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DData, DDecl, DFun, DGeneratedGroup, DImport, DInlineHint, DInstance, DRecord, DSig, Decl, EAlt,
+  EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, ECase, ECon, EDo, EDoLet, EIf, ELam, ELet,
+  ELetRec, ELetScope, EList, ELocalEnd, ELocalGroup, ELocalMemo, ELocalSignature, ELocalStrict,
+  ENeg, EOptic, EOpticEnd, EProject, ERecord, ERecordField, ERecordInit, ERecordSpread,
+  ETemplateScope, ETuple, ETypeApp, EVar, Expr, Module, OpticField, PArg, PArgsEnd, PTuple, PVar,
+  PWild, Pat, TApp, TArg, TArgsEnd, TForall, TFun, TFunEff, TName, TUsageArrow, TUsing, TypeExpr,
+  decl-spine, decls-of, expr-span, module-decls, pat-span
+)
+import cinch/ast as ast
+import cinch/rel/stratify (check-stratification, extract-rel-edges, stratify-graph)
+import cinch/rel/types (
+  CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
+  CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, QueryDefInfo, QuerySummaryKind, RelEdge,
+  RelScc, SummaryFold, SummaryFoldWiden, SummaryMax, SummaryMin, SummaryRel
+)
+import cinch/report (Diagnostic)
+import data/bool (not)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (
+  Cons, List, Nil, all, any, concat-map, elem, filter, filter-map, find, foldl, foldr, length-nat,
+  lookup, map, reverse, zip
+)
+import data/nat
+import data/option (None, Option, Some)
+import text/lex/token (Span)
+import text/scan (string-contains, string-ends-with, string-split-on, string-starts-with)
+
+export optimize-rel-expr, collect-indexed-columns, rewrite-csr-probes
+export lower-module-queries, lower-expr-local-queries
+export ensure-rel-helper-imports
+
+-- ---------------------------------------------------------------------------
+-- Small AST builders & name utilities
+-- ---------------------------------------------------------------------------
+
+q-helper: Span -> String -> Expr
+q-helper sp member = EVar sp ("__cinch_rel_q/" <> member)
+
+t-helper: Span -> String -> Expr
+t-helper sp member = EVar sp ("__cinch_rel_t/" <> member)
+
+mk-app2: Span -> Expr -> Expr -> Expr -> Expr
+mk-app2 sp fn a b = EApp sp (EApp sp fn a) b
+
+mk-app3: Span -> Expr -> Expr -> Expr -> Expr -> Expr
+mk-app3 sp fn a b c = EApp sp (mk-app2 sp fn a b) c
+
+mk-app4: Span -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr
+mk-app4 sp fn a b c d = EApp sp (mk-app3 sp fn a b c) d
+
+mk-app5: Span -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr
+mk-app5 sp fn a b c d e = EApp sp (mk-app4 sp fn a b c d) e
+
+mk-field-optic: Span -> String -> Expr
+mk-field-optic sp col = EOptic sp (OpticField col) (EOpticEnd sp)
+
+arg-spine-list: Expr -> List Expr
+arg-spine-list sp = case sp of
+  EArg _ x rest -> x : arg-spine-list rest
+  _ -> []
+
+list-to-arg-spine: Span -> List Expr -> Expr
+list-to-arg-spine sp xs = foldr (EArg sp) (EArgsEnd sp) xs
+
+pats-to-spine: Span -> List Pat -> Pat
+pats-to-spine sp ps = foldr (PArg sp) (PArgsEnd sp) ps
+
+spine-to-pats: Pat -> List Pat
+spine-to-pats p = case p of
+  PArg _ x rest -> x : spine-to-pats rest
+  _ -> []
+
+last-seg: String -> String
+last-seg s =
+  let p1 = last-of s (string-split-on "/" s)
+  in last-of p1 (string-split-on "." p1)
+
+last-of: String -> List String -> String
+last-of fallback xs = case xs of
+  [] -> fallback
+  [x] -> x
+  _ : rest -> last-of fallback rest
+
+is-named-call: String -> Expr -> Bool
+is-named-call want fn-e = case fn-e of
+  EVar _ raw -> last-seg raw == want
+  ETypeApp _ inner _ -> is-named-call want inner
+  _ -> False
+
+extract-field-getter: Expr -> Option String
+extract-field-getter expr = case expr of
+  EOptic _ (OpticField col) (EOpticEnd _) -> Some col
+  ELam _ [PVar _ v] (EProject _ (EVar _ v2) col) | v == v2 -> Some col
+  _ -> None
+
+-- Match `by (.col) want src` or `src |> by (.col) want`.
+match-by-call: Expr -> Option (Span, String, Expr, Expr)
+match-by-call expr = case expr of
+  EApp sp (EApp _ (EApp _ fn proj-e) want-e) src-e | is-named-call "by" fn ->
+    case extract-field-getter proj-e of
+      Some col -> Some (sp, col, want-e, src-e)
+      None -> None
+  EBin sp "|>" src-e (EApp _ (EApp _ fn proj-e) want-e) | is-named-call "by" fn ->
+    case extract-field-getter proj-e of
+      Some col -> Some (sp, col, want-e, src-e)
+      None -> None
+  _ -> None
+
+match-guard-call: Expr -> Option (Span, Expr)
+match-guard-call stmt = case stmt of
+  EApp sp fn cond | is-named-call "guard" fn -> Some (sp, cond)
+  EBin sp "$" fn cond | is-named-call "guard" fn -> Some (sp, cond)
+  _ -> None
+
+match-pure-call: Expr -> Option (Span, Expr)
+match-pure-call stmt = case stmt of
+  EApp sp fn val | is-named-call "pure" fn || is-named-call "singleton" fn -> Some (sp, val)
+  EBin sp "$" fn val | is-named-call "pure" fn || is-named-call "singleton" fn -> Some (sp, val)
+  _ -> None
+
+-- Collect free variable names mentioned in `expr` (conservative syntactic set).
+#[diverges]
+free-vars: Expr -> List String
+free-vars expr = case expr of
+  EVar _ n -> [n]
+  EProject _ b _ -> free-vars b
+  EApp _ f a -> free-vars f <> free-vars a
+  EBin _ _ l r -> free-vars l <> free-vars r
+  ENeg _ x -> free-vars x
+  EIf _ c y n -> free-vars c <> free-vars y <> free-vars n
+  ETuple _ xs -> concat-map free-vars (arg-spine-list xs)
+  EList _ xs -> concat-map free-vars (arg-spine-list xs)
+  ECon _ _ xs -> concat-map free-vars (arg-spine-list xs)
+  ERecord _ _ fs -> free-vars fs
+  ERecordField _ _ v r -> free-vars v <> free-vars r
+  ERecordInit _ p vo r ->
+    let ve = case vo of
+          Some v -> free-vars v
+          None -> (case p of [single] -> [single]; _ -> [])
+    in ve <> free-vars r
+  ERecordSpread _ b fs -> free-vars b <> free-vars fs
+  ELam _ ps body ->
+    let bound = concat-map pat-vars ps
+    in filter (\v -> not (elem v bound)) (free-vars body)
+  EDo _ stmts -> free-vars-do stmts
+  EAnn _ x _ -> free-vars x
+  ETypeApp _ x _ -> free-vars x
+  _ -> []
+
+#[diverges]
+free-vars-do: Expr -> List String
+free-vars-do stmts = case stmts of
+  EArg _ (EBind _ nm rhs) rest ->
+    free-vars rhs <> filter (\v -> v /= nm) (free-vars-do rest)
+  EArg _ s rest -> free-vars s <> free-vars-do rest
+  _ -> []
+
+#[diverges]
+pat-vars: Pat -> List String
+pat-vars p = case p of
+  PVar _ n -> [n]
+  PTuple _ xs -> concat-map pat-vars (spine-to-pats xs)
+  PArg _ x r -> pat-vars x <> pat-vars r
+  _ -> []
+
+-- ---------------------------------------------------------------------------
+-- 1. Conjunction splitting, filter pushdown, equi-join `by` lifting & WCOJ
+-- ---------------------------------------------------------------------------
+
+split-conjuncts: Expr -> List Expr
+split-conjuncts cond = case cond of
+  EBin _ "&&" a b -> split-conjuncts a <> split-conjuncts b
+  _ -> [cond]
+
+flatten-do-guards: List Expr -> List Expr
+flatten-do-guards stmts = case stmts of
+  [] -> []
+  s : rest -> case match-guard-call s of
+    Some (gsp, cond) ->
+      let parts = split-conjuncts cond
+      in map (\c -> EApp gsp (q-helper gsp "guard") c) parts <> flatten-do-guards rest
+    None -> s : flatten-do-guards rest
+
+-- Match `binder.col == other` or `other == binder.col` where `other` uses only `earlier-bound`.
+match-equi-for-binder: String -> List String -> Expr -> Option (String, Expr)
+match-equi-for-binder binder earlier-bound guard-stmt = case match-guard-call guard-stmt of
+  Some (_, EBin _ "==" lhs rhs) ->
+    case lhs of
+      EProject _ (EVar _ b) col | b == binder && expr-only-uses earlier-bound rhs binder ->
+        Some (col, rhs)
+      _ -> case rhs of
+        EProject _ (EVar _ b) col | b == binder && expr-only-uses earlier-bound lhs binder ->
+          Some (col, lhs)
+        _ -> None
+  _ -> None
+
+expr-only-uses: List String -> Expr -> String -> Bool
+expr-only-uses earlier expr forbidden =
+  let fvs = free-vars expr
+  in not (elem forbidden fvs) && all (\v -> elem v earlier || not (is-local-var-cand v)) fvs
+
+is-local-var-cand: String -> Bool
+is-local-var-cand s = not (string-contains "/" s) && not (string-contains "." s)
+
+-- Try 3-way cyclic triangle WCOJ recognition on `[b1 <- r1, b2 <- r2, b3 <- r3, ...guards..., pure out]`.
+-- Triangle pattern:
+--   `e1` on `r1` with fields `(s1, d1)`
+--   `e2` on `r2` with fields `(s2, d2)` where `e2.s2 == e1.d1`
+--   `e3` on `r3` with fields `(s3, d3)` where `e3.s3 == e1.s1` and `e2.d2 == e3.d3`
+try-wcoj-triangle: Span -> List Expr -> Option Expr
+try-wcoj-triangle sp stmts = case stmts of
+  (EBind _ b1 raw1) : (EBind _ b2 raw2) : (EBind _ b3 raw3) : tail ->
+    if b1 == b2 || b2 == b3 || b1 == b3 then None
+    else
+      let (r1, pre1) = unwrap-by-eq b1 raw1
+          (r2, pre2) = unwrap-by-eq b2 raw2
+          (r3, pre3) = unwrap-by-eq b3 raw3
+          (guards, final-opt) = split-guards-and-pure tail
+      in case final-opt of
+        None -> None
+        Some out-expr ->
+          let pre = pre1 <> pre2 <> pre3
+              eqs = pre <> filter-map extract-proj-eq guards
+          in if length-nat eqs /= 3 || length-nat guards + length-nat pre /= 3 then None
+             else match-triangle-eqs sp b1 r1 b2 r2 b3 r3 eqs out-expr
+  _ -> None
+
+unwrap-by-eq: String -> Expr -> (Expr, List ((String, String), (String, String)))
+unwrap-by-eq binder src = case match-by-call src of
+  Some (_, col, EProject _ (EVar _ ob) ocol, base-src) ->
+    (base-src, [((binder, col), (ob, ocol))])
+  _ -> (src, [])
+
+split-guards-and-pure: List Expr -> (List Expr, Option Expr)
+split-guards-and-pure stmts = case stmts of
+  [last-s] -> case match-pure-call last-s of
+    Some (_, out-e) -> ([], Some out-e)
+    None -> ([], None)
+  g : rest -> case match-guard-call g of
+    Some (_, c) ->
+      let (gs, fin) = split-guards-and-pure rest
+      in (c : gs, fin)
+    None -> ([], None)
+  [] -> ([], None)
+
+extract-proj-eq: Expr -> Option ((String, String), (String, String))
+extract-proj-eq cond = case cond of
+  EBin _ "==" (EProject _ (EVar _ b1) c1) (EProject _ (EVar _ b2) c2) ->
+    Some ((b1, c1), (b2, c2))
+  _ -> None
+
+find-pair-eq: String -> String -> List ((String, String), (String, String)) -> Option (String, String)
+find-pair-eq x y eqs = case eqs of
+  [] -> None
+  ((a, ca), (b, cb)) : rest ->
+    if a == x && b == y then Some (ca, cb)
+    else if a == y && b == x then Some (cb, ca)
+    else find-pair-eq x y rest
+
+match-triangle-eqs:
+  Span ->
+  String -> Expr ->
+  String -> Expr ->
+  String -> Expr ->
+  List ((String, String), (String, String)) ->
+  Expr ->
+  Option Expr
+match-triangle-eqs sp b1 r1 b2 r2 b3 r3 eqs out-expr =
+  case (find-pair-eq b1 b2 eqs, find-pair-eq b2 b3 eqs, find-pair-eq b1 b3 eqs) of
+    (Some (d1, s2), Some (d2, d3), Some (s1, s3)) ->
+      if s1 == d1 || s2 == d2 || s3 == d3 then None
+      else case rewrite-triangle-out [(b1, s1, "__wcoj_a"), (b1, d1, "__wcoj_b"), (b2, s2, "__wcoj_b"), (b2, d2, "__wcoj_c"), (b3, s3, "__wcoj_a"), (b3, d3, "__wcoj_c")] [b1, b2, b3] out-expr of
+        None -> None
+        Some clean-out ->
+          let to-l = \e -> EApp sp (q-helper sp "to-list") e
+              lam = ELam sp [PVar sp "__wcoj_a", PVar sp "__wcoj_b", PVar sp "__wcoj_c"] clean-out
+              call0 = q-helper sp "solve-wcoj-triangles"
+              c1 = mk-app3 sp call0 (mk-field-optic sp s1) (mk-field-optic sp d1) (to-l r1)
+              c2 = mk-app3 sp c1 (mk-field-optic sp s2) (mk-field-optic sp d2) (to-l r2)
+              c3 = mk-app4 sp c2 (mk-field-optic sp s3) (mk-field-optic sp d3) (to-l r3) lam
+          in Some c3
+    _ -> None
+
+-- Rewrite `e1.src` -> `__wcoj_a`, etc.; fail (`None`) if raw `e1`, `e2`, or `e3` escapes unprojected.
+#[diverges]
+rewrite-triangle-out: List (String, String, String) -> List String -> Expr -> Option Expr
+rewrite-triangle-out mapping binders expr = case expr of
+  EProject sp (EVar _ b) col ->
+    case find (\(mb, mc, _) -> mb == b && mc == col) mapping of
+      Some (_, _, rep) -> Some (EVar sp rep)
+      None -> if elem b binders then None else Some expr
+  EVar _ v -> if elem v binders then None else Some expr
+  EApp sp f a -> case (rewrite-triangle-out mapping binders f, rewrite-triangle-out mapping binders a) of
+    (Some f1, Some a1) -> Some (EApp sp f1 a1)
+    _ -> None
+  EBin sp op l r -> case (rewrite-triangle-out mapping binders l, rewrite-triangle-out mapping binders r) of
+    (Some l1, Some r1) -> Some (EBin sp op l1 r1)
+    _ -> None
+  ETuple sp xs -> case rewrite-triangle-list mapping binders (arg-spine-list xs) of
+    Some xs1 -> Some (ETuple sp (list-to-arg-spine sp xs1))
+    None -> None
+  EList sp xs -> case rewrite-triangle-list mapping binders (arg-spine-list xs) of
+    Some xs1 -> Some (EList sp (list-to-arg-spine sp xs1))
+    None -> None
+  ECon sp nm xs -> case rewrite-triangle-list mapping binders (arg-spine-list xs) of
+    Some xs1 -> Some (ECon sp nm (list-to-arg-spine sp xs1))
+    None -> None
+  ERecord sp nm fs -> case rewrite-triangle-out mapping binders fs of
+    Some fs1 -> Some (ERecord sp nm fs1)
+    None -> None
+  ERecordInit sp p (Some v) rest -> case (rewrite-triangle-out mapping binders v, rewrite-triangle-out mapping binders rest) of
+    (Some v1, Some r1) -> Some (ERecordInit sp p (Some v1) r1)
+    _ -> None
+  ERecordField sp nm v rest -> case (rewrite-triangle-out mapping binders v, rewrite-triangle-out mapping binders rest) of
+    (Some v1, Some r1) -> Some (ERecordField sp nm v1 r1)
+    _ -> None
+  EArgsEnd _ -> Some expr
+  _ -> if any (\b -> elem b (free-vars expr)) binders then None else Some expr
+
+rewrite-triangle-list: List (String, String, String) -> List String -> List Expr -> Option (List Expr)
+rewrite-triangle-list mapping binders xs = case xs of
+  [] -> Some []
+  x : rest -> case (rewrite-triangle-out mapping binders x, rewrite-triangle-list mapping binders rest) of
+    (Some x1, Some r1) -> Some (x1 : r1)
+    _ -> None
+
+-- Lift `guard (r.col == expr)` into `r <- by (.col) expr src` and push single-table guards early.
+#[diverges]
+lift-and-push-stmts: List String -> List Expr -> List Expr
+lift-and-push-stmts bound stmts = case stmts of
+  [] -> []
+  (EBind bsp binder rhs) : rest ->
+    let already-by = case match-by-call rhs of Some _ -> True; None -> False
+        (upgraded-rhs, rest1) =
+          if already-by then (rhs, rest)
+          else pick-first-equi bsp binder bound rhs rest []
+        bound1 = binder : bound
+        (ready-guards, rest2) = partition-ready-guards bound1 rest1 [] []
+    in (EBind bsp binder upgraded-rhs) : (ready-guards <> lift-and-push-stmts bound1 rest2)
+  s : rest -> s : lift-and-push-stmts bound rest
+
+pick-first-equi: Span -> String -> List String -> Expr -> List Expr -> List Expr -> (Expr, List Expr)
+pick-first-equi bsp binder earlier rhs remaining acc = case remaining of
+  [] -> (rhs, reverse acc)
+  [final-s] -> (rhs, reverse acc <> [final-s])
+  s : more -> case match-equi-for-binder binder earlier s of
+    Some (col, key-e) ->
+      let lifted = mk-app3 bsp (q-helper bsp "by") (mk-field-optic bsp col) key-e rhs
+      in (lifted, reverse acc <> more)
+    None -> pick-first-equi bsp binder earlier rhs more (s : acc)
+
+partition-ready-guards: List String -> List Expr -> List Expr -> List Expr -> (List Expr, List Expr)
+partition-ready-guards bound remaining ready-acc other-acc = case remaining of
+  [] -> (reverse ready-acc, reverse other-acc)
+  [final-s] -> (reverse ready-acc, reverse (final-s : other-acc))
+  s : more -> case match-guard-call s of
+    Some (_, cond) ->
+      let fvs = filter is-local-var-cand (free-vars cond)
+      in if all (\v -> elem v bound) fvs then
+           partition-ready-guards bound more (s : ready-acc) other-acc
+         else
+           partition-ready-guards bound more ready-acc (s : other-acc)
+    None ->
+      -- Stop pushing guards past let/bind boundaries that might shadow names.
+      (reverse ready-acc, reverse other-acc <> (s : more))
+
+optimize-do-block: Bool -> Span -> Expr -> Expr
+optimize-do-block allow-wcoj sp raw-stmts =
+  let stmts0 = flatten-do-guards (arg-spine-list raw-stmts)
+      is-rel = any (\s -> case match-guard-call s of Some _ -> True; None -> False) stmts0
+        || (case reverse stmts0 of last-s : _ -> (case match-pure-call last-s of Some _ -> True; None -> False); [] -> False)
+  in if not is-rel then EDo sp raw-stmts
+     else case (if allow-wcoj then try-wcoj-triangle sp stmts0 else None) of
+       Some wcoj-call -> wcoj-call
+       None ->
+         let stmts1 = lift-and-push-stmts [] stmts0
+         in EDo sp (list-to-arg-spine sp stmts1)
+
+#[diverges]
+optimize-rel-expr: Bool -> Expr -> Expr
+optimize-rel-expr allow-wcoj expr = case expr of
+  EDo sp stmts ->
+    let inner = map-arg-spine (optimize-rel-expr allow-wcoj) stmts
+    in optimize-do-block allow-wcoj sp inner
+  EApp sp f a -> EApp sp (optimize-rel-expr allow-wcoj f) (optimize-rel-expr allow-wcoj a)
+  EBin sp op l r -> EBin sp op (optimize-rel-expr allow-wcoj l) (optimize-rel-expr allow-wcoj r)
+  ELam sp ps b -> ELam sp ps (optimize-rel-expr allow-wcoj b)
+  ELet sp bs b -> ELet sp (optimize-rel-expr allow-wcoj bs) (optimize-rel-expr allow-wcoj b)
+  ELetRec sp bs b -> ELetRec sp (optimize-rel-expr allow-wcoj bs) (optimize-rel-expr allow-wcoj b)
+  ELetScope sp b -> ELetScope sp (optimize-rel-expr allow-wcoj b)
+  ELocalGroup sp bs b -> ELocalGroup sp (optimize-rel-expr allow-wcoj bs) (optimize-rel-expr allow-wcoj b)
+  ELocalStrict sp p v r -> ELocalStrict sp p (optimize-rel-expr allow-wcoj v) (optimize-rel-expr allow-wcoj r)
+  EBinding sp n v r -> EBinding sp n (optimize-rel-expr allow-wcoj v) (optimize-rel-expr allow-wcoj r)
+  EBind sp n v -> EBind sp n (optimize-rel-expr allow-wcoj v)
+  EIf sp c y n -> EIf sp (optimize-rel-expr allow-wcoj c) (optimize-rel-expr allow-wcoj y) (optimize-rel-expr allow-wcoj n)
+  ECase sp s alts -> ECase sp (optimize-rel-expr allow-wcoj s) (optimize-rel-expr allow-wcoj alts)
+  EAlt sp p b r -> EAlt sp p (optimize-rel-expr allow-wcoj b) (optimize-rel-expr allow-wcoj r)
+  ETemplateScope sp tag b -> ETemplateScope sp tag (optimize-rel-expr allow-wcoj b)
+  _ -> expr
+
+map-arg-spine: (Expr -> Expr) -> Expr -> Expr
+map-arg-spine f sp = case sp of
+  EArg s x rest -> EArg s (f x) (map-arg-spine f rest)
+  _ -> sp
+
+-- ---------------------------------------------------------------------------
+-- 2. Projected column discovery & `.rodata` CSR `by-csr` / `one-by-csr` fusion
+-- ---------------------------------------------------------------------------
+
+-- Discover every `(table-key, col-name)` queried via `by .col want tbl` across `expr`.
+#[diverges]
+collect-indexed-columns: (String -> Option String) -> Expr -> List (String, String)
+collect-indexed-columns resolve-tbl expr =
+  let here = case match-by-call expr of
+        Some (_, col, _, EVar _ raw-tbl) ->
+          case resolve-tbl raw-tbl of
+            Some tkey -> [(tkey, col)]
+            None -> []
+        _ -> []
+  in here <> collect-indexed-children resolve-tbl expr
+
+#[diverges]
+collect-indexed-children: (String -> Option String) -> Expr -> List (String, String)
+collect-indexed-children resolve-tbl expr = case expr of
+  EApp _ f a -> collect-indexed-columns resolve-tbl f <> collect-indexed-columns resolve-tbl a
+  EBin _ _ l r -> collect-indexed-columns resolve-tbl l <> collect-indexed-columns resolve-tbl r
+  ELam _ _ b -> collect-indexed-columns resolve-tbl b
+  ELet _ bs b -> collect-indexed-columns resolve-tbl bs <> collect-indexed-columns resolve-tbl b
+  ELetRec _ bs b -> collect-indexed-columns resolve-tbl bs <> collect-indexed-columns resolve-tbl b
+  ELetScope _ b -> collect-indexed-columns resolve-tbl b
+  ELocalGroup _ bs b -> collect-indexed-columns resolve-tbl bs <> collect-indexed-columns resolve-tbl b
+  ELocalStrict _ _ v r -> collect-indexed-columns resolve-tbl v <> collect-indexed-columns resolve-tbl r
+  EBinding _ _ v r -> collect-indexed-columns resolve-tbl v <> collect-indexed-columns resolve-tbl r
+  EDo _ stmts -> concat-map (collect-indexed-columns resolve-tbl) (arg-spine-list stmts)
+  EBind _ _ v -> collect-indexed-columns resolve-tbl v
+  EIf _ c y n -> collect-indexed-columns resolve-tbl c <> collect-indexed-columns resolve-tbl y <> collect-indexed-columns resolve-tbl n
+  ECase _ s alts -> collect-indexed-columns resolve-tbl s <> collect-indexed-columns resolve-tbl alts
+  EAlt _ _ b r -> collect-indexed-columns resolve-tbl b <> collect-indexed-columns resolve-tbl r
+  ETuple _ xs -> concat-map (collect-indexed-columns resolve-tbl) (arg-spine-list xs)
+  EList _ xs -> concat-map (collect-indexed-columns resolve-tbl) (arg-spine-list xs)
+  ETemplateScope _ _ b -> collect-indexed-columns resolve-tbl b
+  _ -> []
+
+csr-hash-helper-name: CsrKeyScalar -> String
+csr-hash-helper-name sc = case sc of
+  CsrKeyString -> "csr-hash-string"
+  CsrKeyInt -> "csr-hash-int"
+  CsrKeyNat -> "csr-hash-nat"
+  CsrKeyBool -> "csr-hash-bool"
+  CsrKeyChar -> "csr-hash-char"
+  CsrKeySymbol -> "csr-hash-symbol"
+  CsrKeyBytes -> "csr-hash-bytes"
+  CsrKeyI64 -> "csr-hash-i64"
+  CsrKeyU64 -> "csr-hash-u64"
+
+lookup-table-csr-col: String -> String -> List IndexedTableSpec -> Option CsrKeyScalar
+lookup-table-csr-col tkey col specs = case find (\s -> s.its-tbl-key == tkey) specs of
+  None -> None
+  Some it -> lookup col it.its-cols
+
+match-one-call: Expr -> Option (Span, Expr)
+match-one-call expr = case expr of
+  EApp sp fn arg | is-named-call "one" fn -> Some (sp, arg)
+  EBin sp "|>" arg fn | is-named-call "one" fn -> Some (sp, arg)
+  EBin sp "$" fn arg | is-named-call "one" fn -> Some (sp, arg)
+  _ -> None
+
+-- Match `do r <- <by-call>; pure <out>` for single-row `one-by-csr` zero-allocation fusion.
+match-single-by-do: Expr -> Option (Span, String, Expr, Expr, String, Expr)
+match-single-by-do expr = case expr of
+  EDo _ (EArg _ (EBind _ binder by-e) (EArg _ final-s (EArgsEnd _))) ->
+    case (match-by-call by-e, match-pure-call final-s) of
+      (Some (bsp, col, want-e, tbl-e), Some (_, out-e)) ->
+        Some (bsp, col, want-e, tbl-e, binder, out-e)
+      _ -> None
+  _ -> None
+
+#[diverges]
+rewrite-csr-probes: (String -> Option String) -> List IndexedTableSpec -> Expr -> Expr
+rewrite-csr-probes resolve-tbl specs expr =
+  case match-one-call expr of
+    Some (osp, inner) ->
+      case match-single-by-do inner of
+        Some (bsp, col, want-e, EVar tsp raw-tbl, binder, out-e) ->
+          case resolve-tbl raw-tbl of
+            Some tkey -> case lookup-table-csr-col tkey col specs of
+              Some sc ->
+                let want1 = rewrite-csr-probes resolve-tbl specs want-e
+                    out1 = rewrite-csr-probes resolve-tbl specs out-e
+                    kh = EApp bsp (t-helper bsp (csr-hash-helper-name sc)) want1
+                    map-fn = ELam osp [PVar osp binder] out1
+                in EApp osp (mk-app5 osp (q-helper osp "one-by-csr") (ast/ELitStr bsp col) kh (mk-field-optic bsp col) want1 map-fn) (EVar tsp raw-tbl)
+              None -> rewrite-csr-children resolve-tbl specs expr
+            None -> rewrite-csr-children resolve-tbl specs expr
+        _ -> case match-by-call inner of
+          Some (bsp, col, want-e, EVar tsp raw-tbl) ->
+            case resolve-tbl raw-tbl of
+              Some tkey -> case lookup-table-csr-col tkey col specs of
+                Some sc ->
+                  let want1 = rewrite-csr-probes resolve-tbl specs want-e
+                      kh = EApp bsp (t-helper bsp (csr-hash-helper-name sc)) want1
+                      id-fn = ELam osp [PVar osp "__r"] (EVar osp "__r")
+                  in EApp osp (mk-app5 osp (q-helper osp "one-by-csr") (ast/ELitStr bsp col) kh (mk-field-optic bsp col) want1 id-fn) (EVar tsp raw-tbl)
+                None -> rewrite-csr-children resolve-tbl specs expr
+              None -> rewrite-csr-children resolve-tbl specs expr
+          _ -> rewrite-csr-children resolve-tbl specs expr
+    None ->
+      case match-by-call expr of
+        Some (bsp, col, want-e, EVar tsp raw-tbl) ->
+          case resolve-tbl raw-tbl of
+            Some tkey -> case lookup-table-csr-col tkey col specs of
+              Some sc ->
+                let want1 = rewrite-csr-probes resolve-tbl specs want-e
+                    kh = EApp bsp (t-helper bsp (csr-hash-helper-name sc)) want1
+                in mk-app5 bsp (q-helper bsp "by-csr") (ast/ELitStr bsp col) kh (mk-field-optic bsp col) want1 (EVar tsp raw-tbl)
+              None -> rewrite-csr-children resolve-tbl specs expr
+            None -> rewrite-csr-children resolve-tbl specs expr
+        _ -> rewrite-csr-children resolve-tbl specs expr
+
+#[diverges]
+rewrite-csr-children: (String -> Option String) -> List IndexedTableSpec -> Expr -> Expr
+rewrite-csr-children resolve-tbl specs expr = case expr of
+  EApp sp f a -> EApp sp (rewrite-csr-probes resolve-tbl specs f) (rewrite-csr-probes resolve-tbl specs a)
+  EBin sp op l r -> EBin sp op (rewrite-csr-probes resolve-tbl specs l) (rewrite-csr-probes resolve-tbl specs r)
+  ELam sp ps b -> ELam sp ps (rewrite-csr-probes resolve-tbl specs b)
+  ELet sp bs b -> ELet sp (rewrite-csr-probes resolve-tbl specs bs) (rewrite-csr-probes resolve-tbl specs b)
+  ELetRec sp bs b -> ELetRec sp (rewrite-csr-probes resolve-tbl specs bs) (rewrite-csr-probes resolve-tbl specs b)
+  ELetScope sp b -> ELetScope sp (rewrite-csr-probes resolve-tbl specs b)
+  ELocalGroup sp bs b -> ELocalGroup sp (rewrite-csr-probes resolve-tbl specs bs) (rewrite-csr-probes resolve-tbl specs b)
+  ELocalStrict sp p v r -> ELocalStrict sp p (rewrite-csr-probes resolve-tbl specs v) (rewrite-csr-probes resolve-tbl specs r)
+  EBinding sp n v r -> EBinding sp n (rewrite-csr-probes resolve-tbl specs v) (rewrite-csr-probes resolve-tbl specs r)
+  EDo sp stmts -> EDo sp (map-arg-spine (rewrite-csr-probes resolve-tbl specs) stmts)
+  EBind sp n v -> EBind sp n (rewrite-csr-probes resolve-tbl specs v)
+  EIf sp c y n -> EIf sp (rewrite-csr-probes resolve-tbl specs c) (rewrite-csr-probes resolve-tbl specs y) (rewrite-csr-probes resolve-tbl specs n)
+  ECase sp s alts -> ECase sp (rewrite-csr-probes resolve-tbl specs s) (rewrite-csr-probes resolve-tbl specs alts)
+  EAlt sp p b r -> EAlt sp p (rewrite-csr-probes resolve-tbl specs b) (rewrite-csr-probes resolve-tbl specs r)
+  ETuple sp xs -> ETuple sp (map-arg-spine (rewrite-csr-probes resolve-tbl specs) xs)
+  EList sp xs -> EList sp (map-arg-spine (rewrite-csr-probes resolve-tbl specs) xs)
+  ERecord sp nm fs -> ERecord sp nm (rewrite-csr-probes resolve-tbl specs fs)
+  ERecordInit sp p (Some v) r -> ERecordInit sp p (Some (rewrite-csr-probes resolve-tbl specs v)) (rewrite-csr-probes resolve-tbl specs r)
+  ERecordField sp nm v r -> ERecordField sp nm (rewrite-csr-probes resolve-tbl specs v) (rewrite-csr-probes resolve-tbl specs r)
+  _ -> expr
+
+-- ---------------------------------------------------------------------------
+-- 3. Stratified Runtime `query` Fixed-Point Lowering (Top-Level & Local)
+-- ---------------------------------------------------------------------------
+
+-- Detect monotone summary mode from signature return type and body calls.
+classify-query-summary: Option TypeExpr -> Expr -> QuerySummaryKind
+classify-query-summary sig-opt body =
+  case find-fold-widen-args body of
+    Some (thr, wfn) -> SummaryFoldWiden thr wfn body
+    None ->
+      let ret-head = opt-ret-head sig-opt in
+      if ret-head == Some "Query" then SummaryRel
+      else if ret-head == Some "Option" then
+        if expr-mentions-call "max" body && not (expr-mentions-call "min" body) then SummaryMax body
+        else SummaryMin body
+      else if expr-mentions-call "fold" body then SummaryFold body
+      else if expr-mentions-call "max" body then SummaryMax body
+      else if expr-mentions-call "min" body then SummaryMin body
+      else SummaryRel
+
+opt-ret-head: Option TypeExpr -> Option String
+opt-ret-head sig-opt = case sig-opt of
+  None -> None
+  Some ty -> Some (return-type-head ty)
+
+return-type-head: TypeExpr -> String
+return-type-head ty = case ty of
+  TForall _ _ b -> return-type-head b
+  TUsing _ _ b -> return-type-head b
+  TUsageArrow _ _ b -> return-type-head b
+  TFun _ _ b -> return-type-head b
+  TFunEff _ _ _ b -> return-type-head b
+  TApp _ h _ -> return-type-head h
+  TName _ nm -> last-seg nm
+  _ -> ""
+
+#[diverges]
+find-fold-widen-args: Expr -> Option (Expr, Expr)
+find-fold-widen-args expr = case expr of
+  EApp _ (EApp _ (EApp _ fn thr) wfn) _ | is-named-call "fold-widen" fn -> Some (thr, wfn)
+  EBin _ "|>" _ (EApp _ (EApp _ fn thr) wfn) | is-named-call "fold-widen" fn -> Some (thr, wfn)
+  EApp _ f a -> case find-fold-widen-args f of Some r -> Some r; None -> find-fold-widen-args a
+  EBin _ _ l r -> case find-fold-widen-args l of Some x -> Some x; None -> find-fold-widen-args r
+  EIf _ c y n -> case find-fold-widen-args c of Some x -> Some x; None -> (case find-fold-widen-args y of Some x -> Some x; None -> find-fold-widen-args n)
+  ECase _ _ alts -> find-fold-widen-args alts
+  EAlt _ _ b r -> case find-fold-widen-args b of Some x -> Some x; None -> find-fold-widen-args r
+  ELet _ _ b -> find-fold-widen-args b
+  _ -> None
+
+#[diverges]
+expr-mentions-call: String -> Expr -> Bool
+expr-mentions-call want expr = case expr of
+  EVar _ raw -> last-seg raw == want
+  EApp _ f a -> expr-mentions-call want f || expr-mentions-call want a
+  EBin _ _ l r -> expr-mentions-call want l || expr-mentions-call want r
+  EIf _ c y n -> expr-mentions-call want c || expr-mentions-call want y || expr-mentions-call want n
+  ELam _ _ b -> expr-mentions-call want b
+  ELet _ bs b -> expr-mentions-call want bs || expr-mentions-call want b
+  ELocalGroup _ bs b -> expr-mentions-call want bs || expr-mentions-call want b
+  ELocalStrict _ _ v r -> expr-mentions-call want v || expr-mentions-call want r
+  EBinding _ _ v r -> expr-mentions-call want v || expr-mentions-call want r
+  ECase _ s alts -> expr-mentions-call want s || expr-mentions-call want alts
+  EAlt _ _ b r -> expr-mentions-call want b || expr-mentions-call want r
+  EDo _ stmts -> any (expr-mentions-call want) (arg-spine-list stmts)
+  EBind _ _ v -> expr-mentions-call want v
+  _ -> False
+
+-- Multi-premise Bancilhon delta expansion for nullary `q = branch_1 <> branch_2 <> ...`:
+-- Splits union branches into `base` (not mentioning `q`) and `rec` (mentioning `q`).
+-- For a recursive `do` branch with `k` occurrences of `q` in generator RHSs, emits
+-- the union of `k` delta variants where generator `i` uses `__delta` and all other
+-- occurrences use `__tot`!
+split-union-branches: Expr -> List Expr
+split-union-branches expr = case expr of
+  EBin _ "<>" a b -> split-union-branches a <> split-union-branches b
+  EApp _ (EApp _ fn a) b | is-named-call "union" fn -> split-union-branches a <> split-union-branches b
+  _ -> [expr]
+
+join-union-branches: Span -> List Expr -> Expr
+join-union-branches sp branches = case branches of
+  [] -> q-helper sp "empty"
+  [one] -> one
+  first : rest -> foldl (\acc b -> mk-app2 sp (q-helper sp "union") acc b) first rest
+
+try-bancilhon-nullary: Span -> String -> Expr -> Option (Expr, Expr)
+try-bancilhon-nullary sp qname body =
+  let branches = split-union-branches body
+      base-bs = filter (\b -> not (elem qname (free-vars b))) branches
+      rec-bs = filter (\b -> elem qname (free-vars b)) branches
+  in case (base-bs, rec-bs) of
+    ([], _) -> None
+    (_, []) -> None
+    _ ->
+      case expand-all-delta-branches sp qname rec-bs of
+        None -> None
+        Some delta-variants ->
+          let base-e = join-union-branches sp base-bs
+              step-body = join-union-branches sp delta-variants
+              step-lam = ELam sp [PVar sp "__rel_tot", PVar sp "__rel_delta"] step-body
+          in Some (base-e, step-lam)
+
+expand-all-delta-branches: Span -> String -> List Expr -> Option (List Expr)
+expand-all-delta-branches sp qname branches = case branches of
+  [] -> Some []
+  b : rest -> case (expand-one-delta-branch sp qname b, expand-all-delta-branches sp qname rest) of
+    (Some vs, Some more) -> Some (vs <> more)
+    _ -> None
+
+expand-one-delta-branch: Span -> String -> Expr -> Option (List Expr)
+expand-one-delta-branch sp qname branch = case branch of
+  EDo dsp stmts ->
+    let slist = arg-spine-list stmts
+        rec-count = count-rec-binds qname slist
+    in if rec-count == 0 then None
+       else Some (build-delta-variants dsp qname slist 0 rec-count)
+  _ -> None
+
+count-rec-binds: String -> List Expr -> Nat
+count-rec-binds qname stmts = case stmts of
+  [] -> 0
+  (EBind _ _ rhs) : rest ->
+    (if elem qname (free-vars rhs) then 1 else 0) + count-rec-binds qname rest
+  _ : rest -> count-rec-binds qname rest
+
+#[diverges]
+build-delta-variants: Span -> String -> List Expr -> Nat -> Nat -> List Expr
+build-delta-variants dsp qname stmts idx total =
+  if idx >= total then []
+  else
+    let rewritten = rewrite-stmts-delta qname stmts 0 idx
+    in EDo dsp (list-to-arg-spine dsp rewritten) : build-delta-variants dsp qname stmts (idx + 1) total
+
+rewrite-stmts-delta: String -> List Expr -> Nat -> Nat -> List Expr
+rewrite-stmts-delta qname stmts cur-rec target-rec = case stmts of
+  [] -> []
+  (EBind bsp nm rhs) : rest ->
+    if elem qname (free-vars rhs) then
+      let rep = if cur-rec == target-rec then "__rel_delta" else "__rel_tot"
+          rhs1 = subst-var qname (EVar bsp rep) rhs
+      in EBind bsp nm rhs1 : rewrite-stmts-delta qname rest (cur-rec + 1) target-rec
+    else
+      EBind bsp nm rhs : rewrite-stmts-delta qname rest cur-rec target-rec
+  s : rest ->
+    subst-var qname (EVar (expr-span s) "__rel_tot") s : rewrite-stmts-delta qname rest cur-rec target-rec
+
+-- Alpha-respecting variable substitution for recursive query call rewriting.
+#[diverges]
+subst-var: String -> Expr -> Expr -> Expr
+subst-var target-nm replacement expr = case expr of
+  EVar _ v -> if v == target-nm then replacement else expr
+  EApp sp f a -> EApp sp (subst-var target-nm replacement f) (subst-var target-nm replacement a)
+  EBin sp op l r -> EBin sp op (subst-var target-nm replacement l) (subst-var target-nm replacement r)
+  ENeg sp x -> ENeg sp (subst-var target-nm replacement x)
+  EProject sp b col -> EProject sp (subst-var target-nm replacement b) col
+  EIf sp c y n -> EIf sp (subst-var target-nm replacement c) (subst-var target-nm replacement y) (subst-var target-nm replacement n)
+  ELam sp ps b ->
+    if elem target-nm (concat-map pat-vars ps) then expr
+    else ELam sp ps (subst-var target-nm replacement b)
+  ELet sp bs b ->
+    ELet sp (subst-var target-nm replacement bs) (subst-var target-nm replacement b)
+  ELetRec sp bs b ->
+    ELetRec sp (subst-var target-nm replacement bs) (subst-var target-nm replacement b)
+  ELetScope sp b -> ELetScope sp (subst-var target-nm replacement b)
+  ELocalGroup sp bs b ->
+    ELocalGroup sp (subst-var target-nm replacement bs) (subst-var target-nm replacement b)
+  ELocalStrict sp p v r ->
+    ELocalStrict sp p (subst-var target-nm replacement v) (subst-var target-nm replacement r)
+  EBinding sp n v r ->
+    let v1 = subst-var target-nm replacement v
+        r1 = if n == target-nm then r else subst-var target-nm replacement r
+    in EBinding sp n v1 r1
+  EDo sp stmts -> EDo sp (list-to-arg-spine sp (subst-do-stmts target-nm replacement (arg-spine-list stmts)))
+  ECase sp s alts -> ECase sp (subst-var target-nm replacement s) (subst-var target-nm replacement alts)
+  EAlt sp p b r ->
+    let b1 = if elem target-nm (pat-vars p) then b else subst-var target-nm replacement b
+    in EAlt sp p b1 (subst-var target-nm replacement r)
+  ETuple sp xs -> ETuple sp (map-arg-spine (subst-var target-nm replacement) xs)
+  EList sp xs -> EList sp (map-arg-spine (subst-var target-nm replacement) xs)
+  ECon sp nm xs -> ECon sp nm (map-arg-spine (subst-var target-nm replacement) xs)
+  ERecord sp nm fs -> ERecord sp nm (subst-var target-nm replacement fs)
+  ERecordInit sp p (Some v) r -> ERecordInit sp p (Some (subst-var target-nm replacement v)) (subst-var target-nm replacement r)
+  ERecordField sp nm v r -> ERecordField sp nm (subst-var target-nm replacement v) (subst-var target-nm replacement r)
+  EAnn sp x ty -> EAnn sp (subst-var target-nm replacement x) ty
+  ETypeApp sp x ty -> ETypeApp sp (subst-var target-nm replacement x) ty
+  _ -> expr
+
+subst-do-stmts: String -> Expr -> List Expr -> List Expr
+subst-do-stmts target-nm replacement stmts = case stmts of
+  [] -> []
+  (EBind bsp nm rhs) : rest ->
+    let rhs1 = subst-var target-nm replacement rhs
+        rest1 = if nm == target-nm then rest else subst-do-stmts target-nm replacement rest
+    in EBind bsp nm rhs1 : rest1
+  s : rest -> subst-var target-nm replacement s : subst-do-stmts target-nm replacement rest
+
+-- Build `(param-names, seed-tuple-expr, tuple-pat, curried-oracle-wrapper)` for N >= 1 params.
+pack-query-params: Span -> List Pat -> (List Pat, Expr, Pat, Expr -> Expr)
+pack-query-params sp pats =
+  let indexed = number-pats 0 pats
+      fresh-pats = map (\(i, p) -> case p of PVar _ _ -> p; _ -> PVar (pat-span p) ("__qp_" <> show-small-nat i)) indexed
+      pnames = map (\(_, p) -> case p of PVar _ nm -> nm; _ -> "__qp_0") (number-pats 0 fresh-pats)
+      orig-case = \inner -> wrap-pat-matches sp (zip pnames pats) inner
+  in case pnames of
+    [single] ->
+      (fresh-pats, EVar sp single, PVar sp single, \ora -> ELam sp [PVar sp single] (orig-case (EApp sp ora (EVar sp single))))
+    _ ->
+      let tup-expr = ETuple sp (list-to-arg-spine sp (map (EVar sp) pnames))
+          tup-pat = PTuple sp (pats-to-spine sp (map (PVar sp) pnames))
+          curried = \ora -> ELam sp (map (PVar sp) pnames) (EApp sp ora tup-expr)
+      in (fresh-pats, tup-expr, tup-pat, curried)
+
+wrap-pat-matches: Span -> List (String, Pat) -> Expr -> Expr
+wrap-pat-matches sp pairs body = case pairs of
+  [] -> body
+  (nm, PVar _ pnm) : rest | nm == pnm -> wrap-pat-matches sp rest body
+  (nm, pat) : rest ->
+    ECase sp (EVar sp nm) (EAlt sp pat (wrap-pat-matches sp rest body) (ast/EAltsEnd sp))
+
+number-pats: Nat -> List Pat -> List (Nat, Pat)
+number-pats i ps = case ps of
+  [] -> []
+  p : rest -> (i, p) : number-pats (i + 1) rest
+
+show-small-nat: Nat -> String
+show-small-nat n =
+  if n == 0 then "0"
+  else if n == 1 then "1"
+  else if n == 2 then "2"
+  else if n == 3 then "3"
+  else if n == 4 then "4"
+  else if n == 5 then "5"
+  else if n == 6 then "6"
+  else if n == 7 then "7"
+  else "8"
+
+max-iters-lit: Span -> Expr
+max-iters-lit sp = ast/ELitInt sp "65536"
+
+rewrite-query-bare-pure: Span -> List Pat -> Expr -> Expr
+rewrite-query-bare-pure sp pats body =
+  if elem "pure" (concat-map pat-vars pats) then body
+  else subst-var "pure" (q-helper sp "singleton") body
+
+-- Lower a single `QueryDefInfo` to its new `(List Pat, Expr)` clause.
+lower-single-query-def: QueryDefInfo -> (List Pat, Expr)
+lower-single-query-def qd =
+  let sp = qd.qd-span
+      opt-body = optimize-rel-expr True (rewrite-query-bare-pure sp qd.qd-pats qd.qd-body)
+  in case qd.qd-pats of
+    [] ->
+      case try-bancilhon-nullary sp qd.qd-name opt-body of
+        Some (base-e, step-lam) ->
+          ([], mk-app3 sp (q-helper sp "solve-nullary-seminaive") (max-iters-lit sp) base-e step-lam)
+        None ->
+          let step-lam = ELam sp [PVar sp "__rel_ora"] (subst-var qd.qd-name (EVar sp "__rel_ora") opt-body)
+          in ([], mk-app2 sp (q-helper sp "solve-nullary-fixpoint") (max-iters-lit sp) step-lam)
+    pats ->
+      let (outer-pats, seed-e, key-pat, mk-curried) = pack-query-params sp pats
+          curried-ora = mk-curried (EVar sp "__rel_ora")
+          body1 = subst-var qd.qd-name curried-ora opt-body
+          -- Re-wrap non-PVar patterns if needed on key-pat
+          body2 = wrap-pat-matches sp (zip (concat-map pat-vars [key-pat]) pats) body1
+          step-lam = ELam sp [PVar sp "__rel_ora", key-pat] body2
+          solver-call = case qd.qd-summary of
+            SummaryRel ->
+              mk-app3 sp (q-helper sp "solve-unary-fixpoint") (max-iters-lit sp) seed-e step-lam
+            SummaryMin _ ->
+              mk-app3 sp (q-helper sp "solve-unary-min") (max-iters-lit sp) seed-e step-lam
+            SummaryMax _ ->
+              mk-app3 sp (q-helper sp "solve-unary-max") (max-iters-lit sp) seed-e step-lam
+            SummaryFold _ ->
+              mk-app3 sp (q-helper sp "solve-unary-fold") (max-iters-lit sp) seed-e step-lam
+            SummaryFoldWiden thr wfn _ ->
+              mk-app5 sp (q-helper sp "solve-unary-fold-widen") (max-iters-lit sp) thr wfn seed-e step-lam
+      in (outer-pats, solver-call)
+
+-- Lower a 2-function mutually recursive `QueryDefInfo` SCC `[qa, qb]`.
+lower-mutual-pair: QueryDefInfo -> QueryDefInfo -> ((List Pat, Expr), (List Pat, Expr))
+lower-mutual-pair qa qb =
+  let spa = qa.qd-span
+      spb = qb.qd-span
+      ba0 = optimize-rel-expr True (rewrite-query-bare-pure spa qa.qd-pats qa.qd-body)
+      bb0 = optimize-rel-expr True (rewrite-query-bare-pure spb qb.qd-pats qb.qd-body)
+  in case (qa.qd-pats, qb.qd-pats) of
+    ([], []) ->
+      let step-a = ELam spa [PVar spa "__ora_a", PVar spa "__ora_b"]
+            (subst-var qb.qd-name (EVar spa "__ora_b") (subst-var qa.qd-name (EVar spa "__ora_a") ba0))
+          step-b = ELam spb [PVar spb "__ora_a", PVar spb "__ora_b"]
+            (subst-var qb.qd-name (EVar spb "__ora_b") (subst-var qa.qd-name (EVar spb "__ora_a") bb0))
+          pair-call-a = mk-app3 spa (q-helper spa "solve-mutual-nullary") (max-iters-lit spa) step-a step-b
+          pair-call-b = mk-app3 spb (q-helper spb "solve-mutual-nullary") (max-iters-lit spb) step-a step-b
+          proj-fst = ECase spa pair-call-a (EAlt spa (PTuple spa (pats-to-spine spa [PVar spa "__ra", PWild spa])) (EVar spa "__ra") (ast/EAltsEnd spa))
+          proj-snd = ECase spb pair-call-b (EAlt spb (PTuple spb (pats-to-spine spb [PWild spb, PVar spb "__rb"])) (EVar spb "__rb") (ast/EAltsEnd spb))
+      in (([], proj-fst), ([], proj-snd))
+    (pats-a, pats-b) | not (case pats-a of [] -> True; _ -> False) && not (case pats-b of [] -> True; _ -> False) ->
+      let (out-pa, seed-a, kpat-a, mk-cur-a) = pack-query-params spa pats-a
+          (out-pb, seed-b, kpat-b, mk-cur-b) = pack-query-params spb pats-b
+          cur-a = mk-cur-a (EVar spa "__ora_a")
+          cur-b = mk-cur-b (EVar spb "__ora_b")
+          ba1 = subst-var qb.qd-name cur-b (subst-var qa.qd-name cur-a ba0)
+          bb1 = subst-var qb.qd-name cur-b (subst-var qa.qd-name cur-a bb0)
+          step-a = ELam spa [PVar spa "__ora_a", PVar spa "__ora_b", kpat-a] ba1
+          step-b = ELam spb [PVar spb "__ora_a", PVar spb "__ora_b", kpat-b] bb1
+          call-a = mk-app4 spa (q-helper spa "solve-mutual-unary-a") (max-iters-lit spa) seed-a step-a step-b
+          call-b = mk-app4 spb (q-helper spb "solve-mutual-unary-b") (max-iters-lit spb) seed-b step-a step-b
+      in ((out-pa, call-a), (out-pb, call-b))
+    _ ->
+      (lower-single-query-def qa, lower-single-query-def qb)
+
+-- ---------------------------------------------------------------------------
+-- Module & Local Expression `query` Extraction, Stratification & Rewriting
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+collect-mod-query-names: List Decl -> List String
+collect-mod-query-names ds = case ds of
+  [] -> []
+  DInlineHint _ nm (Ok "query") : rest ->
+    let tail = collect-mod-query-names rest
+    in if elem nm tail then tail else nm : tail
+  DDecl _ a b : rest -> collect-mod-query-names (a : b : rest)
+  DGeneratedGroup _ _ _ inner : rest -> collect-mod-query-names (decls-of inner <> rest)
+  _ : rest -> collect-mod-query-names rest
+
+#[diverges]
+collect-mod-sigs: List Decl -> HashMap String TypeExpr -> HashMap String TypeExpr
+collect-mod-sigs ds acc = case ds of
+  [] -> acc
+  DSig _ nm ty : rest -> collect-mod-sigs rest (hash-map/insert nm ty acc)
+  DDecl _ a b : rest -> collect-mod-sigs (a : b : rest) acc
+  DGeneratedGroup _ _ _ inner : rest -> collect-mod-sigs (decls-of inner <> rest) acc
+  _ : rest -> collect-mod-sigs rest acc
+
+desugar-multi-clause: Span -> List (List Pat, Expr) -> (List Pat, Expr)
+desugar-multi-clause sp clauses = case clauses of
+  [(ps, b)] -> (ps, b)
+  (ps0, _) : _ ->
+    let arity = length-nat ps0
+        vars = gen-arg-names 0 arity
+        scrut = case vars of
+          [v] -> EVar sp v
+          _ -> ETuple sp (list-to-arg-spine sp (map (EVar sp) vars))
+        alts = foldr (\(cps, cb) rest ->
+          let pat = case cps of [p] -> p; _ -> PTuple sp (pats-to-spine sp cps)
+          in EAlt sp pat cb rest) (ast/EAltsEnd sp) clauses
+    in (map (PVar sp) vars, ECase sp scrut alts)
+  [] -> ([], ast/EUnit sp)
+
+#[diverges]
+gen-arg-names: Nat -> Nat -> List String
+gen-arg-names i n =
+  if i >= n then []
+  else ("__qclause_" <> show-small-nat i) : gen-arg-names (i + 1) n
+
+#[diverges]
+collect-mod-query-defs: String -> List String -> HashMap String TypeExpr -> List Decl -> List QueryDefInfo
+collect-mod-query-defs mname qnames sigs ds = case ds of
+  [] -> []
+  DFun sp nm clauses : rest | elem nm qnames ->
+    let (pats, body0) = desugar-multi-clause sp clauses
+        sig-opt = hash-map/lookup nm sigs
+        sum-kind = classify-query-summary sig-opt body0
+        info = QueryDefInfo mname nm (mname <> "/" <> nm) sp sig-opt pats body0 sum-kind
+    in info : collect-mod-query-defs mname qnames sigs rest
+  DDecl _ a b : rest -> collect-mod-query-defs mname qnames sigs (a : b : rest)
+  DGeneratedGroup _ _ _ inner : rest -> collect-mod-query-defs mname qnames sigs (decls-of inner <> rest)
+  _ : rest -> collect-mod-query-defs mname qnames sigs rest
+
+-- Stratify and lower all top-level `query` definitions across `modules`, AND
+-- lower all `where`/`let`-local `query` blocks inside function bodies.
+lower-module-queries: List Module -> (List Module, List Diagnostic)
+lower-module-queries modules =
+  let all-qdefs = concat-map (\m ->
+        let ds = module-decls m
+            qns = collect-mod-query-names ds
+            sigs = collect-mod-sigs ds empty
+        in collect-mod-query-defs m.name qns sigs ds) modules
+      all-keys = map (\q -> q.qd-key) all-qdefs
+      edges = concat-map (\q ->
+        let resolve-q = \raw ->
+              let cand-local = q.qd-mod <> "/" <> raw
+              in if elem raw all-keys then Some raw
+                 else if elem cand-local all-keys then Some cand-local
+                 else None
+        in extract-rel-edges q.qd-key resolve-q EdgePos "query" q.qd-body) all-qdefs
+      sccs = stratify-graph all-keys edges
+      strat-errs = check-stratification "E-QUERY-STRATIFY" sccs edges
+      lowered-map = build-lowered-clauses sccs all-qdefs empty
+      (mods1, local-errs) = lower-mods-with-clauses lowered-map modules [] []
+  in (mods1, strat-errs <> local-errs)
+
+build-lowered-clauses: List RelScc -> List QueryDefInfo -> HashMap String (List Pat, Expr) -> HashMap String (List Pat, Expr)
+build-lowered-clauses sccs qdefs acc = case sccs of
+  [] -> acc
+  scc : rest ->
+    let members = filter-map (\k -> find (\q -> q.qd-key == k) qdefs) scc.scc-nodes
+        acc1 = case members of
+          [single] -> hash-map/insert single.qd-key (lower-single-query-def single) acc
+          [qa, qb] ->
+            let (ca, cb) = lower-mutual-pair qa qb
+            in hash-map/insert qb.qd-key cb (hash-map/insert qa.qd-key ca acc)
+          many -> foldl (\m q -> hash-map/insert q.qd-key (lower-single-query-def q) m) acc many
+    in build-lowered-clauses rest qdefs acc1
+
+lower-mods-with-clauses:
+  HashMap String (List Pat, Expr) ->
+  List Module ->
+  List Module ->
+  List Diagnostic ->
+  (List Module, List Diagnostic)
+lower-mods-with-clauses lowered ms mod-acc err-acc = case ms of
+  [] -> (reverse mod-acc, err-acc)
+  m : rest ->
+    let (ds1, errs1) = lower-decls-queries m.name lowered (module-decls m) [] []
+        ds2 = ensure-rel-helper-imports m.span ds1
+        m1 = Module m.span m.name (decl-spine m.span ds2)
+    in lower-mods-with-clauses lowered rest (m1 : mod-acc) (err-acc <> errs1)
+
+#[diverges]
+lower-decls-queries:
+  String ->
+  HashMap String (List Pat, Expr) ->
+  List Decl ->
+  List Decl ->
+  List Diagnostic ->
+  (List Decl, List Diagnostic)
+lower-decls-queries mname lowered ds acc errs = case ds of
+  [] -> (reverse acc, errs)
+  DInlineHint _ _ (Ok "query") : rest ->
+    -- Strip `query` hint once lowered to proved-terminating `solve-*` call.
+    lower-decls-queries mname lowered rest acc errs
+  DFun sp nm clauses : rest ->
+    let qkey = mname <> "/" <> nm in
+    case hash-map/lookup qkey lowered of
+      Some (lpats, lbody) ->
+        let (lbody1, le1) = lower-expr-local-queries lbody
+        in lower-decls-queries mname lowered rest (DFun sp nm [(lpats, lbody1)] : acc) (errs <> le1)
+      None ->
+        let (clauses1, ce1) = lower-clauses-locals clauses [] []
+        in lower-decls-queries mname lowered rest (DFun sp nm clauses1 : acc) (errs <> ce1)
+  DInstance sp imp nm ps capp body : rest ->
+    let (bds1, be1) = lower-decls-queries mname lowered (decls-of body) [] []
+    in lower-decls-queries mname lowered rest (DInstance sp imp nm ps capp (decl-spine sp bds1) : acc) (errs <> be1)
+  DGeneratedGroup sp owner tag inner : rest ->
+    let (ids1, ie1) = lower-decls-queries mname lowered (decls-of inner) [] []
+    in lower-decls-queries mname lowered rest (DGeneratedGroup sp owner tag (decl-spine sp ids1) : acc) (errs <> ie1)
+  DDecl sp a b : rest ->
+    lower-decls-queries mname lowered (a : b : rest) acc errs
+  d : rest ->
+    lower-decls-queries mname lowered rest (d : acc) errs
+
+lower-clauses-locals: List (List Pat, Expr) -> List (List Pat, Expr) -> List Diagnostic -> (List (List Pat, Expr), List Diagnostic)
+lower-clauses-locals clauses acc errs = case clauses of
+  [] -> (reverse acc, errs)
+  (ps, body) : rest ->
+    let (b1, e1) = lower-expr-local-queries body
+        b2 = optimize-rel-expr True b1
+    in lower-clauses-locals rest ((ps, b2) : acc) (errs <> e1)
+
+-- Lower `where`/`let`-local `query` bindings marked with `ETemplateScope _ "__cinch_query__" rhs`.
+#[diverges]
+lower-expr-local-queries: Expr -> (Expr, List Diagnostic)
+lower-expr-local-queries expr = case expr of
+  ELocalGroup sp binds body ->
+    let (binds1, e1) = lower-local-group-spine binds
+        (body1, e2) = lower-expr-local-queries body
+    in (ELocalGroup sp binds1 body1, e1 <> e2)
+  ELet sp binds body ->
+    let (binds1, e1) = lower-let-binding-spine binds
+        (body1, e2) = lower-expr-local-queries body
+    in (ELet sp binds1 body1, e1 <> e2)
+  ELetRec sp binds body ->
+    let (binds1, e1) = lower-let-binding-spine binds
+        (body1, e2) = lower-expr-local-queries body
+    in (ELetRec sp binds1 body1, e1 <> e2)
+  ELetScope sp b ->
+    let (b1, e1) = lower-expr-local-queries b in (ELetScope sp b1, e1)
+  EApp sp f a ->
+    let (f1, e1) = lower-expr-local-queries f
+        (a1, e2) = lower-expr-local-queries a
+    in (EApp sp f1 a1, e1 <> e2)
+  EBin sp op l r ->
+    let (l1, e1) = lower-expr-local-queries l
+        (r1, e2) = lower-expr-local-queries r
+    in (EBin sp op l1 r1, e1 <> e2)
+  ELam sp ps b ->
+    let (b1, e1) = lower-expr-local-queries b in (ELam sp ps b1, e1)
+  EIf sp c y n ->
+    let (c1, e1) = lower-expr-local-queries c
+        (y1, e2) = lower-expr-local-queries y
+        (n1, e3) = lower-expr-local-queries n
+    in (EIf sp c1 y1 n1, e1 <> e2 <> e3)
+  ECase sp s alts ->
+    let (s1, e1) = lower-expr-local-queries s
+        (a1, e2) = lower-expr-local-queries alts
+    in (ECase sp s1 a1, e1 <> e2)
+  EAlt sp p b r ->
+    let (b1, e1) = lower-expr-local-queries b
+        (r1, e2) = lower-expr-local-queries r
+    in (EAlt sp p b1 r1, e1 <> e2)
+  EDo sp stmts ->
+    let (s1, e1) = lower-arg-spine stmts in (EDo sp s1, e1)
+  EBind sp nm v ->
+    let (v1, e1) = lower-expr-local-queries v in (EBind sp nm v1, e1)
+  ETemplateScope _ "__cinch_query__" inner ->
+    lower-expr-local-queries inner
+  _ -> (expr, [])
+
+#[diverges]
+lower-arg-spine: Expr -> (Expr, List Diagnostic)
+lower-arg-spine sp = case sp of
+  EArg s x rest ->
+    let (x1, e1) = lower-expr-local-queries x
+        (r1, e2) = lower-arg-spine rest
+    in (EArg s x1 r1, e1 <> e2)
+  _ -> (sp, [])
+
+collect-local-sigs: Expr -> HashMap String TypeExpr -> HashMap String TypeExpr
+collect-local-sigs spine acc = case spine of
+  ELocalSignature _ nm ty rest -> collect-local-sigs rest (hash-map/insert nm ty acc)
+  ELocalStrict _ _ _ rest -> collect-local-sigs rest acc
+  ELocalMemo _ _ _ rest -> collect-local-sigs rest acc
+  _ -> acc
+
+collect-local-qdefs: HashMap String TypeExpr -> Expr -> List QueryDefInfo
+collect-local-qdefs sigs spine = case spine of
+  ELocalStrict sp (PVar _ nm) (ETemplateScope _ "__cinch_query__" rhs) rest ->
+    let (pats, body) = case rhs of ELam _ ps b -> (ps, b); _ -> ([], rhs)
+        sig-opt = hash-map/lookup nm sigs
+        qinfo = QueryDefInfo "<local>" nm nm sp sig-opt pats body (classify-query-summary sig-opt body)
+    in qinfo : collect-local-qdefs sigs rest
+  ELocalStrict _ _ _ rest -> collect-local-qdefs sigs rest
+  ELocalSignature _ _ _ rest -> collect-local-qdefs sigs rest
+  ELocalMemo _ _ _ rest -> collect-local-qdefs sigs rest
+  _ -> []
+
+#[diverges]
+lower-local-group-spine: Expr -> (Expr, List Diagnostic)
+lower-local-group-spine spine =
+  let sigs = collect-local-sigs spine empty
+      qdefs = collect-local-qdefs sigs spine
+  in case qdefs of
+    [] -> rewrite-local-spine empty spine
+    _ ->
+      let qkeys = map (\q -> q.qd-key) qdefs
+          edges = concat-map (\q ->
+            extract-rel-edges q.qd-key (\raw -> if elem raw qkeys then Some raw else None) EdgePos "query" q.qd-body) qdefs
+          sccs = stratify-graph qkeys edges
+          errs = check-stratification "E-QUERY-STRATIFY" sccs edges
+          lowered = build-lowered-clauses sccs qdefs empty
+          (spine1, errs2) = rewrite-local-spine lowered spine
+      in (spine1, errs <> errs2)
+
+#[diverges]
+rewrite-local-spine: HashMap String (List Pat, Expr) -> Expr -> (Expr, List Diagnostic)
+rewrite-local-spine lowered spine = case spine of
+  ELocalStrict sp (PVar psp nm) (ETemplateScope _ "__cinch_query__" _) rest ->
+    let (rest1, e-rest) = rewrite-local-spine lowered rest in
+    case hash-map/lookup nm lowered of
+      Some ([], lbody) ->
+        let (lb1, e1) = lower-expr-local-queries lbody
+        in (ELocalStrict sp (PVar psp nm) lb1 rest1, e1 <> e-rest)
+      Some (lpats, lbody) ->
+        let (lb1, e1) = lower-expr-local-queries lbody
+        in (ELocalStrict sp (PVar psp nm) (ELam sp lpats lb1) rest1, e1 <> e-rest)
+      None -> (rest1, e-rest)
+  ELocalStrict sp pat rhs rest ->
+    let (rhs1, e1) = lower-expr-local-queries rhs
+        (rest1, e2) = rewrite-local-spine lowered rest
+    in (ELocalStrict sp pat rhs1 rest1, e1 <> e2)
+  ELocalSignature sp nm ty rest ->
+    let (rest1, e1) = rewrite-local-spine lowered rest
+    in (ELocalSignature sp nm ty rest1, e1)
+  ELocalMemo sp nm rhs rest ->
+    let (rhs1, e1) = lower-expr-local-queries rhs
+        (rest1, e2) = rewrite-local-spine lowered rest
+    in (ELocalMemo sp nm rhs1 rest1, e1 <> e2)
+  _ -> (spine, [])
+
+#[diverges]
+lower-let-binding-spine: Expr -> (Expr, List Diagnostic)
+lower-let-binding-spine spine = case spine of
+  EBinding sp nm (ETemplateScope _ "__cinch_query__" rhs) rest ->
+    let (pats, body) = case rhs of ELam _ ps b -> (ps, b); _ -> ([], rhs)
+        qinfo = QueryDefInfo "<local>" nm nm sp None pats body (classify-query-summary None body)
+        edges = extract-rel-edges nm (\raw -> if raw == nm then Some nm else None) EdgePos "query" body
+        sccs = stratify-graph [nm] edges
+        errs = check-stratification "E-QUERY-STRATIFY" sccs edges
+        (lpats, lbody) = lower-single-query-def qinfo
+        (lb1, e1) = lower-expr-local-queries lbody
+        rhs1 = case lpats of [] -> lb1; _ -> ELam sp lpats lb1
+        (rest1, e2) = lower-let-binding-spine rest
+    in (EBinding sp nm rhs1 rest1, errs <> e1 <> e2)
+  EBinding sp nm rhs rest ->
+    let (rhs1, e1) = lower-expr-local-queries rhs
+        (rest1, e2) = lower-let-binding-spine rest
+    in (EBinding sp nm rhs1 rest1, e1 <> e2)
+  _ -> (spine, [])
+
+-- Inject hygienic qualified helper imports (`__cinch_rel_q`, `__cinch_rel_t`, `__cinch_rel_arr`, `__cinch_rel_a`)
+-- whenever lowered expressions reference them.
+#[diverges]
+expr-uses-alias: String -> Expr -> Bool
+expr-uses-alias pref expr = case expr of
+  EVar _ v -> string-starts-with pref v
+  ECon _ nm xs -> string-starts-with pref nm || any (expr-uses-alias pref) (arg-spine-list xs)
+  EApp _ f a -> expr-uses-alias pref f || expr-uses-alias pref a
+  EBin _ _ l r -> expr-uses-alias pref l || expr-uses-alias pref r
+  ELam _ _ b -> expr-uses-alias pref b
+  ELet _ bs b -> expr-uses-alias pref bs || expr-uses-alias pref b
+  ELetRec _ bs b -> expr-uses-alias pref bs || expr-uses-alias pref b
+  ELetScope _ b -> expr-uses-alias pref b
+  ELocalGroup _ bs b -> expr-uses-alias pref bs || expr-uses-alias pref b
+  ELocalStrict _ _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
+  EBinding _ _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
+  EDo _ stmts -> any (expr-uses-alias pref) (arg-spine-list stmts)
+  EBind _ _ v -> expr-uses-alias pref v
+  EIf _ c y n -> expr-uses-alias pref c || expr-uses-alias pref y || expr-uses-alias pref n
+  ECase _ s alts -> expr-uses-alias pref s || expr-uses-alias pref alts
+  EAlt _ _ b r -> expr-uses-alias pref b || expr-uses-alias pref r
+  ETuple _ xs -> any (expr-uses-alias pref) (arg-spine-list xs)
+  EList _ xs -> any (expr-uses-alias pref) (arg-spine-list xs)
+  ERecord _ nm fs -> string-starts-with pref nm || expr-uses-alias pref fs
+  ERecordInit _ _ (Some v) r -> expr-uses-alias pref v || expr-uses-alias pref r
+  ERecordField _ _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
+  _ -> False
+
+#[diverges]
+decl-uses-alias: String -> Decl -> Bool
+decl-uses-alias pref d = case d of
+  DFun _ _ clauses -> any (\(_, b) -> expr-uses-alias pref b) clauses
+  DInstance _ _ _ _ _ body -> any (decl-uses-alias pref) (decls-of body)
+  DGeneratedGroup _ _ _ inner -> any (decl-uses-alias pref) (decls-of inner)
+  DDecl _ a b -> decl-uses-alias pref a || decl-uses-alias pref b
+  _ -> False
+
+has-import-alias: String -> List Decl -> Bool
+has-import-alias al ds = any (\d -> case d of DImport _ _ _ (Some a) _ _ _ -> a == al; _ -> False) ds
+
+ensure-one-alias: Span -> String -> String -> List Decl -> List Decl
+ensure-one-alias sp mod-path al ds =
+  if any (decl-uses-alias (al <> "/")) ds && not (has-import-alias al ds) then
+    DImport sp mod-path [] (Some al) [] [] [] : ds
+  else ds
+
+ensure-rel-helper-imports: Span -> List Decl -> List Decl
+ensure-rel-helper-imports sp ds =
+  ds
+    |> ensure-one-alias sp "data/query" "__cinch_rel_q"
+    |> ensure-one-alias sp "data/table" "__cinch_rel_t"
+    |> ensure-one-alias sp "data/array" "__cinch_rel_arr"
+    |> ensure-one-alias sp "data/bytes" "__cinch_rel_b"
+    |> ensure-one-alias sp "meta/attr" "__cinch_rel_a"
+    |> ensure-one-alias sp "data/reflect" "__cinch_rel_r"

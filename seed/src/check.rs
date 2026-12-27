@@ -6625,11 +6625,12 @@ struct HandlerBytes {
 /// ([`Checker::signature_key`]): the three of the embedded family through
 /// the registry, and the transaction provider at its defining module,
 /// which ships as source.
-const SEQ_CLASSES: [&str; 4] = [
+const SEQ_CLASSES: [&str; 5] = [
     crate::known::DIRECT_SEQUENCING,
     crate::known::RESULT_SEQUENCING,
     crate::known::OPTION_SEQUENCING,
     crate::known::STM_SEQUENCING,
+    crate::known::QUERY_SEQUENCING,
 ];
 
 /// Resolved sequencing mode for a `do` block (`surface-syntax-v2-proposal.md` §7.8).
