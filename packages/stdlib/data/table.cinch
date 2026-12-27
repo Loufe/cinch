@@ -1,0 +1,531 @@
+-- Data.Table: phantom-moded relational tables (`Table Open a`, `Table Closed a`)
+-- with zero-allocation `.rodata` CSR open-addressed hash-index probes (`XIDT`).
+--
+-- Putting `mode` first gives `Table mode : Type -> Type`, so `Foldable (Table mode)`
+-- covers both `Table Open a` (compile-time extensible via `meta insert`) and
+-- `Table Closed a` (sealed runtime, reflection, and JSON snapshot tables).
+
+import algebra/arithmetic
+import category/foldable (FoldStep, Foldable, Halt, More)
+import category/foldable as foldable
+import data/array as array
+import data/bool (not)
+import data/bytes as bytes
+import data/char as char
+import data/core (Cons, List, Nil, None, Option, Some)
+import data/int hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
+  mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
+  sub, to-i64
+)
+import data/int as int
+import data/list as list
+import data/machine (
+  bit-and-u64, bit-xor-u64, eq-u32, eq-u64, ge-i64, lt-i64, u32-to-nat,
+  u32-to-u64, u8-to-u64, wrapping-add-i64, wrapping-add-u64, wrapping-i64-to-u32,
+  wrapping-i64-to-u64, wrapping-mul-i64, wrapping-mul-u64, wrapping-shr-u64, wrapping-sub-i64,
+  wrapping-u64-to-i64, wrapping-u64-to-u8
+)
+import data/nat hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64,
+  from-int, mul, mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left,
+  mul-zero-right, rem, sub, to-i64
+)
+import data/nat as nat
+import data/set as set
+import data/string as string
+import data/symbol (sym-name)
+import relation/eq (Eq, (/=), (==))
+import relation/ord (Ord, (<), (<=), (>), (>=))
+
+export Open, Closed, Table, MkTable
+export open, open-keyed, close, from-list, from-json, from-rodata
+export to-array, to-list, rows-list, to-set, size, is-empty, member
+export csr-magic, csr-hash-bytes, csr-hash-string, csr-hash-u64, csr-hash-i64
+export csr-hash-int, csr-hash-nat, csr-hash-bool, csr-hash-char, csr-hash-symbol
+export build-csr-index, index-by, has-csr-index, probe-csr, probe-csr-one
+export Foldable_Table, Eq_Table
+
+-- Uninhabited phantom tag for compile-time extensible collector tables.
+data Open
+
+-- Uninhabited phantom tag for sealed read-only tables.
+data Closed
+
+-- Contiguous row array paired with optional named `XIDT` CSR hash-index slabs.
+-- For compile-time converged tables, both the row array and every CSR `Bytes`
+-- slab live directly in `.rodata` as immortal (`rc == 0`) static constants.
+data Table mode a
+  | MkTable: Array a -> List (String, Bytes) -> Table mode a
+
+-- Declare an open compile-time collector table (`meta insert` target).
+open: forall a. Table Open a
+open = MkTable array/empty Nil
+
+-- Declare an open compile-time collector table enforcing uniqueness on `key-fn`.
+-- Duplicate keys with unequal rows fail compilation with `E-META-CONFLICT`.
+open-keyed: forall a k. (ek: Eq k) => (a -> k) -> Table Open a
+open-keyed _ = MkTable array/empty Nil
+
+-- Seal any `Foldable` source (`Table Open a`, `Query a`, `List a`, `Option a`)
+-- into a read-only `Table Closed a` view.
+close: forall f a. (ff: Foldable f) => f a -> Table Closed a
+close src = MkTable (array/from-list (foldable/to-list src)) Nil
+
+-- Construct a table directly from `.rodata` static row and CSR index slabs.
+from-rodata: forall mode a. Array a -> List (String, Bytes) -> Table mode a
+from-rodata rs idxs = MkTable rs idxs
+
+-- Compile-time JSON snapshot table (`Closed` so rules cannot mutate snapshot rows).
+from-json: forall a. String -> Table Closed a
+from-json _ = MkTable array/empty Nil
+
+-- Deduplicate `xs` preserving first-seen order into a `Table Closed a`.
+from-list: forall a. (ea: Eq a) => List a -> Table Closed a
+from-list xs = MkTable (array/from-list (dedup-preserve xs Nil)) Nil
+
+dedup-preserve: forall a. (ea: Eq a) => List a -> List a -> List a
+dedup-preserve xs seen = case xs of
+  Nil -> list/reverse seen
+  Cons x rest ->
+    if list-contains x seen then dedup-preserve rest seen
+    else dedup-preserve rest (Cons x seen)
+
+list-contains: forall a. (ea: Eq a) => a -> List a -> Bool
+list-contains want xs = case xs of
+  Nil -> False
+  Cons y rest -> if want == y then True else list-contains want rest
+
+-- Underlying contiguous `Array a` of rows.
+to-array: forall mode a. Table mode a -> Array a
+to-array tbl = case tbl of
+  MkTable rs _ -> rs
+
+-- Row list for any table mode (used by `Foldable` and `Query`).
+rows-list: forall mode a. Table mode a -> List a
+rows-list tbl = case tbl of
+  MkTable rs _ -> array/to-list rs
+
+-- Materialize a sealed `Table Closed a` as a `List a` in canonical order.
+to-list: forall a. Table Closed a -> List a
+to-list tbl = rows-list tbl
+
+-- Materialize a sealed `Table Closed a` as an ordered `Set a`.
+to-set: forall a. (oa: Ord a) => Table Closed a -> set/Set a
+to-set tbl = set/from-list (rows-list tbl)
+
+-- Cardinality of `tbl` in O(1).
+size: forall mode a. Table mode a -> Nat
+size tbl = case tbl of
+  MkTable rs _ -> array/length rs
+
+-- True when `tbl` holds zero rows.
+is-empty: forall mode a. Table mode a -> Bool
+is-empty tbl = case tbl of
+  MkTable rs _ -> array/is-empty rs
+
+-- Membership check over `tbl`.
+member: forall mode a. (ea: Eq a) => a -> Table mode a -> Bool
+member want tbl = list-contains want (rows-list tbl)
+
+-- ---------------------------------------------------------------------------
+-- Deterministic 64-bit FNV-1a key hashes (shared bit-for-bit with compiler
+-- `.rodata` CSR index emission; non-zero so `0` marks an empty bucket).
+-- ---------------------------------------------------------------------------
+
+csr-magic: U32
+csr-magic = 1414087768
+
+fnv64-offset: U64
+fnv64-offset = 14695981039346656037
+
+fnv64-prime: U64
+fnv64-prime = 1099511628211
+
+nonzero-hash: U64 -> U64
+nonzero-hash h = if eq-u64 h 0 then 1 else h
+
+fnv64-step: U64 -> U8 -> U64
+fnv64-step h b = wrapping-mul-u64 (bit-xor-u64 h (u8-to-u64 b)) fnv64-prime
+
+#[decreases(rem)]
+hash-bytes-loop: Bytes -> I64 -> Nat -> U64 -> U64
+hash-bytes-loop b idx rem h =
+  if rem == 0 then nonzero-hash h
+  else
+    let byte = if 0 <= idx && idx < bytes/len-i64 b then bytes/get-u8-at b idx else 0 in
+    hash-bytes-loop b (wrapping-add-i64 idx 1) (rem - 1) (fnv64-step h byte)
+
+csr-hash-bytes: Bytes -> U64
+csr-hash-bytes b = hash-bytes-loop b 0 (bytes/len b) fnv64-offset
+
+#[decreases(rem)]
+hash-string-loop: String -> I64 -> Nat -> U64 -> U64
+hash-string-loop s idx rem h =
+  if rem == 0 then nonzero-hash h
+  else
+    let byte = string/get-u8-at s idx in
+    hash-string-loop s (wrapping-add-i64 idx 1) (rem - 1) (fnv64-step h byte)
+
+-- Zero-copy, zero-allocation UTF-8 FNV-1a hash directly over `String`.
+csr-hash-string: String -> U64
+csr-hash-string s =
+  let n-i64 = string/byte-length-i64 s in
+  let n = if ge-i64 n-i64 0 then nat/from-i64 n-i64 else 0 in
+  hash-string-loop s 0 n fnv64-offset
+
+#[decreases(rem)]
+hash-u64-bytes: U64 -> Nat -> U64 -> U64
+hash-u64-bytes word rem h =
+  if rem == 0 then nonzero-hash h
+  else
+    let lo = wrapping-u64-to-u8 word in
+    hash-u64-bytes (wrapping-shr-u64 word 8) (rem - 1) (fnv64-step h lo)
+
+csr-hash-u64: U64 -> U64
+csr-hash-u64 w = hash-u64-bytes w 8 fnv64-offset
+
+csr-hash-i64: I64 -> U64
+csr-hash-i64 i = csr-hash-u64 (wrapping-i64-to-u64 i)
+
+csr-hash-int: Int -> U64
+csr-hash-int i = case int/checked-to-i64 i of
+  Some v -> csr-hash-i64 v
+  None -> if i < 0 then csr-hash-u64 18446744073709551615 else csr-hash-u64 9223372036854775807
+
+csr-hash-nat: Nat -> U64
+csr-hash-nat n = case nat/checked-to-i64 n of
+  Some v -> csr-hash-i64 v
+  None -> csr-hash-u64 9223372036854775807
+
+csr-hash-bool: Bool -> U64
+csr-hash-bool b = if b then csr-hash-u64 1 else csr-hash-u64 0
+
+csr-hash-char: Char -> U64
+csr-hash-char c = csr-hash-nat (char/code c)
+
+csr-hash-symbol: Symbol -> U64
+csr-hash-symbol sym = csr-hash-string (sym-name sym)
+
+-- ---------------------------------------------------------------------------
+-- Bounds-checked zero-`Nat` little-endian readers & writers for `XIDT` slabs
+-- ---------------------------------------------------------------------------
+
+csr-read-u32: Bytes -> I64 -> U32
+csr-read-u32 buf off =
+  let n = bytes/len-i64 buf in
+  if 0 <= off && 4 <= n then
+    if nat/from-i64 off <= nat/from-i64 n - 4 then bytes/load-le32-at buf off else 0
+  else 0
+
+csr-read-u64: Bytes -> I64 -> U64
+csr-read-u64 buf off =
+  let n = bytes/len-i64 buf in
+  if 0 <= off && 8 <= n then
+    if nat/from-i64 off <= nat/from-i64 n - 8 then bytes/load-le64-at buf off else 0
+  else 0
+
+csr-write-u32: Bytes -> I64 -> U32 -> Unit
+csr-write-u32 buf off val =
+  let n = bytes/len-i64 buf in
+  if 0 <= off && 4 <= n then
+    if nat/from-i64 off <= nat/from-i64 n - 4 then bytes/store-le32-at buf off val else ()
+  else ()
+
+csr-write-u64: Bytes -> I64 -> U64 -> Unit
+csr-write-u64 buf off val =
+  let n = bytes/len-i64 buf in
+  if 0 <= off && 8 <= n then
+    if nat/from-i64 off <= nat/from-i64 n - 8 then bytes/store-le64-at buf off val else ()
+  else ()
+
+-- ---------------------------------------------------------------------------
+-- `XIDT` CSR open-addressed index construction & O(1) zero-alloc probing
+-- ---------------------------------------------------------------------------
+
+lookup-csr: String -> List (String, Bytes) -> Option Bytes
+lookup-csr col idxs = case idxs of
+  Nil -> None
+  Cons (name, slab) rest ->
+    if name == col then Some slab else lookup-csr col rest
+
+has-csr-index: forall mode a. String -> Table mode a -> Bool
+has-csr-index col tbl = case tbl of
+  MkTable _ idxs -> case lookup-csr col idxs of
+    Some _ -> True
+    None -> False
+
+#[decreases(rem)]
+collect-csr-matches: forall a k. (ek: Eq k) => Array a -> Bytes -> I64 -> Nat -> (a -> k) -> k -> List a -> List a
+collect-csr-matches rs slab off rem proj want acc =
+  if rem == 0 then list/reverse acc
+  else
+    let row-id = u32-to-nat (csr-read-u32 slab off) in
+    let next-acc = case array/get rs row-id of
+          Some row -> if proj row == want then Cons row acc else acc
+          None -> acc in
+    collect-csr-matches rs slab (wrapping-add-i64 off 4) (rem - 1) proj want next-acc
+
+#[decreases(rem)]
+find-first-csr-match: forall a k. (ek: Eq k) => Array a -> Bytes -> I64 -> Nat -> (a -> k) -> k -> Option a
+find-first-csr-match rs slab off rem proj want =
+  if rem == 0 then None
+  else
+    let row-id = u32-to-nat (csr-read-u32 slab off) in
+    case array/get rs row-id of
+      Some row ->
+        if proj row == want then Some row
+        else find-first-csr-match rs slab (wrapping-add-i64 off 4) (rem - 1) proj want
+      None -> find-first-csr-match rs slab (wrapping-add-i64 off 4) (rem - 1) proj want
+
+#[decreases(fuel)]
+probe-buckets-list: forall a k. (ek: Eq k) => Array a -> Bytes -> U64 -> U64 -> I64 -> U64 -> U64 -> Nat -> (a -> k) -> k -> List a
+probe-buckets-list rs slab key-h mask csr-base slot bcount fuel proj want =
+  if fuel == 0 then Nil
+  else
+    let slot-i64 = wrapping-u64-to-i64 slot in
+    let off = wrapping-add-i64 16 (wrapping-mul-i64 slot-i64 16) in
+    let sh = csr-read-u64 slab off in
+    if eq-u64 sh 0 then Nil
+    else if eq-u64 sh key-h then
+      let cstart = wrapping-u64-to-i64 (u32-to-u64 (csr-read-u32 slab (wrapping-add-i64 off 8))) in
+      let clen = u32-to-nat (csr-read-u32 slab (wrapping-add-i64 off 12)) in
+      let ids-off = wrapping-add-i64 csr-base (wrapping-mul-i64 cstart 4) in
+      collect-csr-matches rs slab ids-off clen proj want Nil
+    else
+      let next-slot = bit-and-u64 (wrapping-add-u64 slot 1) mask in
+      probe-buckets-list rs slab key-h mask csr-base next-slot bcount (fuel - 1) proj want
+
+#[decreases(fuel)]
+probe-buckets-one: forall a k. (ek: Eq k) => Array a -> Bytes -> U64 -> U64 -> I64 -> U64 -> U64 -> Nat -> (a -> k) -> k -> Option a
+probe-buckets-one rs slab key-h mask csr-base slot bcount fuel proj want =
+  if fuel == 0 then None
+  else
+    let slot-i64 = wrapping-u64-to-i64 slot in
+    let off = wrapping-add-i64 16 (wrapping-mul-i64 slot-i64 16) in
+    let sh = csr-read-u64 slab off in
+    if eq-u64 sh 0 then None
+    else if eq-u64 sh key-h then
+      let cstart = wrapping-u64-to-i64 (u32-to-u64 (csr-read-u32 slab (wrapping-add-i64 off 8))) in
+      let clen = u32-to-nat (csr-read-u32 slab (wrapping-add-i64 off 12)) in
+      let ids-off = wrapping-add-i64 csr-base (wrapping-mul-i64 cstart 4) in
+      find-first-csr-match rs slab ids-off clen proj want
+    else
+      let next-slot = bit-and-u64 (wrapping-add-u64 slot 1) mask in
+      probe-buckets-one rs slab key-h mask csr-base next-slot bcount (fuel - 1) proj want
+
+#[decreases(n - idx)]
+scan-fallback-list: forall a k. (ek: Eq k) => Array a -> Nat -> Nat -> (a -> k) -> k -> List a -> List a
+scan-fallback-list rs idx n proj want acc =
+  if idx < n then
+    let next-acc = case array/get rs idx of
+          Some row -> if proj row == want then Cons row acc else acc
+          None -> acc in
+    scan-fallback-list rs (idx + 1) n proj want next-acc
+  else list/reverse acc
+
+#[decreases(n - idx)]
+scan-fallback-one: forall a k. (ek: Eq k) => Array a -> Nat -> Nat -> (a -> k) -> k -> Option a
+scan-fallback-one rs idx n proj want =
+  if idx < n then
+    case array/get rs idx of
+      Some row ->
+        if proj row == want then Some row
+        else scan-fallback-one rs (idx + 1) n proj want
+      None -> scan-fallback-one rs (idx + 1) n proj want
+  else None
+
+-- Probe `tbl` for rows where `proj row == want` using the named `XIDT` CSR
+-- hash index in O(1) when present (falling back to linear scan otherwise).
+probe-csr: forall mode a k. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> Table mode a -> List a
+probe-csr col key-h proj want tbl = case tbl of
+  MkTable rs idxs -> case lookup-csr col idxs of
+    Some slab ->
+      let magic = csr-read-u32 slab 0 in
+      if eq-u32 magic csr-magic then
+        let mask-u32 = csr-read-u32 slab 4 in
+        let bcount-u32 = csr-read-u32 slab 8 in
+        let mask = u32-to-u64 mask-u32 in
+        let bcount = u32-to-u64 bcount-u32 in
+        let bcount-nat = u32-to-nat bcount-u32 in
+        let csr-base = wrapping-add-i64 16 (wrapping-mul-i64 (wrapping-u64-to-i64 bcount) 16) in
+        let kh = nonzero-hash key-h in
+        probe-buckets-list rs slab kh mask csr-base (bit-and-u64 kh mask) bcount bcount-nat proj want
+      else scan-fallback-list rs 0 (array/length rs) proj want Nil
+    None -> scan-fallback-list rs 0 (array/length rs) proj want Nil
+
+-- Zero-list-allocation O(1) single-row lookup over `.rodata` or runtime CSR index.
+probe-csr-one: forall mode a k. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> Table mode a -> Option a
+probe-csr-one col key-h proj want tbl = case tbl of
+  MkTable rs idxs -> case lookup-csr col idxs of
+    Some slab ->
+      let magic = csr-read-u32 slab 0 in
+      if eq-u32 magic csr-magic then
+        let mask-u32 = csr-read-u32 slab 4 in
+        let bcount-u32 = csr-read-u32 slab 8 in
+        let mask = u32-to-u64 mask-u32 in
+        let bcount = u32-to-u64 bcount-u32 in
+        let bcount-nat = u32-to-nat bcount-u32 in
+        let csr-base = wrapping-add-i64 16 (wrapping-mul-i64 (wrapping-u64-to-i64 bcount) 16) in
+        let kh = nonzero-hash key-h in
+        probe-buckets-one rs slab kh mask csr-base (bit-and-u64 kh mask) bcount bcount-nat proj want
+      else scan-fallback-one rs 0 (array/length rs) proj want
+    None -> scan-fallback-one rs 0 (array/length rs) proj want
+
+-- ---------------------------------------------------------------------------
+-- Runtime CSR `XIDT` index builder (for runtime Datalog joins & explicit indices)
+-- ---------------------------------------------------------------------------
+
+#[decreases(fuel)]
+next-pow2-loop: Nat -> Nat -> Nat -> Nat
+next-pow2-loop fuel cur want =
+  if fuel == 0 then cur
+  else if cur >= want then cur
+  else next-pow2-loop (fuel - 1) (cur + cur) want
+
+bucket-pow2: Nat -> Nat
+bucket-pow2 row-count =
+  let want = if row-count < 2 then 4 else row-count + row-count in
+  next-pow2-loop 30 4 want
+
+group-insert-hash: U64 -> Nat -> List (U64, List Nat) -> List (U64, List Nat)
+group-insert-hash kh idx groups = case groups of
+  Nil -> Cons (kh, Cons idx Nil) Nil
+  Cons (gh, gids) rest ->
+    if eq-u64 kh gh then Cons (gh, Cons idx gids) rest
+    else Cons (gh, gids) (group-insert-hash kh idx rest)
+
+#[decreases(n - idx)]
+collect-hash-groups: forall a. (a -> U64) -> Array a -> Nat -> Nat -> List (U64, List Nat) -> List (U64, List Nat)
+collect-hash-groups hash-fn rs idx n acc =
+  if idx < n then
+    let next = case array/get rs idx of
+          Some row -> group-insert-hash (nonzero-hash (hash-fn row)) idx acc
+          None -> acc in
+    collect-hash-groups hash-fn rs (idx + 1) n next
+  else acc
+
+#[decreases(fuel)]
+place-bucket-slot: Bytes -> U64 -> U64 -> U32 -> U32 -> U64 -> Nat -> Unit
+place-bucket-slot slab kh mask cstart clen slot fuel =
+  if fuel == 0 then ()
+  else
+    let off = wrapping-add-i64 16 (wrapping-mul-i64 (wrapping-u64-to-i64 slot) 16) in
+    let existing = csr-read-u64 slab off in
+    if eq-u64 existing 0 then
+      let _ = csr-write-u64 slab off kh in
+      let _ = csr-write-u32 slab (wrapping-add-i64 off 8) cstart in
+      csr-write-u32 slab (wrapping-add-i64 off 12) clen
+    else
+      place-bucket-slot slab kh mask cstart clen (bit-and-u64 (wrapping-add-u64 slot 1) mask) (fuel - 1)
+
+write-csr-ids: Bytes -> I64 -> List Nat -> I64
+write-csr-ids slab off ids = case ids of
+  Nil -> off
+  Cons ridx rest ->
+    let u32-id = case nat/checked-to-i64 ridx of
+          Some v -> wrapping-i64-to-u32 v
+          None -> 0 in
+    let _ = csr-write-u32 slab off u32-id in
+    write-csr-ids slab (wrapping-add-i64 off 4) rest
+
+write-hash-groups: Bytes -> U64 -> Nat -> I64 -> Nat -> List (U64, List Nat) -> Unit
+write-hash-groups slab mask bcount csr-base cur-start groups = case groups of
+  Nil -> ()
+  Cons (kh, rev-ids) rest ->
+    let ids = list/reverse rev-ids in
+    let len-n = list/length-nat ids in
+    let start-u32 = case nat/checked-to-i64 cur-start of Some v -> wrapping-i64-to-u32 v; None -> 0 in
+    let len-u32 = case nat/checked-to-i64 len-n of Some v -> wrapping-i64-to-u32 v; None -> 0 in
+    let _ = place-bucket-slot slab kh mask start-u32 len-u32 (bit-and-u64 kh mask) bcount in
+    let start-i64 = case nat/checked-to-i64 cur-start of Some v -> v; None -> 0 in
+    let ids-off = wrapping-add-i64 csr-base (wrapping-mul-i64 start-i64 4) in
+    let _ = write-csr-ids slab ids-off ids in
+    write-hash-groups slab mask bcount csr-base (cur-start + len-n) rest
+
+-- Build an `XIDT` open-addressed CSR hash-index slab over `rs` for `hash-fn`.
+build-csr-index: forall a. (a -> U64) -> Array a -> Bytes
+build-csr-index hash-fn rs =
+  let n = array/length rs in
+  let bcount = bucket-pow2 n in
+  let mask-n = if bcount > 0 then bcount - 1 else 0 in
+  let total-bytes = 16 + (bcount * 16) + (n * 4) in
+  let slab = bytes/new total-bytes in
+  let bcount-u32 = case nat/checked-to-i64 bcount of Some v -> wrapping-i64-to-u32 v; None -> 4 in
+  let mask-u32 = case nat/checked-to-i64 mask-n of Some v -> wrapping-i64-to-u32 v; None -> 3 in
+  let n-u32 = case nat/checked-to-i64 n of Some v -> wrapping-i64-to-u32 v; None -> 0 in
+  let _ = csr-write-u32 slab 0 csr-magic in
+  let _ = csr-write-u32 slab 4 mask-u32 in
+  let _ = csr-write-u32 slab 8 bcount-u32 in
+  let _ = csr-write-u32 slab 12 n-u32 in
+  let groups = collect-hash-groups hash-fn rs 0 n Nil in
+  let mask-u64 = u32-to-u64 mask-u32 in
+  let bcount-i64 = wrapping-u64-to-i64 (u32-to-u64 bcount-u32) in
+  let csr-base = wrapping-add-i64 16 (wrapping-mul-i64 bcount-i64 16) in
+  let _ = write-hash-groups slab mask-u64 bcount csr-base 0 groups in
+  slab
+
+-- Attach or replace the named CSR hash index on `tbl`.
+index-by: forall mode a. String -> (a -> U64) -> Table mode a -> Table mode a
+index-by col hash-fn tbl = case tbl of
+  MkTable rs idxs ->
+    let slab = build-csr-index hash-fn rs in
+    MkTable rs (Cons (col, slab) idxs)
+
+-- ---------------------------------------------------------------------------
+-- Typeclass instances (`Foldable (Table mode)` & `Eq (Table mode a)`)
+-- ---------------------------------------------------------------------------
+
+#[decreases(idx)]
+table-foldr-loop: forall a b. (a -> b -> b) -> b -> Array a -> Nat -> b
+table-foldr-loop f acc rs idx =
+  if idx == 0 then acc
+  else
+    let pos = idx - 1 in
+    let next = case array/get rs pos of
+          Some x -> f x acc
+          None -> acc in
+    table-foldr-loop f next rs pos
+
+#[decreases(n - idx)]
+table-foldl-loop: forall a b. (b -> a -> b) -> b -> Array a -> Nat -> Nat -> b
+table-foldl-loop f acc rs idx n =
+  if idx < n then
+    let next = case array/get rs idx of
+          Some x -> f acc x
+          None -> acc in
+    table-foldl-loop f next rs (idx + 1) n
+  else acc
+
+#[decreases(n - idx)]
+table-fold-until-loop: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> Array a -> Nat -> Nat -> [..ef] b
+table-fold-until-loop step acc rs idx n =
+  if idx < n then
+    case array/get rs idx of
+      None -> acc
+      Some x ->
+        case step acc x of
+          Halt done -> done
+          More next -> table-fold-until-loop step next rs (idx + 1) n
+  else acc
+
+instance Foldable_Table mode: Foldable (Table mode)
+  foldr f z tbl = case tbl of
+    MkTable rs _ -> table-foldr-loop f z rs (array/length rs)
+  foldl f z tbl = case tbl of
+    MkTable rs _ -> table-foldl-loop f z rs 0 (array/length rs)
+  to-list tbl = rows-list tbl
+  null tbl = is-empty tbl
+  length tbl = nat/to-int (size tbl)
+  fold-until step z tbl = case tbl of
+    MkTable rs _ -> table-fold-until-loop step z rs 0 (array/length rs)
+
+list-eq-rows: forall a. (ea: Eq a) => List a -> List a -> Bool
+list-eq-rows xs ys = case (xs, ys) of
+  (Nil, Nil) -> True
+  (Cons x xr, Cons y yr) -> if x == y then list-eq-rows xr yr else False
+  _ -> False
+
+instance Eq_Table mode a: (ea: Eq a) => Eq (Table mode a)
+  (==) x y = list-eq-rows (rows-list x) (rows-list y)
+  (/=) x y = not (list-eq-rows (rows-list x) (rows-list y))

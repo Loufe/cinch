@@ -14657,6 +14657,7 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         token_ctors: HashMap::new(),
         immortal: f.meta.immortal_params.iter().copied().map(LocalId).collect(),
         deep_unique_lam_locals: HashSet::new(),
+        rodata_lets: HashMap::new(),
         trmc: None,
         val_self_loop: vsig.is_some() && has_self_tail_call(&f.body, f.id.as_str(), f.arity()),
         val_tail_dst: None,
@@ -15146,6 +15147,8 @@ struct CoreEmitter<'a, 'b> {
     immortal: HashSet<LocalId>,
     /// Locals bound to a `DeepUnique`-capture `spawn` closure (`Core::Lam`).
     deep_unique_lam_locals: HashSet<LocalId>,
+    /// ANF locals bound to pure `.rodata`-eligible constant `Core` expressions.
+    rodata_lets: HashMap<LocalId, Core>,
     /// Destination-passing Tail Recursion Modulo Cons (TRMC) state:
     /// `(root_slot :: alloca i64, hole_slot :: alloca ptr)`.
     trmc: Option<(String, String)>,
@@ -16931,6 +16934,9 @@ impl CoreEmitter<'_, '_> {
                 if !self.bound.contains(x) {
                     return err(format!("let binds unknown local {}", x.0));
                 }
+                if self.is_rodata_const_core(e) {
+                    self.rodata_lets.insert(*x, (**e).clone());
+                }
                 if self.virtual_let(*x, e, body)? {
                     return self.emit_expr(body);
                 }
@@ -17794,8 +17800,387 @@ impl CoreEmitter<'_, '_> {
         Ok(Some(result))
     }
 
+    fn extract_core_list_items<'c>(&'c self, mut cur: &'c Core) -> Option<Vec<&'c Core>> {
+        let mut items = Vec::new();
+        let mut hops = 0usize;
+        loop {
+            hops += 1;
+            if hops > 65536 {
+                return None;
+            }
+            if let Core::Var(id) = cur {
+                if let Some(rhs) = self.rodata_lets.get(id) {
+                    cur = rhs;
+                    continue;
+                }
+            }
+            match cur {
+                Core::App(f, args) if args.len() == 1 => {
+                    if let Core::Global(gid, _) = &**f {
+                        let s = gid.as_str();
+                        if s.starts_with("data/from-list.FromList_List.from-list")
+                            || s.starts_with("data/list.to-list")
+                        {
+                            cur = &args[0];
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            match cur {
+                Core::Ctor(cid, _) if cid.as_str() == "data/core.Nil" || cid.as_str().ends_with(".Nil") => {
+                    return Some(items);
+                }
+                Core::App(f, args) if args.is_empty() => {
+                    if let Core::Ctor(cid, _) = &**f {
+                        if cid.as_str() == "data/core.Nil" || cid.as_str().ends_with(".Nil") {
+                            return Some(items);
+                        }
+                    }
+                    return None;
+                }
+                Core::App(f, args) if args.len() == 2 => {
+                    let is_cons = match &**f {
+                        Core::Ctor(cid, _) => {
+                            cid.as_str() == "data/core.Cons" || cid.as_str().ends_with(".Cons")
+                        }
+                        Core::Global(gid, _) => gid.as_str().starts_with("data/list.:"),
+                        _ => false,
+                    };
+                    if is_cons {
+                        items.push(&args[0]);
+                        cur = &args[1];
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn extract_const_u8_list(&self, xs: &Core) -> Option<Vec<u8>> {
+        let items = self.extract_core_list_items(xs)?;
+        let mut out = Vec::with_capacity(items.len());
+        for mut it in items {
+            while let Core::Var(id) = it {
+                let Some(rhs) = self.rodata_lets.get(id) else { break };
+                it = rhs;
+            }
+            match it {
+                Core::Int(v) if (0..=255).contains(v) => out.push(*v as u8),
+                Core::ConstBig { nat: true, digits } => {
+                    let v: u8 = digits.parse().ok()?;
+                    out.push(v);
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    fn rodata_ctor_desc(&self, ctor: &str, arity: usize) -> Option<u64> {
+        let base = ctor.split(['@', '#']).next().unwrap_or(ctor);
+        let (_, fields) = self.reg.ctors.get(base).copied()?;
+        if fields != arity
+            || self.reg.plan_of(ctor).is_some()
+            || self.reg.plan_of(base).is_some()
+            || self.reg.val_sigs.contains_key(ctor)
+            || self.reg.val_sigs.contains_key(base)
+        {
+            return None;
+        }
+        if let Some(classes) = self.reg.unit_params.get(ctor).or_else(|| self.reg.unit_params.get(base)) {
+            if classes.len() == fields && classes.iter().any(|c| *c == Class::Wide || c.is_val()) {
+                return None;
+            }
+        }
+        self.reg
+            .ctor_descs
+            .get(ctor)
+            .or_else(|| self.reg.ctor_descs.get(base))
+            .copied()
+    }
+
+    fn rodata_array_elem_format(&self, f: &Core, items: &[&Core]) -> Option<i64> {
+        match f {
+            Core::Prim(PrimOp::Array { op: crate::arrays::ArrayOp::FromList, classes, packed: None }) => {
+                let code = match classes[0] {
+                    Class::Raw => 0,
+                    Class::Obj => 1,
+                    Class::TObj => 2,
+                    _ => return None,
+                };
+                Some(code)
+            }
+            Core::Global(gid, _) if gid.as_str().starts_with("data/array.from-list") => {
+                let s = gid.as_str();
+                if let Some((_, spec)) = s.rsplit_once('@') {
+                    let clean_spec = spec.split('#').next().unwrap_or(spec);
+                    return match clean_spec {
+                        "R" | "0" => Some(0),
+                        "O" | "1" => Some(1),
+                        "T" | "2" => Some(2),
+                        _ => None,
+                    };
+                }
+                if let Some(mut first) = items.first().copied() {
+                    while let Core::Var(id) = first {
+                        let Some(rhs) = self.rodata_lets.get(id) else { break };
+                        first = rhs;
+                    }
+                    return match first {
+                        Core::Int(_) | Core::Bool(_) | Core::Unit => Some(0),
+                        Core::ConstBig { .. } => Some(2),
+                        _ => Some(1),
+                    };
+                }
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_rodata_const_core(&self, e: &Core) -> bool {
+        if self.b.pointer_bytes != 8 || self.reg.partial_module {
+            return false;
+        }
+        match e {
+            Core::Var(id) => self.rodata_lets.contains_key(id),
+            Core::Int(_) | Core::Bool(_) | Core::Unit | Core::Zero(_) => true,
+            Core::ConstBig { nat, digits } => immediate_word(self.b.pointer_bytes, *nat, digits).is_some(),
+            Core::ConstString { ctor, .. } => {
+                self.reg.ctors.get(ctor.as_str()).map(|(_, f)| *f) == Some(1)
+                    && self.reg.ctor_desc(&ctor.symbol()).is_ok()
+            }
+            Core::ConstBytes(_) => true,
+            Core::Ctor(cid, _) => self.rodata_ctor_desc(&cid.symbol(), 0).is_some(),
+            Core::App(f, args) => {
+                if let Core::Global(gid, _) = &**f {
+                    let s = gid.as_str();
+                    if (s.starts_with("data/from-list.FromList_List.from-list")
+                        || s.starts_with("data/list.to-list"))
+                        && args.len() == 1
+                    {
+                        return self.is_rodata_const_core(&args[0]);
+                    }
+                    if (s.starts_with("data/bytes.from-u8s")
+                        || s.starts_with("data/bytes.FromList_Bytes.from-list"))
+                        && args.len() == 1
+                    {
+                        return self.extract_const_u8_list(&args[0]).is_some();
+                    }
+                    if s.starts_with("data/table.from-rodata") && args.len() == 2 {
+                        return self.is_rodata_const_core(&args[0])
+                            && self.is_rodata_const_core(&args[1]);
+                    }
+                    if s.starts_with("data/list.:") && args.len() == 2 {
+                        return self.rodata_ctor_desc("data/core.Cons@O", 2).is_some()
+                            && args.iter().all(|a| self.is_rodata_const_core(a));
+                    }
+                }
+                if args.len() == 1 {
+                    if let Some(items) = self.extract_core_list_items(&args[0]) {
+                        if self.rodata_array_elem_format(f, &items).is_some()
+                            && 2 + items.len() < (block::LAYOUT_BIG as usize)
+                            && items.iter().all(|it| self.is_rodata_const_core(it))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if let Core::Ctor(cid, _) = &**f {
+                    return self.rodata_ctor_desc(&cid.symbol(), args.len()).is_some()
+                        && !args.iter().any(|a| self.rep_wide(a) || self.expr_val_size_align(a).is_some())
+                        && args.iter().all(|a| self.is_rodata_const_core(a));
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_rodata_bytes_global(&mut self, bytes: &[u8]) -> String {
+        let unit = self.unit.clone();
+        let name = self.b.dec_name(&format!("{unit}.robytes"));
+        let qname = quote(&name);
+        let len = bytes.len();
+        let shape = format!("{{ i64, i64, ptr, [{len} x i8] }}");
+        let hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
+        let data = if bytes.is_empty() {
+            "[0 x i8] zeroinitializer".to_string()
+        } else {
+            format!("[{len} x i8] c\"{}\"", c_string_bytes(bytes))
+        };
+        let data_ptr = format!("getelementptr inbounds ({shape}, ptr @{qname}, i64 0, i32 3)");
+        let payload_ptr = format!("getelementptr inbounds ({shape}, ptr @{qname}, i64 0, i32 1)");
+        self.b.global(format!(
+            "@{qname} = private unnamed_addr constant {shape} {{ i64 {hdr}, i64 {len}, ptr {data_ptr}, {data} }}, align 8"
+        ));
+        payload_ptr
+    }
+
+    fn emit_rodata_static_word(&mut self, e: &Core) -> Result<StaticWord> {
+        match e {
+            Core::Var(id) => {
+                let rhs = self
+                    .rodata_lets
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| crate::Error::plain("expected rodata local binding"))?;
+                self.emit_rodata_static_word(&rhs)
+            }
+            Core::Int(i) => Ok(StaticWord::Int(*i)),
+            Core::Bool(b) => Ok(StaticWord::Int(i64::from(*b))),
+            Core::Unit | Core::Zero(_) => Ok(StaticWord::Int(0)),
+            Core::ConstBig { nat, digits } => {
+                let w = immediate_word(self.b.pointer_bytes, *nat, digits)
+                    .ok_or_else(|| crate::Error::plain("expected immediate integer in rodata constant"))?;
+                Ok(StaticWord::Int(w))
+            }
+            Core::ConstString { ctor, bytes } => {
+                let addr = self.string_address(ctor, bytes)?;
+                Ok(StaticWord::Ptr(addr))
+            }
+            Core::ConstBytes(buf) => Ok(StaticWord::Ptr(self.emit_rodata_bytes_global(buf))),
+            Core::Ctor(cid, _) => {
+                let sym = cid.symbol();
+                let desc = self.rodata_ctor_desc(&sym, 0)
+                    .ok_or_else(|| crate::Error::plain("missing rodata nullary ctor desc"))?;
+                ensure_static_ctor(self.b, self.reg, &sym, desc);
+                Ok(StaticWord::Ptr(static_payload(&format!("{sym}.blk"), desc)))
+            }
+            Core::App(f, args) => {
+                if let Core::Global(gid, _) = &**f {
+                    let s = gid.as_str();
+                    if (s.starts_with("data/from-list.FromList_List.from-list")
+                        || s.starts_with("data/list.to-list"))
+                        && args.len() == 1
+                    {
+                        return self.emit_rodata_static_word(&args[0]);
+                    }
+                    if (s.starts_with("data/bytes.from-u8s")
+                        || s.starts_with("data/bytes.FromList_Bytes.from-list"))
+                        && args.len() == 1
+                    {
+                        let u8s = self.extract_const_u8_list(&args[0]).unwrap();
+                        return Ok(StaticWord::Ptr(self.emit_rodata_bytes_global(&u8s)));
+                    }
+                    if s.starts_with("data/table.from-rodata") && args.len() == 2 {
+                        let w0 = self.emit_rodata_static_word(&args[0])?;
+                        let w1 = self.emit_rodata_static_word(&args[1])?;
+                        let unit = self.unit.clone();
+                        let sym = self.b.dec_name(&format!("{unit}.rotable"));
+                        let desc = self.reg.shape_desc(&[Class::Obj, Class::Obj], 0);
+                        let blk = static_shaped_block(self.reg, &sym, block::KIND_CTOR, desc, &[w0, w1]);
+                        self.b.global(blk);
+                        return Ok(StaticWord::Ptr(static_payload(&sym, desc)));
+                    }
+                    if s.starts_with("data/list.:") && args.len() == 2 {
+                        let w0 = self.emit_rodata_static_word(&args[0])?;
+                        let w1 = self.emit_rodata_static_word(&args[1])?;
+                        let desc = self.rodata_ctor_desc("data/core.Cons@O", 2).unwrap();
+                        let unit = self.unit.clone();
+                        let sym = self.b.dec_name(&format!("{unit}.roctor"));
+                        let blk = static_shaped_block(self.reg, &sym, block::KIND_CTOR, desc, &[w0, w1]);
+                        self.b.global(blk);
+                        return Ok(StaticWord::Ptr(static_payload(&sym, desc)));
+                    }
+                }
+                if args.len() == 1 {
+                    let extracted = self
+                        .extract_core_list_items(&args[0])
+                        .and_then(|items| {
+                            let fmt_code = self.rodata_array_elem_format(f, &items)?;
+                            let cloned: Vec<Core> = items.into_iter().cloned().collect();
+                            Some((fmt_code, cloned))
+                        });
+                    if let Some((fmt_code, items)) = extracted {
+                        let mut elem_words = Vec::with_capacity(items.len() + 3);
+                        let hdr = block::static_header(block::KIND_ARRAY, (2 + items.len()) as u32) as i64;
+                        elem_words.push(format!("i64 {hdr}"));
+                        elem_words.push(format!("i64 {fmt_code}"));
+                        elem_words.push(format!("i64 {}", items.len()));
+                        for it in &items {
+                            match self.emit_rodata_static_word(it)? {
+                                StaticWord::Int(v) => elem_words.push(format!("i64 {v}")),
+                                StaticWord::Ptr(p) => elem_words.push(format!("i64 ptrtoint (ptr {p} to i64)")),
+                            }
+                        }
+                        let total_words = elem_words.len();
+                        let unit = self.unit.clone();
+                        let name = self.b.dec_name(&format!("{unit}.roarr"));
+                        let qname = quote(&name);
+                        let arr_ty = format!("[{total_words} x i64]");
+                        self.b.global(format!(
+                            "@{qname} = private unnamed_addr constant {arr_ty} [{}], align 8",
+                            elem_words.join(", ")
+                        ));
+                        return Ok(StaticWord::Ptr(format!(
+                            "getelementptr inbounds ({arr_ty}, ptr @{qname}, i64 0, i64 1)"
+                        )));
+                    }
+                }
+                if let Core::Ctor(cid, _) = &**f {
+                    let csym = cid.symbol();
+                    let desc = self.rodata_ctor_desc(&csym, args.len()).unwrap();
+                    if args.is_empty() {
+                        ensure_static_ctor(self.b, self.reg, &csym, desc);
+                        return Ok(StaticWord::Ptr(static_payload(&format!("{csym}.blk"), desc)));
+                    }
+                    let mut field_words = Vec::with_capacity(args.len());
+                    for a in args {
+                        field_words.push(self.emit_rodata_static_word(a)?);
+                    }
+                    let unit = self.unit.clone();
+                    let tag = if cid.as_str() == "data/table.MkTable" { "rotable" } else { "roctor" };
+                    let sym = self.b.dec_name(&format!("{unit}.{tag}"));
+                    let blk = static_shaped_block(self.reg, &sym, block::KIND_CTOR, desc, &field_words);
+                    self.b.global(blk);
+                    return Ok(StaticWord::Ptr(static_payload(&sym, desc)));
+                }
+                err("unexpected term in rodata static emission")
+            }
+            _ => err("unexpected term in rodata static emission"),
+        }
+    }
+
+    fn try_emit_rodata_app(&mut self, f: &Core, args: &[Core]) -> Result<Option<String>> {
+        let is_target_call = match f {
+            Core::Global(gid, _) => {
+                let s = gid.as_str();
+                s.starts_with("data/bytes.from-u8s")
+                    || s.starts_with("data/bytes.FromList_Bytes.from-list")
+                    || s.starts_with("data/array.from-list")
+                    || s.starts_with("data/table.from-rodata")
+            }
+            Core::Prim(PrimOp::Array { op: crate::arrays::ArrayOp::FromList, packed: None, .. }) => true,
+            Core::Ctor(_, _) => !args.is_empty(),
+            _ => false,
+        };
+        if !is_target_call {
+            return Ok(None);
+        }
+        let app = Core::App(Box::new(f.clone()), args.to_vec());
+        if !self.is_rodata_const_core(&app) {
+            return Ok(None);
+        }
+        match self.emit_rodata_static_word(&app)? {
+            StaticWord::Int(v) => Ok(Some(v.to_string())),
+            StaticWord::Ptr(p) => {
+                let r = self.b.reg();
+                self.b.line(&format!("{r} = ptrtoint ptr {p} to i64"));
+                Ok(Some(r))
+            }
+        }
+    }
+
     #[crate::grows_stack]
     fn emit_app(&mut self, f: &Core, args: &[Core]) -> Result<String> {
+        if let Some(ro) = self.try_emit_rodata_app(f, args)? {
+            return Ok(ro);
+        }
         if let Some(result) = self.immediate_comparison(f, args)? {
             return Ok(result);
         }

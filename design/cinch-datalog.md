@@ -1,0 +1,43 @@
+# Cinch-Syntax Datalog & Zero-Magic Relational Metaprogramming
+
+This document records the design of Cinch's unified runtime and compile-time relational Datalog surface (`data/table`, `data/query`, `meta/attr`, `query` fixed-point functions, `meta insert`, and `.rodata` pre-indexed static tables), simplifying and generalizing [`relational-metaprogramming-proposal.md`](relational-metaprogramming-proposal.md).
+
+---
+
+## 1. Core Principles
+
+1. **Ordinary Cinch types and functions instead of a separate DSL:**
+   - Row schemas are ordinary `data` declarations (supporting `deriving`, `.field` getters/lenses, and normal helper functions).
+   - Tables are ordinary values of type `Table Open a` or `Table Closed a` (`data/table`), using uninhabited phantom types `Open` and `Closed` to enforce write authority in the typechecker.
+   - Queries are ordinary `do` comprehensions over `Query a` (`data/query`), ending in `pure`, combining branches with `<>` (`Algebra.Semigroup`), unnesting `Foldable` containers (`Table`, `List`, `Set`, `Option`, `Array`) via `each`, and probing indexed columns via `by .field key`.
+2. **One language across runtime and `meta`:**
+   - `query f: ... -> Query b` tabulates a recursive or relational function via semi-naive least fixed point at **both** runtime and compile time.
+   - `meta insert <open-table> <rows>` is the sole top-level compile-time write statement, replacing `fact`, `meta rule`, and `meta lint`.
+   - Typed attributes are ordinary `Table Closed (Attached a)` bindings constructed with `meta/attr/attr` or `meta/attr/attr-defaults`—eliminating `meta attr` grammar, the global `attr/*` pseudo-module, and manual `AttrArg` string parsing.
+3. **Zero-allocation `.rodata` static tables:**
+   - Any top-level `Table Open a` or `Table Closed a` whose row type `a` has a runtime representation converges at compile time and lowers directly into immortal (`rc == 0`) LLVM `internal constant` blocks in `.rodata`, paired with precomputed `XIDT` open-addressed CSR hash-index byte slabs (`KIND_BYTES_STATIC`) for `O(1)` zero-allocation runtime lookups.
+
+---
+
+## 2. Surface Summary
+
+| Concept | Cinch form |
+| --- | --- |
+| Fixed-point query (runtime & `meta`) | `query reachable: Table mode Edge -> Node -> Query Node` |
+| Monotone summaries in recursive cycles | `query/min`, `query/max`, `query/fold` (`Algebra.Semilattice`), `query/fold-widen` |
+| Open compile-time collector table | `routes: Table Open Route = table/open` (or `table/open-keyed .key`) |
+| Sealed / runtime / snapshot table | `table/close`, `table/from-list`, `table/from-json` -> `Table Closed a` |
+| Compile-time row contribution | `meta insert routes [Route { ... }]` or `meta insert routes $ do ...` |
+| Typed module-scoped attribute | `route: Table Closed (Attached (Method, String)) = attr [OnFunction]` |
+| Indexed probe & container unnest | `r <- routes \|> by .method Get`, `x <- each row.items` |
+
+---
+
+## 3. Algorithmic Engine & `.rodata` Binary Layout
+
+- **Stratification:** Tarjan strongly-connected components over `query` definitions and `Table Open` rules; `each`, `by`, `<>`, `any?`, `min`, `max`, `fold` are positive (`+`), while `none?`, `count`, `group-by`, `sort-by`, `to-list`, `to-set` are negative/aggregate (`-`), rejecting negative cycles with `E-QUERY-STRATIFY` / `E-META-STRATIFY`.
+- **Semi-naive, Magic Sets & WCOJ:** Multi-premise Bancilhon delta evaluation across all recursive premises in an SCC; goal-directed `(Demand_f, Ans_f)` seeding for parameterized `query` functions; 1-cell-per-key monotone lattice memoization for `min`/`max`/`fold`; and Leapfrog sorted-intersection (`solve-wcoj-triangles`) for `>= 3`-way cyclic triangle joins in `O(E^{1.5})`.
+- **`.rodata` `XIDT` CSR Hash Index (`Bytes` `KIND_BYTES_STATIC`):**
+  - 16-byte LE header: `[magic = 0x54494458 : U32, mask : U32, bucket_count : U32, entry_count : U32]`
+  - `bucket_count` (`2^k`) 16-byte open-addressed buckets: `[hash64 : U64, csr_start : U32, csr_len : U32]` (`hash64 == 0` marks empty; keys use deterministic 64-bit FNV-1a clamped to `>= 1`)
+  - `entry_count` 4-byte `U32` row indices into the `.rodata` `Array a` (`KIND_ARRAY`) row slab.

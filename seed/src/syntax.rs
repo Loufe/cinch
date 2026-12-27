@@ -682,6 +682,10 @@ fn walk_decl(decl: &Decl, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result
                     walk_term(s, visit)?;
                 }
             }
+            ast::MetaDecl::Insert { table, rows, .. } => {
+                walk_term(table, visit)?;
+                walk_term(rows, visit)?;
+            }
             ast::MetaDecl::Lattice { .. }
             | ast::MetaDecl::Attr { .. }
             | ast::MetaDecl::FnSig { .. } => {}
