@@ -39,3 +39,32 @@ without claims of progress guarantees beyond the implementations inspected.
   worker and leak tests. The 60-case comparison matrix was not found.
   Compare identical payloads, capacities, delivery, producer/consumer splits,
   ordering, contention, lifetime and retry policies before ranking libraries.
+
+## Paired measurements on Linux
+
+Build two isolated checkouts with `tooling/bootstrap.sh --no-pgo -j 4 check`.
+From the candidate checkout run
+
+```sh
+python3 tooling/bench_dictionaries.py ../baseline/build/bootstrap/stage3 \
+    build/bootstrap/stage3 build/dict-results --builds 3 --runs 7 --count 2000000
+```
+
+The baseline provider, interface and runtime stay fixed. Each case directory
+retains source, release IR, object, disassembly, executable and JSON samples.
+Compare medians within a row. Clean time includes a fresh compiler process,
+IR emission, Clang -O2 and linking against the prebuilt library. It excludes
+rebuilding that library and does not flush filesystem caches. Edit time covers
+a resident `--serve-ir` request after changing the failure return code, through
+IR emission only. It excludes startup, the initial request, Clang and linking.
+Text size sums the client's executable text sections before linking.
+
+The generic and monomorphic variants use the same recurrence or shared atomic
+increment count. The chain has ten forwarding functions, mutual recursion
+alternates between two functions, and the nested case uses two instance layers.
+Checksums and final counts must match. Times are end-to-end including process
+and worker startup, with one warmup, randomized paired order and no CPU pinning.
+Atomic tests use one relaxed I64 cell and discard the old value. One worker
+runs directly. Two and four use scoped Cinch tasks with the corresponding
+thread budget or native Rust and C++ threads. Scheduling and start times can
+differ. The references measure standard hardware atomics, not queue libraries.
