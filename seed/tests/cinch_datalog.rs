@@ -165,3 +165,8 @@ fn imported_tables_and_query_calls_keep_their_defining_module() {
     assert_runs_zero("imported_relations");
     assert_runs_zero("renamed_relations");
 }
+
+#[test]
+fn nested_record_fields_keep_their_declared_types() {
+    assert_runs_zero("nominal_fields");
+}

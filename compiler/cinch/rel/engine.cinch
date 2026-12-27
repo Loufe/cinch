@@ -59,9 +59,9 @@ import data/nat (from-int, saturating-sub, to-int)
 import data/nat as nat
 import data/option (None, Option, Some)
 import data/result (Err, Ok, Result)
-import data/string (compare, length, pack, unpack)
+import data/string (length, pack, unpack)
 import data/string as string
-import prim/machine (ge-i64, le-i64)
+import prim/machine (ge-i64)
 import text/lex (span-col)
 import text/lex as lex
 import text/lex/token (Span)
@@ -987,40 +987,26 @@ bytes-u8-lits sp buf idx acc =
     in bytes-u8-lits sp buf (idx + 1) (ELitInt sp (nat-to-string b) : acc)
   else reverse acc
 
--- Record constructor lookup by field set for nominal record reification.
-sort-strs: List String -> List String
-sort-strs xs = foldl insert-str-asc [] xs
-
-insert-str-asc: List String -> String -> List String
-insert-str-asc sorted s = case sorted of
-  [] -> [s]
-  h : rest -> if le-i64 (compare s h) 0 then s : sorted else h : insert-str-asc rest s
-
-collect-rec-ctor-maps: List Module -> (HashMap String (List (String, TypeExpr)), HashMap String String)
-collect-rec-ctor-maps ms = foldl (\acc m -> collect-mod-recs m.name (module-decls m) acc) (empty, empty) ms
+-- Index planning needs the column type from the declaring record.
+-- Only the resolved type name selects a schema. Field labels are not keys.
+collect-rec-schemas: List Module -> HashMap String (List (String, TypeExpr))
+collect-rec-schemas ms = foldl (\acc m -> collect-mod-recs m.name (module-decls m) acc) empty ms
 
 #[diverges]
 collect-mod-recs:
-  String ->
-  List Decl ->
-  (HashMap String (List (String, TypeExpr)), HashMap String String) ->
-  (HashMap String (List (String, TypeExpr)), HashMap String String)
-collect-mod-recs mname ds (by-name, by-fset) = case ds of
-  [] -> (by-name, by-fset)
+  String -> List Decl -> HashMap String (List (String, TypeExpr)) -> HashMap String (List (String, TypeExpr))
+collect-mod-recs mname ds schemas = case ds of
+  [] -> schemas
   DRecord _ rname _ fields : rest ->
-    let fkey = mname <> "::" <> join "," (sort-strs (map (\(fn, _) -> fn) fields))
-        gfkey = join "," (sort-strs (map (\(fn, _) -> fn) fields))
-        bn1 = by-name |> hash-map/insert (mname <> "/" <> rname) fields |> hash-map/insert rname fields
-        bf1 = by-fset |> hash-map/insert fkey rname |> hash-map/insert gfkey rname
-    in collect-mod-recs mname rest (bn1, bf1)
-  DDecl _ a b : rest -> collect-mod-recs mname (a : b : rest) (by-name, by-fset)
-  DGeneratedGroup _ _ _ inner : rest -> collect-mod-recs mname (decls-of inner <> rest) (by-name, by-fset)
-  _ : rest -> collect-mod-recs mname rest (by-name, by-fset)
+    collect-mod-recs mname rest (hash-map/insert (mname <> "/" <> rname) fields schemas)
+  DDecl _ a b : rest -> collect-mod-recs mname (a : b : rest) schemas
+  DGeneratedGroup _ _ _ inner : rest -> collect-mod-recs mname (decls-of inner <> rest) schemas
+  _ : rest -> collect-mod-recs mname rest schemas
 
 -- Reify a converged `MetaVal` into a closed constant Cinch `Expr` (`None` if compile-time-only AST).
 #[diverges]
-reify-meta-val: Span -> String -> Option TypeExpr -> HashMap String String -> MetaVal -> Option Expr
-reify-meta-val sp mname hint-ty rec-fsets v = case v of
+reify-meta-val: Span -> Option TypeExpr -> MetaVal -> Option Expr
+reify-meta-val sp hint-ty v = case v of
   MVUnit -> Some (EUnit sp)
   MVBool True -> Some (ECon sp "True" (EArgsEnd sp))
   MVBool False -> Some (ECon sp "False" (EArgsEnd sp))
@@ -1042,7 +1028,7 @@ reify-meta-val sp mname hint-ty rec-fsets v = case v of
     let inner-ty = case hint-ty of
           Some (TApp _ _ (TArg _ ity _)) -> Some ity
           _ -> None
-    in case reify-meta-val sp mname inner-ty rec-fsets inner of
+    in case reify-meta-val sp inner-ty inner of
       Some ie -> Some (ECon sp "Some" (EArg sp ie (EArgsEnd sp)))
       None -> None
   MVList xs ->
@@ -1050,67 +1036,56 @@ reify-meta-val sp mname hint-ty rec-fsets v = case v of
           Some (TApp _ _ (TArg _ ety _)) -> Some ety
           Some (ast/TList _ ety) -> Some ety
           _ -> None
-    in case reify-meta-list sp mname el-ty rec-fsets xs of
+    in case reify-meta-list sp el-ty xs of
       Some es -> Some (EList sp (list-to-arg-spine sp es))
       None -> None
   MVTuple xs ->
     let el-tys = case hint-ty of
           Some (TTuple _ targs) -> map Some (type-args-flat targs)
           _ -> []
-    in case reify-meta-tuple sp mname el-tys rec-fsets xs of
+    in case reify-meta-tuple sp el-tys xs of
       Some es -> Some (ETuple sp (list-to-arg-spine sp es))
       None -> None
   MVCon cname args ->
-    case reify-meta-list sp mname None rec-fsets args of
+    case reify-meta-list sp None args of
       Some es -> Some (ECon sp cname (list-to-arg-spine sp es))
       None -> None
   MVRecord fs ->
-    let rctor = resolve-record-ctor mname hint-ty rec-fsets fs
-        inner-val-ty = case hint-ty of
-          Some (TApp _ (TName _ h) (TArg _ pty _)) | last-seg h == "Attached" -> Some pty
-          _ -> None
-    in case reify-record-fields sp mname inner-val-ty rec-fsets fs of
+    -- The table signature supplies the outer type. Nested literals get
+    -- their expected type from the declared field during ordinary checking.
+    let rctor = case hint-ty of
+          Some (TName _ name) -> name
+          Some (TApp _ (TName _ name) _) -> name
+          _ -> ""
+    in case reify-record-fields sp fs of
       Some spine -> Some (ERecord sp rctor spine)
       None -> None
   _ -> None
 
-resolve-record-ctor: String -> Option TypeExpr -> HashMap String String -> List (String, MetaVal) -> String
-resolve-record-ctor mname hint-ty rec-fsets fs =
-  case hint-ty of
-    Some (TName _ rname) -> rname
-    Some (TApp _ (TName _ h) _) | last-seg h == "Attached" -> "__cinch_rel_a/Attached"
-    _ ->
-      let sorted = join "," (sort-strs (map (\(k, _) -> k) fs))
-      in if sorted == "member,module,span,target,value" then "__cinch_rel_a/Attached"
-         else case hash-map/lookup (mname <> "::" <> sorted) rec-fsets of
-           Some rn -> rn
-           None -> (case hash-map/lookup sorted rec-fsets of Some rn2 -> rn2; None -> "")
-
 #[diverges]
-reify-meta-list: Span -> String -> Option TypeExpr -> HashMap String String -> List MetaVal -> Option (List Expr)
-reify-meta-list sp mname el-ty rec-fsets xs = case xs of
+reify-meta-list: Span -> Option TypeExpr -> List MetaVal -> Option (List Expr)
+reify-meta-list sp el-ty xs = case xs of
   [] -> Some []
-  v : rest -> case (reify-meta-val sp mname el-ty rec-fsets v, reify-meta-list sp mname el-ty rec-fsets rest) of
+  v : rest -> case (reify-meta-val sp el-ty v, reify-meta-list sp el-ty rest) of
     (Some e1, Some er) -> Some (e1 : er)
     _ -> None
 
 #[diverges]
-reify-meta-tuple: Span -> String -> List (Option TypeExpr) -> HashMap String String -> List MetaVal -> Option (List Expr)
-reify-meta-tuple sp mname tys rec-fsets xs = case xs of
+reify-meta-tuple: Span -> List (Option TypeExpr) -> List MetaVal -> Option (List Expr)
+reify-meta-tuple sp tys xs = case xs of
   [] -> Some []
   v : rest ->
     let (ty1, tyr) = case tys of h : t -> (h, t); [] -> (None, []) in
-    case (reify-meta-val sp mname ty1 rec-fsets v, reify-meta-tuple sp mname tyr rec-fsets rest) of
+    case (reify-meta-val sp ty1 v, reify-meta-tuple sp tyr rest) of
       (Some e1, Some er) -> Some (e1 : er)
       _ -> None
 
 #[diverges]
-reify-record-fields: Span -> String -> Option TypeExpr -> HashMap String String -> List (String, MetaVal) -> Option Expr
-reify-record-fields sp mname attached-val-ty rec-fsets fs = case fs of
+reify-record-fields: Span -> List (String, MetaVal) -> Option Expr
+reify-record-fields sp fs = case fs of
   [] -> Some (EArgsEnd sp)
   (k, v) : rest ->
-    let fty = if k == "value" then attached-val-ty else None in
-    case (reify-meta-val sp mname fty rec-fsets v, reify-record-fields sp mname attached-val-ty rec-fsets rest) of
+    case (reify-meta-val sp None v, reify-record-fields sp rest) of
       (Some ve, Some re) -> Some (ERecordField sp k ve re)
       _ -> None
 
@@ -1165,27 +1140,27 @@ collect-mod-projected res ds = case ds of
   _ : rest -> collect-mod-projected res rest
 
 build-rodata-tables:
+  MetaFnEnv ->
   HashMap String (List (String, TypeExpr)) ->
-  HashMap String String ->
   List (String, String) ->
   List TableDefInfo ->
   MetaTableStore ->
   (HashMap String Expr, List IndexedTableSpec)
-build-rodata-tables rec-schemas rec-fsets proj-cols tables store = case tables of
+build-rodata-tables fn-env rec-schemas proj-cols tables store = case tables of
   [] -> (empty, [])
   td : rest ->
-    let (more-exprs, more-specs) = build-rodata-tables rec-schemas rec-fsets proj-cols rest store
+    let (more-exprs, more-specs) = build-rodata-tables fn-env rec-schemas proj-cols rest store
         vals = table-vals td.td-key store
         sp = td.td-span
-    in case reify-meta-list sp td.td-mod td.td-row-ty rec-fsets vals of
+    in case reify-meta-list sp td.td-row-ty vals of
       None -> (more-exprs, more-specs)
       Some row-exprs ->
         let wanted-cols = map (\(_, c) -> c) (filter (\(tk, _) -> tk == td.td-key) proj-cols)
             rec-fields = case td.td-row-ty of
               Some (TName _ rn) ->
-                case hash-map/lookup (td.td-mod <> "/" <> rn) rec-schemas of
-                  Some fs -> fs
-                  None -> (case hash-map/lookup rn rec-schemas of Some fs2 -> fs2; None -> [])
+                case hash-map/lookup rn (visible-definitions fn-env td.td-mod) of
+                  Some key -> (case hash-map/lookup key rec-schemas of Some fs -> fs; None -> [])
+                  None -> []
               _ -> []
             (idx-pairs, csr-cols) = build-table-csr-slabs sp rec-fields vals wanted-cols
             arr-e = EApp sp (EVar sp "__cinch_rel_arr/from-list") (EList sp (list-to-arg-spine sp row-exprs))
@@ -1367,9 +1342,9 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
             -- Lower recursion only after the meta tables have stabilized.
             (lowered-ms, query-strat-errs) = lower-module-queries ms
             -- Build static indexes for explicit probes against the converged rows.
-            (rec-schemas, rec-fsets) = collect-rec-ctor-maps lowered-ms
+            rec-schemas = collect-rec-schemas lowered-ms
             proj-cols = collect-all-projected-cols mod-scopes tables lowered-ms
-            (rodata-map, csr-specs) = build-rodata-tables rec-schemas rec-fsets proj-cols tables store3
+            (rodata-map, csr-specs) = build-rodata-tables fn-env rec-schemas proj-cols tables store3
             final-ms = map (\m ->
               if is-stdlib-rel-mod m.name then m
               else

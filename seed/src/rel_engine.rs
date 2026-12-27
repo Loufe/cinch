@@ -4083,51 +4083,31 @@ fn bytes_to_rodata_term(sp: Span, slab: &[u8]) -> Term {
     )
 }
 
-fn collect_rec_schemas(
-    modules: &[Module],
-) -> (HashMap<String, Vec<(String, Type)>>, HashMap<String, String>) {
-    let mut by_name: HashMap<String, Vec<(String, Type)>> = HashMap::new();
-    let mut by_fset: HashMap<String, String> = HashMap::new();
+fn collect_rec_schemas(modules: &[Module]) -> HashMap<String, Vec<(String, Type)>> {
+    let mut schemas = HashMap::new();
     for m in modules {
-        let mname = &m.name.text;
         for d in &m.decls {
             let mut inner = d;
             while let Decl::Attributed { inner: sub, .. } = inner {
                 inner = sub;
             }
             if let Decl::Data(dd) = inner {
-                if let DataBody::Record { ctor, fields } = &dd.body {
-                    let rctor = ctor
-                        .as_ref()
-                        .map(|c| c.text.clone())
-                        .unwrap_or_else(|| dd.name.text.clone());
-                    let mut fpairs = Vec::new();
-                    let mut fnames = Vec::new();
-                    for fd in fields {
-                        if let Some(fi) = fd.as_field() {
-                            fpairs.push((fi.name.text.clone(), fi.ty.clone()));
-                            fnames.push(fi.name.text.clone());
-                        }
-                    }
-                    fnames.sort();
-                    let csv = fnames.join(",");
-                    by_name.insert(format!("{mname}/{}", dd.name.text), fpairs.clone());
-                    by_name.insert(dd.name.text.clone(), fpairs);
-                    by_fset.insert(format!("{mname}::{csv}"), rctor.clone());
-                    by_fset.insert(csv, rctor);
+                if let DataBody::Record { fields, .. } = &dd.body {
+                    let key = format!("{}/{}", m.name.text, dd.name.text);
+                    let columns = fields.iter().filter_map(|field| field.as_field())
+                        .map(|field| (field.name.text.clone(), field.ty.clone())).collect();
+                    schemas.insert(key, columns);
                 }
             }
         }
     }
-    (by_name, by_fset)
+    schemas
 }
 
 #[crate::grows_stack]
 fn reify_rel_val(
     sp: Span,
-    mname: &str,
     hint_ty: Option<&Type>,
-    rec_fsets: &HashMap<String, String>,
     val: &RelVal,
 ) -> Option<Term> {
     match val {
@@ -4161,7 +4141,7 @@ fn reify_rel_val(
                 [ity] => Some(*ity),
                 _ => None,
             });
-            let ie = reify_rel_val(sp, mname, inner_ty, rec_fsets, inner)?;
+            let ie = reify_rel_val(sp, inner_ty, inner)?;
             Some(mk_app(mk_con(None, "Some", sp), vec![ie], sp))
         }
         RelVal::List(xs) => {
@@ -4171,7 +4151,7 @@ fn reify_rel_val(
             });
             let mut out = Vec::with_capacity(xs.len());
             for x in xs {
-                out.push(reify_rel_val(sp, mname, el_ty, rec_fsets, x)?);
+                out.push(reify_rel_val(sp, el_ty, x)?);
             }
             Some(Term::List(out, sp))
         }
@@ -4182,7 +4162,7 @@ fn reify_rel_val(
             };
             let mut out = Vec::with_capacity(xs.len());
             for (i, x) in xs.iter().enumerate() {
-                out.push(reify_rel_val(sp, mname, tys.get(i).copied().flatten(), rec_fsets, x)?);
+                out.push(reify_rel_val(sp, tys.get(i).copied().flatten(), x)?);
             }
             Some(Term::Tuple(out, sp))
         }
@@ -4193,51 +4173,21 @@ fn reify_rel_val(
             } else {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
-                    out.push(reify_rel_val(sp, mname, None, rec_fsets, a)?);
+                    out.push(reify_rel_val(sp, None, a)?);
                 }
                 Some(mk_app(head, out, sp))
             }
         }
         RelVal::Record { con, fields } => {
-            let mut attached_payload_ty: Option<&Type> = None;
-            let rctor_opt: Option<ConPath> = if let Some(ht) = hint_ty {
-                let (th, targs) = flatten_type_app(ht);
-                if let Type::Con(cp, _) = th {
-                    if last_seg(&con_path_string(cp)) == "Attached" {
-                        attached_payload_ty = targs.first().copied();
-                        Some(mk_con_path("__cinch_rel_a/Attached", sp))
-                    } else if targs.is_empty() {
-                        Some(cp.clone())
-                    } else {
-                        con.as_deref().map(|c| mk_con_path(c, sp))
-                    }
-                } else {
-                    con.as_deref().map(|c| mk_con_path(c, sp))
-                }
-            } else if let Some(c) = con {
-                Some(mk_con_path(c, sp))
-            } else {
-                let mut fnames: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
-                fnames.sort_unstable();
-                let csv = fnames.join(",");
-                if csv == "member,module,span,target,value" {
-                    Some(mk_con_path("__cinch_rel_a/Attached", sp))
-                } else {
-                    rec_fsets
-                        .get(&format!("{mname}::{csv}"))
-                        .or_else(|| rec_fsets.get(&csv))
-                        .map(|rn| mk_con_path(rn, sp))
-                }
+            // Preserve explicit constructors when there is no declared
+            // row type. Anonymous nested records are checked in context.
+            let rctor_opt = match hint_ty.map(flatten_type_app) {
+                Some((Type::Con(cp, _), _)) => Some(cp.clone()),
+                _ => con.as_deref().map(|name| mk_con_path(name, sp)),
             };
-
             let mut finits = Vec::with_capacity(fields.len());
             for (k, fv) in fields {
-                let fty = if k == "value" {
-                    attached_payload_ty
-                } else {
-                    None
-                };
-                let ve = reify_rel_val(sp, mname, fty, rec_fsets, fv)?;
+                let ve = reify_rel_val(sp, None, fv)?;
                 finits.push(RecordFieldInit::Field {
                     path: vec![OpticSeg::Field(Name::new(k, sp))],
                     value: Some(ve),
@@ -5166,7 +5116,16 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
 
     // 8. Discover projected columns across lowered modules, precompute `.rodata` `XIDT` CSR
     //    hash-index slabs, reify `Table` bindings, and lower qualified index probes.
-    let (rec_schemas, rec_fsets) = collect_rec_schemas(modules);
+    let rec_schemas = collect_rec_schemas(modules);
+    let mut record_names: HashMap<&str, Vec<&str>> = HashMap::new();
+    for key in rec_schemas.keys() {
+        if let Some((owner, name)) = key.rsplit_once('/') {
+            record_names.entry(owner).or_default().push(name);
+        }
+    }
+    let record_scopes: HashMap<_, _> = modules.iter()
+        .map(|m| (m.name.text.as_str(), value_scope(m, &record_names)))
+        .collect();
     let mut proj_cols: Vec<(String, String)> = Vec::new();
     for td in &tables {
         if let TableKind::OpenKeyed(key_e) = &td.kind {
@@ -5209,7 +5168,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let mut row_terms = Vec::with_capacity(rows.len());
         let mut all_ok = true;
         for r in &rows {
-            if let Some(rt) = reify_rel_val(sp, &td.mod_name, td.row_ty.as_ref(), &rec_fsets, r) {
+            if let Some(rt) = reify_rel_val(sp, td.row_ty.as_ref(), r) {
                 row_terms.push(rt);
             } else {
                 all_ok = false;
@@ -5222,9 +5181,9 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let rec_fields: Vec<(String, Type)> = match &td.row_ty {
             Some(Type::Con(cp, _)) => {
                 let rn = con_path_string(cp);
-                rec_schemas
-                    .get(&format!("{}/{rn}", td.mod_name))
-                    .or_else(|| rec_schemas.get(&rn))
+                record_scopes.get(td.mod_name.as_str())
+                    .and_then(|scope| scope.get(&rn))
+                    .and_then(|key| rec_schemas.get(key))
                     .cloned()
                     .unwrap_or_default()
             }
