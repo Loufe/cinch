@@ -36,7 +36,8 @@ This document records the design of Cinch's unified runtime and compile-time rel
 ## 3. Algorithmic Engine & `.rodata` Binary Layout
 
 - **Stratification:** Tarjan strongly-connected components over `query` definitions and `Table Open` rules; `each`, `by`, `<>`, `any?`, `min`, `max`, `fold` are positive (`+`), while `none?`, `count`, `group-by`, `sort-by`, `to-list`, `to-set` are negative/aggregate (`-`), rejecting negative cycles with `E-QUERY-STRATIFY` / `E-META-STRATIFY`.
-- **Semi-naive, Magic Sets & WCOJ:** Multi-premise Bancilhon delta evaluation across all recursive premises in an SCC; goal-directed `(Demand_f, Ans_f)` seeding for parameterized `query` functions; 1-cell-per-key monotone lattice memoization for `min`/`max`/`fold`; and Leapfrog sorted-intersection (`solve-wcoj-triangles`) for `>= 3`-way cyclic triangle joins in `O(E^{1.5})`.
+- Recursive queries use semi-naive deltas, demand-driven evaluation for parameterized queries, and monotone summaries for `min`, `max`, and `fold`.
+- Ordinary comprehensions retain source order. The explicit `solve-wcoj-triangles` helper requires one ordered key type. A future planner must establish key types, source independence, and observable row semantics before selecting such a join. An equality between projections alone supplies none of those guarantees.
 - **`.rodata` `XIDT` CSR Hash Index (`Bytes` `KIND_BYTES_STATIC`):**
   - 16-byte LE header: `[magic = 0x54494458 : U32, mask : U32, bucket_count : U32, entry_count : U32]`
   - `bucket_count` (`2^k`) 16-byte open-addressed buckets: `[hash64 : U64, csr_start : U32, csr_len : U32]` (`hash64 == 0` marks empty; keys use deterministic 64-bit FNV-1a clamped to `>= 1`)

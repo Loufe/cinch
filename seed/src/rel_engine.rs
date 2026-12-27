@@ -11,9 +11,7 @@
 //! - Polarity-aware Tarjan SCC stratification (`E-META-STRATIFY`, `E-QUERY-STRATIFY`),
 //!   cycle-safe demand-driven compile-time `query` & `meta insert` fixpoint
 //!   evaluation, and `table/open-keyed` conflict checking (`E-META-CONFLICT`).
-//! - Comprehension optimizer (conjunction splitting, filter pushdown, `guard` -> `by`
-//!   equi-join lifting, 3-way cyclic Leapfrog WCOJ `solve-wcoj-triangles`) and
-//!   runtime `query` fixed-point lowering (Bancilhon multi-premise semi-naive,
+//! - Runtime `query` fixed-point lowering (Bancilhon multi-premise semi-naive,
 //!   Magic-Set demand memoization, mutual recursion, and monotone semilattice
 //!   `min` / `max` / `fold` / `fold-widen`).
 //! - `.rodata` `XIDT` (`0x54444958`) open-addressed CSR hash-index slab encoding,
@@ -2647,7 +2645,7 @@ fn load_json_table_rows(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Comprehension Optimizer (`RelPlan`) & Runtime `query` Lowering
+// 6. Explicit index probes and runtime query lowering
 // ---------------------------------------------------------------------------
 
 fn extract_field_getter(term: &Term) -> Option<String> {
@@ -2680,18 +2678,6 @@ fn match_by_call(term: &Term) -> Option<(Span, String, Term, Term)> {
     None
 }
 
-fn match_guard_stmt(stmt: &DoStmt) -> Option<(Span, Term)> {
-    let DoStmt::Expr { term, span } = stmt else {
-        return None;
-    };
-    let (head, args) = flatten_call(term);
-    if is_named_call("guard", head) && args.len() == 1 {
-        Some((*span, args[0].clone()))
-    } else {
-        None
-    }
-}
-
 fn match_pure_stmt(stmt: &DoStmt) -> Option<(Span, Term)> {
     let DoStmt::Expr { term, span } = stmt else {
         return None;
@@ -2702,51 +2688,6 @@ fn match_pure_stmt(stmt: &DoStmt) -> Option<(Span, Term)> {
     } else {
         None
     }
-}
-
-/// Split `a && b` (which `parser::resolve_chain` desugared into `if a then b else False`)
-/// into flat conjuncts.
-#[crate::grows_stack]
-fn split_conjuncts(cond: &Term, out: &mut Vec<Term>) {
-    if let Term::If {
-        cond: c,
-        then: t,
-        els: e,
-        ..
-    } = cond
-    {
-        if matches!(e.as_ref(), Term::Con(cp) if last_seg(&con_path_string(cp)) == "False") {
-            split_conjuncts(c, out);
-            split_conjuncts(t, out);
-            return;
-        }
-    }
-    let (head, args) = flatten_call(cond);
-    if is_named_call("&&", head) && args.len() == 2 {
-        split_conjuncts(args[0], out);
-        split_conjuncts(args[1], out);
-        return;
-    }
-    out.push(cond.clone());
-}
-
-fn flatten_do_guards(stmts: &[DoStmt]) -> Vec<DoStmt> {
-    let mut out = Vec::with_capacity(stmts.len());
-    for s in stmts {
-        if let Some((sp, cond)) = match_guard_stmt(s) {
-            let mut parts = Vec::new();
-            split_conjuncts(&cond, &mut parts);
-            for p in parts {
-                out.push(DoStmt::Expr {
-                    term: mk_app(q_helper("guard", sp), vec![p], sp),
-                    span: sp,
-                });
-            }
-        } else {
-            out.push(s.clone());
-        }
-    }
-    out
 }
 
 #[crate::grows_stack]
@@ -2939,551 +2880,8 @@ fn collect_pat_vars(pat: &Pat, out: &mut HashSet<String>) {
     }
 }
 
-fn is_local_var_cand(s: &str) -> bool {
-    !s.contains('/') && !s.contains('.')
-}
-
-fn expr_only_uses(earlier: &HashSet<String>, term: &Term, forbidden: &str) -> bool {
-    let mut fvs = Vec::new();
-    collect_free_vars(term, &mut fvs);
-    !fvs.iter().any(|v| v == forbidden)
-        && fvs
-            .iter()
-            .all(|v| earlier.contains(v) || !is_local_var_cand(v))
-}
-
-fn match_eq_call(term: &Term) -> Option<(&Term, &Term)> {
-    let (head, args) = flatten_call(term);
-    if is_named_call("==", head) && args.len() == 2 {
-        Some((args[0], args[1]))
-    } else {
-        None
-    }
-}
-
-fn match_equi_for_binder(
-    binder: &str,
-    earlier: &HashSet<String>,
-    stmt: &DoStmt,
-) -> Option<(String, Term)> {
-    let (_, cond) = match_guard_stmt(stmt)?;
-    let (lhs, rhs) = match_eq_call(&cond)?;
-    if let Term::Proj(base, col, _) = lhs {
-        if let Term::Var(vp) = base.as_ref() {
-            if vp.quals.is_empty() && vp.name.text == binder && expr_only_uses(earlier, rhs, binder)
-            {
-                return Some((col.text.clone(), rhs.clone()));
-            }
-        }
-    }
-    if let Term::Proj(base, col, _) = rhs {
-        if let Term::Var(vp) = base.as_ref() {
-            if vp.quals.is_empty() && vp.name.text == binder && expr_only_uses(earlier, lhs, binder)
-            {
-                return Some((col.text.clone(), lhs.clone()));
-            }
-        }
-    }
-    None
-}
-
-/// 3-way cyclic Leapfrog WCOJ triangle recognition:
-/// `[b1 <- r1, b2 <- r2, b3 <- r3, ...guards..., pure out]`
-fn try_wcoj_triangle(sp: Span, stmts: &[DoStmt]) -> Option<Term> {
-    if stmts.len() < 4 {
-        return None;
-    }
-    let (
-        DoStmt::Bind { pat: Pat::Var(n1, _), term: raw1, fallible: false, .. },
-        DoStmt::Bind { pat: Pat::Var(n2, _), term: raw2, fallible: false, .. },
-        DoStmt::Bind { pat: Pat::Var(n3, _), term: raw3, fallible: false, .. },
-    ) = (&stmts[0], &stmts[1], &stmts[2])
-    else {
-        return None;
-    };
-    let (b1, b2, b3) = (n1.text.as_str(), n2.text.as_str(), n3.text.as_str());
-    if b1 == b2 || b2 == b3 || b1 == b3 {
-        return None;
-    }
-    let (_, out_expr) = match_pure_stmt(stmts.last()?)?;
-    let guard_slice = &stmts[3..stmts.len() - 1];
-
-    let unwrap_by_eq = |binder: &str, src: &Term| -> (Term, Vec<((String, String), (String, String))>) {
-        if let Some((_, col, Term::Proj(ob, ocol, _), base_src)) = match_by_call(src) {
-            if let Term::Var(ovp) = ob.as_ref() {
-                if ovp.quals.is_empty() {
-                    return (
-                        base_src,
-                        vec![(
-                            (binder.to_string(), col),
-                            (ovp.name.text.clone(), ocol.text),
-                        )],
-                    );
-                }
-            }
-        }
-        (src.clone(), Vec::new())
-    };
-
-    let (r1, pre1) = unwrap_by_eq(b1, raw1);
-    let (r2, pre2) = unwrap_by_eq(b2, raw2);
-    let (r3, pre3) = unwrap_by_eq(b3, raw3);
-    let mut eqs = Vec::new();
-    eqs.extend(pre1);
-    eqs.extend(pre2);
-    eqs.extend(pre3);
-    let pre_len = eqs.len();
-    if pre_len + guard_slice.len() != 3 {
-        return None;
-    }
-    for gs in guard_slice {
-        let (_, cond) = match_guard_stmt(gs)?;
-        let (lhs, rhs) = match_eq_call(&cond)?;
-        if let (Term::Proj(lb, lc, _), Term::Proj(rb, rc, _)) = (lhs, rhs) {
-            if let (Term::Var(lvp), Term::Var(rvp)) = (lb.as_ref(), rb.as_ref()) {
-                if lvp.quals.is_empty() && rvp.quals.is_empty() {
-                    eqs.push((
-                        (lvp.name.text.clone(), lc.text.clone()),
-                        (rvp.name.text.clone(), rc.text.clone()),
-                    ));
-                }
-            }
-        }
-    }
-    if eqs.len() != 3 {
-        return None;
-    }
-
-    let find_pair = |x: &str, y: &str| -> Option<(String, String)> {
-        for ((a, ca), (b, cb)) in &eqs {
-            if a == x && b == y {
-                return Some((ca.clone(), cb.clone()));
-            }
-            if a == y && b == x {
-                return Some((cb.clone(), ca.clone()));
-            }
-        }
-        None
-    };
-
-    let (d1, s2) = find_pair(b1, b2)?;
-    let (d2, d3) = find_pair(b2, b3)?;
-    let (s1, s3) = find_pair(b1, b3)?;
-    if s1 == d1 || s2 == d2 || s3 == d3 {
-        return None;
-    }
-
-    let mapping = [
-        (b1, s1.as_str(), "__wcoj_a"),
-        (b1, d1.as_str(), "__wcoj_b"),
-        (b2, s2.as_str(), "__wcoj_b"),
-        (b2, d2.as_str(), "__wcoj_c"),
-        (b3, s3.as_str(), "__wcoj_a"),
-        (b3, d3.as_str(), "__wcoj_c"),
-    ];
-    let binders = [b1, b2, b3];
-    let clean_out = rewrite_triangle_out(&mapping, &binders, &out_expr)?;
-
-    let to_list = |e: Term| mk_app(q_helper("to-list", sp), vec![e], sp);
-    let lam = Term::Lam(
-        vec![
-            Pat::Var(Name::new("__wcoj_a", sp), sp),
-            Pat::Var(Name::new("__wcoj_b", sp), sp),
-            Pat::Var(Name::new("__wcoj_c", sp), sp),
-        ],
-        Box::new(clean_out),
-        sp,
-    );
-    Some(mk_app(
-        q_helper("solve-wcoj-triangles", sp),
-        vec![
-            mk_field_optic(&s1, sp),
-            mk_field_optic(&d1, sp),
-            to_list(r1),
-            mk_field_optic(&s2, sp),
-            mk_field_optic(&d2, sp),
-            to_list(r2),
-            mk_field_optic(&s3, sp),
-            mk_field_optic(&d3, sp),
-            to_list(r3),
-            lam,
-        ],
-        sp,
-    ))
-}
-
-#[crate::grows_stack]
-fn rewrite_triangle_out(
-    mapping: &[(&str, &str, &str)],
-    binders: &[&str],
-    term: &Term,
-) -> Option<Term> {
-    match term {
-        Term::Proj(base, col, sp) => {
-            if let Term::Var(vp) = base.as_ref() {
-                if vp.quals.is_empty() {
-                    if let Some((_, _, rep)) = mapping
-                        .iter()
-                        .find(|(mb, mc, _)| *mb == vp.name.text && *mc == col.text)
-                    {
-                        return Some(mk_var(None, rep, *sp));
-                    }
-                    if binders.contains(&vp.name.text.as_str()) {
-                        return None;
-                    }
-                }
-            }
-            Some(Term::Proj(
-                Box::new(rewrite_triangle_out(mapping, binders, base)?),
-                col.clone(),
-                *sp,
-            ))
-        }
-        Term::Var(vp) => {
-            if vp.quals.is_empty() && binders.contains(&vp.name.text.as_str()) {
-                None
-            } else {
-                Some(term.clone())
-            }
-        }
-        Term::App(f, args, sp) => {
-            let f1 = rewrite_triangle_out(mapping, binders, f)?;
-            let mut args1 = Vec::with_capacity(args.len());
-            for a in args {
-                args1.push(rewrite_triangle_out(mapping, binders, a)?);
-            }
-            Some(Term::App(Box::new(f1), args1, *sp))
-        }
-        Term::Tuple(xs, sp) => {
-            let mut xs1 = Vec::with_capacity(xs.len());
-            for x in xs {
-                xs1.push(rewrite_triangle_out(mapping, binders, x)?);
-            }
-            Some(Term::Tuple(xs1, *sp))
-        }
-        Term::List(xs, sp) => {
-            let mut xs1 = Vec::with_capacity(xs.len());
-            for x in xs {
-                xs1.push(rewrite_triangle_out(mapping, binders, x)?);
-            }
-            Some(Term::List(xs1, *sp))
-        }
-        Term::Record { con, spread, fields, span } => {
-            let spread1 = match spread {
-                Some(s) => Some(Box::new(rewrite_triangle_out(mapping, binders, s)?)),
-                None => None,
-            };
-            let mut fields1 = Vec::with_capacity(fields.len());
-            for fi in fields {
-                match fi {
-                    RecordFieldInit::Field { path, value: Some(v), span: fsp } => {
-                        fields1.push(RecordFieldInit::Field {
-                            path: path.clone(),
-                            value: Some(rewrite_triangle_out(mapping, binders, v)?),
-                            span: *fsp,
-                        });
-                    }
-                    RecordFieldInit::Field { path, value: None, span: fsp } => {
-                        if let [OpticSeg::Field(n)] = path.as_slice() {
-                            if binders.contains(&n.text.as_str()) {
-                                return None;
-                            }
-                        }
-                        fields1.push(RecordFieldInit::Field {
-                            path: path.clone(),
-                            value: None,
-                            span: *fsp,
-                        });
-                    }
-                    RecordFieldInit::Splice(_, _) => return None,
-                }
-            }
-            Some(Term::Record {
-                con: con.clone(),
-                spread: spread1,
-                fields: fields1,
-                span: *span,
-            })
-        }
-        _ => {
-            let mut fvs = Vec::new();
-            collect_free_vars(term, &mut fvs);
-            if fvs.iter().any(|v| binders.contains(&v.as_str())) {
-                None
-            } else {
-                Some(term.clone())
-            }
-        }
-    }
-}
-
-fn lift_and_push_stmts(mut bound: HashSet<String>, stmts: &[DoStmt]) -> Vec<DoStmt> {
-    let Some((first, rest)) = stmts.split_first() else {
-        return Vec::new();
-    };
-    if let DoStmt::Bind {
-        pat: Pat::Var(bname, psp),
-        term: rhs,
-        fallible: false,
-        span: bsp,
-    } = first
-    {
-        let binder = bname.text.clone();
-        let mut upgraded_rhs = rhs.clone();
-        let mut remaining: Vec<DoStmt> = rest.to_vec();
-
-        if match_by_call(&upgraded_rhs).is_none() && remaining.len() >= 2 {
-            let mut picked_idx = None;
-            for idx in 0..remaining.len() - 1 {
-                if let Some((col, key_e)) = match_equi_for_binder(&binder, &bound, &remaining[idx])
-                {
-                    upgraded_rhs = mk_app(
-                        q_helper("by", *bsp),
-                        vec![mk_field_optic(&col, *bsp), key_e, upgraded_rhs],
-                        *bsp,
-                    );
-                    picked_idx = Some(idx);
-                    break;
-                }
-            }
-            if let Some(idx) = picked_idx {
-                remaining.remove(idx);
-            }
-        }
-
-        bound.insert(binder);
-        let mut ready = Vec::new();
-        let mut deferred = Vec::new();
-        let mut stop_push = false;
-        let last_idx = remaining.len().saturating_sub(1);
-        for (idx, s) in remaining.into_iter().enumerate() {
-            if idx == last_idx || stop_push {
-                deferred.push(s);
-                continue;
-            }
-            if let Some((_, cond)) = match_guard_stmt(&s) {
-                let mut fvs = Vec::new();
-                collect_free_vars(&cond, &mut fvs);
-                let all_bound = fvs
-                    .iter()
-                    .filter(|v| is_local_var_cand(v))
-                    .all(|v| bound.contains(v));
-                if all_bound {
-                    ready.push(s);
-                } else {
-                    deferred.push(s);
-                }
-            } else {
-                stop_push = true;
-                deferred.push(s);
-            }
-        }
-
-        let mut out = Vec::with_capacity(1 + ready.len() + deferred.len());
-        out.push(DoStmt::Bind {
-            pat: Pat::Var(bname.clone(), *psp),
-            term: upgraded_rhs,
-            fallible: false,
-            span: *bsp,
-        });
-        out.extend(ready);
-        out.extend(lift_and_push_stmts(bound, &deferred));
-        return out;
-    }
-
-    if let DoStmt::Bind { pat, .. } | DoStmt::Using { pat, .. } = first {
-        collect_pat_vars(pat, &mut bound);
-    }
-    let mut out = Vec::with_capacity(stmts.len());
-    out.push(first.clone());
-    out.extend(lift_and_push_stmts(bound, rest));
-    out
-}
-
-#[crate::grows_stack]
-fn optimize_rel_term(allow_wcoj: bool, term: &Term) -> Term {
-    match term {
-        Term::Do {
-            provider,
-            stmts,
-            span,
-        } => {
-            let inner_stmts: Vec<DoStmt> = stmts
-                .iter()
-                .map(|s| match s {
-                    DoStmt::Bind {
-                        pat,
-                        term: t,
-                        fallible,
-                        span: bsp,
-                    } => DoStmt::Bind {
-                        pat: pat.clone(),
-                        term: optimize_rel_term(allow_wcoj, t),
-                        fallible: *fallible,
-                        span: *bsp,
-                    },
-                    DoStmt::Expr { term: t, span: esp } => DoStmt::Expr {
-                        term: optimize_rel_term(allow_wcoj, t),
-                        span: *esp,
-                    },
-                    DoStmt::Let { decls, span: lsp } => DoStmt::Let {
-                        decls: decls
-                            .iter()
-                            .map(|ld| match ld {
-                                LocalDecl::Eq {
-                                    name,
-                                    pats,
-                                    body,
-                                    span: s,
-                                } => LocalDecl::Eq {
-                                    name: name.clone(),
-                                    pats: pats.clone(),
-                                    body: optimize_rel_term(allow_wcoj, body),
-                                    span: *s,
-                                },
-                                LocalDecl::Bind { pat, body, span: s } => LocalDecl::Bind {
-                                    pat: pat.clone(),
-                                    body: optimize_rel_term(allow_wcoj, body),
-                                    span: *s,
-                                },
-                                LocalDecl::Lazy { pat, body, span: s } => LocalDecl::Lazy {
-                                    pat: pat.clone(),
-                                    body: optimize_rel_term(allow_wcoj, body),
-                                    span: *s,
-                                },
-                                other => other.clone(),
-                            })
-                            .collect(),
-                        span: *lsp,
-                    },
-                    other => other.clone(),
-                })
-                .collect();
-
-            let flat = flatten_do_guards(&inner_stmts);
-            let is_rel = provider
-                .as_ref()
-                .is_some_and(|cp| matches!(last_seg(&con_path_string(cp)), "Query" | "QuerySequencing"))
-                || flat.iter().any(|s| match_guard_stmt(s).is_some())
-                || flat.last().is_some_and(|s| match_pure_stmt(s).is_some());
-
-            if !is_rel {
-                return Term::Do {
-                    provider: provider.clone(),
-                    stmts: inner_stmts,
-                    span: *span,
-                };
-            }
-            if allow_wcoj {
-                if let Some(wcoj) = try_wcoj_triangle(*span, &flat) {
-                    return wcoj;
-                }
-            }
-            let lifted = lift_and_push_stmts(HashSet::new(), &flat);
-            Term::Do {
-                provider: provider.clone(),
-                stmts: lifted,
-                span: *span,
-            }
-        }
-        Term::App(f, args, sp) => Term::App(
-            Box::new(optimize_rel_term(allow_wcoj, f)),
-            args.iter()
-                .map(|a| optimize_rel_term(allow_wcoj, a))
-                .collect(),
-            *sp,
-        ),
-        Term::Lam(ps, b, sp) => {
-            Term::Lam(ps.clone(), Box::new(optimize_rel_term(allow_wcoj, b)), *sp)
-        }
-        Term::Let(ds, b, sp) => Term::Let(
-            ds.iter()
-                .map(|ld| match ld {
-                    LocalDecl::Eq {
-                        name,
-                        pats,
-                        body,
-                        span: s,
-                    } => LocalDecl::Eq {
-                        name: name.clone(),
-                        pats: pats.clone(),
-                        body: optimize_rel_term(allow_wcoj, body),
-                        span: *s,
-                    },
-                    LocalDecl::Bind { pat, body, span: s } => LocalDecl::Bind {
-                        pat: pat.clone(),
-                        body: optimize_rel_term(allow_wcoj, body),
-                        span: *s,
-                    },
-                    other => other.clone(),
-                })
-                .collect(),
-            Box::new(optimize_rel_term(allow_wcoj, b)),
-            *sp,
-        ),
-        Term::Letrec(ds, b, sp) => Term::Letrec(
-            ds.iter()
-                .map(|ld| match ld {
-                    LocalDecl::Eq {
-                        name,
-                        pats,
-                        body,
-                        span: s,
-                    } => LocalDecl::Eq {
-                        name: name.clone(),
-                        pats: pats.clone(),
-                        body: optimize_rel_term(allow_wcoj, body),
-                        span: *s,
-                    },
-                    LocalDecl::Bind { pat, body, span: s } => LocalDecl::Bind {
-                        pat: pat.clone(),
-                        body: optimize_rel_term(allow_wcoj, body),
-                        span: *s,
-                    },
-                    other => other.clone(),
-                })
-                .collect(),
-            Box::new(optimize_rel_term(allow_wcoj, b)),
-            *sp,
-        ),
-        Term::If {
-            cond,
-            then,
-            els,
-            cond_attrs,
-            then_attrs,
-            else_attrs,
-            span,
-        } => Term::If {
-            cond: Box::new(optimize_rel_term(allow_wcoj, cond)),
-            then: Box::new(optimize_rel_term(allow_wcoj, then)),
-            els: Box::new(optimize_rel_term(allow_wcoj, els)),
-            cond_attrs: cond_attrs.clone(),
-            then_attrs: then_attrs.clone(),
-            else_attrs: else_attrs.clone(),
-            span: *span,
-        },
-        Term::Case(scrut, alts, sp) => Term::Case(
-            Box::new(optimize_rel_term(allow_wcoj, scrut)),
-            alts.iter()
-                .map(|a| match a {
-                    Alt::Arm(arm) => Alt::Arm(AltArm {
-                        attrs: arm.attrs.clone(),
-                        pat: arm.pat.clone(),
-                        guard: arm.guard.as_ref().map(|g| optimize_rel_term(allow_wcoj, g)),
-                        guard_attrs: arm.guard_attrs.clone(),
-                        body: optimize_rel_term(allow_wcoj, &arm.body),
-                        span: arm.span,
-                    }),
-                    other => other.clone(),
-                })
-                .collect(),
-            *sp,
-        ),
-        _ => term.clone(),
-    }
-}
-
+// Preserve do-block order and the source equality constraints. Selecting a
+// physical join here would introduce new typeclass requirements before checking.
 fn return_type_head(ty: &Type) -> &str {
     match ty {
         Type::Forall(_, b, _)
@@ -4003,14 +3401,13 @@ fn rewrite_query_bare_pure(sp: Span, pats: &[Pat], body: &Term) -> Term {
 
 fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
     let sp = qd.span;
-    let raw_full = rewrite_query_bare_pure(
+    let body = rewrite_query_bare_pure(
         sp,
         &qd.pats,
         &wrap_locals_into_body(sp, &qd.locals, qd.body.clone()),
     );
-    let opt_body = optimize_rel_term(true, &raw_full);
     if qd.pats.is_empty() {
-        if let Some((base_e, step_lam)) = try_bancilhon_nullary(sp, &qd.name, &opt_body) {
+        if let Some((base_e, step_lam)) = try_bancilhon_nullary(sp, &qd.name, &body) {
             return (
                 Vec::new(),
                 mk_app(
@@ -4022,7 +3419,7 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
         }
         let step_lam = Term::Lam(
             vec![Pat::Var(Name::new("__rel_ora", sp), sp)],
-            Box::new(subst_var_term(&qd.name, &mk_var(None, "__rel_ora", sp), &opt_body)),
+            Box::new(subst_var_term(&qd.name, &mk_var(None, "__rel_ora", sp), &body)),
             sp,
         );
         return (
@@ -4036,7 +3433,7 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
     }
 
     let (outer_pats, seed_e, key_pat, non_vars, curried_ora) = pack_query_params(sp, &qd.pats);
-    let body1 = subst_var_term(&qd.name, &curried_ora, &opt_body);
+    let body1 = subst_var_term(&qd.name, &curried_ora, &body);
     let body2 = wrap_pat_matches(sp, &non_vars, body1);
     let step_lam = Term::Lam(
         vec![Pat::Var(Name::new("__rel_ora", sp), sp), key_pat],
@@ -4079,21 +3476,15 @@ fn lower_mutual_pair(
 ) -> ((Vec<Pat>, Term), (Vec<Pat>, Term)) {
     let spa = qa.span;
     let spb = qb.span;
-    let ba0 = optimize_rel_term(
-        true,
-        &rewrite_query_bare_pure(
-            spa,
-            &qa.pats,
-            &wrap_locals_into_body(spa, &qa.locals, qa.body.clone()),
-        ),
+    let ba0 = rewrite_query_bare_pure(
+        spa,
+        &qa.pats,
+        &wrap_locals_into_body(spa, &qa.locals, qa.body.clone()),
     );
-    let bb0 = optimize_rel_term(
-        true,
-        &rewrite_query_bare_pure(
-            spb,
-            &qb.pats,
-            &wrap_locals_into_body(spb, &qb.locals, qb.body.clone()),
-        ),
+    let bb0 = rewrite_query_bare_pure(
+        spb,
+        &qb.pats,
+        &wrap_locals_into_body(spb, &qb.locals, qb.body.clone()),
     );
 
     if qa.pats.is_empty() && qb.pats.is_empty() {
@@ -4331,19 +3722,19 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
                     out.push(LocalDecl::Eq {
                         name: name.clone(),
                         pats: pats.clone(),
-                        body: optimize_rel_term(true, &lower_term_local_queries(body)?),
+                        body: lower_term_local_queries(body)?,
                         span: *span,
                     });
                 }
             }
             LocalDecl::Bind { pat, body, span } => out.push(LocalDecl::Bind {
                 pat: pat.clone(),
-                body: optimize_rel_term(true, &lower_term_local_queries(body)?),
+                body: lower_term_local_queries(body)?,
                 span: *span,
             }),
             LocalDecl::Lazy { pat, body, span } => out.push(LocalDecl::Lazy {
                 pat: pat.clone(),
-                body: optimize_rel_term(true, &lower_term_local_queries(body)?),
+                body: lower_term_local_queries(body)?,
                 span: *span,
             }),
         }
@@ -5912,7 +5303,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         }
                     } else {
                         let locals1 = lower_local_decls(&eq.locals)?;
-                        let body1 = optimize_rel_term(true, &lower_term_local_queries(&eq.body)?);
+                        let body1 = lower_term_local_queries(&eq.body)?;
                         let mod1 = modifier.filter(|md| md.text != "query");
                         new_decls.push(Decl::Equation {
                             modifier: mod1,

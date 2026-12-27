@@ -6,7 +6,7 @@
 //! `where`-local, cyclic Magic-Set demand pruning, 2-relation mutual recursion,
 //! stratified negation, `E-QUERY-STRATIFY`, `E-META-STRATIFY`, `E-META-TARGET`,
 //! `E-META-CONFLICT`), monotone semilattice summaries (`query/min`, `query/max`),
-//! 3-way cyclic Leapfrog WCOJ triangles, Bancilhon multi-premise semi-naive deltas,
+//! 3-way cyclic triangles, Bancilhon multi-premise semi-naive deltas,
 //! zero-keyword typed attributes (`meta/attr`, `meta/attr-defaults`), and immortal
 //! `.rodata` `KIND_ARRAY` + `XIDT` CSR hash-index emission.
 //!
@@ -76,7 +76,7 @@ fn monotone_semilattice_shortest_and_longest_paths() {
 }
 
 #[test]
-fn leapfrog_wcoj_triangles_and_bancilhon_multi_premise_seminaive() {
+fn triangles_and_bancilhon_multi_premise_seminaive() {
     assert_runs_zero("wcoj_triangles_and_seminaive");
 }
 
