@@ -148,3 +148,8 @@ fn ordinary_names_do_not_select_table_constructors() {
 fn a_triangle_can_have_three_different_key_types() {
     assert_runs_zero("heterogeneous_triangle");
 }
+
+#[test]
+fn recursive_arguments_preserve_value_boundaries() {
+    assert_runs_zero("query_argument_identity");
+}
