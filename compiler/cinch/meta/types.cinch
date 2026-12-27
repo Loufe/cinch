@@ -21,7 +21,7 @@ import data/char as char
 import data/hash-map (HashMap, empty, to-list)
 import data/hash-map as hash-map
 import data/int
-import data/list (Cons, List, Nil, any, elem, find, foldl, last, length-nat, lookup, map, reverse)
+import data/list (Cons, List, Nil, any, elem, find, foldl, last, length-nat, lookup, map, reverse, sort-by)
 import data/nat hiding (
   add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
   mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
@@ -202,6 +202,11 @@ find-short-table short entries = case find (\(k, _) -> last-seg (string-split-on
   Some (_, rows) -> Some (reverse rows.newest)
   None -> None
 
+-- Field order is presentation. Keep the original row for reading and use
+-- the same field order for indexing, equality and comparison.
+canonical-fields: List (String, MetaVal) -> List (String, MetaVal)
+canonical-fields fields = sort-by (\(a, _) (b, _) -> cmp-str a b) fields
+
 table-insert-row: String -> List (String, MetaVal) -> MetaTableStore -> MetaTableStore
 table-insert-row name row (MetaTableStore tbl) =
   let key = normalize-table-name name in
@@ -210,12 +215,12 @@ table-insert-row name row (MetaTableStore tbl) =
         None -> MetaRows [] empty 0 in
   -- Int and Nat with the same value compare equal and render alike.
   -- Delimiter collisions and opaque fields are resolved by meta-row-eq.
-  let clean-row = strip-internal-row-fields row in
+  let clean-row = canonical-fields (strip-internal-row-fields row) in
   let index = join "/" (map (\(_, v) -> meta-val-render v) clean-row) in
   let candidates = from [] (hash-map/lookup index current.buckets) in
-  if any (\c -> meta-row-eq clean-row (strip-internal-row-fields c)) candidates then MetaTableStore tbl
+  if any (meta-row-eq clean-row) candidates then MetaTableStore tbl
   else
-    let updated = hash-map/insert index (row : candidates) current.buckets
+    let updated = hash-map/insert index (clean-row : candidates) current.buckets
         rows = MetaRows (row : current.newest) updated (current.row-count + 1)
     in MetaTableStore (hash-map/insert key rows tbl)
 
@@ -269,7 +274,7 @@ meta-val-eq a b = case (a, b) of
   (MVOption (Some x), MVOption (Some y)) -> meta-val-eq x y
   (MVList xs, MVList ys) -> meta-list-eq xs ys
   (MVTuple xs, MVTuple ys) -> meta-list-eq xs ys
-  (MVRecord fa, MVRecord fb) -> meta-row-eq fa fb
+  (MVRecord fa, MVRecord fb) -> meta-row-eq (canonical-fields fa) (canonical-fields fb)
   (MVCon ca xa, MVCon cb xb) -> ca == cb && meta-list-eq xa xb
   (MVTypeExpr x, MVTypeExpr y) -> x == y
   (MVExprAst x, MVExprAst y) -> x == y
@@ -369,7 +374,7 @@ meta-val-cmp a b = case (a, b) of
     (MVOption (Some x), MVOption (Some y)) -> meta-val-cmp x y
     (MVList xs, MVList ys) -> cmp-list xs ys
     (MVTuple xs, MVTuple ys) -> cmp-list xs ys
-    (MVRecord fa, MVRecord fb) -> cmp-fields fa fb
+    (MVRecord fa, MVRecord fb) -> cmp-fields (canonical-fields fa) (canonical-fields fb)
     (MVCon ca xa, MVCon cb xb) -> case cmp-str ca cb of
       EQ -> cmp-list xa xb
       ord -> ord

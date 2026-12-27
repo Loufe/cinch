@@ -637,10 +637,7 @@ impl std::hash::Hash for RelVal {
             }
             RelVal::Record { fields, .. } => {
                 12u8.hash(state);
-                let mut sorted: Vec<(&str, &RelVal)> =
-                    fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                sorted.sort_by_key(|(k, _)| *k);
-                sorted.hash(state);
+                canonical_fields(fields).hash(state);
             }
             RelVal::FieldGetter(f) => {
                 13u8.hash(state);
@@ -649,6 +646,12 @@ impl std::hash::Hash for RelVal {
             _ => 14u8.hash(state),
         }
     }
+}
+
+fn canonical_fields(fields: &[(String, RelVal)]) -> Vec<(&str, &RelVal)> {
+    let mut sorted: Vec<_> = fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    sorted.sort_by_key(|(k, _)| *k);
+    sorted
 }
 
 fn cmp_rel_val(a: &RelVal, b: &RelVal) -> std::cmp::Ordering {
@@ -666,6 +669,15 @@ fn cmp_rel_val(a: &RelVal, b: &RelVal) -> std::cmp::Ordering {
                 let c = cmp_rel_val(x, y);
                 if c != Ordering::Equal {
                     return c;
+                }
+            }
+            xs.len().cmp(&ys.len())
+        }
+        (RelVal::Record { fields: xs, .. }, RelVal::Record { fields: ys, .. }) => {
+            for ((kx, x), (ky, y)) in canonical_fields(xs).into_iter().zip(canonical_fields(ys)) {
+                let order = kx.cmp(ky).then_with(|| cmp_rel_val(x, y));
+                if order != Ordering::Equal {
+                    return order;
                 }
             }
             xs.len().cmp(&ys.len())
