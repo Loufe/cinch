@@ -211,11 +211,11 @@ fn indexed_first_and_membership_agree_with_scans() {
     }
     let ir = emit_ir(&source("cinch_datalog", "first_and_membership")).unwrap();
     let calls = |name, callee| main_calls(&ir, name, callee);
-    let fused = "query.one$2dby$2dindex";
+    let fused = "rel.one$2dby$2dindex";
     assert!(calls("direct", fused) && calls("projected", fused));
-    assert!(calls("contains", "table.member$2dindex"));
+    assert!(calls("contains", "rel.member$2dindex"));
     assert!(!calls("filtered", fused) && !calls("scan", fused));
-    assert!(calls("filtered", "query.by$2dindex"));
+    assert!(calls("filtered", "rel.by$2dindex"));
 }
 
 #[test]
@@ -285,8 +285,8 @@ fn composite_two_column_rodata_csr_indexes_and_meta_foreign_key() {
     let src = source("cinch_datalog", "composite_csr_lookup");
     let ir = emit_ir(&src).expect("emit LLVM IR for composite_csr_lookup");
     if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
-        let first = "query.one$2dby$2dindex2$2dpair";
-        let all = "query.by$2dindex2$2dpair";
+        let first = "rel.one$2dby$2dindex2$2dpair";
+        let all = "rel.by$2dindex2$2dpair";
         assert!(main_calls(&ir, "handler-for", first));
         assert!(main_calls(&ir, "handlers-for-method-tier", all));
         assert!(!main_calls(&ir, "cell-weight", first));
@@ -297,4 +297,10 @@ fn composite_two_column_rodata_csr_indexes_and_meta_foreign_key() {
             && ir.contains("robytes"),
         "expected static `.rodata` composite `XIDT` CSR hash-index slab in LLVM IR"
     );
+}
+
+#[test]
+fn sealed_table_surface_hides_constructors_and_raw_probes() {
+    assert_refused_with("sealed_surface_refused", "MkTable");
+    assert_refused_with("sealed_probe_refused", "probe-csr");
 }

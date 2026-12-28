@@ -4,15 +4,15 @@ Cinch uses the same table types, `do` comprehensions and recursive `query` funct
 
 Prerequisites: [modules](08-modules.md) for imports and package boundaries, [signatures and instances](09-signatures-and-instances.md) for typeclasses, and [handlers and sequencing](11-handlers-and-sequencing.md) for `do` blocks. The full specification is in [relational metaprogramming, Datalog, and wrapping](../reference/14-staging-and-macros.md).
 
-# Phantom-moded tables and `.rodata` lookups (`data/table`)
+# Phantom-moded tables and indexed lookups (`data/table`)
 
 In Cinch, a table schema is an ordinary `data` record, and a table is a value of type `Table Open a`, `Table Closed a`, `Table Equiv (a, a)`, or `TotalTable k a` from [`data/table`](../library/data/table.md). The uninhabited phantom types `Open`, `Closed`, and `Equiv` track write authority through `WritableTable mode`:
 
-- **`Table Open a`** (`open`, `open-keyed .field`) is an extensible compile-time collector table. Any module with the table in scope can contribute rows at compile time using `meta insert`.
-- **`Table Equiv (a, a)`** (`open-equiv`, `equiv-from-pairs`) is an equivalence relation backed by path-compressed Union-Find (`O(N * alpha(N))`), storing one canonical `(element, rep)` row per distinct element instead of `O(N^2)` transitive-closure pairs.
-- **`Table Closed a`** (`close`, `from-list`, `from-json`) is a sealed, read-only table. Trying to `meta insert` into a `Table Closed a` is a compile-time type error because `Closed` has no `WritableTable` instance.
+- `Table Open a` (`open`, `open-keyed .field`) is an extensible compile-time collector table. Any module with the table in scope can contribute rows at compile time using `meta insert`.
+- `Table Equiv (a, a)` (`open-equiv`, `equiv-from-pairs`) is an equivalence relation maintained in `O(N * alpha(N))` time, storing one canonical `(element, rep)` row per distinct element instead of `O(N^2)` transitive-closure pairs.
+- `Table Closed a` (`close`, `from-list`, `from-json`) is a sealed, read-only table. Trying to `meta insert` into a `Table Closed a` is a compile-time type error because `Closed` has no `WritableTable` instance.
 
-After a table stabilizes, the compiler can store its rows in the binary as **immortal constants** in `.rodata`. For eligible scalar keys it can also store a compressed sparse row (CSR) index. The index maps each hash to candidate row positions. The lookup still checks equality, so two different keys with the same hash stay distinct.
+Compile-time tables settle during compilation and require no startup initialization at runtime. For eligible scalar and composite keys, the compiler also builds precomputed `O(1)` lookup indexes automatically. Each lookup still checks key equality on candidate rows, so distinct keys with colliding hashes never alias.
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -116,7 +116,7 @@ main = 0
 
 ## Exhaustive total tables (`TotalTable` and `deriving (Finite)`)
 
-Open-ended keys like `String` require `Option` on lookup because a key might not exist. When a table is keyed over a finite enum, sum, tuple, or record implementing [`Finite`](../library/data/finite.md) (including types with `deriving (Eq, Finite)` via [`meta/derive/finite`](../library/meta/derive/finite.md)), sealing it with **`close-total`** checks at compile time that every inhabitant of `k` appears exactly once and orders the `.rodata` rows densely so **`lookup-total`** returns `a` directly in `O(1)` without `Option`:
+Open-ended keys like `String` require `Option` on lookup because a key might not exist. When a table is keyed over a finite enum, sum, tuple, or record implementing [`Finite`](../library/data/finite.md) (including types with `deriving (Eq, Finite)` via [`meta/derive/finite`](../library/meta/derive/finite.md)), sealing it with `close-total` checks at compile time that every inhabitant of `k` appears exactly once. `lookup-total` then returns `a` directly in `O(1)` time without `Option`:
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -180,9 +180,9 @@ main: Int
 main = (lookup-total Parse budgets).ms
 ```
 
-## Equivalence relations with Union-Find (`Table Equiv`)
+## Equivalence relations (`Table Equiv`)
 
-Computing symmetric, transitive equivalence classes with naive Datalog rules materializes `O(N^2)` pairs per connected component. Declaring `open-equiv` (or building `equiv-from-pairs` at runtime) backs the relation with rank-balanced, path-compressed Union-Find, storing one canonical `(element, rep)` row per seen value and allowing `equiv-rep` and `same-equiv?` to probe a `"#fst"` CSR index when available.
+Computing symmetric, transitive equivalence classes with naive Datalog rules materializes `O(N^2)` pairs per connected component. Declaring `open-equiv` (or building `equiv-from-pairs` at runtime) maintains equivalence classes in `O(N * alpha(N))` time, storing one canonical `(element, rep)` row per seen value so `equiv-rep` and `same-equiv?` use precomputed `O(1)` lookups on converged tables:
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -215,11 +215,11 @@ main =
 
 Queries in [`data/query`](../library/data/query.md) are ordinary `do` blocks whose expected type is `Query a`:
 
-- **`x <- src`** draws rows from any `IntoQuery` source (`Table mode`, `TotalTable k`, `Query`, `List`, `Set`, or `Option`), and **`x <- query/each row.items`** unnests any `Foldable` field (`Array`, `List`, `Set`, `Option`, `Table`).
-- **`r <- query/by (.field) key src`** selects rows by equality. Two direct fields, as in `query/by (\r -> (r.method, r.path)) (m, p) src`, can use a composite index. The compiler needs both declared field types and an index it can encode for every row.
-- **`query/guard cond`** filters rows where it appears. In a first-result query, a guard can discard the first match and let a later one through.
-- **`q1 <> q2`** (from `algebra/semigroup`) or **`query/union q1 q2`** combines branches.
-- **`any?`**, **`none?`**, **`count`**, **`one`**, **`min`**, **`max`**, **`fold`**, **`group-by`**, **`sort-by`**, **`to-list`**, and **`to-set`** test, summarize, or materialize results according to the operator. `one` observes the first row in source order. A direct `one (by (.field) key table)` or a single generator followed by a field projection can avoid building the intermediate list. This optimization depends on the selected plan.
+- `x <- src` draws rows from any `IntoQuery` source (`Table mode`, `TotalTable k`, `Query`, `List`, `Set`, or `Option`), and `x <- query/each row.items` unnests any `Foldable` field (`Array`, `List`, `Set`, `Option`, `Table`).
+- `r <- query/by (.field) key src` selects rows by equality. Two direct fields, as in `query/by (\r -> (r.method, r.path)) (m, p) src`, can use a precomputed two-column index automatically when the table and field types are statically known.
+- `query/guard cond` filters rows where it appears. In a first-result query, a guard can discard the first match and let a later one through.
+- `q1 <> q2` (from `algebra/semigroup`) or `query/union q1 q2` combines branches.
+- `any?`, `none?`, `count`, `one`, `min`, `max`, `fold`, `group-by`, `sort-by`, `to-list`, and `to-set` test, summarize, or materialize results according to the operator. `one` observes the first row in source order. A direct `one (by (.field) key table)` or a single generator followed by a field projection can return the matching value without building an intermediate list.
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -241,7 +241,7 @@ endpoints = from-list
   , Endpoint { method = "POST", path = "/users", auth = True, tags = ["api", "write"] }
   ]
 
--- Composite 2-column `.rodata` CSR probe (`"method+path"`, fused with `query/one`)
+-- Indexed composite lookup on `(.method, .path)`, fused with `query/one`
 route-requires-auth: String -> String -> Option Bool
 route-requires-auth m p = query/one $ do
   ep <- query/by (\r -> (r.method, r.path)) (m, p) endpoints
@@ -316,7 +316,7 @@ reachable start =
     e <- query/by (.src) start edges
     reachable e.dst
 
--- Evaluate `reachable 1` at compile time into a `.rodata` table
+-- Evaluate `reachable 1` at compile time into a static table
 entry-reachable: Table Open Int
 entry-reachable = open
 
@@ -464,8 +464,8 @@ main =
 
 Compile-time metaprogramming uses the exact same `Table` and `Query` vocabulary:
 
-1. **Zero-keyword typed attributes ([`meta/attr`](../library/meta/attr.md)):** An attribute is an ordinary exported `Table Closed (Attached a)` binding created with `attr [OnFunction]` or `attr-defaults defaults [OnType]` (`AttrTarget`: `OnFunction`, `OnType`, `OnField`, `OnConstructor`, `OnModule`, `OnInstance`). At `#[...]` sites, the attribute resolves through normal Cinch module imports, validates its target kind, typechecks its payload as a Cinch value, and records an `Attached a` row (`{ target, module, span, member, value }`). Because the table is `Closed`, no external module can forge attribute attachments with `meta insert`.
-2. **First-class compiler tables ([`meta/tables`](../library/meta/tables.md)):** The compiler exposes read-only `Table Closed` reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`, `derive-requests`), writable `Table Open` sinks (`diagnostics`, `type-decls`, `instance-decls`, `value-decls`, `tests`, `artifacts`), and declarative referential-integrity helpers (`foreign-key` / `check-foreign-key`).
+1. An attribute from [`meta/attr`](../library/meta/attr.md) is an exported `Table Closed (Attached a)` binding created with `attr [OnFunction]` or `attr-defaults defaults [OnType]` (`AttrTarget`: `OnFunction`, `OnType`, `OnField`, `OnConstructor`, `OnModule`, `OnInstance`). At `#[...]` sites, the attribute resolves through normal Cinch module imports, validates its target kind, typechecks its payload as a Cinch value, and records an `Attached a` row (`{ target, module, span, member, value }`). Because the table is `Closed`, no external module can forge attribute attachments with `meta insert`.
+2. [`meta/tables`](../library/meta/tables.md) exposes read-only `Table Closed` reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`, `derive-requests`), writable `Table Open` sinks (`diagnostics`, `type-decls`, `instance-decls`, `value-decls`, `tests`, `artifacts`), and the referential-integrity query `foreign-key`.
 
 Here we declare two typed attributes (`route` and `require-auth`) and write a `meta insert` rule into `meta/tables/diagnostics` that fails `cinch check` whenever an `/admin` endpoint forgets `#[require-auth]`:
 
@@ -565,14 +565,14 @@ main =
 
 ## Foreign-key checks and causal diagnostic traces
 
-Cross-table invariants—such as verifying that every registered order template or permission references a declared parent key—take a single line with **`meta/tables/check-foreign-key`** (`foreign-key`), and whenever a `meta insert diagnostics` rule reads rows derived through multi-hop `Table Open` strata (such as taint or call reachability), the compiler automatically attaches multi-span causal `derivation step` witnesses showing each hop from source to sink:
+Cross-table checks, such as verifying that every registered order or permission references a declared parent key, take a single line with `meta/tables/foreign-key`. When a `meta insert diagnostics` rule reads rows derived through multi-hop `Table Open` strata (such as taint or call reachability), the compiler attaches multi-span causal `derivation step` notes showing each hop from source to sink:
 
 <!-- cinch:reject contains="E-FK-USER" -->
 ```cinch
 import data/reflect (Span)
 import data/table (Closed, Open, Table, open)
 import meta/attr (Attached, OnFunction, attr)
-import meta/tables (check-foreign-key, diagnostics)
+import meta/tables (diagnostics, foreign-key)
 
 decl-user: Table Closed (Attached Int)
 decl-user = attr [OnFunction]
@@ -598,7 +598,7 @@ meta insert orders $ do
   case o.value of
     (oid, uid) -> pure (OrderRow { order-id = oid, user-id = uid, span = o.span })
 
-meta insert diagnostics (check-foreign-key "E-FK-USER" (.span) orders (.user-id) users (.id))
+meta insert diagnostics (foreign-key "E-FK-USER" (.span) orders (.user-id) users (.id))
 
 #[decl-user(1)]
 #[decl-order(101, 1)]
@@ -701,8 +701,8 @@ main = 0
 
 Compile-time queries have no ambient access to the filesystem, network, clock, or random numbers, so builds stay deterministic and cacheable. External data enters only through explicit, content-hashed declarations:
 
-- **`table/from-json "fixtures.json"`** loads a relative JSON array at compile time into a sealed `Table Closed a` binding (`Closed` so rules cannot mutate the snapshot rows) and lowers the converged rows into `.rodata`.
-- **`snapshot`** runs a declared external schema or configuration tool into a table and pins its content digest in the build lockfile receipt (`CINCH_STAGE_MODE=replay` verifies reproducible CI builds without invoking the external tool):
+- `table/from-json "fixtures.json"` loads a relative JSON array at compile time into a sealed `Table Closed a` binding (`Closed` so rules cannot mutate the snapshot rows).
+- `snapshot` runs a declared external schema or configuration tool into a table and pins its content digest in the build lockfile receipt (`CINCH_STAGE_MODE=replay` verifies reproducible CI builds without invoking the external tool):
 
 ```cinch
 import meta/compiler (decl)
@@ -764,13 +764,13 @@ cinch meta graph --strata && \
   cinch meta diff HEAD~1..HEAD
 ```
 
-In your editor, [`cinch lsp`](../reference/27-language-server.md) surfaces the same converged facts live: hovering a `Table`, `TotalTable`, `Table Equiv`, or `meta/attr` binding shows its converged row count, `meta insert` site count, `.rodata` CSR index keys, and sample rows; code lenses summarize `<N> converged row(s) · <M> meta insert site(s)` above table definitions; and static `.rodata` `query/by` probes display inline `[CSR O(1)]` (`[rodata CSR]`) badges. The badge refers to expected directory access. The cost of hashing and checking candidate rows depends on the key and data distribution.
+In your editor, [`cinch lsp`](../reference/27-language-server.md) surfaces the same converged facts live. Hovering a `Table`, `TotalTable`, `Table Equiv`, or `meta/attr` binding shows its converged row count, `meta insert` site count, indexed lookup keys, and sample rows. Code lenses summarize `<N> converged row(s) · <M> meta insert site(s)` above table definitions, and indexed `query/by` lookups display inline `[indexed]` badges. The badge refers to expected directory access; the cost of hashing and comparing candidate rows depends on the key and data distribution.
 
 # What the compiler enforces
 
-- `WritableTable mode` enforces write authority statically across `Table Open a`, `Table Equiv (a, a)`, and `Table Closed a`: only static `Open` and `Equiv` bindings accept `meta insert` (`E-META-TARGET` rejects dynamic target expressions), while converged top-level tables lower to immortal `.rodata` row slabs and 1- or 2-column `XIDT` CSR hash indexes.
-- `TotalTable k a` (`close-total`) verifies at compile time that every inhabitant of `Finite k` is covered (`E-TABLE-INCOMPLETE`) without conflicting payloads (`E-TABLE-KEY-CONFLICT`), placing rows densely in `.rodata` for `O(1)` `lookup-total` indexing without `Option`.
-- `meta/attr` and `meta/attr-defaults` return `Table Closed (Attached a)` bindings scoped through ordinary module imports, validating `AttrTarget` attachment sites and typechecking payloads before sealing against forgery.
+- `WritableTable mode` enforces write authority statically across `Table Open a`, `Table Equiv (a, a)`, and `Table Closed a`. Only static `Open` and `Equiv` bindings accept `meta insert` (`E-META-TARGET` rejects dynamic target expressions), and converged top-level tables require no startup initialization and build precomputed single-column and two-column `O(1)` lookup indexes automatically.
+- `TotalTable k a` (`close-total`) verifies at compile time that every inhabitant of `Finite k` is covered (`E-TABLE-INCOMPLETE`) without conflicting payloads (`E-TABLE-KEY-CONFLICT`), ordering rows densely so `lookup-total` runs in `O(1)` without `Option`.
+- `attr` and `attr-defaults` in `meta/attr` return `Table Closed (Attached a)` bindings scoped through ordinary module imports, validating `AttrTarget` attachment sites and typechecking payloads before sealing against forgery.
 - Tarjan SCC stratification orders `query` definitions and `meta insert` / `meta rule` dependencies so cycles through negation (`none?`), first-row selection (`one`) or aggregates (`count`, `group-by`, `sort-by`) fail with `E-QUERY-STRATIFY` or `E-META-STRATIFY`, and cyclic type generation fails with `E-META-GEN-CYCLE`. A compile-time stratum or recursive query that keeps growing through round 128 fails with `E-META-CONVERGENCE`.
 - Code templates (`quote-value`, `quote-instance`, `quote-type`, `quote-decls`) enforce lexical hygiene, and every emitted declaration passes normal type, effect, and ownership checking with expansion provenance attached.
 - Compile-time evaluation runs in a pure deterministic sandbox; external inputs enter only via `table/from-json` or `snapshot`, and package manifests control which `compiler/*` sinks a plugin module may write (`E-META-CAPABILITY`).
@@ -796,7 +796,7 @@ In your editor, [`cinch lsp`](../reference/27-language-server.md) surfaces the s
 
 <details><summary>Answer</summary>
 
-Declare `statuses: Table Open Status = open-keyed (.code)` in a shared module, let modules contribute rows with `meta insert statuses [...]`, and look up codes at runtime with `query/one $ do { s <- query/by (.code) code statuses; pure s.reason }`. `open-keyed (.code)` rejects conflicting definitions for `404` with `E-META-CONFLICT`, and the converged table lowers into `.rodata` with a prebuilt `XIDT` CSR hash index on `.code`. A miss gives `None`. If the planner cannot prove that the index is compatible, the same expression works by scanning.
+Declare `statuses: Table Open Status = open-keyed (.code)` in a shared module, let modules contribute rows with `meta insert statuses [...]`, and look up codes at runtime with `query/one $ do { s <- query/by (.code) code statuses; pure s.reason }`. `open-keyed (.code)` rejects conflicting definitions for `404` with `E-META-CONFLICT`, and the converged table builds a precomputed `O(1)` lookup index on `.code`. A miss gives `None`. If the planner cannot prove that an index applies, the same expression scans the rows in order.
 
 </details>
 

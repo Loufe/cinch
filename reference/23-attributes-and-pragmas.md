@@ -280,8 +280,8 @@ main =
 Key guarantees of `meta/attr` bindings:
 
 - **Ordinary module scoping:** Attributes resolve through normal Cinch `import` and `export` lists rather than a global namespace. If two modules export attributes with the same short name (`a/tag` and `b/tag`), qualify them at attachment sites (`#[a.tag(42)]`, `#[b.tag("hello")]`).
-- **Target and payload checking:** Attaching an attribute outside its `AttrTarget` list or passing a payload of the wrong type fails compilation immediately (`check-payload`).
-- **Sealed anti-forgery & `.rodata` lowering:** Because `attr` and `attr-defaults` return `Table Closed (Attached a)`, external modules cannot inject forged rows with `meta insert`. Both compile-time `meta insert` rules and runtime `Query` comprehensions can query the table directly, and at runtime the converged rows live in `.rodata`.
+- **Target and payload checking:** Attaching an attribute outside its `AttrTarget` list or passing a payload of the wrong type fails compilation immediately.
+- **Sealed against forgery:** Because `attr` and `attr-defaults` return `Table Closed (Attached a)`, external modules cannot inject forged rows with `meta insert`. Both compile-time `meta insert` rules and runtime `Query` comprehensions can query the table directly without startup initialization.
 - **No shadowing:** Compiler-owned validation always runs first, so a user-defined attribute never weakens or overrides built-in attribute rules.
 
 <!-- cinch:reject contains="OnFunction" -->

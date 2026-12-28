@@ -162,10 +162,11 @@ function link_tables(interfaces) {
     for (const item of exports.signatures.filter(isPublicClass)) declare(item.identity, anchor('class', item.name));
     for (const value of exports.values) symbols[value.symbol] ??= `${STDLIB_BASE}/${ctf.split_identity(value.symbol).module}/#${anchor('value', value.name)}`;
   }
+  const PRIM_REL_HOMES = { Open: 'data/table', Closed: 'data/table', Equiv: 'data/table', Table: 'data/table', TotalTable: 'data/table', WritableTable: 'data/table', Query: 'data/query', ProofStep: 'data/query', ProofTrace: 'data/query' };
   const links = { ...BUILTIN_TYPE_LINKS }, shared = new Map();
   for (const [identity, modules] of pages) {
-    const { module, name } = ctf.split_identity(identity), home = 'data/' + name.toLowerCase();
-    const page = module === 'data/core' && modules.has(home) ? home : modules.has(module) ? module : [...modules.keys()][0];
+    const { module, name } = ctf.split_identity(identity), home = module === 'prim/rel' ? PRIM_REL_HOMES[name] : 'data/' + name.toLowerCase();
+    const page = (module === 'data/core' || module === 'prim/rel') && home && modules.has(home) ? home : modules.has(module) ? module : [...modules.keys()][0];
     links[identity] = symbols[identity] = `${STDLIB_BASE}/${page}/#${modules.get(page)}`;
     shared.set(name, [...(shared.get(name) ?? []), identity]);
   }
