@@ -21,6 +21,8 @@ import cinch/meta/types (
   table-insert-row, table-insert-val, table-rows, table-vals
 )
 import cinch/nominal (names-definition)
+import cinch/resolve (source-binding-scopes)
+import cinch/resolve/scope (Binding, GlobalId)
 import cinch/soa/index (u64-to-nat-clamped)
 import data/bool (not)
 import data/char (
@@ -31,7 +33,7 @@ import data/char as char
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
 import data/int hiding (neg)
-import data/list (Cons, List, Nil, any, elem, find, foldl, lookup, map, reverse)
+import data/list (Cons, List, Nil, any, elem, find, foldl, foldr, lookup, map, reverse)
 import data/machine (wrapping-add-u64, wrapping-i64-to-u64)
 import data/nat (from-int, saturating-sub, to-int)
 import data/nat as nat
@@ -51,7 +53,7 @@ import text/show (int-to-string, nat-to-string)
 
 export MetaFnEnv (..), MetaEvalState (..)
 export apply-meta-val, build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body
-export dedup-meta-vals
+export dedup-meta-vals, visible-definitions
 export kebab-case-str, pascal-case-str
 
 data QueryVisit = {
@@ -65,6 +67,7 @@ data QueryVisit = {
 data MetaFnEnv = {
   fn-clauses: HashMap String (String, List (List Pat, Expr)),
   query-fns: HashMap String Bool,
+  definitions: HashMap String (HashMap String String),
   query-in-loop: Bool,
   query-active: List Nat,
   query-memo: HashMap Nat MetaVal,
@@ -93,7 +96,17 @@ span-of-site sp = MVSpan (u64-to-nat-clamped (lex/span-line sp)) (u64-to-nat-cla
 build-fn-env: Program -> MetaFnEnv
 build-fn-env prog =
   let (fns, qfns) = collect-fn-mods (prog.modules) empty empty
-  in MetaFnEnv fns qfns False [] empty []
+      scopes = source-binding-scopes prog.modules
+      definitions = foldl (\acc (home, bindings) ->
+        let defs = foldr (\(Binding name _ (GlobalId owner member _)) index ->
+              hash-map/insert name (owner <> "/" <> member) index) empty bindings
+        in hash-map/insert home defs acc) empty (hash-map/to-list scopes)
+  in MetaFnEnv fns qfns definitions False [] empty []
+
+visible-definitions: MetaFnEnv -> String -> HashMap String String
+visible-definitions fn-env home = case hash-map/lookup home fn-env.definitions of
+  Some defs -> defs
+  None -> empty
 
 collect-fn-mods:
   List Module ->
@@ -108,15 +121,9 @@ collect-fn-mods ms acc qacc = case ms of
 
 insert-fn-clauses: String -> String -> List (List Pat, Expr) -> HashMap String (String, List (List Pat, Expr)) -> HashMap String (String, List (List Pat, Expr))
 insert-fn-clauses mname name clauses acc =
-  let qname = mname <> "." <> name in
-  let sname = mname <> "/" <> name in
-  let existing = case hash-map/lookup name acc of
-        Some (prev-m, cs) | prev-m == mname -> cs
-        _ -> [] in
-  let acc1 = hash-map/insert name (mname, existing <> clauses) acc in
-  let qexisting = case hash-map/lookup qname acc1 of Some (_, cs) -> cs; None -> [] in
-  let combined = qexisting <> clauses in
-  hash-map/insert sname (mname, combined) (hash-map/insert qname (mname, combined) acc1)
+  let key = mname <> "/" <> name
+      existing = case hash-map/lookup key acc of Some (_, cs) -> cs; None -> []
+  in hash-map/insert key (mname, existing <> clauses) acc
 
 insert-query-mark: String -> String -> HashMap String Bool -> HashMap String Bool
 insert-query-mark mname name qacc =
@@ -149,29 +156,14 @@ env-lookup name env = case env of
   [] -> None
   (k, v) : rest -> if k == name then Some v else env-lookup name rest
 
-fn-lookup: String -> MetaFnEnv -> Option (String, List (List Pat, Expr))
-fn-lookup raw fn-env =
-  let fns = fn-env.fn-clauses in
-  case hash-map/lookup raw fns of
-    Some cs -> Some cs
-    None ->
-      let unqual = last-qual-seg raw in
-      if unqual == raw then None else hash-map/lookup unqual fns
-
-fn-lookup-in: String -> String -> MetaFnEnv -> Option (String, List (List Pat, Expr))
-fn-lookup-in site-mod raw fn-env =
-  let fns = fn-env.fn-clauses in
-  if has-slash-or-dot raw then fn-lookup raw fn-env
-  else case hash-map/lookup (site-mod <> "." <> raw) fns of
-    Some cs -> Some cs
-    None -> fn-lookup raw fn-env
-
--- | Whether a module defines a function itself, so that its own `name` or
--- `concat` is not taken for the library's.
-fn-defined-in: String -> String -> MetaFnEnv -> Bool
-fn-defined-in mname name fn-env = case hash-map/lookup (mname <> "." <> name) (fn-env.fn-clauses) of
-  Some _ -> True
-  None -> False
+-- Source references resolve in the caller's scope. A meta fn can also
+-- be local to that module without appearing in its ordinary exports.
+definition-key: String -> String -> MetaFnEnv -> String
+definition-key home name fn-env =
+  let written = join "/" (string-split-on "." name)
+  in case hash-map/lookup written (visible-definitions fn-env home) of
+    Some key -> key
+    None -> if has-slash-or-dot name then written else home <> "/" <> name
 
 is-query-fn: String -> String -> MetaFnEnv -> Bool
 is-query-fn orig fname fn-env =
@@ -362,7 +354,7 @@ eval-meta-expr fuel st env expr =
       let (vs, s1) = eval-expr-list f st env (exprs-of items) [] in
       (MVTuple vs, s1)
     ERecord sp rname fields ->
-      if string-contains "/" rname then
+      if string-contains "/" rname && table-has-key rname st.eval-tables then
         (MVList (eval-query-expr f st env (ERecord sp rname fields)), st)
       else eval-record-expr f st env fields
     EDo _ stmts -> eval-query-do f st [env] (exprs-of stmts)
@@ -415,44 +407,32 @@ eval-list-exprs fuel st env es =
   let (vs, s1) = eval-expr-list fuel st env es [] in
   (MVList vs, s1)
 
-lookup-registered-table: String -> String -> MetaTableStore -> Option (List MetaVal)
-lookup-registered-table site-mod name store =
-  let local-key = site-mod <> "/" <> name in
-  if not (has-slash-or-dot name) && table-has-key local-key store then
-    Some (table-vals local-key store)
-  else if table-has-key name store then
-    Some (table-vals name store)
-  else None
-
 #[diverges]
 eval-var: Nat -> MetaEvalState -> List (String, MetaVal) -> String -> (MetaVal, MetaEvalState)
 eval-var fuel st env raw =
   let name = strip-paren-var raw
-      site-mod = (st.eval-site).site-module
+      site = (st.eval-site).site-module
+      fns = st.eval-fns
   in case env-lookup name env of
     Some v -> (v, st)
     None ->
-      let unqual = last-dot-seg name in
-      case env-lookup unqual env of
-        Some v -> (v, st)
-        None ->
-          case lookup-registered-table site-mod name (st.eval-tables) of
-            Some vals -> (MVList vals, st)
-            None ->
-              let owned = fn-defined-in site-mod name (st.eval-fns) in
-              case (if owned then None else builtin-named name) of
-                Some builtin ->
-                  if is-zero-arg-builtin builtin then apply-builtin fuel st builtin []
-                  else (MVBuiltin builtin [], st)
-                None -> (case fn-lookup-in site-mod name (st.eval-fns) of
-                    Some (orig, [([], body)]) ->
-                      eval-fn-invocation fuel st orig name [] [([], body)]
-                    Some (orig, clauses) -> (MVClo orig name [] clauses, st)
-                    None ->
-                      let norm = normalize-table-name name in
-                      case table-vals norm (st.eval-tables) of
-                        [] -> (MVBuiltin name [], st)
-                        vals -> (MVList vals, st))
+      let key = definition-key site name fns
+          store = st.eval-tables
+      in if table-has-key key store then (MVList (table-vals key store), st)
+         else if table-has-key name store then (MVList (table-vals name store), st)
+         else
+           let clauses = hash-map/lookup key fns.fn-clauses
+               builtin = case clauses of
+                 Some (owner, _) -> builtin-at owner (last-qual-seg key)
+                 None -> builtin-named name
+           in case builtin of
+             Some word ->
+               if is-zero-arg-builtin word then apply-builtin fuel st word []
+               else (MVBuiltin word [], st)
+             None -> case clauses of
+               Some (orig, [([], body)]) -> eval-fn-invocation fuel st orig key [] [([], body)]
+               Some (orig, eqs) -> (MVClo orig key [] eqs, st)
+               None -> (MVBuiltin name [], st)
 
 strip-paren-var: String -> String
 strip-paren-var s =
@@ -657,7 +637,7 @@ dedup-meta-loop xs seen = case xs of
 
 set-fn-loop-state: Bool -> List Nat -> HashMap Nat MetaVal -> List QueryVisit -> MetaFnEnv -> MetaFnEnv
 set-fn-loop-state in-loop active memo visited fn-env =
-  MetaFnEnv (fn-env.fn-clauses) (fn-env.query-fns) in-loop active memo visited
+  MetaFnEnv (fn-env.fn-clauses) (fn-env.query-fns) (fn-env.definitions) in-loop active memo visited
 
 -- Within a solve the visit list only grows. Give each distinct call a
 -- dense slot, shared by the active stack, worklist and answer memo.
@@ -873,6 +853,18 @@ meta-library-ternary =
   ["data/list.foldl", "category/foldable.foldl", "data/list.foldr", "category/foldable.foldr", "data/list.zip-with"
   , "data/reflect.attr-keyed", "data/query.by"
   ]
+
+-- A library definition can have a source body and a primitive interpretation
+-- in the meta evaluator. Only the defining module grants that interpretation.
+builtin-at: String -> String -> Option String
+builtin-at owner member =
+  let word = case owner of
+        "meta/compiler/decl" -> "decl/" <> member
+        "meta/compiler/diag" -> "diag/" <> member
+        "meta/compiler/hide" -> "hide/" <> member
+        "data/query" | member == "guard" || member == "pure" -> member
+        _ -> owner <> "." <> member
+  in case builtin-arity word of Some _ -> Some word; None -> None
 
 -- | The builtin a source name stands for. Meta code is evaluated as written,
 -- so the alias is all that says which module a name comes from. Where several
@@ -1446,7 +1438,7 @@ run-rule-stmts fuel st envs stmts = case stmts of
   [] -> st.eval-tables
   stmt : rest -> case stmt of
     EBind _ binder rhs ->
-      let next-envs = flatmap-bind True fuel st envs binder rhs in
+      let next-envs = flatmap-bind True fuel st envs (Some binder) rhs in
       run-rule-stmts fuel st next-envs rest
     EDoLet _ _ bs ->
       let next-envs = map (\env -> bind-local-group-env fuel st env bs) envs in
@@ -1504,12 +1496,12 @@ filter-envs-guard fuel st envs cond = case envs of
     _ -> filter-envs-guard fuel st rest cond
 
 #[diverges]
-flatmap-bind: Bool -> Nat -> MetaEvalState -> List (List (String, MetaVal)) -> String -> Expr -> List (List (String, MetaVal))
+flatmap-bind: Bool -> Nat -> MetaEvalState -> List (List (String, MetaVal)) -> Option String -> Expr -> List (List (String, MetaVal))
 flatmap-bind is-legacy-rule fuel st envs binder rhs = case envs of
   [] -> []
   env : rest ->
     let matched-vals = if is-legacy-rule then eval-query-expr fuel st env rhs else eval-into-query-expr fuel st env rhs
-        bound = map (\v -> (binder, v) : env) matched-vals
+        bound = map (\v -> case binder of None -> env; Some name -> (name, v) : env) matched-vals
     in bound <> flatmap-bind is-legacy-rule fuel st rest binder rhs
 
 #[diverges]
@@ -1521,7 +1513,7 @@ eval-query-do fuel st envs stmts = case stmts of
     (MVList out, st)
   stmt : rest -> case stmt of
     EBind _ binder rhs ->
-      let next-envs = flatmap-bind False fuel st envs binder rhs in
+      let next-envs = flatmap-bind False fuel st envs (Some binder) rhs in
       eval-query-do fuel st next-envs rest
     EDoLet _ _ bs ->
       let next-envs = map (\env -> bind-local-group-env fuel st env bs) envs in
@@ -1529,32 +1521,17 @@ eval-query-do fuel st envs stmts = case stmts of
     ELet _ bs _ ->
       let next-envs = map (\env -> bind-let-env fuel st env bs) envs in
       eval-query-do fuel st next-envs rest
-    EApp _ (EVar _ gname) cond | last-qual-seg gname == "guard" ->
-      let next-envs = filter-envs-guard fuel st envs cond in
-      eval-query-do fuel st next-envs rest
-    EBin _ "$" (EVar _ gname) cond | last-qual-seg gname == "guard" ->
-      let next-envs = filter-envs-guard fuel st envs cond in
-      eval-query-do fuel st next-envs rest
-    _ -> eval-query-do fuel st envs rest
+    -- A statement with no binder discards each answer. An empty answer
+    -- rejects that branch, including when a user function implements it.
+    _ -> eval-query-do fuel st (flatmap-bind False fuel st envs None stmt) rest
 
 #[diverges]
 eval-query-tail: Nat -> MetaEvalState -> List (List (String, MetaVal)) -> Expr -> List MetaVal -> List MetaVal
 eval-query-tail fuel st envs expr acc = case envs of
   [] -> reverse acc
-  env : rest -> case expr of
-    EApp _ (EVar _ pname) inner | last-qual-seg pname == "pure" || last-qual-seg pname == "singleton" ->
-      let (v, _) = eval-meta-expr fuel st env inner in
-      eval-query-tail fuel st rest expr (v : acc)
-    EBin _ "$" (EVar _ pname) inner | last-qual-seg pname == "pure" || last-qual-seg pname == "singleton" ->
-      let (v, _) = eval-meta-expr fuel st env inner in
-      eval-query-tail fuel st rest expr (v : acc)
-    EApp _ (EVar _ gname) cond | last-qual-seg gname == "guard" ->
-      case eval-meta-expr fuel st env cond of
-        (MVBool True, _) -> eval-query-tail fuel st rest expr (MVUnit : acc)
-        _ -> eval-query-tail fuel st rest expr acc
-    _ ->
-      let vs = eval-into-query-expr fuel st env expr in
-      eval-query-tail fuel st rest expr (reverse vs <> acc)
+  env : rest ->
+    let vs = eval-into-query-expr fuel st env expr in
+    eval-query-tail fuel st rest expr (reverse vs <> acc)
 
 unwrap-into-query-val: MetaVal -> List MetaVal
 unwrap-into-query-val v = case v of
@@ -1578,16 +1555,6 @@ eval-into-query-expr fuel st env rhs = case rhs of
         (kfn, s1) = eval-meta-expr fuel st env keyfn-expr
         (sorted, _) = meta-sort-by fuel s1 kfn vals
     in [MVList sorted]
-  EVar _ tname ->
-    let clean = strip-paren-var tname in
-    case env-lookup clean env of
-      Some v -> unwrap-into-query-val v
-      None ->
-        case env-lookup (last-dot-seg clean) env of
-          Some v2 -> unwrap-into-query-val v2
-          None ->
-            let (mv, _) = eval-var fuel st env tname in
-            unwrap-into-query-val mv
   _ ->
     let (mv, _) = eval-meta-expr fuel st env rhs in
     unwrap-into-query-val mv

@@ -744,17 +744,102 @@ fn push_unique_val(vec: &mut Vec<RelVal>, v: RelVal) -> bool {
 // 1. Polarity-aware dependency extraction & Tarjan SCC stratification
 // ---------------------------------------------------------------------------
 
-fn is_neg_barrier_fn(name: &str) -> bool {
-    matches!(
-        last_seg(name),
-        "none?" | "count" | "group-by" | "sort-by" | "to-list" | "to-set" | "one"
-    )
+#[derive(Clone)]
+struct EdgeScope<'a> {
+    bindings: &'a ValueScope,
+    node: &'a dyn Fn(&str) -> Option<String>,
+    locals: Vec<Name>,
+}
+
+impl<'a> EdgeScope<'a> {
+    fn new(bindings: &'a ValueScope, node: &'a dyn Fn(&str) -> Option<String>) -> Self {
+        Self { bindings, node, locals: Vec::new() }
+    }
+
+    fn bind(&mut self, pat: &Pat) {
+        crate::ast::pat_names(pat, &mut self.locals);
+    }
+
+    fn with_params(&self, pats: &[Pat]) -> Self {
+        let mut inner = self.clone();
+        for pat in pats {
+            inner.bind(pat);
+        }
+        inner
+    }
+
+    fn is_local(&self, raw: &str) -> bool {
+        self.locals.iter().rev().any(|name| name.text == raw)
+    }
+
+    fn referenced_node(&self, raw: &str) -> Option<String> {
+        if self.is_local(raw) { None } else { (self.node)(raw) }
+    }
+
+    fn barrier(&self, raw: &str) -> Option<&str> {
+        if self.is_local(raw) {
+            return None;
+        }
+        let member = self.bindings.get(raw)?.strip_prefix("data/query/")?;
+        match member {
+            "none?" | "count" | "group-by" | "sort-by" | "to-list" | "to-set" | "one" => Some(member),
+            _ => None,
+        }
+    }
+}
+
+/// Strict bindings see earlier definitions. Memo bodies and recursive
+/// groups see the entire group. Only the continuation inherits the new names.
+fn extract_local_edges(
+    owner: &str,
+    scope: &mut EdgeScope<'_>,
+    pol: Polarity,
+    via: &str,
+    decls: &[LocalDecl],
+    recursive: bool,
+    out: &mut Vec<RelEdge>,
+) {
+    let mut all = scope.clone();
+    for decl in decls {
+        match decl {
+            LocalDecl::Eq { name, .. } => all.locals.push(name.clone()),
+            LocalDecl::Bind { pat, .. } => all.bind(pat),
+            LocalDecl::Lazy { pat, .. } => {
+                all.bind(pat);
+                scope.bind(pat);
+            }
+            LocalDecl::Sig { .. } => {}
+        }
+    }
+    for decl in decls {
+        let visible = if recursive { &all } else { &*scope };
+        match decl {
+            LocalDecl::Eq { name, pats, body, .. } => {
+                extract_rel_edges(owner, &visible.with_params(pats), pol, via, body, out);
+                scope.locals.push(name.clone());
+            }
+            LocalDecl::Bind { pat, body, .. } => {
+                extract_rel_edges(owner, visible, pol, via, body, out);
+                scope.bind(pat);
+            }
+            LocalDecl::Lazy { body, .. } => extract_rel_edges(owner, &all, pol, via, body, out),
+            LocalDecl::Sig { .. } => {}
+        }
+    }
+}
+
+fn extract_query_edges(q: &QueryDefInfo, scope: &EdgeScope<'_>, out: &mut Vec<RelEdge>) {
+    let mut inner = scope.with_params(&q.pats);
+    if !q.locals.is_empty() {
+        extract_local_edges(&q.key, &mut inner, Polarity::Pos, "query", &q.locals, false, out);
+    }
+    extract_rel_edges(&q.key, &inner, Polarity::Pos, "query", &q.body, out);
 }
 
 #[crate::grows_stack]
 fn extract_rel_edges(
     owner_key: &str,
-    resolve_target: &dyn Fn(&str) -> Option<String>,
+    scope: &EdgeScope<'_>,
     pol: Polarity,
     via: &str,
     term: &Term,
@@ -762,10 +847,9 @@ fn extract_rel_edges(
 ) {
     let (head, args) = flatten_call(term);
     if let Some(hname) = head_var_name(head) {
-        if is_neg_barrier_fn(&hname) && !args.is_empty() {
-            let next_via = last_seg(&hname);
+        if let Some(next_via) = scope.barrier(&hname).filter(|_| !args.is_empty()) {
             for a in args {
-                extract_rel_edges(owner_key, resolve_target, Polarity::Neg, next_via, a, out);
+                extract_rel_edges(owner_key, scope, Polarity::Neg, next_via, a, out);
             }
             return;
         }
@@ -773,7 +857,7 @@ fn extract_rel_edges(
     match term {
         Term::Var(vp) => {
             let raw = var_path_string(vp);
-            if let Some(dep) = resolve_target(&raw) {
+            if let Some(dep) = scope.referenced_node(&raw) {
                 out.push(RelEdge {
                     from: owner_key.to_string(),
                     to: dep,
@@ -785,7 +869,7 @@ fn extract_rel_edges(
         }
         Term::Con(cp) => {
             let raw = con_path_string(cp);
-            if let Some(dep) = resolve_target(&raw) {
+            if let Some(dep) = scope.referenced_node(&raw) {
                 out.push(RelEdge {
                     from: owner_key.to_string(),
                     to: dep,
@@ -796,81 +880,76 @@ fn extract_rel_edges(
             }
         }
         Term::App(f, a, _) => {
-            extract_rel_edges(owner_key, resolve_target, pol, via, f, out);
+            extract_rel_edges(owner_key, scope, pol, via, f, out);
             for x in a {
-                extract_rel_edges(owner_key, resolve_target, pol, via, x, out);
+                extract_rel_edges(owner_key, scope, pol, via, x, out);
             }
         }
-        Term::Lam(_, b, _)
-        | Term::Ann(b, _, _)
+        Term::Lam(pats, b, _) => {
+            extract_rel_edges(owner_key, &scope.with_params(pats), pol, via, b, out);
+        }
+        Term::Ann(b, _, _)
         | Term::Neg(b, _)
         | Term::Proj(b, _, _)
         | Term::TypeApp(b, _, _)
         | Term::CpsWrap(b, _) => {
-            extract_rel_edges(owner_key, resolve_target, pol, via, b, out);
+            extract_rel_edges(owner_key, scope, pol, via, b, out);
         }
         Term::Let(ds, b, _) | Term::Letrec(ds, b, _) => {
-            for ld in ds {
-                if let LocalDecl::Eq { body, .. }
-                | LocalDecl::Bind { body, .. }
-                | LocalDecl::Lazy { body, .. } = ld
-                {
-                    extract_rel_edges(owner_key, resolve_target, pol, via, body, out);
-                }
-            }
-            extract_rel_edges(owner_key, resolve_target, pol, via, b, out);
+            let mut inner = scope.clone();
+            let recursive = matches!(term, Term::Letrec(..));
+            extract_local_edges(owner_key, &mut inner, pol, via, ds, recursive, out);
+            extract_rel_edges(owner_key, &inner, pol, via, b, out);
         }
         Term::If { cond, then, els, .. } => {
-            extract_rel_edges(owner_key, resolve_target, pol, via, cond, out);
-            extract_rel_edges(owner_key, resolve_target, pol, via, then, out);
-            extract_rel_edges(owner_key, resolve_target, pol, via, els, out);
+            extract_rel_edges(owner_key, scope, pol, via, cond, out);
+            extract_rel_edges(owner_key, scope, pol, via, then, out);
+            extract_rel_edges(owner_key, scope, pol, via, els, out);
         }
         Term::Case(scrut, alts, _) => {
-            extract_rel_edges(owner_key, resolve_target, pol, via, scrut, out);
+            extract_rel_edges(owner_key, scope, pol, via, scrut, out);
             for alt in alts {
                 if let Some(arm) = alt.as_arm() {
+                    let mut inner = scope.clone();
+                    inner.bind(&arm.pat);
                     if let Some(g) = &arm.guard {
-                        extract_rel_edges(owner_key, resolve_target, pol, via, g, out);
+                        extract_rel_edges(owner_key, &inner, pol, via, g, out);
                     }
-                    extract_rel_edges(owner_key, resolve_target, pol, via, &arm.body, out);
+                    extract_rel_edges(owner_key, &inner, pol, via, &arm.body, out);
                 }
             }
         }
         Term::Tuple(xs, _) | Term::List(xs, _) => {
             for x in xs {
-                extract_rel_edges(owner_key, resolve_target, pol, via, x, out);
+                extract_rel_edges(owner_key, scope, pol, via, x, out);
             }
         }
         Term::Record { spread, fields, .. } => {
             if let Some(sp) = spread {
-                extract_rel_edges(owner_key, resolve_target, pol, via, sp, out);
+                extract_rel_edges(owner_key, scope, pol, via, sp, out);
             }
             for fi in fields {
                 if let RecordFieldInit::Field { value: Some(v), .. } = fi {
-                    extract_rel_edges(owner_key, resolve_target, pol, via, v, out);
+                    extract_rel_edges(owner_key, scope, pol, via, v, out);
                 }
             }
         }
         Term::Do { stmts, .. } => {
-            for s in stmts {
-                match s {
-                    DoStmt::Bind { term: t, .. }
-                    | DoStmt::Using { term: t, .. }
-                    | DoStmt::Expr { term: t, .. } => {
-                        extract_rel_edges(owner_key, resolve_target, pol, via, t, out);
+            let mut inner = scope.clone();
+            for statement in stmts {
+                match statement {
+                    DoStmt::Bind { pat, term, .. } | DoStmt::Using { pat, term, .. } => {
+                        extract_rel_edges(owner_key, &inner, pol, via, term, out);
+                        if let DoStmt::Using { close: Some(close), .. } = statement {
+                            extract_rel_edges(owner_key, &inner, pol, via, close, out);
+                        }
+                        inner.bind(pat);
                     }
                     DoStmt::Let { decls, .. } => {
-                        for ld in decls {
-                            if let LocalDecl::Eq { body, .. }
-                            | LocalDecl::Bind { body, .. }
-                            | LocalDecl::Lazy { body, .. } = ld
-                            {
-                                extract_rel_edges(owner_key, resolve_target, pol, via, body, out);
-                            }
-                        }
+                        extract_local_edges(owner_key, &mut inner, pol, via, decls, false, out);
                     }
-                    DoStmt::Splice { body, .. } => {
-                        extract_rel_edges(owner_key, resolve_target, pol, via, body, out);
+                    DoStmt::Expr { term, .. } | DoStmt::Splice { body: term, .. } => {
+                        extract_rel_edges(owner_key, &inner, pol, via, term, out);
                     }
                 }
             }
@@ -1199,72 +1278,52 @@ fn canon_meta_table(export_name: &str) -> String {
     format!("meta/tables/{export_name}")
 }
 
-fn build_mod_table_scope(m: &Module, all_tables: &[TableDefInfo]) -> HashMap<String, String> {
-    let mname = m.name.text.as_str();
-    let mut scope: HashMap<String, String> = HashMap::new();
-    for td in all_tables {
-        scope.insert(td.key.clone(), td.key.clone());
-        if td.mod_name == mname {
-            scope.insert(td.name.clone(), td.key.clone());
-        }
-    }
-    for ex in META_TABLES_EXPORTS {
-        let canon = canon_meta_table(ex);
-        scope.insert(format!("meta/tables/{ex}"), canon.clone());
-        scope.insert(format!("tables/{ex}"), canon);
-    }
+type ValueScope = HashMap<String, String>;
 
+/// Build a module's spelling-to-definition map before evaluating anything.
+/// The seed runs this pass before the checker has installed module surfaces.
+/// Only direct source imports and the intrinsic reflection tables participate.
+fn value_scope(m: &Module, members: &HashMap<&str, Vec<&str>>) -> ValueScope {
+    let mut scope = ValueScope::new();
+    for ex in META_TABLES_EXPORTS {
+        scope.insert(canon_meta_table(ex), canon_meta_table(ex));
+        scope.insert(format!("tables/{ex}"), canon_meta_table(ex));
+    }
     for imp in &m.imports {
         let path = imp.path.parts().join("/");
-        let hidden: HashSet<&str> = imp.hidden.iter().map(|h| h.text.as_str()).collect();
-        if path == "meta/tables" {
-            if let Some(al) = &imp.alias {
-                for ex in META_TABLES_EXPORTS {
-                    scope.insert(format!("{}/{ex}", al.text), canon_meta_table(ex));
-                }
-            }
-            for ex in META_TABLES_EXPORTS {
-                if hidden.contains(ex) {
-                    continue;
-                }
-                if imp.members.is_empty() {
-                    if imp.alias.is_none() {
-                        scope.insert((*ex).to_string(), canon_meta_table(ex));
-                    }
-                } else if let Some(mem) = imp.members.iter().find(|mm| mm.name.text == *ex) {
-                    let bound = mem
-                        .as_name
-                        .as_ref()
-                        .map(|a| a.text.clone())
-                        .unwrap_or_else(|| (*ex).to_string());
-                    scope.insert(bound, canon_meta_table(ex));
-                }
-            }
+        let names = if path == "meta/tables" {
+            META_TABLES_EXPORTS
+        } else if let Some(names) = members.get(path.as_str()) {
+            names.as_slice()
         } else {
-            let from_mod: Vec<&TableDefInfo> =
-                all_tables.iter().filter(|td| td.mod_name == path).collect();
-            if let Some(al) = &imp.alias {
-                for td in &from_mod {
-                    scope.insert(format!("{}/{}", al.text, td.name), td.key.clone());
-                }
+            continue;
+        };
+        let qualifier = imp.alias.as_ref().map_or_else(|| last_seg(&path), |a| &a.text);
+        for &name in names {
+            if imp.hidden.iter().any(|h| h.text == name) {
+                continue;
             }
-            for td in &from_mod {
-                if hidden.contains(td.name.as_str()) {
-                    continue;
-                }
-                if imp.members.is_empty() {
-                    if imp.alias.is_none() {
-                        scope.insert(td.name.clone(), td.key.clone());
-                    }
-                } else if let Some(mem) = imp.members.iter().find(|mm| mm.name.text == td.name) {
-                    let bound = mem
-                        .as_name
-                        .as_ref()
-                        .map(|a| a.text.clone())
-                        .unwrap_or_else(|| td.name.clone());
-                    scope.insert(bound, td.key.clone());
-                }
+            let local = if imp.members.is_empty() {
+                name
+            } else if let Some(item) = imp.members.iter().find(|i| i.name.text == name) {
+                item.as_name.as_ref().map_or(name, |a| a.text.as_str())
+            } else {
+                continue;
+            };
+            let key = format!("{path}/{name}");
+            scope.insert(format!("{qualifier}/{local}"), key.clone());
+            scope.insert(format!("{path}/{local}"), key.clone());
+            if imp.alias.is_none() || !imp.members.is_empty() {
+                scope.insert(local.to_owned(), key);
             }
+        }
+    }
+    // Local declarations have precedence over imported names.
+    if let Some(names) = members.get(m.name.text.as_str()) {
+        for &name in names {
+            let key = format!("{}/{name}", m.name.text);
+            scope.insert(name.to_owned(), key.clone());
+            scope.insert(key.clone(), key);
         }
     }
     scope
@@ -1637,7 +1696,7 @@ fn mk_unit_witness_decls(sp: Span, wname: &str, call_term: Term) -> Vec<Decl> {
 
 struct EvalCtx<'a> {
     store: &'a BTreeMap<String, Vec<RelVal>>,
-    mod_scopes: &'a HashMap<String, HashMap<String, String>>,
+    values: &'a HashMap<String, ValueScope>,
     fn_defs: &'a HashMap<String, Vec<Equation>>,
     query_defs: &'a HashMap<String, QueryDefInfo>,
     query_memo: HashMap<(String, Vec<RelVal>), RelVal>,
@@ -1704,37 +1763,23 @@ impl<'a> EvalCtx<'a> {
                         return v.clone();
                     }
                 }
-                if let Some(sc) = self.mod_scopes.get(mod_name) {
-                    if let Some(tkey) = resolve_in_scope(sc, &raw) {
-                        if let Some(rows) = self.store.get(&tkey) {
-                            return RelVal::List(rows.clone());
+                if let Some(key) = self.values.get(mod_name).and_then(|sc| sc.get(&raw)) {
+                    if key.starts_with("data/query/") {
+                        return RelVal::Builtin(key.to_owned(), Vec::new());
+                    }
+                    if let Some(rows) = self.store.get(key) {
+                        return RelVal::List(rows.clone());
+                    }
+                    if self.query_defs.contains_key(key) {
+                        return self.eval_query_call(f1, key, Vec::new());
+                    }
+                    if let Some(eqs) = self.fn_defs.get(key) {
+                        if eqs.len() == 1 && eqs[0].pats.is_empty() {
+                            let owner = key.rsplit_once('/').map_or(mod_name, |(m, _)| m);
+                            return self.eval_eq_body(f1, owner, &[], &eqs[0]);
                         }
+                        return RelVal::Builtin(format!("__userfn:{key}"), Vec::new());
                     }
-                }
-                let local_key = format!("{mod_name}/{raw}");
-                if self.query_defs.contains_key(&local_key) {
-                    return self.eval_query_call(f1, &local_key, Vec::new());
-                }
-                if self.query_defs.contains_key(&raw) {
-                    return self.eval_query_call(f1, &raw, Vec::new());
-                }
-                if let Some(eqs) = self.fn_defs.get(&local_key).or_else(|| self.fn_defs.get(&raw)) {
-                    if eqs.len() == 1 && eqs[0].pats.is_empty() {
-                        let owner = if self.fn_defs.contains_key(&local_key) {
-                            mod_name.to_string()
-                        } else {
-                            raw.rsplit_once('/').map(|(m, _)| m.to_string()).unwrap_or_else(|| mod_name.to_string())
-                        };
-                        return self.eval_eq_body(f1, &owner, env, &eqs[0]);
-                    }
-                    return RelVal::Builtin(
-                        if self.fn_defs.contains_key(&local_key) {
-                            format!("__userfn:{local_key}")
-                        } else {
-                            format!("__userfn:{raw}")
-                        },
-                        Vec::new(),
-                    );
                 }
                 RelVal::Builtin(raw, Vec::new())
             }
@@ -1839,16 +1884,13 @@ impl<'a> EvalCtx<'a> {
                     if hname == "__cinch_local_query__" && args.len() == 1 {
                         return self.eval(f1, mod_name, env, args[0]);
                     }
-                    let local_q = format!("{mod_name}/{hname}");
-                    if self.query_defs.contains_key(&local_q) {
-                        let avs: Vec<RelVal> =
-                            args.iter().map(|a| self.eval(f1, mod_name, env, a)).collect();
-                        return self.eval_query_call(f1, &local_q, avs);
-                    }
-                    if self.query_defs.contains_key(&hname) {
-                        let avs: Vec<RelVal> =
-                            args.iter().map(|a| self.eval(f1, mod_name, env, a)).collect();
-                        return self.eval_query_call(f1, &hname, avs);
+                    if !env.iter().any(|(name, _)| name == &hname) {
+                        if let Some(key) = self.values.get(mod_name).and_then(|sc| sc.get(&hname))
+                            .filter(|key| self.query_defs.contains_key(*key))
+                        {
+                            let avs = args.iter().map(|a| self.eval(f1, mod_name, env, a)).collect();
+                            return self.eval_query_call(f1, key, avs);
+                        }
                     }
                 }
                 let mut cur = self.eval(f1, mod_name, env, head);
@@ -3642,7 +3684,7 @@ fn lower_mutual_pair(
 }
 
 #[crate::grows_stack]
-fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
+fn lower_local_decls(bindings: &ValueScope, decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
     let mut sigs: HashMap<String, Type> = HashMap::new();
     let mut q_sig_names: HashSet<String> = HashSet::new();
     for ld in decls {
@@ -3676,7 +3718,7 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
                 _ => None,
             };
             if let Some(raw_inner) = unwrapped {
-                let inner = lower_term_local_queries(raw_inner)?;
+                let inner = lower_term_local_queries(bindings, raw_inner)?;
                 let sig = sigs.get(&name.text).cloned();
                 let summary = classify_query_summary(sig.as_ref(), &inner);
                 qdefs.push(QueryDefInfo {
@@ -3700,7 +3742,7 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
         let mut edges = Vec::new();
         for q in &qdefs {
             let resolve_q = |raw: &str| qkeys.iter().find(|k| k.as_str() == raw).cloned();
-            extract_rel_edges(&q.key, &resolve_q, Polarity::Pos, "query", &q.body, &mut edges);
+            extract_query_edges(q, &EdgeScope::new(bindings, &resolve_q), &mut edges);
         }
         let sccs = stratify_graph(&qkeys, &edges);
         check_stratification("E-QUERY-STRATIFY", &sccs, &edges)?;
@@ -3759,19 +3801,19 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
                     out.push(LocalDecl::Eq {
                         name: name.clone(),
                         pats: pats.clone(),
-                        body: lower_term_local_queries(body)?,
+                        body: lower_term_local_queries(bindings, body)?,
                         span: *span,
                     });
                 }
             }
             LocalDecl::Bind { pat, body, span } => out.push(LocalDecl::Bind {
                 pat: pat.clone(),
-                body: lower_term_local_queries(body)?,
+                body: lower_term_local_queries(bindings, body)?,
                 span: *span,
             }),
             LocalDecl::Lazy { pat, body, span } => out.push(LocalDecl::Lazy {
                 pat: pat.clone(),
-                body: lower_term_local_queries(body)?,
+                body: lower_term_local_queries(bindings, body)?,
                 span: *span,
             }),
         }
@@ -3780,32 +3822,32 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
 }
 
 #[crate::grows_stack]
-fn lower_term_local_queries(term: &Term) -> Result<Term> {
+fn lower_term_local_queries(bindings: &ValueScope, term: &Term) -> Result<Term> {
     match term {
         Term::App(f, args, sp) => {
             if head_var_name(f).as_deref() == Some("__cinch_local_query__") && args.len() == 1 {
-                return lower_term_local_queries(&args[0]);
+                return lower_term_local_queries(bindings, &args[0]);
             }
-            let f1 = lower_term_local_queries(f)?;
+            let f1 = lower_term_local_queries(bindings, f)?;
             let mut a1 = Vec::with_capacity(args.len());
             for a in args {
-                a1.push(lower_term_local_queries(a)?);
+                a1.push(lower_term_local_queries(bindings, a)?);
             }
             Ok(Term::App(Box::new(f1), a1, *sp))
         }
         Term::Let(ds, b, sp) => Ok(Term::Let(
-            lower_local_decls(ds)?,
-            Box::new(lower_term_local_queries(b)?),
+            lower_local_decls(bindings, ds)?,
+            Box::new(lower_term_local_queries(bindings, b)?),
             *sp,
         )),
         Term::Letrec(ds, b, sp) => Ok(Term::Letrec(
-            lower_local_decls(ds)?,
-            Box::new(lower_term_local_queries(b)?),
+            lower_local_decls(bindings, ds)?,
+            Box::new(lower_term_local_queries(bindings, b)?),
             *sp,
         )),
         Term::Lam(ps, b, sp) => Ok(Term::Lam(
             ps.clone(),
-            Box::new(lower_term_local_queries(b)?),
+            Box::new(lower_term_local_queries(bindings, b)?),
             *sp,
         )),
         Term::If {
@@ -3817,25 +3859,25 @@ fn lower_term_local_queries(term: &Term) -> Result<Term> {
             else_attrs,
             span,
         } => Ok(Term::If {
-            cond: Box::new(lower_term_local_queries(cond)?),
-            then: Box::new(lower_term_local_queries(then)?),
-            els: Box::new(lower_term_local_queries(els)?),
+            cond: Box::new(lower_term_local_queries(bindings, cond)?),
+            then: Box::new(lower_term_local_queries(bindings, then)?),
+            els: Box::new(lower_term_local_queries(bindings, els)?),
             cond_attrs: cond_attrs.clone(),
             then_attrs: then_attrs.clone(),
             else_attrs: else_attrs.clone(),
             span: *span,
         }),
         Term::Case(scrut, alts, sp) => {
-            let s1 = lower_term_local_queries(scrut)?;
+            let s1 = lower_term_local_queries(bindings, scrut)?;
             let mut alts1 = Vec::with_capacity(alts.len());
             for a in alts {
                 match a {
                     Alt::Arm(arm) => alts1.push(Alt::Arm(AltArm {
                         attrs: arm.attrs.clone(),
                         pat: arm.pat.clone(),
-                        guard: arm.guard.as_ref().map(lower_term_local_queries).transpose()?,
+                        guard: arm.guard.as_ref().map(|guard| lower_term_local_queries(bindings, guard)).transpose()?,
                         guard_attrs: arm.guard_attrs.clone(),
-                        body: lower_term_local_queries(&arm.body)?,
+                        body: lower_term_local_queries(bindings, &arm.body)?,
                         span: arm.span,
                     })),
                     other => alts1.push(other.clone()),
@@ -3858,16 +3900,16 @@ fn lower_term_local_queries(term: &Term) -> Result<Term> {
                         span: bsp,
                     } => s1.push(DoStmt::Bind {
                         pat: pat.clone(),
-                        term: lower_term_local_queries(t)?,
+                        term: lower_term_local_queries(bindings, t)?,
                         fallible: *fallible,
                         span: *bsp,
                     }),
                     DoStmt::Expr { term: t, span: esp } => s1.push(DoStmt::Expr {
-                        term: lower_term_local_queries(t)?,
+                        term: lower_term_local_queries(bindings, t)?,
                         span: *esp,
                     }),
                     DoStmt::Let { decls, span: lsp } => s1.push(DoStmt::Let {
-                        decls: lower_local_decls(decls)?,
+                        decls: lower_local_decls(bindings, decls)?,
                         span: *lsp,
                     }),
                     other => s1.push(other.clone()),
@@ -4123,51 +4165,31 @@ fn bytes_to_rodata_term(sp: Span, slab: &[u8]) -> Term {
     )
 }
 
-fn collect_rec_schemas(
-    modules: &[Module],
-) -> (HashMap<String, Vec<(String, Type)>>, HashMap<String, String>) {
-    let mut by_name: HashMap<String, Vec<(String, Type)>> = HashMap::new();
-    let mut by_fset: HashMap<String, String> = HashMap::new();
+fn collect_rec_schemas(modules: &[Module]) -> HashMap<String, Vec<(String, Type)>> {
+    let mut schemas = HashMap::new();
     for m in modules {
-        let mname = &m.name.text;
         for d in &m.decls {
             let mut inner = d;
             while let Decl::Attributed { inner: sub, .. } = inner {
                 inner = sub;
             }
             if let Decl::Data(dd) = inner {
-                if let DataBody::Record { ctor, fields } = &dd.body {
-                    let rctor = ctor
-                        .as_ref()
-                        .map(|c| c.text.clone())
-                        .unwrap_or_else(|| dd.name.text.clone());
-                    let mut fpairs = Vec::new();
-                    let mut fnames = Vec::new();
-                    for fd in fields {
-                        if let Some(fi) = fd.as_field() {
-                            fpairs.push((fi.name.text.clone(), fi.ty.clone()));
-                            fnames.push(fi.name.text.clone());
-                        }
-                    }
-                    fnames.sort();
-                    let csv = fnames.join(",");
-                    by_name.insert(format!("{mname}/{}", dd.name.text), fpairs.clone());
-                    by_name.insert(dd.name.text.clone(), fpairs);
-                    by_fset.insert(format!("{mname}::{csv}"), rctor.clone());
-                    by_fset.insert(csv, rctor);
+                if let DataBody::Record { fields, .. } = &dd.body {
+                    let key = format!("{}/{}", m.name.text, dd.name.text);
+                    let columns = fields.iter().filter_map(|field| field.as_field())
+                        .map(|field| (field.name.text.clone(), field.ty.clone())).collect();
+                    schemas.insert(key, columns);
                 }
             }
         }
     }
-    (by_name, by_fset)
+    schemas
 }
 
 #[crate::grows_stack]
 fn reify_rel_val(
     sp: Span,
-    mname: &str,
     hint_ty: Option<&Type>,
-    rec_fsets: &HashMap<String, String>,
     val: &RelVal,
 ) -> Option<Term> {
     match val {
@@ -4201,7 +4223,7 @@ fn reify_rel_val(
                 [ity] => Some(*ity),
                 _ => None,
             });
-            let ie = reify_rel_val(sp, mname, inner_ty, rec_fsets, inner)?;
+            let ie = reify_rel_val(sp, inner_ty, inner)?;
             Some(mk_app(mk_con(None, "Some", sp), vec![ie], sp))
         }
         RelVal::List(xs) => {
@@ -4211,7 +4233,7 @@ fn reify_rel_val(
             });
             let mut out = Vec::with_capacity(xs.len());
             for x in xs {
-                out.push(reify_rel_val(sp, mname, el_ty, rec_fsets, x)?);
+                out.push(reify_rel_val(sp, el_ty, x)?);
             }
             Some(Term::List(out, sp))
         }
@@ -4222,7 +4244,7 @@ fn reify_rel_val(
             };
             let mut out = Vec::with_capacity(xs.len());
             for (i, x) in xs.iter().enumerate() {
-                out.push(reify_rel_val(sp, mname, tys.get(i).copied().flatten(), rec_fsets, x)?);
+                out.push(reify_rel_val(sp, tys.get(i).copied().flatten(), x)?);
             }
             Some(Term::Tuple(out, sp))
         }
@@ -4233,51 +4255,21 @@ fn reify_rel_val(
             } else {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
-                    out.push(reify_rel_val(sp, mname, None, rec_fsets, a)?);
+                    out.push(reify_rel_val(sp, None, a)?);
                 }
                 Some(mk_app(head, out, sp))
             }
         }
         RelVal::Record { con, fields } => {
-            let mut attached_payload_ty: Option<&Type> = None;
-            let rctor_opt: Option<ConPath> = if let Some(ht) = hint_ty {
-                let (th, targs) = flatten_type_app(ht);
-                if let Type::Con(cp, _) = th {
-                    if last_seg(&con_path_string(cp)) == "Attached" {
-                        attached_payload_ty = targs.first().copied();
-                        Some(mk_con_path("__cinch_rel_a/Attached", sp))
-                    } else if targs.is_empty() {
-                        Some(cp.clone())
-                    } else {
-                        con.as_deref().map(|c| mk_con_path(c, sp))
-                    }
-                } else {
-                    con.as_deref().map(|c| mk_con_path(c, sp))
-                }
-            } else if let Some(c) = con {
-                Some(mk_con_path(c, sp))
-            } else {
-                let mut fnames: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
-                fnames.sort_unstable();
-                let csv = fnames.join(",");
-                if csv == "member,module,span,target,value" {
-                    Some(mk_con_path("__cinch_rel_a/Attached", sp))
-                } else {
-                    rec_fsets
-                        .get(&format!("{mname}::{csv}"))
-                        .or_else(|| rec_fsets.get(&csv))
-                        .map(|rn| mk_con_path(rn, sp))
-                }
+            // Preserve explicit constructors when there is no declared
+            // row type. Anonymous nested records are checked in context.
+            let rctor_opt = match hint_ty.map(flatten_type_app) {
+                Some((Type::Con(cp, _), _)) => Some(cp.clone()),
+                _ => con.as_deref().map(|name| mk_con_path(name, sp)),
             };
-
             let mut finits = Vec::with_capacity(fields.len());
             for (k, fv) in fields {
-                let fty = if k == "value" {
-                    attached_payload_ty
-                } else {
-                    None
-                };
-                let ve = reify_rel_val(sp, mname, fty, rec_fsets, fv)?;
+                let ve = reify_rel_val(sp, None, fv)?;
                 finits.push(RecordFieldInit::Field {
                     path: vec![OpticSeg::Field(Name::new(k, sp))],
                     value: Some(ve),
@@ -4637,10 +4629,32 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         .iter()
         .map(|q| (q.key.clone(), q.clone()))
         .collect();
-    let mod_scopes: HashMap<String, HashMap<String, String>> = modules
-        .iter()
-        .map(|m| (m.name.text.clone(), build_mod_table_scope(m, &tables)))
+    let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
+    for key in fn_defs.keys().chain(qdef_map.keys()) {
+        if let Some((owner, name)) = key.rsplit_once('/') {
+            members.entry(owner).or_default().push(name);
+        }
+    }
+    // The seed stages the user slice before it installs library interfaces.
+    // Register the evaluator's query operations with their actual owner so
+    // selections and aliases use the same path as application and graph edges.
+    members.insert("data/query", vec![
+        "guard", "pure", "empty", "singleton", "union", "each", "by", "into-query",
+        "any?", "none?", "count", "one", "to-list", "to-set", "min", "max", "group-by", "sort-by",
+    ]);
+    let values: HashMap<_, _> = modules.iter()
+        .map(|m| (m.name.text.clone(), value_scope(m, &members)))
         .collect();
+    // Insert targets, attributes and indexing require a table. Keep the
+    // resolved definition, including its owner, when projecting that subset.
+    let table_keys: HashSet<_> = tables.iter().map(|td| td.key.as_str()).collect();
+    let mod_scopes: HashMap<String, ValueScope> = values.iter().map(|(home, scope)| {
+        let tables = scope.iter()
+            .filter(|(_, key)| key.starts_with("meta/tables/") || table_keys.contains(key.as_str()))
+            .map(|(name, key)| (name.clone(), key.clone()))
+            .collect();
+        (home.clone(), tables)
+    }).collect();
 
     // 2. Initialize compile-time relational store (`meta/tables/*` + `table/from-json` + `table/from-list`).
     let mut store: BTreeMap<String, Vec<RelVal>> = BTreeMap::new();
@@ -4655,7 +4669,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             TableKind::FromList(list_e) => {
                 let mut ecx = EvalCtx {
                     store: &store,
-                    mod_scopes: &mod_scopes,
+                    values: &values,
                     fn_defs: &fn_defs,
                     query_defs: &qdef_map,
                     query_memo: HashMap::new(),
@@ -4749,7 +4763,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
 
         let mut ecx = EvalCtx {
             store: &store,
-            mod_scopes: &mod_scopes,
+            values: &values,
             fn_defs: &fn_defs,
             query_defs: &qdef_map,
             query_memo: HashMap::new(),
@@ -4865,32 +4879,28 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 return Some(tk);
             }
         }
-        let cand_q = format!("{mname}/{raw}");
-        if q_keys.contains(raw) {
-            Some(raw.to_string())
-        } else if q_keys.contains(&cand_q) {
-            Some(cand_q)
-        } else {
-            None
-        }
+        values.get(mname)?.get(raw).filter(|key| q_keys.contains(*key)).cloned()
     };
 
     let mut meta_edges: Vec<RelEdge> = Vec::new();
     for mi in &inserts {
         if let Some(tk) = &mi.tbl_key {
             let res = |raw: &str| resolve_meta_node(&mi.mod_name, raw);
-            extract_rel_edges(tk, &res, Polarity::Pos, "meta insert", &mi.rows_term, &mut meta_edges);
+            let scope = EdgeScope::new(&values[&mi.mod_name], &res);
+            extract_rel_edges(tk, &scope, Polarity::Pos, "meta insert", &mi.rows_term, &mut meta_edges);
         }
     }
     for td in &tables {
         if let TableKind::Close(src_e) = &td.kind {
             let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
-            extract_rel_edges(&td.key, &res, Polarity::Pos, "table/close", src_e, &mut meta_edges);
+            let scope = EdgeScope::new(&values[&td.mod_name], &res);
+            extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close", src_e, &mut meta_edges);
         }
     }
     for qd in &all_qdefs {
         let res = |raw: &str| resolve_meta_node(&qd.mod_name, raw);
-        extract_rel_edges(&qd.key, &res, Polarity::Pos, "query", &qd.body, &mut meta_edges);
+        let scope = EdgeScope::new(&values[&qd.mod_name], &res);
+        extract_query_edges(qd, &scope, &mut meta_edges);
     }
 
     let mut meta_nodes: Vec<String> = tables.iter().map(|t| t.key.clone()).collect();
@@ -4938,7 +4948,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 let rows = {
                     let mut ecx = EvalCtx {
                         store: &store,
-                        mod_scopes: &mod_scopes,
+                        values: &values,
                         fn_defs: &fn_defs,
                         query_defs: &qdef_map,
                         query_memo: HashMap::new(),
@@ -4961,7 +4971,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     let rows = {
                         let mut ecx = EvalCtx {
                             store: &store,
-                            mod_scopes: &mod_scopes,
+                            values: &values,
                             fn_defs: &fn_defs,
                             query_defs: &qdef_map,
                             query_memo: HashMap::new(),
@@ -4996,7 +5006,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             let rows = store.get(&td.key).cloned().unwrap_or_default();
             let mut ecx = EvalCtx {
                 store: &store,
-                mod_scopes: &mod_scopes,
+                values: &values,
                 fn_defs: &fn_defs,
                 query_defs: &qdef_map,
                 query_memo: HashMap::new(),
@@ -5090,17 +5100,10 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let all_qkeys: Vec<String> = all_qdefs.iter().map(|q| q.key.clone()).collect();
         let mut q_edges = Vec::new();
         for q in &all_qdefs {
-            let resolve_q = |raw: &str| -> Option<String> {
-                let local = format!("{}/{raw}", q.mod_name);
-                if all_qkeys.iter().any(|k| k == raw) {
-                    Some(raw.to_string())
-                } else if all_qkeys.iter().any(|k| k == &local) {
-                    Some(local)
-                } else {
-                    None
-                }
-            };
-            extract_rel_edges(&q.key, &resolve_q, Polarity::Pos, "query", &q.body, &mut q_edges);
+            let bindings = &values[&q.mod_name];
+            let resolve_q = |raw: &str| bindings.get(raw).filter(|key| q_keys.contains(*key)).cloned();
+            let scope = EdgeScope::new(bindings, &resolve_q);
+            extract_query_edges(q, &scope, &mut q_edges);
         }
         let q_sccs = stratify_graph(&all_qkeys, &q_edges);
         check_stratification("E-QUERY-STRATIFY", &q_sccs, &q_edges)?;
@@ -5133,6 +5136,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             continue;
         }
         let mname = m.name.text.clone();
+        let bindings = &values[&mname];
         let mut emitted_qkeys: HashSet<String> = HashSet::new();
         let mut new_decls = Vec::with_capacity(m.decls.len());
         for d in m.decls.drain(..) {
@@ -5158,7 +5162,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     let qkey = format!("{mname}/{}", eq.name.text);
                     if let Some((lpats, lbody)) = q_lowered.get(&qkey) {
                         if emitted_qkeys.insert(qkey) {
-                            let lbody1 = lower_term_local_queries(lbody)?;
+                            let lbody1 = lower_term_local_queries(bindings, lbody)?;
                             new_decls.push(Decl::Equation {
                                 modifier: None,
                                 eq: Arc::new(Equation {
@@ -5173,8 +5177,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                             });
                         }
                     } else {
-                        let locals1 = lower_local_decls(&eq.locals)?;
-                        let body1 = lower_term_local_queries(&eq.body)?;
+                        let locals1 = lower_local_decls(bindings, &eq.locals)?;
+                        let body1 = lower_term_local_queries(bindings, &eq.body)?;
                         let mod1 = modifier.filter(|md| md.text != "query");
                         new_decls.push(Decl::Equation {
                             modifier: mod1,
@@ -5198,7 +5202,16 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
 
     // 8. Discover projected columns across lowered modules, precompute `.rodata` `XIDT` CSR
     //    hash-index slabs, reify `Table` bindings, and lower qualified index probes.
-    let (rec_schemas, rec_fsets) = collect_rec_schemas(modules);
+    let rec_schemas = collect_rec_schemas(modules);
+    let mut record_names: HashMap<&str, Vec<&str>> = HashMap::new();
+    for key in rec_schemas.keys() {
+        if let Some((owner, name)) = key.rsplit_once('/') {
+            record_names.entry(owner).or_default().push(name);
+        }
+    }
+    let record_scopes: HashMap<_, _> = modules.iter()
+        .map(|m| (m.name.text.as_str(), value_scope(m, &record_names)))
+        .collect();
     let mut proj_cols: Vec<(String, String)> = Vec::new();
     for td in &tables {
         if let TableKind::OpenKeyed(key_e) = &td.kind {
@@ -5241,7 +5254,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let mut row_terms = Vec::with_capacity(rows.len());
         let mut all_ok = true;
         for r in &rows {
-            if let Some(rt) = reify_rel_val(sp, &td.mod_name, td.row_ty.as_ref(), &rec_fsets, r) {
+            if let Some(rt) = reify_rel_val(sp, td.row_ty.as_ref(), r) {
                 row_terms.push(rt);
             } else {
                 all_ok = false;
@@ -5254,9 +5267,9 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let rec_fields: Vec<(String, Type)> = match &td.row_ty {
             Some(Type::Con(cp, _)) => {
                 let rn = con_path_string(cp);
-                rec_schemas
-                    .get(&format!("{}/{rn}", td.mod_name))
-                    .or_else(|| rec_schemas.get(&rn))
+                record_scopes.get(td.mod_name.as_str())
+                    .and_then(|scope| scope.get(&rn))
+                    .and_then(|key| rec_schemas.get(key))
                     .cloned()
                     .unwrap_or_default()
             }

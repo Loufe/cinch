@@ -159,3 +159,28 @@ fn index_planning_preserves_ordinary_functions_and_local_binders() {
     assert_runs_zero("local_probe_names");
     assert_runs_zero("shadowed_table");
 }
+
+#[test]
+fn imported_tables_and_query_calls_keep_their_defining_module() {
+    assert_runs_zero("imported_relations");
+    assert_runs_zero("renamed_relations");
+}
+
+#[test]
+fn nested_record_fields_keep_their_declared_types() {
+    assert_runs_zero("nominal_fields");
+}
+
+#[test]
+fn aggregate_edges_follow_the_query_definition() {
+    assert_runs_zero("ordinary_count");
+    assert_refused_with("renamed_negative_cycle", "E-META-STRATIFY");
+}
+
+#[test]
+fn lexical_bindings_hide_relations_only_in_their_scope() {
+    assert_runs_zero("lexical_edges");
+    assert_runs_zero("lexical_operator");
+    assert_runs_zero("lexical_parameter");
+    assert_refused_with("lexical_initializer", "E-META-STRATIFY");
+}

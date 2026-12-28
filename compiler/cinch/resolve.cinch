@@ -56,7 +56,7 @@ import cinch/resolve/scope (
   opaque-name-reserved
 )
 import cinch/resolve/scope (
-  orphan-group-signatures, own-bindings, pattern-names, patterns-names, qualify, rename-pat,
+  do-binder-name, orphan-group-signatures, own-bindings, pattern-names, patterns-names, qualify, rename-pat,
   rename-pats
 )
 import cinch/resolve/scope (
@@ -81,7 +81,7 @@ import text/lex (span-end, span-start)
 import text/lex/token (Span)
 import text/scan (string-drop, string-starts-with, string-strip)
 
-export build-scope
+export build-scope, source-binding-scopes
 export MacroNamespaces (..), lookup-macro, macro-namespaces, mutation-source-spelling
 export ResolutionCache, empty-resolution-cache, prepare-resolution-cache, add-resolution-scope
 export PreparedScope (..), prepare-interface-scope, prepare-admitted-resolution-with,
@@ -118,7 +118,7 @@ macro-namespaces modules headers =
   case module-order (map macro-header modules) (reference-index (map (\r -> (r: Scoped).name) imported)) of
     (ordered, blocked) ->
       let all-sources = reference-index (map (\r -> (r: Module).name) ordered) in
-      MacroNamespaces (macro-scope-order all-sources ordered (scope-index (reverse imported) empty) empty)
+      MacroNamespaces (collect-binding-scopes all-sources ordered (scope-index (reverse imported) empty) empty)
 external-macro-headers: HashMap String Bool -> list/List Module -> list/List Scoped
 external-macro-headers sources headers = case headers of
   [] -> []
@@ -140,15 +140,27 @@ macro-declaration declaration = case declaration of
   DMacro s (DFun at name clauses) -> DMacroBinding s name
   DMacro s (DSig at name ty) -> DMacroBinding s name
   other -> declaration
-macro-scope-order: HashMap String Bool -> list/List Module -> HashMap String Scoped -> HashMap String (list/List Binding) -> HashMap String (list/List Binding)
-macro-scope-order all-sources ordered done scopes = case ordered of
+-- Surface bindings for passes which run before ordinary body resolution.
+-- Use the same visibility, selection and re-export rules as build-scope.
+-- The main resolver still owns diagnostics for the completed program.
+source-binding-scopes: list/List Module -> HashMap String (list/List Binding)
+source-binding-scopes modules =
+  let sources = reference-index (map (\r -> (r: Module).name) modules)
+      -- Interface-only imports do not have a source body to wait for.
+      imports = list/concat-map (\m -> declared-imports (module-decls m) []) modules
+      external = reference-index (filter (\home -> not (referenced home sources)) imports)
+  in case module-order modules external of
+    (ordered, blocked) -> collect-binding-scopes sources (ordered <> blocked) empty empty
+
+collect-binding-scopes: HashMap String Bool -> list/List Module -> HashMap String Scoped -> HashMap String (list/List Binding) -> HashMap String (list/List Binding)
+collect-binding-scopes all-sources ordered done scopes = case ordered of
   [] -> scopes
   m : rest -> let (declared, visible, views, diagnostics) = module-visibility m done [] [] in
     let home = m.name in
     let (surface, errors) = (case export-items (module-decls m) of
       [] -> (if has-export-declaration (module-decls m) then [] else declared, [])
       first : more -> build-exports home all-sources (module-decls m) (first : more) (binding-index visible) (view-index views) (BindingRows [] empty) done) in
-    macro-scope-order all-sources rest (hash-map/insert home (Scoped home surface [] visible empty) done) (hash-map/insert home visible scopes)
+    collect-binding-scopes all-sources rest (hash-map/insert home (Scoped home surface [] visible empty) done) (hash-map/insert home visible scopes)
 lookup-macro: MacroNamespaces -> String -> String -> Option (String, String)
 lookup-macro names owner spelling = case macro-site-binding names owner spelling of
   Some binding | macro-binding binding -> Some ((binding-owner binding), string-drop 7 (binding-symbol binding))
@@ -366,7 +378,7 @@ rename-do: Visible -> list/List String -> Expr -> (Expr, list/List Diagnostic)
 rename-do visible locals statements = case statements of
   EArgsEnd sp -> (statements, [])
   EArg sp (EBind at name rhs) rest | string-starts-with "#using-default:" name ->
-    let binder = string-drop 15 name
+    let binder = do-binder-name name
         res-name = "#using_res"
         close-syntax = ELam at [PVar at res-name] (EApp at (EVar at "dispose") (EVar at res-name)) in
     (case rename-expr visible locals rhs of
@@ -375,15 +387,9 @@ rename-do visible locals statements = case statements of
           let pair = ETuple at (EArg at value (EArg at close (EArgsEnd at))) in
           case rename-do visible (if binder == "_" then locals else binder : locals) rest of
             (more, others) -> (EArg sp (EBind at (string/concat "#using:" binder) pair) more, errors <> close-errors <> others))
-  EArg sp (EBind at name rhs) rest | string-starts-with "#using:" name ->
-    let binder = string-drop 7 name in
-    (case rename-expr visible locals rhs of
-      (value, errors) ->
-        case rename-do visible (if binder == "_" then locals else binder : locals) rest of
-          (more, others) -> (EArg sp (EBind at name value) more, errors <> others))
   EArg sp (EBind at name rhs) rest -> (case rename-expr visible locals rhs of
     (value, errors) ->
-      let real-name = if string-starts-with "#try:" name then string-drop 5 name else name in
+      let real-name = do-binder-name name in
       case rename-do visible (if real-name == "_" then locals else real-name : locals) rest of
         (more, others) -> (EArg sp (EBind at name value) more, errors <> others))
   EArg sp (EDoLet at simple bindings) rest ->
