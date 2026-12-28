@@ -8454,6 +8454,7 @@ impl Checker {
                                 &mut eqs,
                             )?;
                         }
+                        ast::MetaDecl::Insert { .. } => {}
                     }
                 }
                 ast::Decl::Import(_)
@@ -45158,6 +45159,17 @@ fn check_program_multi_full_prepared_core(
             all.into_iter().partition(|m| library_names.contains(&m.name.text));
         ordered.extend(rest);
         modules_buf = ModuleSlice::Owned(ordered);
+    }
+    if modules_buf.as_slice()[library_len..]
+        .iter()
+        .any(crate::rel_engine::module_needs_rel_pipeline)
+    {
+        let mut all = match std::mem::replace(&mut modules_buf, ModuleSlice::Owned(Vec::new())) {
+            ModuleSlice::Owned(v) => v,
+            ModuleSlice::Ref(s) => s.to_vec(),
+        };
+        crate::rel_engine::transform_user_modules(&mut all[library_len..], scx)?;
+        modules_buf = ModuleSlice::Owned(all);
     }
     let defer_generated_headers = modules_buf.as_slice()[library_len..]
         .iter()

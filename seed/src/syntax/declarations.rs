@@ -599,6 +599,10 @@ fn declaration(decl: &mut Decl, visit: &mut impl FnMut(&mut Name, RefKind)) {
                 for (_, val) in options { term(val, visit); }
                 if let Some(s) = source { term(s, visit); }
             }
+            MetaDecl::Insert { table, rows, .. } => {
+                term(table, visit);
+                term(rows, visit);
+            }
             MetaDecl::Lattice { .. } | MetaDecl::Attr { .. } | MetaDecl::FnSig { .. } => {}
         },
         Decl::Signature(signature) => {

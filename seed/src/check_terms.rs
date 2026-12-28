@@ -4278,7 +4278,13 @@ impl Checker {
                 Ok((core, rest))
             }
             ast::Term::Do { provider, stmts, span } => {
-                let mode = self.resolve_do_mode(env, provider.as_ref(), *span)?;
+                let mut mode = self.resolve_do_mode(env, provider.as_ref(), *span)?;
+                if provider.is_none() && matches!(mode, DoMode::Plain) && self.do_looks_like_query(env, stmts) {
+                    mode = DoMode::Class(ClassApp {
+                        class: crate::known::QUERY_SEQUENCING.into(),
+                        args: Vec::new(),
+                    });
+                }
                 let shape = match &mode {
                     DoMode::Plain | DoMode::FlatResult | DoMode::FlatOption => self.uni.fresh(),
                     DoMode::Class(app) => self.result_shape_for(env, Some(app), *span)?,
@@ -4982,7 +4988,16 @@ impl Checker {
                 self.check_inner(env, &desugared, expected)
             }
             ast::Term::Do { provider, stmts, span } => {
-                let mode = self.resolve_do_mode(env, provider.as_ref(), *span)?;
+                let mut mode = self.resolve_do_mode(env, provider.as_ref(), *span)?;
+                if provider.is_none()
+                    && matches!(mode, DoMode::Plain)
+                    && (self.is_query_carrier_ty(expected) || self.do_looks_like_query(env, stmts))
+                {
+                    mode = DoMode::Class(ClassApp {
+                        class: crate::known::QUERY_SEQUENCING.into(),
+                        args: Vec::new(),
+                    });
+                }
                 let shape = match &mode {
                     DoMode::Plain | DoMode::FlatResult | DoMode::FlatOption => expected.clone(),
                     DoMode::Class(app) => {
@@ -15270,8 +15285,8 @@ impl Checker {
         }
     }
 
-    /// The named-helper reduction of one index term, bounded by fuel so
-    /// reduction terminates by construction.
+    /// The named-helper reduction of one index term, bounded by fuel and total
+    /// step count so multi-round DAGs (e.g. SipHash) terminate in bounded space.
     fn reduce_idx(&self, t: &ITerm) -> ITerm {
         self.reduce_idx_fuel(t, 64)
     }
@@ -15283,22 +15298,52 @@ impl Checker {
 
     #[crate::grows_stack]
     fn reduce_idx_fuel(&self, t: &ITerm, fuel: u32) -> ITerm {
+        std::thread_local! {
+            static REDUCE_IDX_STEPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        }
+        struct ResetSteps(Option<u32>, bool);
+        impl Drop for ResetSteps {
+            fn drop(&mut self) {
+                if self.1 {
+                    REDUCE_IDX_STEPS.with(|c| c.set(self.0));
+                }
+            }
+        }
+        let (rem, armed) = REDUCE_IDX_STEPS.with(|c| match c.get() {
+            Some(r) => (r, false),
+            None => {
+                c.set(Some(2048));
+                (2048, true)
+            }
+        });
+        let _guard = ResetSteps(None, armed);
+        if fuel == 0 || rem == 0 || t.node_count_bounded(1025) > 1024 {
+            return t.clone();
+        }
+        REDUCE_IDX_STEPS.with(|c| c.set(Some(rem - 1)));
         let t = self.uni.resolve_idx(t).normalize();
-        if fuel == 0 {
+        if t.node_count_bounded(1025) > 1024 {
             return t;
         }
         match t {
             ITerm::App(f, args) => {
                 let args: Vec<ITerm> =
                     args.iter().map(|a| self.reduce_idx_fuel(a, fuel - 1)).collect();
+                if REDUCE_IDX_STEPS.with(|c| c.get() == Some(0)) {
+                    return ITerm::App(f, args);
+                }
                 if let ITerm::Fn(k) = &*f {
                     if let Some(reduced) = self.reduce_checked_index_application(
                         &GlobalId::from_interned(k.to_string().into()), &[], &args, fuel - 1,
                     ) {
-                        return reduced;
+                        if reduced.node_count_bounded(1025) <= 1024 {
+                            return reduced;
+                        }
                     }
                     if let Some(r) = self.unfold_helper(k, &args, fuel - 1) {
-                        return r;
+                        if r.node_count_bounded(1025) <= 1024 {
+                            return r;
+                        }
                     }
                 } else if let ITerm::Inst(instantiation) = &*f {
                     if let IndexHead::Function(id) = &instantiation.head {
@@ -15318,11 +15363,15 @@ impl Checker {
                         if let Some(reduced) = self.reduce_checked_index_application(
                             &GlobalId::from_interned(id.clone().into()), &instantiation.types, &applied, fuel - 1,
                         ) {
-                            return reduced;
+                            if reduced.node_count_bounded(1025) <= 1024 {
+                                return reduced;
+                            }
                         }
                         if instantiation.dictionaries.is_empty() && instantiation.arguments.is_empty() {
                             if let Some(unfolded) = self.unfold_helper_with_head(id, Some(&f), &args, fuel - 1) {
-                                return self.reduce_idx_fuel(&unfolded, fuel - 1);
+                                if unfolded.node_count_bounded(1025) <= 1024 {
+                                    return self.reduce_idx_fuel(&unfolded, fuel - 1);
+                                }
                             }
                         }
                     }
@@ -15700,26 +15749,43 @@ impl Checker {
             ECore::ConstBig { digits, .. } if construct => Some(ITerm::Num(digits.clone().into())),
             ECore::App(head, arguments) if construct => {
                 let head = self.project_index_core_with_joins(head, locals, types, true, fuel - 1, joins)?;
-                let arguments: Option<Vec<_>> = arguments.iter().map(|argument|
-                    self.project_index_core_with_joins(argument, locals, types, true, fuel - 1, joins)).collect();
-                let arguments = arguments?;
+                let mut out_args = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    let arg_it = self.project_index_core_with_joins(argument, locals, types, true, fuel - 1, joins)?;
+                    if arg_it.node_count_bounded(513) > 512 {
+                        return None;
+                    }
+                    out_args.push(arg_it);
+                }
+                let arguments = out_args;
                 if let ITerm::Inst(call) = &head {
                     if let IndexHead::Function(id) = &call.head {
                         if call.dictionaries.is_empty() && call.arguments.is_empty() {
                             if let Some(reduced) = self.reduce_checked_index_application(
                                 &GlobalId::from_interned(id.clone().into()), &call.types, &arguments, fuel - 1,
-                            ) { return Some(reduced); }
+                            ) {
+                                if reduced.node_count_bounded(513) <= 512 {
+                                    return Some(reduced);
+                                }
+                            }
                         }
                     }
                 } else if let ITerm::Fn(id) = &head {
                     if let Some(reduced) = self.reduce_checked_index_application(
                         &GlobalId::from_interned(id.to_string().into()), &[], &arguments, fuel - 1,
-                    ) { return Some(reduced); }
+                    ) {
+                        if reduced.node_count_bounded(513) <= 512 {
+                            return Some(reduced);
+                        }
+                    }
                 }
                 Some(ITerm::App(Box::new(head), arguments))
             }
             ECore::Let(local, value, body) => {
                 let value = self.project_index_core_with_joins(value, locals, types, construct, fuel - 1, joins)?;
+                if value.node_count_bounded(513) > 512 {
+                    return None;
+                }
                 let mut nested = locals.clone(); nested.insert(*local, value);
                 self.project_index_core_with_joins(body, &nested, types, construct, fuel - 1, joins)
             }
@@ -15863,10 +15929,16 @@ impl Checker {
                         ast::LocalDecl::Sig { .. } => {}
                         ast::LocalDecl::Bind { pat: ast::Pat::Var(n, _), body: b, .. } => {
                             let val = self.reduce_eq_body_ctx(b, &bind2, self_head, allow_exact_arith, fuel - 1)?;
+                            if val.node_count_bounded(513) > 512 {
+                                return None;
+                            }
                             bind2.insert(n.text.clone(), val);
                         }
                         ast::LocalDecl::Eq { name: n, pats, body: b, .. } if pats.is_empty() => {
                             let val = self.reduce_eq_body_ctx(b, &bind2, self_head, allow_exact_arith, fuel - 1)?;
+                            if val.node_count_bounded(513) > 512 {
+                                return None;
+                            }
                             bind2.insert(n.text.clone(), val);
                         }
                         _ => return None,
@@ -15918,11 +15990,17 @@ impl Checker {
                 let head = self.reduce_eq_body_ctx(f, bind, self_head, allow_exact_arith, fuel - 1)?;
                 let mut out = Vec::new();
                 for a in args {
-                    out.push(self.reduce_eq_body_ctx(a, bind, self_head, allow_exact_arith, fuel - 1)?);
+                    let arg_it = self.reduce_eq_body_ctx(a, bind, self_head, allow_exact_arith, fuel - 1)?;
+                    if arg_it.node_count_bounded(513) > 512 {
+                        return None;
+                    }
+                    out.push(arg_it);
                 }
                 if let ITerm::Fn(k) = &head {
                     if let Some(r) = self.unfold_helper(k, &out, fuel - 1) {
-                        return Some(r);
+                        if r.node_count_bounded(513) <= 512 {
+                            return Some(r);
+                        }
                     }
                 }
                 // Beta and iota fold into the reduct (a bound function
@@ -23788,7 +23866,16 @@ impl Checker {
             ast::Term::Let(decls, body, span) => self.cps_let(env, decls, body, kv, *span),
             ast::Term::Letrec(decls, body, span) => self.cps_letrec(env, decls, body, kv, *span),
             ast::Term::Do { provider, stmts, span } => {
-                let mode = self.resolve_do_mode(env, provider.as_ref(), *span)?;
+                let mut mode = self.resolve_do_mode(env, provider.as_ref(), *span)?;
+                if provider.is_none() && matches!(mode, DoMode::Plain) {
+                    let kty = self.cont_resolved_ty(kv);
+                    if self.is_query_carrier_ty(&kty) || self.do_looks_like_query(env, stmts) {
+                        mode = DoMode::Class(ClassApp {
+                            class: crate::known::QUERY_SEQUENCING.into(),
+                            args: Vec::new(),
+                        });
+                    }
+                }
                 let shape = match &mode {
                     DoMode::Plain | DoMode::FlatResult | DoMode::FlatOption => self.cont_resolved_ty(kv),
                     DoMode::Class(app) => {
@@ -24935,6 +25022,20 @@ impl Checker {
                     args: Vec::new(),
                 }));
             }
+            if matches!(
+                parts.as_slice(),
+                ["Query"]
+                    | ["QuerySequencing"]
+                    | ["data", "query", "Query"]
+                    | ["data", "query", "QuerySequencing"]
+                    | ["Data", "Query", "Query"]
+                    | ["Data", "Query", "QuerySequencing"]
+            ) {
+                return Ok(DoMode::Class(ClassApp {
+                    class: crate::known::QUERY_SEQUENCING.into(),
+                    args: Vec::new(),
+                }));
+            }
             let sig = self.lookup_sig(path).map_err(|e| Error::at(span, e.message))?;
             if !sig.methods.iter().any(|(n, _)| n == "pure")
                 || !sig.methods.iter().any(|(n, _)| n == "bind")
@@ -24960,6 +25061,171 @@ impl Checker {
         } else {
             Ok(DoMode::Plain)
         }
+    }
+
+    fn is_query_carrier_ty(&self, ty: &Ty) -> bool {
+        if !self.class_sigs.contains_key(crate::known::QUERY_SEQUENCING) {
+            return false;
+        }
+        let z = self.uni.zonk(ty);
+        match &z {
+            Ty::Adt(id, _) => {
+                if id == crate::known::QUERY || id == "data/query.Query" {
+                    return true;
+                }
+                self.lookup_known_type(id).is_ok_and(|info| {
+                    (info.module == "data/query" || info.module == "prim/rel")
+                        && info.name == "Query"
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn is_query_or_table_ty(&self, ty: &Ty) -> bool {
+        let z = self.uni.zonk(ty);
+        match &z {
+            Ty::Adt(id, _) => {
+                if id == crate::known::QUERY
+                    || id == "data/query.Query"
+                    || id == "prim/rel.Table"
+                    || id == "prim/rel.TotalTable"
+                    || id == "data/table.Table"
+                    || id == "data/table.TotalTable"
+                {
+                    return true;
+                }
+                self.lookup_known_type(id).is_ok_and(|info| {
+                    ((info.module == "data/query" || info.module == "prim/rel")
+                        && info.name == "Query")
+                        || ((info.module == "data/table" || info.module == "prim/rel")
+                            && (info.name == "Table" || info.name == "TotalTable"))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn term_head_var<'t>(mut t: &'t ast::Term) -> Option<&'t ast::VarPath> {
+        loop {
+            match t {
+                ast::Term::Var(vp) => return Some(vp),
+                ast::Term::App(f, _, _) | ast::Term::TypeApp(f, _, _) => t = f,
+                _ => return None,
+            }
+        }
+    }
+
+    fn do_looks_like_query(&self, env: &Env, stmts: &[ast::DoStmt]) -> bool {
+        if !self.class_sigs.contains_key(crate::known::QUERY_SEQUENCING) {
+            return false;
+        }
+        if stmts.iter().any(|s| {
+            matches!(
+                s,
+                ast::DoStmt::Bind { fallible: true, .. } | ast::DoStmt::Using { .. }
+            )
+        }) {
+            return false;
+        }
+        let ty_returns_query_or_table = |mut ty: Ty| -> bool {
+            loop {
+                let z = self.uni.zonk(&ty);
+                match z {
+                    Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } => ty = *cod,
+                    other => return self.is_query_or_table_ty(&other),
+                }
+            }
+        };
+        for stmt in stmts {
+            let term = match stmt {
+                ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => term,
+                _ => continue,
+            };
+            if let Some(vp) = Self::term_head_var(term) {
+                if vp.quals.is_empty() {
+                    if let Some(lb) = env.lookup_name(&vp.name) {
+                        if ty_returns_query_or_table(lb.1.ty.clone()) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+                if let Ok(vinfo) = self.resolve_var(vp, vp.span()) {
+                    if (vinfo.module == "data/query" || vinfo.module == "prim/rel")
+                        && vinfo.name != "pure"
+                        && vinfo.name != "bind"
+                    {
+                        return true;
+                    }
+                    if matches!(stmt, ast::DoStmt::Bind { .. })
+                        && ty_returns_query_or_table(vinfo.scheme.ty.clone())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn coerce_into_query(
+        &mut self,
+        env: &mut Env,
+        stmt: &ast::Term,
+        expected_query_ty: &Ty,
+        span: ast::Span,
+    ) -> Result<ECore> {
+        let Some(sig) = self
+            .class_sigs
+            .get(crate::known::INTO_QUERY)
+            .and_then(|sigs| sigs.first())
+            .cloned()
+        else {
+            return self.check(env, stmt, expected_query_ty);
+        };
+        let Some((idx, mscheme)) = sig
+            .methods
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| n == "into-query")
+            .map(|(i, (_, s))| (i, s.clone()))
+        else {
+            return self.check(env, stmt, expected_query_ty);
+        };
+        let (mty, ctx, _, ptys) = self.instantiate_at(&mscheme);
+        let (gen_core, gen_ty) = self.infer(env, stmt)?;
+        let (src_ty, res_ty) = match self.uni.zonk(&mty) {
+            Ty::Fun(a, _, _, r) => (*a, *r),
+            _ => return self.check(env, stmt, expected_query_ty),
+        };
+        self.unify_arg(&res_ty, expected_query_ty)
+            .map_err(|m| Error::at(span, m))?;
+        self.unify_arg(&src_ty, &gen_ty)
+            .map_err(|m| Error::at(stmt.span(), m))?;
+        let mut holes = Vec::new();
+        for constraint in &ctx {
+            let id = self.new_context_want(constraint, span, env);
+            holes.push(ECore::Hole(id));
+        }
+        let dict = holes.remove(0);
+        let method_core = if holes.is_empty() {
+            ECore::DictProj(
+                Box::new(dict),
+                idx,
+                self.runtime_method_site(&sig.module, &mscheme, &ptys)?,
+                mty,
+            )
+        } else {
+            let slot = ECore::DictProj(
+                Box::new(dict),
+                idx,
+                self.runtime_method_site(&sig.module, &mscheme, &ptys)?,
+                Ty::fun(Ty::Unit, mty),
+            );
+            app_spine(slot, holes)
+        };
+        Ok(app_spine(method_core, vec![gen_core]))
     }
 
     fn classify_fallible_ty(&self, ty: &Ty) -> Option<bool> {
@@ -25524,11 +25790,13 @@ impl Checker {
         let kind = match class_key.as_str() {
             crate::known::DIRECT_SEQUENCING => ContKind::Once,
             // A transaction runs again whenever an attempt is abandoned,
-            // and its continuations with it.
-            crate::known::STM_SEQUENCING => ContKind::Many,
+            // and its continuations with it; a relational query iterates
+            // over 0, 1, or many rows.
+            crate::known::STM_SEQUENCING | crate::known::QUERY_SEQUENCING => ContKind::Many,
             // A short-circuiting provider may skip the continuation.
             _ => ContKind::AtMost,
         };
+        let is_query_seq = class_key == crate::known::QUERY_SEQUENCING;
         let risky = self.term_may_dispatch(stmt);
         let sp = span;
         // The `Result` must-use default (decision D114's rule 7): a
@@ -25537,7 +25805,11 @@ impl Checker {
         let stmt_ignored = is_ignore_discard(stmt);
         match kv {
             None => {
-                let stmt_core = self.check(env, stmt, &stmt_ty)?;
+                let stmt_core = if is_query_seq {
+                    self.coerce_into_query(env, stmt, &stmt_ty, sspan)?
+                } else {
+                    self.check(env, stmt, &stmt_ty)?
+                };
                 let l = self.fresh_local();
                 let mut env2 = env.clone();
                 match &bind_name {

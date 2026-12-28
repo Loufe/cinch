@@ -11,7 +11,7 @@ import cinch/parse/expr (
 import cinch/parse/expr (prim-word)
 import cinch/parse/machine (parse-machine, recurrence-hint)
 import cinch/parse/meta (
-  parse-fact-decl, parse-meta-decl, parse-meta-dispatch, parse-snapshot-decl, parse-use-meta
+  parse-fact-decl, parse-meta-decl, parse-meta-dispatch, parse-query-decl, parse-snapshot-decl, parse-use-meta
 )
 import cinch/parse/pattern (
   attach-bad-target-hints, attach-compile-fail-attrs, attach-hints-for-decl, attach-mutate-attrs,
@@ -742,6 +742,15 @@ prepend-flat-decl d acc = case d of
   DDeclsEnd _ -> acc
   other -> other : acc
 
+has-query-fn-sig: List Decl -> Bool
+has-query-fn-sig ds = any (\d -> case d of DSig _ "query" _ -> True; _ -> False) ds
+
+try-parse-query-eq: Bool -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
+try-parse-query-eq has-qsig toks src fix = case toks of
+  t : rest | (case lt-token t of TVar "query" -> not has-qsig; _ -> False) ->
+    parse-query-decl False (sp-of t) rest src fix
+  _ -> PBad
+
 #[decreases(fuel)]
 decl-step: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
 decl-step fuel toks src fix acc =
@@ -750,9 +759,11 @@ decl-step fuel toks src fix acc =
     POk extra rest -> decls-loop-f (fuel - 1) rest src fix (extra <> acc)
     PBad -> case try-parse-prop-data toks src of
       POk extra rest -> decls-loop-f (fuel - 1) rest src fix (extra <> acc)
-      PBad -> case parse-decl-recover-f (fuel - 1) toks src fix of
-        POk d rest -> decls-loop-f (fuel - 1) rest src fix (prepend-flat-decl d acc)
-        PBad -> POk (reverse acc) toks
+      PBad -> case try-parse-query-eq (has-query-fn-sig acc) toks src fix of
+        POk qd rest -> decls-loop-f (fuel - 1) rest src fix (prepend-flat-decl qd acc)
+        PBad -> case parse-decl-recover-f (fuel - 1) toks src fix of
+          POk d rest -> decls-loop-f (fuel - 1) rest src fix (prepend-flat-decl d acc)
+          PBad -> POk (reverse acc) toks
 
 #[decreases(fuel)]
 parse-decl-recover-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
@@ -857,6 +868,10 @@ parse-decl fuel toks src fix =
           [] -> parse-sig-or-eq toks src fix)
         else if s == "prop" then
         (case parse-prop-decl (sp-of t) rest src of
+          POk decl tail -> POk decl tail
+          PBad -> parse-sig-or-eq toks src fix)
+        else if s == "query" then
+        (case parse-query-decl True (sp-of t) rest src fix of
           POk decl tail -> POk decl tail
           PBad -> parse-sig-or-eq toks src fix)
         else parse-sig-or-eq toks src fix

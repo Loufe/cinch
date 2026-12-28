@@ -690,6 +690,12 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
     // Native entry IR follows the same graph as the executable. Custom targets
     // and object requests retain their own commands.
     if matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr) && sources.len() > 1
+        && !sources.iter().any(|(rel, text)| {
+            rel.starts_with("prelude/meta/")
+                || text.contains("meta insert ")
+                || text.contains("meta rule ")
+                || text.contains("meta lint ")
+        })
         && objects.is_none() && request.flags.is_empty() && request.link.is_none()
         && request.unit_roots.is_empty() && !request.emit_core
         && std::env::var_os("CINCH_TEST_STANDALONE").is_some()
