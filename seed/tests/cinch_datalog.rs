@@ -184,3 +184,30 @@ fn lexical_bindings_hide_relations_only_in_their_scope() {
     assert_runs_zero("lexical_parameter");
     assert_refused_with("lexical_initializer", "E-META-STRATIFY");
 }
+
+#[test]
+fn first_and_negated_existence_are_negative_dependencies() {
+    assert_refused_with("one_negative_cycle", "E-META-STRATIFY");
+    assert_refused_with("negative_existence", "E-META-STRATIFY");
+}
+
+#[test]
+fn indexed_first_and_membership_agree_with_scans() {
+    assert_runs_zero("first_and_membership");
+    if std::env::var_os("CINCH_TEST_COMPILER").is_none() {
+        return; // The seed checks semantics. Only Stage 3 selects these plans.
+    }
+    let ir = emit_ir(&source("cinch_datalog", "first_and_membership")).unwrap();
+    let calls = |name: &str, callee: &str| {
+        ir.split("define ").any(|body| {
+            let header = body.lines().next().unwrap_or_default();
+            header.contains(&format!(".Main.{name}#"))
+                && body.lines().any(|line| line.contains("call ") && line.contains(callee))
+        })
+    };
+    let fused = "query.one$2dby$2dindex";
+    assert!(calls("direct", fused) && calls("projected", fused));
+    assert!(calls("contains", "table.member$2dindex"));
+    assert!(!calls("filtered", fused) && !calls("scan", fused));
+    assert!(calls("filtered", "query.by$2dindex"));
+}

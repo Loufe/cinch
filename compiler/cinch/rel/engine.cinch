@@ -29,14 +29,15 @@ import cinch/meta/types (
 import cinch/parse (parse-generated-declarations)
 import cinch/parse/token (Fix)
 import cinch/rel/plan (
-  collect-indexed-columns, ensure-rel-helper-imports, lower-module-queries, prepare-queries, rewrite-csr-probes
+  ensure-rel-helper-imports, lower-module-queries, prepare-queries
 )
+import cinch/rel/physical as physical
 import cinch/rel/ir as ir
-import cinch/rel/elaborate (elaborate, scope)
+import cinch/rel/elaborate (Scope, elaborate, scope)
 import cinch/rel/stratify (check-stratification, dependencies, stratify-graph)
 import cinch/rel/types (
   CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
-  CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, ProbeScope, RelEdge, RelScc,
+  CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, RelEdge, RelScc,
   TableDefInfo, TableKind, TblAttr, TblAttrDefaults, TblClose, TblFromJson, TblFromList, TblOpen,
   TblOpenKeyed, TypedAttrDef
 )
@@ -824,33 +825,18 @@ hash-meta-scalar sc v = case (sc, v) of
     case nat/checked-to-i64 n of Some i -> Some (hash-i64-fnv i); None -> None
   _ -> None
 
-infer-col-scalar: Option TypeExpr -> List MetaVal -> String -> Option CsrKeyScalar
-infer-col-scalar col-ty-opt rows col =
-  case col-ty-opt of
-    Some (TName _ tn) ->
-      let b = last-seg tn in
-      if b == "String" then Some CsrKeyString
-      else if b == "Int" then Some CsrKeyInt
-      else if b == "Nat" then Some CsrKeyNat
-      else if b == "Bool" then Some CsrKeyBool
-      else if b == "Char" then Some CsrKeyChar
-      else if b == "Symbol" then Some CsrKeySymbol
-      else if b == "I64" then Some CsrKeyI64
-      else if b == "U64" then Some CsrKeyU64
-      else infer-col-from-rows rows col
-    _ -> infer-col-from-rows rows col
-
-infer-col-from-rows: List MetaVal -> String -> Option CsrKeyScalar
-infer-col-from-rows rows col = case rows of
-  MVRecord fs : _ ->
-    case lookup col fs of
-      Some (MVString _) -> Some CsrKeyString
-      Some (MVInt _) -> Some CsrKeyInt
-      Some (MVNat _) -> Some CsrKeyNat
-      Some (MVBool _) -> Some CsrKeyBool
-      Some (MVChar _) -> Some CsrKeyChar
-      Some (MVSymbol _) -> Some CsrKeySymbol
-      _ -> None
+-- Only a declaration can justify an equality/hash dictionary. A sample
+-- value (including the first row) is never evidence for a column type.
+declared-scalar: Option TypeExpr -> Option CsrKeyScalar
+declared-scalar ty = case ty of
+  Some (TName _ "String") -> Some CsrKeyString
+  Some (TName _ "Int") -> Some CsrKeyInt
+  Some (TName _ "Nat") -> Some CsrKeyNat
+  Some (TName _ "Bool") -> Some CsrKeyBool
+  Some (TName _ "Char") -> Some CsrKeyChar
+  Some (TName _ "Symbol") -> Some CsrKeySymbol
+  Some (TName _ "I64") -> Some CsrKeyI64
+  Some (TName _ "U64") -> Some CsrKeyU64
   _ -> None
 
 slab-read-u64: Bytes -> I64 -> U64
@@ -890,13 +876,15 @@ group-row-hash kh idx groups = case groups of
 collect-col-hash-groups: String -> CsrKeyScalar -> List MetaVal -> Nat -> List (U64, List Nat) -> Option (List (U64, List Nat))
 collect-col-hash-groups col sc rows idx acc = case rows of
   [] -> Some acc
-  MVRecord fs : rest ->
-    case lookup col fs of
+  row : rest ->
+    let value = if col == "" then Some row else case row of
+          MVRecord fs -> lookup col fs
+          _ -> None
+    in case value of
       None -> None
       Some fv -> case hash-meta-scalar sc fv of
         None -> None
         Some kh -> collect-col-hash-groups col sc rest (idx + 1) (group-row-hash (nonzero-h kh) idx acc)
-  _ -> None
 
 #[diverges]
 place-csr-bucket: Bytes -> U64 -> U64 -> U32 -> U32 -> U64 -> Nat -> Unit
@@ -1085,37 +1073,23 @@ dedup-str-pairs xs seen = case xs of
     if any (\(sa, sb) -> sa == a && sb == b) seen then dedup-str-pairs rest seen
     else dedup-str-pairs rest ((a, b) : seen)
 
-probe-scope: HashMap String String -> List Decl -> ProbeScope
-probe-scope tables ds = ProbeScope (filter-map qualified-by ds) tables
-
-qualified-by: Decl -> Option String
-qualified-by d = case d of
-  DImport _ "data/query" _ (Some al) [] hidden _ | not (elem "by" hidden) -> Some (al <> "/by")
-  _ -> None
-
--- Unknown patterns conservatively keep the source call.
-probe-safe-param: ProbeScope -> Pat -> Bool
-probe-safe-param scope pat = case pat of
-  PVar _ nm -> case hash-map/lookup nm scope.probe-tables of
-    Some _ -> False
-    None -> True
-  _ -> False
-
-collect-all-projected-cols: HashMap String (HashMap String String) -> List TableDefInfo -> List Module -> List (String, String)
-collect-all-projected-cols mod-scopes tables ms =
-  let from-exprs = concat-map (\m ->
-        let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
-            probes = probe-scope sc (module-decls m)
-        in collect-mod-projected probes (module-decls m)) ms
+collect-all-projected-cols: (String -> List Pat -> Scope) -> List TableDefInfo -> List Module -> List (String, String)
+collect-all-projected-cols scopes tables ms =
+  let from-exprs = case tables of
+        [] -> []
+        _ -> concat-map (\m ->
+          if is-stdlib-rel-mod m.name then []
+          else collect-mod-projected (scopes m.name) (module-decls m)) ms
       from-keyed = filter-map (\td -> case extract-keyed-col td.td-kind of Some c -> Some (td.td-key, c); None -> None) tables
   in dedup-str-pairs (from-keyed <> from-exprs) []
 
 #[diverges]
-collect-mod-projected: ProbeScope -> List Decl -> List (String, String)
+collect-mod-projected: (List Pat -> Scope) -> List Decl -> List (String, String)
 collect-mod-projected res ds = case ds of
   [] -> []
   DFun _ _ clauses : rest ->
-    concat-map (\(_, b) -> collect-indexed-columns res b) clauses <> collect-mod-projected res rest
+    concat-map (\(ps, b) ->
+      let p = elaborate (res ps) None b in physical/requested-columns p (ir/root p)) clauses <> collect-mod-projected res rest
   DInstance _ _ _ _ _ body : rest ->
     collect-mod-projected res (decls-of body) <> collect-mod-projected res rest
   DDecl _ a b : rest -> collect-mod-projected res (a : b : rest)
@@ -1145,7 +1119,10 @@ build-rodata-tables fn-env rec-schemas proj-cols tables store = case tables of
                   Some key -> (case hash-map/lookup key rec-schemas of Some fs -> fs; None -> [])
                   None -> []
               _ -> []
-            (idx-pairs, csr-cols) = build-table-csr-slabs sp rec-fields vals wanted-cols
+            keys = case td.td-row-ty of
+              Some ty -> ("", ty) : rec-fields
+              None -> rec-fields
+            (idx-pairs, csr-cols) = build-table-csr-slabs sp keys vals wanted-cols
             arr-e = EApp sp (EVar sp "__cinch_rel_arr/from-list") (EList sp (list-to-arg-spine sp row-exprs))
             idxs-e = EList sp (list-to-arg-spine sp idx-pairs)
             rodata-e = EApp sp (EApp sp (EVar sp "__cinch_rel_t/from-rodata") arr-e) idxs-e
@@ -1165,7 +1142,7 @@ build-table-csr-slabs sp rec-fields rows cols = case cols of
   col : rest ->
     let (more-es, more-cs) = build-table-csr-slabs sp rec-fields rows rest
         col-ty = lookup col rec-fields
-    in case infer-col-scalar col-ty rows col of
+    in case declared-scalar col-ty of
       None -> (more-es, more-cs)
       Some sc ->
         case encode-xidt-slab col sc rows of
@@ -1190,7 +1167,7 @@ rewrite-mod-rel-decls:
   (Expr -> Bool) ->
   String ->
   HashMap String TypeExpr ->
-  ProbeScope ->
+  (List Pat -> Scope) ->
   HashMap String Expr ->
   List IndexedTableSpec ->
   List Decl ->
@@ -1216,8 +1193,11 @@ rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs ds = c
              <> rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
       None ->
         let clauses1 = map (\(ps, b) ->
-              if all (probe-safe-param probes) ps then (ps, rewrite-csr-probes probes csr-specs b)
-              else (ps, b)) clauses
+              case csr-specs of
+                [] -> (ps, b)
+                _ ->
+                  let p = elaborate (probes ps) (hash-map/lookup nm sigs) b
+                  in (ps, physical/lower csr-specs p (ir/root p))) clauses
         in DFun sp nm clauses1 : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
   DInstance sp imp nm ps capp body : rest ->
     let bds = rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (decls-of body)
@@ -1329,14 +1309,13 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
             (lowered-ms, query-strat-errs) = lower-module-queries (visible-definitions fn-env) qdefs q-edges ms
             -- Build static indexes for explicit probes against the converged rows.
             rec-schemas = collect-rec-schemas lowered-ms
-            proj-cols = collect-all-projected-cols mod-scopes tables lowered-ms
+            proj-cols = collect-all-projected-cols scope-for tables lowered-ms
             (rodata-map, csr-specs) = build-rodata-tables fn-env rec-schemas proj-cols tables store3
             final-ms = map (\m ->
               if is-stdlib-rel-mod m.name then m
               else
-                let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
-                    mds = module-decls m
-                    probes = probe-scope sc mds
+                let mds = module-decls m
+                    probes = scope-for m.name
                     sigs = collect-mod-sigs mds empty
                     ds1 = rewrite-mod-rel-decls is-late-lint m.name sigs probes rodata-map csr-specs mds
                     attr-hints = map typed-attr-hint-decl (filter (\a -> a.tad-mod == m.name) attr-defs)
