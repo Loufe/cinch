@@ -9,7 +9,7 @@ import cinch/document (JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, Json)
 import cinch/load (LoadedInterface)
 import cinch/lsp/types (FileBand, bare-ident, byte-offset-to-line-col)
 import cinch/meta/eval (kebab-case-str)
-import cinch/rel/types (RelCsrProbeSite, RelInspectionReport, RelTableSummary)
+import cinch/rel/types (Fallback, RelCsrProbeSite, RelInspectionReport, RelTableSummary)
 import cinch/soa/index (u64-to-nat-clamped)
 import data/bool (not)
 import data/hash-map (HashMap, empty)
@@ -191,10 +191,12 @@ render-table-summary-md s =
   in hdr <> idx-line <> samples
 
 render-csr-probe-md: RelCsrProbeSite -> String
-render-csr-probe-md p =
-  let fusion = if p.rcp-fused-one then " *(single-row scalar lookup)*" else ""
-  in "**Indexed lookup** `[indexed]` — precomputed O(1) lookup on `"
-       <> p.rcp-tbl-name <> "` (key `" <> p.rcp-col-label <> "`)" <> fusion
+render-csr-probe-md p = case p.rcp-kind of
+  Fallback -> p.rcp-reason
+  _ ->
+    let fusion = if p.rcp-fused-one then " *(single-row scalar lookup)*" else ""
+    in "**Indexed lookup** `[indexed]` on `" <> p.rcp-tbl-name <> "` (key `" <> p.rcp-col-label <> "`)" <> fusion
+         <> "\n\n" <> p.rcp-reason
 
 datalog-hover-md: DatalogLspIndex -> String -> Nat -> Nat -> Option String -> Option String -> Option String
 datalog-hover-md idx file line col ident-opt sym-hover =
@@ -233,12 +235,14 @@ datalog-inlay-hints-list idx file text =
           raw-c = saturating-sub lcp.lcp-end-col 1
           col0 = if raw-c > 0 && raw-c <= max-c then raw-c else max-c
           p = lcp.lcp-probe
-      in Some (jobj-of
-           [ ("position", pos-j line0 col0)
-           , ("label", JStr " [indexed]")
-           , ("kind", JNum 1)
-           , ("tooltip", JStr ("Indexed O(1) lookup on " <> p.rcp-tbl-name <> " (" <> p.rcp-col-label <> ")"))
-           ])) idx.dli-probes
+      in case p.rcp-kind of
+        Fallback -> None
+        _ -> Some (jobj-of
+          [ ("position", pos-j line0 col0)
+          , ("label", JStr " [indexed]")
+          , ("kind", JNum 1)
+          , ("tooltip", JStr p.rcp-reason)
+          ])) idx.dli-probes
 
 datalog-code-lenses-list: DatalogLspIndex -> String -> List Json
 datalog-code-lenses-list idx file =
@@ -272,13 +276,16 @@ datalog-elab-info-json idx file line col ident-opt =
       case find-probe-at idx file line col ident-opt of
         Some lcp ->
           let p = lcp.lcp-probe in
-          Some (jobj-of
-            [ ("kind", JStr "indexedTableLookup")
-            , ("badge", JStr "[indexed]")
-            , ("table", JStr p.rcp-tbl-name)
-            , ("column", JStr p.rcp-col-label)
-            , ("fusedOne", JBool p.rcp-fused-one)
-            ])
+          case p.rcp-kind of
+            Fallback -> Some (jobj-of [("kind", JStr "relationalFallback"), ("reason", JStr p.rcp-reason)])
+            _ -> Some (jobj-of
+              [ ("kind", JStr "indexedTableLookup")
+              , ("badge", JStr "[indexed]")
+              , ("reason", JStr p.rcp-reason)
+              , ("table", JStr p.rcp-tbl-name)
+              , ("column", JStr p.rcp-col-label)
+              , ("fusedOne", JBool p.rcp-fused-one)
+              ])
         None -> None
 
 -- ---------------------------------------------------------------------------

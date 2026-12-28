@@ -26,7 +26,7 @@ import cinch/core/syntax (
   CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs,
   CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPolyElim, CPolyIntro,
   CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding,
-  CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString,
+  CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CBytes, CString,
   CSymbol, CTuple, CUnit, CUse, CWith, CoreEvidence, CorePattern, CoreTerm, core-effects, core-type,
   handler-is-evidence
 )
@@ -613,16 +613,18 @@ lower-core-term bld raw =
       emit-anf-leaf bld sp ty anf-tag-lit anf-hflag-none 0 2 0 0 0
     CString sp ty _ ->
       emit-anf-leaf bld sp ty anf-tag-lit anf-hflag-none 0 3 0 0 0
+    CBytes sp ty _ ->
+      emit-anf-leaf bld sp ty anf-tag-lit anf-hflag-none 0 7 0 0 0
     CSymbol sp ty _ ->
       emit-anf-leaf bld sp ty anf-tag-lit anf-hflag-none 0 4 0 0 0
     CUnit sp ty ->
       emit-anf-leaf bld sp ty anf-tag-lit anf-hflag-none 0 5 0 0 0
     CApply sp ty _ _ ->
-      lower-flat-app bld sp ty tm
+      lower-flat-app bld sp ty tm Nil
     CApplyEff sp ty _ _ _ ->
-      lower-flat-app bld sp ty tm
+      lower-flat-app bld sp ty tm Nil
     CErasedApply sp ty _ _ _ ->
-      lower-flat-app bld sp ty tm
+      lower-flat-app bld sp ty tm Nil
     CPrimitive sp ty op args ->
       let
         (bld0, sub-start) = builder-cur-node-idx bld
@@ -759,32 +761,59 @@ lower-core-term bld raw =
     other ->
       emit-anf-leaf bld (Span 0 0 1 1) (core-type other) anf-tag-lit anf-hflag-none 0 6 0 0 0
 
+-- Descending into a long right-nested constructor chain (notably a
+-- list) used to keep an old builder live at every depth. Its next write
+-- could copy entire columns. Retain only the information for the parent
+-- node, then emit parents in post-order after the final child.
+data PendingCtor
+  | PendingCtor: U32 -> Span -> UType -> U8 -> U32 -> AnfNodeId -> PendingCtor
+
+finish-ctors: AnfBuilder %1 -> AnfNodeId -> List PendingCtor -> (AnfBuilder, AnfNodeId)
+finish-ctors bld child pending = case pending of
+  Nil -> (bld, child)
+  Cons (PendingCtor start sp ty flags sid first) rest ->
+    let ids = [u32-to-u64 (anf-node-id-raw first), u32-to-u64 (anf-node-id-raw child)]
+        (next, offset, len) = push-extra-in-builder bld ids
+        (done, parent) = emit-anf-node-at next start sp ty anf-tag-ctor flags 2 sid offset len 0
+    in finish-ctors done parent rest
+
+constructor-name: CoreTerm -> Option String
+constructor-name head = case head of
+  CUse _ _ (GlobalSymbol name) "constructor" _ -> Some name
+  CQualifiedUse _ _ (GlobalSymbol name) "constructor" _ _ -> Some name
+  _ -> None
+
 #[diverges]
-lower-flat-app: AnfBuilder %1 -> Span -> UType -> CoreTerm -> (AnfBuilder, AnfNodeId)
-lower-flat-app bld sp ty tm =
-  let
-    (bld0, sub-start) = builder-cur-node-idx bld
-    (head, args, ev-spine) = collect-app-spine tm Nil False
-    ev-flg = if ev-spine then anf-hflag-is-ev else anf-hflag-none
-  in case head of
-    CUse _ _ (GlobalSymbol name) "constructor" _ ->
-      let
-        (bld1, sid) = intern-in-builder bld0 name
-        (bld2, arg-ids) = lower-term-list bld1 args Nil
-        (bld3, rstart, rlen) = push-extra-in-builder bld2 arg-ids
-      in emit-anf-node-at bld3 sub-start sp ty anf-tag-ctor (bit-or-u8 anf-hflag-allocates ev-flg) (wrapping-u64-to-u16 (u32-to-u64 rlen)) sid rstart rlen 0
-    CQualifiedUse _ _ (GlobalSymbol name) "constructor" _ _ ->
-      let
-        (bld1, sid) = intern-in-builder bld0 name
-        (bld2, arg-ids) = lower-term-list bld1 args Nil
-        (bld3, rstart, rlen) = push-extra-in-builder bld2 arg-ids
-      in emit-anf-node-at bld3 sub-start sp ty anf-tag-ctor (bit-or-u8 anf-hflag-allocates ev-flg) (wrapping-u64-to-u16 (u32-to-u64 rlen)) sid rstart rlen 0
-    _ ->
-      let
-        (bld1, fn-id) = lower-core-term bld0 head
-        (bld2, arg-ids) = lower-term-list bld1 args Nil
-        (bld3, rstart, rlen) = push-extra-in-builder bld2 arg-ids
-      in emit-anf-node-at bld3 sub-start sp ty anf-tag-app ev-flg (wrapping-u64-to-u16 (u32-to-u64 rlen)) 0 (anf-node-id-raw fn-id) rstart rlen
+lower-flat-app: AnfBuilder %1 -> Span -> UType -> CoreTerm -> List PendingCtor -> (AnfBuilder, AnfNodeId)
+lower-flat-app bld sp ty tm pending =
+  let (bld0, sub-start) = builder-cur-node-idx bld
+      (head, args, ev-spine) = collect-app-spine tm Nil False
+      ev-flg = if ev-spine then anf-hflag-is-ev else anf-hflag-none
+  in case constructor-name head of
+    Some name ->
+      let (bld1, sid) = intern-in-builder bld0 name
+          flags = bit-or-u8 anf-hflag-allocates ev-flg
+      in case args of
+        [first, second] ->
+          let (bld2, nid) = lower-core-term bld1 first
+              stack = Cons (PendingCtor sub-start sp ty flags sid nid) pending
+              child = peel-erased second
+          in case child of
+            CApply s t _ _ -> lower-flat-app bld2 s t child stack
+            CApplyEff s t _ _ _ -> lower-flat-app bld2 s t child stack
+            CErasedApply s t _ _ _ -> lower-flat-app bld2 s t child stack
+            _ -> let (done, id) = lower-core-term bld2 child in finish-ctors done id stack
+        _ ->
+          let (bld2, ids) = lower-term-list bld1 args Nil
+              (bld3, offset, len) = push-extra-in-builder bld2 ids
+              (done, id) = emit-anf-node-at bld3 sub-start sp ty anf-tag-ctor flags (wrapping-u64-to-u16 (u32-to-u64 len)) sid offset len 0
+          in finish-ctors done id pending
+    None ->
+      let (bld1, fn-id) = lower-core-term bld0 head
+          (bld2, ids) = lower-term-list bld1 args Nil
+          (bld3, offset, len) = push-extra-in-builder bld2 ids
+          (done, id) = emit-anf-node-at bld3 sub-start sp ty anf-tag-app ev-flg (wrapping-u64-to-u16 (u32-to-u64 len)) 0 (anf-node-id-raw fn-id) offset len
+      in finish-ctors done id pending
 
 -- Encode runtime parameter descriptors (`3` U64 words per non-erased pattern:
 -- `[top_var_id, binders_start, binders_len]`) into `ab-extra-pool`.

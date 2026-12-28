@@ -8,8 +8,8 @@ import cinch/rel/finite (synth-dense-tag-expr)
 import cinch/rel/ir as ir
 import cinch/rel/residual (residualize)
 import cinch/rel/types (
-  CsrIndexEntry, CsrKeyEnum, CsrPairCols, CsrSingleCol, DenseEnum, DenseUnit, Direct, RelCsrProbeSite,
-  Access, AllMatches, CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat,
+  CsrIndexEntry, CsrKeyEnum, CsrPairCols, CsrSingleCol, CsrWholeRow, DenseEnum, DenseUnit, Direct, RelCsrProbeSite,
+  CsrIndex, StaticLookup, Fallback, Access, AllMatches, CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat,
   CsrKeyScalar, CsrKeyString, CsrKeySymbol, CsrKeyU64, Demand, FirstMatch, IndexProbe,
   Indexed, IndexedTableSpec, Membership, Scan
 )
@@ -84,8 +84,7 @@ yield-value: ir/Program -> NodeId -> Option NodeId
 yield-value p i = case (ir/operation p i, ir/children p i) of
   (ir/Invoke ir/Singleton, [value]) -> Some value
   (ir/Apply, [fn, value]) -> case ir/operation p fn of
-    ir/Read (ir/Unresolved "pure") -> Some value
-    ir/Read (ir/Global "category/applicative/pure") -> Some value
+    ir/Read ir/ProviderPure -> Some value
     _ -> None
   _ -> None
 
@@ -133,7 +132,7 @@ candidate p i = case (ir/operation p i, ir/children p i) of
 matches-key: ir/Key -> CsrIndexEntry -> Bool
 matches-key key entry = case (key, entry) of
   (ir/PairKey _ a _ b _, CsrPairCols x y _ _) -> a == x && b == y
-  (ir/WholeRow _, CsrSingleCol x _) -> x == ""
+  (ir/WholeRow _, CsrWholeRow _) -> True
   (ir/FieldKey _ a _, CsrSingleCol x _) -> a == x
   _ -> False
 
@@ -194,13 +193,13 @@ emit-indexed item entry src =
       col = ELitStr sp (ir/key-name item.ip-column)
       apply = \name args -> foldl (EApp sp) (EVar sp name) args
   in case entry of
+    CsrWholeRow sc -> apply "__cinch_rel_prim/member-index" [synth-csr-hash-fn sp sc, item.ip-want, src]
     CsrSingleCol _ sc ->
       let hash-key = synth-csr-hash-fn sp sc
           common = [col, hash-key, item.ip-project, item.ip-want]
       in case item.ip-demand of
         FirstMatch project -> apply "__cinch_rel_prim/one-by-index" (common <> [project, src])
-        AllMatches -> apply "__cinch_rel_prim/by-index" (common <> [src])
-        Membership -> apply "__cinch_rel_prim/member-index" [hash-key, item.ip-want, src]
+        _ -> apply "__cinch_rel_prim/by-index" (common <> [src])
     CsrPairCols a b sc1 sc2 ->
       let getter = \name -> EOptic sp (OpticField name) (EOpticEnd sp)
           common = [col, synth-csr-hash-fn sp sc1, synth-csr-hash-fn sp sc2, getter a, getter b, item.ip-want]
@@ -217,25 +216,13 @@ lower specs p = residualize p (\i -> case choose specs p i of
 short-name: String -> String
 short-name key = foldl (\_ name -> name) key (string-split-on "/" key)
 
-#[diverges]
-sites: String -> List IndexedTableSpec -> ir/Program -> NodeId -> List RelCsrProbeSite
-sites home specs p i = case choose specs p i of
+-- Keep one explanation for the CLI and the language server. An outer
+-- fallback may still contain an indexed generator.
+reason: Access -> String
+reason access = case access of
+  Scan why -> if why == "" then "" else "generic call (" <> why <> ")"
+  Direct _ key label _ -> key <> " via " <> label
   Indexed item _ _ ->
-    let key = item.ip-table-key
-        label = case item.ip-column of
-          ir/WholeRow _ -> "whole row"
-          ir/FieldKey _ name _ -> "." <> name
-          ir/PairKey _ a _ b _ -> "(." <> a <> ", ." <> b <> ")"
-        fused = case item.ip-demand of FirstMatch _ -> True; _ -> False
-    in [RelCsrProbeSite home item.ip-span key (short-name key) label fused]
-  Direct sp key label _ -> [RelCsrProbeSite home sp key (short-name key) label False]
-  Scan _ -> concat-map (sites home specs p) (ir/children p i)
-
-#[diverges]
-explain: List IndexedTableSpec -> ir/Program -> NodeId -> List String
-explain specs p i = case choose specs p i of
-  Direct _ key label _ -> [key <> " via " <> label]
-  Indexed item entry _ ->
     let detail = case item.ip-demand of
           FirstMatch _ -> "one(by) -> first matching row"
           AllMatches -> "by -> all matching rows"
@@ -244,10 +231,34 @@ explain specs p i = case choose specs p i of
           ir/WholeRow _ -> item.ip-table-key
           ir/FieldKey owner label _ -> item.ip-table-key <> "." <> label <> " declared by " <> owner
           ir/PairKey owner a _ b _ -> item.ip-table-key <> "." <> a <> "+" <> b <> " declared by " <> owner
-        hashes = case entry of
-          CsrSingleCol _ sc -> csr-hash-helper-name sc
-          CsrPairCols _ _ x y -> csr-hash-helper-name x <> ", " <> csr-hash-helper-name y
-    in [detail <> " via CSR " <> target <> " (" <> hashes <> ")"]
-  Scan reason ->
-    let rest = concat-map (explain specs p) (ir/children p i)
-    in if reason == "" then rest else ("generic call (" <> reason <> ")") : rest
+    in detail <> " via index on " <> target
+
+#[diverges]
+sites: String -> List IndexedTableSpec -> ir/Program -> NodeId -> List RelCsrProbeSite
+sites home specs p i =
+  let access = choose specs p i
+      why = reason access
+  in case access of
+    Indexed item _ _ ->
+      let key = item.ip-table-key
+          label = case item.ip-column of
+            ir/WholeRow _ -> "whole row"
+            ir/FieldKey _ name _ -> "." <> name
+            ir/PairKey _ a _ b _ -> "(." <> a <> ", ." <> b <> ")"
+          fused = case item.ip-demand of FirstMatch _ -> True; _ -> False
+      in [RelCsrProbeSite home item.ip-span key (short-name key) label fused why CsrIndex]
+    Direct sp key label _ -> [RelCsrProbeSite home sp key (short-name key) label False why StaticLookup]
+    Scan _ ->
+      let inner = concat-map (sites home specs p) (ir/children p i)
+      in if why == "" then inner else inner <> [RelCsrProbeSite home (ir/site p i) "" "" "" False why Fallback]
+
+#[diverges]
+explain: List IndexedTableSpec -> ir/Program -> NodeId -> List String
+explain specs p i =
+  let access = choose specs p i
+      why = reason access
+  in case access of
+    Scan _ ->
+      let rest = concat-map (explain specs p) (ir/children p i)
+      in if why == "" then rest else why : rest
+    _ -> [why]

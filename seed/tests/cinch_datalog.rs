@@ -27,12 +27,16 @@ fn assert_runs_zero(case: &str) {
 }
 
 fn assert_refused_with(case: &str, needle: &str) {
+    assert_refused_with_path(case, &[needle]);
+}
+
+fn assert_refused_with_path(case: &str, needles: &[&str]) {
     let src = source("cinch_datalog", case);
     match check_sources(&src, "Main.cinch") {
-        Ok(()) => panic!("expected case `{case}` to be refused with `{needle}`, but it succeeded"),
+        Ok(()) => panic!("expected case `{case}` to be refused with {needles:?}, but it succeeded"),
         Err(err) => assert!(
-            err.contains(needle),
-            "expected case `{case}` diagnostic to contain `{needle}`, got:\n{err}"
+            needles.iter().all(|needle| err.contains(needle)),
+            "expected case `{case}` diagnostic to contain {needles:?}, got:\n{err}"
         ),
     }
 }
@@ -89,6 +93,34 @@ fn zero_keyword_typed_attributes_and_module_scoping() {
 }
 
 #[test]
+fn binary_constants_preserve_arbitrary_bytes_and_do_not_alias_mutable_buffers() {
+    let all: String = (0..=255).map(|byte| format!("{byte:02x}")).collect();
+    let main = common::cinch_corpus::fill(source("cinch_datalog", "binary_constants"), &[("all", &all)]);
+    let binary = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../compiler/cinch/binary.cinch"),
+    ).unwrap();
+    let dir = common::project("binary_constants", &[
+        ("cinch/binary.cinch", &binary),
+        ("Main.cinch", &main),
+    ]);
+    let exe = common::build_executable(&dir, "Main.cinch", "binary-constants").unwrap();
+    let result = std::process::Command::new(exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    common::cleanup(&dir);
+}
+
+#[test]
+fn key_evidence_is_independent_of_sample_rows() {
+    assert_runs_zero("unspecialized_key");
+    let ir = emit_ir(source("cinch_datalog", "unspecialized_key")).unwrap();
+    // The relational planner has no alias expansion proof for RegionId.
+    assert!(!ir.contains("\\58\\49\\44\\54") && !ir.contains("XIDT"));
+}
+
+#[test]
 fn rodata_static_tables_and_xidt_csr_hash_index_emission() {
     assert_runs_zero("rodata_csr_lookup");
 
@@ -102,6 +134,38 @@ fn rodata_static_tables_and_xidt_csr_hash_index_emission() {
         "expected `.rodata` `XIDT` (`\\\\58\\\\49\\\\44\\\\54`) CSR hash-index byte slab in LLVM IR:\n{}",
         &ir[..ir.len().min(3000)]
     );
+
+    // The Boolean field groups rows [0, 1, 3] and [2]. Pin the complete
+    // layout, including zero padding, little-endian words and row order.
+    // The seed spells printable bytes literally and Stage 3 escapes them.
+    let mut expected = Vec::new();
+    for word in [0x5444_4958u32, 7, 8, 4] {
+        expected.extend(word.to_le_bytes());
+    }
+    for slot in 0..8 {
+        let (hash, start, count): (u64, u32, u32) = match slot {
+            4 => (0x89cd_3129_1d2a_efa4, 0, 3),
+            5 => (0xa8c7_f832_281a_39c5, 3, 1),
+            _ => (0, 0, 0),
+        };
+        expected.extend(hash.to_le_bytes());
+        expected.extend(start.to_le_bytes());
+        expected.extend(count.to_le_bytes());
+    }
+    for id in [0u32, 1, 3, 2] {
+        expected.extend(id.to_le_bytes());
+    }
+    let matches = [true, false].into_iter().any(|escape_all| {
+        let data: String = expected.iter().map(|&b| {
+            if !escape_all && (32..=126).contains(&b) && !matches!(b, b'"' | b'\\') {
+                char::from(b).to_string()
+            } else {
+                format!("\\{b:02X}")
+            }
+        }).collect();
+        ir.contains(&format!("[160 x i8] c\"{data}\""))
+    });
+    assert!(matches, "missing or incorrect static Boolean index");
 
     // 2. Converged table row arrays, index slabs, and `Table` wrappers must be emitted as
     //    immortal static `KIND_ARRAY` (`roarr`), `KIND_BYTES_STATIC` (`robytes`), and
@@ -191,16 +255,59 @@ fn first_and_negated_existence_are_negative_dependencies() {
     assert_refused_with("negative_existence", "E-META-STRATIFY");
 }
 
+#[test]
+fn absence_across_boolean_bindings_and_calls() {
+    for (case, via) in [
+        ("absence_none", "none?"), ("absence_direct", "not"),
+        ("absence_wrapped", "present"), ("absence_local", "found"),
+        ("absence_inverted", "else"), ("absence_forward", "flip"),
+        ("absence_ambiguous", "both branches"), ("absence_case", "case selection"), ("absence_barrier", "count"),
+        ("absence_recursive", "right"), ("absence_capture", "present"),
+    ] {
+        assert_refused_with_path(case, &["E-META-STRATIFY", "entries", via]);
+    }
+    for case in ["absence_positive", "absence_double", "absence_lower"] {
+        assert_runs_zero(case);
+    }
+}
+
+#[test]
+fn absence_in_runtime_queries() {
+    for (case, via) in [
+        ("absence_query_none", "none?"), ("absence_query_direct", "not"),
+        ("absence_query_wrapped", "present"), ("absence_query_local", "found"),
+        ("absence_query_inverted", "else"), ("absence_query_recursive", "right"),
+    ] {
+        assert_refused_with_path(case, &["E-QUERY-STRATIFY", "cycle", via]);
+    }
+    assert_runs_zero("absence_query_positive");
+    assert_runs_zero("absence_query_double");
+}
+
 // Specialization may append an ABI suffix. Exclude lifted lambdas and
 // calls from other functions, including the implementation of the helper.
 fn main_calls(ir: &str, name: &str, callee: &str) -> bool {
+    main_call_count(ir, name, callee) != 0
+}
+
+fn main_call_count(ir: &str, name: &str, callee: &str) -> usize {
     let symbol = format!(".Main.{}", name.replace('-', "$2d"));
-    ir.split("define ").any(|body| {
-        let header = body.lines().next().unwrap_or_default();
-        header.split_once(&symbol).is_some_and(|(_, tail)| {
-            tail.starts_with('#') || tail.starts_with('"')
-        }) && body.lines().any(|line| line.contains("call ") && line.contains(callee))
-    })
+    let functions: Vec<_> = ir.split("define ")
+        .filter(|body| {
+            let header = body.lines().next().unwrap_or_default();
+            header.split_once(&symbol).is_some_and(|(_, tail)| {
+                let tail = tail.strip_prefix("$pe")
+                    .map(|s| s.trim_start_matches(|c: char| c.is_ascii_digit()))
+                    .unwrap_or(tail);
+                tail.starts_with('#') || tail.starts_with('"')
+            })
+        })
+        .collect();
+    assert!(!functions.is_empty(), "missing emitted function {symbol}");
+    functions.into_iter()
+        .flat_map(|body| body.lines().take_while(|line| !line.starts_with('}')))
+        .filter(|line| line.contains("call ") && line.contains(callee))
+        .count()
 }
 
 #[test]
@@ -214,6 +321,7 @@ fn indexed_first_and_membership_agree_with_scans() {
     let fused = "rel.one$2dby$2dindex";
     assert!(calls("direct", fused) && calls("projected", fused));
     assert!(calls("contains", "rel.member$2dindex"));
+    assert!(!calls("generic", "rel.member$2dindex"));
     assert!(!calls("filtered", fused) && !calls("scan", fused));
     assert!(calls("filtered", "rel.by$2dindex"));
 }
@@ -303,4 +411,46 @@ fn composite_two_column_rodata_csr_indexes_and_meta_foreign_key() {
 fn sealed_table_surface_hides_constructors_and_raw_probes() {
     assert_refused_with("sealed_surface_refused", "MkTable");
     assert_refused_with("sealed_probe_refused", "probe-csr");
+}
+
+#[test]
+fn empty_guards_demands_and_unit_are_values_at_the_normal_budget() {
+    for case in ["fuel_empty_guard", "fuel_demand", "fuel_unit", "fuel_fact"] {
+        assert_runs_zero(case);
+    }
+}
+
+#[test]
+fn projection_requires_the_sequencing_operation() {
+    for case in ["shadowed_pure", "imported_pure"] {
+        assert_runs_zero(case);
+        if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+            let ir = emit_ir(&source("cinch_datalog", case)).unwrap();
+            assert!(!ir.lines().any(|line| line.contains("call ") && line.contains("rel.one$2dby$2dindex")));
+        }
+    }
+}
+
+#[test]
+fn probe_order_multiplicity_and_key_evaluation_match_scans() {
+    assert_runs_zero("probe_equivalence");
+    if std::env::var_os("CINCH_TEST_COMPILER").is_none() {
+        return;
+    }
+    let ir = emit_ir(&source("cinch_datalog", "probe_equivalence")).unwrap();
+    let pair = "rel.one$2dby$2dindex2$2dpair";
+    assert!(main_calls(&ir, "first", pair));
+    assert!(main_calls(&ir, "reversed", pair));
+    assert!(main_calls(&ir, "matches", "rel.by$2dindex2$2dpair"));
+    for name in ["computed", "filtered"] {
+        assert!(main_calls(&ir, name, "rel.by$2dindex"));
+        assert!(!main_calls(&ir, name, "rel.one$2dby$2dindex"));
+    }
+    for name in ["scan", "scan-all", "scan-computed", "scan-filtered"] {
+        assert!(!main_calls(&ir, name, "rel.by$2dindex"));
+        assert!(!main_calls(&ir, name, "rel.one$2dby$2dindex"));
+    }
+    for name in ["first", "scan", "empty-first"] {
+        assert_eq!(main_call_count(&ir, name, ".Main.make$2dkey"), 1, "{name}");
+    }
 }

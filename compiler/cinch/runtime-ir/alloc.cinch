@@ -1,4 +1,5 @@
 import algebra/semigroup
+import cinch/binary as binary
 import cinch/body-contract (ForeignParameter)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/core/ops (CoreDefinition, map-term-types)
@@ -10,7 +11,7 @@ import cinch/core/syntax (
   CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild,
   CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo,
   CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CRefine,
-  CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern,
+  CRefineProof, CRequire, CScope, CSpawn, CBytes, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern,
   CoreTerm, NicheCtor, NicheData, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr,
   NicheShifted, PackedField, TransparentData, UnboxedData, UniformData, UnpackedRecord, ValueData,
   ValueField, core-constructor-fields, core-data-layout, core-data-name, core-effects, core-type,
@@ -22,7 +23,7 @@ import cinch/foreign
 import cinch/index
 import cinch/instance
 import cinch/nominal (GlobalSymbol, global-data-core-cons, global-data-core-nil, global-data-string-string)
-import cinch/object (llvm-data-bytes, object-constructor-layout, object-string-layout)
+import cinch/object (llvm-bytes, llvm-data-bytes, object-constructor-layout, object-string-layout)
 import cinch/ownership (field-needs-storage, frame-let-mode)
 import cinch/report
 import cinch/runtime-ir/array (program-consumed-params, runtime-source-enter, runtime-source-reset)
@@ -105,7 +106,7 @@ export ExprHooks (..), named-allocation, allocate, allocate-typed, allocate-type
   match-pattern-with-tag, materialize-value-ptr, read-slot, request-demand, runtime-source-demand,
   runtime-source-inline, runtime-source-worker, scalar-worker-shift, self-context-uses,
   self-values-used, shaped-allocation, simple-word-let, specialize-local, static-closure-with,
-  store-typed-slots, string-literal, string-pattern, symbol-literal, try-rodata-call
+  store-typed-slots, binary-literal, string-literal, string-pattern, symbol-literal, try-rodata-call
 
 export trace-site, register-site, finish-call-sites
 data ExprHooks = ExprHooks {
@@ -392,6 +393,7 @@ scoped-call-single-saturated id remaining term = case term of
       other -> None)
   CInt sp ty text -> Some 0
   CString sp ty text -> Some 0
+  CBytes _ _ _ -> Some 0
   CChar sp ty text -> Some 0
   CSymbol sp ty text -> Some 0
   CUnit sp ty -> Some 0
@@ -870,6 +872,7 @@ borrowed-operand hooks definitions locals w term = case borrowed-local-word loca
       Some (w1, word) -> (w1, word, False)
       None -> case term of
         CString _ _ _ -> case hooks.hook-expr definitions locals w term of (w1, word) -> (w1, word, False)
+        CBytes _ _ _ -> case hooks.hook-expr definitions locals w term of (w1, word) -> (w1, word, False)
         other -> case hooks.hook-expr definitions locals w term of (w1, word) -> (w1, word, True)
 inline-nat-mul: Writer -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-nat-mul w left drop-l right drop-r =
@@ -1629,6 +1632,7 @@ is-rodata-const-term w raw =
       if number ty then is-some (immediate-literal (named ty "Nat") text)
       else raw-integer ty
     CChar _ ty text -> named ty "Char" && is-some (char-word text)
+    CBytes _ ty _ -> named ty "Bytes"
     CString _ ty _ ->
       (case base ty of
         UCon sname KType ->
@@ -1741,12 +1745,15 @@ set-rodata-const-scope flag w =
   if flag then record-imm-bound "#in-rodata" 1 1 w
   else record-imm-bound "#in-rodata" 0 0 w
 
-emit-rodata-bytes: Writer -> list/List Nat -> (Writer, String)
-emit-rodata-bytes w u8s =
+binary-literal: Writer -> Array U8 -> (Writer, String)
+binary-literal w buf =
+  emit-rodata-bytes w (data-array/length buf) (llvm-bytes (binary/to-bytes buf))
+
+emit-rodata-bytes: Writer -> Nat -> String -> (Writer, String)
+emit-rodata-bytes w length escaped =
   let (one, storage) = fresh-scoped w "robytes"
-      length = length-nat u8s
       size = nat-to-string length
-      contents = if length == 0 then "[0 x i8] zeroinitializer" else cat ["[", size, " x i8] c\"", hex-escape-u8s u8s, "\""]
+      contents = if length == 0 then "[0 x i8] zeroinitializer" else cat ["[", size, " x i8] c\"", escaped, "\""]
       shape = cat ["{ i64, i64, ptr, [", size, " x i8] }"]
       declared = global-parts one [storage, " = private unnamed_addr constant ", shape,
         " { i64 ", nat-to-string (static-header 9 2), ", i64 ", size,
@@ -1786,7 +1793,7 @@ try-rodata-call hooks definitions locals w _ name actuals givens args =
   if (dname == "data/bytes.from-u8s" || name == "data/bytes.from-u8s" || dname == "data/bytes.FromList_Bytes.from-list" || string-starts-with "data/bytes.FromList_Bytes.from-list" name) then
     (case args of
       [xs] -> case extract-const-u8-list xs of
-        Some u8s -> Some (emit-rodata-bytes w u8s)
+        Some u8s -> Some (emit-rodata-bytes w (length-nat u8s) (hex-escape-u8s u8s))
         None -> None
       other -> None)
   else if (dname == "data/array.from-list" || name == "data/array.from-list" || dname == "cinch.runtime.arrayFromList" || name == "cinch.runtime.arrayFromList") then

@@ -25,6 +25,7 @@ use crate::ast::{
 use crate::check::StagingCx;
 use crate::parser::FixityTable;
 use crate::{Error, Result};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -396,10 +397,27 @@ pub fn module_needs_rel_pipeline(m: &Module) -> bool {
 enum Polarity {
     Pos,
     Neg,
+    Unknown,
+    Strict,
+}
+
+impl Polarity {
+    fn compose(self, inner: Self) -> Self {
+        use Polarity::*;
+        match (self, inner) {
+            (_, Unknown) => Unknown,
+            (_, Strict) | (Strict, _) => Strict,
+            (Unknown, _) => Unknown,
+            (Pos, d) => d,
+            (Neg, Pos) => Neg,
+            (Neg, Neg) => Pos,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct RelEdge {
+    formal: Option<usize>,
     from: String,
     to: String,
     pol: Polarity,
@@ -799,13 +817,15 @@ struct HelperBodies<'a> {
     resolve: &'a dyn Fn(&str, &str) -> Option<String>,
 }
 
+type Summaries = BTreeMap<(String, usize), Vec<RelEdge>>;
+
 #[derive(Clone)]
 struct EdgeScope<'a> {
     bindings: &'a ValueScope,
     node: &'a dyn Fn(&str) -> Option<String>,
     locals: Vec<Name>,
     helpers: Option<&'a HelperBodies<'a>>,
-    active: Vec<String>,
+    summaries: Option<&'a RefCell<Summaries>>,
     arguments: HashMap<String, Vec<RelEdge>>,
 }
 
@@ -813,7 +833,7 @@ impl<'a> EdgeScope<'a> {
     fn new(bindings: &'a ValueScope, node: &'a dyn Fn(&str) -> Option<String>) -> Self {
         Self {
             bindings, node, locals: Vec::new(), helpers: None,
-            active: Vec::new(), arguments: HashMap::new(),
+            summaries: None, arguments: HashMap::new(),
         }
     }
 
@@ -823,7 +843,11 @@ impl<'a> EdgeScope<'a> {
     }
 
     fn bind(&mut self, pat: &Pat) {
+        let start = self.locals.len();
         crate::ast::pat_names(pat, &mut self.locals);
+        for name in &self.locals[start..] {
+            self.arguments.remove(&name.text);
+        }
     }
 
     fn with_params(&self, pats: &[Pat]) -> Self {
@@ -884,17 +908,25 @@ fn extract_local_edges(
     }
     for decl in decls {
         let visible = if recursive { &all } else { &*scope };
+        let mut reads = Vec::new();
+        let mut names = Vec::new();
         match decl {
             LocalDecl::Eq { name, pats, body, .. } => {
-                extract_rel_edges(owner, &visible.with_params(pats), pol, via, body, out);
-                scope.locals.push(name.clone());
+                extract_rel_edges(owner, &visible.with_params(pats), Polarity::Pos, &name.text, body, &mut reads);
+                names.push(name.clone());
             }
-            LocalDecl::Bind { pat, body, .. } => {
-                extract_rel_edges(owner, visible, pol, via, body, out);
-                scope.bind(pat);
+            LocalDecl::Bind { pat, body, .. } | LocalDecl::Lazy { pat, body, .. } => {
+                let env = if matches!(decl, LocalDecl::Lazy { .. }) { &all } else { visible };
+                crate::ast::pat_names(pat, &mut names);
+                extract_rel_edges(owner, env, Polarity::Pos, via, body, &mut reads);
             }
-            LocalDecl::Lazy { body, .. } => extract_rel_edges(owner, &all, pol, via, body, out),
-            LocalDecl::Sig { .. } => {}
+            LocalDecl::Sig { .. } => continue,
+        }
+        // A strict initializer must still run when no use reaches the result.
+        out.extend(reads.iter().map(|edge| edge.used_as(pol.compose(Polarity::Strict), via)));
+        for name in names {
+            scope.arguments.insert(name.text.clone(), reads.clone());
+            scope.locals.push(name);
         }
     }
 }
@@ -907,8 +939,66 @@ fn extract_query_edges(q: &QueryDefInfo, scope: &EdgeScope<'_>, out: &mut Vec<Re
     extract_rel_edges(&q.key, &inner, Polarity::Pos, "query", &q.body, out);
 }
 
-// Follow saturated, first-order source helpers only. Actual arguments retain
-// their caller spans. Captured references resolve in the defining module.
+impl RelEdge {
+    fn used_as(&self, pol: Polarity, via: &str) -> Self {
+        Self {
+            pol: pol.compose(self.pol),
+            via: format!("{via} -> {}", self.via),
+            ..self.clone()
+        }
+    }
+}
+
+// A call made while scanning a body registers its callee and reads the
+// current approximation. Never recursively solve a nested group. Only a
+// new definition or a new (formal or capture, direction) pair needs a pass.
+fn helper_summary(
+    helpers: &HelperBodies<'_>,
+    root: (String, usize),
+) -> Vec<RelEdge> {
+    let summaries = RefCell::new(BTreeMap::from([(root.clone(), Vec::<RelEdge>::new())]));
+    loop {
+        let keys: Vec<_> = summaries.borrow().keys().cloned().collect();
+        let mut changed = false;
+        for (key, arity) in &keys {
+            let Some((home, _)) = key.rsplit_once('/') else { continue };
+            let Some(bindings) = helpers.scopes.get(home) else { continue };
+            let resolve = |name: &str| (helpers.resolve)(home, name);
+            let mut found = Vec::new();
+            for eq in helpers.definitions[key].iter().filter(|eq| eq.pats.len() == *arity) {
+                let mut inner = EdgeScope::new(bindings, &resolve).with_helpers(helpers);
+                inner.summaries = Some(&summaries);
+                for (pos, pat) in eq.pats.iter().enumerate() {
+                    let mut names = Vec::new();
+                    crate::ast::pat_names(pat, &mut names);
+                    for name in names {
+                        inner.arguments.insert(name.text.clone(), vec![RelEdge {
+                            formal: Some(pos), from: key.clone(), to: String::new(),
+                            pol: Polarity::Pos, via: name.text, span: pat.span(),
+                        }]);
+                    }
+                }
+                extract_local_edges(key, &mut inner, Polarity::Pos, key, &eq.locals, false, &mut found);
+                if let Some(guard) = &eq.guard {
+                    extract_rel_edges(key, &inner, Polarity::Pos, key, guard, &mut found);
+                }
+                extract_rel_edges(key, &inner, Polarity::Pos, key, &eq.body, &mut found);
+            }
+            let mut all = summaries.borrow_mut();
+            let known = all.entry((key.clone(), *arity)).or_default();
+            for e in found {
+                if !known.iter().any(|k| k.formal == e.formal && k.to == e.to && k.pol == e.pol) {
+                    known.push(e);
+                    changed = true;
+                }
+            }
+        }
+        if !changed && keys.len() == summaries.borrow().len() {
+            return summaries.into_inner().remove(&root).unwrap_or_default();
+        }
+    }
+}
+
 fn helper_edges(
     owner: &str,
     scope: &EdgeScope<'_>,
@@ -925,35 +1015,44 @@ fn helper_edges(
     let key = scope.bindings.get(raw)?;
     let eqs = helpers.definitions.get(key)?;
     let (home, _) = key.rsplit_once('/')?;
-    if scope.active.contains(key) || !eqs.iter().any(|eq| eq.pats.len() == args.len()) {
+    helpers.scopes.get(home)?;
+    if !eqs.iter().any(|eq| eq.pats.len() == args.len()) {
         return None;
     }
     let mut operands = Vec::new();
     for arg in args {
         let mut reads = Vec::new();
-        extract_rel_edges(owner, scope, pol, via, arg, &mut reads);
-        out.extend(reads.iter().cloned());
+        extract_rel_edges(owner, scope, Polarity::Pos, raw, arg, &mut reads);
+        out.extend(reads.iter().map(|e| e.used_as(Polarity::Strict, via)));
         operands.push(reads);
     }
-    let resolve = |name: &str| (helpers.resolve)(home, name);
-    for eq in eqs.iter().filter(|eq| eq.pats.len() == args.len()) {
-        let mut inner = EdgeScope::new(helpers.scopes.get(home)?, &resolve).with_helpers(helpers);
-        inner.active.clone_from(&scope.active);
-        inner.active.push(key.clone());
-        for (pat, reads) in eq.pats.iter().zip(&operands) {
-            let mut names = Vec::new();
-            crate::ast::pat_names(pat, &mut names);
-            for name in names {
-                inner.arguments.insert(name.text, reads.clone());
-            }
+    let call = (key.clone(), args.len());
+    let summary = match scope.summaries {
+        Some(all) => all.borrow_mut().entry(call).or_default().clone(),
+        None => helper_summary(helpers, call),
+    };
+    for edge in summary {
+        let mut use_site = edge.used_as(pol, via);
+        use_site.from = owner.to_owned();
+        if let Some(pos) = edge.formal {
+            out.extend(operands[pos].iter().map(|e| e.used_as(use_site.pol, &use_site.via)));
+        } else {
+            out.push(use_site);
         }
-        extract_local_edges(owner, &mut inner, pol, via, &eq.locals, false, out);
-        if let Some(guard) = &eq.guard {
-            extract_rel_edges(owner, &inner, pol, via, guard, out);
-        }
-        extract_rel_edges(owner, &inner, pol, via, &eq.body, out);
     }
     Some(())
+}
+
+fn bottom(scope: &EdgeScope<'_>, term: &Term) -> bool {
+    match term {
+        Term::List(xs, _) => xs.is_empty(),
+        Term::Con(path) => matches!(con_path_string(path).as_str(), "False" | "Nil"),
+        Term::Var(vp) => {
+            let raw = var_path_string(vp);
+            !scope.is_local(&raw) && scope.bindings.get(&raw).is_some_and(|k| k == "data/query/empty")
+        }
+        _ => false,
+    }
 }
 
 #[crate::grows_stack]
@@ -972,19 +1071,18 @@ fn extract_rel_edges(
         }
         let not = !scope.is_local(&hname)
             && scope.bindings.get(&hname).map_or(hname == "not", |key| key == "data/bool/not");
-        if not && args.len() == 1 {
-            let arg = args[0];
-            let (inner, operands) = flatten_call(arg);
-            if operands.len() == 1 && head_var_name(inner).is_some_and(|name| {
-                !scope.is_local(&name) && scope.bindings.get(&name).is_some_and(|k| k == "data/query/any?")
-            }) {
-                extract_rel_edges(owner_key, scope, Polarity::Neg, "not (any? ...)", arg, out);
-                return;
-            }
-        }
-        if let Some(next_via) = scope.barrier(&hname, args.len()) {
+        let op = scope.bindings.get(&hname).map(String::as_str);
+        let observation = match (op, args.len()) {
+            _ if not && args.len() == 1 => Some((Polarity::Neg, "not")),
+            (Some("data/query/none?"), 1) if !scope.is_local(&hname) => Some((Polarity::Neg, "none?")),
+            (Some("data/query/any?"), 1) if !scope.is_local(&hname) => Some((Polarity::Pos, "any?")),
+            _ if matches!(hname.as_str(), "==" | "/=" | "<" | ">" | "<=" | ">=") =>
+                Some((Polarity::Unknown, "scalar operation")),
+            _ => scope.barrier(&hname, args.len()).map(|name| (Polarity::Unknown, name)),
+        };
+        if let Some((dir, name)) = observation {
             for a in args {
-                extract_rel_edges(owner_key, scope, Polarity::Neg, next_via, a, out);
+                extract_rel_edges(owner_key, scope, pol.compose(dir), &format!("{via} -> {name}"), a, out);
             }
             return;
         }
@@ -993,19 +1091,12 @@ fn extract_rel_edges(
         Term::Var(vp) => {
             let raw = var_path_string(vp);
             if let Some(reads) = scope.arguments.get(&raw) {
-                if !scope.locals.iter().any(|name| name.text == raw) {
-                    out.extend(reads.iter().cloned().map(|mut edge| {
-                        if pol == Polarity::Neg {
-                            edge.pol = pol;
-                            edge.via = via.to_owned();
-                        }
-                        edge
-                    }));
-                }
+                out.extend(reads.iter().map(|edge| edge.used_as(pol, &format!("{via} -> {raw}"))));
                 return;
             }
             if let Some(dep) = scope.referenced_node(&raw) {
                 out.push(RelEdge {
+                    formal: None,
                     from: owner_key.to_string(),
                     to: dep,
                     pol,
@@ -1018,6 +1109,7 @@ fn extract_rel_edges(
             let raw = con_path_string(cp);
             if let Some(dep) = scope.referenced_node(&raw) {
                 out.push(RelEdge {
+                    formal: None,
                     from: owner_key.to_string(),
                     to: dep,
                     pol,
@@ -1049,12 +1141,19 @@ fn extract_rel_edges(
             extract_rel_edges(owner_key, &inner, pol, via, b, out);
         }
         Term::If { cond, then, els, .. } => {
-            extract_rel_edges(owner_key, scope, pol, via, cond, out);
+            let (dir, arm) = if bottom(scope, els) {
+                (Polarity::Pos, "then")
+            } else if bottom(scope, then) {
+                (Polarity::Neg, "else")
+            } else {
+                (Polarity::Unknown, "both branches may contribute")
+            };
+            extract_rel_edges(owner_key, scope, pol.compose(dir), &format!("{via} -> {arm}"), cond, out);
             extract_rel_edges(owner_key, scope, pol, via, then, out);
             extract_rel_edges(owner_key, scope, pol, via, els, out);
         }
         Term::Case(scrut, alts, _) => {
-            extract_rel_edges(owner_key, scope, pol, via, scrut, out);
+            extract_rel_edges(owner_key, scope, pol.compose(Polarity::Unknown), &format!("{via} -> case selection"), scrut, out);
             for alt in alts {
                 if let Some(arm) = alt.as_arm() {
                     let mut inner = scope.clone();
@@ -1202,7 +1301,7 @@ fn check_stratification(code: &str, sccs: &[RelScc], edges: &[RelEdge]) -> Resul
     for scc in sccs {
         let set: HashSet<&str> = scc.nodes.iter().map(String::as_str).collect();
         for e in edges {
-            if e.pol == Polarity::Neg && set.contains(e.from.as_str()) && set.contains(e.to.as_str())
+            if matches!(e.pol, Polarity::Neg | Polarity::Unknown) && set.contains(e.from.as_str()) && set.contains(e.to.as_str())
             {
                 let cycle_names = scc
                     .nodes
@@ -2517,6 +2616,20 @@ fn mk_unit_witness_decls(sp: Span, wname: &str, call_term: Term) -> Vec<Decl> {
 // 4. Pure Compile-Time Relational & `query` Evaluator
 // ---------------------------------------------------------------------------
 
+const EXPRESSION_LIMIT: usize = 24_000;
+
+enum Exhaustion {
+    Rounds,
+    Expression(Option<Span>, &'static str),
+}
+
+fn statement_span(stmt: &DoStmt) -> Span {
+    match stmt {
+        DoStmt::Bind { span, .. } | DoStmt::Using { span, .. } | DoStmt::Let { span, .. }
+        | DoStmt::Expr { span, .. } | DoStmt::Splice { span, .. } => *span,
+    }
+}
+
 struct EvalCtx<'a> {
     store: &'a BTreeMap<String, Vec<RelVal>>,
     values: &'a HashMap<String, ValueScope>,
@@ -2526,22 +2639,33 @@ struct EvalCtx<'a> {
     prov: Option<&'a RelProvenanceStore>,
     query_memo: HashMap<(String, Vec<RelVal>), RelVal>,
     query_active: HashSet<(String, Vec<RelVal>)>,
-    query_exhausted: bool,
+    failure: Option<Exhaustion>,
 }
 
 impl<'a> EvalCtx<'a> {
     fn require_convergence(&self, span: Span) -> Result<()> {
-        if self.query_exhausted {
-            return Err(Error::at(
+        match self.failure {
+            Some(Exhaustion::Rounds) => Err(Error::at(
                 span,
                 format!("E-META-CONVERGENCE: recursive query still growing after {META_ROUND_LIMIT} rounds"),
-            ));
+            )),
+            Some(Exhaustion::Expression(site, op)) => Err(Error::at(
+                site.unwrap_or(span),
+                format!("E-META-FUEL: expression budget exhausted during {op}"),
+            )),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    fn exhausted(&mut self, fuel: usize, site: Option<Span>, op: &'static str) -> bool {
+        if fuel == 0 {
+            self.failure.get_or_insert(Exhaustion::Expression(site, op));
+        }
+        self.failure.is_some()
     }
 
     fn eval(&mut self, fuel: usize, mod_name: &str, env: &[(String, RelVal)], term: &Term) -> RelVal {
-        if fuel == 0 {
+        if self.exhausted(fuel, Some(term.span()), "scalar evaluation") {
             return RelVal::Unit;
         }
         let f1 = fuel - 1;
@@ -2825,7 +2949,7 @@ impl<'a> EvalCtx<'a> {
         env: &[(String, RelVal)],
         stmts: &[DoStmt],
     ) -> Vec<RelVal> {
-        if fuel == 0 || stmts.is_empty() {
+        if stmts.is_empty() || self.exhausted(fuel, Some(statement_span(&stmts[0])), "query statement") {
             return Vec::new();
         }
         match &stmts[0] {
@@ -2915,11 +3039,11 @@ impl<'a> EvalCtx<'a> {
                     changed = true;
                 }
             }
-            if !changed && self.query_memo.len() == before {
+            if self.failure.is_some() || (!changed && self.query_memo.len() == before) {
                 break;
             }
             if round == META_ROUND_LIMIT {
-                self.query_exhausted = true;
+                self.failure.get_or_insert(Exhaustion::Rounds);
             }
         }
         self.query_memo.get(&cell).cloned().unwrap_or(RelVal::Unit)
@@ -3020,7 +3144,7 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn apply_val(&mut self, fuel: usize, mod_name: &str, func: RelVal, arg: RelVal) -> RelVal {
-        if fuel == 0 {
+        if self.exhausted(fuel, None, "function application") {
             return RelVal::Unit;
         }
         match func {
@@ -3525,7 +3649,7 @@ fn eval_tracked_rows(
     tenvs: &[TrackedEnv],
     term: &Term,
 ) -> Vec<(RelVal, String, Vec<usize>)> {
-    if fuel == 0 {
+    if ecx.exhausted(fuel, Some(term.span()), "tracked rows") {
         return Vec::new();
     }
     let f1 = fuel - 1;
@@ -3614,7 +3738,7 @@ fn eval_tracked_do(
     tenvs: &[TrackedEnv],
     stmts: &[DoStmt],
 ) -> Vec<(RelVal, String, Vec<usize>)> {
-    if fuel == 0 || stmts.is_empty() {
+    if stmts.is_empty() || ecx.exhausted(fuel, Some(statement_span(&stmts[0])), "tracked statement") {
         return Vec::new();
     }
     if stmts.len() == 1 {
@@ -5476,121 +5600,92 @@ fn hash_rel_scalar(sc: &CsrKeyScalar, v: &RelVal) -> Option<u64> {
     }
 }
 
-fn infer_type_or_val_scalar(
+// A sample row cannot prove that the declared key supports this hash.
+// Use the same evidence for empty and populated tables.
+fn declared_key_scalar(
     fenv: &FiniteDomainEnv,
     mname: &str,
-    ty_opt: Option<&Type>,
-    sample_val: Option<&RelVal>,
+    ty: Option<&Type>,
 ) -> Option<CsrKeyScalar> {
-    if let Some(ty) = ty_opt {
-        if let Type::Con(cp, _) = ty {
-            match last_seg(&con_path_string(cp)) {
-                "String" => return Some(CsrKeyScalar::Str),
-                "Int" => return Some(CsrKeyScalar::Int),
-                "Nat" => return Some(CsrKeyScalar::Nat),
-                "Bool" => return Some(CsrKeyScalar::Bool),
-                "Char" => return Some(CsrKeyScalar::Char),
-                "Symbol" => return Some(CsrKeyScalar::Symbol),
-                "I64" => return Some(CsrKeyScalar::I64),
-                "U64" => return Some(CsrKeyScalar::U64),
-                _ => {}
-            }
-        }
-        if let Some(ctors) = fenv.nullary_enum_ctors(mname, ty) {
-            return Some(CsrKeyScalar::Enum(ctors));
-        }
-    }
-    if let Some(fv) = sample_val {
-        return match fv {
-            RelVal::Str(_) => Some(CsrKeyScalar::Str),
-            RelVal::Int(_) => Some(CsrKeyScalar::Int),
-            RelVal::Nat(_) => Some(CsrKeyScalar::Nat),
-            RelVal::Bool(_) => Some(CsrKeyScalar::Bool),
-            RelVal::Char(_) => Some(CsrKeyScalar::Char),
-            RelVal::Sym(_) => Some(CsrKeyScalar::Symbol),
-            RelVal::Con(cname, args) if args.is_empty() => {
-                let owner = fenv.ctor_owner.get(last_seg(cname))?;
-                let adt = fenv.datas.get(owner)?;
-                if !adt.ctors.is_empty() && adt.ctors.iter().all(|(_, fs)| fs.is_empty()) {
-                    Some(CsrKeyScalar::Enum(
-                        adt.ctors.iter().map(|(c, _)| c.clone()).collect(),
-                    ))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-    }
-    None
+    let ty = ty?;
+    let Type::Con(cp, _) = ty else { return None };
+    Some(match con_path_string(cp).as_str() {
+        "String" => CsrKeyScalar::Str,
+        "Int" => CsrKeyScalar::Int,
+        "Nat" => CsrKeyScalar::Nat,
+        "Bool" => CsrKeyScalar::Bool,
+        "Char" => CsrKeyScalar::Char,
+        "Symbol" => CsrKeyScalar::Symbol,
+        "I64" => CsrKeyScalar::I64,
+        "U64" => CsrKeyScalar::U64,
+        _ => CsrKeyScalar::Enum(fenv.nullary_enum_ctors(mname, ty)?),
+    })
 }
 
-fn infer_col_scalar(
-    fenv: &FiniteDomainEnv,
-    mname: &str,
-    col_ty: Option<&Type>,
+// The bucket array itself groups equal hashes. Keep just a slot number per
+// row until scatter, with no second hash pass or per-key row allocations.
+// The self-hosted encoder in cinch/rel/index uses the same first-visit order.
+fn encode_xidt(
     rows: &[RelVal],
-    col: &str,
-) -> Option<CsrKeyScalar> {
-    let sample = rows.first().and_then(|r| match r {
-        RelVal::Record { fields, .. } => fields.iter().find(|(k, _)| k == col).map(|(_, v)| v),
-        _ => None,
-    });
-    infer_type_or_val_scalar(fenv, mname, col_ty, sample)
-}
-
-fn encode_xidt_groups(n: usize, groups: &[(u64, Vec<u32>)]) -> Vec<u8> {
-    let want = if n < 2 { 4 } else { n * 2 };
-    let bcount = want.next_power_of_two().max(4);
-    let mask = (bcount - 1) as u64;
-    let total_bytes = 16 + bcount * 16 + n * 4;
-    let mut slab = vec![0u8; total_bytes];
-
-    slab[0..4].copy_from_slice(&CSR_MAGIC_U32.to_le_bytes());
-    slab[4..8].copy_from_slice(&(mask as u32).to_le_bytes());
-    slab[8..12].copy_from_slice(&(bcount as u32).to_le_bytes());
-    slab[12..16].copy_from_slice(&(n as u32).to_le_bytes());
-
-    let csr_base = 16 + bcount * 16;
-    let mut cur_start = 0u32;
-    for (kh, ids) in groups {
-        let clen = ids.len() as u32;
-        let mut slot = (*kh & mask) as usize;
-        for _ in 0..bcount {
-            let off = 16 + slot * 16;
-            let existing = u64::from_le_bytes(slab[off..off + 8].try_into().unwrap());
-            if existing == 0 {
-                slab[off..off + 8].copy_from_slice(&kh.to_le_bytes());
-                slab[off + 8..off + 12].copy_from_slice(&cur_start.to_le_bytes());
-                slab[off + 12..off + 16].copy_from_slice(&clen.to_le_bytes());
+    mut hash: impl FnMut(&RelVal) -> Option<u64>,
+) -> Option<Vec<u8>> {
+    let n = rows.len();
+    let capacity = n.checked_mul(2)?.max(4).checked_next_power_of_two()?;
+    let count = u32::try_from(capacity).ok()?;
+    let mask = count - 1;
+    let base = 16usize.checked_add(capacity.checked_mul(16)?)?;
+    let mut slab = vec![0u8; base.checked_add(n.checked_mul(4)?)?];
+    let mut slots = Vec::with_capacity(n);
+    for (word, value) in slab[..16].chunks_exact_mut(4).zip([CSR_MAGIC_U32, mask, count, n as u32]) {
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    for row in rows {
+        let key = hash(row)?;
+        if key == 0 { return None; }
+        let mut slot = key as u32 & mask;
+        // The load factor never exceeds 1/2, so an empty slot exists.
+        loop {
+            let at = 16 + slot as usize * 16;
+            let stored = u64::from_le_bytes(slab[at..at + 8].try_into().unwrap());
+            if stored == 0 || stored == key {
+                slab[at..at + 8].copy_from_slice(&key.to_le_bytes());
+                let start = &mut slab[at + 8..at + 12];
+                let size = u32::from_le_bytes(start[..].try_into().unwrap());
+                start.copy_from_slice(&(size + 1).to_le_bytes());
+                slots.push(slot);
                 break;
             }
-            slot = ((slot as u64 + 1) & mask) as usize;
+            slot = (slot + 1) & mask;
         }
-        for (j, &rid) in ids.iter().enumerate() {
-            let roff = csr_base + (cur_start as usize + j) * 4;
-            slab[roff..roff + 4].copy_from_slice(&rid.to_le_bytes());
-        }
-        cur_start += clen;
     }
-    slab
+
+    let mut next = 0u32;
+    for (id, slot) in slots.into_iter().enumerate() {
+        let at = 16 + slot as usize * 16;
+        let size_or_start = u32::from_le_bytes(slab[at + 8..at + 12].try_into().unwrap());
+        let used = u32::from_le_bytes(slab[at + 12..at + 16].try_into().unwrap());
+        let start = if used == 0 {
+            let start = next;
+            next += size_or_start;
+            slab[at + 8..at + 12].copy_from_slice(&start.to_le_bytes());
+            start
+        } else {
+            size_or_start
+        };
+        slab[at + 12..at + 16].copy_from_slice(&(used + 1).to_le_bytes());
+        let pos = base + (start + used) as usize * 4;
+        slab[pos..pos + 4].copy_from_slice(&(id as u32).to_le_bytes());
+    }
+    debug_assert_eq!(next as usize, n);
+    Some(slab)
 }
 
 fn encode_xidt_slab(col: &str, sc: &CsrKeyScalar, rows: &[RelVal]) -> Option<Vec<u8>> {
-    let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
-    for (idx, row) in rows.iter().enumerate() {
-        let RelVal::Record { fields, .. } = row else {
-            return None;
-        };
-        let (_, fv) = fields.iter().find(|(k, _)| k == col)?;
-        let kh = hash_rel_scalar(sc, fv)?;
-        if let Some((_, bucket)) = groups.iter_mut().find(|(gh, _)| *gh == kh) {
-            bucket.push(idx as u32);
-        } else {
-            groups.push((kh, vec![idx as u32]));
-        }
-    }
-    Some(encode_xidt_groups(rows.len(), &groups))
+    encode_xidt(rows, |row| {
+        let RelVal::Record { fields, .. } = row else { return None };
+        let (_, value) = fields.iter().find(|(k, _)| k == col)?;
+        hash_rel_scalar(sc, value)
+    })
 }
 
 fn encode_xidt_pair_slab(
@@ -5600,52 +5695,50 @@ fn encode_xidt_pair_slab(
     sc2: &CsrKeyScalar,
     rows: &[RelVal],
 ) -> Option<Vec<u8>> {
-    let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
-    for (idx, row) in rows.iter().enumerate() {
-        let RelVal::Record { fields, .. } = row else {
-            return None;
-        };
-        let (_, fv1) = fields.iter().find(|(k, _)| k == c1)?;
-        let (_, fv2) = fields.iter().find(|(k, _)| k == c2)?;
-        let kh1 = hash_rel_scalar(sc1, fv1)?;
-        let kh2 = hash_rel_scalar(sc2, fv2)?;
-        let kh = csr_hash_pair_u64(kh1, kh2);
-        if let Some((_, bucket)) = groups.iter_mut().find(|(gh, _)| *gh == kh) {
-            bucket.push(idx as u32);
-        } else {
-            groups.push((kh, vec![idx as u32]));
-        }
-    }
-    Some(encode_xidt_groups(rows.len(), &groups))
+    encode_xidt(rows, |row| {
+        let RelVal::Record { fields, .. } = row else { return None };
+        let (_, a) = fields.iter().find(|(k, _)| k == c1)?;
+        let (_, b) = fields.iter().find(|(k, _)| k == c2)?;
+        Some(csr_hash_pair_u64(hash_rel_scalar(sc1, a)?, hash_rel_scalar(sc2, b)?))
+    })
 }
 
 fn encode_xidt_tuple_fst_slab(sc: &CsrKeyScalar, rows: &[RelVal]) -> Option<Vec<u8>> {
-    let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
-    for (idx, row) in rows.iter().enumerate() {
-        let RelVal::Tuple(xs) = row else {
-            return None;
-        };
-        let fst = xs.first()?;
-        let kh = hash_rel_scalar(sc, fst)?;
-        if let Some((_, bucket)) = groups.iter_mut().find(|(gh, _)| *gh == kh) {
-            bucket.push(idx as u32);
-        } else {
-            groups.push((kh, vec![idx as u32]));
-        }
-    }
-    Some(encode_xidt_groups(rows.len(), &groups))
+    encode_xidt(rows, |row| {
+        let RelVal::Tuple(xs) = row else { return None };
+        hash_rel_scalar(sc, xs.first()?)
+    })
 }
 
-fn bytes_to_rodata_term(sp: Span, slab: &[u8]) -> Term {
-    let lits = slab
-        .iter()
-        .map(|b| Term::Int(b.to_string(), sp))
-        .collect();
-    mk_app(
-        mk_var(Some("__cinch_rel_b"), "from-u8s", sp),
-        vec![Term::List(lits, sp)],
-        sp,
-    )
+#[test]
+fn xidt_preserves_first_seen_groups_and_row_order_across_wraparound() {
+    // All three keys start at slot 15. Equal hashes must share one row range.
+    let keys = [31u64, 15, 31, 47, 15];
+    let rows = keys.map(|n| RelVal::Int(n.into()));
+    let mut hashes = keys.into_iter();
+    let slab = encode_xidt(&rows, |_| hashes.next()).unwrap();
+    let mut expected = Vec::new();
+    for word in [CSR_MAGIC_U32, 15, 16, 5] {
+        expected.extend(word.to_le_bytes());
+    }
+    for slot in 0..16 {
+        let (hash, start, len): (u64, u32, u32) = match slot {
+            15 => (31, 0, 2),
+            0 => (15, 2, 2),
+            1 => (47, 4, 1),
+            _ => (0, 0, 0),
+        };
+        expected.extend(hash.to_le_bytes());
+        expected.extend(start.to_le_bytes());
+        expected.extend(len.to_le_bytes());
+    }
+    for id in [0u32, 2, 1, 4, 3] {
+        expected.extend(id.to_le_bytes());
+    }
+    assert_eq!(slab, expected);
+    assert_eq!(encode_xidt(&[], |_| None).unwrap().len(), 80);
+    assert!(encode_xidt(&rows, |_| None).is_none());
+    assert!(encode_xidt(&rows, |_| Some(0)).is_none());
 }
 
 fn collect_rec_schemas(modules: &[Module]) -> HashMap<String, Vec<(String, Type)>> {
@@ -5770,30 +5863,31 @@ fn reify_rel_val(
     }
 }
 
+fn pair_label(a: &str, b: &str) -> String {
+    format!("{a}+{b}")
+}
+
+// Keep the declaration path intact. Only the table ABI needs a text label.
+#[derive(PartialEq, Eq)]
+enum IndexColumns {
+    Single(String),
+    Pair(String, String),
+}
+
 #[crate::grows_stack]
 fn collect_indexed_columns(
     scope: &ProbeScope<'_>,
     term: &Term,
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<(String, IndexColumns)>,
 ) {
-    match scope.probe(term) {
-        Some(IndexProbe::Single {
-            table_key, column, ..
-        }) => {
-            let pair = (table_key, column);
-            if !out.contains(&pair) {
-                out.push(pair);
-            }
+    if let Some(probe) = scope.probe(term) {
+        let request = match probe {
+            IndexProbe::Single { table_key, column, .. } => (table_key, IndexColumns::Single(column)),
+            IndexProbe::Pair { table_key, c1, c2, .. } => (table_key, IndexColumns::Pair(c1, c2)),
+        };
+        if !out.contains(&request) {
+            out.push(request);
         }
-        Some(IndexProbe::Pair {
-            table_key, c1, c2, ..
-        }) => {
-            let pair = (table_key, format!("{c1}+{c2}"));
-            if !out.contains(&pair) {
-                out.push(pair);
-            }
-        }
-        None => {}
     }
     match term {
         Term::App(f, args, _) => {
@@ -6123,7 +6217,7 @@ fn rewrite_csr_probes(
                 let sp = term.span();
                 let hk1 = synth_csr_hash_fn_term(sp, &sc1);
                 let hk2 = synth_csr_hash_fn_term(sp, &sc2);
-                let col_lit = Term::Str(format!("{c1}+{c2}"), sp);
+                let col_lit = Term::Str(pair_label(&c1, &c2), sp);
                 let p1 = mk_field_optic(&c1, sp);
                 let p2 = mk_field_optic(&c2, sp);
                 let want1 = rewrite_csr_probes(scope, specs, want);
@@ -6404,7 +6498,6 @@ fn ensure_rel_helper_imports(m: &mut Module) {
         ("data/query", "__cinch_rel_q"),
         ("data/table", "__cinch_rel_t"),
         ("data/array", "__cinch_rel_arr"),
-        ("data/bytes", "__cinch_rel_b"),
         ("meta/attr", "__cinch_rel_a"),
         ("data/reflect", "__cinch_rel_r"),
         ("data/machine", "__cinch_rel_m"),
@@ -6680,9 +6773,10 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             prov: None,
             query_memo: HashMap::new(),
             query_active: HashSet::new(),
-            query_exhausted: false,
+            failure: None,
         };
         let val_rv = ecx.eval(16_000, &site.mod_name, &[], &payload_term);
+        ecx.require_convergence(payload_term.span())?;
         let mem_rv = match &site.member {
             Some(ms) => RelVal::Option(Some(Box::new(RelVal::Str(ms.clone())))),
             None => RelVal::Option(None),
@@ -6923,7 +7017,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         prov: Some(&prov),
                         query_memo: HashMap::new(),
                         query_active: HashSet::new(),
-                        query_exhausted: false,
+                        failure: None,
                     };
                     let init_env = [TrackedEnv {
                         vars: Vec::new(),
@@ -6937,7 +7031,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         mi.span.col()
                     );
                     let rows = eval_tracked_rows(
-                        24_000,
+                        EXPRESSION_LIMIT,
                         &mut ecx,
                         &mi.mod_name,
                         &res,
@@ -7009,7 +7103,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         prov: Some(&prov),
                         query_memo: HashMap::new(),
                         query_active: HashSet::new(),
-                        query_exhausted: false,
+                        failure: None,
                     };
                     let init_env = [TrackedEnv {
                         vars: Vec::new(),
@@ -7018,7 +7112,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     }];
                     let body = wrap_locals_into_body(qd.span, &qd.locals, qd.body.clone());
                     let rows = eval_tracked_rows(
-                        24_000,
+                        EXPRESSION_LIMIT,
                         &mut ecx,
                         &qd.mod_name,
                         &res,
@@ -7056,7 +7150,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                                 prov: Some(&prov),
                                 query_memo: HashMap::new(),
                                 query_active: HashSet::new(),
-                                query_exhausted: false,
+                                failure: None,
                             };
                             let init_env = [TrackedEnv {
                                 vars: Vec::new(),
@@ -7064,7 +7158,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                                 label: String::new(),
                             }];
                             let rows = eval_tracked_rows(
-                                24_000,
+                                EXPRESSION_LIMIT,
                                 &mut ecx,
                                 &td.mod_name,
                                 &res,
@@ -7095,9 +7189,9 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                                 prov: Some(&prov),
                                 query_memo: HashMap::new(),
                                 query_active: HashSet::new(),
-                                query_exhausted: false,
+                                failure: None,
                             };
-                            let rows = coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], pairs_e));
+                            let rows = coerce_val_to_rows(ecx.eval(EXPRESSION_LIMIT, &td.mod_name, &[], pairs_e));
                             ecx.require_convergence(td.span)?;
                             rows
                         };
@@ -7128,11 +7222,12 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                                 prov: Some(&prov),
                                 query_memo: HashMap::new(),
                                 query_active: HashSet::new(),
-                                query_exhausted: false,
+                                failure: None,
                             };
                             let raw_rows =
-                                coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], src_e));
+                                coerce_val_to_rows(ecx.eval(EXPRESSION_LIMIT, &td.mod_name, &[], src_e));
                             let pfn = ecx.eval(16_000, &td.mod_name, &[], proj_e);
+                            ecx.require_convergence(td.span)?;
                             let ks: Vec<RelVal> = raw_rows
                                 .iter()
                                 .map(|r| ecx.apply_val(8_000, &td.mod_name, pfn.clone(), r.clone()))
@@ -7193,13 +7288,15 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     prov: Some(&prov),
                     query_memo: HashMap::new(),
                     query_active: HashSet::new(),
-                    query_exhausted: false,
+                    failure: None,
                 };
-                let src_rows = coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], src_e));
+                let src_rows = coerce_val_to_rows(ecx.eval(EXPRESSION_LIMIT, &td.mod_name, &[], src_e));
                 let pfn = ecx.eval(16_000, &td.mod_name, &[], proj_e);
+                ecx.require_convergence(td.span)?;
                 let mut seen: Vec<(RelVal, RelVal)> = Vec::new();
                 for r in src_rows {
                     let kv = ecx.apply_val(8_000, &td.mod_name, pfn.clone(), r.clone());
+                    ecx.require_convergence(td.span)?;
                     if let Some((_, prev_r)) = seen.iter().find(|(sk, _)| sk == &kv) {
                         if prev_r != &r {
                             return Err(Error::at(
@@ -7263,12 +7360,14 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 prov: Some(&prov),
                 query_memo: HashMap::new(),
                 query_active: HashSet::new(),
-                query_exhausted: false,
+                failure: None,
             };
             let kfn = ecx.eval(16_000, &td.mod_name, &[], key_e);
+            ecx.require_convergence(td.span)?;
             let mut seen: Vec<(RelVal, RelVal)> = Vec::new();
             for r in rows {
                 let kv = ecx.apply_val(8_000, &td.mod_name, kfn.clone(), r.clone());
+                ecx.require_convergence(td.span)?;
                 if let Some((_, prev_r)) = seen.iter().find(|(sk, _)| sk == &kv) {
                     if prev_r != &r {
                         return Err(Error::at(
@@ -7498,11 +7597,11 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     let record_scopes: HashMap<_, _> = modules.iter()
         .map(|m| (m.name.text.as_str(), value_scope(m, &record_names)))
         .collect();
-    let mut proj_cols: Vec<(String, String)> = Vec::new();
+    let mut proj_cols: Vec<(String, IndexColumns)> = Vec::new();
     for td in &tables {
         if let TableKind::OpenKeyed(key_e) | TableKind::CloseTotal(key_e, _) = &td.kind {
             if let Some(col) = extract_field_getter(key_e) {
-                let pair = (td.key.clone(), col);
+                let pair = (td.key.clone(), IndexColumns::Single(col));
                 if !proj_cols.contains(&pair) {
                     proj_cols.push(pair);
                 }
@@ -7568,49 +7667,24 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             if tk != &td.key {
                 continue;
             }
-            if let Some((c1, c2)) = col_spec.split_once('+') {
-                let col_ty1 = rec_fields.iter().find(|(c, _)| c == c1).map(|(_, t)| t);
-                let col_ty2 = rec_fields.iter().find(|(c, _)| c == c2).map(|(_, t)| t);
-                let Some(sc1) = infer_col_scalar(&finite_env, &td.mod_name, col_ty1, &rows, c1)
-                else {
-                    continue;
-                };
-                let Some(sc2) = infer_col_scalar(&finite_env, &td.mod_name, col_ty2, &rows, c2)
-                else {
-                    continue;
-                };
-                let Some(slab) = encode_xidt_pair_slab(c1, c2, &sc1, &sc2, &rows) else {
-                    continue;
-                };
-                idx_pairs.push(Term::Tuple(
-                    vec![
-                        Term::Str(col_spec.clone(), sp),
-                        bytes_to_rodata_term(sp, &slab),
-                    ],
-                    sp,
-                ));
-                csr_cols.push(CsrIndexEntry::Pair(c1.to_string(), c2.to_string(), sc1, sc2));
-            } else {
-                let col_ty = rec_fields
-                    .iter()
-                    .find(|(c, _)| c == col_spec)
-                    .map(|(_, t)| t);
-                let Some(sc) = infer_col_scalar(&finite_env, &td.mod_name, col_ty, &rows, col_spec)
-                else {
-                    continue;
-                };
-                let Some(slab) = encode_xidt_slab(col_spec, &sc, &rows) else {
-                    continue;
-                };
-                idx_pairs.push(Term::Tuple(
-                    vec![
-                        Term::Str(col_spec.clone(), sp),
-                        bytes_to_rodata_term(sp, &slab),
-                    ],
-                    sp,
-                ));
-                csr_cols.push(CsrIndexEntry::Single(col_spec.clone(), sc));
-            }
+            let scalar = |name: &str| {
+                let ty = rec_fields.iter().find(|(col, _)| col == name).map(|(_, ty)| ty);
+                declared_key_scalar(&finite_env, &td.mod_name, ty)
+            };
+            let (entry, label, slab) = match col_spec {
+                IndexColumns::Single(col) => {
+                    let Some(sc) = scalar(col) else { continue };
+                    let Some(slab) = encode_xidt_slab(col, &sc, &rows) else { continue };
+                    (CsrIndexEntry::Single(col.clone(), sc), col.clone(), slab)
+                }
+                IndexColumns::Pair(a, b) => {
+                    let (Some(x), Some(y)) = (scalar(a), scalar(b)) else { continue };
+                    let Some(slab) = encode_xidt_pair_slab(a, b, &x, &y, &rows) else { continue };
+                    (CsrIndexEntry::Pair(a.clone(), b.clone(), x, y), pair_label(a, b), slab)
+                }
+            };
+            idx_pairs.push(Term::Tuple(vec![Term::Str(label, sp), Term::Bytes(slab, sp)], sp));
+            csr_cols.push(entry);
         }
 
         let is_total = matches!(td.kind, TableKind::CloseTotal(_, _));
@@ -7625,16 +7699,10 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 Some(Type::Tuple(ts, _)) if !ts.is_empty() => Some(&ts[0]),
                 _ => None,
             };
-            let sample_elem = rows.first().and_then(|r| match r {
-                RelVal::Tuple(xs) => xs.first(),
-                _ => None,
-            });
-            if let Some(sc) =
-                infer_type_or_val_scalar(&finite_env, &td.mod_name, elem_ty, sample_elem)
-            {
+            if let Some(sc) = declared_key_scalar(&finite_env, &td.mod_name, elem_ty) {
                 if let Some(slab) = encode_xidt_tuple_fst_slab(&sc, &rows) {
                     idx_pairs.push(Term::Tuple(
-                        vec![Term::Str("#fst".into(), sp), bytes_to_rodata_term(sp, &slab)],
+                        vec![Term::Str("#fst".into(), sp), Term::Bytes(slab, sp)],
                         sp,
                     ));
                     equiv_scalar = Some(sc);

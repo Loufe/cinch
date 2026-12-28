@@ -1,5 +1,7 @@
 # A typed relational IR for Cinch
 
+[Follow-up measurements and decisions](relational-follow-ups.md) cover the recursive absence check, evaluator exhaustion, projection evidence and demand indexing.
+
 ## Why introduce a relational IR?
 
 **Compiler architecture · Implementation and verification**
@@ -110,6 +112,8 @@ Future caching across rounds of generation would need to account for new declara
 | Which field is projected? | Declaring type, field name and declared field type. |
 | Are two recursive demands equal? | Defining module, query name and an ordered tuple of argument values. The evaluator compares the tuple before assigning a memo slot. |
 | Are these rows equal? | The equality required by the operation. For structural records, compare corresponding fields independently of presentation order. |
+| Which index matches a probe? | Table identity and a whole-row, single-field or ordered pair key. Render a label only when calling the table library or explaining a plan. |
+| What identifies a generated binary literal? | Its exact bytes, including embedded zeros. The [index encoder](../compiler/cinch/rel/index.cinch) freezes the finished buffer once. [Measurements](relational-follow-ups.md#what-changed-in-index-compilation) compare it with the former list of integer expressions. |
 | What would a persistent cache need? | Stable interface identity, dependency versions and applicable check results. Rebuild local handles on import. |
 
 ### Two cases that a printed key cannot distinguish
@@ -140,14 +144,17 @@ Compute strongly connected components (SCCs) and schedule dependencies first. Th
 | --- | --- |
 | Union, projection, positive join | Adding rows preserves prior results under set inclusion when the scalar operations are stable. |
 | Filter or helper call | Account for every relation the predicate or helper reads. A filter that tests absence can invalidate prior rows. |
-| `none?`, `one`, `count`, grouping and collection | Treat as barriers under current rules. Evaluate the observed relation to completion in a lower stratum. |
+| Existence and absence | `any?` increases and `none?` decreases as rows arrive. Negation reverses a known direction. Only increasing observations may depend on the same component. |
+| `one`, `count`, grouping and collection | Evaluate the observed relation to completion in a lower stratum. Negation cannot remove this requirement. |
 | Lattice summary | Carry the ordering, identity and merge operation. A decreasing numerical minimum can represent increasing information under a reversed order. |
 
-A wrapper around `none?` can conceal a negative edge. Analysis follows saturated first-order source helpers in their defining module. It carries the caller’s reads through formal parameters and adds reads captured by the body. The [capture](../seed/tests/cinch/cinch_datalog/helper_capture.cinch) and [forwarding](../seed/tests/cinch/cinch_datalog/helper_parameter.cinch) tests show both cases. Opaque higher-order calls and recursive helper summaries beyond the active call chain remain limits of this analysis.
+A wrapper around `none?` can conceal a negative edge. Analysis follows saturated first-order source helpers in their defining module. It carries the caller’s reads through formal parameters and adds reads captured by the body. The [capture](../seed/tests/cinch/cinch_datalog/helper_capture.cinch) and [forwarding](../seed/tests/cinch/cinch_datalog/helper_parameter.cinch) tests show both cases. For a recursive group, [stratification](../compiler/cinch/rel/stratify.cinch) solves the summaries together until no argument or captured read gains a new direction. Opaque higher-order calls remain outside this analysis.
 
 ### Completion is a separate obligation
 
 Monotonicity alone does not ensure finite convergence. Both the compile-time query memo and the outer table loop require a stable round. If rows are still being added at round 128, it reports `E-META-CONVERGENCE` and emits no partial table. A long finite chain can hit this limit. The [finite recursive demand](../seed/tests/cinch/cinch_datalog/query_finite.cinch) requires more than the former 64 rounds. The [unbounded version](../seed/tests/cinch/cinch_datalog/query_unbounded.cinch) must be refused. Runtime library solvers have separate budgets.
+
+Within a round, running out of expression fuel reports `E-META-FUEL` at the operation that failed. The evaluator preserves the first diagnostic through guards, demand calls and tracked rows. A failed solve discards its pending table changes and derivations. Empty lists and unit values retain their ordinary meaning.
 
 ## Evaluation and physical planning
 

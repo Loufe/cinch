@@ -447,7 +447,7 @@ impl Encoder<'_> {
 
 fn term_span(term: &Term) -> ast::Span {
     match term {
-        Term::Int(_, s) | Term::Float(_, s) | Term::Str(_, s) | Term::Char(_, s) | Term::Sym(_, s) => *s,
+        Term::Int(_, s) | Term::Float(_, s) | Term::Str(_, s) | Term::Bytes(_, s) | Term::Char(_, s) | Term::Sym(_, s) => *s,
         _ => unreachable!("literal spans only"),
     }
 }

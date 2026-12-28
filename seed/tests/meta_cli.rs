@@ -426,13 +426,13 @@ fn relational_plans_distinguish_fused_filtered_and_dynamic_lookups() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cinch/cinch_datalog");
     let inspect = |name| ok(&dir, &["stats", "--explain-plan", name, "first_and_membership.cinch"]);
     let projected = inspect("projected");
-    assert!(projected.contains("first matching row via CSR"), "{projected}");
+    assert!(projected.contains("first matching row via index on"), "{projected}");
     assert!(projected.contains("entries.code"), "{projected}");
     let guarded = inspect("filtered");
     assert!(guarded.contains("generic call (first requires"), "{guarded}");
-    assert!(guarded.contains("all matching rows via CSR"), "{guarded}");
+    assert!(guarded.contains("all matching rows via index on"), "{guarded}");
     let scan = inspect("scan");
     assert!(scan.contains("by requires a direct static table"), "{scan}");
     let member = inspect("contains");
-    assert!(member.contains("whole-row equality via CSR"), "{member}");
+    assert!(member.contains("whole-row equality via index on"), "{member}");
 }

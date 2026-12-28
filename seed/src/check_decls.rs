@@ -794,7 +794,7 @@ fn for_each_child(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
         | ast::Term::Con(_)
         | ast::Term::Int(_, _)
         | ast::Term::Float(_, _)
-        | ast::Term::Str(_, _)
+        | ast::Term::Str(_, _) | ast::Term::Bytes(_, _)
         | ast::Term::Char(_, _) | ast::Term::Sym(_, _)
         | ast::Term::Unit(_)
         | ast::Term::Hole(_)
@@ -19511,7 +19511,7 @@ impl Checker {
                 ast::Term::Con(_)
                 | ast::Term::Int(_, _)
                 | ast::Term::Float(_, _)
-                | ast::Term::Str(_, _)
+                | ast::Term::Str(_, _) | ast::Term::Bytes(_, _)
                 | ast::Term::Char(_, _)
                 | ast::Term::Sym(_, _)
                 | ast::Term::Unit(_)
@@ -20143,7 +20143,7 @@ impl Checker {
             ast::Term::Con(_)
             | ast::Term::Int(_, _)
             | ast::Term::Float(_, _)
-            | ast::Term::Str(_, _)
+            | ast::Term::Str(_, _) | ast::Term::Bytes(_, _)
             | ast::Term::Char(_, _) | ast::Term::Sym(_, _)
             | ast::Term::Unit(_)
             | ast::Term::Hole(_)
@@ -20578,7 +20578,7 @@ impl Checker {
             ast::Term::Con(_)
             | ast::Term::Int(_, _)
             | ast::Term::Float(_, _)
-            | ast::Term::Str(_, _)
+            | ast::Term::Str(_, _) | ast::Term::Bytes(_, _)
             | ast::Term::Char(_, _)
             | ast::Term::Sym(_, _)
             | ast::Term::Unit(_)
@@ -31189,7 +31189,7 @@ fn render_formula_term(t: &ast::Term) -> String {
             ast::Term::Var(_)
             | ast::Term::Con(_)
             | ast::Term::Int(..)
-            | ast::Term::Str(..)
+            | ast::Term::Str(..) | ast::Term::Bytes(..)
             | ast::Term::Unit(_)
             | ast::Term::Proj(..) => render_formula_term(t),
             // A prefix application binds tighter than the operators.
@@ -33197,8 +33197,8 @@ impl<'a> FactWalk<'a> {
             ast::Term::Int(..) | ast::Term::Float(..) | ast::Term::Char(..) | ast::Term::Sym(..) | ast::Term::Unit(_)
             | ast::Term::Hole(_)
             | ast::Term::SpliceHole { .. } | ast::Term::SeqOp(..) => {}
-            ast::Term::Str(_, s) => {
-                // A string literal is a shared read-only constant (no
+            ast::Term::Str(_, s) | ast::Term::Bytes(_, s) => {
+                // Both literals are shared read-only constants (no
                 // allocation), so it is not an allocation site.
                 self.note_span(*s);
             }
@@ -33928,7 +33928,7 @@ fn is_fresh_unique_term(t: &ast::Term) -> bool {
         | ast::Term::Float(..)
         | ast::Term::Char(..)
         | ast::Term::Sym(..)
-        | ast::Term::Str(..)
+        | ast::Term::Str(..) | ast::Term::Bytes(..)
         | ast::Term::Unit(_) => true,
         ast::Term::Tuple(items, _) | ast::Term::List(items, _) => items.iter().all(is_fresh_unique_term),
         ast::Term::Map(items, _) => items.iter().all(|(k, v)| is_fresh_unique_term(k) && is_fresh_unique_term(v)),
@@ -34262,7 +34262,7 @@ impl<'a> AllocWalk<'a> {
             | ast::Term::Float(..)
             | ast::Term::Char(..)
             | ast::Term::Sym(..)
-            | ast::Term::Str(..)
+            | ast::Term::Str(..) | ast::Term::Bytes(..)
             | ast::Term::Unit(_)
             | ast::Term::Hole(_)
             | ast::Term::SpliceHole { .. }
@@ -34780,7 +34780,7 @@ fn term_uses_var(t: &ast::Term, name: &str) -> bool {
         | ast::Term::Float(..)
         | ast::Term::Char(..)
         | ast::Term::Sym(..)
-        | ast::Term::Str(..)
+        | ast::Term::Str(..) | ast::Term::Bytes(..)
         | ast::Term::Unit(_)
         | ast::Term::Hole(_)
         | ast::Term::SpliceHole { .. }
@@ -35430,7 +35430,7 @@ impl<'a> FipWalk<'a> {
             | ast::Term::Float(..)
             | ast::Term::Char(..)
             | ast::Term::Sym(..)
-            | ast::Term::Str(..)
+            | ast::Term::Str(..) | ast::Term::Bytes(..)
             | ast::Term::Unit(_)
             | ast::Term::Hole(_)
             | ast::Term::SpliceHole { .. }
@@ -38194,7 +38194,7 @@ impl Checker {
             ast::Term::Con(p) => f(&p.span()),
             ast::Term::Int(_, s)
             | ast::Term::Float(_, s)
-            | ast::Term::Str(_, s)
+            | ast::Term::Str(_, s) | ast::Term::Bytes(_, s)
             | ast::Term::Char(_, s) | ast::Term::Sym(_, s)
             | ast::Term::Unit(s)
             | ast::Term::Hole(s)
@@ -48657,7 +48657,7 @@ impl Checker {
             | ast::Term::Con(_)
             | ast::Term::Int(_, _)
             | ast::Term::Float(_, _)
-            | ast::Term::Str(_, _)
+            | ast::Term::Str(_, _) | ast::Term::Bytes(_, _)
             | ast::Term::Char(_, _) | ast::Term::Sym(_, _)
             | ast::Term::Unit(_)
             | ast::Term::Hole(_)
@@ -49297,7 +49297,7 @@ fn term_has_macro_call(t: &ast::Term) -> bool {
             | ast::Term::Con(_)
             | ast::Term::Int(_, _)
             | ast::Term::Float(_, _)
-            | ast::Term::Str(_, _)
+            | ast::Term::Str(_, _) | ast::Term::Bytes(_, _)
             | ast::Term::Char(_, _) | ast::Term::Sym(_, _)
             | ast::Term::Unit(_)
             | ast::Term::Hole(_)
@@ -49439,7 +49439,7 @@ fn stamp_term_spans(t: &mut ast::Term, site: &crate::lexer::ExpSite) {
         }
         ast::Term::Int(_, s)
         | ast::Term::Float(_, s)
-        | ast::Term::Str(_, s)
+        | ast::Term::Str(_, s) | ast::Term::Bytes(_, s)
         | ast::Term::Char(_, s) | ast::Term::Sym(_, s)
         | ast::Term::Unit(s)
         | ast::Term::Hole(s)

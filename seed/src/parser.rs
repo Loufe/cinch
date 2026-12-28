@@ -9171,7 +9171,7 @@ fn resolve_term(t: &mut Term, fix: &FixityTable) -> Result<()> {
         Term::Splice { body, .. } => resolve_term(body, fix)?,
         Term::MacroCall { .. }
         | Term::SpliceHole { .. }
-        | Term::Str(_, _)
+        | Term::Str(_, _) | Term::Bytes(..)
         | Term::Char(_, _)
         | Term::Sym(_, _)
         | Term::Unit(_)

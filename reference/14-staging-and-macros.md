@@ -945,6 +945,8 @@ Control replay via `CINCH_STAGE_MODE`: `refresh` (default) captures external sou
 
 ## Stratification, limits, and determinism
 
+A helper or a local binding can carry an existence test. The compiler follows that test to its use. For example, `if present rows then [] else [1]` observes absence when `present` returns `any? rows`. The false arm contributes the row. Double negation of existence is increasing. If both arms may contribute different rows, the compiler requires the observed relation to finish first.
+
 A compile-time rule cannot check that a table is empty and insert into that same table in one cycle, because adding the row immediately invalidates the `none?` condition that triggered it. Positive edges may cycle inside one stratum, while any negative or aggregate edge across a compile-time cycle fails with `E-META-STRATIFY` (and `compiler/TypeDecl` cannot cycle with type-introspection tables, `E-META-GEN-CYCLE`):
 
 <!-- cinch:reject contains="E-META-STRATIFY" -->
@@ -986,6 +988,7 @@ The engine interns symbols deterministically, hashes index keys with portable 64
 | --- | --- |
 | `E-QUERY-STRATIFY` | Negative or aggregate barrier (`none?`, `one`, `table/member`, `not (any? ...)`, `count`, `group-by`, `sort-by`, `query/to-list`, `query/to-set`) inside a recursive `query` SCC. |
 | `E-META-STRATIFY` | Negative or aggregate edge inside a compile-time `Table Open` / `meta insert` / `meta rule` dependency cycle. |
+| `E-META-FUEL` | A compile-time expression exhausted its evaluation budget. Inspect the reported operation and source location for deep or unbounded recursion. The compiler discards the incomplete solve. |
 | `E-META-CONVERGENCE` | A compile-time table stratum or recursive query still changed in round 128. Check the named tables for an unbounded rule or a chain that exceeds the round limit. |
 | `E-META-TARGET` | `meta insert` target is a dynamic expression rather than a static top-level `Table Open a` or `Table Equiv (a, a)` binding. |
 | `E-META-CONFLICT` | Conflicting unequal rows on the same key in `table/open-keyed`, `#[check-conflicts]` key collision, coherent `Const` collision, or duplicate `exclusive` wrapper. |

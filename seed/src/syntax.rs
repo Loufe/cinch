@@ -405,7 +405,7 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
         | Term::Con(_)
         | Term::Int(..)
         | Term::Float(..)
-        | Term::Str(..)
+        | Term::Str(..) | Term::Bytes(..)
         | Term::Char(..)
         | Term::Sym(..)
         | Term::Unit(_)

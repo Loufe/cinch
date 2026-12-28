@@ -2386,6 +2386,7 @@ impl Checker {
                 Ok((ECore::Lit(idx), ty))
             }
             ast::Term::Unit(_) => Ok((ECore::Unit, Ty::Unit)),
+            ast::Term::Bytes(buf, _) => Ok((ECore::ConstBytes(buf.clone()), Ty::Bytes)),
             ast::Term::Str(s, _span) => {
                 // A runtime `String` literal (D43's deferral closed):
                 // a shared read-only data-section constant over the D89
@@ -19374,7 +19375,7 @@ impl Checker {
         }
         let ast::Term::App(head, args, _) = body else { return false };
         if !matches!(&**head, ast::Term::Var(_))
-            || !args.iter().all(|a| is_syntactic_value(a) || matches!(a, ast::Term::Str(..)))
+            || !args.iter().all(|a| is_syntactic_value(a) || matches!(a, ast::Term::Str(..) | ast::Term::Bytes(..)))
         {
             return false;
         }
@@ -23576,7 +23577,7 @@ impl Checker {
                 ast::Term::Con(_)
                 | ast::Term::Int(_, _)
                 | ast::Term::Float(_, _)
-                | ast::Term::Str(_, _)
+                | ast::Term::Str(_, _) | ast::Term::Bytes(_, _)
                 | ast::Term::Char(_, _) | ast::Term::Sym(_, _)
                 | ast::Term::Unit(_)
                 | ast::Term::Hole(_)
@@ -23992,7 +23993,7 @@ impl Checker {
             ast::Term::Con(_)
             | ast::Term::Int(_, _)
             | ast::Term::Float(_, _)
-            | ast::Term::Str(_, _)
+            | ast::Term::Str(_, _) | ast::Term::Bytes(_, _)
             | ast::Term::Char(_, _) | ast::Term::Sym(_, _)
             | ast::Term::Unit(_)
             | ast::Term::Hole(_)
@@ -27734,16 +27735,9 @@ impl Checker {
         if name.source_spelling() != "pure" || name.local_binding().is_some() || name.resolved_binding().is_some() {
             return false;
         }
-        if name.scoped_reference().is_none()
-            && env.lookup(&name.text).is_none()
-            && self.constraint_pure(env).is_none()
-            && self
-                .local_seq_mode
-                .as_ref()
-                .is_some_and(|(_, d)| *d == self.lam_depth)
-        {
-            return true;
-        }
+        // A do block selects its own sequencing method, even if a
+        // different class declares pure in this module. An ordinary
+        // function imported under that name still shadows the provider.
         let value = if let Some(scope) = name.scoped_reference() {
             self.scoped_values(scope).into_iter().next()
         } else {
@@ -27751,6 +27745,10 @@ impl Checker {
             self.lookup_value(None, &name.text).ok()
         };
         match value {
+            Some(v) if name.scoped_reference().is_none()
+                && self.local_seq_mode.as_ref().is_some_and(|(_, d)| *d == self.lam_depth)
+                && v.name == "pure"
+                && matches!(v.kind, ValueKind::Method { .. }) => true,
             Some(v) => match &v.kind {
                 ValueKind::Method { .. } => v
                     .scheme
