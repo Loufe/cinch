@@ -604,6 +604,11 @@ impl Checker {
                 let argument = self.resolved_source_type(&arguments[0], scheme, vars, references, false)?;
                 return Some(format!("{} {argument}", class.name));
             }
+            if matches!(class.name.as_str(), "Apart" | "ReprInto") && arguments.len() == 2 {
+                let a0 = self.resolved_source_type(&arguments[0], scheme, vars, references, false)?;
+                let a1 = self.resolved_source_type(&arguments[1], scheme, vars, references, false)?;
+                return Some(format!("{} {a0} {a1}", class.name));
+            }
             return None;
         }
         if class.param_kinds.iter()

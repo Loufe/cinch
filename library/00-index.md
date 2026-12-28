@@ -1,6 +1,6 @@
 # Standard library (`cinch/stdlib`)
 
-Standard library API reference extracted from checked compiler interfaces across **552 modules** and **21,619 indexed declarations**. Published under [`/packages/stdlib/`](/packages/stdlib/) alongside the [package catalogue](/packages/).
+Standard library API reference extracted from checked compiler interfaces across **554 modules** and **21,775 indexed declarations**. Published under [`/packages/stdlib/`](/packages/stdlib/) alongside the [package catalogue](/packages/).
 
 <form class="doc-hoogle-box" action="/packages/search/" method="get" role="search">
 <label for="lib-index-search">Search by symbol name or type signature</label>
@@ -146,6 +146,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [data/concurrent/once-cell](data/concurrent/once-cell.md) | 7 | A thread-safe, write-once cell with single-compute deduplication across concurrent tasks. |
 | [data/concurrent/once-cell/kernel](data/concurrent/once-cell/kernel.md) | 9 | Single-source-of-truth sans-I/O state-transition kernel for `data/concurrent/once-cell`. |
 | [data/const](data/const.md) | 3 | A constant container that retains its first parameter while ignoring the mapped value parameter. |
+| [data/convert](data/convert.md) | 45 | Coherent lossless (`From`), reflexive (`As`, `into`, `via`), fallible (`TryFrom`, `try-into`), higher-kinded (`FromK`), and zero-cost representation (`ReprInto`, `retype`) conversions backed by apartness (`#`), `Prism`/`Iso` bitvector proofs, refinement upgrades, and thin-category coherence. |
 | [data/cookie-jar](data/cookie-jar.md) | 7 | An RFC 6265 cookie jar as an immutable value: store the cookies responses set and choose the cookies a request sends. |
 | [data/core](data/core.md) | 3 | Shared declarations for List, Option, and Result. Their public homes add operations and instances; this module breaks declaration-order cycles. |
 | [data/det/grow-counter](data/det/grow-counter.md) | 5 | Monotonic additive concurrent counter (`GrowCounter`). |
@@ -548,6 +549,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [meta/codemod](meta/codemod.md) | 19 | The contract for codemod plugins: syntax nodes in, edits out. |
 | [meta/compiler](meta/compiler.md) | 9 | Row builders for the writable `compiler/*` sinks, so a rule writes `diag/warning` instead of spelling the eight columns of a diagnostic row. |
 | [meta/derive](meta/derive.md) | 4 | Queries a deriver asks about the fields and constructors of a type. |
+| [meta/derive/convert](meta/derive/convert.md) | 0 | The visibility- and refinement-aware deriver behind `#[derive(Convert)]` and `deriving (Convert)`. |
 | [meta/derive/eq](meta/derive/eq.md) | 0 | The deriver behind `deriving (Eq)`. |
 | [meta/derive/finite](meta/derive/finite.md) | 0 | The deriver behind `deriving (Finite)`. |
 | [meta/derive/from-json](meta/derive/from-json.md) | 0 | The deriver behind `deriving (FromJSON)`. |

@@ -120,6 +120,7 @@ import cinch/infer/context (
   TypeContext, checked-class-type, context-kind, context-records, context-total-observation,
   context-type-families, env-proof-core-scope, field, root-name, runtime-constructors-complete
 )
+import cinch/infer/convert (attach-env-repr-graph, build-repr-graph)
 import cinch/infer/expr (check)
 import cinch/infer/imports (
   context-add-alias, context-promoted-fns, context-with-bisim-env, context-with-effects,
@@ -174,8 +175,10 @@ source-check-groups-with tuning imports vcfg graph rows classes families all con
     let linked = context-with-bisim-env registered clauses (context-with-effects new-effects kinds) in
     let coherent = if source-group-instances headers then check-instance-coherence (env-instances registered <> conditional-heads registered hash-map/empty) effects-store else effects-store in
     let (with-proofs, todos, proof-store) = register-group-source-proofs all classes linked families proofs registered coherent in
-    let (bindings, body-store) = cache-body-context with-proofs proof-store in
-    let (datas, data-store) = checked-data classes linked bindings headers [] body-store in
+    let (raw-bindings, body-store) = cache-body-context with-proofs proof-store in
+    let (datas, data-store) = checked-data classes linked raw-bindings headers [] body-store in
+    let all-data = datas <> run.run-data in
+    let bindings = attach-env-repr-graph (build-repr-graph all all-data raw-bindings) raw-bindings in
     let defaults = source-default-definitions headers (linked.source-classes) in
     let work-declarations = defaults <> runtime in
     let work-clauses = case defaults of [] -> clauses; first : rest -> clause-index (defaults <> all) in
@@ -187,7 +190,6 @@ source-check-groups-with tuning imports vcfg graph rows classes families all con
           check-body-work-parallel tuning classes linked families bindings work-clauses data-store (collect-body-work hash-map/empty work-clauses work-declarations []) initial-dicts
           else ([], initial-dicts) in
     let (_, checked) = merge-body-outcomes outcomes [] data-store in
-    let all-data = datas <> run.run-data in
     let (retained-sources, context-store) = case (env-proof-core-scope bindings).core-sources of
           Some actual -> (actual, checked)
           None -> (run.run-sources, add-error zero "checked Source group has no retained actual source context" checked) in
@@ -323,9 +325,10 @@ source-check-declarations tuning imports classes families all declarations prepa
       let linked = context-with-bisim-env bindings body-clauses (context-with-effects effects kinds) in
       let (datas, checked) = checked-data classes linked bindings base [] effect-store in
       let all-data = datas <> run.run-data in
+      let bindings1 = attach-env-repr-graph (build-repr-graph all all-data bindings) bindings in
       let data-sources = case datas of [] -> run.run-sources; first : rest -> with-core-source-declarations all-data (run.run-sources) in
-      let sources = extend-core-source-primitives (source-header-primitives base bindings) data-sources
-          prepared = SourceBodyRun linked bindings (run.run-outcomes) sources all-data (run.run-todos) checked (run.run-instances) (source-header-descriptions base (linked.source-classes) (run.run-descriptions)) (reverse effects <> run.run-effects) (reverse defaults <> run.run-defaults) (run.run-refinements) module-dict-table
+      let sources = extend-core-source-primitives (source-header-primitives base bindings1) data-sources
+          prepared = SourceBodyRun linked bindings1 (run.run-outcomes) sources all-data (run.run-todos) checked (run.run-instances) (source-header-descriptions base (linked.source-classes) (run.run-descriptions)) (reverse effects <> run.run-effects) (reverse defaults <> run.run-defaults) (run.run-refinements) module-dict-table
           ready = if store-error-count checked == 0 then source-publish-group [] prepared else prepared
       in source-check-waves tuning imports vcfg (data-graph all) rows classes families all contract-index body-clauses plan (source-plan-waves plan) ready
 source-module-families: ElaborationImports -> list/List Decl -> ConstructorFamilies
@@ -1104,7 +1107,7 @@ prepare-source-declarations-with authority imports initial prior-classes unkinde
   let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals base instance-kinds instance-store in
   let (runtime-kinds, runtime-store) = if initial then imported-runtime-class-kinds ordered-classes nominal-kinds nominal-store else (nominal-kinds, nominal-store) in
   let (family-kinds, family-store) = collect-family-metadata base runtime-kinds runtime-store in
-  let imported-classes = if initial then ("b.Io", KFun KRegion KType) : ("Copy", KFun KType KType) : ("Kernel", KFun KType KType) : ("Boxed", KFun KType KType) : ("Share", KFun KType KType) : ("Nonempty", KFun KType KType) : ("Direct", KFun KRow KType) : ("Concurrent", KFun KRow KType) : ("ParSafe", KFun KRow KType) : ("Runtime", KFun KRegion KType) : class-kinds ordered-classes family-kinds hash-map/empty [] else prior-classes in
+  let imported-classes = if initial then ("b.Io", KFun KRegion KType) : ("Copy", KFun KType KType) : ("Kernel", KFun KType KType) : ("Boxed", KFun KType KType) : ("Share", KFun KType KType) : ("Nonempty", KFun KType KType) : ("Direct", KFun KRow KType) : ("Concurrent", KFun KRow KType) : ("ParSafe", KFun KRow KType) : ("Runtime", KFun KRegion KType) : ("Apart", KFun KType (KFun KType KType)) : ("ReprInto", KFun KType (KFun KType KType)) : class-kinds ordered-classes family-kinds hash-map/empty [] else prior-classes in
   let classes = source-class-kinds ds family-kinds imported-classes in
   let aliases-checked = validate-refinements family-kinds base family-store in
   let (class-kinds, class-store) = collect-source-classes base classes family-kinds aliases-checked in

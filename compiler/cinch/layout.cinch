@@ -316,7 +316,7 @@ scalar-layout ptr-bytes name = if name == "Unit" then Some (0, 0, 1)
   else if elem name ["Usize", "Isize", "RawPtr", "Ptr", "Owned", "Borrowed", "MaybeNull", "Out"] then Some (0, ptr-bytes, ptr-bytes)
   else if elem name ["I64", "U64", "F64", "Symbol"] then Some (0, 8, 8)
   else if elem name ["Int", "Nat"] then Some (2, 8, 8)
-  else if name == "Bytes" then Some (1, 8, 8)
+  else if elem name ["Bytes", "String", "Array", "AtomicCell", "SelectCell"] then Some (1, ptr-bytes, ptr-bytes)
   else None
 
 #[diverges]
@@ -329,20 +329,33 @@ physical-layout word-bits layouts autos datas shapes seen d =
     Some payload -> (case unwrap-refined-carrier payload of
       UForall _ _ -> Ok (1, ptr-bytes, ptr-bytes)
       UQual _ _ -> Ok (1, ptr-bytes, ptr-bytes)
+      UFun _ _ -> Ok (1, ptr-bytes, ptr-bytes)
+      UFunEff _ _ _ -> Ok (1, ptr-bytes, ptr-bytes)
+      UUsageArrow _ _ -> Ok (1, ptr-bytes, ptr-bytes)
+      UTuple _ -> Ok (1, ptr-bytes, ptr-bytes)
       other-payload -> case head-name other-payload of
-        Some name -> (case scalar-layout ptr-bytes name of
-          Some physical -> Ok physical
-          None -> (case (requested name layouts, data-for name datas) of
-            (Some (Request at wrapper repr labels row), Some nested) | (repr == "unboxed") -> physical-layout word-bits layouts autos datas shapes (owner : seen) nested
-            (Some (Request at wrapper repr labels row), Some nested) | (repr == "niche") ->
-              (case niche-layout word-bits layouts autos datas shapes (owner : seen) nested of
-                Ok (word, ctors, dom) -> Ok (word, 8, 8)
-                Err msg -> Err msg)
-            (None, Some nested) | elem name autos ->
-              (case niche-layout word-bits layouts autos datas shapes (owner : seen) nested of
-                Ok (word, ctors, dom) -> Ok (word, 8, 8)
-                Err msg -> Err "repr(unboxed) requires a fixed single-word payload")
-            other -> Err "repr(unboxed) requires a fixed single-word payload"))
+        Some name ->
+          if name == owner || elem name seen then Err "repr(unboxed) has a recursive layout"
+          else (case scalar-layout ptr-bytes name of
+            Some physical -> Ok physical
+            None -> (case (requested name layouts, data-for name datas) of
+              (Some (Request at wrapper repr labels row), Some nested) | (repr == "unboxed") -> physical-layout word-bits layouts autos datas shapes (owner : seen) nested
+              (Some (Request at wrapper repr labels row), Some nested) | (repr == "niche") ->
+                (case niche-layout word-bits layouts autos datas shapes (owner : seen) nested of
+                  Ok (word, ctors, dom) -> Ok (word, 8, 8)
+                  Err msg -> Err msg)
+              (Some (Request _ _ repr _ _), _) | is-value-repr repr || is-c-repr-str repr ->
+                Err "repr(unboxed) requires a fixed single-word payload"
+              (None, Some nested) | elem name autos ->
+                (case niche-layout word-bits layouts autos datas shapes (owner : seen) nested of
+                  Ok (word, ctors, dom) -> Ok (word, 8, 8)
+                  Err msg -> Ok (1, ptr-bytes, ptr-bytes))
+              (_, Some nested) ->
+                (case core-data-layout nested of
+                  ValueData _ _ _ _ -> Err "repr(unboxed) requires a fixed single-word payload"
+                  CStructData _ _ _ _ -> Err "repr(unboxed) requires a fixed single-word payload"
+                  _ -> Ok (1, ptr-bytes, ptr-bytes))
+              other -> Err "repr(unboxed) requires a fixed single-word payload"))
         None -> Err "repr(unboxed) requires a fixed single-word payload")
 
 -- Boundary wrappers keep their heap object. Their payload has the single

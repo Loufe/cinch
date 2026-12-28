@@ -43,6 +43,7 @@ const BUILTIN_COMPILER_ATTRS: &[&str] = &[
     "total",
     "decreases",
     "repr",
+    "role",
     "inline",
     "noinline",
     "cold",
@@ -3837,10 +3838,12 @@ fn populate_meta_reflection(modules: &[Module], store: &mut BTreeMap<String, Vec
             continue;
         }
         let mname = &m.name.text;
+        let exports = collect_rel_module_exports(&m.decls);
         let mrow = RelVal::Record {
             con: Some("MetaModules".into()),
             fields: vec![
                 ("path".into(), RelVal::ModPath(mname.clone())),
+                ("exports".into(), RelVal::List(exports)),
                 (
                     "span".into(),
                     RelVal::SpanVal(m.span.line() as u64, m.span.col() as u64),
@@ -3850,6 +3853,111 @@ fn populate_meta_reflection(modules: &[Module], store: &mut BTreeMap<String, Vec
         push_unique_val(store.entry(canon_meta_table("modules")).or_default(), mrow);
         populate_decl_reflection(mname, &m.decls, store);
     }
+}
+
+fn collect_rel_module_exports(decls: &[Decl]) -> Vec<RelVal> {
+    let mut type_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut has_export = false;
+    fn scan_types(ds: &[Decl], tm: &mut BTreeMap<String, Vec<String>>, has_exp: &mut bool) {
+        for d in ds {
+            match d {
+                Decl::Attributed { inner, .. } => {
+                    scan_types(std::slice::from_ref(inner), tm, has_exp);
+                }
+                Decl::Export(_) => *has_exp = true,
+                Decl::Data(dd) => {
+                    let ms = match &dd.body {
+                        DataBody::Ctors(cs) => cs.iter().map(|c| c.name.text.clone()).collect(),
+                        DataBody::Record { fields, .. } => fields
+                            .iter()
+                            .filter_map(|f| f.as_field().map(|fi| fi.name.text.clone()))
+                            .collect(),
+                    };
+                    tm.insert(dd.name.text.clone(), ms);
+                }
+                _ => {}
+            }
+        }
+    }
+    scan_types(decls, &mut type_members, &mut has_export);
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if has_export {
+        fn walk_exp(
+            ds: &[Decl],
+            tm: &BTreeMap<String, Vec<String>>,
+            push: &mut dyn FnMut(String),
+        ) {
+            for d in ds {
+                match d {
+                    Decl::Attributed { inner, .. } => {
+                        walk_exp(std::slice::from_ref(inner), tm, push);
+                    }
+                    Decl::Export(items) => {
+                        for item in &items.items {
+                            match item {
+                                crate::ast::ExportItem::Name(n) => push(n.text.clone()),
+                                crate::ast::ExportItem::Member(p) => {
+                                    if let Some(last) = p.parts().last() {
+                                        push((*last).to_string());
+                                    }
+                                }
+                                crate::ast::ExportItem::Full(p) => {
+                                    if let Some(last) = p.parts().last() {
+                                        let n = (*last).to_string();
+                                        push(n.clone());
+                                        push(format!("{n}(..)"));
+                                        if let Some(ms) = tm.get(&n) {
+                                            for m in ms {
+                                                push(m.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                crate::ast::ExportItem::Module(_) => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk_exp(decls, &type_members, &mut push);
+    } else {
+        fn walk_all(
+            ds: &[Decl],
+            tm: &BTreeMap<String, Vec<String>>,
+            push: &mut dyn FnMut(String),
+        ) {
+            for d in ds {
+                match d {
+                    Decl::Attributed { inner, .. } => {
+                        walk_all(std::slice::from_ref(inner), tm, push);
+                    }
+                    Decl::Data(dd) => {
+                        let n = dd.name.text.clone();
+                        push(n.clone());
+                        push(format!("{n}(..)"));
+                        if let Some(ms) = tm.get(&n) {
+                            for m in ms {
+                                push(m.clone());
+                            }
+                        }
+                    }
+                    Decl::OpaqueType(o) => push(o.name.text.clone()),
+                    Decl::ValueSig { name, .. } => push(name.text.clone()),
+                    Decl::Equation { eq, .. } => push(eq.name.text.clone()),
+                    _ => {}
+                }
+            }
+        }
+        walk_all(decls, &type_members, &mut push);
+    }
+    out.into_iter().map(RelVal::Sym).collect()
 }
 
 fn populate_decl_reflection(

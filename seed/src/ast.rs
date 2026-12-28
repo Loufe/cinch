@@ -4883,7 +4883,19 @@ fn hyg_decl_scoped(d: &Decl, cx: &mut HygCx, sc: &mut HygScope) -> Result<Decl> 
             tf.params = params;
             Decl::TypeFamily(tf)
         }
-        Decl::TypeInstance(ti) => Decl::TypeInstance(ti.clone()),
+        Decl::TypeInstance(ti) => {
+            let mut ti = ti.clone();
+            if let Type::Con(fam, _) = hyg_type(&Type::Con(ti.family.clone(), ti.span), cx, sc)? {
+                ti.family = fam;
+            }
+            let mut args = Vec::with_capacity(ti.lhs_args.len());
+            for a in &ti.lhs_args {
+                args.push(hyg_type(a, cx, sc)?);
+            }
+            ti.lhs_args = args;
+            ti.rhs = hyg_type(&ti.rhs, cx, sc)?;
+            Decl::TypeInstance(ti)
+        }
         Decl::Effect(e) => {
             let mut e = e.clone();
             let type_start = sc.types.len();
@@ -5821,8 +5833,14 @@ pub fn subst_holes_decl(d: &Decl, vals: &[Term]) -> Decl {
         }
         Decl::Import(_) | Decl::Export(_) | Decl::Fixity(_)
         | Decl::Foreign(_) | Decl::Static(_) | Decl::OpaqueType(_)
-        | Decl::Prop(_) | Decl::TypeFamily(_) | Decl::TypeInstance(_)
+        | Decl::Prop(_) | Decl::TypeFamily(_)
         | Decl::Effect(_) => d.clone(),
+        Decl::TypeInstance(ti) => {
+            let mut ti = ti.clone();
+            ti.lhs_args = ti.lhs_args.iter().map(|a| subst_holes_type(a, vals)).collect();
+            ti.rhs = subst_holes_type(&ti.rhs, vals);
+            Decl::TypeInstance(ti)
+        }
         Decl::Data(data) => {
             let mut data = data.clone();
             data.body = match &data.body {
@@ -6441,8 +6459,13 @@ fn collect_decl_holes_inner(d: &mut Decl, holes: &mut Vec<HoleExpr>, name_holes:
         | Decl::OpaqueType(_)
         | Decl::Prop(_)
         | Decl::TypeFamily(_)
-        | Decl::TypeInstance(_)
         | Decl::Effect(_) => {}
+        Decl::TypeInstance(ti) => {
+            for a in &mut ti.lhs_args {
+                collect_type_holes(a, holes);
+            }
+            collect_type_holes(&mut ti.rhs, holes);
+        }
         Decl::ValueSig { name, ty, .. } => {
             lift_name_splice(name, holes, name_holes);
             collect_type_holes(ty, holes);

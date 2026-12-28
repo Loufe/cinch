@@ -5974,6 +5974,15 @@ impl Checker {
                             }
                         }
                     }
+                    if let Some(roles) = Self::parse_decl_role_attr(
+                        decl_attrs,
+                        data.params.len(),
+                        data.name.span,
+                        &data.name.text,
+                    )? {
+                        self.type_param_roles
+                            .insert(format!("{module}.{}", data.name.text), roles);
+                    }
                     match &data.body {
                         ast::DataBody::Ctors(ctors) => {
                             let mut references = Vec::new();
@@ -6230,6 +6239,15 @@ impl Checker {
                                 self.type_mults.insert((module.to_string(), o.name.text.clone()), m);
                             }
                         }
+                    }
+                    if let Some(roles) = Self::parse_decl_role_attr(
+                        decl_attrs,
+                        o.params.len(),
+                        o.name.span,
+                        &o.name.text,
+                    )? {
+                        self.type_param_roles
+                            .insert(format!("{module}.{}", o.name.text), roles);
                     }
                 }
                 ast::Decl::Codata(rec) => {
@@ -11682,7 +11700,7 @@ impl Checker {
                         ));
                     }
                 }
-                "derive" => {
+                "derive" | "role" => {
                     if site != AttrSite::TypeDecl {
                         return Err(Error::at(a.span, site.placement_error(&name)));
                     }
@@ -30900,6 +30918,7 @@ impl AttrSite {
                 _ => "`#[repr(...)]` attaches to a `data` or `record` declaration or to a field of a `repr(C)` record (attribute annotations specification section 4.1)".to_string(),
             },
             "derive" => "`#[derive(...)]` attaches to a `data` or `record` declaration".to_string(),
+            "role" => "`#[role(...)]` attaches to a `data`, `record`, or `opaque` type declaration".to_string(),
             "direct" => "`#[direct]` attaches only to an `effect` declaration whose handlers are tail-resumptive".to_string(),
             other => format!("`#[{other}]` is not admitted at this position (attribute annotations specification section 1.1)"),
         }
@@ -40344,23 +40363,49 @@ impl Checker {
                 return Err(err("repr(unboxed) requires one constructor with exactly one represented field".into()));
             }
             let (_, ty, _) = fields[0];
-            let fixed_word = match ty {
+            let mut unrefined_ty = ty;
+            while let Ty::Adt(n, a) = unrefined_ty {
+                if n.as_str() == "refined" && a.len() == 2 {
+                    unrefined_ty = &a[1];
+                } else {
+                    break;
+                }
+            }
+            if let Ty::Sigma { dom, cod, .. } = unrefined_ty {
+                if matches!(**cod, Ty::Prp(_)) {
+                    unrefined_ty = dom;
+                }
+            }
+            let fixed_word = match unrefined_ty {
                 Ty::Bool | Ty::Unit | Ty::Int | Ty::Nat | Ty::Bytes | Ty::Sym => true,
-                Ty::Forall { .. } | Ty::Qual { .. } => true,
+                Ty::Forall { .. }
+                | Ty::Qual { .. }
+                | Ty::Fun(..)
+                | Ty::Tuple(..)
+                | Ty::Ptr { .. } => true,
                 Ty::Prim(s) => !s.is_wide(),
                 Ty::Adt(name, _) => {
-                    let kind = self.lookup_known_type(name)?;
-                    let key = (kind.module.clone(), kind.name.clone());
-                    self.layout_recipes
-                        .get(&key)
-                        .is_some_and(|r| r.repr.unboxed || r.repr.niche)
-                        || self.niche_plans.contains_key(&key)
-                        || self
-                            .auto_niche_candidates
-                            .iter()
-                            .find(|(m, n, _)| m == &key.0 && n == &key.1)
-                            .cloned()
-                            .is_some_and(|(m, n, cspan)| self.try_auto_niche(&m, &n, cspan, stack).is_some())
+                    if matches!(name.as_str(), "String" | "Array") {
+                        true
+                    } else {
+                        let kind = self.lookup_known_type(name)?;
+                        let key = (kind.module.clone(), kind.name.clone());
+                        if (key.0 == recipe.module && key.1 == recipe.name) || stack.contains(&key) {
+                            return Err(err("repr(unboxed) has a recursive layout".into()));
+                        }
+                        if let Some(sub_recipe) = self.layout_recipes.get(&key).cloned() {
+                            if sub_recipe.repr.value || sub_recipe.repr.c_layout {
+                                false
+                            } else if sub_recipe.repr.unboxed {
+                                let _ = self.layout_of(&key.0, &key.1, stack)?;
+                                true
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    }
                 }
                 _ => false,
             };
@@ -40526,6 +40571,15 @@ impl Checker {
                     Error::at(span, "`FixedArray` byte size overflows u64".to_string())
                 })?;
                 Ok((total, eal.max(1)))
+            }
+            Ty::Adt(name, args) if name.as_str() == "refined" && args.len() == 2 => {
+                self.field_size_align(&args[1], span, stack)
+            }
+            Ty::Sigma { dom, cod, .. } if matches!(**cod, Ty::Prp(_)) => {
+                self.field_size_align(dom, span, stack)
+            }
+            Ty::Adt(name, _) if matches!(name.as_str(), "String" | "Array") => {
+                Ok((WORD_SIZE, WORD_ALIGN))
             }
             Ty::Adt(name, _) => {
                 let kind = self.lookup_known_type(name.as_str())?.clone();
@@ -40725,6 +40779,15 @@ impl Checker {
                     Error::at(span, "`FixedArray` byte size overflows u64".to_string())
                 })?;
                 Ok((total, eal.max(1)))
+            }
+            Ty::Adt(name, args) if name.as_str() == "refined" && args.len() == 2 => {
+                self.query_type_size_align(&args[1], span, stack)
+            }
+            Ty::Sigma { dom, cod, .. } if matches!(**cod, Ty::Prp(_)) => {
+                self.query_type_size_align(dom, span, stack)
+            }
+            Ty::Adt(name, _) if matches!(name.as_str(), "String" | "Array") => {
+                Ok((WORD_SIZE, WORD_ALIGN))
             }
             Ty::Adt(name, _) => {
                 let kind = self.lookup_known_type(name.as_str())?;
@@ -42779,6 +42842,7 @@ impl Checker {
             &indices[indices.partition_point(|&second| second <= first)..]
         }
 
+        self.check_convert_coherence()?;
         // Preserve the original (a, b) diagnostic order while excluding
         // pairs that default resolution can never compare.
         let mut candidates = HashMap::<&str, ClassPeers<'_>>::new();
@@ -42875,10 +42939,29 @@ impl Checker {
                 }
                 let ca = Checker::subst_full_class(&first.target, &map_a, &rows_a, &regs_a);
                 let cb = Checker::subst_full_class(&second.target, &map_b, &rows_b, &regs_b);
-                let conflict = self.uni.unify(
+                let unified = self.uni.unify(
                     &Ty::Adt(ca.class.into(), ca.args),
                     &Ty::Adt(cb.class.into(), cb.args),
                 ).is_ok();
+                let apart_refuted = unified && {
+                    let check_ctx = |ctx: &[InstCtx],
+                                     sub: &HashMap<String, Ty>,
+                                     rows: &HashMap<String, RowTail>,
+                                     regs: &HashMap<String, String>| {
+                        ctx.iter().any(|item| match item {
+                            InstCtx::Dict(_, rc) if rc.class == "Apart" && rc.args.len() == 2 => {
+                                let sub_rc = Checker::subst_full_class(rc, sub, rows, regs);
+                                let s0 = self.strip_outer_refine_ty(&self.uni.zonk(&sub_rc.args[0]));
+                                let s1 = self.strip_outer_refine_ty(&self.uni.zonk(&sub_rc.args[1]));
+                                s0 == s1
+                            }
+                            _ => false,
+                        })
+                    };
+                    check_ctx(&first.ctx, &map_a, &rows_a, &regs_a)
+                        || check_ctx(&second.ctx, &map_b, &rows_b, &regs_b)
+                };
+                let conflict = unified && !apart_refuted;
                 self.uni.rollback_to(trial);
                 if conflict {
                     let name_a = &first.name;
@@ -42889,6 +42972,377 @@ impl Checker {
                     )));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn parse_decl_role_attr(
+        decl_attrs: &[ast::Attribute],
+        arity: usize,
+        type_span: ast::Span,
+        type_name: &str,
+    ) -> Result<Option<Vec<Option<u8>>>> {
+        let Some(attr) = decl_attrs.iter().find(|a| a.name() == "role") else {
+            return Ok(None);
+        };
+        let raw = attr.args.as_deref().unwrap_or("").trim();
+        let parts: Vec<&str> = if raw.is_empty() {
+            Vec::new()
+        } else {
+            raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+        };
+        if parts.len() != arity {
+            return Err(Error::at(
+                attr.span,
+                format!(
+                    "`#[role(...)]` on `{type_name}` expects {arity} role argument(s), found {}",
+                    parts.len()
+                ),
+            ));
+        }
+        let mut out = Vec::with_capacity(arity);
+        for item in parts {
+            let role = match item {
+                "nominal" | "_" => None,
+                "representational" | "covariant" => Some(1),
+                "contravariant" => Some(2),
+                "phantom" => Some(3),
+                other => {
+                    return Err(Error::at(
+                        type_span,
+                        format!(
+                            "unknown `#[role(...)]` entry `{other}` on `{type_name}` (expected `nominal`, `_`, `representational`, or `phantom`)"
+                        ),
+                    ))
+                }
+            };
+            out.push(role);
+        }
+        Ok(Some(out))
+    }
+
+    fn emit_convert_lint(&mut self, module: &str, inst_name: &str, code: &'static str, span: ast::Span, msg: String) -> Result<()> {
+        let target_sym = crate::meta_tables::qualified_meta_symbol(module, inst_name);
+        let alt_code = code.replace('-', "_");
+        let allowed = [&code[..], alt_code.as_str()].iter().any(|c| {
+            self.meta_state.allow_lints.contains(&((*c).to_string(), None))
+                || self.meta_state.allow_lints.contains(&((*c).to_string(), Some(module.to_string())))
+                || self.meta_state.allow_lints.contains(&((*c).to_string(), Some(target_sym.clone())))
+        });
+        if allowed {
+            return Ok(());
+        }
+        let denied = [&code[..], alt_code.as_str()].iter().any(|c| {
+            self.meta_state.deny_lints.contains(&((*c).to_string(), None))
+                || self.meta_state.deny_lints.contains(&((*c).to_string(), Some(module.to_string())))
+                || self.meta_state.deny_lints.contains(&((*c).to_string(), Some(target_sym.clone())))
+        });
+        if denied {
+            return Err(Error::at(span, msg));
+        }
+        self.diags.push(Diagnostic {
+            code,
+            message: msg,
+            span,
+            informational: false,
+        });
+        Ok(())
+    }
+
+    fn check_convert_coherence(&mut self) -> Result<()> {
+        // 1. Validate explicit `#[role(...)]` against constructor field variance on non-opaque types.
+        let role_entries: Vec<(String, Vec<Option<u8>>)> = self
+            .type_param_roles
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, roles) in role_entries {
+            let Some((mname, tname)) = key.rsplit_once('.') else {
+                continue;
+            };
+            let Some(info) = self
+                .types
+                .get(tname)
+                .and_then(|ts| ts.iter().find(|t| t.module == mname))
+                .cloned()
+                .or_else(|| {
+                    self.qualified_types
+                        .get(&(mname.to_string(), tname.to_string()))
+                        .cloned()
+                })
+            else {
+                continue;
+            };
+            if info.opaque || info.ctors.is_empty() {
+                continue;
+            }
+            for (idx, role_opt) in roles.iter().enumerate() {
+                let Some(role) = *role_opt else { continue };
+                let mut acc_var: u8 = 0;
+                for (cname, _) in &info.ctors {
+                    let Ok(ctor) = self.ctor_of_type(&info, cname) else { continue };
+                    let ValueKind::Ctor {
+                        field_tys,
+                        field_erased,
+                        ty_params,
+                        ..
+                    } = &ctor.kind
+                    else {
+                        continue;
+                    };
+                    let Some(pname) = ty_params.get(idx) else { continue };
+                    for (fty, erased) in field_tys.iter().zip(field_erased) {
+                        if *erased {
+                            continue;
+                        }
+                        let fv = self.param_variance_in_ty(pname, 1, fty, 12);
+                        acc_var = if acc_var == 0 {
+                            fv
+                        } else if fv == 0 || acc_var == fv {
+                            acc_var
+                        } else {
+                            3
+                        };
+                    }
+                }
+                if role == 3 && acc_var != 0 {
+                    return Err(Error::plain(format!(
+                        "`#[role(phantom)]` on `{tname}` parameter #{} is unsound because the parameter occurs in a represented constructor field",
+                        idx + 1
+                    )));
+                }
+                if role == 1 && !(acc_var == 0 || acc_var == 1) {
+                    return Err(Error::plain(format!(
+                        "`#[role(representational)]` on `{tname}` parameter #{} is unsound because the parameter occurs in a contravariant, nominal, or refined position",
+                        idx + 1
+                    )));
+                }
+                if role == 2 && !(acc_var == 0 || acc_var == 2) {
+                    return Err(Error::plain(format!(
+                        "`#[role(contravariant)]` on `{tname}` parameter #{} is unsound because the parameter occurs in a covariant, nominal, or refined position",
+                        idx + 1
+                    )));
+                }
+            }
+        }
+
+        // 2. `E-CONVERT-REFL` on `From` and `TryFrom` instances (with inductive premise exemption).
+        for inst in &self.instance_list {
+            let is_from = matches!(inst.target.class.as_str(), "data/convert.From" | "From");
+            let is_try_from =
+                matches!(inst.target.class.as_str(), "data/convert.TryFrom" | "TryFrom");
+            if (!is_from && !is_try_from) || inst.target.args.len() != 2 {
+                continue;
+            }
+            if self.imported_modules.contains(&inst.module) {
+                continue;
+            }
+            let trial = self.uni.snapshot();
+            let mut fresh = HashMap::new();
+            for p in &inst.params {
+                fresh.insert(p.clone(), self.uni.fresh());
+            }
+            for (p, _) in &inst.val_params {
+                fresh.insert(p.clone(), self.uni.fresh_idx());
+            }
+            for p in &inst.prop_params {
+                fresh.insert(p.clone(), self.uni.fresh_prop());
+            }
+            let target =
+                Self::subst_full_class(&inst.target, &fresh, &HashMap::new(), &HashMap::new());
+            let s0 = self.strip_outer_refine_ty(&target.args[0]);
+            let t0 = self.strip_outer_refine_ty(&target.args[1]);
+            let unified = self.uni.unify(&s0, &t0).is_ok();
+            let inductive_ok = unified
+                && inst.ctx.iter().any(|item| match item {
+                    InstCtx::Dict(_, rc) if rc.args.len() == 2 => {
+                        let sub_rc = Self::subst_full_class(
+                            rc,
+                            &fresh,
+                            &HashMap::new(),
+                            &HashMap::new(),
+                        );
+                        let a0 = self.strip_outer_refine_ty(&self.uni.zonk(&sub_rc.args[0]));
+                        let a1 = self.strip_outer_refine_ty(&self.uni.zonk(&sub_rc.args[1]));
+                        matches!(
+                            rc.class.as_str(),
+                            "Apart"
+                                | "data/convert.From"
+                                | "From"
+                                | "data/convert.TryFrom"
+                                | "TryFrom"
+                        ) && a0 == a1
+                    }
+                    _ => false,
+                });
+            self.uni.rollback_to(trial);
+            if unified && !inductive_ok {
+                let cls_short = if is_from { "From" } else { "TryFrom" };
+                return Err(Error::at(
+                    ast::Span::new(1, 1),
+                    format!(
+                        "E-CONVERT-REFL: `{cls_short}` instance `{}` cannot be reflexive (identity conversions are owned by `As` via `As_Refl`)",
+                        inst.name
+                    ),
+                ));
+            }
+        }
+
+        // 3. `W-CONVERT-CYCLE` (`convert-cycle`) & `W-CONVERT-DIAMOND` (`convert-diamond`) over concrete `From` edges.
+        #[derive(Clone)]
+        struct FromEdge {
+            src: String,
+            dst: String,
+            src_ty: Ty,
+            dst_ty: Ty,
+            local: bool,
+            module: String,
+            name: String,
+            span: ast::Span,
+        }
+        let mut edges: Vec<FromEdge> = Vec::new();
+        let mut isos: HashSet<(String, String)> = HashSet::new();
+        let mut commutes: HashSet<(String, String, String)> = HashSet::new();
+        for inst in &self.instance_list {
+            let local = !self.imported_modules.contains(&inst.module);
+            if matches!(inst.target.class.as_str(), "data/convert.From" | "From")
+                && inst.target.args.len() == 2
+                && inst.params.is_empty()
+            {
+                let s_ty = self.uni.zonk(&inst.target.args[0]);
+                let t_ty = self.uni.zonk(&inst.target.args[1]);
+                let s_key = s_ty.to_string();
+                let t_key = t_ty.to_string();
+                if s_key != t_key {
+                    edges.push(FromEdge {
+                        src: s_key,
+                        dst: t_key,
+                        src_ty: s_ty,
+                        dst_ty: t_ty,
+                        local,
+                        module: inst.module.clone(),
+                        name: inst.name.clone(),
+                        span: ast::Span::new(1, 1),
+                    });
+                }
+            } else if matches!(inst.target.class.as_str(), "data/convert.Iso" | "Iso")
+                && inst.target.args.len() == 2
+            {
+                let a = self.uni.zonk(&inst.target.args[0]).to_string();
+                let b = self.uni.zonk(&inst.target.args[1]).to_string();
+                isos.insert((a.clone(), b.clone()));
+                isos.insert((b, a));
+            } else if matches!(
+                inst.target.class.as_str(),
+                "data/convert.FromCommutes" | "FromCommutes"
+            ) && inst.target.args.len() == 3
+            {
+                let a = self.uni.zonk(&inst.target.args[0]).to_string();
+                let b = self.uni.zonk(&inst.target.args[1]).to_string();
+                let c = self.uni.zonk(&inst.target.args[2]).to_string();
+                commutes.insert((a, b, c));
+            }
+        }
+        if !edges.iter().any(|e| e.local) {
+            return Ok(());
+        }
+        // Transitive closure of `From` edges
+        let mut reached: HashSet<(String, String)> =
+            edges.iter().map(|e| (e.src.clone(), e.dst.clone())).collect();
+        loop {
+            let mut added = Vec::new();
+            for (a, b) in &reached {
+                for e in &edges {
+                    if &e.src == b && !reached.contains(&(a.clone(), e.dst.clone())) {
+                        added.push((a.clone(), e.dst.clone()));
+                    }
+                }
+            }
+            if added.is_empty() {
+                break;
+            }
+            let before = reached.len();
+            reached.extend(added);
+            if reached.len() == before {
+                break;
+            }
+        }
+        let mut reported_cycles: HashSet<(String, String)> = HashSet::new();
+        let mut pending_lints: Vec<(String, String, &'static str, ast::Span, String)> = Vec::new();
+        for e in &edges {
+            if !e.local {
+                continue;
+            }
+            let key = if e.src <= e.dst {
+                (e.src.clone(), e.dst.clone())
+            } else {
+                (e.dst.clone(), e.src.clone())
+            };
+            if reached.contains(&(e.dst.clone(), e.src.clone()))
+                && !isos.contains(&(e.src.clone(), e.dst.clone()))
+                && reported_cycles.insert(key)
+            {
+                pending_lints.push((
+                    e.module.clone(),
+                    e.name.clone(),
+                    "convert-cycle",
+                    e.span,
+                    format!(
+                        "W-CONVERT-CYCLE: conversion cycle involving `{}` and `{}` has no `Iso` witness",
+                        e.src, e.dst
+                    ),
+                ));
+            }
+        }
+        let mut reported_diamonds: HashSet<(String, String, String)> = HashSet::new();
+        for ab in &edges {
+            for bc in &edges {
+                if ab.dst != bc.src || ab.src == bc.dst {
+                    continue;
+                }
+                for ac in &edges {
+                    if ac.src != ab.src || ac.dst != bc.dst {
+                        continue;
+                    }
+                    if !ab.local && !bc.local && !ac.local {
+                        continue;
+                    }
+                    let tri = (ab.src.clone(), ab.dst.clone(), bc.dst.clone());
+                    if commutes.contains(&tri) || !reported_diamonds.insert(tri.clone()) {
+                        continue;
+                    }
+                    let empty_scope: &[(LocalId, ClassApp)] = &[];
+                    let repr_id = {
+                        let u = self.uni.0.borrow();
+                        self.repr_into_holds(&ac.src_ty, &ac.dst_ty, empty_scope, &u, 16)
+                            && self.repr_into_holds(&ab.src_ty, &ab.dst_ty, empty_scope, &u, 16)
+                            && self.repr_into_holds(&bc.src_ty, &bc.dst_ty, empty_scope, &u, 16)
+                    };
+                    if repr_id {
+                        continue;
+                    }
+                    let anchor = if ac.local {
+                        ac
+                    } else if ab.local {
+                        ab
+                    } else {
+                        bc
+                    };
+                    pending_lints.push((
+                        anchor.module.clone(),
+                        anchor.name.clone(),
+                        "convert-diamond",
+                        anchor.span,
+                        format!(
+                            "W-CONVERT-DIAMOND: conversion diamond `{} -> {} -> {}` vs direct `{} -> {}` has no `FromCommutes {} {} {}` proof",
+                            ab.src, ab.dst, bc.dst, ab.src, bc.dst, ab.src, ab.dst, bc.dst
+                        ),
+                    ));
+                }
+            }
+        }
+        for (m, n, code, sp, msg) in pending_lints {
+            self.emit_convert_lint(&m, &n, code, sp, msg)?;
         }
         Ok(())
     }
@@ -43371,6 +43825,16 @@ impl Checker {
                         ast::OpenScope::Package => "Package".to_string(),
                         ast::OpenScope::World => "World".to_string(),
                     }),
+                    roles: self.type_param_roles.get(&format!("{}.{}", d.module, d.name)).map(|rs| {
+                        rs.iter()
+                            .map(|r| match r {
+                                Some(1) => "representational".to_string(),
+                                Some(2) => "contravariant".to_string(),
+                                Some(3) => "phantom".to_string(),
+                                _ => "nominal".to_string(),
+                            })
+                            .collect()
+                    }),
                 });
                 // Computed layout facts (attribute annotations
                 // specification section 4.3): part of the contract
@@ -43430,6 +43894,7 @@ impl Checker {
                     share: false,
                     mult: None,
                     open_scope: None,
+                    roles: None,
                 });
             } else if let Some(ta) = self
                 .qualified_type_aliases
@@ -43441,7 +43906,7 @@ impl Checker {
                         parameters: contract.parameters, kind: contract.kind, refinement: contract.refinement,
                         ctors: Vec::new(), fields: Vec::new(), ownership: None,
                         exposure: exposure_of(d),
-                        capability: false, share: false, mult: None, open_scope: None,
+                        capability: false, share: false, mult: None, open_scope: None, roles: None,
                     });
                 }
                 let expanded = self
@@ -44206,7 +44671,7 @@ pub(crate) fn check_program_with_interface_hashes(
         module_preludes,
     )?;
     for d in &diags {
-        if d.code == "proof-todo" || d.code == "redundant-diverges" || d.code == "redundant-pattern" || (d.informational && d.code == "meta-wrap") {
+        if matches!(d.code, "proof-todo" | "redundant-diverges" | "redundant-pattern" | "convert-cycle" | "convert-diamond") || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -44243,7 +44708,7 @@ pub(crate) fn check_program_with_interface_hashes_owned(
     finalize_global_allocator(&mut program, &safety_records, &mut report.safety)?;
     contract_facts(&safety_records, &mut program);
     for d in &diags {
-        if d.code == "proof-todo" || d.code == "redundant-diverges" || d.code == "redundant-pattern" || (d.informational && d.code == "meta-wrap") {
+        if matches!(d.code, "proof-todo" | "redundant-diverges" | "redundant-pattern" | "convert-cycle" | "convert-diamond") || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -44267,7 +44732,7 @@ pub(crate) fn check_program_with_interface_hashes_source(
             scx, wit, profile, None, None, module_preludes, true)?;
     let checked = finish_prepared_source(prepared, &interfaces.interfaces, &mut report)?;
     for diagnostic in diagnostics {
-        if diagnostic.code == "proof-todo" || diagnostic.code == "redundant-diverges" || diagnostic.code == "redundant-pattern" {
+        if matches!(diagnostic.code, "proof-todo" | "redundant-diverges" | "redundant-pattern" | "convert-cycle" | "convert-diamond") {
             eprintln!("warning: {}", diagnostic.message);
         }
     }
@@ -47353,7 +47818,7 @@ impl Checker {
         let defined = |owner: &str, name: &str| match r.kind {
             ast::RefKind::Value => self.syntax_value_declared(owner, name),
             ast::RefKind::Type => (owner == "<builtin>" && (builtin_type_name(name)
-                || matches!(name, "Copy" | "Share" | "Kernel" | "Boxed" | "Represent")
+                || matches!(name, "Copy" | "Share" | "Kernel" | "Boxed" | "Represent" | "Apart" | "ReprInto")
                 || self.qualified_type_aliases.contains_key(&("<builtin>".to_string(), name.to_string()))))
                 || self.types.get(name).is_some_and(|ts| ts.iter().any(|t| t.module == owner && t.name == name))
                 || self.qualified_type_aliases.contains_key(&(owner.to_string(), name.to_string())),
@@ -47447,7 +47912,7 @@ impl Checker {
         let mut scope = ast::GlobalScope::new(module);
         for name in [
             "Copy", "Share", "Kernel", "Boxed", "Runtime", "Direct", "Concurrent", "ParSafe",
-            "Represent", "True", "False",
+            "Represent", "Apart", "ReprInto", "True", "False",
         ] {
             scope.insert(ast::RefKind::Type, vec![name.into()], "<builtin>", name);
         }
@@ -54646,7 +55111,21 @@ impl Checker {
                 let exports = self
                     .module_surface
                     .get(mname)
-                    .map(|surf| surf.keys().cloned().map(MetaValue::Symbol).collect())
+                    .map(|surf| {
+                        let mut list = Vec::new();
+                        for k in surf.keys() {
+                            list.push(MetaValue::Symbol(k.clone()));
+                            if self
+                                .qualified_types
+                                .get(&(mname.clone(), k.clone()))
+                                .is_some_and(|tk| !tk.opaque && !tk.ctors.is_empty())
+                                && !self.type_export_abstract(mname, k)
+                            {
+                                list.push(MetaValue::Symbol(format!("{k}(..)")));
+                            }
+                        }
+                        list
+                    })
                     .unwrap_or_default();
                 engine.insert_fact(
                     tid,
@@ -54764,6 +55243,29 @@ impl Checker {
                                 MetaValue::Span(a.span.line(), a.span.col()),
                             ],
                         );
+                        if a.name() == "repr" {
+                            if let Some(raw) = a.args.as_deref() {
+                                for flag in raw.split(',').map(str::trim) {
+                                    let extra = match flag {
+                                        "unboxed" => Some("repr-unboxed"),
+                                        "transparent" => Some("repr-transparent"),
+                                        _ => None,
+                                    };
+                                    if let Some(extra_name) = extra {
+                                        engine.insert_fact(
+                                            tid,
+                                            &[
+                                                MetaValue::Symbol(sym.clone()),
+                                                MetaValue::String(extra_name.to_string()),
+                                                MetaValue::List(Vec::new()),
+                                                MetaValue::ModulePath(module.clone()),
+                                                MetaValue::Span(a.span.line(), a.span.col()),
+                                            ],
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     Self::insert_attr_row(engine, &sym, None, module, a);
                 }
@@ -55093,6 +55595,9 @@ impl Checker {
         }
         if let Some(ss) = self.sigs.get(short).and_then(|v| v.first()) {
             return format!("{}.{}", ss.module, ss.name);
+        }
+        if short == "Convert" {
+            return "data/convert.Convert".to_string();
         }
         joined
     }
@@ -55863,29 +56368,72 @@ impl Checker {
         if include_frozen_sources {
             if let Some(idx_tid) = engine.registry.id_of("compiler/InstanceIndex") {
                 #[crate::grows_stack]
-                fn format_ty_coherence_arg(ty: &Ty) -> String {
+                fn format_ty_coherence_arg(ty: &Ty, var_ids: &mut Vec<String>) -> String {
+                    fn intern_var(key: String, var_ids: &mut Vec<String>) -> String {
+                        if let Some(pos) = var_ids.iter().position(|v| v == &key) {
+                            format!("_{pos}")
+                        } else {
+                            let pos = var_ids.len();
+                            var_ids.push(key);
+                            format!("_{pos}")
+                        }
+                    }
+                    fn ty_var_key(ty: &Ty) -> Option<String> {
+                        match ty {
+                            Ty::Param(n) => Some(format!("p:{n}")),
+                            Ty::Meta(m) => Some(format!("m:{}", m.0)),
+                            _ => None,
+                        }
+                    }
                     match ty {
-                        Ty::Param(_) | Ty::Meta(_) => "_".to_string(),
-                        Ty::Via(inner, _) => format_ty_coherence_arg(inner),
+                        Ty::Param(_) | Ty::Meta(_) => intern_var(ty_var_key(ty).unwrap(), var_ids),
+                        Ty::Via(inner, _) => format_ty_coherence_arg(inner, var_ids),
                         Ty::Adt(id, args) => {
-                            if args.is_empty() || args.iter().all(|a| matches!(a, Ty::Param(_) | Ty::Meta(_))) {
+                            let all_distinct_vars = !args.is_empty() && {
+                                let mut seen = std::collections::HashSet::new();
+                                args.iter().all(|a| ty_var_key(a).is_some_and(|k| seen.insert(k)))
+                            };
+                            if args.is_empty() || all_distinct_vars {
+                                for a in args {
+                                    if let Some(k) = ty_var_key(a) {
+                                        let _ = intern_var(k, var_ids);
+                                    }
+                                }
                                 id.to_string()
                             } else {
-                                let subs: Vec<String> = args.iter().map(format_ty_coherence_arg).collect();
+                                let subs: Vec<String> = args
+                                    .iter()
+                                    .map(|a| format_ty_coherence_arg(a, var_ids))
+                                    .collect();
                                 format!("({id} {})", subs.join(" "))
                             }
                         }
                         Ty::App(f, args) => {
-                            let head = format_ty_coherence_arg(f);
-                            if args.is_empty() || args.iter().all(|x| matches!(x, Ty::Param(_) | Ty::Meta(_))) {
+                            let head = format_ty_coherence_arg(f, var_ids);
+                            let all_distinct_vars = !args.is_empty() && {
+                                let mut seen = std::collections::HashSet::new();
+                                args.iter().all(|a| ty_var_key(a).is_some_and(|k| seen.insert(k)))
+                            };
+                            if args.is_empty() || all_distinct_vars {
+                                for a in args {
+                                    if let Some(k) = ty_var_key(a) {
+                                        let _ = intern_var(k, var_ids);
+                                    }
+                                }
                                 head
                             } else {
-                                let subs: Vec<String> = args.iter().map(format_ty_coherence_arg).collect();
+                                let subs: Vec<String> = args
+                                    .iter()
+                                    .map(|a| format_ty_coherence_arg(a, var_ids))
+                                    .collect();
                                 format!("({head} {})", subs.join(" "))
                             }
                         }
                         Ty::Tuple(ts) => {
-                            let subs: Vec<String> = ts.iter().map(format_ty_coherence_arg).collect();
+                            let subs: Vec<String> = ts
+                                .iter()
+                                .map(|a| format_ty_coherence_arg(a, var_ids))
+                                .collect();
                             format!("(Tuple {})", subs.join(" "))
                         }
                         _ => format!("{ty}"),
@@ -55897,13 +56445,36 @@ impl Checker {
                     if !inst.implicit || inst.base || inst.resolve_ladder.is_some() || self.embedded_modules.contains(&inst.module) {
                         continue;
                     }
-                    let head_ty = inst
+                    let mut var_ids = Vec::new();
+                    let mut parts: Vec<String> = inst
                         .target
                         .args
                         .iter()
-                        .map(format_ty_coherence_arg)
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                        .map(|a| format_ty_coherence_arg(a, &mut var_ids))
+                        .collect();
+                    let mut guards = Vec::new();
+                    for item in &inst.ctx {
+                        match item {
+                            InstCtx::Dict(_, app)
+                                if (app.class == "Apart" || app.class.ends_with(".Apart") || app.class.ends_with("/Apart"))
+                                    && app.args.len() == 2 =>
+                            {
+                                let mut a = format_ty_coherence_arg(&app.args[0], &mut var_ids);
+                                let mut b = format_ty_coherence_arg(&app.args[1], &mut var_ids);
+                                if b < a {
+                                    std::mem::swap(&mut a, &mut b);
+                                }
+                                guards.push(format!("[apart:{a}#{b}]"));
+                            }
+                            InstCtx::Oblig(PropOblig::Pred(p)) => {
+                                guards.push(format!("[pred:{p}]"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    guards.sort();
+                    parts.extend(guards);
+                    let head_ty = parts.join(" ");
                     let sym = format!("{}.{}", inst.module, inst.name);
                     engine
                         .join_lattice_fact(
@@ -57259,8 +57830,11 @@ impl Checker {
                         | ast::Decl::OpenData(_)
                         | ast::Decl::OpaqueType(_)
                         | ast::Decl::TypeFamily(_)
-                        | ast::Decl::TypeInstance(_)
                         | ast::Decl::Signature(_) => ("type", sink_name == "compiler/TypeDecl"),
+                        ast::Decl::TypeInstance(_) => (
+                            "type-instance",
+                            sink_name == "compiler/TypeDecl" || sink_name == "compiler/InstanceDecl",
+                        ),
                         ast::Decl::Instance(_) | ast::Decl::Resolve(_) => ("instance", sink_name == "compiler/InstanceDecl"),
                         ast::Decl::Foreign(_) => ("foreign", false),
                         ast::Decl::Prim(_) => ("prim", false),
@@ -57291,18 +57865,35 @@ impl Checker {
                             while let ast::Decl::Attributed { inner: next, .. } = inner {
                                 inner = next;
                             }
-                            if let ast::Decl::Instance(inst) = inner {
-                                let (class_path, head_name_opt) =
-                                    crate::meta_driver::inst_class_and_head(inst);
-                                is_derive_authorized(
-                                    rmod,
-                                    rscoped,
-                                    &target_mod,
-                                    head_name_opt.as_deref(),
-                                    Some(class_path.as_str()),
-                                )
-                            } else {
-                                false
+                            match inner {
+                                ast::Decl::Instance(inst) => {
+                                    let (class_path, spine) =
+                                        crate::meta_driver::inst_class_and_spine(inst);
+                                    spine.iter().any(|arg| {
+                                        let h = crate::meta_driver::type_head_name(arg);
+                                        is_derive_authorized(
+                                            rmod,
+                                            rscoped,
+                                            &target_mod,
+                                            h.as_deref(),
+                                            Some(class_path.as_str()),
+                                        )
+                                    })
+                                }
+                                ast::Decl::TypeInstance(ti) => {
+                                    let fam_path = ti.family.parts().join("/");
+                                    ti.lhs_args.iter().any(|arg| {
+                                        let h = crate::meta_driver::type_head_name(arg);
+                                        is_derive_authorized(
+                                            rmod,
+                                            rscoped,
+                                            &target_mod,
+                                            h.as_deref(),
+                                            Some(fam_path.as_str()),
+                                        )
+                                    })
+                                }
+                                _ => false,
                             }
                         })
                     } else {
