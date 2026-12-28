@@ -31,7 +31,9 @@ import cinch/parse/token (Fix)
 import cinch/rel/plan (
   collect-indexed-columns, ensure-rel-helper-imports, lower-module-queries, rewrite-csr-probes
 )
-import cinch/rel/stratify (edge-scope, check-stratification, extract-rel-edges, stratify-graph)
+import cinch/rel/ir as ir
+import cinch/rel/elaborate (elaborate, scope)
+import cinch/rel/stratify (check-stratification, dependencies, stratify-graph)
 import cinch/rel/types (
   CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
   CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, ProbeScope, RelEdge, RelScc,
@@ -1299,25 +1301,25 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       resolve-node = \mname raw ->
         let sc = case hash-map/lookup mname mod-scopes of Some s -> s; None -> empty in
         case resolve-in-scope sc raw of
-          Some tk -> Some tk
+          Some tk -> Some (ir/Table (ir/TableId tk))
           None ->
             case hash-map/lookup (join "/" (string-split-on "." raw)) (visible-definitions fn-env mname) of
-              Some key | elem key q-keys -> Some key
+              Some key | elem key q-keys -> Some (ir/Query (ir/QueryId key))
               _ -> None
 
-      scope-for = \home -> edge-scope (visible-definitions fn-env home) (resolve-node home)
+      scope-for = \home -> scope (visible-definitions fn-env home) (resolve-node home)
       ins-edges = concat-map (\mi ->
         case mi.mi-tbl-key of
-          Some tk -> extract-rel-edges tk (scope-for mi.mi-mod []) EdgePos "meta insert" mi.mi-rows-expr
+          Some tk -> dependencies tk "meta insert" (elaborate (scope-for mi.mi-mod []) None mi.mi-rows-expr)
           None -> []) valid-inserts
       rule-edges = concat-map (\lr ->
-        extract-rel-edges lr.lri-head (scope-for lr.lri-mod []) EdgePos "meta rule" lr.lri-body) legacy-rules
+        dependencies lr.lri-head "meta rule" (elaborate (scope-for lr.lri-mod []) None lr.lri-body)) legacy-rules
       close-edges = concat-map (\td ->
         case td.td-kind of
-          TblClose src-e -> extract-rel-edges td.td-key (scope-for td.td-mod []) EdgePos "table/close" src-e
+          TblClose src-e -> dependencies td.td-key "table/close" (elaborate (scope-for td.td-mod []) None src-e)
           _ -> []) tables
       q-edges = concat-map (\(qm, qk, pats, qb) ->
-        extract-rel-edges qk (scope-for qm pats) EdgePos "query" qb) q-bodies
+        dependencies qk "query" (elaborate (scope-for qm pats) None qb)) q-bodies
       all-edges = ins-edges <> rule-edges <> close-edges <> q-edges
       all-nodes =
         map (\td -> td.td-key) tables

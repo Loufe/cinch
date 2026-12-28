@@ -1,0 +1,178 @@
+-- | A per-body logical program. Node IDs are local to the program. Globals
+-- cross the surface boundary by their defining key. A local is addressed by
+-- its distance from the innermost binder, independent of the written name.
+import cinch/ast (Expr, TypeExpr, expr-span)
+import cinch/soa/index (
+  ExtraPool, ExtraRange, NodeId, extra-empty, extra-push-all, extra-range-to-list, node-id-raw, u64-to-nat-clamped
+)
+import cinch/soa/table (SpanTable, span-table-empty, span-table-get-or, span-table-push)
+import data/array as array
+import cinch/soa/storable (PackedCol, pcol-get, pcol-empty, pcol-push-only)
+import data/list (Cons, List, Nil, map, reverse)
+import data/option (None, Option, Some)
+import text/lex/token (Span)
+
+export TableId (..), QueryId (..), BinderId (..), Reference (..)
+export Primitive (..), Operation (..), Program, Builder, empty-builder, emit, seal
+export operation, children, source, root, site, result-type, arity, barrier, primitive
+
+data TableId
+  | TableId: String -> TableId
+
+data QueryId
+  | QueryId: String -> QueryId
+
+#[repr(unboxed)]
+data BinderId
+  | BinderId: U64 -> BinderId
+
+data Reference
+  | Table: TableId -> Reference
+  | Query: QueryId -> Reference
+  | Bound: BinderId -> Reference
+  | Builtin: Primitive -> Reference
+  | Global: String -> Reference
+  | Unresolved: String -> Reference
+
+-- The only translation from library definitions to relational semantics.
+data Primitive
+  | Each: Primitive
+  | Singleton: Primitive
+  | Restrict: Primitive
+  | Union: Primitive
+  | Guard: Primitive
+  | Exists: Primitive
+  | Absent: Primitive
+  | Count: Primitive
+  | First: Primitive
+  | Group: Primitive
+  | Sort: Primitive
+  | CollectList: Primitive
+  | CollectSet: Primitive
+  | Minimum: Primitive
+  | Maximum: Primitive
+  | Fold: Primitive
+  | Widen: Primitive
+  | Negation: Primitive
+  | IntoQuery: Primitive
+  | Empty: Primitive
+
+primitive: String -> Option Primitive
+primitive key = case key of
+  "data/query/each" -> Some Each
+  "data/query/into-query" -> Some IntoQuery
+  "data/query/singleton" -> Some Singleton
+  "data/query/by" -> Some Restrict
+  "data/query/union" -> Some Union
+  "data/query/guard" -> Some Guard
+  "data/query/any?" -> Some Exists
+  "data/query/none?" -> Some Absent
+  "data/query/count" -> Some Count
+  "data/query/one" -> Some First
+  "data/query/group-by" -> Some Group
+  "data/query/sort-by" -> Some Sort
+  "data/query/to-list" -> Some CollectList
+  "data/query/to-set" -> Some CollectSet
+  "data/query/min" -> Some Minimum
+  "data/query/max" -> Some Maximum
+  "data/query/fold" -> Some Fold
+  "data/query/fold-widen" -> Some Widen
+  "data/query/empty" -> Some Empty
+  "data/bool/not" -> Some Negation
+  _ -> None
+
+arity: Primitive -> Nat
+arity op = case op of
+  Empty -> 0
+  Restrict -> 3
+  Widen -> 3
+  Group -> 2
+  Sort -> 2
+  Union -> 2
+  _ -> 1
+
+barrier: Primitive -> Option String
+barrier op = case op of
+  Absent -> Some "none?"
+  Count -> Some "count"
+  First -> Some "one"
+  Group -> Some "group-by"
+  Sort -> Some "sort-by"
+  CollectList -> Some "to-list"
+  CollectSet -> Some "to-set"
+  _ -> None
+
+-- Invoke contains only saturated calls. Apply retains ordinary function
+-- application and partial applications. Scalar retains a checked Cinch
+-- expression boundary, including the children relevant to dependencies.
+data Operation
+  | Read: Reference -> Operation
+  | Invoke: Primitive -> Operation
+  | Apply: Operation
+  | Project: String -> Operation
+  | Comprehension: Operation
+  | Generate: String -> Operation
+  | Branch: Operation
+  | Combine: Operation
+  | Scalar: Operation
+
+-- Operands occupy one flat pool in source order. The syntax column is cold
+-- except when residualizing a scalar or preserving an unspecialized call.
+data Builder = {
+  ops: List Operation,
+  inputs: PackedCol NodeId ExtraRange,
+  pool: ExtraPool,
+  origins: List Expr,
+  sites: SpanTable,
+}
+
+data Program = {
+  ops: Array Operation,
+  inputs: PackedCol NodeId ExtraRange,
+  pool: ExtraPool,
+  origins: Array Expr,
+  sites: SpanTable,
+  entry: NodeId,
+  signature: Option TypeExpr,
+  original: Expr,
+}
+
+empty-builder: Builder
+empty-builder = Builder [] pcol-empty extra-empty [] span-table-empty
+
+emit: Builder -> Operation -> List NodeId -> Expr -> (Builder, NodeId)
+emit acc op args expr = case acc of
+  Builder ops ranges pool origins sites ->
+    let (pool1, slice) = extra-push-all pool (map node-id-raw args)
+        (sites1, idx) = span-table-push sites (expr-span expr)
+    in (Builder (op : ops) (pcol-push-only ranges slice) pool1
+          (expr : origins) sites1, NodeId idx)
+
+seal: Option TypeExpr -> Expr -> (Builder, NodeId) -> Program
+seal sig expr pair = case pair of
+  (Builder ops ranges pool origins sites, entry) ->
+    Program (array/from-list (reverse ops)) ranges pool (array/from-list (reverse origins)) sites entry sig expr
+
+root: Program -> NodeId
+root p = p.entry
+
+result-type: Program -> Option TypeExpr
+result-type p = p.signature
+
+operation: Program -> NodeId -> Operation
+operation p i = case array/get p.ops (u64-to-nat-clamped (node-id-raw i)) of
+  Some op -> op
+  None -> Scalar
+
+source: Program -> NodeId -> Expr
+source p i = case array/get p.origins (u64-to-nat-clamped (node-id-raw i)) of
+  Some expr -> expr
+  None -> p.original
+
+site: Program -> NodeId -> Span
+site p i = span-table-get-or p.sites (node-id-raw i) (expr-span p.original)
+
+children: Program -> NodeId -> List NodeId
+children p i = case pcol-get p.inputs i of
+  Some slice -> map NodeId (extra-range-to-list p.pool slice)
+  None -> []
