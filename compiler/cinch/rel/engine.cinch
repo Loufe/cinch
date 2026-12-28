@@ -18,7 +18,7 @@ import cinch/ast (
   TName, TTuple, TUnpackField, TypeExpr, decl-spine, decls-of, module-decls
 )
 import cinch/ast as ast
-import cinch/meta/eval (MetaEvalState, MetaFnEnv, apply-meta-val, eval-meta-expr, eval-rule-body, visible-definitions)
+import cinch/meta/eval (MetaEvalState, MetaFnEnv, apply-meta-val, eval-meta-expr, eval-rule-body, visible-definitions, with-query-programs, eval-logical)
 import cinch/meta/tables (reflect-generated-instances)
 import cinch/meta/types (
   MVBool, MVChar, MVCon, MVInt, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString,
@@ -662,19 +662,28 @@ unwrap-eval-rows v = case v of
   MVOption None -> []
   _ -> []
 
-eval-and-insert-expr: MetaFnEnv -> String -> Span -> String -> Expr -> MetaTableStore -> MetaTableStore
-eval-and-insert-expr fn-env mname sp tkey expr store =
-  let st = MetaEvalState fn-env store (MetaSiteCtx mname sp)
-      (mv, _) = eval-meta-expr 20000 st [] expr
-      vals = unwrap-eval-rows mv
-  in foldl (\acc v -> table-insert-val mname tkey v acc) store vals
-
 is-insertable-table-key: List TableDefInfo -> String -> Bool
 is-insertable-table-key tables tk =
   if string-starts-with "meta/" tk then False
   else case find (\td -> td.td-key == tk) tables of
     Some td -> td.td-is-open
     None -> True
+
+data Producer = {
+  home: String,
+  span: Span,
+  target: String,
+  via: String,
+  program: ir/Program,
+}
+
+run-producer: MetaFnEnv -> List String -> MetaTableStore -> Producer -> MetaTableStore
+run-producer fn-env nodes store item =
+  if not (elem item.target nodes) then store
+  else
+    let st = MetaEvalState fn-env store (MetaSiteCtx item.home item.span)
+        (mv, _) = eval-logical 20000 st [] item.program (ir/root item.program)
+    in foldl (\acc v -> table-insert-val item.home item.target v acc) store (unwrap-eval-rows mv)
 
 -- A successful stratum has observed a full round without growth.
 -- Only this result can feed the next stratum or static table emission.
@@ -695,37 +704,28 @@ run-scc-fixpoint:
   List Module ->
   (List (List (String, MetaVal)) -> List (String, List Decl)) ->
   List String ->
-  List TableDefInfo ->
-  List MetaInsertInfo ->
+  List Producer ->
+  List Producer ->
   List LegacyRuleItem ->
   MetaTableStore ->
   Option MetaTableStore
-run-scc-fixpoint rounds-left fn-env ms parse-insts scc-nodes tables inserts rules store =
+run-scc-fixpoint rounds-left fn-env ms parse-insts scc-nodes sources inserts rules store =
   if rounds-left == 0 then None
   else
     let before = table-total-rows store
-        s1 = foldl (\acc mi ->
-          case mi.mi-tbl-key of
-            Some tk | elem tk scc-nodes && is-insertable-table-key tables tk ->
-              eval-and-insert-expr fn-env mi.mi-mod mi.mi-span tk mi.mi-rows-expr acc
-            _ -> acc) store inserts
+        s1 = foldl (run-producer fn-env scc-nodes) store inserts
         s2 = foldl (\acc lr ->
           if elem lr.lri-head scc-nodes then
             eval-rule-body 20000 (MetaEvalState fn-env acc (MetaSiteCtx lr.lri-mod lr.lri-span)) lr.lri-body
           else acc) s1 rules
-        s3 = foldl (\acc td ->
-          if elem td.td-key scc-nodes then
-            case td.td-kind of
-              TblClose src-e -> eval-and-insert-expr fn-env td.td-mod td.td-span td.td-key src-e acc
-              _ -> acc
-          else acc) s2 tables
+        s3 = foldl (run-producer fn-env scc-nodes) s2 sources
         s4 =
           if elem "compiler/InstanceDecl" scc-nodes || elem "__legacy_rule__" scc-nodes then
             reflect-generated-instances ms (parse-insts (table-rows "compiler/InstanceDecl" s3)) s3
           else s3
         after = table-total-rows s4
     in if after == before then Some s4
-       else run-scc-fixpoint (saturating-sub rounds-left 1) fn-env ms parse-insts scc-nodes tables inserts rules s4
+       else run-scc-fixpoint (saturating-sub rounds-left 1) fn-env ms parse-insts scc-nodes sources inserts rules s4
 
 -- Check `table/open-keyed` duplicate-key conflicts (`E-META-CONFLICT`).
 check-keyed-conflicts: MetaFnEnv -> List TableDefInfo -> MetaTableStore -> List Diagnostic
@@ -1253,9 +1253,6 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       store1 = foldl (\st td ->
         case td.td-kind of
           TblFromJson _ -> st
-          TblFromList list-e ->
-            let s0 = table-replace-rows td.td-key [] st
-            in eval-and-insert-expr fn-env td.td-mod td.td-span td.td-key list-e s0
           _ -> table-replace-rows td.td-key [] st) store0 tables
       -- Collect & evaluate typed attribute sites (`meta/attr` & `meta/attr-defaults`)
       all-sites = concat-map (\m -> if is-stdlib-rel-mod m.name then [] else collect-mod-site-attrs m.name (module-decls m)) ms
@@ -1285,18 +1282,28 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       scope-for = \home -> scope (visible-definitions fn-env home) (resolve-node home)
       qdefs = prepare-queries scope-for ms
       q-keys = map (\q -> q.qd-key) qdefs
-      ins-edges = concat-map (\mi ->
-        case mi.mi-tbl-key of
-          Some tk -> dependencies tk "meta insert" (elaborate (scope-for mi.mi-mod []) None mi.mi-rows-expr)
-          None -> []) valid-inserts
+      plans = foldl (\acc q -> case ir/source q.qd-program (ir/root q.qd-program) of
+        ast/EGuarded _ _ _ -> acc
+        _ -> hash-map/insert q.qd-key (q.qd-pats, q.qd-program) acc) empty qdefs
+      evaluator = with-query-programs fn-env plans
+      inserts = filter-map (\mi -> case mi.mi-tbl-key of
+        Some key | is-insertable-table-key tables key ->
+          let row = case find (\td -> td.td-key == key) tables of
+                Some td -> td.td-row-ty
+                None -> None
+          in Some (Producer mi.mi-mod mi.mi-span key "meta insert" (elaborate (scope-for mi.mi-mod []) row mi.mi-rows-expr))
+        _ -> None) valid-inserts
+      sources = filter-map (\td ->
+        let make = \via e -> Some (Producer td.td-mod td.td-span td.td-key via (elaborate (scope-for td.td-mod []) td.td-row-ty e))
+        in case td.td-kind of
+          TblClose e -> make "table/close" e
+          TblFromList e -> make "table/from-list" e
+          _ -> None) tables
+      ins-edges = concat-map (\item -> dependencies item.target item.via item.program) (inserts <> sources)
       rule-edges = concat-map (\lr ->
         dependencies lr.lri-head "meta rule" (elaborate (scope-for lr.lri-mod []) None lr.lri-body)) legacy-rules
-      close-edges = concat-map (\td ->
-        case td.td-kind of
-          TblClose src-e -> dependencies td.td-key "table/close" (elaborate (scope-for td.td-mod []) None src-e)
-          _ -> []) tables
       q-edges = concat-map (\q -> dependencies q.qd-key "query" q.qd-program) qdefs
-      all-edges = ins-edges <> rule-edges <> close-edges <> q-edges
+      all-edges = ins-edges <> rule-edges <> q-edges
       all-nodes =
         map (\td -> td.td-key) tables
           <> q-keys
@@ -1305,7 +1312,7 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       sccs = stratify-graph all-nodes all-edges
       meta-only-sccs = filter (\scc -> any (\n -> not (elem n q-keys)) scc.scc-nodes) sccs
       meta-strat-errs = check-stratification "E-META-STRATIFY" meta-only-sccs all-edges
-      solve = \nodes store -> run-scc-fixpoint meta-round-limit fn-env ms parse-insts nodes tables valid-inserts legacy-rules store
+      solve = \nodes store -> run-scc-fixpoint meta-round-limit evaluator ms parse-insts nodes sources inserts legacy-rules store
       prior-errors = attr-errs <> ins-errs <> meta-strat-errs
   in case meta-strat-errs of
     _ : _ -> (prog, store0, prior-errors)
