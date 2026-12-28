@@ -2,14 +2,14 @@
 
 Attributes attach compiler directives to declarations, modules, and decision branches without turning comments into magic syntax. Outer attributes (`#[...]`) annotate the immediately following declaration, constructor, field, or branch, while inner attributes (`#![...]`) sit at the top of a file or nested `module` block to configure policy for the whole module.
 
-Every attribute name must be either compiler-owned (listed below) or declared in scope with `meta attr`. Unknown attribute names always fail compilation rather than being ignored silently:
+Every attribute name must be either compiler-owned (listed below) or a user-defined typed attribute in scope via `meta/attr` (`Table Closed (Attached a)`) or `meta attr`. Unknown attribute names always fail compilation rather than being ignored silently:
 
 | Category | Examples | Enters `.cpk` `iface_hash`? | Checked by compiler? |
 | --- | --- | --- | --- |
 | **Optimization hints** | `#[inline]`, `#[unroll(4)]`, `#[weight(2000)]` | No | Syntax & placement only |
 | **Opaque tooling metadata** | `#[meta(owner = "parser")]` | No | Balanced syntax only |
 | **Semantic contracts** | `#[repr(C)]`, `#[no-alloc]`, `#[diverges]`, `#![profile("jpl")]` | Yes | Proven or enforced statically |
-| **User-defined `meta attr`** | `meta attr route (path: String) on Function` | Yes (when recorded in `meta/attrs`) | Typed fields & target position |
+| **User-defined typed attributes** | `route: Table Closed (Attached (String, String)) = attr [OnFunction]`, `meta attr route (path: String) on Function` | Yes | Typed Cinch payload & `AttrTarget` position |
 
 For detailed semantics beyond syntax and validation, see [Chapter 15](15-ffi-layout-and-attributes.md) (FFI and primitives), [Chapter 22](22-safety-assertions-and-llvm.md) (safety verification and LLVM lowering), and [Chapter 24](24-type-layout.md) (memory layout and field unpacking).
 
@@ -210,18 +210,121 @@ main = 0
 ```
 
 <a id="macro-owned-attributes"></a>
-## User-defined attributes (`meta attr`)
+<a id="user-defined-attributes-meta-attr"></a>
+## User-defined typed attributes (`meta/attr` and `meta attr`)
 
-Libraries and frameworks often need custom, compiler-checked annotations (such as HTTP route paths or serialization field renames) without modifying the compiler itself. `meta attr` declares a typed attribute, specifies which declaration targets accept it, and makes every attached attribute queryable inside `meta/attrs`:
+Libraries and frameworks often need custom, compiler-checked annotations—such as HTTP route bindings, audit tags, or codec options—without adding bespoke compiler syntax. In Cinch, a typed attribute is an ordinary top-level `Table Closed (Attached a)` value constructed with `attr` or `attr-defaults` from [`meta/attr`](../library/meta/attr.md):
+
+| Constructor / type | Signature | Role |
+| --- | --- | --- |
+| `attr` | `forall a. List AttrTarget -> Table Closed (Attached a)` | Declares an attribute carrying payload `a` on the listed `AttrTarget` positions (`#[flag]` supplies `()` when `a` is `Unit`; multi-argument `#[route("GET", "/users")]` supplies a tuple). |
+| `attr-defaults` | `forall a. a -> List AttrTarget -> Table Closed (Attached a)` | Declares a record-valued attribute with `defaults`, so `#[cfg(flatten = True)]` desugars to `{ ..defaults, flatten = True }` and bare `#[cfg]` desugars to `defaults`. |
+| `AttrTarget` | `OnFunction \| OnType \| OnField \| OnConstructor \| OnModule \| OnInstance` | Admitted declaration, member, or module positions for the attribute. |
+| `Attached a` | `{ target: Symbol, module: ModulePath, span: Span, member: Option String, value: a }` | One validated attachment row (`member` holds `Some "FieldOrCtor"` on `OnField` / `OnConstructor` sites and `None` on declarations or modules). |
+
+<!-- cinch:run exit=0 -->
+```cinch
+import data/query as query
+import data/table (Closed, Table)
+import meta/attr (Attached, OnConstructor, OnFunction, OnType, attr, attr-defaults)
+
+data CodecOpts = {
+  rename: String,
+  flatten: Bool,
+} deriving (Eq)
+
+default-codec: CodecOpts
+default-codec = CodecOpts { rename = "camel", flatten = False }
+
+audit: Table Closed (Attached Unit)
+audit = attr [OnFunction]
+
+route: Table Closed (Attached (String, String))
+route = attr [OnFunction]
+
+codec: Table Closed (Attached CodecOpts)
+codec = attr-defaults default-codec [OnType]
+
+wire-tag: Table Closed (Attached String)
+wire-tag = attr [OnConstructor]
+
+#[codec(flatten = True)]
+data UserPayload = { uid: Int }
+
+data Event
+  | #[wire-tag("created")] Created Int
+  | #[wire-tag("deleted")] Deleted Int
+
+#[audit]
+#[route("GET", "/users")]
+list-users: Int -> Int
+list-users n = n + 1
+
+main: Int
+main =
+  let has-get = query/any? $ do
+        r <- route
+        query/guard (r.value == ("GET", "/users"))
+        pure r.target
+      has-flat = query/any? $ do
+        c <- codec
+        query/guard (c.value.flatten && c.value.rename == "camel")
+        pure c.target
+      has-ctor = query/any? $ do
+        t <- wire-tag
+        query/guard (t.member == Some "Created" && t.value == "created")
+        pure t.value
+  in if has-get && has-flat && has-ctor && list-users 41 == 42 then 0 else 1
+```
+
+Key guarantees of `meta/attr` bindings:
+
+- **Ordinary module scoping:** Attributes resolve through normal Cinch `import` and `export` lists rather than a global namespace. If two modules export attributes with the same short name (`a/tag` and `b/tag`), qualify them at attachment sites (`#[a.tag(42)]`, `#[b.tag("hello")]`).
+- **Target and payload checking:** Attaching an attribute outside its `AttrTarget` list or passing a payload of the wrong type fails compilation immediately (`check-payload`).
+- **Sealed anti-forgery & `.rodata` lowering:** Because `attr` and `attr-defaults` return `Table Closed (Attached a)`, external modules cannot inject forged rows with `meta insert`. Both compile-time `meta insert` rules and runtime `Query` comprehensions can query the table directly, and at runtime the converged rows live in `.rodata`.
+- **No shadowing:** Compiler-owned validation always runs first, so a user-defined attribute never weakens or overrides built-in attribute rules.
+
+<!-- cinch:reject contains="OnFunction" -->
+```cinch
+import data/table (Closed, Table)
+import meta/attr (Attached, OnFunction, attr)
+
+audit: Table Closed (Attached Unit)
+audit = attr [OnFunction]
+
+#[audit]
+data NotAFunction = { x: Int }
+
+main: Int
+main = 0
+```
+
+<!-- cinch:reject contains="Int" -->
+```cinch
+import data/table (Closed, Table)
+import meta/attr (Attached, OnFunction, attr)
+
+port: Table Closed (Attached Int)
+port = attr [OnFunction]
+
+#[port("not-an-int")]
+serve: Int -> Int
+serve x = x
+
+main: Int
+main = serve 0
+```
+
+### Legacy `meta attr` declaration syntax
+
+The declarative `meta attr` form remains supported for rules written against `meta/attrs` and `attr/<name>` tables:
 
 ```cinch
 meta attr route (method: String, path: String) on Function
 meta attr codec (style: String) on Type
 ```
 
-- **Target validation:** Attaching `#[route(...)]` to a `data` declaration fails checking immediately because its declared target is `Function`.
-- **Editor support:** `meta attr` populates `#[...]` completions in `cinch lsp` and emits edit-distance suggestions when an attribute name is misspelled.
-- **No shadowing:** Compiler-owned validation always runs first, so declaring a `meta attr` never weakens or overrides built-in attribute rules.
+Each `meta attr` registers `#[name(...)]` completions in `cinch lsp` and populates `attr/<name>` (with `target`, `module`, `span`, `field`, and one column per declared parameter) alongside `meta/attrs`. New packages should prefer `meta/attr` (`Table Closed (Attached a)`) so attribute schemas, imports, and default records use ordinary Cinch types and functions.
 
 # Branch weights: `weight`, `likely`, `unlikely`, and `cold`
 
@@ -333,7 +436,7 @@ d: Int -> Int
 d x = x + 4
 
 #[unroll(4)]
-sum-to: Int -> Int -> Int
+sum-to: Nat -> Nat -> Nat
 sum-to acc n = if n == 0 then acc else sum-to (acc + n) (n - 1)
 
 #[unroll(disable)]
@@ -522,7 +625,7 @@ double x = x + x
 
 #[recursion("tail")]
 #[stack("constant")]
-sum-to: Int -> Int -> Int
+sum-to: Nat -> Nat -> Nat
 sum-to acc n = if n == 0 then acc else sum-to (acc + n) (n - 1)
 
 #[stack("bounded(xs)")]
@@ -563,7 +666,7 @@ Several additional compiler-owned attributes govern termination, target selectio
 
 # Module policy: `profile` and module `deny-warnings`
 
-Module-wide policy attributes appear as inner attributes (`#![...]`) at the top of a file or at the start of a nested `module` block, most commonly `#![profile("jpl")]`, `#![deny-warnings]`, and `#![allow(...)]` (see the module policy tables above). A module header also carries any attribute declared with `meta attr name on Module` (or with no target list), checked against that declaration; compile-time rules read it from `meta/modules.attrs` and from its `attr/name` table, whose row names the module. Any other inner module attribute fails checking.
+Module-wide policy attributes appear as inner attributes (`#![...]`) at the top of a file or at the start of a nested `module` block, most commonly `#![profile("jpl")]`, `#![deny-warnings]`, and `#![allow(...)]` (see the module policy tables above). A module header also carries any typed attribute declared with `attr [OnModule]` / `attr-defaults defaults [OnModule]` (`meta/attr`) or `meta attr name on Module` (or with an empty target list), checked against that declaration; rules read it directly from that attribute's `Table Closed (Attached a)` binding (or from `meta/modules.attrs` and `attr/name` for `meta attr`). Any other inner module attribute fails checking.
 
 - `#![profile("jpl")]` accepts only `"jpl"` and may appear at most once per module. See [Chapter 22](22-safety-assertions-and-llvm.md#the-jpl-profile) for the exact rule baseline and stricter-only override rules.
 - `#![deny-warnings]` takes no arguments, may appear at most once per module, and promotes all warnings in the module to errors.
@@ -654,7 +757,7 @@ reveal = case s of
   TokenCap n -> n
 
 main: Int
-main = with (TokenCap 42) in reveal
+main = with (s = TokenCap 42) in reveal
 ```
 
 <a id="live-hotpatching-hotpatch"></a>

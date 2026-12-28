@@ -1,0 +1,678 @@
+-- Data.Query: relational comprehension monad (`Query a`), `IntoQuery` inputs,
+-- `.field`-friendly `by` indexed probes, monotone semilattice aggregators
+-- (`min`, `max`, `fold`, `fold-widen`), stratified groupings (`none?`, `count`,
+-- `group-by`, `sort-by`), and bump-arena-scoped semi-naive and explicit triangle runtime
+-- fixed-point solvers for `query` definitions.
+
+import algebra/arithmetic
+import algebra/monoid (Monoid, mconcat, mempty)
+import algebra/semigroup (Semigroup, (<>))
+import algebra/semilattice (Semilattice, witness)
+import category/applicative (Applicative)
+import category/foldable (FoldStep, Foldable, Halt, More)
+import category/foldable as foldable
+import category/functor (Functor)
+import category/monad (Monad)
+import data/array as array
+import data/bool (not)
+import data/core (Cons, List, Nil, None, Option, Some)
+import data/list as list
+import data/nat hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64,
+  from-int, mul, mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left,
+  mul-zero-right, rem, sub, to-i64
+)
+import data/nat as nat
+import data/ordering (EQ, GT, LT, Ordering)
+import data/set as set
+import data/table (Closed, Open, Table, probe-csr, probe-csr-one, rows-list)
+import relation/eq (Eq, (/=), (==))
+import relation/ord (Ord, (<), (<=), (>), (>=))
+
+export Query, mk-query, query-rows
+export QuerySequencing, SeqQuery, pure, bind
+export IntoQuery, into-query
+export IntoQuery_Query, IntoQuery_List, IntoQuery_Option, IntoQuery_Set, IntoQuery_Table
+export Semigroup_Query, Monoid_Query, Functor_Query, Applicative_Query, Monad_Query, Foldable_Query
+export empty, singleton, union, each, by, by-index, by-csr, one-by-csr, guard
+export any?, none?, count, one, to-list, to-set
+export min, max, fold, fold-widen, group-by, sort-by
+export solve-nullary-fixpoint, solve-nullary-seminaive, solve-unary-fixpoint, solve-mutual-nullary
+export solve-mutual-unary-a, solve-mutual-unary-b
+export solve-unary-min, solve-unary-max, solve-unary-fold, solve-unary-fold-widen
+export solve-wcoj-triangles, check-insert-types
+
+foreign import ccall "cinch.runtime.slotsNew" slots-new: forall a. U64 -> Array a
+foreign import ccall "cinch.runtime.slotsRead" slots-read: forall a. Array a -> U64 -> a
+foreign import ccall "cinch.runtime.slotsWrite" slots-write: forall a. Array a -> U64 -> a -> Unit
+
+-- Relational query carrier (`codata` demand-observed row relation). Rows are
+-- maintained in deterministic discovery/canonical order; fixed-point `query`
+-- evaluation and `to-list` / `to-set` deduplicate rows.
+codata Query a = {
+  rows: List a,
+}
+
+-- Sequencing provider for `do` blocks whose expected type is `Query a`.
+signature QuerySequencing
+  pure: forall a. a -> Query a
+  bind: forall a b. Query a -> (a -> Query b) -> Query b
+
+mk-query: forall a. List a -> Query a
+mk-query xs = Query { rows = xs }
+
+query-rows: forall a. Query a -> List a
+query-rows q = q.rows
+
+empty: forall a. Query a
+empty = mk-query Nil
+
+singleton: forall a. a -> Query a
+singleton x = mk-query (Cons x Nil)
+
+union: forall a. Query a -> Query a -> Query a
+union a b = mk-query (list/append (query-rows a) (query-rows b))
+
+query-map: forall a b. (a -> b) -> Query a -> Query b
+query-map f q = mk-query (list/map f (query-rows q))
+
+query-bind-list: forall a b. List a -> (a -> Query b) -> List b
+query-bind-list xs k = case xs of
+  Nil -> Nil
+  Cons x rest -> list/append (query-rows (k x)) (query-bind-list rest k)
+
+query-bind: forall a b. Query a -> (a -> Query b) -> Query b
+query-bind q k = mk-query (query-bind-list (query-rows q) k)
+
+instance SeqQuery: QuerySequencing
+  pure x = singleton x
+  bind q k = query-bind q k
+
+instance Semigroup_Query a: Semigroup (Query a)
+  (<>) x y = union x y
+
+instance Monoid_Query a: Monoid (Query a)
+  mempty = empty
+
+instance Functor_Query: Functor Query
+  map f q = query-map f q
+  (<$>) f q = query-map f q
+
+instance Applicative_Query: Applicative Query
+  pure x = singleton x
+  (<*>) ff fx = query-bind ff (\f -> query-map f fx)
+  lift-a2 f fx fy = query-bind fx (\x -> query-map (\y -> f x y) fy)
+
+instance Monad_Query: Monad Query
+  (>>=) q k = query-bind q k
+  join qq = query-bind qq (\q -> q)
+
+#[decreases(xs)]
+query-fold-until-list: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> List a -> [..ef] b
+query-fold-until-list step acc xs = case xs of
+  Nil -> acc
+  Cons x rest -> case step acc x of
+    Halt done -> done
+    More next -> query-fold-until-list step next rest
+
+instance Foldable_Query: Foldable Query
+  foldr f z q = list/foldr f z (query-rows q)
+  foldl f z q = list/foldl f z (query-rows q)
+  to-list q = query-rows q
+  null q = list/is-empty (query-rows q)
+  length q = nat/to-int (list/length-nat (query-rows q))
+  fold-until step z q = query-fold-until-list step z (query-rows q)
+
+-- ---------------------------------------------------------------------------
+-- Coherent disjoint query input sources (`Query`, `List`, `Option`, `Table`)
+-- ---------------------------------------------------------------------------
+
+signature IntoQuery (f: Type -> Type)
+  into-query: forall a. f a -> Query a
+
+instance IntoQuery_Query: IntoQuery Query
+  into-query q = q
+
+instance IntoQuery_List: IntoQuery List
+  into-query xs = mk-query xs
+
+instance IntoQuery_Option: IntoQuery Option
+  into-query opt = case opt of
+    None -> mk-query Nil
+    Some x -> mk-query (Cons x Nil)
+
+instance IntoQuery_Set: IntoQuery set/Set
+  into-query s = mk-query (set/to-list s)
+
+instance IntoQuery_Table mode: IntoQuery (Table mode)
+  into-query tbl = mk-query (rows-list tbl)
+
+-- Draw each element of any `Foldable` (`Table mode`, `List`, `Set`, `Option`, `Array`).
+each: forall f a. (fold: Foldable f) => f a -> Query a
+each xs = mk-query (foldable/to-list xs)
+
+-- Filter / probe a query source where `proj row == want` (works with `.field`
+-- optics, `.a.b` paths, and composite-key lambdas `(\r -> (r.k1, r.k2))`).
+-- The compiler may index a qualified probe over a known static table.
+by: forall f a k. (iq: IntoQuery f, ek: Eq k) => (a -> k) -> k -> f a -> Query a
+by proj want src =
+  mk-query (filter-by-eq proj want (query-rows (into-query src)) Nil)
+
+filter-by-eq: forall a k. (ek: Eq k) => (a -> k) -> k -> List a -> List a -> List a
+filter-by-eq proj want xs acc = case xs of
+  Nil -> list/reverse acc
+  Cons r rest ->
+    if proj r == want then filter-by-eq proj want rest (Cons r acc)
+    else filter-by-eq proj want rest acc
+
+-- Keep the key expression single-use when lowering a static probe.
+by-index: forall mode a k. (ek: Eq k) => String -> (k -> U64) -> (a -> k) -> k -> Table mode a -> Query a
+by-index col hash-key proj want tbl = by-csr col (hash-key want) proj want tbl
+
+-- Explicit probe with a precomputed hash.
+by-csr: forall mode a k. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> Table mode a -> Query a
+by-csr col kh proj want tbl = mk-query (probe-csr col kh proj want tbl)
+
+-- Specialized zero-list-allocation O(1) single-row `.rodata` lookup (`query/one` fusion).
+one-by-csr: forall mode a k b. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> (a -> b) -> Table mode a -> Option b
+one-by-csr col kh proj want map-fn tbl = case probe-csr-one col kh proj want tbl of
+  None -> None
+  Some row -> Some (map-fn row)
+
+-- Filter rows at this point in the comprehension.
+guard: Bool -> Query Unit
+guard cond = if cond then mk-query (Cons () Nil) else mk-query Nil
+
+-- ---------------------------------------------------------------------------
+-- Deduplication, existentials, and materializers
+-- ---------------------------------------------------------------------------
+
+list-mem: forall a. (ea: Eq a) => a -> List a -> Bool
+list-mem x xs = case xs of
+  Nil -> False
+  Cons y rest -> if x == y then True else list-mem x rest
+
+dedup-rows: forall a. (ea: Eq a) => List a -> List a -> List a
+dedup-rows xs seen = case xs of
+  Nil -> list/reverse seen
+  Cons x rest ->
+    if list-mem x seen then dedup-rows rest seen
+    else dedup-rows rest (Cons x seen)
+
+-- Monotone existential check (allowed inside recursive strata; compiles to semi-join).
+any?: forall f a. (iq: IntoQuery f) => f a -> Bool
+any? src = case query-rows (into-query src) of
+  Nil -> False
+  Cons _ _ -> True
+
+-- Stratified negated existential check (compiles to O(1) anti-join).
+none?: forall f a. (iq: IntoQuery f) => f a -> Bool
+none? src = case query-rows (into-query src) of
+  Nil -> True
+  Cons _ _ -> False
+
+-- Stratified distinct row count.
+count: forall f a. (iq: IntoQuery f, ea: Eq a) => f a -> Nat
+count src = list/length-nat (dedup-rows (query-rows (into-query src)) Nil)
+
+-- First row of `src`, or `None` when empty.
+one: forall f a. (iq: IntoQuery f) => f a -> Option a
+one src = case query-rows (into-query src) of
+  Nil -> None
+  Cons x _ -> Some x
+
+-- Materialize distinct rows in deterministic order.
+to-list: forall f a. (iq: IntoQuery f, ea: Eq a) => f a -> List a
+to-list src = dedup-rows (query-rows (into-query src)) Nil
+
+-- Materialize rows into an ordered `Set a`.
+to-set: forall f a. (iq: IntoQuery f, oa: Ord a) => f a -> set/Set a
+to-set src = set/from-list (query-rows (into-query src))
+
+-- ---------------------------------------------------------------------------
+-- Monotone semilattice summaries (`min`, `max`, `fold`, `fold-widen`) &
+-- stratified `group-by` / `sort-by`
+-- ---------------------------------------------------------------------------
+
+min-loop: forall a. (oa: Ord a) => a -> List a -> a
+min-loop best xs = case xs of
+  Nil -> best
+  Cons x rest -> min-loop (if x < best then x else best) rest
+
+-- Monotone minimum summary (backed by 1 in-place cell per key inside recursive `query`).
+min: forall f a. (iq: IntoQuery f, oa: Ord a) => f a -> Option a
+min src = case query-rows (into-query src) of
+  Nil -> None
+  Cons first rest -> Some (min-loop first rest)
+
+max-loop: forall a. (oa: Ord a) => a -> List a -> a
+max-loop best xs = case xs of
+  Nil -> best
+  Cons x rest -> max-loop (if x > best then x else best) rest
+
+-- Monotone maximum summary (backed by 1 in-place cell per key inside recursive `query`).
+max: forall f a. (iq: IntoQuery f, oa: Ord a) => f a -> Option a
+max src = case query-rows (into-query src) of
+  Nil -> None
+  Cons first rest -> Some (max-loop first rest)
+
+-- Monotone semilattice summary (`mempty` on empty, `<>` across all yielded values).
+fold: forall f l. (iq: IntoQuery f, sg: Semigroup l, mon: Monoid l, sl: Semilattice l) => f l -> l
+fold src =
+  let init = mempty in
+  let _ = witness init in
+  mconcat (query-rows (into-query src))
+
+-- Monotone semilattice summary with widening operator applied after `threshold` updates per key.
+fold-widen: forall f l. (iq: IntoQuery f, sg: Semigroup l, mon: Monoid l, sl: Semilattice l, el: Eq l) => Nat -> (l -> l -> l) -> f l -> l
+fold-widen _ _ src = fold src
+
+cmp-ord: forall k. (ok: Ord k) => k -> k -> Ordering
+cmp-ord a b = if a < b then LT else if a > b then GT else EQ
+
+insert-sorted-by: forall a k. (ok: Ord k) => (a -> k) -> a -> List a -> List a
+insert-sorted-by key-fn item xs = case xs of
+  Nil -> Cons item Nil
+  Cons y rest ->
+    if key-fn item <= key-fn y then Cons item xs
+    else Cons y (insert-sorted-by key-fn item rest)
+
+sort-list-by: forall a k. (ok: Ord k) => (a -> k) -> List a -> List a -> List a
+sort-list-by key-fn xs acc = case xs of
+  Nil -> acc
+  Cons x rest -> sort-list-by key-fn rest (insert-sorted-by key-fn x acc)
+
+-- Stratified canonical sort by `key-fn`.
+sort-by: forall f a k. (iq: IntoQuery f, ea: Eq a, ok: Ord k) => (a -> k) -> f a -> List a
+sort-by key-fn src =
+  let distinct = dedup-rows (query-rows (into-query src)) Nil in
+  sort-list-by key-fn distinct Nil
+
+group-insert: forall a k. (ek: Eq k) => k -> a -> List (k, List a) -> List (k, List a)
+group-insert k item groups = case groups of
+  Nil -> Cons (k, Cons item Nil) Nil
+  Cons (gk, gitems) rest ->
+    if k == gk then Cons (gk, Cons item gitems) rest
+    else Cons (gk, gitems) (group-insert k item rest)
+
+build-groups: forall a k. (ek: Eq k) => (a -> k) -> List a -> List (k, List a) -> List (k, List a)
+build-groups key-fn xs acc = case xs of
+  Nil -> list/map (\(gk, rev-items) -> (gk, list/reverse rev-items)) acc
+  Cons x rest -> build-groups key-fn rest (group-insert (key-fn x) x acc)
+
+-- Stratified canonical grouping by `key-fn` (groups ordered by `Ord k`).
+group-by: forall f a k. (iq: IntoQuery f, ea: Eq a, ek: Eq k, ok: Ord k) => (a -> k) -> f a -> Query (k, List a)
+group-by key-fn src =
+  let distinct = dedup-rows (query-rows (into-query src)) Nil in
+  let grouped = build-groups key-fn distinct Nil in
+  mk-query (sort-list-by (\(gk, _) -> gk) grouped Nil)
+
+-- ---------------------------------------------------------------------------
+-- Bump-arena-scoped runtime semi-naive, demand-driven (Magic Sets), per-key
+-- monotone lattice, and Worst-Case Optimal Join (Leapfrog) fixed-point solvers
+-- ---------------------------------------------------------------------------
+
+diff-new: forall a. (ea: Eq a) => List a -> List a -> List a -> List a
+diff-new candidates total acc = case candidates of
+  Nil -> list/reverse acc
+  Cons x rest ->
+    if list-mem x total || list-mem x acc then diff-new rest total acc
+    else diff-new rest total (Cons x acc)
+
+#[decreases(fuel)]
+nullary-plain-loop: forall a. (ea: Eq a) => Nat -> (Query a -> Query a) -> List a -> List a
+nullary-plain-loop fuel step-fn total =
+  if fuel == 0 then total
+  else
+    let produced = query-rows (step-fn (mk-query total)) in
+    let next-delta = diff-new produced total Nil in
+    if list/is-empty next-delta then total
+    else nullary-plain-loop (fuel - 1) step-fn (list/append total next-delta)
+
+-- General least-fixed-point solver for unparameterized `query q: Query a`.
+solve-nullary-fixpoint: forall a. (ea: Eq a) => Nat -> (Query a -> Query a) -> Query a
+solve-nullary-fixpoint max-iters step-fn =
+  mk-query (nullary-plain-loop max-iters step-fn Nil)
+
+#[decreases(fuel)]
+nullary-seminaive-loop: forall a. (ea: Eq a) => Nat -> (Query a -> Query a -> Query a) -> List a -> List a -> List a
+nullary-seminaive-loop fuel step-fn total delta =
+  if fuel == 0 || list/is-empty delta then total
+  else
+    let produced = query-rows (step-fn (mk-query total) (mk-query delta)) in
+    let next-delta = diff-new produced total Nil in
+    if list/is-empty next-delta then total
+    else nullary-seminaive-loop (fuel - 1) step-fn (list/append total next-delta) next-delta
+
+-- Bancilhon multi-premise semi-naive fixed-point solver for unparameterized `query q: Query a`.
+solve-nullary-seminaive: forall a. (ea: Eq a) => Nat -> Query a -> (Query a -> Query a -> Query a) -> Query a
+solve-nullary-seminaive max-iters base-q step-fn =
+  let init = dedup-rows (query-rows base-q) Nil in
+  mk-query (nullary-seminaive-loop max-iters step-fn init init)
+
+#[decreases(fuel)]
+mutual-nullary-loop: forall a b. (ea: Eq a, eb: Eq b) => Nat -> (Query a -> Query b -> Query a) -> (Query a -> Query b -> Query b) -> List a -> List b -> (List a, List b)
+mutual-nullary-loop fuel step-a step-b tot-a tot-b =
+  if fuel == 0 then (tot-a, tot-b)
+  else
+    let cand-a = query-rows (step-a (mk-query tot-a) (mk-query tot-b)) in
+    let cand-b = query-rows (step-b (mk-query tot-a) (mk-query tot-b)) in
+    let da = diff-new cand-a tot-a Nil in
+    let db = diff-new cand-b tot-b Nil in
+    if list/is-empty da && list/is-empty db then (tot-a, tot-b)
+    else mutual-nullary-loop (fuel - 1) step-a step-b (list/append tot-a da) (list/append tot-b db)
+
+-- Mutual semi-naive fixed point for a 2-relation SCC.
+solve-mutual-nullary: forall a b. (ea: Eq a, eb: Eq b) => Nat -> (Query a -> Query b -> Query a) -> (Query a -> Query b -> Query b) -> (Query a, Query b)
+solve-mutual-nullary max-iters step-a step-b =
+  case mutual-nullary-loop max-iters step-a step-b Nil Nil of
+    (ra, rb) -> (mk-query ra, mk-query rb)
+
+-- Demand-driven (Magic Sets) tabulated semi-naive solver for `query f: k -> Query v`.
+-- Maintains `(Demand_f, Ans_f)` seeded only by demanded keys so top-down queries
+-- over cyclic graphs explore only the reachable subgraph in O(reachable).
+lookup-ans: forall k v. (ek: Eq k) => k -> List (k, List v) -> List v
+lookup-ans key store = case store of
+  Nil -> Nil
+  Cons (sk, svs) rest -> if key == sk then svs else lookup-ans key rest
+
+upsert-ans: forall k v. (ek: Eq k, ev: Eq v) => k -> List v -> List (k, List v) -> (Bool, List (k, List v))
+upsert-ans key incoming store = case store of
+  Nil ->
+    let clean = dedup-rows incoming Nil in
+    if list/is-empty clean then (False, Nil)
+    else (True, Cons (key, clean) Nil)
+  Cons (sk, svs) rest ->
+    if key == sk then
+      let added = diff-new incoming svs Nil in
+      if list/is-empty added then (False, store)
+      else (True, Cons (sk, list/append svs added) rest)
+    else
+      case upsert-ans key incoming rest of
+        (chg, next-rest) -> (chg, Cons (sk, svs) next-rest)
+
+new-demand-cell: forall k. List k -> Array (List k)
+new-demand-cell init =
+  let cell = slots-new 1 in
+  let _ = slots-write cell 0 init in
+  cell
+
+record-demand: forall k. Array (List k) -> k -> Unit
+record-demand cell qk =
+  let cur = slots-read cell 0 in
+  slots-write cell 0 (Cons qk cur)
+
+eval-demanded-keys: forall k v. (ek: Eq k, ev: Eq v) => ((k -> Query v) -> k -> Query v) -> List k -> List k -> List (k, List v) -> Bool -> (Bool, List k, List (k, List v))
+eval-demanded-keys body-step keys all-demands store changed = case keys of
+  Nil -> (changed, all-demands, store)
+  Cons key rest ->
+    let cell = new-demand-cell Nil in
+    let oracle = \qk ->
+          let _ = record-demand cell qk in
+          mk-query (lookup-ans qk store) in
+    let out-rows = query-rows (body-step oracle key) in
+    let sub-demands = list/reverse (slots-read cell 0) in
+    let new-demands = diff-new sub-demands all-demands Nil in
+    let next-demands = list/append all-demands new-demands in
+    case upsert-ans key out-rows store of
+      (ans-chg, next-store) ->
+        let did-chg = changed || ans-chg || not (list/is-empty new-demands) in
+        eval-demanded-keys body-step rest next-demands next-store did-chg
+
+#[decreases(fuel)]
+unary-demand-loop: forall k v. (ek: Eq k, ev: Eq v) => Nat -> ((k -> Query v) -> k -> Query v) -> List k -> List (k, List v) -> List (k, List v)
+unary-demand-loop fuel body-step demands store =
+  if fuel == 0 then store
+  else
+    case eval-demanded-keys body-step demands demands store False of
+      (False, _, final-store) -> final-store
+      (True, next-demands, next-store) -> unary-demand-loop (fuel - 1) body-step next-demands next-store
+
+solve-unary-fixpoint: forall k v. (ek: Eq k, ev: Eq v) => Nat -> k -> ((k -> Query v) -> k -> Query v) -> Query v
+solve-unary-fixpoint max-iters seed-key body-step =
+  let final-store = unary-demand-loop max-iters body-step (Cons seed-key Nil) Nil in
+  mk-query (lookup-ans seed-key final-store)
+
+-- Typechecking witness for `meta insert target rows`: enforces phantom
+-- `Table Open a` on `target` and `IntoQuery f` on `rows : f a`.
+check-insert-types: forall f a. (iq: IntoQuery f) => Table Open a -> f a -> Unit
+check-insert-types _ _ = ()
+
+-- Demand-driven tabulated semi-naive solver for a 2-relation mutually recursive
+-- parameterized SCC (`query f: ka -> Query va`, `query g: kb -> Query vb`).
+eval-mutual-a: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb) =>
+  ((ka -> Query va) -> (kb -> Query vb) -> ka -> Query va) ->
+  List ka -> List ka -> List kb -> List (ka, List va) -> List (kb, List vb) -> Bool ->
+  (Bool, List ka, List kb, List (ka, List va))
+eval-mutual-a step-a keys dem-a dem-b store-a store-b chg = case keys of
+  Nil -> (chg, dem-a, dem-b, store-a)
+  Cons k rest ->
+    let cell-a = new-demand-cell Nil
+        cell-b = new-demand-cell Nil
+        ora-a = \qa -> let _ = record-demand cell-a qa in mk-query (lookup-ans qa store-a)
+        ora-b = \qb -> let _ = record-demand cell-b qb in mk-query (lookup-ans qb store-b)
+        out-rows = query-rows (step-a ora-a ora-b k)
+        sub-a = list/reverse (slots-read cell-a 0)
+        sub-b = list/reverse (slots-read cell-b 0)
+        new-a = diff-new sub-a dem-a Nil
+        new-b = diff-new sub-b dem-b Nil
+        next-da = list/append dem-a new-a
+        next-db = list/append dem-b new-b in
+    case upsert-ans k out-rows store-a of
+      (ans-chg, next-sa) ->
+        let did = chg || ans-chg || not (list/is-empty new-a) || not (list/is-empty new-b) in
+        eval-mutual-a step-a rest next-da next-db next-sa store-b did
+
+eval-mutual-b: forall ka va kb vb. (eka: Eq ka, ekb: Eq kb, evb: Eq vb) =>
+  ((ka -> Query va) -> (kb -> Query vb) -> kb -> Query vb) ->
+  List kb -> List ka -> List kb -> List (ka, List va) -> List (kb, List vb) -> Bool ->
+  (Bool, List ka, List kb, List (kb, List vb))
+eval-mutual-b step-b keys dem-a dem-b store-a store-b chg = case keys of
+  Nil -> (chg, dem-a, dem-b, store-b)
+  Cons k rest ->
+    let cell-a = new-demand-cell Nil
+        cell-b = new-demand-cell Nil
+        ora-a = \qa -> let _ = record-demand cell-a qa in mk-query (lookup-ans qa store-a)
+        ora-b = \qb -> let _ = record-demand cell-b qb in mk-query (lookup-ans qb store-b)
+        out-rows = query-rows (step-b ora-a ora-b k)
+        sub-a = list/reverse (slots-read cell-a 0)
+        sub-b = list/reverse (slots-read cell-b 0)
+        new-a = diff-new sub-a dem-a Nil
+        new-b = diff-new sub-b dem-b Nil
+        next-da = list/append dem-a new-a
+        next-db = list/append dem-b new-b in
+    case upsert-ans k out-rows store-b of
+      (ans-chg, next-sb) ->
+        let did = chg || ans-chg || not (list/is-empty new-a) || not (list/is-empty new-b) in
+        eval-mutual-b step-b rest next-da next-db store-a next-sb did
+
+#[decreases(fuel)]
+mutual-unary-loop: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb, evb: Eq vb) =>
+  Nat ->
+  ((ka -> Query va) -> (kb -> Query vb) -> ka -> Query va) ->
+  ((ka -> Query va) -> (kb -> Query vb) -> kb -> Query vb) ->
+  List ka -> List kb -> List (ka, List va) -> List (kb, List vb) ->
+  (List (ka, List va), List (kb, List vb))
+mutual-unary-loop fuel step-a step-b dem-a dem-b store-a store-b =
+  if fuel == 0 then (store-a, store-b)
+  else
+    case eval-mutual-a step-a dem-a dem-a dem-b store-a store-b False of
+      (chg1, da1, db1, sa1) ->
+        case eval-mutual-b step-b db1 da1 db1 sa1 store-b chg1 of
+          (False, _, _, sb1) -> (sa1, sb1)
+          (True, da2, db2, sb1) -> mutual-unary-loop (fuel - 1) step-a step-b da2 db2 sa1 sb1
+
+solve-mutual-unary-a: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb, evb: Eq vb) =>
+  Nat -> ka ->
+  ((ka -> Query va) -> (kb -> Query vb) -> ka -> Query va) ->
+  ((ka -> Query va) -> (kb -> Query vb) -> kb -> Query vb) ->
+  Query va
+solve-mutual-unary-a max-iters seed-a step-a step-b =
+  case mutual-unary-loop max-iters step-a step-b (Cons seed-a Nil) Nil Nil Nil of
+    (sa, _) -> mk-query (lookup-ans seed-a sa)
+
+solve-mutual-unary-b: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb, evb: Eq vb) =>
+  Nat -> kb ->
+  ((ka -> Query va) -> (kb -> Query vb) -> ka -> Query va) ->
+  ((ka -> Query va) -> (kb -> Query vb) -> kb -> Query vb) ->
+  Query vb
+solve-mutual-unary-b max-iters seed-b step-a step-b =
+  case mutual-unary-loop max-iters step-a step-b Nil (Cons seed-b Nil) Nil Nil of
+    (_, sb) -> mk-query (lookup-ans seed-b sb)
+
+-- ---------------------------------------------------------------------------
+-- In-place 1-cell-per-key monotone lattice solvers (`min`, `max`, `fold`, `fold-widen`)
+-- Guarantees O(1) cell per key and cycle termination on shortest-path / abstract domains.
+-- ---------------------------------------------------------------------------
+
+lookup-cell: forall k l. (ek: Eq k) => k -> List (k, l, Nat) -> Option l
+lookup-cell key cells = case cells of
+  Nil -> None
+  Cons (ck, cv, _) rest -> if key == ck then Some cv else lookup-cell key rest
+
+update-cell-with: forall k l. (ek: Eq k, el: Eq l) => (l -> l -> Nat -> l) -> k -> l -> List (k, l, Nat) -> (Bool, List (k, l, Nat))
+update-cell-with merge-fn key incoming cells = case cells of
+  Nil -> (True, Cons (key, incoming, 1) Nil)
+  Cons (ck, prev, hits) rest ->
+    if key == ck then
+      let next-hits = hits + 1 in
+      let merged = merge-fn prev incoming next-hits in
+      if merged == prev then (False, cells)
+      else (True, Cons (ck, merged, next-hits) rest)
+    else
+      case update-cell-with merge-fn key incoming rest of
+        (chg, next-rest) -> (chg, Cons (ck, prev, hits) next-rest)
+
+eval-lattice-keys: forall k l. (ek: Eq k, el: Eq l) => (l -> l -> Nat -> l) -> ((k -> Option l) -> k -> Option l) -> List k -> List k -> List (k, l, Nat) -> Bool -> (Bool, List k, List (k, l, Nat))
+eval-lattice-keys merge-fn body-step keys demands cells changed = case keys of
+  Nil -> (changed, demands, cells)
+  Cons key rest ->
+    let cell = new-demand-cell Nil in
+    let oracle = \qk ->
+          let _ = record-demand cell qk in
+          lookup-cell qk cells in
+    let val-opt = body-step oracle key in
+    let sub-demands = list/reverse (slots-read cell 0) in
+    let new-demands = diff-new sub-demands demands Nil in
+    let next-demands = list/append demands new-demands in
+    case val-opt of
+      None ->
+        let did-chg = changed || not (list/is-empty new-demands) in
+        eval-lattice-keys merge-fn body-step rest next-demands cells did-chg
+      Some incoming ->
+        case update-cell-with merge-fn key incoming cells of
+          (cell-chg, next-cells) ->
+            let did-chg = changed || cell-chg || not (list/is-empty new-demands) in
+            eval-lattice-keys merge-fn body-step rest next-demands next-cells did-chg
+
+#[decreases(fuel)]
+unary-lattice-loop: forall k l. (ek: Eq k, el: Eq l) => Nat -> (l -> l -> Nat -> l) -> ((k -> Option l) -> k -> Option l) -> List k -> List (k, l, Nat) -> List (k, l, Nat)
+unary-lattice-loop fuel merge-fn body-step demands cells =
+  if fuel == 0 then cells
+  else
+    case eval-lattice-keys merge-fn body-step demands demands cells False of
+      (False, _, final-cells) -> final-cells
+      (True, next-demands, next-cells) -> unary-lattice-loop (fuel - 1) merge-fn body-step next-demands next-cells
+
+solve-unary-min: forall k a. (ek: Eq k, ea: Eq a, oa: Ord a) => Nat -> k -> ((k -> Option a) -> k -> Option a) -> Option a
+solve-unary-min max-iters seed-key body-step =
+  let merge-min = \prev inc _ -> if inc < prev then inc else prev in
+  let final-cells = unary-lattice-loop max-iters merge-min body-step (Cons seed-key Nil) Nil in
+  lookup-cell seed-key final-cells
+
+solve-unary-max: forall k a. (ek: Eq k, ea: Eq a, oa: Ord a) => Nat -> k -> ((k -> Option a) -> k -> Option a) -> Option a
+solve-unary-max max-iters seed-key body-step =
+  let merge-max = \prev inc _ -> if inc > prev then inc else prev in
+  let final-cells = unary-lattice-loop max-iters merge-max body-step (Cons seed-key Nil) Nil in
+  lookup-cell seed-key final-cells
+
+solve-unary-fold: forall k l. (ek: Eq k, el: Eq l, sg: Semigroup l, mon: Monoid l, sl: Semilattice l) => Nat -> k -> ((k -> l) -> k -> l) -> l
+solve-unary-fold max-iters seed-key body-step =
+  let bot = mempty in
+  let _ = witness bot in
+  let merge-join = \prev inc _ -> prev <> inc in
+  let wrapped-step = \opt-oracle qk ->
+        let tot-oracle = \x -> case opt-oracle x of Some v -> v; None -> bot in
+        let val = body-step tot-oracle qk in
+        if val == bot then None else Some val in
+  let final-cells = unary-lattice-loop max-iters merge-join wrapped-step (Cons seed-key Nil) Nil in
+  case lookup-cell seed-key final-cells of
+    Some v -> v
+    None -> bot
+
+solve-unary-fold-widen: forall k l. (ek: Eq k, el: Eq l, sg: Semigroup l, mon: Monoid l, sl: Semilattice l) => Nat -> Nat -> (l -> l -> l) -> k -> ((k -> l) -> k -> l) -> l
+solve-unary-fold-widen max-iters threshold widen-fn seed-key body-step =
+  let bot = mempty in
+  let _ = witness bot in
+  let merge-widen = \prev inc hits ->
+        let joined = prev <> inc in
+        if hits > threshold then widen-fn prev joined else joined in
+  let wrapped-step = \opt-oracle qk ->
+        let tot-oracle = \x -> case opt-oracle x of Some v -> v; None -> bot in
+        let val = body-step tot-oracle qk in
+        if val == bot then None else Some val in
+  let final-cells = unary-lattice-loop max-iters merge-widen wrapped-step (Cons seed-key Nil) Nil in
+  case lookup-cell seed-key final-cells of
+    Some v -> v
+    None -> bot
+
+-- ---------------------------------------------------------------------------
+-- Explicit sorted-intersection helper for triangle joins with a single
+-- ordered key type. Ordinary comprehensions can have distinct key types.
+-- ---------------------------------------------------------------------------
+
+#[decreases(fuel)]
+sorted-intersect-loop: forall k. (ek: Eq k, ok: Ord k) => Nat -> List k -> List k -> List k -> List k
+sorted-intersect-loop fuel xs ys acc =
+  if fuel == 0 then list/reverse acc
+  else case (xs, ys) of
+    (Nil, _) -> list/reverse acc
+    (_, Nil) -> list/reverse acc
+    (Cons x xr, Cons y yr) ->
+      if x == y then sorted-intersect-loop (fuel - 1) xr yr (Cons x acc)
+      else if x < y then sorted-intersect-loop (fuel - 1) xr ys acc
+      else sorted-intersect-loop (fuel - 1) xs yr acc
+
+sorted-intersect: forall k. (ek: Eq k, ok: Ord k) => List k -> List k -> List k -> List k
+sorted-intersect xs ys acc =
+  sorted-intersect-loop (list/length-nat xs + list/length-nat ys + 1) xs ys acc
+
+adj-lookup: forall k. (ek: Eq k) => k -> List (k, List k) -> List k
+adj-lookup key adj = case adj of
+  Nil -> Nil
+  Cons (ak, nbrs) rest -> if key == ak then nbrs else adj-lookup key rest
+
+build-sorted-adj: forall e k. (ek: Eq k, ok: Ord k) => (e -> k) -> (e -> k) -> List e -> List (k, List k)
+build-sorted-adj src-fn dst-fn edges =
+  let raw = build-groups src-fn edges Nil in
+  list/map (\(u, es) -> (u, sort-list-by (\x -> x) (dedup-rows (list/map dst-fn es) Nil) Nil)) raw
+
+wcoj-for-ab: forall k r. (ek: Eq k, ok: Ord k) => (k -> k -> k -> r) -> k -> List k -> List k -> List (k, List k) -> List r -> List r
+wcoj-for-ab out-fn a a-c-nbrs bs adj23 acc = case bs of
+  Nil -> acc
+  Cons b brest ->
+    let b-c-nbrs = adj-lookup b adj23 in
+    let cs = sorted-intersect a-c-nbrs b-c-nbrs Nil in
+    let next = list/foldl (\cur c -> Cons (out-fn a b c) cur) acc cs in
+    wcoj-for-ab out-fn a a-c-nbrs brest adj23 next
+
+wcoj-outer: forall k r. (ek: Eq k, ok: Ord k) => (k -> k -> k -> r) -> List (k, List k) -> List (k, List k) -> List (k, List k) -> List r -> List r
+wcoj-outer out-fn adj12 adj23 adj13 acc = case adj12 of
+  Nil -> list/reverse acc
+  Cons (a, bs) rest ->
+    let a-c-nbrs = adj-lookup a adj13 in
+    let next = if list/is-empty a-c-nbrs then acc else wcoj-for-ab out-fn a a-c-nbrs bs adj23 acc in
+    wcoj-outer out-fn rest adj23 adj13 next
+
+-- Execute a 3-way cyclic join `r1(a, b), r2(b, c), r3(a, c)` using Leapfrog
+-- sorted adjacency intersection.
+solve-wcoj-triangles: forall e1 e2 e3 k r. (ek: Eq k, ok: Ord k) =>
+  (e1 -> k) -> (e1 -> k) -> List e1 ->
+  (e2 -> k) -> (e2 -> k) -> List e2 ->
+  (e3 -> k) -> (e3 -> k) -> List e3 ->
+  (k -> k -> k -> r) -> Query r
+solve-wcoj-triangles s1 d1 es1 s2 d2 es2 s3 d3 es3 out-fn =
+  let adj12 = build-sorted-adj s1 d1 es1 in
+  let adj23 = build-sorted-adj s2 d2 es2 in
+  let adj13 = build-sorted-adj s3 d3 es3 in
+  mk-query (wcoj-outer out-fn adj12 adj23 adj13 Nil)

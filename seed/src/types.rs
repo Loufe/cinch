@@ -1347,19 +1347,69 @@ impl ITerm {
     /// beta-reduce lambda applications. Bounded by fuel, so reduction
     /// terminates by construction: a redex past the bound stays
     /// unreduced and compares syntactically.
+    /// Count AST nodes up to `limit` (stopping early as soon as `limit` is reached).
+    pub fn node_count_bounded(&self, limit: usize) -> usize {
+        fn go(t: &ITerm, acc: &mut usize, limit: usize) {
+            if *acc >= limit {
+                return;
+            }
+            *acc += 1;
+            match t {
+                ITerm::Bin(_, a, b) => {
+                    go(a, acc, limit);
+                    go(b, acc, limit);
+                }
+                ITerm::App(f, args) => {
+                    go(f, acc, limit);
+                    for a in args {
+                        if *acc >= limit {
+                            break;
+                        }
+                        go(a, acc, limit);
+                    }
+                }
+                ITerm::Lam(_, b) | ITerm::Proj(b, _) | ITerm::Force(b) | ITerm::Delay(b) => {
+                    go(b, acc, limit);
+                }
+                ITerm::Codata(_, fields) => {
+                    for (_, v) in fields {
+                        if *acc >= limit {
+                            break;
+                        }
+                        go(v, acc, limit);
+                    }
+                }
+                ITerm::Inst(call) => {
+                    for term in call.terms() {
+                        if *acc >= limit {
+                            break;
+                        }
+                        go(term, acc, limit);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = 0;
+        go(self, &mut acc, limit);
+        acc
+    }
+
     pub fn normalize(&self) -> ITerm {
-        self.normalize_fuel(64)
+        let mut steps = 8192u32;
+        self.normalize_fuel(64, &mut steps)
     }
 
     #[crate::grows_stack]
-    fn normalize_fuel(&self, fuel: u32) -> ITerm {
-        if fuel == 0 {
+    fn normalize_fuel(&self, fuel: u32, steps: &mut u32) -> ITerm {
+        if fuel == 0 || *steps == 0 {
             return self.clone();
         }
+        *steps -= 1;
         match self {
             ITerm::Bin(op, a, b) => {
-                let a = a.normalize_fuel(fuel - 1);
-                let b = b.normalize_fuel(fuel - 1);
+                let a = a.normalize_fuel(fuel - 1, steps);
+                let b = b.normalize_fuel(fuel - 1, steps);
                 let (x, y) = match (&a, &b) {
                     (ITerm::Num(x), ITerm::Num(y)) => {
                         let (Ok(x), Ok(y)) = (x.parse::<i128>(), y.parse::<i128>()) else {
@@ -1380,45 +1430,45 @@ impl ITerm {
                 ITerm::Bin(*op, Box::new(x), Box::new(y))
             }
             ITerm::App(f, args) => {
-                let f = f.normalize_fuel(fuel - 1);
-                let args: Vec<ITerm> = args.iter().map(|a| a.normalize_fuel(fuel - 1)).collect();
+                let f = f.normalize_fuel(fuel - 1, steps);
+                let args: Vec<ITerm> = args.iter().map(|a| a.normalize_fuel(fuel - 1, steps)).collect();
                 match f {
-                    ITerm::Lam(x, body) if !args.is_empty() => {
+                    ITerm::Lam(x, body) if !args.is_empty() && *steps > 0 => {
                         let (first, rest) = args.split_first().expect("nonempty");
                         let reduced = body.subst(&x, first);
                         if rest.is_empty() {
-                            reduced.normalize_fuel(fuel - 1)
+                            reduced.normalize_fuel(fuel - 1, steps)
                         } else {
-                            ITerm::App(Box::new(reduced), rest.to_vec()).normalize_fuel(fuel - 1)
+                            ITerm::App(Box::new(reduced), rest.to_vec()).normalize_fuel(fuel - 1, steps)
                         }
                     }
                     f => ITerm::App(Box::new(f), args),
                 }
             }
-            ITerm::Lam(x, body) => ITerm::Lam(x.clone(), Box::new(body.normalize_fuel(fuel - 1))),
+            ITerm::Lam(x, body) => ITerm::Lam(x.clone(), Box::new(body.normalize_fuel(fuel - 1, steps))),
             ITerm::Proj(base, field) => {
-                let base = base.normalize_fuel(fuel - 1);
+                let base = base.normalize_fuel(fuel - 1, steps);
                 if let ITerm::Codata(_, ref fields) = base {
                     if let Some((_, val)) = fields.iter().find(|(k, _)| k == field) {
-                        return val.normalize_fuel(fuel - 1);
+                        return val.normalize_fuel(fuel - 1, steps);
                     }
                 }
                 ITerm::Proj(Box::new(base), field.clone())
             }
             ITerm::Force(inner) => {
-                let inner = inner.normalize_fuel(fuel - 1);
+                let inner = inner.normalize_fuel(fuel - 1, steps);
                 if let ITerm::Delay(body) = inner {
-                    return body.normalize_fuel(fuel - 1);
+                    return body.normalize_fuel(fuel - 1, steps);
                 }
                 ITerm::Force(Box::new(inner))
             }
-            ITerm::Delay(body) => ITerm::Delay(Box::new(body.normalize_fuel(fuel - 1))),
+            ITerm::Delay(body) => ITerm::Delay(Box::new(body.normalize_fuel(fuel - 1, steps))),
             ITerm::Codata(name, fields) => ITerm::Codata(
                 name.clone(),
-                fields.iter().map(|(k, v)| (k.clone(), v.normalize_fuel(fuel - 1))).collect(),
+                fields.iter().map(|(k, v)| (k.clone(), v.normalize_fuel(fuel - 1, steps))).collect(),
             ),
             ITerm::Inst(call) => ITerm::Inst(Box::new(call.map(
-                &mut |ty| ty.clone(), &mut |term| term.normalize_fuel(fuel - 1),
+                &mut |ty| ty.clone(), &mut |term| term.normalize_fuel(fuel - 1, steps),
             ))),
             other => other.clone(),
         }
@@ -1430,7 +1480,15 @@ impl ITerm {
     /// never unfolds user definitions (decision D28).
     #[crate::grows_stack]
     pub fn eq(&self, other: &ITerm) -> bool {
-        match (self.normalize(), other.normalize()) {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        Self::eq_normalized(&self.normalize(), &other.normalize())
+    }
+
+    #[crate::grows_stack]
+    fn eq_normalized(lhs: &ITerm, rhs: &ITerm) -> bool {
+        match (lhs, rhs) {
             (ITerm::Var(x), ITerm::Var(y)) => x == y,
             (ITerm::LocalValue(x), ITerm::LocalValue(y)) => x == y,
             (ITerm::Evidence(x), ITerm::Evidence(y)) => x == y,
@@ -1441,31 +1499,31 @@ impl ITerm {
                     && x.embedded_types().zip(y.embedded_types()).all(|(a, b)| ty_eq(&a, &b))
                     && x.dictionaries.len() == y.dictionaries.len()
                     && x.arguments.len() == y.arguments.len() && x.arguments.iter().zip(&y.arguments).all(|(a, b)| a.kind() == b.kind())
-                    && x.terms().zip(y.terms()).all(|(a, b)| a.eq(b))
+                    && x.terms().zip(y.terms()).all(|(a, b)| Self::eq_normalized(a, b))
             }
             (ITerm::MVar(x), ITerm::MVar(y)) => x == y,
             (ITerm::Lam(x, b), ITerm::Lam(y, c)) => {
                 let mut name = "$alpha".to_string();
-                while b.mentions(&name) || c.mentions(&name) || name == x || name == y { name.push('$'); }
+                while b.mentions(&name) || c.mentions(&name) || name == *x || name == *y { name.push('$'); }
                 let fresh = ITerm::Var(name.into());
-                b.subst(&x, &fresh).eq(&c.subst(&y, &fresh))
+                Self::eq_normalized(&b.subst(&x, &fresh), &c.subst(&y, &fresh))
             }
             (ITerm::App(f, xs), ITerm::App(g, ys)) => {
-                f.eq(&g) && xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| x.eq(y))
+                Self::eq_normalized(f, g) && xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| Self::eq_normalized(x, y))
             }
             (ITerm::Bin(op, a, b), ITerm::Bin(op2, c, d)) => {
-                op == op2 && a.eq(&c) && b.eq(&d)
+                op == op2 && Self::eq_normalized(a, c) && Self::eq_normalized(b, d)
             }
             (ITerm::TyFamily(f1, a1), ITerm::TyFamily(f2, a2)) => {
                 f1 == f2 && a1.len() == a2.len() && a1.iter().zip(a2.iter()).all(|(x, y)| ty_eq(x, y))
             }
-            (ITerm::Proj(a, f1), ITerm::Proj(b, f2)) => f1 == f2 && a.eq(&b),
-            (ITerm::Force(a), ITerm::Force(b)) => a.eq(&b),
-            (ITerm::Delay(a), ITerm::Delay(b)) => a.eq(&b),
+            (ITerm::Proj(a, f1), ITerm::Proj(b, f2)) => f1 == f2 && Self::eq_normalized(a, b),
+            (ITerm::Force(a), ITerm::Force(b)) => Self::eq_normalized(a, b),
+            (ITerm::Delay(a), ITerm::Delay(b)) => Self::eq_normalized(a, b),
             (ITerm::Codata(n1, fs1), ITerm::Codata(n2, fs2)) => {
                 n1 == n2
                     && fs1.len() == fs2.len()
-                    && fs1.iter().zip(fs2.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.eq(v2))
+                    && fs1.iter().zip(fs2.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && Self::eq_normalized(v1, v2))
             }
             _ => false,
         }
