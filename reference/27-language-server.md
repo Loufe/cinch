@@ -205,7 +205,16 @@ Editor InfoViews query structured goal JSON and elaboration traces directly:
 <-- {"id": 10, "jsonrpc": "2.0", "result": {"goals": [{"declaration": "frame-bound", "goal": "(n + 22) <= 16406", "hypotheses": [{"kind": "local", "name": "n", "status": "active", "type": "Nat"}, {"kind": "fact", "name": "h", "status": "active", "type": "n <= 16384"}], "range": {"end": {"character": 31, "line": 4}, "start": {"character": 23, "line": 4}}, "reducedGoal": null, "refinedVars": [], "siteKind": "tactic", "status": {"byTactic": "omega", "kind": "proved", "usedHypotheses": ["h"]}, "steps": [{"outcome": "succeeded", "tactic": "omega"}], "tactic": "omega"}]}}
 ```
 
-`meta/elab-info` also inspects relational Datalog tables, indexed lookups, and `meta rule` `do` blocks: placing the cursor on a converged `Table` or `TotalTable` binding returns a `convergedTable` payload (`rowCount`, `insertSites`, `indexes`, `sampleRows`), placing it on an indexed lookup site returns an `indexedTableLookup` payload (`badge: "[indexed]"`, `table`, `column`, `fusedOne`), placing it on a `meta rule` bind or `guard` line shows intermediate row counts and sample rows, and hovering a tactic step inside `by ...` shows the goals before and after that step along with any rewrite lemma that fired.
+For Datalog, `meta/elab-info` reports the result at the cursor.
+
+- A converged `Table` or `TotalTable` returns `convergedTable` with `rowCount`, `insertSites`, `indexes` and `sampleRows`.
+- An indexed lookup returns `indexedTableLookup` with `table`, `column`, `fusedOne` and `reason`. Its badge is `[indexed]`.
+- A generic call returns `relationalFallback` with a `reason` when the planner can explain why a rewrite did not apply. An outer call can stay generic while its inner generator uses an index.
+- A `meta rule` bind or guard shows intermediate row counts and sample rows.
+
+Clients should dispatch on `kind` and treat badges as display text. An index may check multiple candidates. The badge identifies the access method without promising a fixed lookup cost.
+
+Hovering a tactic step inside `by ...` shows the goals before and after that step along with any rewrite lemma that fired.
 
 Surviving `by todo` obligations publish a `severity: 2` (Warning) diagnostic unless `#![profile("jpl")]` or a `#[deny(...)]` rule promotes them to an error. Run the stdio LSP regression suite with `sh tooling/tests/run_stage3_lsp.sh` after building Stage 3 (requires `build/bootstrap/stage3/{cinch,base.cpk}`, where `base.cpk` uses the `.cpk` v1 `CINCHPK1` format).
 
@@ -219,7 +228,7 @@ verify-sig: Bytes -> Bytes -> Bool       -- [pure] [alloc: 0] [✓ bv_decide 4ms
 r <- query/by (.path) p routes           -- [indexed]
 ```
 
-Built-in badges cover effects, allocation counts (from `meta/fn-allocs`), proof status, and `[indexed]` hints on precomputed `O(1)` table lookups; any `meta lattice` annotated with `#[lsp-badge("Label")]` renders its non-bottom cells the same way. Hovering any badge unpacks the 12-byte derivation trace showing the rule and clickable `file://` source span that produced it.
+Built-in badges cover effects, allocation counts (from `meta/fn-allocs`), proof status, and `[indexed]` hints on precomputed table lookups; any `meta lattice` annotated with `#[lsp-badge("Label")]` renders its non-bottom cells the same way. Hovering any badge unpacks the 12-byte derivation trace showing the rule and clickable `file://` source span that produced it.
 
 ## Dynamic CodeLenses (`textDocument/codeLens`)
 

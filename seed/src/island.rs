@@ -803,7 +803,7 @@ fn collect_in_term(t: &Term, out: &mut Vec<ExtractedIsland>) {
         | Term::Con(..)
         | Term::Int(..)
         | Term::Float(..)
-        | Term::Str(..)
+        | Term::Str(..) | Term::Bytes(..)
         | Term::Char(..)
         | Term::Sym(..)
         | Term::Unit(..)

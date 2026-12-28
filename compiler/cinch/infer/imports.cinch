@@ -33,7 +33,7 @@ import cinch/export-type (export-global, diagnostic-member-name)
 import cinch/typing/context (actual-types)
 import cinch/dictionary (InstanceInventory, empty-inventory, add-factory, add-conditional, add-capability)
 import cinch/parse/type (parse-scheme)
-import cinch/nominal (interface-global, source-global, resolved-text, global-data-core-cons, global-data-core-nil)
+import cinch/nominal (object-global, interface-global, source-global, resolved-text, global-data-core-cons, global-data-core-nil)
 import cinch/document
 import text/lex/token (Span)
 import text/parse (Parsed)
@@ -1444,10 +1444,36 @@ has-query-runtime-env env = case query-bind-sym env of
 is-pure-var-name: String -> Bool
 is-pure-var-name vname =
   vname == "pure"
-    || string-ends-with ".pure" vname
-    || string-ends-with "$2epure" vname
+    || vname == object-global "prelude" "pure"
+    || vname == source-global "prelude" "pure"
+    || vname == source-global "category/applicative" "pure"
+    || vname == interface-global "category/applicative.pure"
+    || vname == source-global "data/query" "QuerySequencing.pure"
+    || vname == interface-global "data/query.QuerySequencing.pure"
     || vname == source-global "data/query" "singleton"
     || vname == interface-global "data/query.singleton"
+
+-- A checked local shadows even the unqualified sequencing form.
+provider-pure: list/List CheckedBinding -> String -> Bool
+provider-pure env name = case lookup-binding name env of
+  Some (MkLocalBinding _ _ _ _) -> False
+  Some (MkMemoBinding _ _ _) -> False
+  _ -> is-pure-var-name name
+
+-- A fully applied query generator also disambiguates a do block whose
+-- final expression calls an ordinary function (including one named pure).
+query-generator: Expr -> Nat -> Bool
+query-generator expr n = case expr of
+  EApp _ fn _ -> query-generator fn (n + 1)
+  ETypeApp _ fn _ -> query-generator fn n
+  EVar _ name ->
+    let matches = \home member -> name == source-global home member || name == object-global home member
+    in case n of
+      3 -> matches "data/query" "by"
+      5 -> matches "prim/rel" "by-index"
+      7 -> matches "prim/rel" "by-index2-pair"
+      _ -> False
+  _ -> False
 
 is-guard-stmt: Expr -> Bool
 is-guard-stmt expr = case expr of
@@ -1480,9 +1506,9 @@ do-has-query-clue: Bool -> Expr -> Bool
 do-has-query-clue saw-step stmts = case stmts of
   EArg _ first (EArgsEnd _) ->
     saw-step && is-pure-final-expr first
-  EArg _ (EBind _ name _) rest ->
+  EArg _ (EBind _ name rhs) rest ->
     if name == "#meta" || string-starts-with "#try:" name || string-starts-with "#using:" name then False
-    else do-has-query-clue True rest
+    else query-generator rhs 0 || do-has-query-clue True rest
   EArg _ (EDoLet _ _ _) rest -> do-has-query-clue saw-step rest
   EArg _ (ELet _ _ _) rest -> do-has-query-clue saw-step rest
   EArg _ first rest ->
@@ -1514,9 +1540,9 @@ rewrite-query-do-final env expr =
   case query-sing-sym env of
     None -> expr
     Some sing-sym -> case expr of
-      EApp ap (EVar vp vname) arg | is-pure-var-name vname ->
+      EApp ap (EVar vp vname) arg | provider-pure env vname ->
         EApp ap (EVar vp sing-sym) arg
-      EBin ap "$" (EVar vp vname) arg | is-pure-var-name vname ->
+      EBin ap "$" (EVar vp vname) arg | provider-pure env vname ->
         EApp ap (EVar vp sing-sym) arg
       EIf ip cond yes no ->
         EIf ip cond (rewrite-query-do-final env yes) (rewrite-query-do-final env no)

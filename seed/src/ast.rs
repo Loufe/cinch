@@ -961,6 +961,8 @@ pub enum Term {
     Int(String, Span),
     Float(String, Span),
     Str(String, Span),
+    /// Immutable compiler-generated binary constant, already in runtime byte order.
+    Bytes(Vec<u8>, Span),
     Char(String, Span),
     Sym(String, Span),
     Unit(Span),
@@ -1079,7 +1081,7 @@ impl Term {
             Term::Con(p) => p.span(),
             Term::Int(_, s)
             | Term::Float(_, s)
-            | Term::Str(_, s)
+            | Term::Str(_, s) | Term::Bytes(_, s)
             | Term::Char(_, s) | Term::Sym(_, s)
             | Term::Unit(s)
             | Term::Hole(s)
@@ -1430,7 +1432,7 @@ impl Term {
                 target.visit_mut(visit);
                 witness.visit_types_mut(visit);
             }
-            Term::Var(..) | Term::Con(..) | Term::Int(..) | Term::Float(..) | Term::Str(..) | Term::Char(..)
+            Term::Var(..) | Term::Con(..) | Term::Int(..) | Term::Float(..) | Term::Str(..) | Term::Bytes(..) | Term::Char(..)
             | Term::Sym(..) | Term::Unit(..) | Term::Hole(..) | Term::SeqOp(..)
             | Term::MacroCall { .. } | Term::SpliceHole { .. } => {}
         }
@@ -2416,7 +2418,7 @@ pub fn collect_term_refs(t: &Term, out: &mut Vec<RefSite>) {
         Term::Con(p) => out.push(ref_of_path(RefKind::Value, &p.segments, p.span())),
         Term::Int(_, _)
         | Term::Float(_, _)
-        | Term::Str(_, _)
+        | Term::Str(_, _) | Term::Bytes(_, _)
         | Term::Char(_, _) | Term::Sym(_, _)
         | Term::Unit(_)
         | Term::Hole(_)
@@ -4134,6 +4136,7 @@ fn hyg_term_scoped(t: &Term, cx: &mut HygCx, sc: &mut HygScope) -> Result<Term> 
         Term::Int(v, s) => Term::Int(v.clone(), *s),
         Term::Float(v, s) => Term::Float(v.clone(), *s),
         Term::Str(v, s) => Term::Str(v.clone(), *s),
+        Term::Bytes(v, s) => Term::Bytes(v.clone(), *s),
         Term::Char(v, s) => Term::Char(v.clone(), *s),
         Term::Sym(v, s) => Term::Sym(v.clone(), *s),
         Term::Unit(s) => Term::Unit(*s),
@@ -5388,7 +5391,7 @@ fn subst_holes_inst(i: &InstDecl, vals: &[Term]) -> InstDecl {
 pub fn subst_holes(t: &Term, vals: &[Term]) -> Term {
     match t {
         Term::SpliceHole { idx, .. } => vals[*idx].clone(),
-        Term::Var(_) | Term::Con(_) | Term::Int(_, _) | Term::Float(_, _) | Term::Str(_, _) | Term::Char(_, _) | Term::Sym(_, _)
+        Term::Var(_) | Term::Con(_) | Term::Int(_, _) | Term::Float(_, _) | Term::Str(_, _) | Term::Bytes(_, _) | Term::Char(_, _) | Term::Sym(_, _)
         | Term::Unit(_) | Term::Hole(_) | Term::SeqOp(_, _) => t.clone(),
         Term::App(f, args, s) => {
             // A spliced head that is itself an application takes the
@@ -6140,7 +6143,7 @@ fn collect_template_holes_with_macros(t: &mut Term, holes: &mut Vec<HoleExpr>, m
         | Term::Con(_)
         | Term::Int(_, _)
         | Term::Float(_, _)
-        | Term::Str(_, _)
+        | Term::Str(_, _) | Term::Bytes(_, _)
         | Term::Char(_, _) | Term::Sym(_, _)
         | Term::Unit(_)
         | Term::Hole(_)

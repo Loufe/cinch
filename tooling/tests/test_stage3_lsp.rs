@@ -353,6 +353,24 @@ fn datalog_table_hover_and_indexed_badges() {
     assert_eq!(pair_probe_elab["badge"], text("[indexed]"));
     assert_eq!(pair_probe_elab["column"], text("(.method, .path)"));
     assert_eq!(pair_probe_elab["fusedOne"], Json::Bool(true));
+    contains(pair_probe_elab["reason"].str(), "first matching row via index on");
+    contains(pair_probe_elab["reason"].str(), "routes.method+path");
+    let fallback = c.at("meta/elab-info", URI, src, "query/by (.path) p rows", 6)["result"].clone();
+    assert_eq!(fallback["kind"], text("relationalFallback"));
+    contains(fallback["reason"].str(), "by requires a direct static table");
+
+    // Give the CLI the same module name, declarations and interfaces as the editor.
+    let project = Temp::new();
+    project.source("Main.cinch", src);
+    for (name, plan) in [("find-by-pair", &pair_probe_elab), ("scan-by-path", &fallback)] {
+        let mut cmd = std::process::Command::new(compiler());
+        cmd.current_dir(&project.0).arg("--interfaces").arg(base())
+            .args(["meta", "stats", "--explain-plan", name, "Main.cinch"]);
+        let output = run(cmd);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.lines().any(|line| line.trim() == plan["reason"].str()), "{report} {plan:?}");
+    }
 
     let hints = c.request("textDocument/inlayHint", doc(URI))["result"].clone();
     assert!(

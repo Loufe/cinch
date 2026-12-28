@@ -2,6 +2,8 @@
 -- relational stratification checker (`E-QUERY-STRATIFY` and `E-META-STRATIFY`).
 
 import algebra/semigroup ((<>))
+import cinch/ast (EArgsEnd, ECon, EList)
+import text/lex/token (Span)
 import cinch/rel/ir as ir
 import cinch/soa/index (NodeId)
 import cinch/rel/types (EdgeNeg, EdgePolarity, EdgePos, RelEdge, RelScc)
@@ -9,39 +11,141 @@ import cinch/report (Diagnostic)
 import data/bool (not)
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
-import data/list (Cons, List, Nil, any, concat-map, elem, filter, foldl, length-nat, map, nth, reverse)
+import data/list (Cons, List, Nil, any, concat-map, elem, filter, foldl, length-nat, lookup, map, nth, reverse)
 import data/nat
 import data/option (None, Option, Some)
 import text/scan (join)
 
 export dependencies, dependencies-with, stratify-graph, check-stratification
 
--- Polarity is an observation of an operation, independent of how its
--- arguments were applied ($, pipe, aliases, qualification or type apps).
+-- A helper summary is a finite relation from formal positions and captured
+-- reads to uses of its result. The first witness for a fact supplies its
+-- diagnostic. Paths and spans never contribute to fixed point identity.
+data Direction
+  | Increasing: Direction
+  | Decreasing: Direction
+  | Unknown: Direction
+  | Strict: Direction
+
+data Flow = {
+  formal: Option Nat,
+  key: String,
+  direction: Direction,
+  path: String,
+  site: Span,
+}
+
+data Context = {
+  summaries: List ((String, Nat), List Flow),
+  bindings: List (String, List Flow),
+}
+
+same: Direction -> Direction -> Bool
+same a b = case (a, b) of
+  (Increasing, Increasing) -> True
+  (Decreasing, Decreasing) -> True
+  (Unknown, Unknown) -> True
+  (Strict, Strict) -> True
+  _ -> False
+
+include: List Flow -> Flow -> List Flow
+include acc f =
+  if any (\g -> g.key == f.key && g.formal == f.formal && same g.direction f.direction) acc then acc
+  else f : acc
+
+-- Strict reads order strata even when a callee ignores an argument. They
+-- carry no Boolean result through a subsequent negation. An aggregate,
+-- unlike an absence test, cannot become safe through double negation.
+compose: Direction -> Direction -> Direction
+compose outer inner = case (outer, inner) of
+  (_, Unknown) -> Unknown
+  (_, Strict) -> Strict
+  (Strict, _) -> Strict
+  (Unknown, _) -> Unknown
+  (Increasing, d) -> d
+  (Decreasing, Increasing) -> Decreasing
+  (Decreasing, Decreasing) -> Increasing
+
+through: Direction -> String -> Flow -> Flow
+through dir label f =
+  let path = if label == "" then f.path else label <> " -> " <> f.path
+  in Flow f.formal f.key (compose dir f.direction) path f.site
+
+to-edge: String -> String -> Flow -> RelEdge
+to-edge owner via f =
+  let pol = case f.direction of
+        Increasing -> EdgePos
+        Strict -> EdgePos
+        Decreasing -> EdgeNeg
+        Unknown -> EdgeNeg
+  in RelEdge owner f.key pol (via <> " -> " <> f.path) f.site
+
 dependencies: String -> String -> ir/Program -> List RelEdge
 dependencies owner via program = dependencies-with (\_ _ -> []) owner via program
 
-data Context = {
-  owner: String,
-  helpers: String -> Nat -> List ir/Program,
-  active: List String,
-  actuals: List (List RelEdge),
-}
-
 dependencies-with: (String -> Nat -> List ir/Program) -> String -> String -> ir/Program -> List RelEdge
-dependencies-with helpers owner via p = edges (Context owner helpers [] []) p EdgePos via (ir/root p)
+dependencies-with helpers owner via p =
+  let reached = discover helpers (calls p (ir/root p)) []
+      bodies = filter (\(_, ps) -> length-nat ps > 0) reached
+      summaries = settle bodies (map (\(k, _) -> (k, [])) bodies)
+      reads = flows (Context summaries []) p (ir/root p)
+  in map (to-edge owner via) (reverse (foldl include [] reads))
 
--- Ordinary calls evaluate their operands even if the callee ignores them.
--- A summary adds captured reads and propagates barriers to the particular
--- formal that was inspected. Never expand a recursive helper indefinitely.
+-- Collect saturated helper calls once, even when many paths reach a
+-- shared definition. Partial applications cannot reuse a saturated summary.
 #[diverges]
-helper-edges: Context -> EdgePolarity -> String -> String -> List (List RelEdge) -> List RelEdge
-helper-edges ctx pol via key actuals =
-  if elem key ctx.active then []
-  else
-    let bodies = (ctx.helpers) key (length-nat actuals)
-        next = Context ctx.owner ctx.helpers (key : ctx.active) actuals
-    in concat-map (\p -> edges next p pol via (ir/root p)) bodies
+calls: ir/Program -> NodeId -> List (String, Nat)
+calls p i =
+  let (head, args) = call-head p i []
+  in case ir/operation p head of
+    ir/Read (ir/Global key) -> (key, length-nat args) : concat-map (calls p) args
+    _ -> concat-map (calls p) (ir/children p i)
+
+#[diverges]
+discover:
+  (String -> Nat -> List ir/Program) -> List (String, Nat) ->
+  List ((String, Nat), List ir/Program) -> List ((String, Nat), List ir/Program)
+discover helpers pending known = case pending of
+  [] -> known
+  k : more -> case lookup k known of
+    Some _ -> discover helpers more known
+    None ->
+      let (name, arity) = k
+          bodies = helpers name arity
+          extra = concat-map (\p -> calls p (ir/root p)) bodies
+      in discover helpers (extra <> more) ((k, bodies) : known)
+
+-- Grow all reachable summaries together. Each pass reads the previous
+-- approximation. At most four directions per capture or formal can be added.
+#[diverges]
+settle:
+  List ((String, Nat), List ir/Program) -> List ((String, Nat), List Flow) ->
+  List ((String, Nat), List Flow)
+settle bodies known =
+  let ctx = Context known []
+      step = \(acc, changed) (k, ps) ->
+        let prev = case lookup k known of Some fs -> fs; None -> []
+            added = concat-map (\p -> flows ctx p (ir/root p)) ps
+            next = foldl include prev added
+        in ((k, next) : acc, changed || length-nat next > length-nat prev)
+      (next, changed) = foldl step ([], False) bodies
+  in if changed then settle bodies next else next
+
+instantiate: String -> List (List Flow) -> Flow -> List Flow
+instantiate key actuals f = case f.formal of
+  None -> [through Increasing key f]
+  Some n -> case nth n actuals of
+    Some reads -> map (through f.direction (key <> " -> " <> f.path)) reads
+    None -> []
+
+#[diverges]
+helper: Context -> String -> List (List Flow) -> List Flow
+helper ctx key actuals =
+  let strict = concat-map (map (through Strict "")) actuals
+      apply = \summary -> strict <> concat-map (instantiate key actuals) summary
+  in case lookup (key, length-nat actuals) ctx.summaries of
+    Some summary -> apply summary
+    None -> concat-map (\xs -> xs) actuals
 
 #[diverges]
 call-head: ir/Program -> NodeId -> List NodeId -> (NodeId, List NodeId)
@@ -49,35 +153,74 @@ call-head p i args = case (ir/operation p i, ir/children p i) of
   (ir/Apply, [fn, arg]) -> call-head p fn (arg : args)
   _ -> (i, args)
 
+bottom: ir/Program -> NodeId -> Bool
+bottom p i = case ir/operation p i of
+  ir/Read (ir/Builtin ir/Empty) -> True
+  _ -> case ir/source p i of
+    EList _ (EArgsEnd _) -> True
+    ECon _ "False" _ -> True
+    _ -> False
+
+condition: ir/Program -> NodeId -> NodeId -> Flow -> Flow
+condition p yes no =
+  if bottom p no then through Increasing "then"
+  else if bottom p yes then through Decreasing "else"
+  else through Unknown "both branches may contribute"
+
+-- Initializers retain their own lexical scope. Only subsequent uses of
+-- their result inherit the consumer's direction.
 #[diverges]
-edges: Context -> ir/Program -> EdgePolarity -> String -> NodeId -> List RelEdge
-edges ctx p pol via i =
+bindings: Context -> ir/Program -> List (List String) -> List NodeId -> List NodeId -> List Flow
+bindings ctx p groups args tail = case (groups, args) of
+  (names : more, rhs : rest) ->
+    let reads = flows ctx p rhs
+        defs = map (\name -> (name, map (through Increasing name) reads)) names
+        next = Context ctx.summaries (defs <> ctx.bindings)
+    in map (through Strict "") reads <> bindings next p more rest tail
+  _ -> concat-map (flows ctx p) args <> statements ctx p tail
+
+#[diverges]
+statements: Context -> ir/Program -> List NodeId -> List Flow
+statements ctx p args = case args of
+  [] -> []
+  x : xs -> case ir/operation p x of
+    ir/Bindings groups -> bindings ctx p groups (ir/children p x) xs
+    _ -> flows ctx p x <> statements ctx p xs
+
+#[diverges]
+flows: Context -> ir/Program -> NodeId -> List Flow
+flows ctx p i =
   let args = ir/children p i
-      visit = edges ctx p pol via
-      edge = \dest -> RelEdge ctx.owner dest pol via (ir/site p i)
+      visit = flows ctx p
+      direct = \key -> Flow None key Increasing key (ir/site p i) : concat-map visit args
+      observe = \dir name -> map (through dir name) (concat-map visit args)
   in case ir/operation p i of
-    ir/Read (ir/Table (ir/TableId key) _) -> edge key : concat-map visit args
-    ir/Read (ir/Query (ir/QueryId key)) -> edge key : concat-map visit args
-    ir/Read (ir/Formal pos) -> case (pol, nth pos ctx.actuals) of
-      (EdgePos, Some reads) -> reads
-      (EdgeNeg, Some reads) ->
-        map (\e -> RelEdge ctx.owner e.edge-dest EdgeNeg via e.edge-span) reads
-      _ -> []
-    ir/Read (ir/Global key) -> helper-edges ctx pol via key [] <> concat-map visit args
+    ir/Read (ir/Table (ir/TableId key) _) -> direct key
+    ir/Read (ir/Query (ir/QueryId key)) -> direct key
+    ir/Read (ir/Formal pos) -> [Flow (Some pos) "" Increasing "argument" (ir/site p i)]
+    ir/Read (ir/Defined name) -> case lookup name ctx.bindings of
+      Some reads -> reads
+      None -> []
+    ir/Read (ir/Global key) -> helper ctx key [] <> concat-map visit args
     ir/Apply ->
       let (head, operands) = call-head p i []
-          actuals = map visit operands
-          strict = concat-map (\xs -> xs) actuals
       in case ir/operation p head of
-        ir/Read (ir/Global key) -> strict <> helper-edges ctx pol via key actuals
-        _ -> visit head <> strict
-    ir/Invoke ir/Negation -> case args of
-      [child] -> case ir/operation p child of
-        ir/Invoke ir/Exists -> edges ctx p EdgeNeg "not (any? ...)" child
-        _ -> visit child
-      _ -> concat-map visit args
+        ir/Read (ir/Global key) -> helper ctx key (map visit operands)
+        _ -> visit head <> concat-map visit operands
+    ir/Bindings groups -> bindings ctx p groups args []
+    ir/Comprehension -> statements ctx p args
+    ir/Branch -> case args of
+      [cond, yes, no] -> map (condition p yes no) (visit cond) <> visit yes <> visit no
+      _ -> observe Unknown "conditional"
+    ir/Inspect -> case args of
+      scrut : alts -> map (through Unknown "case selection") (visit scrut) <> concat-map visit alts
+      _ -> []
+    ir/Opaque -> observe Unknown "scalar operation"
+    ir/Invoke ir/Negation -> observe Decreasing "not"
+    ir/Invoke ir/Exists -> observe Increasing "any?"
+    ir/Invoke ir/Absent -> observe Decreasing "none?"
     ir/Invoke op -> case ir/barrier op of
-      Some name -> concat-map (edges ctx p EdgeNeg name) args
+      Some name -> observe Unknown name
       None -> concat-map visit args
     _ -> concat-map visit args
 

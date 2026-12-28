@@ -18,10 +18,12 @@ import cinch/report (Diagnostic)
 import data/bool (not)
 import data/char (code)
 import data/char as char
+import data/hash (hash)
+import data/nat as nat
 import data/hash-map (HashMap, empty, to-list)
 import data/hash-map as hash-map
 import data/int
-import data/list (Cons, List, Nil, any, elem, find, foldl, last, length-nat, lookup, map, reverse, sort-by)
+import data/list (Cons, List, Nil, any, elem, filter, foldl, last, length-nat, lookup, map, reverse, sort-by)
 import data/nat hiding (
   add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
   mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
@@ -45,6 +47,7 @@ export MVTypeExpr, MVExprAst, MVTypeDeclAst, MVValueDeclAst, MVInstanceDeclAst
 export MVDeclAst, MVLam, MVClo, MVBuiltin, Eq_MetaVal
 export MetaTableStore (..), MetaSiteCtx (..), MetaDiagnosticRow (..), MetaRunOutput (..)
 export empty-table-store, table-has-key, table-rows, table-vals, table-insert-row, table-insert-val, table-insert-rows, table-replace-rows
+export insert-val-if-new, meta-val-bucket
 export row-to-meta-val, meta-val-to-row
 export table-total-rows, normalize-table-name
 export meta-val-eq, meta-val-cmp, meta-val-render
@@ -81,7 +84,7 @@ data MetaVal
 -- bucket narrows the candidates, never decides equality or table order.
 data MetaRows = {
   newest: List (List (String, MetaVal)),
-  buckets: HashMap String (List (List (String, MetaVal))),
+  buckets: HashMap Nat (List (List (String, MetaVal))),
   row-count: Nat,
 }
 
@@ -182,54 +185,92 @@ table-has-key name (MetaTableStore tbl) = case hash-map/lookup (normalize-table-
   None -> False
 
 table-rows: String -> MetaTableStore -> List (List (String, MetaVal))
-table-rows name (MetaTableStore tbl) = case hash-map/lookup (normalize-table-name name) tbl of
-  Some rows -> reverse rows.newest
-  None ->
-    -- Also check unqualified short name (last `/`-segment) for user tables.
-    let short = last-seg (string-split-on "/" (normalize-table-name name)) in
-    case find-short-table short (to-list tbl) of
-      Some rows -> rows
-      None -> []
+table-rows name (MetaTableStore tbl) =
+  let key = normalize-table-name name in
+  case hash-map/lookup key tbl of
+    Some rows -> reverse rows.newest
+    None -> case string-split-on "/" key of
+      -- Legacy unqualified reads may resolve only an unambiguous name.
+      -- A missing qualified table is empty, even if a namesake has rows.
+      [short] -> case filter (\(k, _) -> last (string-split-on "/" k) == Some short) (to-list tbl) of
+        [(_, rows)] -> reverse rows.newest
+        _ -> []
+      _ -> []
 
 table-vals: String -> MetaTableStore -> List MetaVal
 table-vals name store = map row-to-meta-val (table-rows name store)
-
--- | Last `/`-segment of a split path, or "" when empty.
-last-seg: List String -> String
-last-seg xs = from "" (last xs)
-
-find-short-table: String -> List (String, MetaRows) -> Option (List (List (String, MetaVal)))
-find-short-table short entries = case find (\(k, _) -> last-seg (string-split-on "/" k) == short) entries of
-  Some (_, rows) -> Some (reverse rows.newest)
-  None -> None
 
 -- Field order is presentation. Keep the original row for reading and use
 -- the same field order for indexing, equality and comparison.
 canonical-fields: List (String, MetaVal) -> List (String, MetaVal)
 canonical-fields fields = sort-by (\(a, _) (b, _) -> cmp-str a b) fields
 
-table-insert-row: String -> List (String, MetaVal) -> MetaTableStore -> MetaTableStore
-table-insert-row name row (MetaTableStore tbl) =
-  let key = normalize-table-name name in
-  let current = case hash-map/lookup key tbl of
+-- Shared discriminator for table rows, demand arguments and derivations.
+-- A digest selects candidates only. Compare the original values on a hit.
+-- Keep arithmetic bounded even for long sequences and arbitrary integers.
+mix: Nat -> Nat -> Nat
+mix seed value = nat/rem (seed * 65599 + value) 2147483647
+
+#[diverges]
+field-bucket: List (String, MetaVal) -> Nat
+field-bucket fields =
+  foldl (\acc (k, v) -> mix (mix acc (hash k)) (meta-val-bucket v)) 12 fields
+
+#[diverges]
+meta-val-bucket: MetaVal -> Nat
+meta-val-bucket v =
+  let combine = \acc x -> mix acc (meta-val-bucket x) in
+  case v of
+    -- Int and Nat compare by mathematical value.
+    MVInt i -> hash i
+    MVNat n -> hash (to-int n)
+    MVBool b -> if b then 1 else 0
+    MVChar c -> char/code c
+    MVString s -> hash s
+    MVSymbol s -> hash s
+    MVModulePath s -> hash s
+    MVSpan l c -> mix l c
+    MVList xs -> foldl combine 10 xs
+    MVTuple xs -> foldl combine 11 xs
+    MVRecord fs -> field-bucket (canonical-fields fs)
+    MVCon name xs -> foldl combine (hash name) xs
+    MVOption (Some x) -> combine 9 x
+    MVTypeExpr text -> hash text
+    MVExprAst text -> hash text
+    MVTypeDeclAst _ text -> hash text
+    MVValueDeclAst _ text -> hash text
+    MVInstanceDeclAst _ text -> hash text
+    MVDeclAst _ text -> hash text
+    _ -> meta-tag v
+
+insert-row-if-new: String -> List (String, MetaVal) -> MetaTableStore -> (MetaTableStore, Bool)
+insert-row-if-new name row (MetaTableStore tbl) =
+  let key = normalize-table-name name
+      current = case hash-map/lookup key tbl of
         Some rs -> rs
-        None -> MetaRows [] empty 0 in
-  -- Int and Nat with the same value compare equal and render alike.
-  -- Delimiter collisions and opaque fields are resolved by meta-row-eq.
-  let clean-row = canonical-fields (strip-internal-row-fields row) in
-  let index = join "/" (map (\(_, v) -> meta-val-render v) clean-row) in
-  let candidates = from [] (hash-map/lookup index current.buckets) in
-  if any (meta-row-eq clean-row) candidates then MetaTableStore tbl
+        None -> MetaRows [] empty 0
+      clean-row = canonical-fields (strip-internal-row-fields row)
+      index = field-bucket clean-row
+      candidates = from [] (hash-map/lookup index current.buckets)
+  in if any (meta-row-eq clean-row) candidates then (MetaTableStore tbl, False)
   else
     let updated = hash-map/insert index (clean-row : candidates) current.buckets
         rows = MetaRows (row : current.newest) updated (current.row-count + 1)
-    in MetaTableStore (hash-map/insert key rows tbl)
+    in (MetaTableStore (hash-map/insert key rows tbl), True)
 
-table-insert-val: String -> String -> MetaVal -> MetaTableStore -> MetaTableStore
-table-insert-val origin-mod name val store =
+table-insert-row: String -> List (String, MetaVal) -> MetaTableStore -> MetaTableStore
+table-insert-row name row store = case insert-row-if-new name row store of
+  (next, _) -> next
+
+insert-val-if-new: String -> String -> MetaVal -> MetaTableStore -> (MetaTableStore, Bool)
+insert-val-if-new origin-mod name val store =
   let base-row = meta-val-to-row val
       stamped = if origin-mod == "" then base-row else ("#origin_module", MVString origin-mod) : base-row
-  in table-insert-row name stamped store
+  in insert-row-if-new name stamped store
+
+table-insert-val: String -> String -> MetaVal -> MetaTableStore -> MetaTableStore
+table-insert-val origin-mod name val store = case insert-val-if-new origin-mod name val store of
+  (next, _) -> next
 
 table-insert-rows: String -> List (List (String, MetaVal)) -> MetaTableStore -> MetaTableStore
 table-insert-rows name rows store = foldl (\acc r -> table-insert-row name r acc) store rows
