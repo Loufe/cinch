@@ -177,6 +177,26 @@ The [bootstrap tool](../tools/cinch-bootstrap/src/bootstrap.rs) selects a perfor
 
 ## Verification
 
+### Metamorphic tests
+
+The [Datalog suite](../seed/tests/cinch_datalog.rs) varies one property of a program at a time. Each test checks the result against a known answer so that two implementations cannot pass by making the same mistake.
+
+| Change | What must stay the same | Control |
+| --- | --- | --- |
+| Swap import order or consistently rename both aliases | Reading an eastern row and applying the western query gives 13 | Redirect just the table or just the query. The answer becomes 33 or 12. |
+| Rename a strict let binder to match the destination table | The initializer still reads the outer binding | Redirect the absence check from a lower table to the destination. Only the latter must produce `E-META-STRATIFY`. |
+| Reverse record field initializers or shadow the table name inside a projection | A scan and an indexed lookup both return ticket 17. The emitted XIDT bytes are identical. | Change the first key from 7 to 9. The next match is ticket 31, past a colliding row keyed by −7. |
+| Start a recursive solve from the other argument pair and repeat an insertion | Both compile-time tables and the runtime query contain exactly `["b|c", "c"]` | Merging the two argument pairs into a single demand loses one of the strings. |
+
+The [recursive case](../seed/tests/cinch/cinch_datalog/metamorphic_demand.cinch) exposed an empty result in the self-hosted evaluator. While evaluating `pure row <> visit next`, a call back to an active demand could arrive before the first result was stored. Returning unit made the union discard its known row. The evaluator now uses the query summary to choose the initial value. A relation starts with no rows and an optional summary starts with `None`.
+
+Run just these cases with a checked Stage 3 compiler and the Rust seed.
+
+```sh
+tooling/run-stage-targets.sh --stage 3 --filter metamorphic_ cinch_datalog
+(cd seed && cargo test --test cinch_datalog -- metamorphic_)
+```
+
 ### Native constants and structural indexes
 
 The final compiler at `df1462ae1` passed the layout check. The module builder reached a byte-for-byte fixed point across 459 modules with the shared cache disabled. Its second pass compiled all 459 modules and 454 native objects. The optimized bootstrap passed the Stage 2 and Stage 3 smoke tests, checked the compiler entry against the emitted interfaces and rebuilt a changed source file with the expected change in behavior. No telemetry warnings were reported.

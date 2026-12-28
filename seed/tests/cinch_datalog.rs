@@ -15,7 +15,7 @@
 
 mod common;
 
-use common::cinch_corpus::source;
+use common::cinch_corpus::{fill, source};
 use common::source_frontend::{check_sources, emit_ir, run_source};
 
 fn assert_runs_zero(case: &str) {
@@ -453,4 +453,77 @@ fn probe_order_multiplicity_and_key_evaluation_match_scans() {
     for name in ["first", "scan", "empty-first"] {
         assert_eq!(main_call_count(&ir, name, ".Main.make$2dkey"), 1, "{name}");
     }
+}
+
+#[test]
+fn metamorphic_demand_discovery_order() {
+    assert_runs_zero("metamorphic_demand");
+}
+
+#[test]
+fn metamorphic_import_order_and_aliases() {
+    let template = source("cinch_datalog", "metamorphic_import");
+    // The last two controls change just one defining module at a time.
+    for (left, right, a, b, rows, function, expected) in [
+        ("east", "west", "a", "b", "a", "b", 13),
+        ("west", "east", "b", "a", "a", "b", 13),
+        ("east", "west", "b", "a", "b", "a", 13),
+        ("east", "west", "a", "b", "b", "b", 33),
+        ("east", "west", "a", "b", "a", "a", 12),
+    ] {
+        let src = fill(template, &[
+            ("left", left), ("right", right), ("a", a), ("b", b),
+            ("rows", rows), ("fn", function),
+        ]);
+        assert_eq!(run_source(&src), Ok(expected), "{left} as {a}, {right} as {b}, {rows}/{function}");
+    }
+}
+
+#[test]
+fn metamorphic_absence_uses_the_initializers_scope() {
+    let template = source("cinch_datalog", "metamorphic_absence");
+    for (predicate, binder) in [("vacant", "found"), ("vacant", "entries"), ("missing", "entries")] {
+        let program = |input| fill(template, &[
+            ("predicate", predicate), ("binder", binder), ("input", input),
+        ]);
+        // A read from a lower stratum is legal. Redirecting it to the
+        // destination creates a negative edge, even with a namesake binder.
+        assert_eq!(check_sources(&program("lower"), "Main.cinch"), Ok(()), "{predicate}/{binder}");
+        let err = check_sources(&program("entries"), "Main.cinch").unwrap_err();
+        assert!(err.contains("E-META-STRATIFY") && err.contains("entries"),
+            "{predicate}/{binder}: {err}");
+    }
+}
+
+#[test]
+fn metamorphic_index_preserves_field_associations_and_row_order() {
+    let template = source("cinch_datalog", "metamorphic_index");
+    let probe = |left, x, right, y, binder, expected| {
+        let src = fill(template, &[
+            ("left", left), ("x", x), ("right", right), ("y", y), ("binder", binder),
+        ]);
+        assert_eq!(run_source(&src), Ok(expected), "first field {left}={x}, binder {binder}");
+        let ir = emit_ir(&src).expect("emit indexed lookup");
+        if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+            assert!(main_calls(&ir, "first", "rel.one$2dby$2dindex"));
+            assert!(!main_calls(&ir, "scan", "rel.one$2dby$2dindex"));
+        }
+
+        // Compare only the index payloads. LLVM symbols, addresses and
+        // unrelated constants may vary with source positions.
+        let mut slabs: Vec<_> = ir.lines()
+            .filter_map(|line| line.split_once(" x i8] c\"")?.1.split_once('"').map(|(data, _)| data))
+            .filter(|data| data.starts_with("XIDT") || data.starts_with("\\58\\49\\44\\54"))
+            .map(str::to_owned)
+            .collect();
+        assert!(!slabs.is_empty(), "expected a static index for {left}={x}");
+        slabs.sort_unstable();
+        slabs
+    };
+
+    let original = probe("key", "7", "ticket", "17", "row", 17);
+    assert_eq!(original, probe("ticket", "17", "key", "7", "row", 17));
+    assert_eq!(original, probe("key", "7", "ticket", "17", "entries", 17));
+    // Changing the key of the first row makes the last row the first hit.
+    assert_ne!(original, probe("key", "9", "ticket", "17", "row", 31));
 }

@@ -28,6 +28,7 @@ import cinch/rel/equiv (
 import cinch/resolve (source-binding-scopes)
 import cinch/resolve/scope (Binding, GlobalId)
 import cinch/rel/ir as ir
+import cinch/rel/types (QueryDefInfo, SummaryRel)
 import cinch/report (Diagnostic)
 import cinch/soa/index (NodeId, u64-to-nat-clamped)
 import data/bool (not)
@@ -67,7 +68,7 @@ data MetaFnEnv = {
   fn-clauses: HashMap String (String, List (List Pat, Expr)),
   query-fns: HashMap String Bool,
   definitions: HashMap String (HashMap String String),
-  query-programs: HashMap String (List Pat, ir/Program),
+  query-programs: HashMap String QueryDefInfo,
   failure: Option Diagnostic,
   query-in-loop: Bool,
   query-active: List Nat,
@@ -121,7 +122,7 @@ build-fn-env prog =
         in hash-map/insert home defs acc) empty (hash-map/to-list scopes)
   in MetaFnEnv fns qfns definitions empty None False [] empty empty-visits
 
-with-query-programs: MetaFnEnv -> HashMap String (List Pat, ir/Program) -> MetaFnEnv
+with-query-programs: MetaFnEnv -> HashMap String QueryDefInfo -> MetaFnEnv
 with-query-programs f plans =
   MetaFnEnv f.fn-clauses f.query-fns f.definitions plans None False [] empty empty-visits
 
@@ -423,9 +424,11 @@ project-value field (v, s1) = case v of
 eval-query-clauses: Nat -> MetaEvalState -> String -> List MetaVal -> List (List Pat, Expr) -> (MetaVal, MetaEvalState)
 eval-query-clauses fuel st key args clauses =
   case hash-map/lookup key (st.eval-fns).query-programs of
-    Some (pats, program) -> case match-pat-list pats args [] of
-      Some env -> eval-logical fuel st env program (ir/root program)
-      None -> (MVUnit, st)
+    Some q -> case ir/source q.qd-program (ir/root q.qd-program) of
+      EGuarded _ _ _ -> eval-clo-clauses fuel st args clauses
+      _ -> case match-pat-list q.qd-pats args [] of
+        Some env -> eval-logical fuel st env q.qd-program (ir/root q.qd-program)
+        None -> (MVUnit, st)
     None -> eval-clo-clauses fuel st args clauses
 
 -- Read the operation, never rediscover its identity from the source word.
@@ -780,6 +783,15 @@ merge-query-memo prev-opt raw-new =
     (Some old-v, _) ->
       (new-v, not (meta-val-eq old-v new-v))
 
+-- A back edge before the first memo write reads the least result.
+-- Unit would discard the other operand of a relational union.
+query-bottom: MetaFnEnv -> String -> MetaVal
+query-bottom env key = case hash-map/lookup key env.query-programs of
+  Some q -> case q.qd-summary of
+    SummaryRel -> MVList []
+    _ -> MVOption None
+  None -> MVList []
+
 #[diverges]
 eval-fn-invocation: Nat -> MetaEvalState -> String -> String -> List MetaVal -> List (List Pat, Expr) -> (MetaVal, MetaEvalState)
 eval-fn-invocation fuel st orig fname args clauses =
@@ -796,7 +808,7 @@ eval-fn-invocation fuel st orig fname args clauses =
              (cached, st)
            _ ->
              if elem ckey (fenv.query-active) then
-               (MVUnit, st)
+               (query-bottom fenv fname, st)
              else
                let act1 = ckey : (fenv.query-active)
                    fenv1 = set-fn-loop-state True act1 (fenv.query-memo) vis1 fenv
@@ -815,7 +827,7 @@ eval-fn-invocation fuel st orig fname args clauses =
              st2 = run-query-fixpoint-rounds ir/round-limit fuel st1
              final-v = case hash-map/lookup ckey ((st2.eval-fns).query-memo) of
                Some mv -> mv
-               None -> MVList []
+               None -> query-bottom fenv fname
              clean-fenv = set-fn-loop-state False [] empty empty-visits (st2.eval-fns)
          in (final-v, MetaEvalState clean-fenv (st2.eval-tables) (st.eval-site))
 
