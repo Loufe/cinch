@@ -2,13 +2,15 @@
 
 ## Why introduce a relational IR?
 
-**Design proposal · Compiler architecture**
+**Compiler architecture · Implementation and verification**
 
 Baseline [6988cb1c7](https://github.com/iand675/cinch/commit/6988cb1c73d4ef8973d9d22bd88a61997590bf23) · Builds on [Cinch-syntax Datalog](cinch-datalog.md)
 
 A local list called `entries` once made a legal table rule look recursive. Renaming only the list made the error disappear. The dependency analyzer had drawn an edge to a table with the same spelling. The evaluator understood that the list was local. Both passes were looking at the same program and answering different questions about what it meant.
 
-**Proposed decision.** Resolve relational references once, record the meaning of each operation in a typed intermediate representation (IR), and share it across dependency analysis, compile-time evaluation and runtime planning. Start by moving dependency extraction onto resolved references. Keep the existing execution paths while that first boundary is tested.
+**Decision.** Resolve relational references at the boundary with the source language. Carry each operation and its operands in a per-body intermediate representation (IR). A graph edge needs a definition, a recursive call needs a demand cell, and a probe needs a declared key and a compatible index. Each decision has different evidence requirements.
+
+Stage 3 now uses this representation for dependency analysis, recursive lowering, compile-time queries, table producers and static probes. The IR operates before full type checking. It retains declared types, nominal record owners, typed keys, lexical binding information and source locations. General scalar expressions still belong to the host evaluator and the ordinary checker validates generated declarations. [Implementation details and limits](#migration-in-six-increments) describe the boundary.
 
 ### What has already landed
 
@@ -18,15 +20,9 @@ A local list called `entries` once made a legal table rule look recursive. Renam
 | [#423 · Semantics](https://github.com/iand675/cinch/pull/423) | Separate builder recognition from planning. Preserve argument boundaries and field equality. Require stable table contents before emission. Keep source order when a rewrite lacks evidence. |
 | [#424 · Bindings](https://github.com/iand675/cinch/pull/424) | Use defining modules and lexical scopes for graph construction and evaluation. Use declared and expected types to reconstruct records. |
 
-### Why a further change is worthwhile
+### What changed after the initial fixes
 
-The fixes establish useful behavior. The [current query definition](../compiler/cinch/rel/types.cinch) still carries a general expression body, and several passes have to understand its binding forms. Each new syntactic form creates another opportunity for their interpretations to diverge.
-
-The proposed boundary gives each decision an owner. Elaboration establishes meaning. Analysis establishes legality. Planning chooses an implementation. The first release would preserve the public language, library APIs and static table format. A new query language, a storage redesign and a wholesale compiler rewrite are outside this proposal.
-
-### Decisions to make before optimizing
-
-Which consumers observe row order? What evidence can an imported helper supply about the relations it reads? Which equality implementations are compatible with a static index? Keep the generic path available until the planner can answer these for the specific call.
+At the baseline, query definitions still carried general expression bodies. Graph construction and optimization walked those expressions independently. Today the [query definition](../compiler/cinch/rel/types.cinch) retains an elaborated program. A new application form needs one interpretation of the binding and argument structure. Changing a diagnostic spelling can no longer select a different solver.
 
 ## One query through the compiler
 
@@ -59,7 +55,7 @@ main =
   in if query/count authors == 2 then 0 else 1
 ```
 
-### The proposed logical plan
+### The logical plan
 
 ```text
 $0 = parameter post                               PostId
@@ -80,26 +76,26 @@ A derive rule can generate an instance that ordinary type checking needs. Requir
 Source declarations and imported interfaces
   -> resolve headers, binders and relational signatures
   -> elaborate the relations needed for generation
-  -> check types, effects and dependencies for those rules
+  -> collect declared row and key types and check dependency cycles
   -> evaluate strata and reify generated declarations
-  -> resolve and check the expanded program
-  -> plan checked runtime relations and lower to Cinch Core
+  -> select static probes and retain type-checking witnesses
+  -> resolve and check the expanded program, then lower to Cinch Core
 ```
 
 | Stage | What the next stage may assume |
 | --- | --- |
-| Resolve declarations | Each visible occurrence identifies its owner or local binder. Missing and ambiguous references retain their source locations. |
+| Resolve declarations | A resolved reference names its owner or local binder. Unresolved references retain source syntax and locations. |
 | Elaborate operations | Each recognized operator has a declared meaning. Unknown helpers retain ordinary call semantics. Each scalar expression has an explicit scope. |
-| Check a relational unit | Row and key types, equality evidence, effects and dependency summaries suffice for the requested execution mode. |
+| Check dependencies | A negative observation cannot depend on its own recursive component. The graph includes reads through first-order helpers. |
 | Schedule and evaluate | Every required lower stratum has completed. Each recursive component has an accumulation rule and a convergence policy. |
-| Reify and check again | Generated values have declared types and origins. The ordinary checker validates generated declarations and their uses. |
-| Plan and lower | Each optimization records its prerequisites. Generic execution remains available for a valid query with no eligible specialization. |
+| Reify and plan | A specialized probe requires a declared key and an emitted index. The compiler retains ordinary calls when evidence is missing. |
+| Check and lower | The ordinary checker validates generated code, original table initializers and insertion witnesses before lowering. |
 
 ### When information is missing
 
-Keep unresolved type obligations in the elaboration result. A rule can wait for an earlier declaration if the dependency order permits it. If generation itself requires the missing fact, diagnose the dependency at the use site and show the cycle. Guessing a constructor from field names would turn a missing fact into an incorrect one.
+An unknown row schema blocks the static probe. Guessing a constructor from field names would turn a missing fact into an incorrect one. The final checker still needs the original expressions. Otherwise, a table that evaluated to an empty list could hide a type error in its initializer.
 
-For multiple rounds of generation, resolve new declarations and invalidate affected summaries before evaluating dependents. Preserve the existing checks on generated code, ownership, effects and proofs. A cached result must satisfy the same obligations.
+Future caching across rounds of generation would need to account for new declarations, invalidate affected summaries and preserve checks on generated code, ownership, effects and proofs.
 
 ## Identity and storage
 
@@ -109,10 +105,10 @@ For multiple rounds of generation, resolve new declarations and invalidate affec
 | --- | --- |
 | Which table or query is this? | Resolved definition, including its owner, mapped to a typed local handle. |
 | What does this variable denote? | A lexical binder ID or a resolved global reference. Qualified names retain their owners. |
-| Which field is projected? | Declaring type and field identity, with the instantiated result type. |
-| Are two recursive demands equal? | Query definition, relevant instantiation and ordered typed arguments. Compare values on hash collisions. |
+| Which field is projected? | Declaring type, field name and declared field type. |
+| Are two recursive demands equal? | Defining module, query name and an ordered tuple of argument values. The evaluator compares the tuple before assigning a memo slot. |
 | Are these rows equal? | The equality required by the operation. For structural records, compare corresponding fields independently of presentation order. |
-| Is the cached definition still valid? | Stable interface identity, dependency versions and applicable check results. Rebuild local handles on import. |
+| What would a persistent cache need? | Stable interface identity, dependency versions and applicable check results. Rebuild local handles on import. |
 
 ### Two cases that a printed key cannot distinguish
 
@@ -120,9 +116,9 @@ The calls `labels "a|b" "c"` and `labels "a" "b|c"` both produce `a|b|c` if thei
 
 ### Physical layout inside the compiler
 
-Follow the [compiler storage design](compiler-soa-architecture.md). Reuse existing definition, type and symbol IDs. Add typed table, query, binder and expression handles only where they enforce a useful distinction. Keep handles local to their owning compilation.
+Each [program](../compiler/cinch/rel/ir.cinch) numbers its nodes in post-order. A child ID always precedes its parent. Recursive calls point to query definitions, so cycles live in the dependency graph. Table and query IDs wrap qualified definition keys. Binder IDs count outward from the innermost binder. Node IDs are local to the body.
 
-Store operation tags, operand ranges, type IDs and scalar references in immutable columns. Keep source spans and explanations in separate columns keyed by the same node ID. Build expression children before parents. Represent recursion with a reference to a query definition, so cycles live in the dependency graph and the expression slab stays in post-order. Keep temporary worklists and remapping tables in phase-local storage.
+Following the [compiler storage design](compiler-soa-architecture.md), the builder appends operand ranges to a packed column and child IDs to a shared pool. It freezes the column at the end of elaboration. Operations and original expressions occupy separate immutable arrays. The span table supplies diagnostics. The compiler retains source expressions for scalar evaluation, unspecialized calls and type-checking witnesses.
 
 ## Dependencies and fixed points
 
@@ -145,24 +141,24 @@ Compute strongly connected components (SCCs) and schedule dependencies first. Th
 | `none?`, `one`, `count`, grouping and collection | Treat as barriers under current rules. Evaluate the observed relation to completion in a lower stratum. |
 | Lattice summary | Carry the ordering, identity and merge operation. A decreasing numerical minimum can represent increasing information under a reversed order. |
 
-A wrapper around `none?` can conceal a negative edge. The proposed analysis propagates summaries through known callees and accounts for captured relations. If an opaque call could close a recursive cycle and its behavior cannot be established, explain the missing evidence. A plain positive edge would be unsound.
+A wrapper around `none?` can conceal a negative edge. Analysis follows saturated first-order source helpers in their defining module. It carries the caller’s reads through formal parameters and adds reads captured by the body. The [capture](../seed/tests/cinch/cinch_datalog/helper_capture.cinch) and [forwarding](../seed/tests/cinch/cinch_datalog/helper_parameter.cinch) tests show both cases. Opaque higher-order calls and recursive helper summaries beyond the active call chain remain limits of this analysis.
 
 ### Completion is a separate obligation
 
-Monotonicity alone does not ensure finite convergence. The landed outer table loop requires a stable round. If rows are still being added at round 128, it reports `E-META-CONVERGENCE` and emits no partial table. A long finite chain can hit this limit. Recursive demand evaluation and runtime solvers have separate budgets. Each needs its own explicit completion or exhaustion result.
+Monotonicity alone does not ensure finite convergence. Both the compile-time query memo and the outer table loop require a stable round. If rows are still being added at round 128, it reports `E-META-CONVERGENCE` and emits no partial table. A long finite chain can hit this limit. The [finite recursive demand](../seed/tests/cinch/cinch_datalog/query_finite.cinch) requires more than the former 64 rounds. The [unbounded version](../seed/tests/cinch/cinch_datalog/query_unbounded.cinch) must be refused. Runtime library solvers have separate budgets.
 
 ## Evaluation and physical planning
 
-The checked representation should support a simple interpreter and an optimizing runtime path. Both consume the same operations, row identities, equality evidence and ordering obligations. Each backend can choose its own value layout.
+The logical program supports a compile-time interpreter and runtime planning. Both use the same operation names and resolved table identities. The interpreter compares compile-time values. The runtime probe checks candidate keys with the ordinary equality operation.
 
 ### A small logical vocabulary
 
 | Operation family | Information the IR retains |
 | --- | --- |
-| Scan, singleton, union | Source identity, element type and the applicable rules for duplicates and order. |
+| Scan, singleton, union | Source identity and known row schema for table reads, with operand order preserved. |
 | Restrict, project, bind | Input expression, scalar expression or projection, introduced binder and captured references. |
 | Query call | Target definition and argument slice. Recursive calls refer to a definition, never a rendered call string. |
-| Aggregate, existence, negation | Operation kind, input, result type, dependency behavior and any ordering or merge evidence. |
+| Aggregate, existence, negation | Operation kind, input IDs and dependency behavior. The enclosing program can also carry a declared signature. |
 
 The interpreter evaluates a stratum to completion and reifies its rows using the declared schema. For the example, `Comment.post` expects a `PostId` and `Comment.author` expects a `UserId`. The ordinary checker supplies the expected types for nested literals.
 
@@ -176,28 +172,36 @@ The interpreter evaluates a stratum to completion and reifies its rows using the
 
 The example calls `count`. Stopping after the first match would return 1 instead of 2. Its nominal post key also needs suitable index support. The compiler may safely choose a scan even though the predicate is equality.
 
-Today the [probe rewrite](../compiler/cinch/rel/plan.cinch) can select `by-index` for qualifying static probes and preserves surrounding expressions. Automatic first-result fusion remains future work. Likewise, a triangle shape alone cannot justify a solver that requires all three keys to share one ordered domain. The [heterogeneous triangle](../seed/tests/cinch/cinch_datalog/heterogeneous_triangle.cinch) must keep working.
+The [planner](../compiler/cinch/rel/physical.cinch) can select `by-index` for all matching rows, `one-by-index` for the first row or `member-index` for scalar membership. It preserves guards and leaves a computed projection in the original computation. A triangle shape alone cannot justify a solver that requires three keys to share one ordered domain. The [heterogeneous triangle](../seed/tests/cinch/cinch_datalog/heterogeneous_triangle.cinch) stays on the ordinary path.
 
 ## Migration in six increments
 
-Move one responsibility per change. Run the existing and proposed paths on the same inputs during the transition. When their behavior agrees on the supported cases, remove the old decision path.
-
-| Increment | Change and exit condition |
+| Increment | Implementation and boundary |
 | --- | --- |
-| **1. Resolve references** | Give table and query definitions stable owners and map lexical occurrences to binders. Replace repeated spelling lookups in graph construction. Alias and local-shadow tests pass. |
-| **2. Elaborate operations** | Add a compact representation for scans, calls, projections and barriers. Compare old and new edge sets on the corpus. Retire syntax matching for the covered forms. |
-| **3. Check recursion** | Derive edge polarity and summaries from operations. Keep Tarjan scheduling. Replace duplicate operator classifications. Explain accepted and rejected cycles at source spans. |
-| **4. Evaluate and reify** | Move one form at a time onto the interpreter. Compare rows, refusal codes and types with the existing evaluator. Delete the old case after parity. |
-| **5. Plan physical execution** | Make a scan the default. Migrate explicit index selection behind checked prerequisites. Enable additional rewrites individually after equivalence tests. |
-| **6. Inspect and measure** | Expose logical plans, rejected alternatives and selected strategies. Benchmark realistic workloads before restoring fusion or join reordering. |
+| 1. Resolve references | [Elaboration](../compiler/cinch/rel/elaborate.cinch) distinguishes table and query IDs, imported definitions, lexical binder distances and helper operands. Strict initializers see the preceding scope. Recursive groups see their own bindings. |
+| 2. Elaborate operations | [The logical program](../compiler/cinch/rel/ir.cinch) stores operations and source expressions in separate immutable arrays. A frozen operand-range column indexes a shared pool of child IDs. Spans live in a separate table. A saturated library call has one operation regardless of `$`, `\|>` or curried syntax. |
+| 3. Check recursion | [Stratification](../compiler/cinch/rel/stratify.cinch) derives positive and negative edges and runs Tarjan. [Recursive lowering](../compiler/cinch/rel/plan.cinch) selects a summary from the operation producing the result. Semi-naive variants redirect resolved recursive generators by node ID. |
+| 4. Evaluate and reify | [The interpreter](../compiler/cinch/meta/eval.cinch) threads query state through generators. [The engine](../compiler/cinch/rel/engine.cinch) schedules inserts, closed tables and list initializers, checks for stability and reifies rows. The original initializer and insert witnesses remain available to the checker. Legacy rule bodies retain their rule-specific interpreter. |
+| 5. Plan physical execution | [Runtime preparation](../compiler/cinch/rel/runtime.cinch) prepares each clause once. The same candidate requests the column, checks that the slab was actually emitted and explains the choice. [Residualization](../compiler/cinch/rel/residual.cinch) restores source syntax around replacements. |
+| 6. Inspect and measure | [Plan inspection](../compiler/cinch/meta/schema.cinch) reports the chosen access and fallback reasons. The [benchmark](../tooling/bench_relational_probes.py) checks the computed total and measures time and allocation traffic. |
 
-### First implementation PR
+### Inspecting a choice
 
-Start with the [resolver](../compiler/cinch/resolve.cinch), [relational types](../compiler/cinch/rel/types.cinch) and [edge extractor](../compiler/cinch/rel/stratify.cinch). Record the resolved reference for each relevant occurrence, including strict initializers, recursive groups, query parameters, patterns and sequential `do` bindings. Feed these references into the existing graph builder.
+Run these commands from the repository root with a built Stage 3 compiler.
 
-Compare edges by owner, destination, polarity and source occurrence. Investigate every difference. The evaluator, table layout, solver and optimizer should remain unchanged in this slice. Acceptance requires a smaller set of places that decide what a name means.
+```sh
+casefile=seed/tests/cinch/cinch_datalog/first_and_membership.cinch
+build/modules/cinch meta stats --explain-plan projected "$casefile"
+build/modules/cinch meta stats --explain-plan filtered "$casefile"
+build/modules/cinch meta stats --explain-plan scan "$casefile"
+build/modules/cinch meta stats --explain-plan contains "$casefile"
+```
 
-The self-hosted compiler owns the design. Keep the [Rust seed](../seed/src/rel_engine.rs) compatible with shared language behavior and bootstrap requirements. Its early scope currently covers direct imports. Test re-exports separately before claiming parity for that case.
+`projected` can read only the first matching row. `filtered` must test the guard on subsequent candidates, so its inner probe returns all matches. `scan` takes the table as an argument and lacks static evidence. `contains` has a whole-row key. Standalone inspection sees the file and its direct library imports. A dependency supplied only by an external package can lack the evidence available during a full build.
+
+### What the representation does not prove
+
+The early IR preserves known declarations and obligations. Full type, effect and ownership proofs still come from the normal compiler. The planner uses a small set of direct, side-effect-free projections and requires successful slab emission. It does not infer a key type from observed rows, move guards, lift arbitrary equalities into joins or select the triangle solver automatically. Cross-compilation caching of relational programs and summarized effects of opaque imported helpers require additional work.
 
 ## Verification and release criteria
 
@@ -211,11 +215,29 @@ The most useful regression tests vary one irrelevant detail while holding the in
 | [Nominal fields](../seed/tests/cinch/cinch_datalog/nominal_fields.cinch) and [reordered fields](../seed/tests/cinch/cinch_datalog/open_keyed_idempotent.cinch) | Same-shaped types remain distinct. Equivalent inserts remain idempotent. |
 | [Finite chain](../seed/tests/cinch/cinch_datalog/meta_finite_chain.cinch) and [unbounded chain](../seed/tests/cinch/cinch_datalog/meta_unbounded_chain.cinch) | The first yields every reachable row. The second reports exhaustion without emitting partial results. |
 
-### Differential testing to add
+### Differential testing
 
-Run the same supported program through the interpreter, the generic runtime path and each eligible optimized plan. Compare typed results, multiplicity, observable order, diagnostics and effect traces. Normalize order only where the language permits it. Exercise empty inputs, duplicate keys, collisions, skewed joins and helpers that capture other relations.
+The [lookup corpus](../seed/tests/cinch/cinch_datalog/first_and_membership.cinch) compares indexed and generic paths on hits, misses, duplicate keys and deliberately colliding hashes. The Stage 3 test checks the actual calls in the user functions. For additional operators, run the same program through the interpreter, the generic runtime path and each eligible optimized plan. Compare typed results, multiplicity, observable order, diagnostics and effect traces. Normalize order only where the language permits it. Exercise empty inputs, duplicate keys, collisions, skewed joins and helpers that capture other relations.
 
-Measure compilation time, peak memory, demand count, allocations and execution time against a recorded baseline. Structural demand lookup currently scans the worklist. Measure its growth before replacing it. The earlier bootstrap reported CPU and memory warnings, so existing correctness results establish no speedup.
+### Measured lookup behavior
+
+The [reproduction script](../tooling/bench_relational_probes.py) builds the [same workload](../benchmarks/stdlib/relational-probes.cinch) with each supplied compiler. It makes 100,000 first-row lookups and 100,000 membership tests over 32 rows, including 20% misses. It checks the full result, samples allocations in a separate process, and reports medians over nine timed executions for this run.
+
+```sh
+python3 tooling/bench_relational_probes.py --runs 9 /path/to/previous/cinch build/modules/cinch
+```
+
+| Local Linux x86-64 run | Previous planner | New planner |
+| --- | ---: | ---: |
+| Fused first and indexed membership in LLVM | Neither | Both |
+| Allocated bytes | 105,282,661 | 71,682,661 |
+| Allocation blocks | 6,080,015 | 4,480,015 |
+| Peak live bytes | 2,541 | 2,541 |
+| Median process CPU time | 178.3 ms | 175.7 ms |
+| Median elapsed time | 481.5 ms | 490.1 ms |
+| Compiler emission, single run | 19.2 s | 38.5 s |
+
+Both compilers used the revised standard library, the same base objects and Clang at `-O2`. The new compiler selected both specializations together, so this measurement cannot separate their individual contributions. The combined workload allocated 31.9% fewer bytes. Both runs reported zero leaked blocks. Timings varied under concurrent compiler builds and tests. The measurements do not establish an execution speedup or a compile-time regression. The workload does not measure large joins or demand growth.
 
 ### Evidence for the starting point
 

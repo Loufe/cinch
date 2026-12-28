@@ -3,8 +3,8 @@
 Most languages split relational queries, static lookup tables, compile-time rules, and aspect instrumentation across separate DSLs and external tools. Cinch unifies them behind **Cinch-syntax Datalog** and **relational metaprogramming**:
 
 1. **Ordinary Cinch types and functions instead of a separate DSL:** Row schemas are ordinary `data` records, tables are phantom-moded `Table Open a` or `Table Closed a` values ([`data/table`](../library/data/table.md)), and queries are `do` comprehensions over `Query a` ([`data/query`](../library/data/query.md)).
-2. **One execution model across runtime and `meta`:** Recursive `query` functions evaluate to least fixed points via semi-naive delta iteration, Magic-Set demand seeding, Leapfrog worst-case optimal joins, and monotone `Semilattice` summaries at **both** runtime and compile time.
-3. **Zero-allocation `.rodata` static tables:** Every top-level `Table Open a` or `Table Closed a` whose row type has a runtime layout converges during compilation and lowers directly into immortal (`rc == 0`) LLVM `.rodata` constants paired with precomputed `XIDT` open-addressed CSR hash-index byte slabs.
+2. **Recursion and staging.** Recursive queries use demand-driven evaluation and fixed points. Eligible runtime queries can use semi-naive iteration or monotone summaries. The Leapfrog triangle solver requires an explicit call.
+3. **Static tables.** The compiler can reify converged top-level tables in LLVM `.rodata` with precomputed `XIDT` CSR indexes for eligible keys.
 4. **Compiler reflection and outputs are tables too:** Zero-keyword typed attributes ([`meta/attr`](../library/meta/attr.md)) are `Table Closed (Attached a)` bindings, compiler reflection tables ([`meta/tables`](../library/meta/tables.md)) are `Table Closed` bindings, and compiler sinks (`diagnostics`, `value-decls`, `instance-decls`, `compiler/WrapFn`) accept rows from `meta insert` or legacy `meta rule` / `meta lint` blocks.
 
 Here is an end-to-end compile-time rule and `.rodata` lookup table using zero-keyword typed attributes, `meta insert`, and `query/by`:
@@ -76,9 +76,10 @@ Placing `mode` first gives `Table mode : Type -> Type`, so `Foldable (Table mode
 | `table/from-json` | `forall a. String -> Table Closed a` | Loads a JSON array file relative to the declaring module at compile time into a sealed `Table Closed a`. |
 | `table/from-rodata` | `forall mode a. Array a -> List (String, Bytes) -> Table mode a` | Low-level constructor emitted by `.rodata` static table reification. |
 | `table/to-array`, `rows-list`, `to-list`, `to-set` | `Table mode a -> Array a` / `List a` / `Set a` | Projects underlying contiguous rows (`to-list` and `to-set` require `Table Closed a`). |
-| `table/size`, `is-empty`, `member` | `Table mode a -> Nat` / `Bool` | `O(1)` cardinality, emptiness test, and row membership check. |
+| `table/size`, `table/is-empty` | `Table mode a -> Nat` / `Table mode a -> Bool` | Both read the array length in `O(1)`. |
+| `table/member` | `Eq a => a -> Table mode a -> Bool` | Scans up to **n** rows and stops at the first equal row. Stage 3 can use a whole-row index for a direct, known static scalar table. |
 | `table/index-by`, `has-csr-index` | `String -> (a -> U64) -> Table mode a -> Table mode a` | Builds or inspects a named runtime `XIDT` CSR hash-index slab. |
-| `table/probe-csr`, `probe-csr-one` | `Eq k => String -> U64 -> (a -> k) -> k -> Table mode a -> List a` / `Option a` | `O(1)` CSR hash-indexed multi-row or zero-list-allocation single-row lookup (with linear-scan fallback when unindexed). |
+| `table/probe-csr`, `table/probe-csr-one` | `Eq k => String -> U64 -> (a -> k) -> k -> Table mode a -> List a` / `Option a` | Probe the named index and check candidate keys for equality. A missing index falls back to a scan. The single-row variant returns the first match without a result list. |
 
 ## Compile-time row contributions (`meta insert`)
 
@@ -112,14 +113,14 @@ main = 0
 | --- | --- | --- |
 | `into-query` (`IntoQuery`) | `IntoQuery f => f a -> Query a` | Coherent input lift for `Query`, `Table mode`, `List`, `Set`, and `Option` (`+`). |
 | `query/each` | `Foldable f => f a -> Query a` | Unnests any `Foldable` container (including `Array` and nested record list fields) (`+`). |
-| `query/by` | `(IntoQuery f, Eq k) => (a -> k) -> k -> f a -> Query a` | Equality filter / index probe accepting `.field` optics, nested `.a.b` paths, or composite-key lambdas `(\r -> (r.k1, r.k2))`; planned to `O(1)` `.rodata` `by-csr` probes or hash joins (`+`). |
-| `query/guard` | `Bool -> Query Unit` | Comprehension predicate; `RelPlan` splits `&&` conjunctions and lifts variable/field equalities into hash joins (`+`). |
+| `query/by` | `(IntoQuery f, Eq k) => (a -> k) -> k -> f a -> Query a` | Equality filter (`+`). A direct field may use an index. Nested paths and composite projections remain valid as scans. |
+| `query/guard` | `Bool -> Query Unit` | Keeps or discards the current branch in source order (`+`). |
 | `<>` / `query/union`, `empty`, `singleton` | `Query a -> Query a -> Query a` | Branch union, empty relation, and single-row relation (`+`). |
 | `query/any?` | `IntoQuery f => f a -> Bool` | Monotone existential semi-join; legal inside recursive strata (`+`). |
 | `query/min`, `query/max` | `(IntoQuery f, Ord a) => f a -> Option a` | Monotone minimum / maximum summary; backed by 1 in-place cell per key inside recursive `query` definitions (`+`). |
 | `query/fold` | `(IntoQuery f, Semigroup l, Monoid l, Semilattice l) => f l -> l` | Monotone bounded-semilattice join summary starting at `mempty` (`+`). |
 | `query/fold-widen` | `(IntoQuery f, Semigroup l, Monoid l, Semilattice l, Eq l) => Nat -> (l -> l -> l) -> f l -> l` | Monotone semilattice summary applying `widen-fn prev joined` once updates on a key exceed `threshold` (`+`). |
-| `query/one` | `IntoQuery f => f a -> Option a` | First row or `None`; fuses with `query/by (.col) key` on `.rodata` CSR tables into zero-list-allocation `one-by-csr`. |
+| `query/one` | `IntoQuery f => f a -> Option a` | Returns the first row or `None`. This is a negative dependency (`-`) because adding a row can change the answer. See the [static probe rules](#static-probe-selection). |
 | `query/none?` | `IntoQuery f => f a -> Bool` | Stratified negated existential anti-join (`-`). |
 | `query/count` | `(IntoQuery f, Eq a) => f a -> Nat` | Stratified distinct row count (`-`). |
 | `query/group-by` | `(IntoQuery f, Eq a, Eq k, Ord k) => (a -> k) -> f a -> Query (k, List a)` | Stratified canonical grouping ordered by `Ord k` (`-`). |
@@ -206,7 +207,7 @@ main =
 Before evaluating compile-time `meta insert` strata or lowering runtime `query` functions, `cinch/rel/stratify` extracts a directed dependency graph labeled with `EdgePos` (`+`) and `EdgeNeg` (`-`) polarities and decomposes it into Tarjan strongly connected components (SCCs):
 
 - Every edge inside a recursive SCC must have `EdgePos` polarity (`<-`, `each`, `by`, `<>`, `any?`, `min`, `max`, `fold`, `fold-widen`).
-- Any `EdgeNeg` edge (`none?`, `not (any? ...)`, `count`, `group-by`, `sort-by`, `query/to-list`, `query/to-set`) whose source and destination belong to the same SCC is rejected at compile time—with **`E-QUERY-STRATIFY`** for recursive `query` cycles and **`E-META-STRATIFY`** for compile-time `Table Open` / `meta insert` / `meta rule` cycles:
+- Any `EdgeNeg` edge (`none?`, `one`, `table/member`, `not (any? ...)`, `count`, `group-by`, `sort-by`, `query/to-list`, `query/to-set`) whose source and destination belong to the same SCC is rejected at compile time—with **`E-QUERY-STRATIFY`** for recursive `query` cycles and **`E-META-STRATIFY`** for compile-time `Table Open` / `meta insert` / `meta rule` cycles:
 
 <!-- cinch:reject contains="E-QUERY-STRATIFY" -->
 ```cinch
@@ -304,14 +305,22 @@ When a recursive `query` body is wrapped in `query/min`, `query/max`, `query/fol
 
 ## Immortal `.rodata` `XIDT` CSR hash-index lowering
 
-Table discovery resolves direct imports and local shadows to builder identities before classifying definitions (a matching suffix on a user function confers no table semantics). Each compile-time table stratum must stabilize within the 128-round limit; a stratum still growing at round 128 is rejected with **`E-META-CONVERGENCE`**. After strata converge, `cinch/rel/engine` collects every indexed scalar column on top-level `Table Open a` and `Table Closed a` bindings—from `open-keyed (.col)` and qualified `query/by (.col)` probes—over the nine CSR-indexable scalar domains (`String`, `Int`, `Nat`, `Bool`, `Char`, `Symbol`, `Bytes`, `I64`, `U64`):
+Table discovery follows imports and lexical shadowing. A compile-time table stratum must complete a full round without growth within 128 rounds. If round 128 still adds rows, compilation fails with **`E-META-CONVERGENCE`**. No partial table is emitted. This limit can also reject a finite chain that takes more rounds.
 
-1. **Static `.rodata` emission:** Each converged table's row array (`KIND_ARRAY`), CSR index byte slabs (`KIND_BYTES_STATIC`), and `MkTable` wrapper (`KIND_CTOR`) emit into LLVM `.rodata` as `private unnamed_addr constant` globals with immortal reference-count headers (`rc == 0`), incurring zero startup initialization and zero runtime heap allocations.
+1. **Static storage.** The compiler emits representable row arrays, index byte slabs and table wrappers as immortal constants. This describes table initialization. Evaluating a key, projecting a result or building a query can still allocate.
 2. **Binary `XIDT` CSR slab layout:** Each indexed column produces a compact little-endian `Bytes` slab:
    - **Header (`16` bytes, offset `0`):** `[magic : U32, mask : U32, bucket_count : U32, entry_count : U32]`, where `magic` is the 4-byte `XIDT` tag, `bucket_count = 2^k` (at least `2 * entry_count`, minimum `4` for $\le 50\%$ load factor), and `mask = bucket_count - 1`.
    - **Open-addressed bucket directory (`16 * bucket_count` bytes, offset `16`):** Linear-probed 16-byte slots `[hash64 : U64, csr_start : U32, csr_len : U32]`. Keys hash with deterministic 64-bit FNV-1a clamped to $\ge 1$ (`0` marks an empty bucket).
    - **CSR row-ID array (`4 * entry_count` bytes, offset `16 + 16 * bucket_count`):** Contiguous `U32` indices into the `.rodata` `Array a` row slab for each distinct hash bucket.
-3. **Single-use qualified probe lowering:** A qualified `data/query` probe (`query/by (.col) key tbl`) over a known static table rewrites to `query/by-index "col" csr-hash-* (.col) key tbl` (evaluating `key` once while leaving surrounding bindings, unqualified operators, and shadowed bindings untouched on the generic path), and `one-by-csr` probes `.rodata` in `O(1)` without allocating an intermediate `List`.
+### Static probe selection
+
+Stage 3 recognizes the defining library operations through aliases and local scopes. A direct `query/by (.col) key tbl` can use `by-index` when `tbl` is a known static table, the declared column has a supported scalar type and every row can be encoded. A value that happens to look like an integer supplies no type evidence. A dynamic table, unsupported projection or missing index keeps the generic path.
+
+For `query/one (query/by (.col) key tbl)`, the planner can call `one-by-index`. It can also fuse a single such generator followed by `pure row` or `pure row.field`. The helper evaluates the key once, visits candidates in row order, checks equality and returns the first match or `None` without building an intermediate list. A guard, another generator or a computed projection keeps the surrounding computation intact. A `count` consumer needs all distinct matches.
+
+A direct `table/member` on an eligible static scalar table can use an index on the whole row. Other membership calls scan the row array without first copying it to a list. For either indexed operation, budget for hashing the key, probing the directory and checking candidates. Skew and collisions can make a lookup linear in the number of rows.
+
+Use `cinch meta stats --explain-plan media-for-ext file.cinch` to inspect a function in a source file. The report names the selected index or the reason a call stays generic. Standalone inspection may lack declarations from other files.
 
 # Zero-keyword typed attributes (`meta/attr`) and `meta/tables` facades
 
@@ -422,7 +431,7 @@ Both Cinch-syntax `Query a` comprehensions (`meta insert`) and legacy `meta rule
 | Kind | Combinators | Rule |
 | --- | --- | --- |
 | Positive (`+`) | `x <- src`, `each`, `by (.col) key`, `<>` / `union`, `guard cond`, `any?`, `min`, `max`, `fold`, `fold-widen`, `x <- Table { k = v }`, `v <- Lattice[k]`, `insert Table row`, `join-cell Lattice[k] val`, `reach+`, `reach*` | May participate in recursive cycles within a stratum. |
-| Negative / Aggregate (`-`) | `none?`, `not (any? ...)`, `group-by`, `sort-by`, `count`, `to-list`, `to-set`, `shortest-witness` | Forces all dependencies into an earlier stratum; fails `E-QUERY-STRATIFY` or `E-META-STRATIFY` if cyclic. |
+| Negative / Aggregate (`-`) | `none?`, `one`, `table/member`, `not (any? ...)`, `group-by`, `sort-by`, `count`, `to-list`, `to-set`, `shortest-witness` | Forces all dependencies into an earlier stratum; fails `E-QUERY-STRATIFY` or `E-META-STRATIFY` if cyclic. |
 
 First-class `Table Open` / `Table Closed` and `meta/attr` bindings follow ordinary Cinch `import` and `export` visibility. For `meta/*` reflection tables and `meta table` declarations, prefix names with `local/`, `package/`, or `world/` when disambiguating visibility across boundaries:
 
@@ -804,8 +813,9 @@ The engine interns symbols deterministically, hashes CSR index keys with portabl
 
 | Code | Condition |
 | --- | --- |
-| `E-QUERY-STRATIFY` | Negative or aggregate barrier (`none?`, `count`, `group-by`, `sort-by`, `query/to-list`, `query/to-set`) inside a recursive `query` SCC. |
+| `E-QUERY-STRATIFY` | Negative or aggregate barrier (`none?`, `one`, `table/member`, `not (any? ...)`, `count`, `group-by`, `sort-by`, `query/to-list`, `query/to-set`) inside a recursive `query` SCC. |
 | `E-META-STRATIFY` | Negative or aggregate edge inside a compile-time `Table Open` / `meta insert` / `meta rule` dependency cycle. |
+| `E-META-CONVERGENCE` | A compile-time table stratum or recursive query still changed in round 128. Check the named tables for an unbounded rule or a chain that exceeds the round limit. |
 | `E-META-TARGET` | `meta insert` target is a dynamic expression rather than a static top-level `Table Open a` binding. |
 | `E-META-CONFLICT` | Conflicting unequal rows on the same key in `table/open-keyed`, `#[check-conflicts]` key collision, coherent `Const` collision, or duplicate `exclusive` wrapper. |
 | `E-META-ORPHAN` | `compiler/InstanceDecl` violates the orphan rule (neither type nor signature owned). |
