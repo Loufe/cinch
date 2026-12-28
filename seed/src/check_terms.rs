@@ -15285,8 +15285,8 @@ impl Checker {
         }
     }
 
-    /// The named-helper reduction of one index term, bounded by fuel so
-    /// reduction terminates by construction.
+    /// The named-helper reduction of one index term, bounded by fuel and total
+    /// step count so multi-round DAGs (e.g. SipHash) terminate in bounded space.
     fn reduce_idx(&self, t: &ITerm) -> ITerm {
         self.reduce_idx_fuel(t, 64)
     }
@@ -15298,22 +15298,52 @@ impl Checker {
 
     #[crate::grows_stack]
     fn reduce_idx_fuel(&self, t: &ITerm, fuel: u32) -> ITerm {
+        std::thread_local! {
+            static REDUCE_IDX_STEPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        }
+        struct ResetSteps(Option<u32>, bool);
+        impl Drop for ResetSteps {
+            fn drop(&mut self) {
+                if self.1 {
+                    REDUCE_IDX_STEPS.with(|c| c.set(self.0));
+                }
+            }
+        }
+        let (rem, armed) = REDUCE_IDX_STEPS.with(|c| match c.get() {
+            Some(r) => (r, false),
+            None => {
+                c.set(Some(2048));
+                (2048, true)
+            }
+        });
+        let _guard = ResetSteps(None, armed);
+        if fuel == 0 || rem == 0 || t.node_count_bounded(1025) > 1024 {
+            return t.clone();
+        }
+        REDUCE_IDX_STEPS.with(|c| c.set(Some(rem - 1)));
         let t = self.uni.resolve_idx(t).normalize();
-        if fuel == 0 {
+        if t.node_count_bounded(1025) > 1024 {
             return t;
         }
         match t {
             ITerm::App(f, args) => {
                 let args: Vec<ITerm> =
                     args.iter().map(|a| self.reduce_idx_fuel(a, fuel - 1)).collect();
+                if REDUCE_IDX_STEPS.with(|c| c.get() == Some(0)) {
+                    return ITerm::App(f, args);
+                }
                 if let ITerm::Fn(k) = &*f {
                     if let Some(reduced) = self.reduce_checked_index_application(
                         &GlobalId::from_interned(k.to_string().into()), &[], &args, fuel - 1,
                     ) {
-                        return reduced;
+                        if reduced.node_count_bounded(1025) <= 1024 {
+                            return reduced;
+                        }
                     }
                     if let Some(r) = self.unfold_helper(k, &args, fuel - 1) {
-                        return r;
+                        if r.node_count_bounded(1025) <= 1024 {
+                            return r;
+                        }
                     }
                 } else if let ITerm::Inst(instantiation) = &*f {
                     if let IndexHead::Function(id) = &instantiation.head {
@@ -15333,11 +15363,15 @@ impl Checker {
                         if let Some(reduced) = self.reduce_checked_index_application(
                             &GlobalId::from_interned(id.clone().into()), &instantiation.types, &applied, fuel - 1,
                         ) {
-                            return reduced;
+                            if reduced.node_count_bounded(1025) <= 1024 {
+                                return reduced;
+                            }
                         }
                         if instantiation.dictionaries.is_empty() && instantiation.arguments.is_empty() {
                             if let Some(unfolded) = self.unfold_helper_with_head(id, Some(&f), &args, fuel - 1) {
-                                return self.reduce_idx_fuel(&unfolded, fuel - 1);
+                                if unfolded.node_count_bounded(1025) <= 1024 {
+                                    return self.reduce_idx_fuel(&unfolded, fuel - 1);
+                                }
                             }
                         }
                     }
@@ -15715,26 +15749,43 @@ impl Checker {
             ECore::ConstBig { digits, .. } if construct => Some(ITerm::Num(digits.clone().into())),
             ECore::App(head, arguments) if construct => {
                 let head = self.project_index_core_with_joins(head, locals, types, true, fuel - 1, joins)?;
-                let arguments: Option<Vec<_>> = arguments.iter().map(|argument|
-                    self.project_index_core_with_joins(argument, locals, types, true, fuel - 1, joins)).collect();
-                let arguments = arguments?;
+                let mut out_args = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    let arg_it = self.project_index_core_with_joins(argument, locals, types, true, fuel - 1, joins)?;
+                    if arg_it.node_count_bounded(513) > 512 {
+                        return None;
+                    }
+                    out_args.push(arg_it);
+                }
+                let arguments = out_args;
                 if let ITerm::Inst(call) = &head {
                     if let IndexHead::Function(id) = &call.head {
                         if call.dictionaries.is_empty() && call.arguments.is_empty() {
                             if let Some(reduced) = self.reduce_checked_index_application(
                                 &GlobalId::from_interned(id.clone().into()), &call.types, &arguments, fuel - 1,
-                            ) { return Some(reduced); }
+                            ) {
+                                if reduced.node_count_bounded(513) <= 512 {
+                                    return Some(reduced);
+                                }
+                            }
                         }
                     }
                 } else if let ITerm::Fn(id) = &head {
                     if let Some(reduced) = self.reduce_checked_index_application(
                         &GlobalId::from_interned(id.to_string().into()), &[], &arguments, fuel - 1,
-                    ) { return Some(reduced); }
+                    ) {
+                        if reduced.node_count_bounded(513) <= 512 {
+                            return Some(reduced);
+                        }
+                    }
                 }
                 Some(ITerm::App(Box::new(head), arguments))
             }
             ECore::Let(local, value, body) => {
                 let value = self.project_index_core_with_joins(value, locals, types, construct, fuel - 1, joins)?;
+                if value.node_count_bounded(513) > 512 {
+                    return None;
+                }
                 let mut nested = locals.clone(); nested.insert(*local, value);
                 self.project_index_core_with_joins(body, &nested, types, construct, fuel - 1, joins)
             }
@@ -15878,10 +15929,16 @@ impl Checker {
                         ast::LocalDecl::Sig { .. } => {}
                         ast::LocalDecl::Bind { pat: ast::Pat::Var(n, _), body: b, .. } => {
                             let val = self.reduce_eq_body_ctx(b, &bind2, self_head, allow_exact_arith, fuel - 1)?;
+                            if val.node_count_bounded(513) > 512 {
+                                return None;
+                            }
                             bind2.insert(n.text.clone(), val);
                         }
                         ast::LocalDecl::Eq { name: n, pats, body: b, .. } if pats.is_empty() => {
                             let val = self.reduce_eq_body_ctx(b, &bind2, self_head, allow_exact_arith, fuel - 1)?;
+                            if val.node_count_bounded(513) > 512 {
+                                return None;
+                            }
                             bind2.insert(n.text.clone(), val);
                         }
                         _ => return None,
@@ -15933,11 +15990,17 @@ impl Checker {
                 let head = self.reduce_eq_body_ctx(f, bind, self_head, allow_exact_arith, fuel - 1)?;
                 let mut out = Vec::new();
                 for a in args {
-                    out.push(self.reduce_eq_body_ctx(a, bind, self_head, allow_exact_arith, fuel - 1)?);
+                    let arg_it = self.reduce_eq_body_ctx(a, bind, self_head, allow_exact_arith, fuel - 1)?;
+                    if arg_it.node_count_bounded(513) > 512 {
+                        return None;
+                    }
+                    out.push(arg_it);
                 }
                 if let ITerm::Fn(k) = &head {
                     if let Some(r) = self.unfold_helper(k, &out, fuel - 1) {
-                        return Some(r);
+                        if r.node_count_bounded(513) <= 512 {
+                            return Some(r);
+                        }
                     }
                 }
                 // Beta and iota fold into the reduct (a bound function

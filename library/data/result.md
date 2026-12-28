@@ -25,7 +25,7 @@ Effect.Sequencing).
 # Types
 
 <article class="doc-entry" id="t-Result">
-<div class="doc-sig-bar"><code class="doc-sig"><span class="tok-keyword">data</span> <strong class="doc-decl-name tok-constructor">Result</strong> <span class="tok-variable">e</span> <span class="tok-variable">a</span></code><span class="doc-sig-links"><a href="#t-Result" title="Permalink">#</a><a href="/packages/stdlib/data/core/source/#L36" title="View source at line 36">Source</a></span></div>
+<div class="doc-sig-bar"><code class="doc-sig"><span class="tok-keyword">data</span> <strong class="doc-decl-name tok-constructor">Result</strong> <span class="tok-variable">e</span> <span class="tok-variable">a</span></code><span class="doc-sig-links"><a href="#t-Result" title="Permalink">#</a><a href="/packages/stdlib/data/core/source/#L35" title="View source at line 35">Source</a></span></div>
 <div class="doc-body">
 
 `Result` is here for the same reason: `Data.Result`'s

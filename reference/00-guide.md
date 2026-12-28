@@ -50,9 +50,9 @@ For a complete program, see [Reading a signature in the editor](27-language-serv
 
 ## Systems programming and optimization
 - [12 · Rewrites, laws, and optimization](12-rewrites-and-optimization.md): turning verified laws into compiler optimizations and inspecting optimizer reports
-- [14 · Relational metaprogramming, quotations, and AOP](14-staging-and-macros.md): writing compile-time queries, custom lints, code generators, and safe function wrappers
+- [14 · Relational metaprogramming, Datalog, and wrapping](14-staging-and-macros.md): querying `Table Open` and `Table Closed` relations at runtime and compile time, recursive `query` fixed points, typed `meta/attr` attributes, `meta insert` rules, quotations, and safe function wrappers
 - [15 · FFI, representation, and inline primitives](15-ffi-layout-and-attributes.md): calling C code safely, controlling ABI layout, and writing inline primitives
-- [23 · Attributes and pragmas](23-attributes-and-pragmas.md): complete index of compiler-owned `#[...]` attributes
+- [23 · Attributes and pragmas](23-attributes-and-pragmas.md): complete index of compiler-owned `#[...]` attributes and user-defined typed `meta/attr` attributes
 - [24 · Type layout and runtime representation](24-type-layout.md): C layout, alignment, packing, transparent wrappers, and FFI boundaries
 - [25 · Allocators and heap tuning](25-allocators.md): runtime memory variables, leak checking, heap caps, and `effect/arena` budgets
 - [31 · How memory layout works](31-memory-layout.md): representation classes, niche fusion, bit-packing, pointer tagging, and block headers

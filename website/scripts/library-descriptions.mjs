@@ -537,4 +537,8 @@ export const DESCRIPTIONS = {
 'meta/trace-registry':"A rule that builds a typed trace registry from the codec instances a module declares.",
 'net/http/uring':"A share-nothing HTTP/1.1 server worker over Linux io_uring.",
 'stream/fold':"Consume a list, producer or state machine one item at a time, with early exit.",
+'data/table':"Phantom-moded relational tables (`Table Open a` and `Table Closed a`) with `.rodata` static row arrays and `XIDT` open-addressed CSR hash-index probes.",
+'data/query':"Relational `Query a` comprehensions, `.field`-indexed `by` probes, monotone `Semilattice` summaries, stratified groupings, and semi-naive/Magic-Set/WCOJ fixed-point solvers.",
+'meta/attr':"Zero-keyword typed attributes as sealed `Table Closed (Attached a)` values with target validation (`AttrTarget`) and optional record defaults (`attr-defaults`).",
+'meta/tables':"First-class `Table Closed` compiler reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`) and `Table Open` compiler sinks (`diagnostics`, `value-decls`, `instance-decls`).",
 };
