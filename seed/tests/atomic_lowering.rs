@@ -24,7 +24,7 @@ fn native_access_borrows_the_cell_and_preserves_ordering() {
         "load atomic i64, ptr %cell acquire",
         "store atomic i64 %arg1, ptr %cell release",
         "atomicrmw xchg ptr %cell, i64 %arg1 seq_cst",
-        "atomicrmw add ptr %cell, i64 %arg1 monotonic",
+        "atomicrmw add ptr %cell, i64 %arg1 monotonic, align 8, !tbaa !14",
         "atomicrmw sub ptr %cell, i64 %arg1 acq_rel",
         "atomicrmw or ptr %cell, i64 %arg1 release",
         "atomicrmw xor ptr %cell, i64 %arg1 acquire",
