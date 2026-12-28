@@ -82,3 +82,5 @@ local instance with a direct call. The default `--atomic-mode provider`
 keeps the normal prebuilt imports. Use separate output directories and
 compare compilers within each mode. An older precompiled wrapper cannot
 benefit from a change in how its body is compiled.
+
+See the [Stage 3 atomic results](atomic-results.md) for measurements and limitations.
