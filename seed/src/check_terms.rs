@@ -25084,12 +25084,16 @@ impl Checker {
         let z = self.uni.zonk(ty);
         match &z {
             Ty::Adt(id, _) => {
-                if id == crate::known::QUERY || id == "data/table.Table" {
+                if id == crate::known::QUERY
+                    || id == "data/table.Table"
+                    || id == "data/table.TotalTable"
+                {
                     return true;
                 }
                 self.lookup_known_type(id).is_ok_and(|info| {
                     (info.module == "data/query" && info.name == "Query")
-                        || (info.module == "data/table" && info.name == "Table")
+                        || (info.module == "data/table"
+                            && (info.name == "Table" || info.name == "TotalTable"))
                 })
             }
             _ => false,

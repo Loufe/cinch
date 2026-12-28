@@ -16,7 +16,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ["data/query", "data/table", "meta/ast", "meta/compiler", "meta/derive", "meta/derive/eq"]
+MODULES = ["data/query", "data/table", "data/finite", "meta/ast", "meta/compiler", "meta/derive", "meta/derive/eq"]
 
 
 def child_cpu_ms():

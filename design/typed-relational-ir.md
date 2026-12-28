@@ -4,7 +4,7 @@
 
 **Compiler architecture · Implementation and verification**
 
-Baseline [6988cb1c7](https://github.com/iand675/cinch/commit/6988cb1c73d4ef8973d9d22bd88a61997590bf23) · Builds on [Cinch-syntax Datalog](cinch-datalog.md)
+Original baseline [6988cb1c7](https://github.com/iand675/cinch/commit/6988cb1c73d4ef8973d9d22bd88a61997590bf23) · Builds on [Cinch-syntax Datalog](cinch-datalog.md)
 
 A local list called `entries` once made a legal table rule look recursive. Renaming only the list made the error disappear. The dependency analyzer had drawn an edge to a table with the same spelling. The evaluator understood that the list was local. Both passes were looking at the same program and answering different questions about what it meant.
 
@@ -19,6 +19,8 @@ Stage 3 now uses this representation for dependency analysis, recursive lowering
 | [#422 · Datalog](https://github.com/iand675/cinch/pull/422) | Ordinary Cinch syntax expresses tables, recursive queries, typed attributes and compile-time insertion. Static tables can carry indexes. |
 | [#423 · Semantics](https://github.com/iand675/cinch/pull/423) | Separate builder recognition from planning. Preserve argument boundaries and field equality. Require stable table contents before emission. Keep source order when a rewrite lacks evidence. |
 | [#424 · Bindings](https://github.com/iand675/cinch/pull/424) | Use defining modules and lexical scopes for graph construction and evaluation. Use declared and expected types to reconstruct records. |
+| [#425 · Documentation](https://github.com/iand675/cinch/pull/425) | Added the tutorial, reference and generated library pages. The migration updates their promises about allocation, membership and convergence. |
+| [#427 · Extended Datalog](https://github.com/iand675/cinch/pull/427) | Added provenance, finite total tables, equivalence classes, composite indexes and editor information. These features landed during the migration. |
 
 ### What changed after the initial fixes
 
@@ -174,6 +176,14 @@ The example calls `count`. Stopping after the first match would return 1 instead
 
 The [planner](../compiler/cinch/rel/physical.cinch) can select `by-index` for all matching rows, `one-by-index` for the first row or `member-index` for scalar membership. It preserves guards and leaves a computed projection in the original computation. A triangle shape alone cannot justify a solver that requires three keys to share one ordered domain. The [heterogeneous triangle](../seed/tests/cinch/cinch_datalog/heterogeneous_triangle.cinch) stays on the ordinary path.
 
+### Composite keys and provenance
+
+A composite lookup needs two ordered field identities. For example, `(method, path)` and `(method, tier)` are different projections of the same endpoint. The planner records each field and its declared type. Only the storage layer needs the encoded label `method+path`. A fused first match evaluates the pair once, checks both fields on each candidate and projects only the first matching row. The [composite test](../seed/tests/cinch/cinch_datalog/composite_csr_lookup.cinch) also checks a multi-row count and a manually written guard. The guard stays in source order.
+
+A [total table](../seed/tests/cinch/cinch_datalog/total_table_finite.cinch) can use a dense ordinal only after validating its finite domain, coverage and uniqueness. [Equivalence tables](../seed/tests/cinch/cinch_datalog/equiv_union_find.cinch) use a separate index on canonical pairs. A change of representative matters even when the row count is unchanged.
+
+[Provenance](../compiler/cinch/rel/provenance.cinch) follows the generator’s resolved table or query ID through restrictions. It records the first derivation of a fact, including the rule label and premise IDs. A round must stabilize the recorded facts as well as the table contents. Derived [diagnostics](../seed/tests/cinch/cinch_datalog/provenance_diag_witness.cinch) can then point back to the contributing facts. The editor and CLI derive probe descriptions from the same access decisions as lowering.
+
 ## Migration in six increments
 
 | Increment | Implementation and boundary |
@@ -230,14 +240,14 @@ python3 tooling/bench_relational_probes.py --runs 9 /path/to/previous/cinch buil
 | Local Linux x86-64 run | Previous planner | New planner |
 | --- | ---: | ---: |
 | Fused first and indexed membership in LLVM | Neither | Both |
-| Allocated bytes | 105,282,661 | 71,682,661 |
-| Allocation blocks | 6,080,015 | 4,480,015 |
-| Peak live bytes | 2,541 | 2,541 |
-| Median process CPU time | 178.3 ms | 175.7 ms |
-| Median elapsed time | 481.5 ms | 490.1 ms |
-| Compiler emission, single run | 19.2 s | 38.5 s |
+| Allocated bytes | 80,802,661 | 11,522,661 |
+| Allocation blocks | 3,520,015 | 720,015 |
+| Peak live bytes | 2,673 | 2,541 |
+| Median process CPU time | 96.4 ms | 22.7 ms |
+| Median elapsed time | 120.9 ms | 23.3 ms |
+| Compiler emission, single run | 16.7 s | 22.0 s |
 
-Both compilers used the revised standard library, the same base objects and Clang at `-O2`. The new compiler selected both specializations together, so this measurement cannot separate their individual contributions. The combined workload allocated 31.9% fewer bytes. Both runs reported zero leaked blocks. Timings varied under concurrent compiler builds and tests. The measurements do not establish an execution speedup or a compile-time regression. The workload does not measure large joins or demand growth.
+The pre-migration compiler and the merged implementation both used the revised standard library including #427, the same base objects and Clang at `-O2`. The new compiler selected both specializations together, so this measurement cannot separate their individual contributions. The combined workload allocated 85.7% fewer bytes. Both runs reported zero leaked blocks. Timings varied under concurrent compiler builds and tests. This workload ran faster in this sample. Recheck timing in isolation before drawing conclusions about runtime or compiler performance. The workload does not measure large joins or demand growth.
 
 ### Evidence for the starting point
 

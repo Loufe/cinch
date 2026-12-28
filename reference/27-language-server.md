@@ -124,6 +124,8 @@ Positions without a recorded symbol or expression site (such as integer literals
 
 Hovering over a `machine` name (or a `#[refines]` target) returns a summary with explored state and edge counts, deadlocks, symmetry/POR statistics, action domains, and `PASS`/`FAIL` verdicts for every `#[invariant]` and `#[liveness]` property, even while a check is failing so you can inspect the model as you fix it.
 
+Hovering over a converged Cinch-syntax Datalog table (`Table Open a`, `Table Closed a`, `Table Equiv (a, a)`, `TotalTable k a`, or `meta/attr` binding) appends its converged row count, `meta insert` site count, generated `.rodata` `XIDT` CSR index keys (such as `path`, `method+path`, or `#fst`), and sample rows. Hovering over a static `.rodata` `query/by` probe site displays **`[rodata CSR]`** `` `[CSR O(1)]` `` along with the target table, indexed column or composite key, and whether `query/one` fused to a zero-allocation scalar probe.
+
 ## Reading a signature in the editor
 
 Open this file and hover over `start` in `main`. Its argument is
@@ -203,30 +205,32 @@ Editor InfoViews query structured goal JSON and elaboration traces directly:
 <-- {"id": 10, "jsonrpc": "2.0", "result": {"goals": [{"declaration": "frame-bound", "goal": "(n + 22) <= 16406", "hypotheses": [{"kind": "local", "name": "n", "status": "active", "type": "Nat"}, {"kind": "fact", "name": "h", "status": "active", "type": "n <= 16384"}], "range": {"end": {"character": 31, "line": 4}, "start": {"character": 23, "line": 4}}, "reducedGoal": null, "refinedVars": [], "siteKind": "tactic", "status": {"byTactic": "omega", "kind": "proved", "usedHypotheses": ["h"]}, "steps": [{"outcome": "succeeded", "tactic": "omega"}], "tactic": "omega"}]}}
 ```
 
-`meta/elab-info` also inspects relational `meta rule` `do` blocks: placing the cursor on a bind or `guard` line shows the exact intermediate row count and three sample rows flowing past that step, while hovering a tactic step inside `by ...` shows the goals before and after that step along with any rewrite lemma that fired.
+`meta/elab-info` also inspects relational Datalog tables, `.rodata` CSR probes, and `meta rule` `do` blocks: placing the cursor on a converged `Table` or `TotalTable` binding returns a `convergedTable` payload (`rowCount`, `insertSites`, `csrIndexes`, `sampleRows`), placing it on a static `query/by` site returns a `rodataCsrProbe` payload (`badge: "[CSR O(1)]"`, `detail: "[rodata CSR]"`, `table`, `column`, `fusedOne`), placing it on a `meta rule` bind or `guard` line shows intermediate row counts and sample rows, and hovering a tactic step inside `by ...` shows the goals before and after that step along with any rewrite lemma that fired.
 
 Surviving `by todo` obligations publish a `severity: 2` (Warning) diagnostic unless `#![profile("jpl")]` or a `#[deny(...)]` rule promotes them to an error. Run the stdio LSP regression suite with `sh tooling/tests/run_stage3_lsp.sh` after building Stage 3 (requires `build/bootstrap/stage3/{cinch,base.cpk}`, where `base.cpk` uses the `.cpk` v1 `CINCHPK1` format).
 
 ## Inlay badges (`textDocument/inlayHint`)
 
-Function signatures tell you inputs and return types, but they do not always show at a glance whether a call touches I/O, allocates heap blocks, handles sensitive data, or carries a verified proof. `textDocument/inlayHint` renders converged compiler properties inline beside declarations:
+Function signatures tell you inputs and return types, but they do not always show at a glance whether a call touches I/O, allocates heap blocks, handles sensitive data, or carries a verified proof. `textDocument/inlayHint` renders converged compiler properties inline beside declarations and static relational probes:
 
 ```text
 get-profile: UserId -> [IO r] Profile    -- [PII: Email] [IO r] [alloc: 3]
 verify-sig: Bytes -> Bytes -> Bool       -- [pure] [alloc: 0] [✓ bv_decide 4ms]
+r <- query/by (.path) p routes           -- [CSR O(1)]
 ```
 
-Built-in badges cover effects, allocation counts (from `meta/fn-allocs`), and proof status; any `meta lattice` annotated with `#[lsp-badge("Label")]` renders its non-bottom cells the same way. Hovering any badge unpacks the 12-byte derivation trace showing the rule and clickable `file://` source span that produced it.
+Built-in badges cover effects, allocation counts (from `meta/fn-allocs`), proof status, and `[CSR O(1)]` hints on zero-allocation static `.rodata` `XIDT` probes (`[rodata CSR]` tooltip); any `meta lattice` annotated with `#[lsp-badge("Label")]` renders its non-bottom cells the same way. Hovering any badge unpacks the 12-byte derivation trace showing the rule and clickable `file://` source span that produced it.
 
 ## Dynamic CodeLenses (`textDocument/codeLens`)
 
-Code lenses surface live compiler outputs (generated implementations, cross-module extensions, model-checker verdicts, and call wrappers) directly above the declaration that owns them:
+Code lenses surface live compiler outputs (generated implementations, cross-module extensions, model-checker verdicts, converged Datalog tables, and call wrappers) directly above the declaration that owns them:
 
 | Declaration | CodeLens summary and actions |
 | --- | --- |
 | Derived types | `derived: Eq, ToJson (flat: 5 fields) · 1 generated test: [expand] [run]` (`[expand]` opens the stamped AST in a read-only buffer). |
 | `open data` | `14 variants across 6 modules: [peek all]` (jumps to every `extend` site across the package or program). |
 | `machine` | `✓ 1,428 states (uncapped) · 4 invariants · 2 liveness · refines TlsSpec [inspect]` |
+| `Table` / `TotalTable` / `meta/attr` | `3 converged row(s) · 2 meta insert site(s)` (`cinch.meta.inspect`). |
 | `meta table` / `meta rule` | `14 rows · 0.3ms: [inspect spreadsheet]` |
 | Wrapped functions (`compiler/WrapFn`) | `-- ⚡ wrapped: otel/span [Observe] -> resilience/retry [Around]: [inspect] [why?]` (`[inspect]` shows the folded wrapper; `[why?]` prints its derivation trace). |
 

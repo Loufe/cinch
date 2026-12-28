@@ -537,8 +537,9 @@ export const DESCRIPTIONS = {
 'meta/trace-registry':"A rule that builds a typed trace registry from the codec instances a module declares.",
 'net/http/uring':"A share-nothing HTTP/1.1 server worker over Linux io_uring.",
 'stream/fold':"Consume a list, producer or state machine one item at a time, with early exit.",
-'data/table':"Phantom-moded relational tables (`Table Open a` and `Table Closed a`) with `.rodata` static row arrays and `XIDT` open-addressed CSR hash-index probes.",
-'data/query':"Relational `Query a` comprehensions, `.field`-indexed `by` probes, monotone `Semilattice` summaries, stratified groupings, and semi-naive/Magic-Set/WCOJ fixed-point solvers.",
+'data/table':"Phantom-moded relational tables (`Table Open a`, `Table Closed a`, `Table Equiv (a, a)`) and exhaustive `TotalTable k a` over `Finite k`, backed by `.rodata` static row arrays, Union-Find equivalence classes, and 1- or 2-column `XIDT` CSR hash indexes.",
+'data/query':"Relational `Query a` comprehensions, single- and composite-key `.rodata` CSR `by` probes, lazy semi-naive derivation provenance (`labeled`, `explain`, `ProofTrace`), monotone `Semilattice` summaries, stratified groupings, and Magic-Set/WCOJ fixed-point solvers.",
 'meta/attr':"Zero-keyword typed attributes as sealed `Table Closed (Attached a)` values with target validation (`AttrTarget`) and optional record defaults (`attr-defaults`).",
-'meta/tables':"First-class `Table Closed` compiler reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`) and `Table Open` compiler sinks (`diagnostics`, `value-decls`, `instance-decls`).",
+'meta/tables':"First-class `Table Closed` compiler reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`), `Table Open` compiler sinks (`diagnostics`, `value-decls`, `instance-decls`), and declarative `check-foreign-key` referential integrity checks.",
+'meta/derive/finite':"The deriver behind `deriving (Finite)`.",
 };
