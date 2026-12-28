@@ -170,3 +170,9 @@ fn imported_tables_and_query_calls_keep_their_defining_module() {
 fn nested_record_fields_keep_their_declared_types() {
     assert_runs_zero("nominal_fields");
 }
+
+#[test]
+fn aggregate_edges_follow_the_query_definition() {
+    assert_runs_zero("ordinary_count");
+    assert_refused_with("renamed_negative_cycle", "E-META-STRATIFY");
+}

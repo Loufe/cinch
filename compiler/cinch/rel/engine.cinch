@@ -31,7 +31,7 @@ import cinch/parse/token (Fix)
 import cinch/rel/plan (
   collect-indexed-columns, ensure-rel-helper-imports, lower-module-queries, rewrite-csr-probes
 )
-import cinch/rel/stratify (check-stratification, extract-rel-edges, stratify-graph)
+import cinch/rel/stratify (EdgeScope, check-stratification, extract-rel-edges, stratify-graph)
 import cinch/rel/types (
   CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
   CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, ProbeScope, RelEdge, RelScc,
@@ -1305,18 +1305,19 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
               Some key | elem key q-keys -> Some key
               _ -> None
 
+      edge-scope = \home -> EdgeScope (visible-definitions fn-env home) (resolve-node home)
       ins-edges = concat-map (\mi ->
         case mi.mi-tbl-key of
-          Some tk -> extract-rel-edges tk (resolve-node mi.mi-mod) EdgePos "meta insert" mi.mi-rows-expr
+          Some tk -> extract-rel-edges tk (edge-scope mi.mi-mod) EdgePos "meta insert" mi.mi-rows-expr
           None -> []) valid-inserts
       rule-edges = concat-map (\lr ->
-        extract-rel-edges lr.lri-head (resolve-node lr.lri-mod) EdgePos "meta rule" lr.lri-body) legacy-rules
+        extract-rel-edges lr.lri-head (edge-scope lr.lri-mod) EdgePos "meta rule" lr.lri-body) legacy-rules
       close-edges = concat-map (\td ->
         case td.td-kind of
-          TblClose src-e -> extract-rel-edges td.td-key (resolve-node td.td-mod) EdgePos "table/close" src-e
+          TblClose src-e -> extract-rel-edges td.td-key (edge-scope td.td-mod) EdgePos "table/close" src-e
           _ -> []) tables
       q-edges = concat-map (\(qm, qk, qb) ->
-        extract-rel-edges qk (resolve-node qm) EdgePos "query" qb) q-bodies
+        extract-rel-edges qk (edge-scope qm) EdgePos "query" qb) q-bodies
       all-edges = ins-edges <> rule-edges <> close-edges <> q-edges
       all-nodes =
         map (\td -> td.td-key) tables
@@ -1340,7 +1341,7 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       Ok store3 ->
         let conflict-errs = check-keyed-conflicts fn-env tables store3
             -- Lower recursion only after the meta tables have stabilized.
-            (lowered-ms, query-strat-errs) = lower-module-queries ms
+            (lowered-ms, query-strat-errs) = lower-module-queries (visible-definitions fn-env) ms
             -- Build static indexes for explicit probes against the converged rows.
             rec-schemas = collect-rec-schemas lowered-ms
             proj-cols = collect-all-projected-cols mod-scopes tables lowered-ms

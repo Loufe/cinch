@@ -13,7 +13,7 @@ import cinch/ast (
   decl-spine, decls-of, expr-span, module-decls, pat-span
 )
 import cinch/ast as ast
-import cinch/rel/stratify (check-stratification, extract-rel-edges, stratify-graph)
+import cinch/rel/stratify (EdgeScope, check-stratification, extract-rel-edges, stratify-graph)
 import cinch/rel/types (
   CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
   CsrKeySymbol, CsrKeyU64, EdgePos, IndexProbe, IndexedTableSpec, ProbeScope, QueryDefInfo, QuerySummaryKind, RelEdge,
@@ -620,8 +620,8 @@ collect-mod-query-defs mname qnames sigs ds = case ds of
 
 -- Stratify and lower all top-level `query` definitions across `modules`, AND
 -- lower all `where`/`let`-local `query` blocks inside function bodies.
-lower-module-queries: List Module -> (List Module, List Diagnostic)
-lower-module-queries modules =
+lower-module-queries: (String -> HashMap String String) -> List Module -> (List Module, List Diagnostic)
+lower-module-queries scopes modules =
   let all-qdefs = concat-map (\m ->
         let ds = module-decls m
             qns = collect-mod-query-names ds
@@ -629,16 +629,15 @@ lower-module-queries modules =
         in collect-mod-query-defs m.name qns sigs ds) modules
       all-keys = map (\q -> q.qd-key) all-qdefs
       edges = concat-map (\q ->
-        let resolve-q = \raw ->
-              let cand-local = q.qd-mod <> "/" <> raw
-              in if elem raw all-keys then Some raw
-                 else if elem cand-local all-keys then Some cand-local
-                 else None
-        in extract-rel-edges q.qd-key resolve-q EdgePos "query" q.qd-body) all-qdefs
+        let names = scopes q.qd-mod
+            resolve-q = \raw -> case hash-map/lookup raw names of
+              Some key | elem key all-keys -> Some key
+              _ -> None
+        in extract-rel-edges q.qd-key (EdgeScope names resolve-q) EdgePos "query" q.qd-body) all-qdefs
       sccs = stratify-graph all-keys edges
       strat-errs = check-stratification "E-QUERY-STRATIFY" sccs edges
       lowered-map = build-lowered-clauses sccs all-qdefs empty
-      (mods1, local-errs) = lower-mods-with-clauses lowered-map modules [] []
+      (mods1, local-errs) = lower-mods-with-clauses scopes lowered-map modules [] []
   in (mods1, strat-errs <> local-errs)
 
 build-lowered-clauses: List RelScc -> List QueryDefInfo -> HashMap String (List Pat, Expr) -> HashMap String (List Pat, Expr)
@@ -655,114 +654,116 @@ build-lowered-clauses sccs qdefs acc = case sccs of
     in build-lowered-clauses rest qdefs acc1
 
 lower-mods-with-clauses:
+  (String -> HashMap String String) ->
   HashMap String (List Pat, Expr) ->
   List Module ->
   List Module ->
   List Diagnostic ->
   (List Module, List Diagnostic)
-lower-mods-with-clauses lowered ms mod-acc err-acc = case ms of
+lower-mods-with-clauses scopes lowered ms mod-acc err-acc = case ms of
   [] -> (reverse mod-acc, err-acc)
   m : rest ->
-    let (ds1, errs1) = lower-decls-queries m.name lowered (module-decls m) [] []
+    let (ds1, errs1) = lower-decls-queries (scopes m.name) m.name lowered (module-decls m) [] []
         ds2 = ensure-rel-helper-imports m.span ds1
         m1 = Module m.span m.name (decl-spine m.span ds2)
-    in lower-mods-with-clauses lowered rest (m1 : mod-acc) (err-acc <> errs1)
+    in lower-mods-with-clauses scopes lowered rest (m1 : mod-acc) (err-acc <> errs1)
 
 #[diverges]
 lower-decls-queries:
+  HashMap String String ->
   String ->
   HashMap String (List Pat, Expr) ->
   List Decl ->
   List Decl ->
   List Diagnostic ->
   (List Decl, List Diagnostic)
-lower-decls-queries mname lowered ds acc errs = case ds of
+lower-decls-queries names mname lowered ds acc errs = case ds of
   [] -> (reverse acc, errs)
   DInlineHint _ _ (Ok "query") : rest ->
     -- Strip `query` hint once lowered to proved-terminating `solve-*` call.
-    lower-decls-queries mname lowered rest acc errs
+    lower-decls-queries names mname lowered rest acc errs
   DFun sp nm clauses : rest ->
     let qkey = mname <> "/" <> nm in
     case hash-map/lookup qkey lowered of
       Some (lpats, lbody) ->
-        let (lbody1, le1) = lower-expr-local-queries lbody
-        in lower-decls-queries mname lowered rest (DFun sp nm [(lpats, lbody1)] : acc) (errs <> le1)
+        let (lbody1, le1) = lower-expr-local-queries names lbody
+        in lower-decls-queries names mname lowered rest (DFun sp nm [(lpats, lbody1)] : acc) (errs <> le1)
       None ->
-        let (clauses1, ce1) = lower-clauses-locals clauses [] []
-        in lower-decls-queries mname lowered rest (DFun sp nm clauses1 : acc) (errs <> ce1)
+        let (clauses1, ce1) = lower-clauses-locals names clauses [] []
+        in lower-decls-queries names mname lowered rest (DFun sp nm clauses1 : acc) (errs <> ce1)
   DInstance sp imp nm ps capp body : rest ->
-    let (bds1, be1) = lower-decls-queries mname lowered (decls-of body) [] []
-    in lower-decls-queries mname lowered rest (DInstance sp imp nm ps capp (decl-spine sp bds1) : acc) (errs <> be1)
+    let (bds1, be1) = lower-decls-queries names mname lowered (decls-of body) [] []
+    in lower-decls-queries names mname lowered rest (DInstance sp imp nm ps capp (decl-spine sp bds1) : acc) (errs <> be1)
   DGeneratedGroup sp owner tag inner : rest ->
-    let (ids1, ie1) = lower-decls-queries mname lowered (decls-of inner) [] []
-    in lower-decls-queries mname lowered rest (DGeneratedGroup sp owner tag (decl-spine sp ids1) : acc) (errs <> ie1)
+    let (ids1, ie1) = lower-decls-queries names mname lowered (decls-of inner) [] []
+    in lower-decls-queries names mname lowered rest (DGeneratedGroup sp owner tag (decl-spine sp ids1) : acc) (errs <> ie1)
   DDecl sp a b : rest ->
-    lower-decls-queries mname lowered (a : b : rest) acc errs
+    lower-decls-queries names mname lowered (a : b : rest) acc errs
   d : rest ->
-    lower-decls-queries mname lowered rest (d : acc) errs
+    lower-decls-queries names mname lowered rest (d : acc) errs
 
-lower-clauses-locals: List (List Pat, Expr) -> List (List Pat, Expr) -> List Diagnostic -> (List (List Pat, Expr), List Diagnostic)
-lower-clauses-locals clauses acc errs = case clauses of
+lower-clauses-locals: HashMap String String -> List (List Pat, Expr) -> List (List Pat, Expr) -> List Diagnostic -> (List (List Pat, Expr), List Diagnostic)
+lower-clauses-locals names clauses acc errs = case clauses of
   [] -> (reverse acc, errs)
   (ps, body) : rest ->
-    let (b1, e1) = lower-expr-local-queries body
-    in lower-clauses-locals rest ((ps, b1) : acc) (errs <> e1)
+    let (b1, e1) = lower-expr-local-queries names body
+    in lower-clauses-locals names rest ((ps, b1) : acc) (errs <> e1)
 
 -- Lower `where`/`let`-local `query` bindings marked with `ETemplateScope _ "__cinch_query__" rhs`.
 #[diverges]
-lower-expr-local-queries: Expr -> (Expr, List Diagnostic)
-lower-expr-local-queries expr = case expr of
+lower-expr-local-queries: HashMap String String -> Expr -> (Expr, List Diagnostic)
+lower-expr-local-queries names expr = case expr of
   ELocalGroup sp binds body ->
-    let (binds1, e1) = lower-local-group-spine binds
-        (body1, e2) = lower-expr-local-queries body
+    let (binds1, e1) = lower-local-group-spine names binds
+        (body1, e2) = lower-expr-local-queries names body
     in (ELocalGroup sp binds1 body1, e1 <> e2)
   ELet sp binds body ->
-    let (binds1, e1) = lower-let-binding-spine binds
-        (body1, e2) = lower-expr-local-queries body
+    let (binds1, e1) = lower-let-binding-spine names binds
+        (body1, e2) = lower-expr-local-queries names body
     in (ELet sp binds1 body1, e1 <> e2)
   ELetRec sp binds body ->
-    let (binds1, e1) = lower-let-binding-spine binds
-        (body1, e2) = lower-expr-local-queries body
+    let (binds1, e1) = lower-let-binding-spine names binds
+        (body1, e2) = lower-expr-local-queries names body
     in (ELetRec sp binds1 body1, e1 <> e2)
   ELetScope sp b ->
-    let (b1, e1) = lower-expr-local-queries b in (ELetScope sp b1, e1)
+    let (b1, e1) = lower-expr-local-queries names b in (ELetScope sp b1, e1)
   EApp sp f a ->
-    let (f1, e1) = lower-expr-local-queries f
-        (a1, e2) = lower-expr-local-queries a
+    let (f1, e1) = lower-expr-local-queries names f
+        (a1, e2) = lower-expr-local-queries names a
     in (EApp sp f1 a1, e1 <> e2)
   EBin sp op l r ->
-    let (l1, e1) = lower-expr-local-queries l
-        (r1, e2) = lower-expr-local-queries r
+    let (l1, e1) = lower-expr-local-queries names l
+        (r1, e2) = lower-expr-local-queries names r
     in (EBin sp op l1 r1, e1 <> e2)
   ELam sp ps b ->
-    let (b1, e1) = lower-expr-local-queries b in (ELam sp ps b1, e1)
+    let (b1, e1) = lower-expr-local-queries names b in (ELam sp ps b1, e1)
   EIf sp c y n ->
-    let (c1, e1) = lower-expr-local-queries c
-        (y1, e2) = lower-expr-local-queries y
-        (n1, e3) = lower-expr-local-queries n
+    let (c1, e1) = lower-expr-local-queries names c
+        (y1, e2) = lower-expr-local-queries names y
+        (n1, e3) = lower-expr-local-queries names n
     in (EIf sp c1 y1 n1, e1 <> e2 <> e3)
   ECase sp s alts ->
-    let (s1, e1) = lower-expr-local-queries s
-        (a1, e2) = lower-expr-local-queries alts
+    let (s1, e1) = lower-expr-local-queries names s
+        (a1, e2) = lower-expr-local-queries names alts
     in (ECase sp s1 a1, e1 <> e2)
   EAlt sp p b r ->
-    let (b1, e1) = lower-expr-local-queries b
-        (r1, e2) = lower-expr-local-queries r
+    let (b1, e1) = lower-expr-local-queries names b
+        (r1, e2) = lower-expr-local-queries names r
     in (EAlt sp p b1 r1, e1 <> e2)
   EDo sp stmts ->
-    let (s1, e1) = lower-arg-spine stmts in (EDo sp s1, e1)
+    let (s1, e1) = lower-arg-spine names stmts in (EDo sp s1, e1)
   EBind sp nm v ->
-    let (v1, e1) = lower-expr-local-queries v in (EBind sp nm v1, e1)
+    let (v1, e1) = lower-expr-local-queries names v in (EBind sp nm v1, e1)
   ETemplateScope _ "__cinch_query__" inner ->
-    lower-expr-local-queries inner
+    lower-expr-local-queries names inner
   _ -> (expr, [])
 
 #[diverges]
-lower-arg-spine: Expr -> (Expr, List Diagnostic)
-lower-arg-spine sp = case sp of
+lower-arg-spine: HashMap String String -> Expr -> (Expr, List Diagnostic)
+lower-arg-spine names sp = case sp of
   EArg s x rest ->
-    let (x1, e1) = lower-expr-local-queries x
-        (r1, e2) = lower-arg-spine rest
+    let (x1, e1) = lower-expr-local-queries names x
+        (r1, e2) = lower-arg-spine names rest
     in (EArg s x1 r1, e1 <> e2)
   _ -> (sp, [])
 
@@ -786,65 +787,65 @@ collect-local-qdefs sigs spine = case spine of
   _ -> []
 
 #[diverges]
-lower-local-group-spine: Expr -> (Expr, List Diagnostic)
-lower-local-group-spine spine =
+lower-local-group-spine: HashMap String String -> Expr -> (Expr, List Diagnostic)
+lower-local-group-spine names spine =
   let sigs = collect-local-sigs spine empty
       qdefs = collect-local-qdefs sigs spine
   in case qdefs of
-    [] -> rewrite-local-spine empty spine
+    [] -> rewrite-local-spine names empty spine
     _ ->
       let qkeys = map (\q -> q.qd-key) qdefs
           edges = concat-map (\q ->
-            extract-rel-edges q.qd-key (\raw -> if elem raw qkeys then Some raw else None) EdgePos "query" q.qd-body) qdefs
+            extract-rel-edges q.qd-key (EdgeScope names (\raw -> if elem raw qkeys then Some raw else None)) EdgePos "query" q.qd-body) qdefs
           sccs = stratify-graph qkeys edges
           errs = check-stratification "E-QUERY-STRATIFY" sccs edges
           lowered = build-lowered-clauses sccs qdefs empty
-          (spine1, errs2) = rewrite-local-spine lowered spine
+          (spine1, errs2) = rewrite-local-spine names lowered spine
       in (spine1, errs <> errs2)
 
 #[diverges]
-rewrite-local-spine: HashMap String (List Pat, Expr) -> Expr -> (Expr, List Diagnostic)
-rewrite-local-spine lowered spine = case spine of
+rewrite-local-spine: HashMap String String -> HashMap String (List Pat, Expr) -> Expr -> (Expr, List Diagnostic)
+rewrite-local-spine names lowered spine = case spine of
   ELocalStrict sp (PVar psp nm) (ETemplateScope _ "__cinch_query__" _) rest ->
-    let (rest1, e-rest) = rewrite-local-spine lowered rest in
+    let (rest1, e-rest) = rewrite-local-spine names lowered rest in
     case hash-map/lookup nm lowered of
       Some ([], lbody) ->
-        let (lb1, e1) = lower-expr-local-queries lbody
+        let (lb1, e1) = lower-expr-local-queries names lbody
         in (ELocalStrict sp (PVar psp nm) lb1 rest1, e1 <> e-rest)
       Some (lpats, lbody) ->
-        let (lb1, e1) = lower-expr-local-queries lbody
+        let (lb1, e1) = lower-expr-local-queries names lbody
         in (ELocalStrict sp (PVar psp nm) (ELam sp lpats lb1) rest1, e1 <> e-rest)
       None -> (rest1, e-rest)
   ELocalStrict sp pat rhs rest ->
-    let (rhs1, e1) = lower-expr-local-queries rhs
-        (rest1, e2) = rewrite-local-spine lowered rest
+    let (rhs1, e1) = lower-expr-local-queries names rhs
+        (rest1, e2) = rewrite-local-spine names lowered rest
     in (ELocalStrict sp pat rhs1 rest1, e1 <> e2)
   ELocalSignature sp nm ty rest ->
-    let (rest1, e1) = rewrite-local-spine lowered rest
+    let (rest1, e1) = rewrite-local-spine names lowered rest
     in (ELocalSignature sp nm ty rest1, e1)
   ELocalMemo sp nm rhs rest ->
-    let (rhs1, e1) = lower-expr-local-queries rhs
-        (rest1, e2) = rewrite-local-spine lowered rest
+    let (rhs1, e1) = lower-expr-local-queries names rhs
+        (rest1, e2) = rewrite-local-spine names lowered rest
     in (ELocalMemo sp nm rhs1 rest1, e1 <> e2)
   _ -> (spine, [])
 
 #[diverges]
-lower-let-binding-spine: Expr -> (Expr, List Diagnostic)
-lower-let-binding-spine spine = case spine of
+lower-let-binding-spine: HashMap String String -> Expr -> (Expr, List Diagnostic)
+lower-let-binding-spine names spine = case spine of
   EBinding sp nm (ETemplateScope _ "__cinch_query__" rhs) rest ->
     let (pats, body) = case rhs of ELam _ ps b -> (ps, b); _ -> ([], rhs)
         qinfo = QueryDefInfo "<local>" nm nm sp None pats body (classify-query-summary None body)
-        edges = extract-rel-edges nm (\raw -> if raw == nm then Some nm else None) EdgePos "query" body
+        edges = extract-rel-edges nm (EdgeScope names (\raw -> if raw == nm then Some nm else None)) EdgePos "query" body
         sccs = stratify-graph [nm] edges
         errs = check-stratification "E-QUERY-STRATIFY" sccs edges
         (lpats, lbody) = lower-single-query-def qinfo
-        (lb1, e1) = lower-expr-local-queries lbody
+        (lb1, e1) = lower-expr-local-queries names lbody
         rhs1 = case lpats of [] -> lb1; _ -> ELam sp lpats lb1
-        (rest1, e2) = lower-let-binding-spine rest
+        (rest1, e2) = lower-let-binding-spine names rest
     in (EBinding sp nm rhs1 rest1, errs <> e1 <> e2)
   EBinding sp nm rhs rest ->
-    let (rhs1, e1) = lower-expr-local-queries rhs
-        (rest1, e2) = lower-let-binding-spine rest
+    let (rhs1, e1) = lower-expr-local-queries names rhs
+        (rest1, e2) = lower-let-binding-spine names rest
     in (EBinding sp nm rhs1 rest1, e1 <> e2)
   _ -> (spine, [])
 

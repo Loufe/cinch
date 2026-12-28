@@ -744,17 +744,25 @@ fn push_unique_val(vec: &mut Vec<RelVal>, v: RelVal) -> bool {
 // 1. Polarity-aware dependency extraction & Tarjan SCC stratification
 // ---------------------------------------------------------------------------
 
-fn is_neg_barrier_fn(name: &str) -> bool {
-    matches!(
-        last_seg(name),
-        "none?" | "count" | "group-by" | "sort-by" | "to-list" | "to-set" | "one"
-    )
+struct EdgeScope<'a> {
+    bindings: &'a ValueScope,
+    node: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl EdgeScope<'_> {
+    fn barrier(&self, raw: &str) -> Option<&str> {
+        let member = self.bindings.get(raw)?.strip_prefix("data/query/")?;
+        match member {
+            "none?" | "count" | "group-by" | "sort-by" | "to-list" | "to-set" | "one" => Some(member),
+            _ => None,
+        }
+    }
 }
 
 #[crate::grows_stack]
 fn extract_rel_edges(
     owner_key: &str,
-    resolve_target: &dyn Fn(&str) -> Option<String>,
+    scope: &EdgeScope<'_>,
     pol: Polarity,
     via: &str,
     term: &Term,
@@ -762,10 +770,9 @@ fn extract_rel_edges(
 ) {
     let (head, args) = flatten_call(term);
     if let Some(hname) = head_var_name(head) {
-        if is_neg_barrier_fn(&hname) && !args.is_empty() {
-            let next_via = last_seg(&hname);
+        if let Some(next_via) = scope.barrier(&hname).filter(|_| !args.is_empty()) {
             for a in args {
-                extract_rel_edges(owner_key, resolve_target, Polarity::Neg, next_via, a, out);
+                extract_rel_edges(owner_key, scope, Polarity::Neg, next_via, a, out);
             }
             return;
         }
@@ -773,7 +780,7 @@ fn extract_rel_edges(
     match term {
         Term::Var(vp) => {
             let raw = var_path_string(vp);
-            if let Some(dep) = resolve_target(&raw) {
+            if let Some(dep) = (scope.node)(&raw) {
                 out.push(RelEdge {
                     from: owner_key.to_string(),
                     to: dep,
@@ -785,7 +792,7 @@ fn extract_rel_edges(
         }
         Term::Con(cp) => {
             let raw = con_path_string(cp);
-            if let Some(dep) = resolve_target(&raw) {
+            if let Some(dep) = (scope.node)(&raw) {
                 out.push(RelEdge {
                     from: owner_key.to_string(),
                     to: dep,
@@ -796,9 +803,9 @@ fn extract_rel_edges(
             }
         }
         Term::App(f, a, _) => {
-            extract_rel_edges(owner_key, resolve_target, pol, via, f, out);
+            extract_rel_edges(owner_key, scope, pol, via, f, out);
             for x in a {
-                extract_rel_edges(owner_key, resolve_target, pol, via, x, out);
+                extract_rel_edges(owner_key, scope, pol, via, x, out);
             }
         }
         Term::Lam(_, b, _)
@@ -807,7 +814,7 @@ fn extract_rel_edges(
         | Term::Proj(b, _, _)
         | Term::TypeApp(b, _, _)
         | Term::CpsWrap(b, _) => {
-            extract_rel_edges(owner_key, resolve_target, pol, via, b, out);
+            extract_rel_edges(owner_key, scope, pol, via, b, out);
         }
         Term::Let(ds, b, _) | Term::Letrec(ds, b, _) => {
             for ld in ds {
@@ -815,39 +822,39 @@ fn extract_rel_edges(
                 | LocalDecl::Bind { body, .. }
                 | LocalDecl::Lazy { body, .. } = ld
                 {
-                    extract_rel_edges(owner_key, resolve_target, pol, via, body, out);
+                    extract_rel_edges(owner_key, scope, pol, via, body, out);
                 }
             }
-            extract_rel_edges(owner_key, resolve_target, pol, via, b, out);
+            extract_rel_edges(owner_key, scope, pol, via, b, out);
         }
         Term::If { cond, then, els, .. } => {
-            extract_rel_edges(owner_key, resolve_target, pol, via, cond, out);
-            extract_rel_edges(owner_key, resolve_target, pol, via, then, out);
-            extract_rel_edges(owner_key, resolve_target, pol, via, els, out);
+            extract_rel_edges(owner_key, scope, pol, via, cond, out);
+            extract_rel_edges(owner_key, scope, pol, via, then, out);
+            extract_rel_edges(owner_key, scope, pol, via, els, out);
         }
         Term::Case(scrut, alts, _) => {
-            extract_rel_edges(owner_key, resolve_target, pol, via, scrut, out);
+            extract_rel_edges(owner_key, scope, pol, via, scrut, out);
             for alt in alts {
                 if let Some(arm) = alt.as_arm() {
                     if let Some(g) = &arm.guard {
-                        extract_rel_edges(owner_key, resolve_target, pol, via, g, out);
+                        extract_rel_edges(owner_key, scope, pol, via, g, out);
                     }
-                    extract_rel_edges(owner_key, resolve_target, pol, via, &arm.body, out);
+                    extract_rel_edges(owner_key, scope, pol, via, &arm.body, out);
                 }
             }
         }
         Term::Tuple(xs, _) | Term::List(xs, _) => {
             for x in xs {
-                extract_rel_edges(owner_key, resolve_target, pol, via, x, out);
+                extract_rel_edges(owner_key, scope, pol, via, x, out);
             }
         }
         Term::Record { spread, fields, .. } => {
             if let Some(sp) = spread {
-                extract_rel_edges(owner_key, resolve_target, pol, via, sp, out);
+                extract_rel_edges(owner_key, scope, pol, via, sp, out);
             }
             for fi in fields {
                 if let RecordFieldInit::Field { value: Some(v), .. } = fi {
-                    extract_rel_edges(owner_key, resolve_target, pol, via, v, out);
+                    extract_rel_edges(owner_key, scope, pol, via, v, out);
                 }
             }
         }
@@ -857,7 +864,7 @@ fn extract_rel_edges(
                     DoStmt::Bind { term: t, .. }
                     | DoStmt::Using { term: t, .. }
                     | DoStmt::Expr { term: t, .. } => {
-                        extract_rel_edges(owner_key, resolve_target, pol, via, t, out);
+                        extract_rel_edges(owner_key, scope, pol, via, t, out);
                     }
                     DoStmt::Let { decls, .. } => {
                         for ld in decls {
@@ -865,12 +872,12 @@ fn extract_rel_edges(
                             | LocalDecl::Bind { body, .. }
                             | LocalDecl::Lazy { body, .. } = ld
                             {
-                                extract_rel_edges(owner_key, resolve_target, pol, via, body, out);
+                                extract_rel_edges(owner_key, scope, pol, via, body, out);
                             }
                         }
                     }
                     DoStmt::Splice { body, .. } => {
-                        extract_rel_edges(owner_key, resolve_target, pol, via, body, out);
+                        extract_rel_edges(owner_key, scope, pol, via, body, out);
                     }
                 }
             }
@@ -1685,6 +1692,9 @@ impl<'a> EvalCtx<'a> {
                     }
                 }
                 if let Some(key) = self.values.get(mod_name).and_then(|sc| sc.get(&raw)) {
+                    if key.starts_with("data/query/") {
+                        return RelVal::Builtin(key.to_owned(), Vec::new());
+                    }
                     if let Some(rows) = self.store.get(key) {
                         return RelVal::List(rows.clone());
                     }
@@ -3602,7 +3612,7 @@ fn lower_mutual_pair(
 }
 
 #[crate::grows_stack]
-fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
+fn lower_local_decls(bindings: &ValueScope, decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
     let mut sigs: HashMap<String, Type> = HashMap::new();
     let mut q_sig_names: HashSet<String> = HashSet::new();
     for ld in decls {
@@ -3636,7 +3646,7 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
                 _ => None,
             };
             if let Some(raw_inner) = unwrapped {
-                let inner = lower_term_local_queries(raw_inner)?;
+                let inner = lower_term_local_queries(bindings, raw_inner)?;
                 let sig = sigs.get(&name.text).cloned();
                 let summary = classify_query_summary(sig.as_ref(), &inner);
                 qdefs.push(QueryDefInfo {
@@ -3660,7 +3670,7 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
         let mut edges = Vec::new();
         for q in &qdefs {
             let resolve_q = |raw: &str| qkeys.iter().find(|k| k.as_str() == raw).cloned();
-            extract_rel_edges(&q.key, &resolve_q, Polarity::Pos, "query", &q.body, &mut edges);
+            extract_rel_edges(&q.key, &EdgeScope { bindings, node: &resolve_q }, Polarity::Pos, "query", &q.body, &mut edges);
         }
         let sccs = stratify_graph(&qkeys, &edges);
         check_stratification("E-QUERY-STRATIFY", &sccs, &edges)?;
@@ -3719,19 +3729,19 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
                     out.push(LocalDecl::Eq {
                         name: name.clone(),
                         pats: pats.clone(),
-                        body: lower_term_local_queries(body)?,
+                        body: lower_term_local_queries(bindings, body)?,
                         span: *span,
                     });
                 }
             }
             LocalDecl::Bind { pat, body, span } => out.push(LocalDecl::Bind {
                 pat: pat.clone(),
-                body: lower_term_local_queries(body)?,
+                body: lower_term_local_queries(bindings, body)?,
                 span: *span,
             }),
             LocalDecl::Lazy { pat, body, span } => out.push(LocalDecl::Lazy {
                 pat: pat.clone(),
-                body: lower_term_local_queries(body)?,
+                body: lower_term_local_queries(bindings, body)?,
                 span: *span,
             }),
         }
@@ -3740,32 +3750,32 @@ fn lower_local_decls(decls: &[LocalDecl]) -> Result<Vec<LocalDecl>> {
 }
 
 #[crate::grows_stack]
-fn lower_term_local_queries(term: &Term) -> Result<Term> {
+fn lower_term_local_queries(bindings: &ValueScope, term: &Term) -> Result<Term> {
     match term {
         Term::App(f, args, sp) => {
             if head_var_name(f).as_deref() == Some("__cinch_local_query__") && args.len() == 1 {
-                return lower_term_local_queries(&args[0]);
+                return lower_term_local_queries(bindings, &args[0]);
             }
-            let f1 = lower_term_local_queries(f)?;
+            let f1 = lower_term_local_queries(bindings, f)?;
             let mut a1 = Vec::with_capacity(args.len());
             for a in args {
-                a1.push(lower_term_local_queries(a)?);
+                a1.push(lower_term_local_queries(bindings, a)?);
             }
             Ok(Term::App(Box::new(f1), a1, *sp))
         }
         Term::Let(ds, b, sp) => Ok(Term::Let(
-            lower_local_decls(ds)?,
-            Box::new(lower_term_local_queries(b)?),
+            lower_local_decls(bindings, ds)?,
+            Box::new(lower_term_local_queries(bindings, b)?),
             *sp,
         )),
         Term::Letrec(ds, b, sp) => Ok(Term::Letrec(
-            lower_local_decls(ds)?,
-            Box::new(lower_term_local_queries(b)?),
+            lower_local_decls(bindings, ds)?,
+            Box::new(lower_term_local_queries(bindings, b)?),
             *sp,
         )),
         Term::Lam(ps, b, sp) => Ok(Term::Lam(
             ps.clone(),
-            Box::new(lower_term_local_queries(b)?),
+            Box::new(lower_term_local_queries(bindings, b)?),
             *sp,
         )),
         Term::If {
@@ -3777,25 +3787,25 @@ fn lower_term_local_queries(term: &Term) -> Result<Term> {
             else_attrs,
             span,
         } => Ok(Term::If {
-            cond: Box::new(lower_term_local_queries(cond)?),
-            then: Box::new(lower_term_local_queries(then)?),
-            els: Box::new(lower_term_local_queries(els)?),
+            cond: Box::new(lower_term_local_queries(bindings, cond)?),
+            then: Box::new(lower_term_local_queries(bindings, then)?),
+            els: Box::new(lower_term_local_queries(bindings, els)?),
             cond_attrs: cond_attrs.clone(),
             then_attrs: then_attrs.clone(),
             else_attrs: else_attrs.clone(),
             span: *span,
         }),
         Term::Case(scrut, alts, sp) => {
-            let s1 = lower_term_local_queries(scrut)?;
+            let s1 = lower_term_local_queries(bindings, scrut)?;
             let mut alts1 = Vec::with_capacity(alts.len());
             for a in alts {
                 match a {
                     Alt::Arm(arm) => alts1.push(Alt::Arm(AltArm {
                         attrs: arm.attrs.clone(),
                         pat: arm.pat.clone(),
-                        guard: arm.guard.as_ref().map(lower_term_local_queries).transpose()?,
+                        guard: arm.guard.as_ref().map(|guard| lower_term_local_queries(bindings, guard)).transpose()?,
                         guard_attrs: arm.guard_attrs.clone(),
-                        body: lower_term_local_queries(&arm.body)?,
+                        body: lower_term_local_queries(bindings, &arm.body)?,
                         span: arm.span,
                     })),
                     other => alts1.push(other.clone()),
@@ -3818,16 +3828,16 @@ fn lower_term_local_queries(term: &Term) -> Result<Term> {
                         span: bsp,
                     } => s1.push(DoStmt::Bind {
                         pat: pat.clone(),
-                        term: lower_term_local_queries(t)?,
+                        term: lower_term_local_queries(bindings, t)?,
                         fallible: *fallible,
                         span: *bsp,
                     }),
                     DoStmt::Expr { term: t, span: esp } => s1.push(DoStmt::Expr {
-                        term: lower_term_local_queries(t)?,
+                        term: lower_term_local_queries(bindings, t)?,
                         span: *esp,
                     }),
                     DoStmt::Let { decls, span: lsp } => s1.push(DoStmt::Let {
-                        decls: lower_local_decls(decls)?,
+                        decls: lower_local_decls(bindings, decls)?,
                         span: *lsp,
                     }),
                     other => s1.push(other.clone()),
@@ -4553,6 +4563,13 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             members.entry(owner).or_default().push(name);
         }
     }
+    // The seed stages the user slice before it installs library interfaces.
+    // Register the evaluator's query operations with their actual owner so
+    // selections and aliases use the same path as application and graph edges.
+    members.insert("data/query", vec![
+        "guard", "pure", "empty", "singleton", "union", "each", "by", "into-query",
+        "any?", "none?", "count", "one", "to-list", "to-set", "min", "max", "group-by", "sort-by",
+    ]);
     let values: HashMap<_, _> = modules.iter()
         .map(|m| (m.name.text.clone(), value_scope(m, &members)))
         .collect();
@@ -4797,18 +4814,21 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     for mi in &inserts {
         if let Some(tk) = &mi.tbl_key {
             let res = |raw: &str| resolve_meta_node(&mi.mod_name, raw);
-            extract_rel_edges(tk, &res, Polarity::Pos, "meta insert", &mi.rows_term, &mut meta_edges);
+            let scope = EdgeScope { bindings: &values[&mi.mod_name], node: &res };
+            extract_rel_edges(tk, &scope, Polarity::Pos, "meta insert", &mi.rows_term, &mut meta_edges);
         }
     }
     for td in &tables {
         if let TableKind::Close(src_e) = &td.kind {
             let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
-            extract_rel_edges(&td.key, &res, Polarity::Pos, "table/close", src_e, &mut meta_edges);
+            let scope = EdgeScope { bindings: &values[&td.mod_name], node: &res };
+            extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close", src_e, &mut meta_edges);
         }
     }
     for qd in &all_qdefs {
         let res = |raw: &str| resolve_meta_node(&qd.mod_name, raw);
-        extract_rel_edges(&qd.key, &res, Polarity::Pos, "query", &qd.body, &mut meta_edges);
+        let scope = EdgeScope { bindings: &values[&qd.mod_name], node: &res };
+        extract_rel_edges(&qd.key, &scope, Polarity::Pos, "query", &qd.body, &mut meta_edges);
     }
 
     let mut meta_nodes: Vec<String> = tables.iter().map(|t| t.key.clone()).collect();
@@ -5008,17 +5028,10 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let all_qkeys: Vec<String> = all_qdefs.iter().map(|q| q.key.clone()).collect();
         let mut q_edges = Vec::new();
         for q in &all_qdefs {
-            let resolve_q = |raw: &str| -> Option<String> {
-                let local = format!("{}/{raw}", q.mod_name);
-                if all_qkeys.iter().any(|k| k == raw) {
-                    Some(raw.to_string())
-                } else if all_qkeys.iter().any(|k| k == &local) {
-                    Some(local)
-                } else {
-                    None
-                }
-            };
-            extract_rel_edges(&q.key, &resolve_q, Polarity::Pos, "query", &q.body, &mut q_edges);
+            let bindings = &values[&q.mod_name];
+            let resolve_q = |raw: &str| bindings.get(raw).filter(|key| q_keys.contains(*key)).cloned();
+            let scope = EdgeScope { bindings, node: &resolve_q };
+            extract_rel_edges(&q.key, &scope, Polarity::Pos, "query", &q.body, &mut q_edges);
         }
         let q_sccs = stratify_graph(&all_qkeys, &q_edges);
         check_stratification("E-QUERY-STRATIFY", &q_sccs, &q_edges)?;
@@ -5051,6 +5064,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             continue;
         }
         let mname = m.name.text.clone();
+        let bindings = &values[&mname];
         let mut emitted_qkeys: HashSet<String> = HashSet::new();
         let mut new_decls = Vec::with_capacity(m.decls.len());
         for d in m.decls.drain(..) {
@@ -5076,7 +5090,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     let qkey = format!("{mname}/{}", eq.name.text);
                     if let Some((lpats, lbody)) = q_lowered.get(&qkey) {
                         if emitted_qkeys.insert(qkey) {
-                            let lbody1 = lower_term_local_queries(lbody)?;
+                            let lbody1 = lower_term_local_queries(bindings, lbody)?;
                             new_decls.push(Decl::Equation {
                                 modifier: None,
                                 eq: Arc::new(Equation {
@@ -5091,8 +5105,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                             });
                         }
                     } else {
-                        let locals1 = lower_local_decls(&eq.locals)?;
-                        let body1 = lower_term_local_queries(&eq.body)?;
+                        let locals1 = lower_local_decls(bindings, &eq.locals)?;
+                        let body1 = lower_term_local_queries(bindings, &eq.body)?;
                         let mod1 = modifier.filter(|md| md.text != "query");
                         new_decls.push(Decl::Equation {
                             modifier: mod1,

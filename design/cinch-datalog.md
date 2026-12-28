@@ -35,7 +35,9 @@ This document records the design of Cinch's unified runtime and compile-time rel
 
 ## 3. Algorithmic Engine & `.rodata` Binary Layout
 
-- **Stratification:** Tarjan strongly-connected components over `query` definitions and `Table Open` rules; `each`, `by`, `<>`, `any?`, `min`, `max`, `fold` are positive (`+`), while `none?`, `count`, `group-by`, `sort-by`, `to-list`, `to-set` are negative/aggregate (`-`), rejecting negative cycles with `E-QUERY-STRATIFY` / `E-META-STRATIFY`.
+- The self-hosted compiler builds a source scope before evaluating rules. It uses the resolver's import selection, renaming and re-export rules to look up the defining module and member. The Rust seed stages user sources before it loads library interfaces, so its early scope covers direct imports.
+- Graph construction and evaluation share those definitions. Edges through `data/query` operations `none?`, `count`, `one`, `group-by`, `sort-by`, `to-list` and `to-set` are negative or aggregate dependencies. Tarjan's algorithm groups mutually dependent queries and tables. A negative edge inside a group raises `E-QUERY-STRATIFY` or `E-META-STRATIFY`. Renaming `none?` keeps the edge negative. A user function named `count` gets no special treatment.
+- When emitting a table, the declared row type supplies its record constructor. The ordinary checker supplies expected types for nested anonymous fields. Two records can both have a single field named `id` and still designate different types.
 - Recursive queries use semi-naive deltas, demand-driven evaluation for parameterized queries, and monotone summaries for `min`, `max`, and `fold`.
 - Table discovery first maps direct imports and local shadows to builder identities. A matching suffix on a user function confers no table semantics.
 - Recursive calls share a demand cell only when the defining module, member, and argument values agree. Display text is unsuitable as an identity because it loses tuple boundaries.
