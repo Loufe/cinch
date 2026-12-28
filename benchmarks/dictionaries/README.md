@@ -71,3 +71,14 @@ Atomic tests use one relaxed I64 cell and discard the old value. One worker
 runs directly. Two and four use scoped Cinch tasks with the corresponding
 thread budget or native Rust and C++ threads. Scheduling and start times can
 differ. The references measure standard hardware atomics, not queue libraries.
+
+### Atomic lowering controls
+
+For the atomic cases, add `--atomic-mode source` to compile the checked
+standard-library implementations in the same unit as the loop, or
+`--atomic-mode cell` to exercise the underlying managed cell intrinsics
+without a wrapper. Cell mode compares a generic numeric increment through a
+local instance with a direct call. The default `--atomic-mode provider`
+keeps the normal prebuilt imports. Use separate output directories and
+compare compilers within each mode. An older precompiled wrapper cannot
+benefit from a change in how its body is compiled.

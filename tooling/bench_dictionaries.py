@@ -74,20 +74,53 @@ main = if loop {token} {n} 0 == ({value}: I64) then 0 else 1
 """
 
 
-def atomic(generic, n, workers):
-    ty = "forall a. atomic/Num a => atomic/Atomic a -> a" if generic else "atomic/AtomicI64 -> I64"
-    prefix = "" if generic else "i64-"
+def atomic(generic, n, workers, mode="provider"):
+    src = "import data/machine\n"
+    if mode == "provider":
+        src += "import effect/concurrent/atomic as atomic\nimport effect/concurrent/atomic (Relaxed)\n"
+    else:
+        # Keep the library implementations verbatim, omitting only the
+        # module declarations and imports already provided by this client.
+        library = (ROOT / "packages/stdlib/effect/concurrent/atomic.cinch").read_text()
+        if mode == "source":
+            src += "\n".join(line for line in library.splitlines()
+                             if not line.startswith(("import ", "export ")))
+        else:
+            # Isolate borrowing and instruction selection from wrapper layout.
+            src += "\n".join(line for line in library.splitlines()
+                             if line.startswith("foreign import ") and
+                             any(op in line for op in ("atomicLoad", "atomicFetchAdd", "atomicNew")))
+            if generic:
+                src += """
+
+signature Add a
+  add: AtomicCell -> a -> I64 -> [MVar] I64
+
+instance Add_I64: Add I64
+  add cell delta order = cell-fetch-add cell delta order
+"""
+    module = "atomic/" if mode == "provider" else ""
+    if mode == "cell":
+        cell = param = "AtomicCell"
+        prefix, order = "cell-", "0"
+        update = "add" if generic else "cell-fetch-add"
+        constraint = "Add"
+    else:
+        cell = module + ("Atomic I64" if generic else "AtomicI64")
+        param = module + "Atomic a" if generic else cell
+        prefix, order = module + ("" if generic else "i64-"), "Relaxed"
+        update = prefix + "fetch-add"
+        constraint = module + "Num"
+    ty = f"forall a. {constraint} a => {param} -> a" if generic else f"{param} -> I64"
     call = f"bump cell (1: I64) {n}"
-    src = f"""import data/machine
-import effect/concurrent/atomic as atomic
-import effect/concurrent/atomic (Relaxed)
+    src += f"""
 
 #[decreases(n)]
 bump: {ty} -> I64 -> [MVar] I64
 bump cell delta n =
   if n < 1 then 0
   else do
-    _ <- atomic/{prefix}fetch-add cell delta Relaxed
+    _ <- {update} cell delta {order}
     bump cell delta (wrapping-sub-i64 n 1)
 
 """
@@ -98,7 +131,6 @@ bump cell delta n =
     else:
         effects = "Async r, Cancel r, IO, MVar"
         handles = "abcd"[:workers]
-        cell = "atomic/Atomic I64" if generic else "atomic/AtomicI64"
         result = ", ".join(["I64"] * workers)
         src += f"""#[diverges]
 work: forall r. {cell} -> [{effects}] Result LoadError ({result})
@@ -111,13 +143,14 @@ work cell = withScope $ \\s -> do
         check = f"""case result of
     Ok _ -> if actual == {workers*n} then 0 else 1
     Err _ -> 2"""
-    return src + f"""#[diverges]
+    src += f"""#[diverges]
 main: [{effects}] Int
 main = do
-  cell <- atomic/{prefix}new (0: I64)
-{work}  actual <- atomic/{prefix}load cell Relaxed
+  cell <- {prefix}new (0: I64)
+{work}  actual <- {prefix}load cell {order}
   {check}
 """
+    return src
 
 
 def incremental(work, compiler, flags, source, runs):
@@ -179,6 +212,7 @@ def build(work, compiler, stage, source, repeats):
 def main():
     cases = ["recursive", "nested", "chain", "mutual", "cycle", "atomic1", "atomic2", "atomic4"]
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--atomic-mode", choices=["provider", "source", "cell"], default="provider")
     parser.add_argument("--cases", nargs="+", choices=cases, default=cases)
     parser.add_argument("baseline", type=Path, help="Stage 3 directory with provider")
     parser.add_argument("candidate", type=Path, help="Stage 3 directory")
@@ -202,7 +236,7 @@ def main():
         workers = int(case[-1]) if case.startswith("atomic") else 1
         items = {}
         for generic in [True, False]:
-            source = (atomic(generic, args.count, workers) if case.startswith("atomic")
+            source = (atomic(generic, args.count, workers, args.atomic_mode) if case.startswith("atomic")
                       else algorithm(case, generic, args.count))
             for label, stage in [("base", base), ("new", args.candidate.resolve())]:
                 key = label + ("-generic" if generic else "-mono")
