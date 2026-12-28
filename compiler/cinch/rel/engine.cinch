@@ -29,7 +29,7 @@ import cinch/meta/types (
 import cinch/parse (parse-generated-declarations)
 import cinch/parse/token (Fix)
 import cinch/rel/plan (
-  collect-indexed-columns, ensure-rel-helper-imports, lower-module-queries, rewrite-csr-probes
+  collect-indexed-columns, ensure-rel-helper-imports, lower-module-queries, prepare-queries, rewrite-csr-probes
 )
 import cinch/rel/ir as ir
 import cinch/rel/elaborate (elaborate, scope)
@@ -655,25 +655,6 @@ find-legacy-head scope stmts = case stmts of
       None -> (case tgt of EVar _ n -> normalize-table-name n; ECon _ n _ -> normalize-table-name n; _ -> "__legacy_rule__")
   _ : rest -> find-legacy-head scope rest
 
-#[diverges]
-collect-compile-query-bodies: String -> List String -> List Decl -> List (String, String, List Pat, Expr)
-collect-compile-query-bodies mname qnames ds = case ds of
-  [] -> []
-  DFun _ nm [(pats, body)] : rest | elem nm qnames ->
-    (mname, mname <> "/" <> nm, pats, body) : collect-compile-query-bodies mname qnames rest
-  DDecl _ a b : rest -> collect-compile-query-bodies mname qnames (a : b : rest)
-  DGeneratedGroup _ _ _ inner : rest -> collect-compile-query-bodies mname qnames (decls-of inner <> rest)
-  _ : rest -> collect-compile-query-bodies mname qnames rest
-
-#[diverges]
-collect-mod-qnames: List Decl -> List String
-collect-mod-qnames ds = case ds of
-  [] -> []
-  DInlineHint _ nm (Ok "query") : rest -> nm : collect-mod-qnames rest
-  DDecl _ a b : rest -> collect-mod-qnames (a : b : rest)
-  DGeneratedGroup _ _ _ inner : rest -> collect-mod-qnames (decls-of inner <> rest)
-  _ : rest -> collect-mod-qnames rest
-
 unwrap-eval-rows: MetaVal -> List MetaVal
 unwrap-eval-rows v = case v of
   MVList xs -> xs
@@ -1291,12 +1272,6 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       legacy-rules = concat-map (\m ->
         let sc = case hash-map/lookup m.name mod-scopes of Some s -> s; None -> empty
         in collect-legacy-rules m.name sc is-late-lint (module-decls m)) ms
-      q-bodies = concat-map (\m ->
-        if is-stdlib-rel-mod m.name then []
-        else
-          let ds = module-decls m
-          in collect-compile-query-bodies m.name (collect-mod-qnames ds) ds) ms
-      q-keys = map (\(_, qk, _, _) -> qk) q-bodies
       -- Build unified compile-time dependency graph for Tarjan SCC stratification (`E-META-STRATIFY`)
       resolve-node = \mname raw ->
         let sc = case hash-map/lookup mname mod-scopes of Some s -> s; None -> empty in
@@ -1304,10 +1279,12 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
           Some tk -> Some (ir/Table (ir/TableId tk))
           None ->
             case hash-map/lookup (join "/" (string-split-on "." raw)) (visible-definitions fn-env mname) of
-              Some key | elem key q-keys -> Some (ir/Query (ir/QueryId key))
+              Some key | hash-map/lookup key fn-env.query-fns == Some True -> Some (ir/Query (ir/QueryId key))
               _ -> None
 
       scope-for = \home -> scope (visible-definitions fn-env home) (resolve-node home)
+      qdefs = prepare-queries scope-for ms
+      q-keys = map (\q -> q.qd-key) qdefs
       ins-edges = concat-map (\mi ->
         case mi.mi-tbl-key of
           Some tk -> dependencies tk "meta insert" (elaborate (scope-for mi.mi-mod []) None mi.mi-rows-expr)
@@ -1318,8 +1295,7 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
         case td.td-kind of
           TblClose src-e -> dependencies td.td-key "table/close" (elaborate (scope-for td.td-mod []) None src-e)
           _ -> []) tables
-      q-edges = concat-map (\(qm, qk, pats, qb) ->
-        dependencies qk "query" (elaborate (scope-for qm pats) None qb)) q-bodies
+      q-edges = concat-map (\q -> dependencies q.qd-key "query" q.qd-program) qdefs
       all-edges = ins-edges <> rule-edges <> close-edges <> q-edges
       all-nodes =
         map (\td -> td.td-key) tables
@@ -1343,7 +1319,7 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       Ok store3 ->
         let conflict-errs = check-keyed-conflicts fn-env tables store3
             -- Lower recursion only after the meta tables have stabilized.
-            (lowered-ms, query-strat-errs) = lower-module-queries (visible-definitions fn-env) ms
+            (lowered-ms, query-strat-errs) = lower-module-queries (visible-definitions fn-env) qdefs q-edges ms
             -- Build static indexes for explicit probes against the converged rows.
             rec-schemas = collect-rec-schemas lowered-ms
             proj-cols = collect-all-projected-cols mod-scopes tables lowered-ms

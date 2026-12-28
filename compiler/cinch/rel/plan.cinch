@@ -14,7 +14,8 @@ import cinch/ast (
 )
 import cinch/ast as ast
 import cinch/rel/ir as ir
-import cinch/rel/elaborate (elaborate, scope)
+import cinch/rel/elaborate (Scope, elaborate, scope)
+import cinch/soa/index (NodeId)
 import cinch/rel/stratify (check-stratification, dependencies, stratify-graph)
 import cinch/rel/types (
   CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
@@ -35,7 +36,7 @@ import text/lex/token (Span)
 import text/scan (string-ends-with, string-split-on, string-starts-with)
 
 export collect-indexed-columns, rewrite-csr-probes
-export lower-module-queries, lower-expr-local-queries
+export prepare-queries, lower-module-queries, lower-expr-local-queries
 export ensure-rel-helper-imports
 
 -- ---------------------------------------------------------------------------
@@ -75,23 +76,6 @@ spine-to-pats: Pat -> List Pat
 spine-to-pats p = case p of
   PArg _ x rest -> x : spine-to-pats rest
   _ -> []
-
-last-seg: String -> String
-last-seg s =
-  let p1 = last-of s (string-split-on "/" s)
-  in last-of p1 (string-split-on "." p1)
-
-last-of: String -> List String -> String
-last-of fallback xs = case xs of
-  [] -> fallback
-  [x] -> x
-  _ : rest -> last-of fallback rest
-
-is-named-call: String -> Expr -> Bool
-is-named-call want fn-e = case fn-e of
-  EVar _ raw -> last-seg raw == want
-  ETypeApp _ inner _ -> is-named-call want inner
-  _ -> False
 
 extract-field-getter: Expr -> Option String
 extract-field-getter expr = case expr of
@@ -257,78 +241,33 @@ rewrite-csr-children scope specs expr = case expr of
 -- ---------------------------------------------------------------------------
 
 -- Detect monotone summary mode from signature return type and body calls.
-classify-query-summary: Option TypeExpr -> Expr -> QuerySummaryKind
-classify-query-summary sig-opt body =
-  case find-fold-widen-args body of
-    Some (thr, wfn) -> SummaryFoldWiden thr wfn body
-    None ->
-      let ret-head = opt-ret-head sig-opt in
-      if ret-head == Some "Query" then SummaryRel
-      else if ret-head == Some "Option" then
-        if expr-mentions-call "max" body && not (expr-mentions-call "min" body) then SummaryMax body
-        else SummaryMin body
-      else if expr-mentions-call "fold" body then SummaryFold body
-      else if expr-mentions-call "max" body then SummaryMax body
-      else if expr-mentions-call "min" body then SummaryMin body
-      else SummaryRel
+-- Pick a solver from the operation that produces the result. An unrelated
+-- nested max, or a user's own fold, cannot turn a query into a lattice.
+query-summary: ir/Program -> QuerySummaryKind
+query-summary p =
+  let i = ir/root p
+      body = ir/source p i
+  in case ir/operation p i of
+    ir/Invoke ir/Maximum -> SummaryMax body
+    ir/Invoke ir/Minimum -> SummaryMin body
+    ir/Invoke ir/Fold -> SummaryFold body
+    ir/Invoke ir/Widen -> case ir/children p i of
+      [threshold, widen, _] -> SummaryFoldWiden (ir/source p threshold) (ir/source p widen) body
+      _ -> SummaryRel
+    _ -> SummaryRel
 
-opt-ret-head: Option TypeExpr -> Option String
-opt-ret-head sig-opt = case sig-opt of
-  None -> None
-  Some ty -> Some (return-type-head ty)
-
-return-type-head: TypeExpr -> String
-return-type-head ty = case ty of
-  TForall _ _ b -> return-type-head b
-  TUsing _ _ b -> return-type-head b
-  TUsageArrow _ _ b -> return-type-head b
-  TFun _ _ b -> return-type-head b
-  TFunEff _ _ _ b -> return-type-head b
-  TApp _ h _ -> return-type-head h
-  TName _ nm -> last-seg nm
-  _ -> ""
-
+-- Only an actual query union (or its semigroup syntax) may be split
+-- into base and recursive branches for semi-naive iteration.
 #[diverges]
-find-fold-widen-args: Expr -> Option (Expr, Expr)
-find-fold-widen-args expr = case expr of
-  EApp _ (EApp _ (EApp _ fn thr) wfn) _ | is-named-call "fold-widen" fn -> Some (thr, wfn)
-  EBin _ "|>" _ (EApp _ (EApp _ fn thr) wfn) | is-named-call "fold-widen" fn -> Some (thr, wfn)
-  EApp _ f a -> case find-fold-widen-args f of Some r -> Some r; None -> find-fold-widen-args a
-  EBin _ _ l r -> case find-fold-widen-args l of Some x -> Some x; None -> find-fold-widen-args r
-  EIf _ c y n -> case find-fold-widen-args c of Some x -> Some x; None -> (case find-fold-widen-args y of Some x -> Some x; None -> find-fold-widen-args n)
-  ECase _ _ alts -> find-fold-widen-args alts
-  EAlt _ _ b r -> case find-fold-widen-args b of Some x -> Some x; None -> find-fold-widen-args r
-  ELet _ _ b -> find-fold-widen-args b
-  _ -> None
-
-#[diverges]
-expr-mentions-call: String -> Expr -> Bool
-expr-mentions-call want expr = case expr of
-  EVar _ raw -> last-seg raw == want
-  EApp _ f a -> expr-mentions-call want f || expr-mentions-call want a
-  EBin _ _ l r -> expr-mentions-call want l || expr-mentions-call want r
-  EIf _ c y n -> expr-mentions-call want c || expr-mentions-call want y || expr-mentions-call want n
-  ELam _ _ b -> expr-mentions-call want b
-  ELet _ bs b -> expr-mentions-call want bs || expr-mentions-call want b
-  ELocalGroup _ bs b -> expr-mentions-call want bs || expr-mentions-call want b
-  ELocalStrict _ _ v r -> expr-mentions-call want v || expr-mentions-call want r
-  EBinding _ _ v r -> expr-mentions-call want v || expr-mentions-call want r
-  ECase _ s alts -> expr-mentions-call want s || expr-mentions-call want alts
-  EAlt _ _ b r -> expr-mentions-call want b || expr-mentions-call want r
-  EDo _ stmts -> any (expr-mentions-call want) (arg-spine-list stmts)
-  EBind _ _ v -> expr-mentions-call want v
-  _ -> False
-
--- Multi-premise Bancilhon delta expansion for nullary `q = branch_1 <> branch_2 <> ...`:
--- Splits union branches into `base` (not mentioning `q`) and `rec` (mentioning `q`).
--- For a recursive `do` branch with `k` occurrences of `q` in generator RHSs, emits
--- the union of `k` delta variants where generator `i` uses `__delta` and all other
--- occurrences use `__tot`!
-split-union-branches: Expr -> List Expr
-split-union-branches expr = case expr of
-  EBin _ "<>" a b -> split-union-branches a <> split-union-branches b
-  EApp _ (EApp _ fn a) b | is-named-call "union" fn -> split-union-branches a <> split-union-branches b
-  _ -> [expr]
+split-union-branches: ir/Program -> NodeId -> List Expr
+split-union-branches p i =
+  let split = case ir/operation p i of
+        ir/Combine -> True
+        ir/Invoke ir/Union -> True
+        _ -> False
+  in case ir/children p i of
+    [a, b] | split -> split-union-branches p a <> split-union-branches p b
+    _ -> [ir/source p i]
 
 join-union-branches: Span -> List Expr -> Expr
 join-union-branches sp branches = case branches of
@@ -336,9 +275,9 @@ join-union-branches sp branches = case branches of
   [one] -> one
   first : rest -> foldl (\acc b -> mk-app2 sp (q-helper sp "union") acc b) first rest
 
-try-bancilhon-nullary: Span -> String -> Expr -> Option (Expr, Expr)
+try-bancilhon-nullary: Span -> String -> ir/Program -> Option (Expr, Expr)
 try-bancilhon-nullary sp qname body =
-  let branches = split-union-branches body
+  let branches = map (rewrite-query-bare-pure sp []) (split-union-branches body (ir/root body))
       base-bs = filter (\b -> not (elem qname (free-vars b))) branches
       rec-bs = filter (\b -> elem qname (free-vars b)) branches
   in case (base-bs, rec-bs) of
@@ -499,10 +438,10 @@ rewrite-query-bare-pure sp pats body =
 lower-single-query-def: QueryDefInfo -> (List Pat, Expr)
 lower-single-query-def qd =
   let sp = qd.qd-span
-      query-body = rewrite-query-bare-pure sp qd.qd-pats qd.qd-body
+      query-body = rewrite-query-bare-pure sp qd.qd-pats (ir/source qd.qd-program (ir/root qd.qd-program))
   in case qd.qd-pats of
     [] ->
-      case try-bancilhon-nullary sp qd.qd-name query-body of
+      case try-bancilhon-nullary sp qd.qd-name qd.qd-program of
         Some (base-e, step-lam) ->
           ([], mk-app3 sp (q-helper sp "solve-nullary-seminaive") (max-iters-lit sp) base-e step-lam)
         None ->
@@ -533,8 +472,8 @@ lower-mutual-pair: QueryDefInfo -> QueryDefInfo -> ((List Pat, Expr), (List Pat,
 lower-mutual-pair qa qb =
   let spa = qa.qd-span
       spb = qb.qd-span
-      ba0 = rewrite-query-bare-pure spa qa.qd-pats qa.qd-body
-      bb0 = rewrite-query-bare-pure spb qb.qd-pats qb.qd-body
+      ba0 = rewrite-query-bare-pure spa qa.qd-pats (ir/source qa.qd-program (ir/root qa.qd-program))
+      bb0 = rewrite-query-bare-pure spb qb.qd-pats (ir/source qb.qd-program (ir/root qb.qd-program))
   in case (qa.qd-pats, qb.qd-pats) of
     ([], []) ->
       let step-a = ELam spa [PVar spa "__ora_a", PVar spa "__ora_b"]
@@ -606,36 +545,37 @@ gen-arg-names i n =
   if i >= n then []
   else ("__qclause_" <> show-small-nat i) : gen-arg-names (i + 1) n
 
+query-info: Scope -> String -> String -> String -> Span -> Option TypeExpr -> List Pat -> Expr -> QueryDefInfo
+query-info sc home nm key sp sig pats body =
+  let program = elaborate sc sig body
+  in QueryDefInfo home nm key sp sig pats program (query-summary program)
+
 #[diverges]
-collect-mod-query-defs: String -> List String -> HashMap String TypeExpr -> List Decl -> List QueryDefInfo
-collect-mod-query-defs mname qnames sigs ds = case ds of
+collect-mod-query-defs: (List Pat -> Scope) -> String -> List String -> HashMap String TypeExpr -> List Decl -> List QueryDefInfo
+collect-mod-query-defs for-pats mname qnames sigs ds = case ds of
   [] -> []
   DFun sp nm clauses : rest | elem nm qnames ->
-    let (pats, body0) = desugar-multi-clause sp clauses
-        sig-opt = hash-map/lookup nm sigs
-        sum-kind = classify-query-summary sig-opt body0
-        info = QueryDefInfo mname nm (mname <> "/" <> nm) sp sig-opt pats body0 sum-kind
-    in info : collect-mod-query-defs mname qnames sigs rest
-  DDecl _ a b : rest -> collect-mod-query-defs mname qnames sigs (a : b : rest)
-  DGeneratedGroup _ _ _ inner : rest -> collect-mod-query-defs mname qnames sigs (decls-of inner <> rest)
-  _ : rest -> collect-mod-query-defs mname qnames sigs rest
+    let (pats, body) = desugar-multi-clause sp clauses
+        info = query-info (for-pats pats) mname nm (mname <> "/" <> nm) sp (hash-map/lookup nm sigs) pats body
+    in info : collect-mod-query-defs for-pats mname qnames sigs rest
+  DDecl _ a b : rest -> collect-mod-query-defs for-pats mname qnames sigs (a : b : rest)
+  DGeneratedGroup _ _ _ inner : rest -> collect-mod-query-defs for-pats mname qnames sigs (decls-of inner <> rest)
+  _ : rest -> collect-mod-query-defs for-pats mname qnames sigs rest
 
--- Stratify and lower all top-level `query` definitions across `modules`, AND
--- lower all `where`/`let`-local `query` blocks inside function bodies.
-lower-module-queries: (String -> HashMap String String) -> List Module -> (List Module, List Diagnostic)
-lower-module-queries scopes modules =
-  let all-qdefs = concat-map (\m ->
-        let ds = module-decls m
-            qns = collect-mod-query-names ds
-            sigs = collect-mod-sigs ds empty
-        in collect-mod-query-defs m.name qns sigs ds) modules
-      all-keys = map (\q -> q.qd-key) all-qdefs
-      edges = concat-map (\q ->
-        let names = scopes q.qd-mod
-            resolve-q = \raw -> case hash-map/lookup raw names of
-              Some key | elem key all-keys -> Some (ir/Query (ir/QueryId key))
-              _ -> None
-        in dependencies q.qd-key "query" (elaborate (scope names resolve-q q.qd-pats) q.qd-sig q.qd-body)) all-qdefs
+prepare-queries: (String -> List Pat -> Scope) -> List Module -> List QueryDefInfo
+prepare-queries scopes modules = concat-map (\m ->
+  let ds = module-decls m
+      qns = collect-mod-query-names ds
+  in case qns of
+    [] -> []
+    _ -> collect-mod-query-defs (scopes m.name) m.name qns (collect-mod-sigs ds empty) ds) modules
+
+-- The compile-time graph also contains tables. Runtime recursion only
+-- needs the subgraph induced by queries, with exactly the same polarities.
+lower-module-queries: (String -> HashMap String String) -> List QueryDefInfo -> List RelEdge -> List Module -> (List Module, List Diagnostic)
+lower-module-queries scopes all-qdefs graph modules =
+  let all-keys = map (\q -> q.qd-key) all-qdefs
+      edges = filter (\e -> elem e.edge-dest all-keys) graph
       sccs = stratify-graph all-keys edges
       strat-errs = check-stratification "E-QUERY-STRATIFY" sccs edges
       lowered-map = build-lowered-clauses sccs all-qdefs empty
@@ -776,29 +716,40 @@ collect-local-sigs spine acc = case spine of
   ELocalMemo _ _ _ rest -> collect-local-sigs rest acc
   _ -> acc
 
-collect-local-qdefs: HashMap String TypeExpr -> Expr -> List QueryDefInfo
-collect-local-qdefs sigs spine = case spine of
+local-query-names: Expr -> List String
+local-query-names spine = case spine of
+  ELocalStrict _ (PVar _ nm) (ETemplateScope _ "__cinch_query__" _) rest -> nm : local-query-names rest
+  ELocalStrict _ _ _ rest -> local-query-names rest
+  ELocalSignature _ _ _ rest -> local-query-names rest
+  ELocalMemo _ _ _ rest -> local-query-names rest
+  _ -> []
+
+local-scope: HashMap String String -> List String -> List Pat -> Scope
+local-scope names keys = scope names (\raw -> if elem raw keys then Some (ir/Query (ir/QueryId raw)) else None)
+
+collect-local-qdefs: (List Pat -> Scope) -> HashMap String TypeExpr -> Expr -> List QueryDefInfo
+collect-local-qdefs for-pats sigs spine = case spine of
   ELocalStrict sp (PVar _ nm) (ETemplateScope _ "__cinch_query__" rhs) rest ->
     let (pats, body) = case rhs of ELam _ ps b -> (ps, b); _ -> ([], rhs)
         sig-opt = hash-map/lookup nm sigs
-        qinfo = QueryDefInfo "<local>" nm nm sp sig-opt pats body (classify-query-summary sig-opt body)
-    in qinfo : collect-local-qdefs sigs rest
-  ELocalStrict _ _ _ rest -> collect-local-qdefs sigs rest
-  ELocalSignature _ _ _ rest -> collect-local-qdefs sigs rest
-  ELocalMemo _ _ _ rest -> collect-local-qdefs sigs rest
+        qinfo = query-info (for-pats pats) "<local>" nm nm sp sig-opt pats body
+    in qinfo : collect-local-qdefs for-pats sigs rest
+  ELocalStrict _ _ _ rest -> collect-local-qdefs for-pats sigs rest
+  ELocalSignature _ _ _ rest -> collect-local-qdefs for-pats sigs rest
+  ELocalMemo _ _ _ rest -> collect-local-qdefs for-pats sigs rest
   _ -> []
 
 #[diverges]
 lower-local-group-spine: HashMap String String -> Expr -> (Expr, List Diagnostic)
 lower-local-group-spine names spine =
   let sigs = collect-local-sigs spine empty
-      qdefs = collect-local-qdefs sigs spine
+      qdefs = collect-local-qdefs (local-scope names (local-query-names spine)) sigs spine
   in case qdefs of
     [] -> rewrite-local-spine names empty spine
     _ ->
       let qkeys = map (\q -> q.qd-key) qdefs
           edges = concat-map (\q ->
-            dependencies q.qd-key "query" (elaborate (scope names (\raw -> if elem raw qkeys then Some (ir/Query (ir/QueryId raw)) else None) q.qd-pats) q.qd-sig q.qd-body)) qdefs
+            dependencies q.qd-key "query" q.qd-program) qdefs
           sccs = stratify-graph qkeys edges
           errs = check-stratification "E-QUERY-STRATIFY" sccs edges
           lowered = build-lowered-clauses sccs qdefs empty
@@ -836,8 +787,8 @@ lower-let-binding-spine: HashMap String String -> Expr -> (Expr, List Diagnostic
 lower-let-binding-spine names spine = case spine of
   EBinding sp nm (ETemplateScope _ "__cinch_query__" rhs) rest ->
     let (pats, body) = case rhs of ELam _ ps b -> (ps, b); _ -> ([], rhs)
-        qinfo = QueryDefInfo "<local>" nm nm sp None pats body (classify-query-summary None body)
-        edges = dependencies nm "query" (elaborate (scope names (\raw -> if raw == nm then Some (ir/Query (ir/QueryId nm)) else None) pats) None body)
+        qinfo = query-info (local-scope names [nm] pats) "<local>" nm nm sp None pats body
+        edges = dependencies nm "query" qinfo.qd-program
         sccs = stratify-graph [nm] edges
         errs = check-stratification "E-QUERY-STRATIFY" sccs edges
         (lpats, lbody) = lower-single-query-def qinfo
