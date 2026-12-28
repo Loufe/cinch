@@ -25070,11 +25070,13 @@ impl Checker {
         let z = self.uni.zonk(ty);
         match &z {
             Ty::Adt(id, _) => {
-                if id == crate::known::QUERY {
+                if id == crate::known::QUERY || id == "data/query.Query" {
                     return true;
                 }
-                self.lookup_known_type(id)
-                    .is_ok_and(|info| info.module == "data/query" && info.name == "Query")
+                self.lookup_known_type(id).is_ok_and(|info| {
+                    (info.module == "data/query" || info.module == "prim/rel")
+                        && info.name == "Query"
+                })
             }
             _ => false,
         }
@@ -25085,14 +25087,18 @@ impl Checker {
         match &z {
             Ty::Adt(id, _) => {
                 if id == crate::known::QUERY
+                    || id == "data/query.Query"
+                    || id == "prim/rel.Table"
+                    || id == "prim/rel.TotalTable"
                     || id == "data/table.Table"
                     || id == "data/table.TotalTable"
                 {
                     return true;
                 }
                 self.lookup_known_type(id).is_ok_and(|info| {
-                    (info.module == "data/query" && info.name == "Query")
-                        || (info.module == "data/table"
+                    ((info.module == "data/query" || info.module == "prim/rel")
+                        && info.name == "Query")
+                        || ((info.module == "data/table" || info.module == "prim/rel")
                             && (info.name == "Table" || info.name == "TotalTable"))
                 })
             }
@@ -25146,7 +25152,10 @@ impl Checker {
                     }
                 }
                 if let Ok(vinfo) = self.resolve_var(vp, vp.span()) {
-                    if vinfo.module == "data/query" && vinfo.name != "pure" && vinfo.name != "bind" {
+                    if (vinfo.module == "data/query" || vinfo.module == "prim/rel")
+                        && vinfo.name != "pure"
+                        && vinfo.name != "bind"
+                    {
                         return true;
                     }
                     if matches!(stmt, ast::DoStmt::Bind { .. })

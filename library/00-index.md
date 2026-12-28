@@ -1,6 +1,6 @@
 # Standard library (`cinch/stdlib`)
 
-Standard library API reference extracted from checked compiler interfaces across **551 modules** and **21,586 indexed declarations**. Published under [`/packages/stdlib/`](/packages/stdlib/) alongside the [package catalogue](/packages/).
+Standard library API reference extracted from checked compiler interfaces across **552 modules** and **21,619 indexed declarations**. Published under [`/packages/stdlib/`](/packages/stdlib/) alongside the [package catalogue](/packages/).
 
 <form class="doc-hoogle-box" action="/packages/search/" method="get" role="search">
 <label for="lib-index-search">Search by symbol name or type signature</label>
@@ -207,7 +207,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [data/path](data/path.md) | 11 | Platform path values and composition/conversion operations used by filesystem and process APIs. |
 | [data/pe](data/pe.md) | 123 | Bounds-checked PE32, PE32+ and COFF binary parser for headers, data directories, sections, COFF symbols, imports and exports. |
 | [data/producer](data/producer.md) | 10 | Partial producer vocabulary, distinct from codata whose next observation is guaranteed productive. |
-| [data/query](data/query.md) | 56 | Relational `Query a` comprehensions, single- and composite-key `.rodata` CSR `by` probes, lazy semi-naive derivation provenance (`labeled`, `explain`, `ProofTrace`), monotone `Semilattice` summaries, stratified groupings, and Magic-Set/WCOJ fixed-point solvers. |
+| [data/query](data/query.md) | 29 | Relational `Query a` comprehensions, `IntoQuery` input sources, indexed `by` filters, monotone `Semilattice` summaries, stratified groupings, and derivation provenance (`labeled`, `explain`, `ProofTrace`). |
 | [data/rand](data/rand.md) | 26 | Pseudorandom sources as values (PCG and ChaCha8) and their distributions: bounded integers, floats, permutations, ziggurat normal and exponential variates, and Zipf. |
 | [data/rational](data/rational.md) | 14 | Rational numbers with explicit denominator/error policy and arithmetic operations. |
 | [data/reflect](data/reflect.md) | 25 | Reflection handles for relational metaprogramming: module paths, source spans and the rule-site capability a `meta table` column or `meta fn` parameter names. |
@@ -227,7 +227,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [data/string-io](data/string-io.md) | 14 | In-memory string-oriented I/O utilities with explicit state and error results. |
 | [data/suffix-array](data/suffix-array.md) | 13 | Immutable O(n log n) suffix arrays over raw bytes with binary-search lookup, regex search and checked versioned binary serialization. |
 | [data/symbol](data/symbol.md) | 2 | Interned symbols: one word per name cell, identity equality, lexicographic spelling order, and String conversions. |
-| [data/table](data/table.md) | 54 | Phantom-moded relational tables (`Table Open a`, `Table Closed a`, `Table Equiv (a, a)`) and exhaustive `TotalTable k a` over `Finite k`, backed by `.rodata` static row arrays, Union-Find equivalence classes, and 1- or 2-column `XIDT` CSR hash indexes. |
+| [data/table](data/table.md) | 25 | Phantom-moded relational tables (`Table Open a`, `Table Closed a`, `Table Equiv (a, a)`) and exhaustive finite lookup tables (`TotalTable k a`) with compile-time completeness checks and `O(1)` indexed lookups. |
 | [data/target](data/target.md) | 9 | Target/platform and worker vocabulary used by the compiler-supported runtime and target examples. |
 | [data/tensor](data/tensor.md) | 5 | Immutable row-major tensors with checked runtime shapes of any rank. |
 | [data/time/arithmetic](data/time/arithmetic.md) | 33 | Calendar-aware spans applied to dates, wall-clock times, date-times and instants, with explicit overflow results. |
@@ -543,7 +543,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | Module | Exports | Purpose |
 | --- | --- | --- |
 | [meta/ast](meta/ast.md) | 0 | Builders for the syntax a deriver assembles. |
-| [meta/attr](meta/attr.md) | 5 | Zero-keyword typed attributes as sealed `Table Closed (Attached a)` values with target validation (`AttrTarget`) and optional record defaults (`attr-defaults`). |
+| [meta/attr](meta/attr.md) | 4 | Zero-keyword typed attributes as sealed `Table Closed (Attached a)` values with target validation (`AttrTarget`) and optional record defaults (`attr-defaults`). |
 | [meta/attr/json](meta/attr/json.md) | 6 | The `#[json(...)]` attribute: the options of the ToJSON and FromJSON derivers. |
 | [meta/codemod](meta/codemod.md) | 19 | The contract for codemod plugins: syntax nodes in, edits out. |
 | [meta/compiler](meta/compiler.md) | 9 | Row builders for the writable `compiler/*` sinks, so a rule writes `diag/warning` instead of spelling the eight columns of a diagnostic row. |
@@ -559,7 +559,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [meta/lint/hlint](meta/lint/hlint.md) | 2 | meta/lint/hlint: standard equational & structural idiom (idiom/) diagnostic builders (design/hlint-catalog.md). |
 | [meta/lint/perf](meta/lint/perf.md) | 5 | meta/lint/perf: standard runtime-hazard (perf/, sql/, test/) diagnostic builders for lint-rules/.cinch (design/lint-and-deslop.md §5). |
 | [meta/lint/slop](meta/lint/slop.md) | 5 | meta/lint/slop: standard AI-slop & verification integrity (slop/) diagnostic builders (design/lint-and-deslop.md §6). |
-| [meta/tables](meta/tables.md) | 23 | First-class `Table Closed` compiler reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`), `Table Open` compiler sinks (`diagnostics`, `value-decls`, `instance-decls`), and declarative `check-foreign-key` referential integrity checks. |
+| [meta/tables](meta/tables.md) | 22 | First-class `Table Closed` compiler reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`), `Table Open` compiler sinks (`diagnostics`, `value-decls`, `instance-decls`), and declarative `foreign-key` referential integrity checks. |
 | [meta/trace-registry](meta/trace-registry.md) | 0 | A rule that builds a typed trace registry from the codec instances a module declares. |
 
 ## net
@@ -651,6 +651,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | --- | --- | --- |
 | [prim/atomic](prim/atomic.md) | 38 | Inline LLVM atomic operations, memory fences, CPU spin-wait hints, cache prefetch instructions, and raw DMA/shared-memory loads and stores over raw 64-bit byte addresses. |
 | [prim/machine](prim/machine.md) | 356 | Leaf inline-LLVM scalar machine primitives (fixed-width wrapping/saturating/overflow/bitwise/shift/rotate/bitscan/comparison/conversion operations and word-size bridges), re-exported through data/machine and shared directly by data/char, data/bytes, and data/string. |
+| [prim/rel](prim/rel.md) | 85 | Compiler-internal relational representations, static index probes, and fixed-point solver primitives backing data/table, data/query, and meta/attr. |
 | [prim/simd-ext](prim/simd-ext.md) | 7 | Extended 128-bit SIMD byte-shuffle, bitwise lane, and hardware Castagnoli CRC32C primitives. |
 | [prim/sys](prim/sys.md) | 18 | The syscall layer for the compile target under one name: conditional imports and re-exports select prim/sys/darwin on a Darwin target, prim/sys/linux on a Linux target, and the portable floor everywhere else, so a caller imports one module and never names an operating system. |
 | [prim/sys/bsd](prim/sys/bsd.md) | 18 | Direct inline-assembly syscalls for FreeBSD, NetBSD, and DragonFlyBSD (`freebsd`, `netbsd`, `dragonfly`). |

@@ -116,7 +116,7 @@ const META_TABLES_EXPORTS: &[&str] = &[
 fn is_stdlib_rel_mod(mname: &str) -> bool {
     matches!(
         mname,
-        "data/table" | "data/query" | "meta/attr" | "meta/tables"
+        "prim/rel" | "data/table" | "data/query" | "meta/attr" | "meta/tables"
     )
 }
 
@@ -210,8 +210,12 @@ fn q_helper(member: &str, sp: Span) -> Term {
     mk_var(Some("__cinch_rel_q"), member, sp)
 }
 
+fn p_helper(member: &str, sp: Span) -> Term {
+    mk_var(Some("__cinch_rel_prim"), member, sp)
+}
+
 fn t_helper(member: &str, sp: Span) -> Term {
-    mk_var(Some("__cinch_rel_t"), member, sp)
+    p_helper(member, sp)
 }
 
 /// Normalize curried applications and `x |> f` into `(head, args)`.
@@ -4871,7 +4875,7 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
             return (
                 Vec::new(),
                 mk_app(
-                    q_helper("solve-nullary-seminaive-named", sp),
+                    p_helper("solve-nullary-seminaive-named", sp),
                     vec![qn_lit, max_iters_lit(sp), base_e, step_lam],
                     sp,
                 ),
@@ -4885,7 +4889,7 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
         return (
             Vec::new(),
             mk_app(
-                q_helper("solve-nullary-fixpoint-named", sp),
+                p_helper("solve-nullary-fixpoint-named", sp),
                 vec![qn_lit, max_iters_lit(sp), step_lam],
                 sp,
             ),
@@ -4902,7 +4906,7 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
     );
     let solver_call = match &qd.summary {
         QuerySummaryKind::Rel => mk_app(
-            q_helper("solve-unary-fixpoint-named", sp),
+            p_helper("solve-unary-fixpoint-named", sp),
             vec![
                 Term::Str(qd.name.clone(), sp),
                 max_iters_lit(sp),
@@ -4912,22 +4916,22 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
             sp,
         ),
         QuerySummaryKind::Min => mk_app(
-            q_helper("solve-unary-min", sp),
+            p_helper("solve-unary-min", sp),
             vec![max_iters_lit(sp), seed_e, step_lam],
             sp,
         ),
         QuerySummaryKind::Max => mk_app(
-            q_helper("solve-unary-max", sp),
+            p_helper("solve-unary-max", sp),
             vec![max_iters_lit(sp), seed_e, step_lam],
             sp,
         ),
         QuerySummaryKind::Fold => mk_app(
-            q_helper("solve-unary-fold", sp),
+            p_helper("solve-unary-fold", sp),
             vec![max_iters_lit(sp), seed_e, step_lam],
             sp,
         ),
         QuerySummaryKind::FoldWiden(thr, wfn) => mk_app(
-            q_helper("solve-unary-fold-widen", sp),
+            p_helper("solve-unary-fold-widen", sp),
             vec![max_iters_lit(sp), thr.clone(), wfn.clone(), seed_e, step_lam],
             sp,
         ),
@@ -4978,12 +4982,12 @@ fn lower_mutual_pair(
             spb,
         );
         let pair_a = mk_app(
-            q_helper("solve-mutual-nullary", spa),
+            p_helper("solve-mutual-nullary", spa),
             vec![max_iters_lit(spa), step_a.clone(), step_b.clone()],
             spa,
         );
         let pair_b = mk_app(
-            q_helper("solve-mutual-nullary", spb),
+            p_helper("solve-mutual-nullary", spb),
             vec![max_iters_lit(spb), step_a, step_b],
             spb,
         );
@@ -5054,12 +5058,12 @@ fn lower_mutual_pair(
             spb,
         );
         let call_a = mk_app(
-            q_helper("solve-mutual-unary-a", spa),
+            p_helper("solve-mutual-unary-a", spa),
             vec![max_iters_lit(spa), seed_a, step_a.clone(), step_b.clone()],
             spa,
         );
         let call_b = mk_app(
-            q_helper("solve-mutual-unary-b", spb),
+            p_helper("solve-mutual-unary-b", spb),
             vec![max_iters_lit(spb), seed_b, step_a, step_b],
             spb,
         );
@@ -6102,7 +6106,7 @@ fn rewrite_csr_probes(
                 let want1 = rewrite_csr_probes(scope, specs, want);
                 let tbl_arg = tbl_as_table_term(sp, tspec, source);
                 return mk_app(
-                    q_helper("by-index", sp),
+                    p_helper("by-index", sp),
                     vec![Term::Str(column, sp), hk, project.clone(), want1, tbl_arg],
                     sp,
                 );
@@ -6127,7 +6131,7 @@ fn rewrite_csr_probes(
                 if let Term::Tuple(items, _) = &want1 {
                     if items.len() == 2 {
                         return mk_app(
-                            q_helper("by-index2", sp),
+                            p_helper("by-index2", sp),
                             vec![
                                 col_lit,
                                 hk1,
@@ -6143,7 +6147,7 @@ fn rewrite_csr_probes(
                     }
                 }
                 return mk_app(
-                    q_helper("by-index2-pair", sp),
+                    p_helper("by-index2-pair", sp),
                     vec![col_lit, hk1, hk2, p1, p2, want1, tbl_arg],
                     sp,
                 );
@@ -6396,6 +6400,7 @@ fn decl_uses_alias(alias: &str, d: &Decl) -> bool {
 fn ensure_rel_helper_imports(m: &mut Module) {
     let sp = m.span;
     let helpers = [
+        ("prim/rel", "__cinch_rel_prim"),
         ("data/query", "__cinch_rel_q"),
         ("data/table", "__cinch_rel_t"),
         ("data/array", "__cinch_rel_arr"),
@@ -6487,6 +6492,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             "pure",
             "empty",
             "singleton",
+            "from-list",
             "union",
             "each",
             "by",
@@ -6523,11 +6529,12 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             "close-total",
             "lookup-total",
             "total-to-table",
-            "total-rows-list",
             "total-size",
             "from-list",
+            "from-json",
+            "to-array",
             "to-list",
-            "rows-list",
+            "to-set",
             "size",
             "is-empty",
             "member",
@@ -6652,7 +6659,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             parse_attr_payload_term(site.span, tad, site.args.as_deref(), fixities)?;
         let wname = format!("__cinch_attr_chk_{idx}");
         let chk_call = mk_app(
-            mk_var(Some("__cinch_rel_a"), "check-payload", site.span),
+            p_helper("check-attr-payload", site.span),
             vec![
                 mk_var_from_slash(&site.raw_name, site.span),
                 payload_term.clone(),
@@ -6736,9 +6743,22 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             ));
         }
         let wname = format!("__cinch_ins_chk_{idx}");
+        let rows_arg = match &mi.rows_term {
+            Term::List(_, _) => mk_app(
+                q_helper("from-list", mi.span),
+                vec![mi.rows_term.clone()],
+                mi.span,
+            ),
+            Term::Do { .. } => mi.rows_term.clone(),
+            _ => mk_app(
+                q_helper("into-query", mi.span),
+                vec![mi.rows_term.clone()],
+                mi.span,
+            ),
+        };
         let chk_call = mk_app(
-            q_helper("check-insert-types", mi.span),
-            vec![mi.tbl_term.clone(), mi.rows_term.clone()],
+            p_helper("check-insert-types", mi.span),
+            vec![mi.tbl_term.clone(), rows_arg],
             mi.span,
         );
         witnesses_by_mod

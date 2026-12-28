@@ -289,10 +289,17 @@ fn optic_postfix_completion_badges_lenses_elab_info_and_verified_quick_fixes() {
 }
 
 #[test]
-fn datalog_table_hover_and_rodata_csr_badges() {
+fn datalog_table_hover_and_indexed_badges() {
     let src = fixture("datalog_hover_and_csr_badges");
     let (mut c, notes) = start(src);
     empty_diags(&notes);
+
+    let assert_no_jargon = |hover: &str| {
+        assert!(
+            !hover.contains("CSR") && !hover.contains("rodata") && !hover.contains("XIDT"),
+            "unexpected internal jargon in user-facing LSP hover:\n{hover}"
+        );
+    };
 
     // 1. Hover + `meta/elab-info` on top-level `Table Open` (`routes`: 3 converged rows, 2 insert sites).
     let routes_hover = c.hover(URI, src, "routes = open", 2);
@@ -300,17 +307,21 @@ fn datalog_table_hover_and_rodata_csr_badges() {
     contains(&routes_hover, "converged row(s)");
     contains(&routes_hover, "2");
     contains(&routes_hover, "`meta insert` site(s)");
+    contains(&routes_hover, "Indexed by:");
+    assert_no_jargon(&routes_hover);
 
     let routes_elab = c.at("meta/elab-info", URI, src, "routes = open", 2)["result"].clone();
     assert_eq!(routes_elab["kind"], text("convergedTable"));
     assert_eq!(routes_elab["rowCount"].num(), 3);
     assert_eq!(routes_elab["insertSites"].num(), 2);
+    assert!(!routes_elab["indexes"].arr().is_empty(), "{routes_elab:?}");
 
     // 2. Hover + `meta/elab-info` on `TotalTable` (`role-quotas`: 2 converged rows).
     let total_hover = c.hover(URI, src, "role-quotas = close-total", 3);
     contains(&total_hover, "TotalTable");
     contains(&total_hover, "2");
     contains(&total_hover, "converged row(s)");
+    assert_no_jargon(&total_hover);
 
     let total_elab = c.at("meta/elab-info", URI, src, "role-quotas = close-total", 3)["result"].clone();
     assert_eq!(total_elab["kind"], text("convergedTable"));
@@ -320,32 +331,38 @@ fn datalog_table_hover_and_rodata_csr_badges() {
     let attr_hover = c.hover(URI, src, "endpoint-tag = attr", 3);
     contains(&attr_hover, "1");
     contains(&attr_hover, "converged row(s)");
+    assert_no_jargon(&attr_hover);
 
-    // 4. Hover, inlay hints, and `meta/elab-info` on single-key and composite 2-key `.rodata` CSR probes.
+    // 4. Hover, inlay hints, and `meta/elab-info` on single-key and composite 2-key indexed lookups.
     let single_probe_hover = c.hover(URI, src, "query/by (.path) p routes", 6);
-    contains(&single_probe_hover, "[rodata CSR]");
-    contains(&single_probe_hover, "[CSR O(1)]");
-    contains(&single_probe_hover, "path");
+    contains(&single_probe_hover, "Indexed lookup");
+    contains(&single_probe_hover, "[indexed]");
+    contains(&single_probe_hover, ".path");
+    assert_no_jargon(&single_probe_hover);
 
     let pair_probe_hover = c.hover(URI, src, "query/by (\\r -> (r.method, r.path))", 6);
-    contains(&pair_probe_hover, "[rodata CSR]");
-    contains(&pair_probe_hover, "[CSR O(1)]");
+    contains(&pair_probe_hover, "Indexed lookup");
+    contains(&pair_probe_hover, "[indexed]");
     contains(&pair_probe_hover, "(.method, .path)");
-    contains(&pair_probe_hover, "fused first match");
+    contains(&pair_probe_hover, "single-row scalar lookup");
+    assert_no_jargon(&pair_probe_hover);
 
     let pair_probe_elab =
         c.at("meta/elab-info", URI, src, "query/by (\\r -> (r.method, r.path))", 6)["result"].clone();
-    assert_eq!(pair_probe_elab["kind"], text("rodataCsrProbe"));
-    assert_eq!(pair_probe_elab["badge"], text("[CSR O(1)]"));
-    assert_eq!(pair_probe_elab["detail"], text("[rodata CSR]"));
+    assert_eq!(pair_probe_elab["kind"], text("indexedTableLookup"));
+    assert_eq!(pair_probe_elab["badge"], text("[indexed]"));
     assert_eq!(pair_probe_elab["column"], text("(.method, .path)"));
     assert_eq!(pair_probe_elab["fusedOne"], Json::Bool(true));
 
     let hints = c.request("textDocument/inlayHint", doc(URI))["result"].clone();
     assert!(
-        hints.arr().iter().any(|h| h["label"].str().contains("[CSR O(1)]")),
-        "expected `[CSR O(1)]` inlay hint on static `.rodata` CSR probes, got: {hints:?}"
+        hints.arr().iter().any(|h| h["label"].str().contains("[indexed]")),
+        "expected `[indexed]` inlay hint on indexed table lookups, got: {hints:?}"
     );
+    for h in hints.arr() {
+        assert_no_jargon(h["label"].str());
+        assert_no_jargon(h["tooltip"].str());
+    }
 
     let lenses = c.request("textDocument/codeLens", doc(URI))["result"].clone();
     let lens_titles: Vec<_> = lenses.arr().iter().map(|l| l["command"]["title"].str()).collect();

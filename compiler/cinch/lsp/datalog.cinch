@@ -1,7 +1,7 @@
 -- | cinch/lsp/datalog: LSP hover details, inlay hints, code lenses, and
 -- `meta/elab-info` payloads for converged Cinch-syntax Datalog tables
--- (`Table`, `TotalTable`, `Table Equiv`, `meta/attr`) and static `.rodata`
--- `XIDT` CSR / dense index probe sites.
+-- (`Table`, `TotalTable`, `Table Equiv`, `meta/attr`) and indexed table
+-- lookup sites.
 
 import algebra/semigroup ((<>))
 import cinch/ast (DDecl, DGeneratedGroup, DImport, Decl, Module, Program, module-decls)
@@ -182,20 +182,19 @@ render-table-summary-md s =
   let hdr = "**Converged `" <> s.rts-kind-label <> "`** — **"
               <> nat-to-string s.rts-row-count <> "** converged row(s) across **"
               <> nat-to-string s.rts-insert-sites <> "** `meta insert` site(s)"
-      csr-line = case s.rts-csr-cols of
+      idx-line = case s.rts-csr-cols of
         [] -> ""
-        cols -> "\n- Static `.rodata` index(es): " <> join ", " (map (\c -> "`" <> c <> "`") cols)
+        cols -> "\n- Indexed by: " <> join ", " (map (\c -> "`" <> c <> "`") cols)
       samples = case s.rts-sample-rows of
         [] -> ""
         rs -> "\n- Sample row(s):\n" <> join "\n" (map (\r -> "  - `" <> r <> "`") rs)
-  in hdr <> csr-line <> samples
+  in hdr <> idx-line <> samples
 
 render-csr-probe-md: RelCsrProbeSite -> String
 render-csr-probe-md p =
-  let fusion = if p.rcp-fused-one then " *(fused first match)*" else ""
-  in "**[rodata CSR]** `[CSR O(1)]` — static `.rodata` `XIDT` index probe on `"
+  let fusion = if p.rcp-fused-one then " *(single-row scalar lookup)*" else ""
+  in "**Indexed lookup** `[indexed]` — precomputed O(1) lookup on `"
        <> p.rcp-tbl-name <> "` (key `" <> p.rcp-col-label <> "`)" <> fusion
-       <> ". Candidate rows still require equality checks."
 
 datalog-hover-md: DatalogLspIndex -> String -> Nat -> Nat -> Option String -> Option String -> Option String
 datalog-hover-md idx file line col ident-opt sym-hover =
@@ -236,9 +235,9 @@ datalog-inlay-hints-list idx file text =
           p = lcp.lcp-probe
       in Some (jobj-of
            [ ("position", pos-j line0 col0)
-           , ("label", JStr " [CSR O(1)]")
+           , ("label", JStr " [indexed]")
            , ("kind", JNum 1)
-           , ("tooltip", JStr ("[rodata CSR] static XIDT probe on " <> p.rcp-tbl-name <> " (" <> p.rcp-col-label <> ")"))
+           , ("tooltip", JStr ("Indexed O(1) lookup on " <> p.rcp-tbl-name <> " (" <> p.rcp-col-label <> ")"))
            ])) idx.dli-probes
 
 datalog-code-lenses-list: DatalogLspIndex -> String -> List Json
@@ -266,7 +265,7 @@ datalog-elab-info-json idx file line col ident-opt =
         , ("tableKind", JStr s.rts-kind-label)
         , ("rowCount", JNum (to-int s.rts-row-count))
         , ("insertSites", JNum (to-int s.rts-insert-sites))
-        , ("csrIndexes", jarr-of (map JStr s.rts-csr-cols))
+        , ("indexes", jarr-of (map JStr s.rts-csr-cols))
         , ("sampleRows", jarr-of (map JStr s.rts-sample-rows))
         ])
     None ->
@@ -274,9 +273,8 @@ datalog-elab-info-json idx file line col ident-opt =
         Some lcp ->
           let p = lcp.lcp-probe in
           Some (jobj-of
-            [ ("kind", JStr "rodataCsrProbe")
-            , ("badge", JStr "[CSR O(1)]")
-            , ("detail", JStr "[rodata CSR]")
+            [ ("kind", JStr "indexedTableLookup")
+            , ("badge", JStr "[indexed]")
             , ("table", JStr p.rcp-tbl-name)
             , ("column", JStr p.rcp-col-label)
             , ("fusedOne", JBool p.rcp-fused-one)
@@ -380,6 +378,11 @@ collect-ext-loop roots parse-fn names visited rev-loaded = case names of
                   (vis2, rev1) ->
                     collect-ext-loop roots parse-fn rest vis2 ((nm, src-text) : rev1)
 
+has-prim-rel-iface: List LoadedInterface -> Bool
+has-prim-rel-iface ifaces = case find (\i -> (i: LoadedInterface).name == "prim/rel") ifaces of
+  Some _ -> True
+  None -> False
+
 collect-lsp-external-bundle:
   String ->
   List LoadedInterface ->
@@ -387,10 +390,12 @@ collect-lsp-external-bundle:
   (String -> Bytes -> Outcome Program) ->
   [IO] (String, HashMap String Unit)
 collect-lsp-external-bundle root-path ifaces user-mods parse-fn =
-  let provided0 = foldl (\acc m -> hash-map/insert ((m: Module).name) () acc) empty user-mods
+  let has-prim = has-prim-rel-iface ifaces
+      provided0 = foldl (\acc m -> hash-map/insert ((m: Module).name) () acc) empty user-mods
       provided = foldl (\acc iface ->
         let nm = (iface: LoadedInterface).name
-        in if string-starts-with "meta/" nm then acc else hash-map/insert nm () acc) provided0 ifaces
+            reload-rel = not has-prim && (nm == "prim/rel" || nm == "data/table" || nm == "data/query")
+        in if string-starts-with "meta/" nm || reload-rel then acc else hash-map/insert nm () acc) provided0 ifaces
       initial-needs = filter-map (\nm -> if has-map-key nm provided then None else Some nm) (mods-ext-needs user-mods)
   in case initial-needs of
     [] -> ("", empty)

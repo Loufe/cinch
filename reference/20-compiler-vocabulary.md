@@ -515,7 +515,7 @@ Everything outside the tables above lives in standard-library `.cinch` modules (
 | Containers | `data/list`, `data/option`, `data/result`, `data/map` | `option/map`, `Ok`, `map-lookup` |
 | Relational tables & Datalog | `data/table`, `data/query`, `data/finite` | `Table`, `TotalTable`, `Open`, `Closed`, `Equiv`, `close-total`, `lookup-total`, `open-equiv`, `Query`, `by`, `explain`, `min`, `fold` |
 | Optics | `optic`, `optic/mapped` | `Optic`, `IxOptic`, `get`, `preview`, `set`, `over`, `>>>` |
-| Relational metaprogramming | `meta/attr`, `meta/tables`, `meta/derive/finite`, `meta/compiler`, `meta/ast`, `meta/lattice`, `meta/derive`, `meta/std`, `meta/taint` | `attr`, `attr-defaults`, `Attached`, `check-foreign-key`, `diag/error`, `Lattice`, `ParamNeeds`, `TaintConfig` |
+| Relational metaprogramming | `meta/attr`, `meta/tables`, `meta/derive/finite`, `meta/compiler`, `meta/ast`, `meta/lattice`, `meta/derive`, `meta/std`, `meta/taint` | `attr`, `attr-defaults`, `Attached`, `foreign-key`, `diag/error`, `Lattice`, `ParamNeeds`, `TaintConfig` |
 | High-level I/O & concurrency | `effect/sequencing`, `effect/io`, `effect/concurrent`, `effect/fs` | `fs/read`, `read-config-bytes`, `fetch` |
 
 Prefer the high-level wrappers in `effect/io` and `effect/concurrent` over calling low-level installed primitives (`ioRead`, `ioWrite`, `spawn`) directly. Compile-time table and stratification diagnostics (`E-TABLE-INCOMPLETE`, `E-TABLE-KEY-CONFLICT`, `E-QUERY-STRATIFY`, `E-META-STRATIFY`, `E-META-TARGET`, `E-META-CONVERGENCE`) are cataloged in [Chapter 14](14-staging-and-macros.md#cli-tools-editor-feedback-and-diagnostics) and [Chapter 21](21-editors-and-diagnostics.md#metaprogramming-and-wrapper-diagnostic-codes).

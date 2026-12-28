@@ -74,7 +74,7 @@ known! {
     /// `derived-constraints` returns it; a `$(#constraints ...)` splice
     /// takes a list of them.
     DERIVED_CONSTRAINT = "meta/derive.DerivedConstraint";
-    QUERY = "data/query.Query";
+    QUERY = "prim/rel.Query";
 }
 
 known! {
