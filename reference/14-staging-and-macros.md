@@ -2,10 +2,10 @@
 
 Most languages split relational queries, static lookup tables, compile-time rules, and aspect instrumentation across separate DSLs and external tools. Cinch unifies them behind **Cinch-syntax Datalog** and **relational metaprogramming**:
 
-1. **Ordinary Cinch types and functions instead of a separate DSL:** Row schemas are ordinary `data` records, tables are phantom-moded `Table Open a` or `Table Closed a` values ([`data/table`](../library/data/table.md)), and queries are `do` comprehensions over `Query a` ([`data/query`](../library/data/query.md)).
-2. **One execution model across runtime and `meta`:** Recursive `query` functions evaluate to least fixed points via semi-naive delta iteration, Magic-Set demand seeding, Leapfrog worst-case optimal joins, and monotone `Semilattice` summaries at **both** runtime and compile time.
-3. **Zero-allocation `.rodata` static tables:** Every top-level `Table Open a` or `Table Closed a` whose row type has a runtime layout converges during compilation and lowers directly into immortal (`rc == 0`) LLVM `.rodata` constants paired with precomputed `XIDT` open-addressed CSR hash-index byte slabs.
-4. **Compiler reflection and outputs are tables too:** Zero-keyword typed attributes ([`meta/attr`](../library/meta/attr.md)) are `Table Closed (Attached a)` bindings, compiler reflection tables ([`meta/tables`](../library/meta/tables.md)) are `Table Closed` bindings, and compiler sinks (`diagnostics`, `value-decls`, `instance-decls`, `compiler/WrapFn`) accept rows from `meta insert` or legacy `meta rule` / `meta lint` blocks.
+1. **Ordinary Cinch types and functions instead of a separate DSL:** Row schemas are ordinary `data` records, tables are phantom-moded `Table Open a`, `Table Closed a`, `Table Equiv (a, a)`, or exhaustive `TotalTable k a` values ([`data/table`](../library/data/table.md)), and queries are `do` comprehensions over `Query a` ([`data/query`](../library/data/query.md)).
+2. **One execution model across runtime and `meta`:** Recursive `query` functions evaluate to least fixed points via semi-naive delta iteration, Magic-Set demand seeding, Leapfrog worst-case optimal joins, lazy breadth-first derivation provenance (`explain`), and monotone `Semilattice` summaries at **both** runtime and compile time.
+3. **Zero-allocation `.rodata` static tables:** Every top-level `Table` and `TotalTable` whose row type has a runtime layout converges during compilation and lowers directly into immortal (`rc == 0`) LLVM `.rodata` constants paired with dense `Finite` slots or precomputed 1- and 2-column `XIDT` open-addressed CSR hash-index byte slabs.
+4. **Compiler reflection and outputs are tables too:** Zero-keyword typed attributes ([`meta/attr`](../library/meta/attr.md)) are `Table Closed (Attached a)` bindings, compiler reflection tables ([`meta/tables`](../library/meta/tables.md)) are `Table Closed` bindings, and compiler sinks (`diagnostics`, `value-decls`, `instance-decls`, `compiler/WrapFn`) accept rows from `meta insert` (including declarative `check-foreign-key` rules with automatic causal derivation witnesses) or legacy `meta rule` / `meta lint` blocks.
 
 Here is an end-to-end compile-time rule and `.rodata` lookup table using zero-keyword typed attributes, `meta insert`, and `query/by`:
 
@@ -53,39 +53,117 @@ main =
   else 1
 ```
 
-# Phantom-moded tables (`data/table`) and `meta insert`
+# Phantom-moded tables (`data/table`), `TotalTable`, `Table Equiv`, and `meta insert`
 
-[`data/table`](../library/data/table.md) defines two uninhabited phantom mode tags—`data Open` and `data Closed`—and a single contiguous table carrier `Table mode a`:
+[`data/table`](../library/data/table.md) defines three uninhabited phantom mode tags (`Open`, `Closed`, `Equiv`), the `WritableTable mode` capability restricting `meta insert` to `Open` and `Equiv`, a contiguous table carrier `Table mode a`, and an exhaustive finite-domain carrier `TotalTable k a`:
 
 ```cinch
 data Open
 data Closed
+data Equiv
+
+signature WritableTable mode
+  writable-table-witness: Table mode Unit -> Unit
 
 data Table mode a
   | MkTable: Array a -> List (String, Bytes) -> Table mode a
+
+data TotalTable k a
+  | MkTotalTable: Array a -> List (String, Bytes) -> TotalTable k a
 ```
 
-Placing `mode` first gives `Table mode : Type -> Type`, so `Foldable (Table mode)`, `Eq (Table mode a)`, and `IntoQuery (Table mode)` cover open and closed tables uniformly while the typechecker enforces write authority statically:
+Placing `mode` (or `k`) first gives `Table mode : Type -> Type` and `TotalTable k : Type -> Type`, so `Foldable`, `Eq`, and `IntoQuery` work across all table modes while the typechecker enforces write authority and total key coverage statically:
 
 | Binding / operation | Signature | Semantics |
 | --- | --- | --- |
 | `table/open` | `forall a. Table Open a` | Declares an extensible compile-time collector table populated by `meta insert`. |
 | `table/open-keyed` | `forall a k. Eq k => (a -> k) -> Table Open a` | Declares an extensible collector table enforcing functional dependency on `key-fn`. Identical duplicate rows are idempotent; unequal rows with equal keys fail compilation with `E-META-CONFLICT`. |
-| `table/close` | `forall f a. Foldable f => f a -> Table Closed a` | Seals any `Foldable` source (`Table Open a`, `Query a`, `List a`, `Option a`) into a read-only `Table Closed a` view. |
+| `table/close` | `forall f a. Foldable f => f a -> Table Closed a` | Seals any `Foldable` source (`Table Open a`, `TotalTable k a`, `Query a`, `List a`, `Option a`) into a read-only `Table Closed a` view. |
+| `table/close-total` | `forall k a. (Finite k, Eq k) => (a -> k) -> Table Open a -> TotalTable k a` | Verifies exhaustive (`E-TABLE-INCOMPLETE`) and conflict-free (`E-TABLE-KEY-CONFLICT`) coverage over every inhabitant of [`Finite k`](../library/data/finite.md) (`deriving (Finite)`), ordering rows densely in `.rodata`. |
+| `table/lookup-total` | `forall k a. (Finite k, Eq k) => k -> TotalTable k a -> a` | Total lookup returning `a` directly (never `Option a`), lowered by `RelPlan` to `O(1)` `.rodata` dense slot indexing (`lookup-total-dense`). |
+| `table/total-to-table`, `total-size` | `TotalTable k a -> Table Closed a` / `Nat` | Zero-copy conversion from `TotalTable k a` to `Table Closed a` and `O(1)` cardinality. |
+| `table/open-equiv`, `equiv-from-pairs` | `Eq a => Table Equiv (a, a)` / `List (a, a) -> Table Equiv (a, a)` | Compile-time (`meta insert`) or runtime equivalence relation backed by path-compressed, rank-balanced Union-Find in $O(N \cdot \alpha(N))$, storing one canonical `(element, first_seen_rep)` row per distinct element instead of $O(N^2)$ closure pairs. |
+| `table/equiv-rep`, `same-equiv?`, `equiv-classes` | `Eq a => a -> Table Equiv (a, a) -> a` / `Bool` / `List (a, List a)` | Canonical class representative (reflexive on unseen values), equivalence test, and class partition; lowered on static `.rodata` tables to `O(1)` `"#fst"` CSR probes (`equiv-rep-index`, `same-equiv-index?`). |
 | `table/from-list` | `forall a. Eq a => List a -> Table Closed a` | Deduplicates a list in first-seen order into a sealed `Table Closed a`. |
 | `table/from-json` | `forall a. String -> Table Closed a` | Loads a JSON array file relative to the declaring module at compile time into a sealed `Table Closed a`. |
-| `table/from-rodata` | `forall mode a. Array a -> List (String, Bytes) -> Table mode a` | Low-level constructor emitted by `.rodata` static table reification. |
+| `table/from-rodata`, `total-from-rodata` | `Array a -> List (String, Bytes) -> Table mode a` / `TotalTable k a` | Low-level constructors emitted by `.rodata` static table reification. |
 | `table/to-array`, `rows-list`, `to-list`, `to-set` | `Table mode a -> Array a` / `List a` / `Set a` | Projects underlying contiguous rows (`to-list` and `to-set` require `Table Closed a`). |
 | `table/size`, `is-empty`, `member` | `Table mode a -> Nat` / `Bool` | `O(1)` cardinality, emptiness test, and row membership check. |
 | `table/index-by`, `has-csr-index` | `String -> (a -> U64) -> Table mode a -> Table mode a` | Builds or inspects a named runtime `XIDT` CSR hash-index slab. |
-| `table/probe-csr`, `probe-csr-one` | `Eq k => String -> U64 -> (a -> k) -> k -> Table mode a -> List a` / `Option a` | `O(1)` CSR hash-indexed multi-row or zero-list-allocation single-row lookup (with linear-scan fallback when unindexed). |
+| `table/probe-csr`, `probe-csr-one`, `probe-csr2`, `probe-csr2-one` | `Eq k => ... -> Table mode a -> List a` / `Option a` | `O(1)` 1-column or zero-tuple-allocation 2-column CSR hash-indexed lookup (with linear-scan fallback when unindexed). |
+
+Here `TotalTable` over a composite `(Role, Bool)` finite domain (`deriving (Eq, Finite)`) and `Table Equiv` run with zero runtime heap allocations from `.rodata`:
+
+<!-- cinch:run exit=0 -->
+```cinch
+import data/finite (Finite)
+import data/query as query
+import data/table (
+  Equiv, Open, Table, TotalTable, close-total, equiv-rep, lookup-total, open, open-equiv,
+  same-equiv?, size, total-size
+)
+
+data Role | Reader | Writer deriving (Eq, Finite)
+
+data Tier = { key: (Role, Bool), quota: Int } deriving (Eq)
+
+raw-tiers: Table Open Tier
+raw-tiers = open
+
+meta insert raw-tiers $ do
+  r <- query/each [Reader, Writer]
+  burst <- [False, True]
+  let base = case r of Reader -> 10; Writer -> 50
+  pure (Tier { key = (r, burst), quota = if burst then base * 2 else base })
+
+tiers: TotalTable (Role, Bool) Tier
+tiers = close-total (.key) raw-tiers
+
+aliases: Table Equiv (String, String)
+aliases = open-equiv
+
+meta insert aliases [("u64", "uint64"), ("uint64", "Word64"), ("Word64", "size_t")]
+
+main: Int
+main =
+  if total-size tiers == 4
+     && (lookup-total (Writer, True) tiers).quota == 100
+     && size aliases == 4
+     && equiv-rep "size_t" aliases == "u64"
+     && same-equiv? "Word64" "u64" aliases
+  then 0
+  else 1
+```
+
+Conflicting rows on the same finite key in `close-total` fail compilation with `E-TABLE-KEY-CONFLICT` (while omitting any inhabitant of `Finite k` fails with `E-TABLE-INCOMPLETE`):
+
+<!-- cinch:reject contains="E-TABLE-KEY-CONFLICT" -->
+```cinch
+import data/finite (Finite)
+import data/table (Open, Table, TotalTable, close-total, lookup-total, open)
+
+data Mode | Fast | Safe deriving (Eq, Finite)
+data Cfg = { mode: Mode, retries: Int } deriving (Eq)
+
+raw-cfgs: Table Open Cfg
+raw-cfgs = open
+
+meta insert raw-cfgs [Cfg { mode = Fast, retries = 1 }, Cfg { mode = Safe, retries = 3 }]
+meta insert raw-cfgs [Cfg { mode = Fast, retries = 9 }]
+
+cfgs: TotalTable Mode Cfg
+cfgs = close-total (.mode) raw-cfgs
+
+main: Int
+main = (lookup-total Fast cfgs).retries
+```
 
 ## Compile-time row contributions (`meta insert`)
 
 `meta insert <target> <rows>` (and `scoped meta insert <target> <rows>`, active only when imported via `use meta`) is the sole top-level compile-time write statement in Cinch-syntax Datalog:
 
-1. **Static target resolution (`E-META-TARGET`):** `<target>` must resolve statically to an in-scope top-level `Table Open a` binding (including `meta/tables` open compiler sinks). Dynamic target expressions fail compilation with `E-META-TARGET`.
-2. **Phantom write-mode and `IntoQuery` witness:** Every `meta insert` elaborates a compile-time `query/check-insert-types` witness requiring `target : Table Open a` and `rows : f a` for an `IntoQuery f` container (`Query`, `List`, `Option`, `Set`, or `Table mode`). Targeting a `Table Closed a` binding fails typechecking.
+1. **Static target resolution (`E-META-TARGET`):** `<target>` must resolve statically to an in-scope top-level `Table Open a` or `Table Equiv (a, a)` binding (including `meta/tables` open compiler sinks). Dynamic target expressions fail compilation with `E-META-TARGET`.
+2. **`WritableTable` and `IntoQuery` witness:** Every `meta insert` elaborates a compile-time `query/check-insert-types` witness requiring `WritableTable mode` on `target : Table mode a` and `IntoQuery f` on `rows : f a` (`Query`, `List`, `Option`, `Set`, `Table mode`, or `TotalTable k`). Targeting a `Table Closed a` binding fails typechecking because `Closed` lacks `WritableTable`.
 3. **Strip after convergence:** After compile-time fixed-point evaluation and witness checking, `meta insert` items erase from the runtime module while converged table contents lower directly into `.rodata`.
 
 <!-- cinch:reject contains="E-META-TARGET" -->
@@ -106,20 +184,22 @@ main = 0
 
 # Relational comprehensions (`data/query`) and `query` fixed-point functions
 
-[`data/query`](../library/data/query.md) provides the relational comprehension carrier `codata Query a = { rows: List a }`, implementing `QuerySequencing` (for `do` blocks whose expected type is `Query a`), `Semigroup` (`<>` union), `Monoid` (`mempty`), `Functor`, `Applicative`, `Monad`, and `Foldable`.
+[`data/query`](../library/data/query.md) provides the relational comprehension carrier `Query a` (backed by eager row lists paired with lazy on-demand provenance thunks so ordinary queries allocate zero provenance metadata), implementing `QuerySequencing` (for `do` blocks whose expected type is `Query a`), `Semigroup` (`<>` union), `Monoid` (`mempty`), `Functor`, `Applicative`, `Monad`, and `Foldable`.
 
 | Combinator | Signature | Role & polarity |
 | --- | --- | --- |
-| `into-query` (`IntoQuery`) | `IntoQuery f => f a -> Query a` | Coherent input lift for `Query`, `Table mode`, `List`, `Set`, and `Option` (`+`). |
+| `into-query` (`IntoQuery`) | `IntoQuery f => f a -> Query a` | Coherent input lift for `Query`, `Table mode`, `TotalTable k`, `List`, `Set`, and `Option` (`+`). |
 | `query/each` | `Foldable f => f a -> Query a` | Unnests any `Foldable` container (including `Array` and nested record list fields) (`+`). |
-| `query/by` | `(IntoQuery f, Eq k) => (a -> k) -> k -> f a -> Query a` | Equality filter / index probe accepting `.field` optics, nested `.a.b` paths, or composite-key lambdas `(\r -> (r.k1, r.k2))`; planned to `O(1)` `.rodata` `by-csr` probes or hash joins (`+`). |
-| `query/guard` | `Bool -> Query Unit` | Comprehension predicate; `RelPlan` splits `&&` conjunctions and lifts variable/field equalities into hash joins (`+`). |
+| `query/by` | `(IntoQuery f, Eq k) => (a -> k) -> k -> f a -> Query a` | Equality filter / index probe accepting `.field` optics, nested `.a.b` paths, or 2-column composite-key lambdas `(\r -> (r.k1, r.k2))`; planned to `O(1)` `.rodata` `by-index` / `by-index2` probes or hash joins (`+`). |
+| `query/guard` | `Bool -> Query Unit` | Comprehension predicate; `RelPlan` splits `&&` conjunctions and lifts single or paired field equalities into CSR probes or hash joins (`+`). |
+| `query/labeled` | `String -> Query a -> Query a` | Tags a rule or union branch with a human-readable rule label for `explain` provenance (`+`). |
 | `<>` / `query/union`, `empty`, `singleton` | `Query a -> Query a -> Query a` | Branch union, empty relation, and single-row relation (`+`). |
 | `query/any?` | `IntoQuery f => f a -> Bool` | Monotone existential semi-join; legal inside recursive strata (`+`). |
 | `query/min`, `query/max` | `(IntoQuery f, Ord a) => f a -> Option a` | Monotone minimum / maximum summary; backed by 1 in-place cell per key inside recursive `query` definitions (`+`). |
 | `query/fold` | `(IntoQuery f, Semigroup l, Monoid l, Semilattice l) => f l -> l` | Monotone bounded-semilattice join summary starting at `mempty` (`+`). |
 | `query/fold-widen` | `(IntoQuery f, Semigroup l, Monoid l, Semilattice l, Eq l) => Nat -> (l -> l -> l) -> f l -> l` | Monotone semilattice summary applying `widen-fn prev joined` once updates on a key exceed `threshold` (`+`). |
-| `query/one` | `IntoQuery f => f a -> Option a` | First row or `None`; fuses with `query/by (.col) key` on `.rodata` CSR tables into zero-list-allocation `one-by-csr`. |
+| `query/one` | `IntoQuery f => f a -> Option a` | First row or `None`; fuses with 1- or 2-column `query/by` on `.rodata` CSR tables into zero-allocation `one-by-csr` / `one-by-csr2`. |
+| `query/explain`, `trace-steps`, `explain-all` | `(IntoQuery f, Eq a) => a -> f a -> Option (ProofTrace a)` / `List (ProofStep a)` | Reconstructs the minimal breadth-first semi-naive derivation DAG for `goal` (or every distinct derived fact) on demand (`-`). |
 | `query/none?` | `IntoQuery f => f a -> Bool` | Stratified negated existential anti-join (`-`). |
 | `query/count` | `(IntoQuery f, Eq a) => f a -> Nat` | Stratified distinct row count (`-`). |
 | `query/group-by` | `(IntoQuery f, Eq a, Eq k, Ord k) => (a -> k) -> f a -> Query (k, List a)` | Stratified canonical grouping ordered by `Ord k` (`-`). |
@@ -302,16 +382,111 @@ When a recursive `query` body is wrapped in `query/min`, `query/max`, `query/fol
 - Positive-weight cycles in shortest-path queries terminate automatically because revisiting a cycle yields a larger cost that `min` discards.
 - For tall or infinite abstract domains (such as interval bounds), `query/fold-widen threshold widen-fn` switches to `widen-fn prev (prev <> incoming)` once a key exceeds `threshold` updates, guaranteeing finite convergence.
 
+## Semi-naive derivation provenance (`explain` and causal diagnostic witnesses)
+
+`Query a` pairs its eager row list (`q-rows`) with lazy provenance thunks (`q-prov` and `q-traces`). Ordinary queries evaluate only `q-rows` and pay zero provenance allocation; calling **`query/explain`**, **`query/trace-steps`**, or **`query/explain-all`** forces the breadth-first first-discovery provenance loop (`solve-nullary-seminaive-named`, `solve-unary-fixpoint-named`) and extracts the minimal topologically ordered derivation lineage ending at `goal`:
+
+- **`ProofStep a`:** `{ id: Nat, fact: a, rule: String, depth: Nat, premise-ids: List Nat, premises: List a }`.
+- **`ProofTrace a`:** `{ goal: a, rule: String, depth: Nat, steps: List (ProofStep a) }`.
+- **`query/labeled label q`:** Overrides the default `<name>:base` / `<name>:step` label on branches of a comprehension or union.
+- **Automatic causal diagnostic witnesses:** During compile-time `meta insert` evaluation, `cinch/rel/provenance` records derivation steps and source spans for derived `Table Open` facts. Whenever a `meta insert diagnostics` rule draws premises from a derived table (such as multi-hop taint or call reachability), the engine automatically attaches multi-span `derivation step` causal notes from the initial base facts to the diagnostic site:
+
+<!-- cinch:run exit=0 -->
+```cinch
+import algebra/semigroup ((<>))
+import data/list as list
+import data/query as query
+import data/table (Open, Table, open)
+
+data Edge = { src: Int, dst: Int } deriving (Eq)
+
+edges: Table Open Edge
+edges = open
+
+meta insert edges
+  [ Edge { src = 1, dst = 2 }
+  , Edge { src = 2, dst = 4 }
+  , Edge { src = 1, dst = 5 }
+  , Edge { src = 5, dst = 6 }
+  , Edge { src = 6, dst = 4 }
+  , Edge { src = 4, dst = 1 }
+  ]
+
+query reach-from: Int -> query/Query Int
+reach-from start =
+  query/labeled "seed" (pure start) <> query/labeled "step" (do
+    u <- reach-from start
+    e <- query/by (.src) u edges
+    pure e.dst)
+
+main: Int
+main =
+  case query/explain 4 (reach-from 1) of
+    None -> 1
+    Some tr ->
+      if tr.goal == 4
+         && tr.rule == "step"
+         && tr.depth == 2
+         && list/length-nat tr.steps == 3
+         && query/trace-steps 99 (reach-from 1) == []
+      then 0
+      else 1
+```
+
 ## Immortal `.rodata` `XIDT` CSR hash-index lowering
 
-Table discovery resolves direct imports and local shadows to builder identities before classifying definitions (a matching suffix on a user function confers no table semantics). Each compile-time table stratum must stabilize within the 128-round limit; a stratum still growing at round 128 is rejected with **`E-META-CONVERGENCE`**. After strata converge, `cinch/rel/engine` collects every indexed scalar column on top-level `Table Open a` and `Table Closed a` bindings—from `open-keyed (.col)` and qualified `query/by (.col)` probes—over the nine CSR-indexable scalar domains (`String`, `Int`, `Nat`, `Bool`, `Char`, `Symbol`, `Bytes`, `I64`, `U64`):
+Table discovery resolves direct imports and local shadows to builder identities before classifying definitions (a matching suffix on a user function confers no table semantics). Each compile-time table stratum must stabilize within the 128-round limit; a stratum still growing at round 128 is rejected with **`E-META-CONVERGENCE`**. After strata converge, `cinch/rel/engine` collects every indexed 1-column and composite 2-column key on top-level `Table` and `TotalTable` bindings—from `open-keyed (.col)`, single-column `query/by (.col)`, composite `query/by (\r -> (r.f1, r.f2))`, paired equality guards `query/guard (r.f1 == k1 && r.f2 == k2)`, and `open-equiv` `"#fst"` keys—over the nine CSR-indexable scalar domains (`String`, `Int`, `Nat`, `Bool`, `Char`, `Symbol`, `Bytes`, `I64`, `U64`):
 
-1. **Static `.rodata` emission:** Each converged table's row array (`KIND_ARRAY`), CSR index byte slabs (`KIND_BYTES_STATIC`), and `MkTable` wrapper (`KIND_CTOR`) emit into LLVM `.rodata` as `private unnamed_addr constant` globals with immortal reference-count headers (`rc == 0`), incurring zero startup initialization and zero runtime heap allocations.
-2. **Binary `XIDT` CSR slab layout:** Each indexed column produces a compact little-endian `Bytes` slab:
+1. **Static `.rodata` emission:** Each converged table's row array (`KIND_ARRAY`), CSR index byte slabs (`KIND_BYTES_STATIC`), and `MkTable` / `MkTotalTable` wrapper (`KIND_CTOR`) emit into LLVM `.rodata` as `private unnamed_addr constant` globals with immortal reference-count headers (`rc == 0`), incurring zero startup initialization and zero runtime heap allocations.
+2. **Binary `XIDT` CSR slab layout (1-column `"col"` and 2-column `"f1+f2"`):** Each indexed key produces a compact little-endian `Bytes` slab:
    - **Header (`16` bytes, offset `0`):** `[magic : U32, mask : U32, bucket_count : U32, entry_count : U32]`, where `magic` is the 4-byte `XIDT` tag, `bucket_count = 2^k` (at least `2 * entry_count`, minimum `4` for $\le 50\%$ load factor), and `mask = bucket_count - 1`.
-   - **Open-addressed bucket directory (`16 * bucket_count` bytes, offset `16`):** Linear-probed 16-byte slots `[hash64 : U64, csr_start : U32, csr_len : U32]`. Keys hash with deterministic 64-bit FNV-1a clamped to $\ge 1$ (`0` marks an empty bucket).
+   - **Open-addressed bucket directory (`16 * bucket_count` bytes, offset `16`):** Linear-probed 16-byte slots `[hash64 : U64, csr_start : U32, csr_len : U32]`. Single columns hash with deterministic 64-bit FNV-1a clamped to $\ge 1$ (`0` marks an empty bucket); composite 2-column `"f1+f2"` slabs combine column hashes via `csr-hash-pair` without allocating a tuple.
    - **CSR row-ID array (`4 * entry_count` bytes, offset `16 + 16 * bucket_count`):** Contiguous `U32` indices into the `.rodata` `Array a` row slab for each distinct hash bucket.
-3. **Single-use qualified probe lowering:** A qualified `data/query` probe (`query/by (.col) key tbl`) over a known static table rewrites to `query/by-index "col" csr-hash-* (.col) key tbl` (evaluating `key` once while leaving surrounding bindings, unqualified operators, and shadowed bindings untouched on the generic path), and `one-by-csr` probes `.rodata` in `O(1)` without allocating an intermediate `List`.
+3. **Single-use probe, `TotalTable`, and `Table Equiv` specialization:**
+   - Single-column qualified probes (`query/by (.col) key tbl`) rewrite to `query/by-index` (fusing under `query/one` to `one-by-csr`), while composite 2-column probes (`query/by (\r -> (r.f1, r.f2)) (k1, k2) tbl` and paired equality guards) rewrite to zero-tuple-allocation `query/by-index2` / `query/by-index2-pair` (fusing under `query/one` to `one-by-csr2`).
+   - Converged `TotalTable k a` rows sit in `.rodata` in canonical `Finite k` ordinal order, lowering `lookup-total` to `O(1)` `lookup-total-dense` slot reads.
+   - Converged `Table Equiv (a, a)` bindings emit $O(M)$ canonical `(elem, rep)` pairs with a `"#fst"` `XIDT` CSR slab, lowering `equiv-rep` and `same-equiv?` to single-use `equiv-rep-index` and `same-equiv-index?`.
+
+<!-- cinch:run exit=0 -->
+```cinch
+import data/query as query
+import data/table (Closed, Open, Table, from-list, open)
+
+data Endpoint = { method: String, path: String, handler: String } deriving (Eq)
+data Cell = { gx: Int, gy: Int, weight: Int } deriving (Eq)
+
+endpoints: Table Open Endpoint
+endpoints = open
+
+meta insert endpoints
+  [ Endpoint { method = "GET", path = "/users", handler = "list_users" }
+  , Endpoint { method = "POST", path = "/users", handler = "create_user" }
+  ]
+
+grid: Table Closed Cell
+grid = from-list [Cell { gx = 0, gy = 0, weight = 11 }, Cell { gx = 2, gy = 3, weight = 42 }]
+
+-- Fuses to zero-allocation `one-by-csr2` on `.rodata` slab `"method+path"`
+handler-for: String -> String -> Option String
+handler-for m p = query/one $ do
+  e <- query/by (\r -> (r.method, r.path)) (m, p) endpoints
+  pure e.handler
+
+-- Paired equality `guard` lifted to `.rodata` slab `"gx+gy"`
+weight-at: Int -> Int -> Option Int
+weight-at x y = query/one $ do
+  c <- grid
+  query/guard (c.gx == x && c.gy == y)
+  pure c.weight
+
+main: Int
+main =
+  if handler-for "POST" "/users" == Some "create_user"
+     && handler-for "DELETE" "/users" == None
+     && weight-at 2 3 == Some 42
+  then 0
+  else 1
+```
 
 # Zero-keyword typed attributes (`meta/attr`) and `meta/tables` facades
 
@@ -339,22 +514,24 @@ json-opts = attr-defaults default-options [OnType]
 
 ## First-class reflection and compiler sink tables (`meta/tables`)
 
-[`meta/tables`](../library/meta/tables.md) exports phantom-moded `Table Closed` and `Table Open` bindings so `meta insert` rules and `Query` comprehensions read compiler metadata and emit diagnostics or declarations through ordinary imports:
+[`meta/tables`](../library/meta/tables.md) exports phantom-moded `Table Closed` and `Table Open` bindings—plus declarative cross-table referential integrity helpers—so `meta insert` rules and `Query` comprehensions read compiler metadata and emit diagnostics or declarations through ordinary imports:
 
 | Mode | Exported `meta/tables` bindings | Row types |
 | --- | --- | --- |
 | **Read-only reflection (`Table Closed`)** | `modules`, `types`, `fields`, `ctors`, `functions`, `instances`, `source-instances`, `resolved-instances`, `calls`, `derive-requests` | `MetaModules`, `MetaTypes`, `MetaFields`, `MetaCtors`, `MetaFunctions`, `MetaInstances`, `MetaSourceInstances`, `MetaResolvedInstances`, `MetaCalls` (`{ caller, callee, span }`), `CompilerDeriveRequest` |
 | **Writable compiler sinks (`Table Open`)** | `diagnostics`, `type-decls`, `instance-decls`, `value-decls`, `hide-symbols`, `allow-lints`, `deny-lints`, `tests`, `artifacts`, `open-variants` | `CompilerDiagnostic`, `CompilerTypeDecl`, `CompilerInstanceDecl`, `CompilerValueDecl`, `CompilerHideSymbol`, `CompilerAllowLint`, `CompilerDenyLint`, `CompilerTest`, `CompilerArtifact`, `CompilerOpenVariant` |
+| **Referential integrity (`Query CompilerDiagnostic`)** | `foreign-key`, `check-foreign-key` | `(IntoQuery fc, IntoQuery fp, Eq k) => String -> (c -> Span) -> fc c -> (c -> k) -> fp p -> (p -> k) -> Query CompilerDiagnostic` |
 
 # Core declarations and table constraints
 
-Alongside `Table Open` / `Table Closed`, `query`, `meta insert`, and `meta/attr`, Cinch supports the declarative `meta table`, `meta lattice`, `meta attr`, `meta rule`, and `meta lint` forms:
+Alongside `Table Open` / `Table Closed` / `Table Equiv`, `TotalTable`, `query`, `meta insert`, and `meta/attr`, Cinch supports the declarative `meta table`, `meta lattice`, `meta attr`, `meta rule`, and `meta lint` forms:
 
 | Form | Role |
 | --- | --- |
-| `Table Open a` / `Table Closed a` (`data/table`) | First-class phantom-moded relational tables lowered to `.rodata` with `XIDT` CSR hash indexes. |
-| `query name: ... -> Query b` | Top-level or `where`-local semi-naive / Magic-Set / semilattice fixed-point query function. |
-| `meta insert <open-table> <rows>` | Contributes rows from any `IntoQuery` expression into a static `Table Open a` binding or `meta/tables` open sink. |
+| `Table Open a` / `Table Closed a` / `Table Equiv (a, a)` (`data/table`) | First-class phantom-moded relational and Union-Find tables lowered to `.rodata` with 1- and 2-column `XIDT` CSR hash indexes. |
+| `TotalTable k a` (`close-total`, `lookup-total`) | Compile-time exhaustive, conflict-free dense `.rodata` table over `Finite k` (`deriving (Finite)` via [`meta/derive/finite`](../library/meta/derive/finite.md)). |
+| `query name: ... -> Query b` | Top-level or `where`-local semi-naive / Magic-Set / semilattice fixed-point query function with lazy `explain` provenance. |
+| `meta insert <writable-table> <rows>` | Contributes rows from any `IntoQuery` expression into a static `Table Open a`, `Table Equiv (a, a)`, or `meta/tables` open sink. |
 | `attr` / `attr-defaults` (`meta/attr`) | Zero-keyword module-scoped typed attributes as `Table Closed (Attached a)` bindings. |
 | `meta table Name = { ... }` | Legacy declarative set table populated by `fact` or `meta rule`. |
 | `meta lattice Name (k: K): L` | Key-indexed map whose cell values combine monotonically using a `Lattice` (`meta/lattice`). |
@@ -786,17 +963,18 @@ main = 0
 
 The engine interns symbols deterministically, hashes CSR index keys with portable 64-bit FNV-1a, and sorts emitted rows canonically, so identical inputs always yield bit-identical `.cpk` interfaces, `.rodata` slabs, and `.o` objects.
 
-## CLI tools and diagnostics
+## CLI tools, editor feedback, and diagnostics
 
 | Command | Purpose |
 | --- | --- |
-| `cinch meta schema [--json]` | Prints schemas, keys, and indices for all active `Table`, `meta/*`, `compiler/*`, and user tables. |
+| `cinch meta schema [--json]` | Prints schemas, keys, and indices for all active `Table`, `TotalTable`, `meta/*`, `compiler/*`, and user tables. |
 | `cinch meta query '<do-expr>' [--format table\|json\|csv]` | Runs an ad-hoc read-only query against cached `.cpk` tables. |
 | `cinch meta inspect <scope/Table> [--filter key=val]` | Prints converged table or lattice rows in canonical order. |
 | `cinch meta explain <Table> <key-or-row>` | Prints the full `DerivationTrace` proof tree (including `compiler/WrapFn` stacks). |
 | `cinch meta graph [--strata] [--dot]` | Prints the table-dependency graph and SCC strata. |
 | `cinch meta stats [--explain-plan <rule>]` | Reports stratum iterations, row counts, join plans, and timing. |
 | `cinch meta diff <git-ref>..<git-ref>` | Computes a semantic diff of converged tables, diagnostics, and wrappers across commits. |
+| `cinch lsp` | Serves live table hovers (converged row counts, `meta insert` counts, `.rodata` CSR keys, sample rows), table CodeLenses, and `[CSR O(1)]` (`[rodata CSR]`) inlay badges on static `.rodata` `XIDT` probes ([Chapter 27](27-language-server.md)). |
 | `cinch check --format sarif` | Emits SARIF 2.1.0 JSON with `codeFlows` paths from `compiler/Diagnostic`. |
 | `cinch fix [--strict]` | Applies compiler-verified `suggest_edit` quick-fixes cleanly. |
 | `cinch test` | Runs `#[test]`, `#[property]`, deriver-emitted tests, and inline `meta test` blocks with `MockReplace`. |
@@ -806,8 +984,11 @@ The engine interns symbols deterministically, hashes CSR index keys with portabl
 | --- | --- |
 | `E-QUERY-STRATIFY` | Negative or aggregate barrier (`none?`, `count`, `group-by`, `sort-by`, `query/to-list`, `query/to-set`) inside a recursive `query` SCC. |
 | `E-META-STRATIFY` | Negative or aggregate edge inside a compile-time `Table Open` / `meta insert` / `meta rule` dependency cycle. |
-| `E-META-TARGET` | `meta insert` target is a dynamic expression rather than a static top-level `Table Open a` binding. |
+| `E-META-TARGET` | `meta insert` target is a dynamic expression rather than a static top-level `Table Open a` or `Table Equiv (a, a)` binding. |
 | `E-META-CONFLICT` | Conflicting unequal rows on the same key in `table/open-keyed`, `#[check-conflicts]` key collision, coherent `Const` collision, or duplicate `exclusive` wrapper. |
+| `E-TABLE-INCOMPLETE` | `table/close-total` omits one or more inhabitants of `Finite k`. |
+| `E-TABLE-KEY-CONFLICT` | `table/close-total` receives conflicting unequal rows for the same inhabitant of `Finite k`. |
+| `E-META-CONVERGENCE` | A compile-time `Table Open` / `Table Equiv` stratum failed to converge within the 128-round limit. |
 | `E-META-ORPHAN` | `compiler/InstanceDecl` violates the orphan rule (neither type nor signature owned). |
 | `E-META-UNHANDLED-DERIVE` | `compiler/DeriveRequest` left unhandled after Step 2b fixed point. |
 | `E-META-HIDDEN-SYMBOL` | Reference to a symbol hidden via `compiler/HideSymbol`. |

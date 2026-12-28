@@ -1,15 +1,21 @@
 -- Meta.Tables: first-class phantom-typed reflection (`Table Closed`) and
 -- compiler sink (`Table Open`) bindings for zero-magic relational `meta` rules.
 
+import algebra/semigroup ((<>))
 import data/array as array
+import data/query (IntoQuery, Query, QuerySequencing, SeqQuery, bind, guard, into-query, none?, pure)
+import data/query as query
 import data/reflect hiding (List)
 import data/table (Closed, Open, Table, from-rodata, open)
+import meta/compiler (diag)
+import relation/eq (Eq)
 
-export MetaCalls
+export MetaCalls (..)
 export modules, types, fields, ctors, functions, instances, source-instances, resolved-instances
 export calls, derive-requests
 export diagnostics, type-decls, instance-decls, value-decls
 export hide-symbols, allow-lints, deny-lints, tests, artifacts, open-variants
+export foreign-key, check-foreign-key
 
 -- Direct function call edge reflected from checked bodies.
 data MetaCalls = {
@@ -82,3 +88,24 @@ artifacts = open
 
 open-variants: Table Open CompilerOpenVariant
 open-variants = open
+
+-- Declarative cross-table referential integrity check (`child.fk -> parent.pk`).
+-- Yields a `CompilerDiagnostic` error for every row in `children` whose `child-fk`
+-- has no matching `parent-pk` row in `parents` (suitable directly for
+-- `meta insert diagnostics (meta/foreign-key "E-FK" .span childTbl .fk parentTbl .pk)`).
+foreign-key: forall fc fp c p k.
+  (iqc: IntoQuery fc, iqp: IntoQuery fp, ek: Eq k) =>
+  String -> (c -> Span) -> fc c -> (c -> k) -> fp p -> (p -> k) -> Query CompilerDiagnostic
+foreign-key code span-fn children child-fk parents parent-pk = do
+  child <- into-query children
+  let fk = child-fk child
+  guard (none? (query/by parent-pk fk parents))
+  pure (diag/error code (span-fn child) ("dangling foreign key reference (" <> code <> ")"))
+
+-- Alias for `foreign-key`.
+check-foreign-key: forall fc fp c p k.
+  (iqc: IntoQuery fc, iqp: IntoQuery fp, ek: Eq k) =>
+  String -> (c -> Span) -> fc c -> (c -> k) -> fp p -> (p -> k) -> Query CompilerDiagnostic
+check-foreign-key code span-fn children child-fk parents parent-pk =
+  foreign-key code span-fn children child-fk parents parent-pk
+

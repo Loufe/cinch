@@ -25,20 +25,28 @@ import data/nat hiding (
 import data/nat as nat
 import data/ordering (EQ, GT, LT, Ordering)
 import data/set as set
-import data/table (Closed, Open, Table, probe-csr, probe-csr-one, rows-list)
+import data/table (
+  Closed, Open, Table, TotalTable, WritableTable, csr-hash-pair, probe-csr, probe-csr-one,
+  probe-csr2, probe-csr2-one, rows-list, total-rows-list
+)
 import relation/eq (Eq, (/=), (==))
 import relation/ord (Ord, (<), (<=), (>), (>=))
 
-export Query, mk-query, query-rows
+export ProofStep (..), ProofTrace (..), Eq_ProofStep, Eq_ProofTrace
+export Query, mk-query, mk-query-with-traces, query-rows, query-traces, labeled
+export explain, trace-steps, explain-all
 export QuerySequencing, SeqQuery, pure, bind
 export IntoQuery, into-query
-export IntoQuery_Query, IntoQuery_List, IntoQuery_Option, IntoQuery_Set, IntoQuery_Table
+export IntoQuery_Query, IntoQuery_List, IntoQuery_Option, IntoQuery_Set, IntoQuery_Table, IntoQuery_TotalTable
 export Semigroup_Query, Monoid_Query, Functor_Query, Applicative_Query, Monad_Query, Foldable_Query
-export empty, singleton, union, each, by, by-index, by-csr, one-by-csr, guard
+export empty, singleton, union, each, by, by-index, by-index2, by-index2-pair
+export by-csr, one-by-csr, by-csr2, one-by-csr2, guard
 export any?, none?, count, one, to-list, to-set
 export min, max, fold, fold-widen, group-by, sort-by
-export solve-nullary-fixpoint, solve-nullary-seminaive, solve-unary-fixpoint, solve-mutual-nullary
-export solve-mutual-unary-a, solve-mutual-unary-b
+export solve-nullary-fixpoint, solve-nullary-fixpoint-named
+export solve-nullary-seminaive, solve-nullary-seminaive-named
+export solve-unary-fixpoint, solve-unary-fixpoint-named
+export solve-mutual-nullary, solve-mutual-unary-a, solve-mutual-unary-b
 export solve-unary-min, solve-unary-max, solve-unary-fold, solve-unary-fold-widen
 export solve-wcoj-triangles, check-insert-types
 
@@ -46,11 +54,85 @@ foreign import ccall "cinch.runtime.slotsNew" slots-new: forall a. U64 -> Array 
 foreign import ccall "cinch.runtime.slotsRead" slots-read: forall a. Array a -> U64 -> a
 foreign import ccall "cinch.runtime.slotsWrite" slots-write: forall a. Array a -> U64 -> a -> Unit
 
--- Relational query carrier (`codata` demand-observed row relation). Rows are
--- maintained in deterministic discovery/canonical order; fixed-point `query`
--- evaluation and `to-list` / `to-set` deduplicate rows.
+-- Single breadth-first first-discovery derivation step for a derived or base fact.
+data ProofStep a = {
+  id: Nat,
+  fact: a,
+  rule: String,
+  depth: Nat,
+  premise-ids: List Nat,
+  premises: List a,
+}
+
+-- Minimal topologically ordered derivation lineage ending at `goal`.
+data ProofTrace a = {
+  goal: a,
+  rule: String,
+  depth: Nat,
+  steps: List (ProofStep a),
+}
+
+list-eq-items: forall a. (ea: Eq a) => List a -> List a -> Bool
+list-eq-items xs ys = case (xs, ys) of
+  (Nil, Nil) -> True
+  (Cons x xr, Cons y yr) -> if x == y then list-eq-items xr yr else False
+  _ -> False
+
+proof-step-eq: forall a. (ea: Eq a) => ProofStep a -> ProofStep a -> Bool
+proof-step-eq x y =
+  x.id == y.id
+    && x.fact == y.fact
+    && x.rule == y.rule
+    && x.depth == y.depth
+    && list-eq-items x.premise-ids y.premise-ids
+    && list-eq-items x.premises y.premises
+
+instance Eq_ProofStep a: (ea: Eq a) => Eq (ProofStep a)
+  (==) x y = proof-step-eq x y
+  (/=) x y = not (proof-step-eq x y)
+
+proof-trace-eq: forall a. (ea: Eq a) => ProofTrace a -> ProofTrace a -> Bool
+proof-trace-eq x y =
+  x.goal == y.goal
+    && x.rule == y.rule
+    && x.depth == y.depth
+    && list-eq-items x.steps y.steps
+
+instance Eq_ProofTrace a: (ea: Eq a) => Eq (ProofTrace a)
+  (==) x y = proof-trace-eq x y
+  (/=) x y = not (proof-trace-eq x y)
+
+-- Monomorphic per-row provenance tag (parallel 1-to-1 with `q-rows` so
+-- polymorphic `SeqQuery.bind` continuations never depend on `b`'s RC class).
+data ProvTag = {
+  pt-rule: String,
+  pt-pids: List Nat,
+}
+
+-- Underlying ordinary `data` carrier holding eager rows plus lazy provenance
+-- and trace thunks (ordinary `.rows` queries pay zero provenance allocation).
+data QueryInner a = {
+  q-rows: List a,
+  q-prov: Unit -> List ProvTag,
+  q-traces: Unit -> List (ProofStep a),
+}
+
+-- 1-field `codata` query carrier (`Query` is a reserved `data` name in Cinch).
 codata Query a = {
-  rows: List a,
+  inner: QueryInner a,
+}
+
+mk-query-raw: forall a.
+  List a ->
+  (Unit -> List ProvTag) ->
+  (Unit -> List (ProofStep a)) ->
+  Query a
+mk-query-raw rs pf tf = Query {
+  inner = QueryInner {
+    q-rows = rs,
+    q-prov = pf,
+    q-traces = tf,
+  },
 }
 
 -- Sequencing provider for `do` blocks whose expected type is `Query a`.
@@ -58,11 +140,66 @@ signature QuerySequencing
   pure: forall a. a -> Query a
   bind: forall a b. Query a -> (a -> Query b) -> Query b
 
+#[decreases(n)]
+default-prov-tags: Nat -> List ProvTag
+default-prov-tags n =
+  if n == 0 then Nil
+  else Cons (ProvTag { pt-rule = "", pt-pids = Nil }) (default-prov-tags (n - 1))
+
+default-base-steps: forall a. String -> List a -> Nat -> List (ProofStep a)
+default-base-steps lbl xs idx = case xs of
+  Nil -> Nil
+  Cons x rest ->
+    let s = ProofStep {
+          id = idx,
+          fact = x,
+          rule = lbl,
+          depth = 0,
+          premise-ids = Nil,
+          premises = Nil,
+        } in
+    Cons s (default-base-steps lbl rest (idx + 1))
+
 mk-query: forall a. List a -> Query a
-mk-query xs = Query { rows = xs }
+mk-query xs = mk-query-raw xs (\() -> default-prov-tags (list/length-nat xs)) (\() -> Nil)
+
+mk-query-with-traces: forall a. List a -> List (ProofStep a) -> Query a
+mk-query-with-traces xs trs = mk-query-raw xs (\() -> default-prov-tags (list/length-nat xs)) (\() -> trs)
 
 query-rows: forall a. Query a -> List a
-query-rows q = q.rows
+query-rows q = q.inner.q-rows
+
+query-prov: forall a. Query a -> List ProvTag
+query-prov q = q.inner.q-prov ()
+
+query-traces: forall a. Query a -> List (ProofStep a)
+query-traces q = q.inner.q-traces ()
+
+relabel-tag: String -> ProvTag -> ProvTag
+relabel-tag lbl t = ProvTag {
+  pt-rule = if t.pt-rule == "" then lbl else t.pt-rule,
+  pt-pids = t.pt-pids,
+}
+
+relabel-step: forall a. String -> ProofStep a -> ProofStep a
+relabel-step lbl s = ProofStep {
+  id = s.id,
+  fact = s.fact,
+  rule = if s.rule == "fact" then lbl else s.rule,
+  depth = s.depth,
+  premise-ids = s.premise-ids,
+  premises = s.premises,
+}
+
+-- Tag a rule or comprehension branch with a human-readable provenance label.
+labeled: forall a. String -> Query a -> Query a
+labeled lbl q = mk-query-raw
+  (query-rows q)
+  (\() -> list/map (relabel-tag lbl) (query-prov q))
+  (\() ->
+    let trs = query-traces q in
+    if list/is-empty trs then default-base-steps lbl (query-rows q) 0
+    else list/map (relabel-step lbl) trs)
 
 empty: forall a. Query a
 empty = mk-query Nil
@@ -71,18 +208,64 @@ singleton: forall a. a -> Query a
 singleton x = mk-query (Cons x Nil)
 
 union: forall a. Query a -> Query a -> Query a
-union a b = mk-query (list/append (query-rows a) (query-rows b))
+union a b = mk-query-raw
+  (list/append (query-rows a) (query-rows b))
+  (\() -> list/append (query-prov a) (query-prov b))
+  (\() -> list/append (query-traces a) (query-traces b))
 
 query-map: forall a b. (a -> b) -> Query a -> Query b
-query-map f q = mk-query (list/map f (query-rows q))
+query-map f q =
+  let rs = list/map f (query-rows q) in
+  mk-query-raw
+    rs
+    (\() -> query-prov q)
+    (\() -> Nil)
 
 query-bind-list: forall a b. List a -> (a -> Query b) -> List b
 query-bind-list xs k = case xs of
   Nil -> Nil
   Cons x rest -> list/append (query-rows (k x)) (query-bind-list rest k)
 
+nat-in-list: Nat -> List Nat -> Bool
+nat-in-list n xs = case xs of
+  Nil -> False
+  Cons y rest -> if n == y then True else nat-in-list n rest
+
+append-dedup-nats: List Nat -> List Nat -> List Nat
+append-dedup-nats xs ys = case ys of
+  Nil -> xs
+  Cons y rest ->
+    if nat-in-list y xs then append-dedup-nats xs rest
+    else append-dedup-nats (list/append xs (Cons y Nil)) rest
+
+merge-prov-tag: ProvTag -> ProvTag -> ProvTag
+merge-prov-tag t1 t2 = ProvTag {
+  pt-rule = if t2.pt-rule /= "" then t2.pt-rule else t1.pt-rule,
+  pt-pids = append-dedup-nats t1.pt-pids t2.pt-pids,
+}
+
+query-bind-prov: forall a b. List a -> List ProvTag -> (a -> Query b) -> List ProvTag
+query-bind-prov xs tags k = case xs of
+  Nil -> Nil
+  Cons x rest-x ->
+    let (t1, rest-t) = case tags of
+          Cons h tl -> (h, tl)
+          Nil -> (ProvTag { pt-rule = "", pt-pids = Nil }, Nil) in
+    let sub-q = k x in
+    let raw-sub-tags = query-prov sub-q in
+    let sub-tags =
+          if list/is-empty raw-sub-tags then default-prov-tags (list/length-nat (query-rows sub-q))
+          else raw-sub-tags in
+    let inner = list/map (merge-prov-tag t1) sub-tags in
+    list/append inner (query-bind-prov rest-x rest-t k)
+
 query-bind: forall a b. Query a -> (a -> Query b) -> Query b
-query-bind q k = mk-query (query-bind-list (query-rows q) k)
+query-bind q k =
+  let rs = query-bind-list (query-rows q) k in
+  mk-query-raw
+    rs
+    (\() -> query-bind-prov (query-rows q) (query-prov q) k)
+    (\() -> Nil)
 
 instance SeqQuery: QuerySequencing
   pure x = singleton x
@@ -124,7 +307,7 @@ instance Foldable_Query: Foldable Query
   fold-until step z q = query-fold-until-list step z (query-rows q)
 
 -- ---------------------------------------------------------------------------
--- Coherent disjoint query input sources (`Query`, `List`, `Option`, `Table`)
+-- Coherent disjoint query input sources (`Query`, `List`, `Option`, `Table`, `TotalTable`)
 -- ---------------------------------------------------------------------------
 
 signature IntoQuery (f: Type -> Type)
@@ -147,16 +330,12 @@ instance IntoQuery_Set: IntoQuery set/Set
 instance IntoQuery_Table mode: IntoQuery (Table mode)
   into-query tbl = mk-query (rows-list tbl)
 
--- Draw each element of any `Foldable` (`Table mode`, `List`, `Set`, `Option`, `Array`).
+instance IntoQuery_TotalTable k: IntoQuery (TotalTable k)
+  into-query tbl = mk-query (total-rows-list tbl)
+
+-- Draw each element of any `Foldable` (`Table mode`, `TotalTable k`, `List`, `Set`, `Option`, `Array`).
 each: forall f a. (fold: Foldable f) => f a -> Query a
 each xs = mk-query (foldable/to-list xs)
-
--- Filter / probe a query source where `proj row == want` (works with `.field`
--- optics, `.a.b` paths, and composite-key lambdas `(\r -> (r.k1, r.k2))`).
--- The compiler may index a qualified probe over a known static table.
-by: forall f a k. (iq: IntoQuery f, ek: Eq k) => (a -> k) -> k -> f a -> Query a
-by proj want src =
-  mk-query (filter-by-eq proj want (query-rows (into-query src)) Nil)
 
 filter-by-eq: forall a k. (ek: Eq k) => (a -> k) -> k -> List a -> List a -> List a
 filter-by-eq proj want xs acc = case xs of
@@ -165,19 +344,65 @@ filter-by-eq proj want xs acc = case xs of
     if proj r == want then filter-by-eq proj want rest (Cons r acc)
     else filter-by-eq proj want rest acc
 
--- Keep the key expression single-use when lowering a static probe.
+filter-prov-by-eq: forall a k. (ek: Eq k) => (a -> k) -> k -> List a -> List ProvTag -> List ProvTag -> List ProvTag
+filter-prov-by-eq proj want xs tags acc = case xs of
+  Nil -> list/reverse acc
+  Cons r rest-r ->
+    let (tag, rest-t) = case tags of
+          Cons h tl -> (h, tl)
+          Nil -> (ProvTag { pt-rule = "", pt-pids = Nil }, Nil) in
+    if proj r == want then filter-prov-by-eq proj want rest-r rest-t (Cons tag acc)
+    else filter-prov-by-eq proj want rest-r rest-t acc
+
+-- Filter / probe a query source where `proj row == want` (works with `.field`
+-- optics, `.a.b` paths, and composite-key lambdas `(\r -> (r.k1, r.k2))`).
+-- The compiler may index a qualified probe over a known static `.rodata` table.
+by: forall f a k. (iq: IntoQuery f, ek: Eq k) => (a -> k) -> k -> f a -> Query a
+by proj want src =
+  let q = into-query src in
+  mk-query-raw
+    (filter-by-eq proj want (query-rows q) Nil)
+    (\() -> filter-prov-by-eq proj want (query-rows q) (query-prov q) Nil)
+    (\() -> filter-by-eq (\s -> proj s.fact) want (query-traces q) Nil)
+
+-- Keep the key expression single-use when lowering a 1-column static `.rodata` probe.
 by-index: forall mode a k. (ek: Eq k) => String -> (k -> U64) -> (a -> k) -> k -> Table mode a -> Query a
 by-index col hash-key proj want tbl = by-csr col (hash-key want) proj want tbl
+
+-- Keep both key expressions single-use (and zero-tuple-alloc) when lowering a 2-column static `.rodata` probe.
+by-index2: forall mode a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  String -> (k1 -> U64) -> (k2 -> U64) -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> Table mode a -> Query a
+by-index2 col hk1 hk2 proj1 want1 proj2 want2 tbl =
+  by-csr2 col (csr-hash-pair (hk1 want1) (hk2 want2)) proj1 want1 proj2 want2 tbl
+
+-- Keep an arbitrary pair expression single-use when lowering a 2-column static `.rodata` probe.
+by-index2-pair: forall mode a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  String -> (k1 -> U64) -> (k2 -> U64) -> (a -> k1) -> (a -> k2) -> (k1, k2) -> Table mode a -> Query a
+by-index2-pair col hk1 hk2 proj1 proj2 want tbl = case want of
+  (w1, w2) -> by-csr2 col (csr-hash-pair (hk1 w1) (hk2 w2)) proj1 w1 proj2 w2 tbl
 
 -- Explicit probe with a precomputed hash.
 by-csr: forall mode a k. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> Table mode a -> Query a
 by-csr col kh proj want tbl = mk-query (probe-csr col kh proj want tbl)
 
--- Specialized zero-list-allocation O(1) single-row `.rodata` lookup (`query/one` fusion).
+-- Specialized zero-list-allocation O(1) single-row `.rodata` lookup.
 one-by-csr: forall mode a k b. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> (a -> b) -> Table mode a -> Option b
 one-by-csr col kh proj want map-fn tbl = case probe-csr-one col kh proj want tbl of
   None -> None
   Some row -> Some (map-fn row)
+
+-- Specialized O(1) composite 2-column `.rodata` / CSR hash-indexed probe (zero tuple allocation).
+by-csr2: forall mode a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  String -> U64 -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> Table mode a -> Query a
+by-csr2 col kh proj1 want1 proj2 want2 tbl = mk-query (probe-csr2 col kh proj1 want1 proj2 want2 tbl)
+
+-- Specialized zero-allocation single-row composite 2-column `.rodata` lookup.
+one-by-csr2: forall mode a k1 k2 b. (ek1: Eq k1, ek2: Eq k2) =>
+  String -> U64 -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> (a -> b) -> Table mode a -> Option b
+one-by-csr2 col kh proj1 want1 proj2 want2 map-fn tbl =
+  case probe-csr2-one col kh proj1 want1 proj2 want2 tbl of
+    None -> None
+    Some row -> Some (map-fn row)
 
 -- Filter rows at this point in the comprehension.
 guard: Bool -> Query Unit
@@ -329,10 +554,83 @@ nullary-plain-loop fuel step-fn total =
     if list/is-empty next-delta then total
     else nullary-plain-loop (fuel - 1) step-fn (list/append total next-delta)
 
+-- ---------------------------------------------------------------------------
+-- Breadth-first first-discovery provenance tracking & `explain` / `trace-steps`
+-- ---------------------------------------------------------------------------
+
+step-has-fact: forall a. (ea: Eq a) => a -> List (ProofStep a) -> Bool
+step-has-fact want steps = case steps of
+  Nil -> False
+  Cons s rest -> if s.fact == want then True else step-has-fact want rest
+
+lookup-step-by-id: forall a. Nat -> List (ProofStep a) -> Option (ProofStep a)
+lookup-step-by-id target-id steps = case steps of
+  Nil -> None
+  Cons s rest -> if s.id == target-id then Some s else lookup-step-by-id target-id rest
+
+lookup-step-facts: forall a. List Nat -> List (ProofStep a) -> List a
+lookup-step-facts pids steps = case pids of
+  Nil -> Nil
+  Cons pid rest -> case lookup-step-by-id pid steps of
+    Some s -> Cons s.fact (lookup-step-facts rest steps)
+    None -> lookup-step-facts rest steps
+
+mk-premise-rel: forall a. List (ProofStep a) -> Query a
+mk-premise-rel steps = mk-query-raw
+  (list/map (\s -> s.fact) steps)
+  (\() -> list/map (\s -> ProvTag { pt-rule = "", pt-pids = Cons s.id Nil }) steps)
+  (\() -> steps)
+
+collect-new-steps: forall a. (ea: Eq a) =>
+  String -> Nat -> Nat -> List (ProofStep a) -> List a -> List ProvTag -> List (ProofStep a) ->
+  (List (ProofStep a), Nat)
+collect-new-steps default-rule depth next-id existing cand-rows cand-tags rev-added = case cand-rows of
+  Nil -> (list/reverse rev-added, next-id)
+  Cons fval rest-r ->
+    let (tag, rest-t) = case cand-tags of
+          Cons h tl -> (h, tl)
+          Nil -> (ProvTag { pt-rule = "", pt-pids = Nil }, Nil) in
+    if step-has-fact fval existing || step-has-fact fval rev-added then
+      collect-new-steps default-rule depth next-id existing rest-r rest-t rev-added
+    else
+      let rule-name = if tag.pt-rule /= "" then tag.pt-rule else default-rule in
+      let prems = lookup-step-facts tag.pt-pids existing in
+      let step = ProofStep {
+            id = next-id,
+            fact = fval,
+            rule = rule-name,
+            depth = depth,
+            premise-ids = tag.pt-pids,
+            premises = prems,
+          } in
+      collect-new-steps default-rule depth (next-id + 1) existing rest-r rest-t (Cons step rev-added)
+
+#[decreases(fuel)]
+plain-trace-loop: forall a. (ea: Eq a) =>
+  Nat -> String -> (Query a -> Query a) -> List (ProofStep a) -> Nat -> Nat -> List (ProofStep a)
+plain-trace-loop fuel label step-fn steps next-id depth =
+  if fuel == 0 then steps
+  else
+    let out-q = step-fn (mk-premise-rel steps) in
+    let def-rule = if depth == 0 then label <> ":base" else label <> ":step" in
+    case collect-new-steps def-rule depth next-id steps (query-rows out-q) (query-prov out-q) Nil of
+      (added, next-id2) ->
+        if list/is-empty added then steps
+        else plain-trace-loop (fuel - 1) label step-fn (list/append steps added) next-id2 (depth + 1)
+
+-- Named least-fixed-point solver recording breadth-first derivation provenance on demand.
+solve-nullary-fixpoint-named: forall a. (ea: Eq a) => String -> Nat -> (Query a -> Query a) -> Query a
+solve-nullary-fixpoint-named label max-iters step-fn =
+  let rs = nullary-plain-loop max-iters step-fn Nil in
+  mk-query-raw
+    rs
+    (\() -> default-prov-tags (list/length-nat rs))
+    (\() -> plain-trace-loop max-iters label step-fn Nil 0 0)
+
 -- General least-fixed-point solver for unparameterized `query q: Query a`.
 solve-nullary-fixpoint: forall a. (ea: Eq a) => Nat -> (Query a -> Query a) -> Query a
 solve-nullary-fixpoint max-iters step-fn =
-  mk-query (nullary-plain-loop max-iters step-fn Nil)
+  solve-nullary-fixpoint-named "query" max-iters step-fn
 
 #[decreases(fuel)]
 nullary-seminaive-loop: forall a. (ea: Eq a) => Nat -> (Query a -> Query a -> Query a) -> List a -> List a -> List a
@@ -344,11 +642,42 @@ nullary-seminaive-loop fuel step-fn total delta =
     if list/is-empty next-delta then total
     else nullary-seminaive-loop (fuel - 1) step-fn (list/append total next-delta) next-delta
 
+#[decreases(fuel)]
+seminaive-trace-loop: forall a. (ea: Eq a) =>
+  Nat -> String -> (Query a -> Query a -> Query a) ->
+  List (ProofStep a) -> List (ProofStep a) -> Nat -> Nat -> List (ProofStep a)
+seminaive-trace-loop fuel label step-fn total-steps delta-steps next-id depth =
+  if fuel == 0 || list/is-empty delta-steps then total-steps
+  else
+    let out-q = step-fn (mk-premise-rel total-steps) (mk-premise-rel delta-steps) in
+    case collect-new-steps (label <> ":step") depth next-id total-steps (query-rows out-q) (query-prov out-q) Nil of
+      (added, next-id2) ->
+        if list/is-empty added then total-steps
+        else seminaive-trace-loop (fuel - 1) label step-fn (list/append total-steps added) added next-id2 (depth + 1)
+
+run-seminaive-traces: forall a. (ea: Eq a) =>
+  String -> Nat -> Query a -> (Query a -> Query a -> Query a) -> List (ProofStep a)
+run-seminaive-traces label max-iters base-q step-fn =
+  let base-tags = list/map (\t -> ProvTag { pt-rule = t.pt-rule, pt-pids = Nil }) (query-prov base-q) in
+  case collect-new-steps (label <> ":base") 0 0 Nil (query-rows base-q) base-tags Nil of
+    (base-steps, next-id) ->
+      seminaive-trace-loop max-iters label step-fn base-steps base-steps next-id 1
+
+-- Named Bancilhon semi-naive fixed-point solver recording breadth-first provenance on demand.
+solve-nullary-seminaive-named: forall a. (ea: Eq a) =>
+  String -> Nat -> Query a -> (Query a -> Query a -> Query a) -> Query a
+solve-nullary-seminaive-named label max-iters base-q step-fn =
+  let init = dedup-rows (query-rows base-q) Nil in
+  let rs = nullary-seminaive-loop max-iters step-fn init init in
+  mk-query-raw
+    rs
+    (\() -> default-prov-tags (list/length-nat rs))
+    (\() -> run-seminaive-traces label max-iters base-q step-fn)
+
 -- Bancilhon multi-premise semi-naive fixed-point solver for unparameterized `query q: Query a`.
 solve-nullary-seminaive: forall a. (ea: Eq a) => Nat -> Query a -> (Query a -> Query a -> Query a) -> Query a
 solve-nullary-seminaive max-iters base-q step-fn =
-  let init = dedup-rows (query-rows base-q) Nil in
-  mk-query (nullary-seminaive-loop max-iters step-fn init init)
+  solve-nullary-seminaive-named "query" max-iters base-q step-fn
 
 #[decreases(fuel)]
 mutual-nullary-loop: forall a b. (ea: Eq a, eb: Eq b) => Nat -> (Query a -> Query b -> Query a) -> (Query a -> Query b -> Query b) -> List a -> List b -> (List a, List b)
@@ -428,14 +757,208 @@ unary-demand-loop fuel body-step demands store =
       (False, _, final-store) -> final-store
       (True, next-demands, next-store) -> unary-demand-loop (fuel - 1) body-step next-demands next-store
 
+lookup-trace-ans: forall k v. (ek: Eq k) => k -> List (k, List (ProofStep v)) -> List (ProofStep v)
+lookup-trace-ans key store = case store of
+  Nil -> Nil
+  Cons (sk, stps) rest -> if key == sk then stps else lookup-trace-ans key rest
+
+replace-trace-ans: forall k v. (ek: Eq k) => k -> List (ProofStep v) -> List (k, List (ProofStep v)) -> List (k, List (ProofStep v))
+replace-trace-ans key steps store = case store of
+  Nil -> Cons (key, steps) Nil
+  Cons (sk, stps) rest ->
+    if key == sk then Cons (sk, steps) rest
+    else Cons (sk, stps) (replace-trace-ans key steps rest)
+
+max-premise-depth: forall a. List Nat -> List (ProofStep a) -> Nat -> Nat
+max-premise-depth pids all-steps best = case pids of
+  Nil -> best
+  Cons pid rest ->
+    let d = case lookup-step-by-id pid all-steps of
+          Some s -> s.depth + 1
+          None -> 1 in
+    max-premise-depth rest all-steps (if d > best then d else best)
+
+collect-unary-steps: forall v. (ev: Eq v) =>
+  String -> Nat -> List (ProofStep v) -> List (ProofStep v) -> List v -> List ProvTag -> List (ProofStep v) ->
+  (List (ProofStep v), Nat)
+collect-unary-steps label next-id key-existing all-steps cand-rows cand-tags rev-added = case cand-rows of
+  Nil -> (list/reverse rev-added, next-id)
+  Cons fval rest-r ->
+    let (tag, rest-t) = case cand-tags of
+          Cons h tl -> (h, tl)
+          Nil -> (ProvTag { pt-rule = "", pt-pids = Nil }, Nil) in
+    if step-has-fact fval key-existing || step-has-fact fval rev-added then
+      collect-unary-steps label next-id key-existing all-steps rest-r rest-t rev-added
+    else
+      let is-base = list/is-empty tag.pt-pids in
+      let rule-name = if tag.pt-rule /= "" then tag.pt-rule else if is-base then label <> ":base" else label <> ":step" in
+      let depth = if is-base then 0 else max-premise-depth tag.pt-pids all-steps 1 in
+      let prems = lookup-step-facts tag.pt-pids all-steps in
+      let step = ProofStep {
+            id = next-id,
+            fact = fval,
+            rule = rule-name,
+            depth = depth,
+            premise-ids = tag.pt-pids,
+            premises = prems,
+          } in
+      collect-unary-steps label (next-id + 1) key-existing all-steps rest-r rest-t (Cons step rev-added)
+
+eval-demanded-traces: forall k v. (ek: Eq k, ev: Eq v) =>
+  String -> ((k -> Query v) -> k -> Query v) -> List k -> List k ->
+  List (k, List (ProofStep v)) -> List (ProofStep v) -> Nat -> Bool ->
+  (Bool, List k, List (k, List (ProofStep v)), List (ProofStep v), Nat)
+eval-demanded-traces label body-step keys all-demands store all-steps next-id changed = case keys of
+  Nil -> (changed, all-demands, store, all-steps, next-id)
+  Cons key rest ->
+    let cell = new-demand-cell Nil in
+    let oracle = \qk ->
+          let _ = record-demand cell qk in
+          mk-premise-rel (lookup-trace-ans qk store) in
+    let out-q = body-step oracle key in
+    let sub-demands = list/reverse (slots-read cell 0) in
+    let new-demands = diff-new sub-demands all-demands Nil in
+    let next-demands = list/append all-demands new-demands in
+    let key-prev = lookup-trace-ans key store in
+    case collect-unary-steps label next-id key-prev all-steps (query-rows out-q) (query-prov out-q) Nil of
+      (added, next-id2) ->
+        let did-add = not (list/is-empty added) in
+        let next-store = if did-add then replace-trace-ans key (list/append key-prev added) store else store in
+        let next-all = if did-add then list/append all-steps added else all-steps in
+        let did-chg = changed || did-add || not (list/is-empty new-demands) in
+        eval-demanded-traces label body-step rest next-demands next-store next-all next-id2 did-chg
+
+#[decreases(fuel)]
+unary-trace-loop: forall k v. (ek: Eq k, ev: Eq v) =>
+  Nat -> String -> ((k -> Query v) -> k -> Query v) -> List k ->
+  List (k, List (ProofStep v)) -> List (ProofStep v) -> Nat ->
+  (List (k, List (ProofStep v)), List (ProofStep v))
+unary-trace-loop fuel label body-step demands store all-steps next-id =
+  if fuel == 0 then (store, all-steps)
+  else
+    case eval-demanded-traces label body-step demands demands store all-steps next-id False of
+      (False, _, final-store, final-all, _) -> (final-store, final-all)
+      (True, next-demands, next-store, next-all, next-id2) ->
+        unary-trace-loop (fuel - 1) label body-step next-demands next-store next-all next-id2
+
+#[decreases(fuel)]
+collect-ancestor-ids: forall a. Nat -> List Nat -> List (ProofStep a) -> List Nat -> List Nat
+collect-ancestor-ids fuel frontier all-steps visited =
+  if fuel == 0 then visited
+  else case frontier of
+    Nil -> visited
+    Cons fid rest ->
+      if nat-in-list fid visited then collect-ancestor-ids (fuel - 1) rest all-steps visited
+      else
+        let prems = case lookup-step-by-id fid all-steps of
+              Some s -> s.premise-ids
+              None -> Nil in
+        collect-ancestor-ids (fuel - 1) (list/append prems rest) all-steps (Cons fid visited)
+
+filter-steps-by-ids: forall a. List Nat -> List (ProofStep a) -> List (ProofStep a)
+filter-steps-by-ids wanted steps = case steps of
+  Nil -> Nil
+  Cons s rest ->
+    if nat-in-list s.id wanted then Cons s (filter-steps-by-ids wanted rest)
+    else filter-steps-by-ids wanted rest
+
+ancestor-fuel-for: forall a. List (ProofStep a) -> Nat
+ancestor-fuel-for steps =
+  let n = list/length-nat steps + 2 in
+  n * n
+
+run-unary-traces: forall k v. (ek: Eq k, ev: Eq v) =>
+  String -> Nat -> k -> ((k -> Query v) -> k -> Query v) -> List (ProofStep v)
+run-unary-traces label max-iters seed-key body-step =
+  case unary-trace-loop max-iters label body-step (Cons seed-key Nil) Nil Nil 0 of
+    (tstore, all-steps) ->
+      let seed-steps = lookup-trace-ans seed-key tstore in
+      let seed-ids = list/map (\s -> s.id) seed-steps in
+      let needed = collect-ancestor-ids (ancestor-fuel-for all-steps) seed-ids all-steps Nil in
+      let non-seed = filter-steps-by-ids needed (list/filter (\s -> not (nat-in-list s.id seed-ids)) all-steps) in
+      list/append non-seed seed-steps
+
+solve-unary-fixpoint-named: forall k v. (ek: Eq k, ev: Eq v) =>
+  String -> Nat -> k -> ((k -> Query v) -> k -> Query v) -> Query v
+solve-unary-fixpoint-named label max-iters seed-key body-step =
+  let final-store = unary-demand-loop max-iters body-step (Cons seed-key Nil) Nil in
+  let rs = lookup-ans seed-key final-store in
+  mk-query-raw
+    rs
+    (\() -> default-prov-tags (list/length-nat rs))
+    (\() -> run-unary-traces label max-iters seed-key body-step)
+
 solve-unary-fixpoint: forall k v. (ek: Eq k, ev: Eq v) => Nat -> k -> ((k -> Query v) -> k -> Query v) -> Query v
 solve-unary-fixpoint max-iters seed-key body-step =
-  let final-store = unary-demand-loop max-iters body-step (Cons seed-key Nil) Nil in
-  mk-query (lookup-ans seed-key final-store)
+  solve-unary-fixpoint-named "query" max-iters seed-key body-step
 
--- Typechecking witness for `meta insert target rows`: enforces phantom
--- `Table Open a` on `target` and `IntoQuery f` on `rows : f a`.
-check-insert-types: forall f a. (iq: IntoQuery f) => Table Open a -> f a -> Unit
+find-last-goal-step: forall a. (ea: Eq a) => a -> List (ProofStep a) -> Option (ProofStep a) -> Option (ProofStep a)
+find-last-goal-step want steps found = case steps of
+  Nil -> found
+  Cons s rest ->
+    if s.fact == want then find-last-goal-step want rest (Some s)
+    else find-last-goal-step want rest found
+
+lineage-for-step: forall a. ProofStep a -> List (ProofStep a) -> List (ProofStep a)
+lineage-for-step goal-step all-steps =
+  let needed = collect-ancestor-ids (ancestor-fuel-for all-steps) (Cons goal-step.id Nil) all-steps Nil in
+  filter-steps-by-ids needed all-steps
+
+effective-traces: forall a. Query a -> List (ProofStep a)
+effective-traces q =
+  let trs = query-traces q in
+  if list/is-empty trs then default-base-steps "fact" (query-rows q) 0
+  else trs
+
+-- Minimal topologically ordered breadth-first derivation steps for `goal` in `src`
+-- (`Nil` when `goal` was not derived by `src`).
+trace-steps: forall f a. (iq: IntoQuery f, ea: Eq a) => a -> f a -> List (ProofStep a)
+trace-steps goal src =
+  let all-steps = effective-traces (into-query src) in
+  case find-last-goal-step goal all-steps None of
+    None -> Nil
+    Some goal-step -> lineage-for-step goal-step all-steps
+
+-- Explain how `goal` was first discovered during semi-naive evaluation of `src`.
+explain: forall f a. (iq: IntoQuery f, ea: Eq a) => a -> f a -> Option (ProofTrace a)
+explain goal src =
+  let all-steps = effective-traces (into-query src) in
+  case find-last-goal-step goal all-steps None of
+    None -> None
+    Some goal-step ->
+      Some (ProofTrace {
+        goal = goal-step.fact,
+        rule = goal-step.rule,
+        depth = goal-step.depth,
+        steps = lineage-for-step goal-step all-steps,
+      })
+
+explain-each-fact: forall a. List a -> List (ProofStep a) -> (a -> a -> Bool) -> List (ProofTrace a)
+explain-each-fact facts all-steps eq-fn = case facts of
+  Nil -> Nil
+  Cons g rest ->
+    let find-g = list/foldl (\acc s -> if eq-fn s.fact g then Some s else acc) None all-steps in
+    case find-g of
+      None -> explain-each-fact rest all-steps eq-fn
+      Some gs ->
+        let tr = ProofTrace {
+              goal = gs.fact,
+              rule = gs.rule,
+              depth = gs.depth,
+              steps = lineage-for-step gs all-steps,
+            } in
+        Cons tr (explain-each-fact rest all-steps eq-fn)
+
+-- Explain every distinct row produced by `src` in discovery order.
+explain-all: forall f a. (iq: IntoQuery f, ea: Eq a) => f a -> List (ProofTrace a)
+explain-all src =
+  let q = into-query src in
+  let distinct = dedup-rows (query-rows q) Nil in
+  explain-each-fact distinct (effective-traces q) (\x y -> x == y)
+
+-- Typechecking witness for `meta insert target rows`: enforces `WritableTable mode`
+-- (`Table Open a` or `Table Equiv (a, a)`, rejecting `Table Closed a`) and `IntoQuery f`.
+check-insert-types: forall mode f a. (wt: WritableTable mode, iq: IntoQuery f) => Table mode a -> f a -> Unit
 check-insert-types _ _ = ()
 
 -- Demand-driven tabulated semi-naive solver for a 2-relation mutually recursive
