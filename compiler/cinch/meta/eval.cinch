@@ -21,6 +21,9 @@ import cinch/meta/types (
   table-insert-row, table-insert-val, table-rows, table-vals
 )
 import cinch/nominal (names-definition)
+import cinch/rel/equiv (
+  meta-equiv-classes, meta-equiv-from-pairs, meta-equiv-rep, meta-same-equiv
+)
 import cinch/resolve (source-binding-scopes)
 import cinch/resolve/scope (Binding, GlobalId)
 import cinch/soa/index (u64-to-nat-clamped)
@@ -52,7 +55,7 @@ import text/scan (
 import text/show (int-to-string, nat-to-string)
 
 export MetaFnEnv (..), MetaEvalState (..)
-export apply-meta-val, build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body
+export apply-meta-val, build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body, match-pat
 export dedup-meta-vals, visible-definitions
 export kebab-case-str, pascal-case-str
 
@@ -782,6 +785,9 @@ is-zero-arg-builtin name =
     || name == "table/open"
     || name == "data/table/open"
     || name == "data/table.open"
+    || name == "table/open-equiv"
+    || name == "data/table/open-equiv"
+    || name == "data/table.open-equiv"
     || name == "query/empty"
     || name == "data/query/empty"
     || name == "data/query.empty"
@@ -799,6 +805,7 @@ builtin-arity name =
   else if elem name meta-words-binary || elem name meta-library-binary then Some 2
   else if elem name meta-words-ternary || elem name meta-library-ternary then Some 3
   else if name == "diag.fix" || name == "diag/fix" then Some 4
+  else if elem name meta-library-senary then Some 6
   else None
 
 -- The evaluator's own words, by the number of arguments each takes.
@@ -828,13 +835,14 @@ meta-library-unary =
   , "data/reflect.module-path-name", "data/reflect.type-expr-text", "meta/compiler.text", "meta/compiler.kebab-case", "meta/compiler.pascal-case"
   , "text/show.show", "text/show.int-to-string", "text/show.nat-to-string", "data/string.from-nat", "data/string.from-int"
   , "data/string.concat-all", "data/string.pack", "data/string.unpack", "data/string.sb-is-empty", "data/list.is-empty", "data/table.is-empty"
-  , "data/string.length", "data/list.length", "category/foldable.length", "data/table.size", "data/char.is-ascii-digit"
+  , "data/string.length", "data/list.length", "category/foldable.length", "data/table.size", "data/table.total-size", "data/char.is-ascii-digit"
   , "data/char.is-ascii-upper", "data/char.is-ascii-lower", "data/char.is-ascii-alpha-numeric", "data/char.to-lower-ascii"
   , "data/char.to-upper-ascii", "data/bool.not", "data/option.is-some", "data/option.is-none", "data/option.to-list"
   , "category/foldable.to-list", "data/query.to-list", "data/query.to-set", "data/table.to-list", "data/table.rows-list"
+  , "data/table.total-to-table", "data/table.total-rows-list", "data/table.equiv-from-pairs", "data/table.equiv-classes"
   , "data/table.close", "data/table.from-list", "data/table.open-keyed"
   , "data/query.each", "data/query.singleton", "data/query.into-query", "data/query.one", "data/query.any?", "data/query.none?"
-  , "data/query.count", "data/result.results", "data/list.length-nat", "data/list.reverse", "data/list.count"
+  , "data/query.count", "data/query.explain-all", "data/result.results", "data/list.length-nat", "data/list.reverse", "data/list.count"
   , "function/combinators.fst", "function/combinators.snd", "data/array.from-list"
   ]
 
@@ -846,12 +854,19 @@ meta-library-binary =
   , "category/foldable.find", "data/list.any", "category/foldable.any", "data/list.all", "category/foldable.all"
   , "data/list.partition", "data/list.drop", "data/list.take", "data/list.nth", "data/list.zip", "data/list.append"
   , "data/list.sort-by", "data/query.sort-by", "data/query.group-by", "data/query.union", "data/table.member", "data/list.lookup"
+  , "data/table.close-total", "data/table.lookup-total", "data/table.equiv-rep"
+  , "data/query.labeled", "data/query.explain", "data/query.trace-steps"
   ]
 
 meta-library-ternary: List String
 meta-library-ternary =
   ["data/list.foldl", "category/foldable.foldl", "data/list.foldr", "category/foldable.foldr", "data/list.zip-with"
-  , "data/reflect.attr-keyed", "data/query.by"
+  , "data/reflect.attr-keyed", "data/query.by", "data/table.same-equiv?"
+  ]
+
+meta-library-senary: List String
+meta-library-senary =
+  ["meta/tables.foreign-key", "meta/tables.check-foreign-key"
   ]
 
 -- A library definition can have a source body and a primitive interpretation
@@ -876,7 +891,9 @@ builtin-named name = case builtin-arity name of
     Some identity -> Some identity
     None -> (case find (names-definition name) meta-library-binary of
       Some identity -> Some identity
-      None -> find (names-definition name) meta-library-ternary))
+      None -> (case find (names-definition name) meta-library-ternary of
+        Some identity -> Some identity
+        None -> find (names-definition name) meta-library-senary)))
 
 builtin-ready: String -> List MetaVal -> Bool
 builtin-ready name args =
@@ -913,7 +930,7 @@ apply-builtin fuel st name args =
     _ -> (MVUnit, st)
   else if name == "current-module" then (MVModulePath (site.site-module), st)
   else if name == "current-span" then (span-of-site (site.site-span), st)
-  else if elem name ["table/open", "data/table/open", "data/table.open", "query/empty", "data/query/empty", "data/query.empty"] then
+  else if elem name ["table/open", "data/table/open", "data/table.open", "table/open-equiv", "data/table/open-equiv", "data/table.open-equiv", "query/empty", "data/query/empty", "data/query.empty"] then
     (MVList [], st)
   else if name == "data/symbol.intern" || name == "name-to-sym" then case args of
     [MVString s] -> (MVSymbol s, st)
@@ -989,17 +1006,57 @@ apply-builtin fuel st name args =
     [key, MVList entries] -> (MVOption (lookup-meta key entries), st)
     _ -> (MVUnit, st)
   else if name == "data/list.reverse" then case args of [MVList xs] -> (MVList (reverse xs), st); _ -> (MVList [], st)
-  else if name == "data/list.length-nat" || elem name ["data/string.length", "data/list.length", "category/foldable.length", "data/table.size"] then case args of
+  else if name == "data/list.length-nat" || elem name ["data/string.length", "data/list.length", "category/foldable.length", "data/table.size", "data/table.total-size"] then case args of
     [MVList xs] -> (MVNat (len-vals xs), st)
     [MVString s] -> (MVNat (length s), st)
     _ -> (MVNat 0, st)
-  else if elem name ["data/array.from-list", "data/table.from-list", "data/table.close", "data/table.rows-list", "data/table.to-list"] then case args of
+  else if elem name ["data/array.from-list", "data/table.from-list", "data/table.close", "data/table.rows-list", "data/table.to-list", "data/table.total-to-table", "data/table.total-rows-list"] then case args of
     [MVList xs] -> (MVList xs, st)
+    _ -> (MVList [], st)
+  else if name == "data/table.close-total" then case args of
+    [_, MVList xs] -> (MVList (dedup-meta-vals xs), st)
+    _ -> (MVList [], st)
+  else if name == "data/table.lookup-total" then case args of
+    [want, MVList xs] -> (meta-lookup-total-row want xs, st)
+    _ -> (MVUnit, st)
+  else if name == "data/table.equiv-from-pairs" then case args of
+    [MVList xs] -> (MVList (meta-equiv-from-pairs xs), st)
+    _ -> (MVList [], st)
+  else if name == "data/table.equiv-rep" then case args of
+    [x, MVList xs] -> (meta-equiv-rep x xs, st)
+    [x, _] -> (x, st)
+    _ -> (MVUnit, st)
+  else if name == "data/table.same-equiv?" then case args of
+    [x, y, MVList xs] -> (MVBool (meta-same-equiv x y xs), st)
+    [x, y, _] -> (MVBool (meta-val-eq x y), st)
+    _ -> (MVBool False, st)
+  else if name == "data/table.equiv-classes" then case args of
+    [MVList xs] -> (MVList (meta-equiv-classes xs), st)
     _ -> (MVList [], st)
   else if name == "data/table.open-keyed" then (MVList [], st)
   else if name == "data/table.member" then case args of
     [want, MVList xs] -> (MVBool (any (meta-val-eq want) xs), st)
     _ -> (MVBool False, st)
+  else if name == "data/query.labeled" then case args of
+    [_, q] -> (q, st)
+    _ -> (MVList [], st)
+  else if name == "data/query.trace-steps" then case args of
+    [goal, src] -> (MVList (meta-simple-trace-steps goal (unwrap-into-query-val src)), st)
+    _ -> (MVList [], st)
+  else if name == "data/query.explain" then case args of
+    [goal, src] -> (meta-simple-explain goal (unwrap-into-query-val src), st)
+    _ -> (MVOption None, st)
+  else if name == "data/query.explain-all" then case args of
+    [src] ->
+      let xs = dedup-meta-vals (unwrap-into-query-val src)
+          trs = foldl (\acc x ->
+            case meta-simple-explain x xs of
+              MVOption (Some tr) -> acc <> [tr]
+              _ -> acc) [] xs
+      in (MVList trs, st)
+    _ -> (MVList [], st)
+  else if elem name meta-library-senary then
+    eval-meta-foreign-key fuel st args
   else if elem name ["data/query.singleton", "pure"] then case args of
     [v] -> (MVList [v], st)
     _ -> (MVList [], st)
@@ -1130,12 +1187,21 @@ apply-builtin fuel st name args =
     [c, s, m] -> (make-diag-row "Info" c s m, st)
     _ -> (MVUnit, st)
   else if name == "diag.note" || name == "diag/note" then case args of
+    [sp-v, msg-v, MVRecord fs] ->
+      let prev = case lookup "notes" fs of Some (MVList ns) -> ns; _ -> []
+      in (MVRecord (set-rec-field "notes" (MVList (prev <> [MVTuple [sp-v, msg-v]])) fs), st)
     [_, _, d] -> (d, st)
     _ -> (MVUnit, st)
   else if name == "diag.notes" || name == "diag/notes" then case args of
+    [MVList more, MVRecord fs] ->
+      let prev = case lookup "notes" fs of Some (MVList ns) -> ns; _ -> []
+      in (MVRecord (set-rec-field "notes" (MVList (prev <> more)) fs), st)
     [_, d] -> (d, st)
     _ -> (MVUnit, st)
   else if name == "diag.path" || name == "diag/path" then case args of
+    [MVList steps, MVRecord fs] ->
+      let prev = case lookup "code_flow" fs of Some (MVList cs) -> cs; _ -> []
+      in (MVRecord (set-rec-field "code_flow" (MVList (prev <> steps)) fs), st)
     [_, d] -> (d, st)
     _ -> (MVUnit, st)
   else if name == "diag.for-symbol" || name == "diag/for-symbol" then case args of
@@ -1157,6 +1223,82 @@ apply-builtin fuel st name args =
     [MVList attrs, MVString aname, MVString key] -> (find-attr-keyed attrs aname key, st)
     _ -> (MVOption None, st)
   else (MVUnit, st)
+
+row-has-key-val: MetaVal -> MetaVal -> Bool
+row-has-key-val want row = case row of
+  MVRecord fs -> any (\(_, fv) -> meta-val-eq want fv) fs
+  MVTuple (k : _) -> meta-val-eq want k
+  _ -> meta-val-eq want row
+
+meta-lookup-total-row: MetaVal -> List MetaVal -> MetaVal
+meta-lookup-total-row want rows =
+  case find (row-has-key-val want) rows of
+    Some r -> r
+    None -> case (want, rows) of
+      (MVBool False, r0 : _) -> r0
+      (MVBool True, _ : r1 : _) -> r1
+      (MVUnit, r0 : _) -> r0
+      (_, r0 : _) -> r0
+      _ -> MVUnit
+
+meta-simple-trace-steps: MetaVal -> List MetaVal -> List MetaVal
+meta-simple-trace-steps goal rows =
+  if any (meta-val-eq goal) rows then
+    [ MVRecord
+      [ ("id", MVNat 0)
+      , ("fact", goal)
+      , ("rule", MVString "fact")
+      , ("depth", MVNat 0)
+      , ("premise-ids", MVList [])
+      , ("premises", MVList [])
+      ] ]
+  else []
+
+meta-simple-explain: MetaVal -> List MetaVal -> MetaVal
+meta-simple-explain goal rows =
+  case meta-simple-trace-steps goal rows of
+    [] -> MVOption None
+    steps ->
+      MVOption (Some (MVRecord
+        [ ("goal", goal)
+        , ("rule", MVString "fact")
+        , ("depth", MVNat 0)
+        , ("steps", MVList steps)
+        ]))
+
+#[diverges]
+eval-meta-foreign-key: Nat -> MetaEvalState -> List MetaVal -> (MetaVal, MetaEvalState)
+eval-meta-foreign-key fuel st args = case args of
+  [MVString code, span-fn, children-mv, child-fk, parents-mv, parent-pk] ->
+    let children = unwrap-into-query-val children-mv
+        parents = unwrap-into-query-val parents-mv
+        (pkeys, s1) = meta-map fuel st parent-pk parents []
+        (diags, s2) = collect-fk-violations fuel s1 code span-fn child-fk pkeys children []
+    in (MVList diags, s2)
+  _ -> (MVList [], st)
+
+#[diverges]
+collect-fk-violations:
+  Nat ->
+  MetaEvalState ->
+  String ->
+  MetaVal ->
+  MetaVal ->
+  List MetaVal ->
+  List MetaVal ->
+  List MetaVal ->
+  (List MetaVal, MetaEvalState)
+collect-fk-violations fuel st code span-fn child-fk pkeys children acc = case children of
+  [] -> (reverse acc, st)
+  c : rest ->
+    let (fk, s1) = apply-meta-val fuel st child-fk c in
+    if any (meta-val-eq fk) pkeys then
+      collect-fk-violations fuel s1 code span-fn child-fk pkeys rest acc
+    else
+      let (sp-v, s2) = apply-meta-val fuel s1 span-fn c
+          msg = MVString ("dangling foreign key `" <> meta-val-render fk <> "` (" <> code <> ")")
+          drow = make-diag-row "Error" (MVString code) sp-v msg
+      in collect-fk-violations fuel s2 code span-fn child-fk pkeys rest (drow : acc)
 
 attr-matches-key: MetaVal -> String -> Bool
 attr-matches-key v key = case v of
@@ -1210,7 +1352,14 @@ keyed-arg-matches key v = case v of
 
 make-diag-row: String -> MetaVal -> MetaVal -> MetaVal -> MetaVal
 make-diag-row sev code sp msg =
-  MVRecord [("severity", MVSymbol sev), ("code", code), ("span", sp), ("message", msg)]
+  MVRecord
+    [ ("severity", MVSymbol sev)
+    , ("code", code)
+    , ("span", sp)
+    , ("message", msg)
+    , ("notes", MVList [])
+    , ("code_flow", MVList [])
+    ]
 
 escape-cinch-string: String -> String
 escape-cinch-string s = "\"" <> pack (escape-str-chars (unpack s)) <> "\""

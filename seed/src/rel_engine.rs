@@ -408,7 +408,7 @@ struct RelScc {
     nodes: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum CsrKeyScalar {
     Str,
     Int,
@@ -418,10 +418,11 @@ enum CsrKeyScalar {
     Symbol,
     I64,
     U64,
+    Enum(Vec<String>),
 }
 
 impl CsrKeyScalar {
-    fn hash_helper(self) -> &'static str {
+    fn hash_helper(&self) -> &'static str {
         match self {
             CsrKeyScalar::Str => "csr-hash-string",
             CsrKeyScalar::Int => "csr-hash-int",
@@ -430,7 +431,33 @@ impl CsrKeyScalar {
             CsrKeyScalar::Char => "csr-hash-char",
             CsrKeyScalar::Symbol => "csr-hash-symbol",
             CsrKeyScalar::I64 => "csr-hash-i64",
-            CsrKeyScalar::U64 => "csr-hash-u64",
+            CsrKeyScalar::U64 | CsrKeyScalar::Enum(_) => "csr-hash-u64",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CsrIndexEntry {
+    Single(String, CsrKeyScalar),
+    Pair(String, String, CsrKeyScalar, CsrKeyScalar),
+}
+
+#[derive(Clone, Debug)]
+enum DenseKeyShape {
+    Unit,
+    Bool,
+    Enum(Vec<String>),
+    Option(Box<DenseKeyShape>, usize),
+    Pair(Box<DenseKeyShape>, Box<DenseKeyShape>, usize),
+}
+
+impl DenseKeyShape {
+    fn cardinality(&self) -> usize {
+        match self {
+            DenseKeyShape::Unit => 1,
+            DenseKeyShape::Bool => 2,
+            DenseKeyShape::Enum(cs) => cs.len(),
+            DenseKeyShape::Option(_, c) | DenseKeyShape::Pair(_, _, c) => *c,
         }
     }
 }
@@ -439,7 +466,10 @@ impl CsrKeyScalar {
 enum TableKind {
     Open,
     OpenKeyed(Term),
+    OpenEquiv,
+    EquivFromPairs(Term),
     Close(Term),
+    CloseTotal(Term, Term),
     FromJson(String),
     FromList(Term),
     Attr(Vec<String>),
@@ -455,6 +485,7 @@ struct TableDefInfo {
     sig: Option<Type>,
     orig_rhs: Term,
     is_open: bool,
+    key_ty: Option<Type>,
     row_ty: Option<Type>,
     kind: TableKind,
 }
@@ -505,7 +536,11 @@ struct QueryDefInfo {
 #[derive(Clone, Debug)]
 struct IndexedTableSpec {
     tbl_key: String,
-    cols: Vec<(String, CsrKeyScalar)>,
+    is_total: bool,
+    is_equiv: bool,
+    dense_key: Option<DenseKeyShape>,
+    equiv_scalar: Option<CsrKeyScalar>,
+    cols: Vec<CsrIndexEntry>,
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +560,8 @@ enum RelVal {
     SpanVal(u64, u64),
     Option(Option<Box<RelVal>>),
     List(Vec<RelVal>),
+    ProvList(String, Vec<RelVal>),
+    TotalTbl(Vec<RelVal>, Vec<RelVal>),
     Tuple(Vec<RelVal>),
     Con(String, Vec<RelVal>),
     Record {
@@ -557,7 +594,11 @@ impl PartialEq for RelVal {
             (RelVal::ModPath(a), RelVal::ModPath(b)) => a == b,
             (RelVal::SpanVal(l1, c1), RelVal::SpanVal(l2, c2)) => l1 == l2 && c1 == c2,
             (RelVal::Option(a), RelVal::Option(b)) => a == b,
-            (RelVal::List(a), RelVal::List(b)) | (RelVal::Tuple(a), RelVal::Tuple(b)) => a == b,
+            (
+                RelVal::List(a) | RelVal::ProvList(_, a) | RelVal::TotalTbl(_, a),
+                RelVal::List(b) | RelVal::ProvList(_, b) | RelVal::TotalTbl(_, b),
+            )
+            | (RelVal::Tuple(a), RelVal::Tuple(b)) => a == b,
             (RelVal::Con(c1, a1), RelVal::Con(c2, a2)) => last_seg(c1) == last_seg(c2) && a1 == a2,
             (RelVal::Record { fields: f1, .. }, RelVal::Record { fields: f2, .. }) => {
                 if f1.len() != f2.len() {
@@ -618,7 +659,7 @@ impl std::hash::Hash for RelVal {
                 8u8.hash(state);
                 opt.hash(state);
             }
-            RelVal::List(xs) => {
+            RelVal::List(xs) | RelVal::ProvList(_, xs) | RelVal::TotalTbl(_, xs) => {
                 9u8.hash(state);
                 xs.hash(state);
             }
@@ -660,7 +701,11 @@ fn cmp_rel_val(a: &RelVal, b: &RelVal) -> std::cmp::Ordering {
         (RelVal::Str(x), RelVal::Str(y)) | (RelVal::Sym(x), RelVal::Sym(y)) => x.cmp(y),
         (RelVal::Bool(x), RelVal::Bool(y)) => x.cmp(y),
         (RelVal::Char(x), RelVal::Char(y)) => x.cmp(y),
-        (RelVal::Tuple(xs), RelVal::Tuple(ys)) | (RelVal::List(xs), RelVal::List(ys)) => {
+        (
+            RelVal::List(xs) | RelVal::ProvList(_, xs) | RelVal::TotalTbl(_, xs),
+            RelVal::List(ys) | RelVal::ProvList(_, ys) | RelVal::TotalTbl(_, ys),
+        )
+        | (RelVal::Tuple(xs), RelVal::Tuple(ys)) => {
             for (x, y) in xs.iter().zip(ys.iter()) {
                 let c = cmp_rel_val(x, y);
                 if c != Ordering::Equal {
@@ -696,7 +741,7 @@ fn render_rel_val(v: &RelVal) -> String {
         RelVal::SpanVal(l, c) => format!("Span({l}, {c})"),
         RelVal::Option(None) => "None".into(),
         RelVal::Option(Some(x)) => format!("Some({})", render_rel_val(x)),
-        RelVal::List(xs) => format!(
+        RelVal::List(xs) | RelVal::ProvList(_, xs) | RelVal::TotalTbl(_, xs) => format!(
             "[{}]",
             xs.iter().map(render_rel_val).collect::<Vec<_>>().join(", ")
         ),
@@ -1091,19 +1136,24 @@ fn flatten_type_app(ty: &Type) -> (&Type, Vec<&Type>) {
     }
 }
 
-/// Extract `(is_open, row_ty)` from `Table Open a` or `Table Closed a`.
-fn parse_table_sig(sig: Option<&Type>) -> Option<(bool, Type)> {
+/// Extract `(is_open, key_ty_opt, row_ty)` from `Table Open a`, `Table Equiv a`,
+/// `Table Closed a`, or `TotalTable k a`.
+fn parse_table_sig(sig: Option<&Type>) -> Option<(bool, Option<Type>, Type)> {
     let ty = sig?;
     let (head, args) = flatten_type_app(ty);
     if let Type::Con(cp, _) = head {
-        if last_seg(&con_path_string(cp)) == "Table" && args.len() == 2 {
+        let cp_str = con_path_string(cp);
+        let hname = last_seg(&cp_str);
+        if hname == "Table" && args.len() == 2 {
             if let Type::Con(mcp, _) = args[0] {
                 let mcp_str = con_path_string(mcp);
                 let mode = last_seg(&mcp_str);
-                if mode == "Open" || mode == "Closed" {
-                    return Some((mode == "Open", args[1].clone()));
+                if mode == "Open" || mode == "Closed" || mode == "Equiv" {
+                    return Some((mode == "Open" || mode == "Equiv", None, args[1].clone()));
                 }
             }
+        } else if hname == "TotalTable" && args.len() == 2 {
+            return Some((false, Some(args[0].clone()), args[1].clone()));
         }
     }
     None
@@ -1129,7 +1179,10 @@ fn extract_target_strs(term: &Term) -> Vec<String> {
 enum TableBuilder {
     Open,
     OpenKeyed,
+    OpenEquiv,
+    EquivFromPairs,
     Close,
+    CloseTotal,
     FromJson,
     FromList,
     Attr,
@@ -1145,7 +1198,10 @@ fn table_builders(m: &Module) -> HashMap<String, TableBuilder> {
             "data/table" => &[
                 ("open", Open),
                 ("open-keyed", OpenKeyed),
+                ("open-equiv", OpenEquiv),
+                ("equiv-from-pairs", EquivFromPairs),
                 ("close", Close),
+                ("close-total", CloseTotal),
                 ("from-json", FromJson),
                 ("from-list", FromList),
             ],
@@ -1191,7 +1247,13 @@ fn classify_table_rhs(
     match (*builders.get(&name)?, args.as_slice()) {
         (Open, []) => Some((true, TableKind::Open)),
         (OpenKeyed, [key]) => Some((true, TableKind::OpenKeyed((*key).clone()))),
+        (OpenEquiv, []) => Some((true, TableKind::OpenEquiv)),
+        (EquivFromPairs, [pairs]) => Some((false, TableKind::EquivFromPairs((*pairs).clone()))),
         (Close, [src]) => Some((false, TableKind::Close((*src).clone()))),
+        (CloseTotal, [proj, src]) => Some((
+            false,
+            TableKind::CloseTotal((*proj).clone(), (*src).clone()),
+        )),
         (FromJson, [Term::Str(path, _)]) => Some((false, TableKind::FromJson(path.clone()))),
         (FromList, [rows]) => Some((false, TableKind::FromList((*rows).clone()))),
         (Attr, [targets]) => Some((false, TableKind::Attr(extract_target_strs(targets)))),
@@ -1228,7 +1290,9 @@ fn discover_mod_tables(
             Decl::Equation { eq, .. } if eq.pats.is_empty() && eq.guard.is_none() => {
                 let sig = sigs.get(&eq.name.text);
                 if let Some((is_open, kind)) = classify_table_rhs(builders, &eq.body) {
-                    let row_ty = parse_table_sig(sig).map(|(_, rty)| rty);
+                    let parsed_sig = parse_table_sig(sig);
+                    let key_ty = parsed_sig.as_ref().and_then(|(_, kt, _)| kt.clone());
+                    let row_ty = parsed_sig.map(|(_, _, rty)| rty);
                     let key = format!("{mname}/{}", eq.name.text);
                     match &kind {
                         TableKind::Attr(tgts) => {
@@ -1261,6 +1325,7 @@ fn discover_mod_tables(
                         sig: sig.cloned(),
                         orig_rhs: eq.body.clone(),
                         is_open,
+                        key_ty,
                         row_ty,
                         kind,
                     });
@@ -1331,6 +1396,9 @@ fn value_scope(m: &Module, members: &HashMap<&str, Vec<&str>>) -> ValueScope {
 
 fn resolve_in_scope(scope: &HashMap<String, String>, raw: &str) -> Option<String> {
     let slashed = raw.replace('.', "/");
+    if slashed == "compiler/diagnostics" {
+        return Some(canon_meta_table("diagnostics"));
+    }
     if let Some(k) = scope.get(&slashed) {
         return Some(k.clone());
     }
@@ -1341,6 +1409,659 @@ fn resolve_in_scope(scope: &HashMap<String, String>, raw: &str) -> Option<String
         return Some(slashed);
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Union-Find (`Table Equiv`), `Finite` Domains, and Provenance DAG
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct RelEquivUf {
+    elems: Vec<RelVal>,
+    ids: HashMap<RelVal, usize>,
+    parent: Vec<usize>,
+    rank: Vec<usize>,
+    first_seen: Vec<usize>,
+}
+
+impl RelEquivUf {
+    fn intern(&mut self, val: RelVal) -> (usize, bool) {
+        if let Some(&id) = self.ids.get(&val) {
+            (id, false)
+        } else {
+            let id = self.elems.len();
+            self.ids.insert(val.clone(), id);
+            self.elems.push(val);
+            self.parent.push(id);
+            self.rank.push(0);
+            self.first_seen.push(id);
+            (id, true)
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let gp = self.parent[self.parent[x]];
+            self.parent[x] = gp;
+            x = gp;
+        }
+        x
+    }
+
+    fn union_pair(&mut self, a: RelVal, b: RelVal) -> bool {
+        let (ia, new_a) = self.intern(a);
+        let (ib, new_b) = self.intern(b);
+        let ra = self.find(ia);
+        let rb = self.find(ib);
+        if ra == rb {
+            return new_a || new_b;
+        }
+        let canon = self.first_seen[ra].min(self.first_seen[rb]);
+        if self.rank[ra] < self.rank[rb] {
+            self.parent[ra] = rb;
+            self.first_seen[rb] = canon;
+        } else if self.rank[rb] < self.rank[ra] {
+            self.parent[rb] = ra;
+            self.first_seen[ra] = canon;
+        } else {
+            self.parent[rb] = ra;
+            self.rank[ra] += 1;
+            self.first_seen[ra] = canon;
+        }
+        true
+    }
+
+    fn union_rows(&mut self, rows: &[RelVal]) -> bool {
+        let mut changed = false;
+        for r in rows {
+            if let RelVal::Tuple(xs) = r {
+                if xs.len() == 2 && self.union_pair(xs[0].clone(), xs[1].clone()) {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn from_rows(rows: &[RelVal]) -> Self {
+        let mut uf = Self::default();
+        uf.union_rows(rows);
+        uf
+    }
+
+    fn canonical_pairs(&mut self) -> Vec<RelVal> {
+        let n = self.elems.len();
+        let mut out = Vec::with_capacity(n);
+        for idx in 0..n {
+            let root = self.find(idx);
+            let rep_idx = self.first_seen[root];
+            out.push(RelVal::Tuple(vec![
+                self.elems[idx].clone(),
+                self.elems[rep_idx].clone(),
+            ]));
+        }
+        out
+    }
+
+    fn rep_of(&mut self, x: &RelVal) -> RelVal {
+        if let Some(&id) = self.ids.get(x) {
+            let root = self.find(id);
+            self.elems[self.first_seen[root]].clone()
+        } else {
+            x.clone()
+        }
+    }
+
+    fn same_equiv(&mut self, a: &RelVal, b: &RelVal) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.ids.get(a).copied(), self.ids.get(b).copied()) {
+            (Some(ia), Some(ib)) => self.find(ia) == self.find(ib),
+            _ => false,
+        }
+    }
+
+    fn classes(&mut self) -> Vec<RelVal> {
+        let n = self.elems.len();
+        let mut groups: Vec<(usize, Vec<RelVal>)> = Vec::new();
+        for idx in 0..n {
+            let root = self.find(idx);
+            let rep_idx = self.first_seen[root];
+            let el = self.elems[idx].clone();
+            if let Some((_, members)) = groups.iter_mut().find(|(r, _)| *r == rep_idx) {
+                members.push(el);
+            } else {
+                groups.push((rep_idx, vec![el]));
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(rep_idx, members)| {
+                RelVal::Tuple(vec![self.elems[rep_idx].clone(), RelVal::List(members)])
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FiniteAdtInfo {
+    ctors: Vec<(String, Vec<Type>)>,
+}
+
+#[derive(Clone, Debug)]
+struct FiniteRecordInfo {
+    ctor: String,
+    fields: Vec<(String, Type)>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FiniteDomainEnv {
+    datas: HashMap<String, FiniteAdtInfo>,
+    records: HashMap<String, FiniteRecordInfo>,
+    ctor_owner: HashMap<String, String>,
+    custom_enumerate: HashMap<String, (String, Term)>,
+}
+
+impl FiniteDomainEnv {
+    fn build(modules: &[Module]) -> Self {
+        let mut env = Self::default();
+        for m in modules {
+            let mname = &m.name.text;
+            Self::collect_decls(mname, &m.decls, &mut env);
+        }
+        env
+    }
+
+    fn collect_decls(mname: &str, decls: &[Decl], env: &mut Self) {
+        for d in decls {
+            match d {
+                Decl::Attributed { inner, .. } => {
+                    Self::collect_decls(mname, std::slice::from_ref(inner), env);
+                }
+                Decl::Data(dd) => {
+                    let qname = format!("{mname}/{}", dd.name.text);
+                    match &dd.body {
+                        DataBody::Ctors(cs) => {
+                            let mut ctors = Vec::with_capacity(cs.len());
+                            for c in cs {
+                                ctors.push((c.name.text.clone(), ctor_arg_types(&c.ty)));
+                                env.ctor_owner.insert(c.name.text.clone(), qname.clone());
+                            }
+                            let info = FiniteAdtInfo { ctors };
+                            env.datas.insert(qname, info.clone());
+                            env.datas.entry(dd.name.text.clone()).or_insert(info);
+                        }
+                        DataBody::Record { ctor, fields } => {
+                            let rctor = ctor
+                                .as_ref()
+                                .map(|c| c.text.clone())
+                                .unwrap_or_else(|| dd.name.text.clone());
+                            let mut fpairs = Vec::new();
+                            for fd in fields {
+                                if let Some(fi) = fd.as_field() {
+                                    fpairs.push((fi.name.text.clone(), fi.ty.clone()));
+                                }
+                            }
+                            let info = FiniteRecordInfo {
+                                ctor: rctor,
+                                fields: fpairs,
+                            };
+                            env.records.insert(qname, info.clone());
+                            env.records.entry(dd.name.text.clone()).or_insert(info);
+                        }
+                    }
+                }
+                Decl::Instance(inst) => {
+                    let (cls_head, cls_args) = flatten_type_app(&inst.target);
+                    if let Type::Con(cls_cp, _) = cls_head {
+                        let cls_str = con_path_string(cls_cp);
+                        if last_seg(&cls_str) == "Finite" {
+                            if let Some(target_ty) = cls_args.first() {
+                                let (th, _) = flatten_type_app(target_ty);
+                                if let Type::Con(tcp, _) = th {
+                                    let tcp_str = con_path_string(tcp);
+                                    let tshort = last_seg(&tcp_str).to_string();
+                                    if let Some(eq) =
+                                        inst.methods.iter().find(|e| e.name.text == "enumerate")
+                                    {
+                                        env.custom_enumerate.insert(
+                                            format!("{mname}/{tshort}"),
+                                            (mname.to_string(), eq.body.clone()),
+                                        );
+                                        env.custom_enumerate
+                                            .entry(tshort)
+                                            .or_insert_with(|| (mname.to_string(), eq.body.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn nullary_enum_ctors(&self, mname: &str, ty: &Type) -> Option<Vec<String>> {
+        let (head, args) = flatten_type_app(ty);
+        if !args.is_empty() {
+            return None;
+        }
+        let Type::Con(cp, _) = head else {
+            return None;
+        };
+        let raw = con_path_string(cp);
+        let short = last_seg(&raw);
+        let info = self
+            .datas
+            .get(&format!("{mname}/{raw}"))
+            .or_else(|| self.datas.get(&raw))
+            .or_else(|| self.datas.get(&format!("{mname}/{short}")))
+            .or_else(|| self.datas.get(short))?;
+        if !info.ctors.is_empty() && info.ctors.iter().all(|(_, fs)| fs.is_empty()) {
+            Some(info.ctors.iter().map(|(c, _)| c.clone()).collect())
+        } else {
+            None
+        }
+    }
+
+    fn dense_key_shape(&self, mname: &str, ty: &Type) -> Option<DenseKeyShape> {
+        match ty {
+            Type::Tuple(ts, _) if ts.is_empty() => Some(DenseKeyShape::Unit),
+            Type::Tuple(ts, _) if ts.len() == 2 => {
+                let s1 = self.dense_key_shape(mname, &ts[0])?;
+                let s2 = self.dense_key_shape(mname, &ts[1])?;
+                let card = s1.cardinality().checked_mul(s2.cardinality())?;
+                Some(DenseKeyShape::Pair(Box::new(s1), Box::new(s2), card))
+            }
+            _ => {
+                let (head, args) = flatten_type_app(ty);
+                let Type::Con(cp, _) = head else {
+                    return None;
+                };
+                let cp_str = con_path_string(cp);
+                let short = last_seg(&cp_str);
+                match (short, args.as_slice()) {
+                    ("Unit", []) => Some(DenseKeyShape::Unit),
+                    ("Bool", []) => Some(DenseKeyShape::Bool),
+                    ("Option", [inner]) => {
+                        let si = self.dense_key_shape(mname, inner)?;
+                        let card = 1 + si.cardinality();
+                        Some(DenseKeyShape::Option(Box::new(si), card))
+                    }
+                    (_, []) => self
+                        .nullary_enum_ctors(mname, ty)
+                        .map(DenseKeyShape::Enum),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn infer_key_ty_from_sample(&self, sp: Span, sample: &RelVal) -> Option<Type> {
+        match sample {
+            RelVal::Unit => Some(Type::Con(mk_con_path("Unit", sp), sp)),
+            RelVal::Bool(_) => Some(Type::Con(mk_con_path("Bool", sp), sp)),
+            RelVal::Tuple(xs) => {
+                let mut ts = Vec::with_capacity(xs.len());
+                for x in xs {
+                    ts.push(self.infer_key_ty_from_sample(sp, x)?);
+                }
+                Some(Type::Tuple(ts, sp))
+            }
+            RelVal::Con(cname, args) if args.is_empty() => {
+                let short = last_seg(cname);
+                let owner = self.ctor_owner.get(short)?;
+                let ty_short = last_seg(owner);
+                Some(Type::Con(mk_con_path(ty_short, sp), sp))
+            }
+            _ => None,
+        }
+    }
+
+    #[crate::grows_stack]
+    fn enumerate_domain(
+        &self,
+        mname: &str,
+        ty: &Type,
+        depth: usize,
+        ecx: &mut EvalCtx<'_>,
+    ) -> Option<Vec<RelVal>> {
+        if depth > 8 {
+            return None;
+        }
+        match ty {
+            Type::Tuple(ts, _) if ts.is_empty() => Some(vec![RelVal::Unit]),
+            Type::Tuple(ts, _) => {
+                let mut acc = vec![Vec::new()];
+                for sub_ty in ts {
+                    let dom = self.enumerate_domain(mname, sub_ty, depth + 1, ecx)?;
+                    let mut next = Vec::with_capacity(acc.len() * dom.len());
+                    for prefix in &acc {
+                        for d in &dom {
+                            let mut row = prefix.clone();
+                            row.push(d.clone());
+                            next.push(row);
+                        }
+                    }
+                    acc = next;
+                }
+                Some(acc.into_iter().map(RelVal::Tuple).collect())
+            }
+            _ => {
+                let (head, args) = flatten_type_app(ty);
+                let Type::Con(cp, _) = head else {
+                    return None;
+                };
+                let raw = con_path_string(cp);
+                let short = last_seg(&raw);
+                match (short, args.as_slice()) {
+                    ("Unit", []) => Some(vec![RelVal::Unit]),
+                    ("Bool", []) => Some(vec![RelVal::Bool(false), RelVal::Bool(true)]),
+                    ("Option", [inner]) => {
+                        let sub = self.enumerate_domain(mname, inner, depth + 1, ecx)?;
+                        let mut out = Vec::with_capacity(1 + sub.len());
+                        out.push(RelVal::Option(None));
+                        for x in sub {
+                            out.push(RelVal::Option(Some(Box::new(x))));
+                        }
+                        Some(out)
+                    }
+                    ("Result", [err_ty, ok_ty]) => {
+                        let errs = self.enumerate_domain(mname, err_ty, depth + 1, ecx)?;
+                        let oks = self.enumerate_domain(mname, ok_ty, depth + 1, ecx)?;
+                        let mut out = Vec::with_capacity(errs.len() + oks.len());
+                        for e in errs {
+                            out.push(RelVal::Con("Err".into(), vec![e]));
+                        }
+                        for o in oks {
+                            out.push(RelVal::Con("Ok".into(), vec![o]));
+                        }
+                        Some(out)
+                    }
+                    (_, []) => {
+                        if let Some((owner_mod, enum_body)) = self
+                            .custom_enumerate
+                            .get(&format!("{mname}/{raw}"))
+                            .or_else(|| self.custom_enumerate.get(&raw))
+                            .or_else(|| self.custom_enumerate.get(&format!("{mname}/{short}")))
+                            .or_else(|| self.custom_enumerate.get(short))
+                        {
+                            let v = ecx.eval(16_000, owner_mod, &[], enum_body);
+                            let items = coerce_val_to_rows(v);
+                            if !items.is_empty() {
+                                return Some(items);
+                            }
+                        }
+                        if let Some(adt) = self
+                            .datas
+                            .get(&format!("{mname}/{raw}"))
+                            .or_else(|| self.datas.get(&raw))
+                            .or_else(|| self.datas.get(&format!("{mname}/{short}")) )
+                            .or_else(|| self.datas.get(short))
+                        {
+                            let mut out = Vec::new();
+                            for (cname, cfields) in &adt.ctors {
+                                let mut acc = vec![Vec::new()];
+                                for fty in cfields {
+                                    let dom =
+                                        self.enumerate_domain(mname, fty, depth + 1, ecx)?;
+                                    let mut next = Vec::with_capacity(acc.len() * dom.len());
+                                    for prefix in &acc {
+                                        for d in &dom {
+                                            let mut row = prefix.clone();
+                                            row.push(d.clone());
+                                            next.push(row);
+                                        }
+                                    }
+                                    acc = next;
+                                }
+                                for cargs in acc {
+                                    out.push(RelVal::Con(cname.clone(), cargs));
+                                }
+                            }
+                            return Some(out);
+                        }
+                        if let Some(rec) = self
+                            .records
+                            .get(&format!("{mname}/{raw}"))
+                            .or_else(|| self.records.get(&raw))
+                            .or_else(|| self.records.get(&format!("{mname}/{short}")))
+                            .or_else(|| self.records.get(short))
+                        {
+                            let mut acc: Vec<Vec<(String, RelVal)>> = vec![Vec::new()];
+                            for (fname, fty) in &rec.fields {
+                                let dom = self.enumerate_domain(mname, fty, depth + 1, ecx)?;
+                                let mut next = Vec::with_capacity(acc.len() * dom.len());
+                                for prefix in &acc {
+                                    for d in &dom {
+                                        let mut row = prefix.clone();
+                                        row.push((fname.clone(), d.clone()));
+                                        next.push(row);
+                                    }
+                                }
+                                acc = next;
+                            }
+                            return Some(
+                                acc.into_iter()
+                                    .map(|fs| RelVal::Record {
+                                        con: Some(rec.ctor.clone()),
+                                        fields: fs,
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RelProvEntry {
+    id: usize,
+    table: String,
+    fact: RelVal,
+    rule: String,
+    rule_span: Span,
+    depth: usize,
+    premise_ids: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RelProvenanceStore {
+    entries: Vec<RelProvEntry>,
+    by_table: HashMap<String, Vec<usize>>,
+}
+
+impl RelProvenanceStore {
+    fn lookup_fact_id(&self, tkey: &str, fact: &RelVal) -> Option<usize> {
+        let ids = self.by_table.get(tkey)?;
+        ids.iter()
+            .copied()
+            .find(|&id| &self.entries[id].fact == fact)
+    }
+
+    fn record_fact(
+        &mut self,
+        tkey: &str,
+        fact: RelVal,
+        rule: &str,
+        rule_span: Span,
+        premise_ids: Vec<usize>,
+    ) {
+        if self.lookup_fact_id(tkey, &fact).is_some() {
+            return;
+        }
+        let mut dedup_pids = Vec::new();
+        for pid in premise_ids {
+            if pid < self.entries.len() && !dedup_pids.contains(&pid) {
+                dedup_pids.push(pid);
+            }
+        }
+        let depth = if dedup_pids.is_empty() {
+            0
+        } else {
+            1 + dedup_pids
+                .iter()
+                .map(|&pid| self.entries[pid].depth)
+                .max()
+                .unwrap_or(0)
+        };
+        let id = self.entries.len();
+        self.entries.push(RelProvEntry {
+            id,
+            table: tkey.to_string(),
+            fact,
+            rule: rule.to_string(),
+            rule_span,
+            depth,
+            premise_ids: dedup_pids,
+        });
+        self.by_table.entry(tkey.to_string()).or_default().push(id);
+    }
+
+    fn lineage_ids(&self, root_pids: &[usize]) -> Vec<usize> {
+        let mut visited = HashSet::new();
+        let mut queue: Vec<usize> = root_pids.to_vec();
+        let mut idx = 0;
+        while idx < queue.len() {
+            let fid = queue[idx];
+            idx += 1;
+            if fid < self.entries.len() && visited.insert(fid) {
+                for &p in &self.entries[fid].premise_ids {
+                    if !visited.contains(&p) {
+                        queue.push(p);
+                    }
+                }
+            }
+        }
+        let mut ordered: Vec<usize> = visited.into_iter().collect();
+        ordered.sort_unstable();
+        ordered
+    }
+
+    fn entry_to_proof_step_rv(&self, e: &RelProvEntry) -> RelVal {
+        let prems: Vec<RelVal> = e
+            .premise_ids
+            .iter()
+            .filter_map(|&pid| self.entries.get(pid).map(|pe| pe.fact.clone()))
+            .collect();
+        RelVal::Record {
+            con: Some("ProofStep".into()),
+            fields: vec![
+                ("id".into(), RelVal::Nat(e.id as u128)),
+                ("fact".into(), e.fact.clone()),
+                ("rule".into(), RelVal::Str(e.rule.clone())),
+                ("depth".into(), RelVal::Nat(e.depth as u128)),
+                (
+                    "premise-ids".into(),
+                    RelVal::List(e.premise_ids.iter().map(|&p| RelVal::Nat(p as u128)).collect()),
+                ),
+                ("premises".into(), RelVal::List(prems)),
+            ],
+        }
+    }
+
+    fn trace_table_fact(&self, tkey: &str, goal: &RelVal) -> Vec<RelVal> {
+        let Some(fid) = self.lookup_fact_id(tkey, goal) else {
+            return Vec::new();
+        };
+        self.lineage_ids(&[fid])
+            .into_iter()
+            .map(|id| self.entry_to_proof_step_rv(&self.entries[id]))
+            .collect()
+    }
+
+    fn explain_table_fact(&self, tkey: &str, goal: &RelVal) -> RelVal {
+        let Some(fid) = self.lookup_fact_id(tkey, goal) else {
+            return RelVal::Option(None);
+        };
+        let goal_e = &self.entries[fid];
+        let steps: Vec<RelVal> = self
+            .lineage_ids(&[fid])
+            .into_iter()
+            .map(|id| self.entry_to_proof_step_rv(&self.entries[id]))
+            .collect();
+        RelVal::Option(Some(Box::new(RelVal::Record {
+            con: Some("ProofTrace".into()),
+            fields: vec![
+                ("goal".into(), goal_e.fact.clone()),
+                ("rule".into(), RelVal::Str(goal_e.rule.clone())),
+                ("depth".into(), RelVal::Nat(goal_e.depth as u128)),
+                ("steps".into(), RelVal::List(steps)),
+            ],
+        })))
+    }
+
+    fn attach_witness_to_diag(&self, val: RelVal, pids: &[usize]) -> RelVal {
+        if pids.is_empty() {
+            return val;
+        }
+        let lineage = self.lineage_ids(pids);
+        let is_derived = lineage
+            .iter()
+            .any(|&id| self.entries[id].depth > 0 || !self.entries[id].premise_ids.is_empty());
+        if !is_derived {
+            return val;
+        }
+        let RelVal::Record { con, mut fields } = val else {
+            return val;
+        };
+        let mut auto_notes = Vec::new();
+        let mut seen = HashSet::new();
+        let mut step_no = 1usize;
+        for id in lineage {
+            let e = &self.entries[id];
+            let sp_opt = extract_rel_val_span(&e.fact).or_else(|| {
+                let ln = e.rule_span.line() as u64;
+                let col = e.rule_span.col() as u64;
+                if ln > 0 { Some((ln, col)) } else { None }
+            });
+            let Some((ln, col)) = sp_opt else {
+                continue;
+            };
+            let fact_txt = render_rel_val(&e.fact);
+            let dedup = format!("{ln}:{col}:{fact_txt}");
+            if !seen.insert(dedup) {
+                continue;
+            }
+            let tbl_short = last_seg(&e.table);
+            let msg = format!("derivation step {step_no} (`{tbl_short}`): {fact_txt}");
+            auto_notes.push(RelVal::Tuple(vec![RelVal::SpanVal(ln, col), RelVal::Str(msg)]));
+            step_no += 1;
+        }
+        if auto_notes.is_empty() {
+            return RelVal::Record { con, fields };
+        }
+        if let Some((_, RelVal::List(existing))) = fields.iter_mut().find(|(k, _)| k == "notes") {
+            existing.extend(auto_notes);
+        } else {
+            fields.push(("notes".into(), RelVal::List(auto_notes)));
+        }
+        RelVal::Record { con, fields }
+    }
+}
+
+fn extract_rel_val_span(v: &RelVal) -> Option<(u64, u64)> {
+    match v {
+        RelVal::SpanVal(ln, col) if *ln > 0 => Some((*ln, *col)),
+        RelVal::Record { fields, .. } => {
+            if let Some((_, RelVal::SpanVal(ln, col))) = fields.iter().find(|(k, _)| k == "span") {
+                if *ln > 0 {
+                    return Some((*ln, *col));
+                }
+            }
+            fields.iter().find_map(|(_, fv)| extract_rel_val_span(fv))
+        }
+        RelVal::Tuple(xs) | RelVal::Con(_, xs) => xs.iter().find_map(extract_rel_val_span),
+        RelVal::Option(Some(inner)) => extract_rel_val_span(inner),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1699,6 +2420,8 @@ struct EvalCtx<'a> {
     values: &'a HashMap<String, ValueScope>,
     fn_defs: &'a HashMap<String, Vec<Equation>>,
     query_defs: &'a HashMap<String, QueryDefInfo>,
+    total_keys: Option<&'a HashMap<String, Vec<RelVal>>>,
+    prov: Option<&'a RelProvenanceStore>,
     query_memo: HashMap<(String, Vec<RelVal>), RelVal>,
     query_active: HashSet<(String, Vec<RelVal>)>,
 }
@@ -1764,14 +2487,32 @@ impl<'a> EvalCtx<'a> {
                     }
                 }
                 if let Some(key) = self.values.get(mod_name).and_then(|sc| sc.get(&raw)) {
-                    if key.starts_with("data/query/") {
+                    if key.starts_with("data/query/") || key.starts_with("data/table/") {
+                        if matches!(
+                            key.as_str(),
+                            "data/table/open" | "data/table/open-equiv" | "data/query/empty"
+                        ) {
+                            return RelVal::List(Vec::new());
+                        }
                         return RelVal::Builtin(key.to_owned(), Vec::new());
                     }
                     if let Some(rows) = self.store.get(key) {
+                        if let Some(keys) = self.total_keys.and_then(|tk| tk.get(key)) {
+                            return RelVal::TotalTbl(keys.clone(), rows.clone());
+                        }
+                        if self.prov.is_some() {
+                            return RelVal::ProvList(key.clone(), rows.clone());
+                        }
                         return RelVal::List(rows.clone());
                     }
                     if self.query_defs.contains_key(key) {
-                        return self.eval_query_call(f1, key, Vec::new());
+                        let qv = self.eval_query_call(f1, key, Vec::new());
+                        if self.prov.is_some() {
+                            if let RelVal::List(rs) = qv {
+                                return RelVal::ProvList(key.clone(), rs);
+                            }
+                        }
+                        return qv;
                     }
                     if let Some(eqs) = self.fn_defs.get(key) {
                         if eqs.len() == 1 && eqs[0].pats.is_empty() {
@@ -1779,6 +2520,12 @@ impl<'a> EvalCtx<'a> {
                             return self.eval_eq_body(f1, owner, &[], &eqs[0]);
                         }
                         return RelVal::Builtin(format!("__userfn:{key}"), Vec::new());
+                    }
+                }
+                if raw == "compiler/diagnostics" {
+                    let diag_k = canon_meta_table("diagnostics");
+                    if let Some(rows) = self.store.get(&diag_k) {
+                        return RelVal::List(rows.clone());
                     }
                 }
                 RelVal::Builtin(raw, Vec::new())
@@ -2368,14 +3115,14 @@ impl<'a> EvalCtx<'a> {
             }
             ("fst", [RelVal::Tuple(xs)]) if xs.len() >= 2 => xs[0].clone(),
             ("snd", [RelVal::Tuple(xs)]) if xs.len() >= 2 => xs[1].clone(),
-            ("map", [f, RelVal::List(xs)]) => {
+            ("map", [f, RelVal::List(xs) | RelVal::ProvList(_, xs) | RelVal::TotalTbl(_, xs)]) => {
                 let mapped = xs
                     .iter()
                     .map(|x| self.apply_val(fuel, mod_name, f.clone(), x.clone()))
                     .collect();
                 RelVal::List(mapped)
             }
-            ("filter", [f, RelVal::List(xs)]) => {
+            ("filter", [f, RelVal::List(xs) | RelVal::ProvList(_, xs) | RelVal::TotalTbl(_, xs)]) => {
                 let mut out = Vec::new();
                 for x in xs {
                     if self.apply_val(fuel, mod_name, f.clone(), x.clone()) == RelVal::Bool(true) {
@@ -2384,20 +3131,478 @@ impl<'a> EvalCtx<'a> {
                 }
                 RelVal::List(out)
             }
-            ("elem", [needle, RelVal::List(xs)]) => RelVal::Bool(xs.iter().any(|x| x == needle)),
-            ("reverse", [RelVal::List(xs)]) => {
+            ("elem", [needle, RelVal::List(xs) | RelVal::ProvList(_, xs) | RelVal::TotalTbl(_, xs)]) => {
+                RelVal::Bool(xs.iter().any(|x| x == needle))
+            }
+            ("reverse", [RelVal::List(xs) | RelVal::ProvList(_, xs) | RelVal::TotalTbl(_, xs)]) => {
                 let mut r = xs.clone();
                 r.reverse();
                 RelVal::List(r)
+            }
+            ("open-equiv", []) => RelVal::List(Vec::new()),
+            ("equiv-from-pairs", [src]) => {
+                let mut uf = RelEquivUf::from_rows(&coerce_val_to_rows(src.clone()));
+                RelVal::List(uf.canonical_pairs())
+            }
+            ("equiv-rep", [x, tbl]) => {
+                let mut uf = RelEquivUf::from_rows(&coerce_val_to_rows(tbl.clone()));
+                uf.rep_of(x)
+            }
+            ("same-equiv?", [a, b, tbl]) => {
+                let mut uf = RelEquivUf::from_rows(&coerce_val_to_rows(tbl.clone()));
+                RelVal::Bool(uf.same_equiv(a, b))
+            }
+            ("equiv-classes", [tbl]) => {
+                let mut uf = RelEquivUf::from_rows(&coerce_val_to_rows(tbl.clone()));
+                RelVal::List(uf.classes())
+            }
+            ("close-total", [proj, src]) => {
+                let rows = coerce_val_to_rows(src.clone());
+                let keys = rows
+                    .iter()
+                    .map(|r| self.apply_val(fuel, mod_name, proj.clone(), r.clone()))
+                    .collect();
+                RelVal::TotalTbl(keys, rows)
+            }
+            ("lookup-total", [k, RelVal::TotalTbl(keys, rows)]) => keys
+                .iter()
+                .position(|ek| ek == k)
+                .and_then(|idx| rows.get(idx).cloned())
+                .unwrap_or(RelVal::Unit),
+            ("total-to-table" | "total-rows-list", [src]) => {
+                RelVal::List(coerce_val_to_rows(src.clone()))
+            }
+            ("total-size", [src]) => RelVal::Int(coerce_val_to_rows(src.clone()).len() as i128),
+            ("labeled", [_, q]) => q.clone(),
+            ("explain", [goal, RelVal::ProvList(tk, _)]) => self
+                .prov
+                .map(|p| p.explain_table_fact(tk, goal))
+                .unwrap_or(RelVal::Option(None)),
+            ("explain", [_, _]) => RelVal::Option(None),
+            ("trace-steps", [goal, RelVal::ProvList(tk, _)]) => RelVal::List(
+                self.prov
+                    .map(|p| p.trace_table_fact(tk, goal))
+                    .unwrap_or_default(),
+            ),
+            ("trace-steps", [_, _]) => RelVal::List(Vec::new()),
+            ("explain-all", [RelVal::ProvList(tk, rows)]) => {
+                let traces = match self.prov {
+                    Some(p) => rows
+                        .iter()
+                        .filter_map(|g| match p.explain_table_fact(tk, g) {
+                            RelVal::Option(Some(tr)) => Some(*tr),
+                            _ => None,
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                RelVal::List(traces)
+            }
+            ("explain-all", [_]) => RelVal::List(Vec::new()),
+            ("error", [RelVal::Str(code), sp_val, RelVal::Str(msg)]) => RelVal::Record {
+                con: Some("CompilerDiagnostic".into()),
+                fields: vec![
+                    ("severity".into(), RelVal::Con("Error".into(), Vec::new())),
+                    ("code".into(), RelVal::Str(code.clone())),
+                    ("span".into(), sp_val.clone()),
+                    ("message".into(), RelVal::Str(msg.clone())),
+                    ("notes".into(), RelVal::List(Vec::new())),
+                    ("code_flow".into(), RelVal::List(Vec::new())),
+                ],
+            },
+            ("warning" | "warn", [RelVal::Str(code), sp_val, RelVal::Str(msg)]) => RelVal::Record {
+                con: Some("CompilerDiagnostic".into()),
+                fields: vec![
+                    ("severity".into(), RelVal::Con("Warning".into(), Vec::new())),
+                    ("code".into(), RelVal::Str(code.clone())),
+                    ("span".into(), sp_val.clone()),
+                    ("message".into(), RelVal::Str(msg.clone())),
+                    ("notes".into(), RelVal::List(Vec::new())),
+                    ("code_flow".into(), RelVal::List(Vec::new())),
+                ],
+            },
+            ("note", [sp_val, RelVal::Str(nmsg), RelVal::Record { con, fields }]) => {
+                let mut fs = fields.clone();
+                let item = RelVal::Tuple(vec![sp_val.clone(), RelVal::Str(nmsg.clone())]);
+                if let Some((_, RelVal::List(ns))) = fs.iter_mut().find(|(k, _)| k == "notes") {
+                    ns.push(item);
+                } else {
+                    fs.push(("notes".into(), RelVal::List(vec![item])));
+                }
+                RelVal::Record {
+                    con: con.clone(),
+                    fields: fs,
+                }
+            }
+            ("notes", [ ns_val, RelVal::Record { con, fields }]) => {
+                let mut fs = fields.clone();
+                let more = coerce_val_to_rows(ns_val.clone());
+                if let Some((_, RelVal::List(ns))) = fs.iter_mut().find(|(k, _)| k == "notes") {
+                    ns.extend(more);
+                } else {
+                    fs.push(("notes".into(), RelVal::List(more)));
+                }
+                RelVal::Record {
+                    con: con.clone(),
+                    fields: fs,
+                }
+            }
+            ("path", [ps_val, RelVal::Record { con, fields }]) => {
+                let mut fs = fields.clone();
+                let more = coerce_val_to_rows(ps_val.clone());
+                if let Some((_, RelVal::List(cs))) = fs.iter_mut().find(|(k, _)| k == "code_flow") {
+                    cs.extend(more);
+                } else {
+                    fs.push(("code_flow".into(), RelVal::List(more)));
+                }
+                RelVal::Record {
+                    con: con.clone(),
+                    fields: fs,
+                }
+            }
+            (
+                "foreign-key" | "check-foreign-key",
+                [RelVal::Str(code), span_fn, children, child_fk, parents, parent_pk],
+            ) => {
+                let child_rows = coerce_val_to_rows(children.clone());
+                let parent_rows = coerce_val_to_rows(parents.clone());
+                let mut parent_keys = Vec::with_capacity(parent_rows.len());
+                for pr in &parent_rows {
+                    parent_keys.push(self.apply_val(fuel, mod_name, parent_pk.clone(), pr.clone()));
+                }
+                let mut out_diags = Vec::new();
+                for cr in child_rows {
+                    let fk = self.apply_val(fuel, mod_name, child_fk.clone(), cr.clone());
+                    if !parent_keys.iter().any(|pk| pk == &fk) {
+                        let sp_rv = self.apply_val(fuel, mod_name, span_fn.clone(), cr);
+                        out_diags.push(RelVal::Record {
+                            con: Some("CompilerDiagnostic".into()),
+                            fields: vec![
+                                ("severity".into(), RelVal::Con("Error".into(), Vec::new())),
+                                ("code".into(), RelVal::Str(code.clone())),
+                                ("span".into(), sp_rv),
+                                (
+                                    "message".into(),
+                                    RelVal::Str(format!(
+                                        "dangling foreign key reference `{}` ({code})",
+                                        render_rel_val(&fk)
+                                    )),
+                                ),
+                                ("notes".into(), RelVal::List(Vec::new())),
+                                ("code_flow".into(), RelVal::List(Vec::new())),
+                            ],
+                        });
+                    }
+                }
+                RelVal::List(out_diags)
             }
             _ => RelVal::Builtin(name.to_string(), args),
         }
     }
 }
 
+#[derive(Clone)]
+struct TrackedEnv {
+    vars: Vec<(String, RelVal)>,
+    pids: Vec<usize>,
+    label: String,
+}
+
+fn is_stdlib_op_in_scope(
+    values: &HashMap<String, ValueScope>,
+    mod_name: &str,
+    vars: &[(String, RelVal)],
+    raw: &str,
+    expected_key: &str,
+) -> bool {
+    if !raw.contains('/') && vars.iter().any(|(k, _)| k == raw) {
+        return false;
+    }
+    if let Some(def) = values.get(mod_name).and_then(|sc| sc.get(raw)) {
+        return def == expected_key;
+    }
+    false
+}
+
+fn extract_source_rel_key_term(
+    values: &HashMap<String, ValueScope>,
+    mod_name: &str,
+    vars: &[(String, RelVal)],
+    resolve_rel: &dyn Fn(&str) -> Option<String>,
+    term: &Term,
+) -> Option<String> {
+    match term {
+        Term::Var(vp) => {
+            if vp.quals.is_empty() && vars.iter().any(|(k, _)| k == &vp.name.text) {
+                None
+            } else {
+                resolve_rel(&var_path_string(vp))
+            }
+        }
+        _ => {
+            let (head, args) = flatten_call(term);
+            let hname = head_var_name(head)?;
+            match args.as_slice() {
+                [_, _, src]
+                    if is_stdlib_op_in_scope(values, mod_name, vars, &hname, "data/query/by") =>
+                {
+                    extract_source_rel_key_term(values, mod_name, vars, resolve_rel, src)
+                }
+                [src]
+                    if is_stdlib_op_in_scope(
+                        values,
+                        mod_name,
+                        vars,
+                        &hname,
+                        "data/query/into-query",
+                    ) || is_stdlib_op_in_scope(
+                        values,
+                        mod_name,
+                        vars,
+                        &hname,
+                        "data/query/each",
+                    ) || is_stdlib_op_in_scope(
+                        values,
+                        mod_name,
+                        vars,
+                        &hname,
+                        "data/query/to-list",
+                    ) || is_stdlib_op_in_scope(
+                        values,
+                        mod_name,
+                        vars,
+                        &hname,
+                        "data/table/total-to-table",
+                    ) =>
+                {
+                    extract_source_rel_key_term(values, mod_name, vars, resolve_rel, src)
+                }
+                [_, src]
+                    if is_stdlib_op_in_scope(
+                        values,
+                        mod_name,
+                        vars,
+                        &hname,
+                        "data/query/labeled",
+                    ) =>
+                {
+                    extract_source_rel_key_term(values, mod_name, vars, resolve_rel, src)
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+#[crate::grows_stack]
+fn eval_tracked_rows(
+    fuel: usize,
+    ecx: &mut EvalCtx<'_>,
+    mod_name: &str,
+    resolve_rel: &dyn Fn(&str) -> Option<String>,
+    prov: &RelProvenanceStore,
+    default_lbl: &str,
+    tenvs: &[TrackedEnv],
+    term: &Term,
+) -> Vec<(RelVal, String, Vec<usize>)> {
+    if fuel == 0 {
+        return Vec::new();
+    }
+    let f1 = fuel - 1;
+    let svars: &[(String, RelVal)] = tenvs.first().map_or(&[], |te| te.vars.as_slice());
+    let (head, args) = flatten_call(term);
+    if let Some(hname) = head_var_name(head) {
+        let is_union = last_seg(&hname) == "<>"
+            || is_stdlib_op_in_scope(ecx.values, mod_name, svars, &hname, "data/query/union");
+        if is_union && args.len() == 2 {
+            let mut left =
+                eval_tracked_rows(f1, ecx, mod_name, resolve_rel, prov, default_lbl, tenvs, args[0]);
+            left.extend(eval_tracked_rows(
+                f1,
+                ecx,
+                mod_name,
+                resolve_rel,
+                prov,
+                default_lbl,
+                tenvs,
+                args[1],
+            ));
+            return left;
+        }
+        if is_stdlib_op_in_scope(ecx.values, mod_name, svars, &hname, "data/query/labeled")
+            && args.len() == 2
+        {
+            if let Term::Str(lbl, _) = args[0] {
+                let tagged: Vec<TrackedEnv> = tenvs
+                    .iter()
+                    .map(|te| TrackedEnv {
+                        vars: te.vars.clone(),
+                        pids: te.pids.clone(),
+                        label: lbl.clone(),
+                    })
+                    .collect();
+                return eval_tracked_rows(
+                    f1,
+                    ecx,
+                    mod_name,
+                    resolve_rel,
+                    prov,
+                    lbl,
+                    &tagged,
+                    args[1],
+                );
+            }
+        }
+    }
+    if let Term::Do { stmts, .. } = term {
+        return eval_tracked_do(f1, ecx, mod_name, resolve_rel, prov, default_lbl, tenvs, stmts);
+    }
+
+    let mut out = Vec::new();
+    for te in tenvs {
+        let src_opt = extract_source_rel_key_term(ecx.values, mod_name, &te.vars, resolve_rel, term);
+        let rv = ecx.eval(f1, mod_name, &te.vars, term);
+        let vals = coerce_val_to_rows(rv);
+        let lbl = if !te.label.is_empty() {
+            te.label.clone()
+        } else {
+            default_lbl.to_string()
+        };
+        for v in vals {
+            let mut pids = te.pids.clone();
+            if let Some(sk) = &src_opt {
+                if let Some(fid) = prov.lookup_fact_id(sk, &v) {
+                    if !pids.contains(&fid) {
+                        pids.push(fid);
+                    }
+                }
+            }
+            out.push((v, lbl.clone(), pids));
+        }
+    }
+    out
+}
+
+#[crate::grows_stack]
+fn eval_tracked_do(
+    fuel: usize,
+    ecx: &mut EvalCtx<'_>,
+    mod_name: &str,
+    resolve_rel: &dyn Fn(&str) -> Option<String>,
+    prov: &RelProvenanceStore,
+    default_lbl: &str,
+    tenvs: &[TrackedEnv],
+    stmts: &[DoStmt],
+) -> Vec<(RelVal, String, Vec<usize>)> {
+    if fuel == 0 || stmts.is_empty() {
+        return Vec::new();
+    }
+    if stmts.len() == 1 {
+        if let DoStmt::Expr { term: tail_e, .. } = &stmts[0] {
+            return eval_tracked_rows(
+                fuel - 1,
+                ecx,
+                mod_name,
+                resolve_rel,
+                prov,
+                default_lbl,
+                tenvs,
+                tail_e,
+            );
+        }
+        return Vec::new();
+    }
+
+    match &stmts[0] {
+        DoStmt::Bind { pat, term, .. } => {
+            let mut next_tenvs = Vec::new();
+            for te in tenvs {
+                let src_opt =
+                    extract_source_rel_key_term(ecx.values, mod_name, &te.vars, resolve_rel, term);
+                let sv = ecx.eval(fuel - 1, mod_name, &te.vars, term);
+                for item in coerce_val_to_rows(sv) {
+                    let mut binds = Vec::new();
+                    if match_pat(pat, &item, &mut binds) {
+                        let mut vars1 = te.vars.clone();
+                        vars1.extend(binds);
+                        let mut pids1 = te.pids.clone();
+                        if let Some(sk) = &src_opt {
+                            if let Some(fid) = prov.lookup_fact_id(sk, &item) {
+                                if !pids1.contains(&fid) {
+                                    pids1.push(fid);
+                                }
+                            }
+                        }
+                        next_tenvs.push(TrackedEnv {
+                            vars: vars1,
+                            pids: pids1,
+                            label: te.label.clone(),
+                        });
+                    }
+                }
+            }
+            eval_tracked_do(
+                fuel - 1,
+                ecx,
+                mod_name,
+                resolve_rel,
+                prov,
+                default_lbl,
+                &next_tenvs,
+                &stmts[1..],
+            )
+        }
+        DoStmt::Let { decls, .. } => {
+            let next_tenvs: Vec<TrackedEnv> = tenvs
+                .iter()
+                .map(|te| TrackedEnv {
+                    vars: ecx.bind_local_decls(fuel - 1, mod_name, &te.vars, decls),
+                    pids: te.pids.clone(),
+                    label: te.label.clone(),
+                })
+                .collect();
+            eval_tracked_do(
+                fuel - 1,
+                ecx,
+                mod_name,
+                resolve_rel,
+                prov,
+                default_lbl,
+                &next_tenvs,
+                &stmts[1..],
+            )
+        }
+        DoStmt::Expr { term, .. } => {
+            let mut next_tenvs = Vec::new();
+            for te in tenvs {
+                let v = ecx.eval(fuel - 1, mod_name, &te.vars, term);
+                let rows = coerce_val_to_rows(v);
+                for _ in rows {
+                    next_tenvs.push(te.clone());
+                }
+            }
+            if next_tenvs.is_empty() {
+                Vec::new()
+            } else {
+                eval_tracked_do(
+                    fuel - 1,
+                    ecx,
+                    mod_name,
+                    resolve_rel,
+                    prov,
+                    default_lbl,
+                    &next_tenvs,
+                    &stmts[1..],
+                )
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn coerce_val_to_rows(v: RelVal) -> Vec<RelVal> {
     match v {
-        RelVal::List(xs) => xs,
+        RelVal::List(xs) | RelVal::ProvList(_, xs) | RelVal::TotalTbl(_, xs) => xs,
         RelVal::Option(Some(x)) => vec![*x],
         RelVal::Option(None) => Vec::new(),
         _ => Vec::new(),
@@ -2441,14 +3646,14 @@ fn match_pat(pat: &Pat, val: &RelVal, binds: &mut Vec<(String, RelVal)>) -> bool
             _ => false,
         },
         Pat::List(ps, _) => match val {
-            RelVal::List(vs) if ps.len() == vs.len() => ps
+            RelVal::List(vs) | RelVal::ProvList(_, vs) if ps.len() == vs.len() => ps
                 .iter()
                 .zip(vs.iter())
                 .all(|(p, v)| match_pat(p, v, binds)),
             _ => false,
         },
         Pat::Cons(hp, tp, _) => match val {
-            RelVal::List(vs) if !vs.is_empty() => {
+            RelVal::List(vs) | RelVal::ProvList(_, vs) if !vs.is_empty() => {
                 match_pat(hp, &vs[0], binds)
                     && match_pat(tp, &RelVal::List(vs[1..].to_vec()), binds)
             }
@@ -2463,7 +3668,9 @@ fn match_pat(pat: &Pat, val: &RelVal, binds: &mut Vec<(String, RelVal)>) -> bool
                 ("Some", RelVal::Option(Some(inner))) if ps.len() == 1 => {
                     match_pat(&ps[0], inner, binds)
                 }
-                ("Nil", RelVal::List(vs)) => ps.is_empty() && vs.is_empty(),
+                ("Nil", RelVal::List(vs) | RelVal::ProvList(_, vs)) => {
+                    ps.is_empty() && vs.is_empty()
+                }
                 (_, RelVal::Con(vc, vargs)) => {
                     last_seg(vc) == cname
                         && ps.len() == vargs.len()
@@ -2705,17 +3912,21 @@ fn load_json_table_rows(
 // 6. Explicit index probes and runtime query lowering
 // ---------------------------------------------------------------------------
 
-fn extract_field_getter(term: &Term) -> Option<String> {
+fn extract_bound_proj_term(binder: &str, term: &Term) -> Option<String> {
     match term {
-        Term::Optic(segs, _) => match segs.as_slice() {
-            [OpticSeg::Field(n)] => Some(n.text.clone()),
-            _ => None,
-        },
-        Term::Lam(pats, body, _) if pats.len() == 1 => {
-            if let (Pat::Var(v, _), Term::Proj(base, field, _)) = (&pats[0], body.as_ref()) {
-                if let Term::Var(vp) = base.as_ref() {
-                    if vp.quals.is_empty() && vp.name.text == v.text {
-                        return Some(field.text.clone());
+        Term::Proj(base, field, _) => {
+            if let Term::Var(vp) = base.as_ref() {
+                if vp.quals.is_empty() && vp.name.text == binder {
+                    return Some(field.text.clone());
+                }
+            }
+            None
+        }
+        Term::App(head, args, _) if args.len() == 1 => {
+            if let (Term::Optic(segs, _), Term::Var(vp)) = (head.as_ref(), &args[0]) {
+                if let [OpticSeg::Field(n)] = segs.as_slice() {
+                    if vp.quals.is_empty() && vp.name.text == binder {
+                        return Some(n.text.clone());
                     }
                 }
             }
@@ -2725,47 +3936,176 @@ fn extract_field_getter(term: &Term) -> Option<String> {
     }
 }
 
-// Only a directly qualified data/query import proves the callee here.
-// Unqualified calls remain generic until lexical resolution is available.
+fn extract_field_getter(term: &Term) -> Option<String> {
+    match term {
+        Term::Optic(segs, _) => match segs.as_slice() {
+            [OpticSeg::Field(n)] => Some(n.text.clone()),
+            _ => None,
+        },
+        Term::Lam(pats, body, _) if pats.len() == 1 => {
+            if let Pat::Var(v, _) = &pats[0] {
+                return extract_bound_proj_term(&v.text, body);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_pair_field_getters(term: &Term) -> Option<(String, String)> {
+    if let Term::Lam(pats, body, _) = term {
+        if pats.len() == 1 {
+            if let (Pat::Var(v, _), Term::Tuple(items, _)) = (&pats[0], body.as_ref()) {
+                if items.len() == 2 {
+                    let c1 = extract_bound_proj_term(&v.text, &items[0])?;
+                    let c2 = extract_bound_proj_term(&v.text, &items[1])?;
+                    return Some((c1, c2));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mk_field_optic(col: &str, sp: Span) -> Term {
+    Term::Optic(vec![OpticSeg::Field(Name::new(col, sp))], sp)
+}
+
+fn imported_op_names(m: &Module, mod_path: &str, export_name: &str) -> Vec<String> {
+    let mut names = HashSet::new();
+    for imp in &m.imports {
+        if imp.path.parts().join("/") != mod_path {
+            continue;
+        }
+        if imp.hidden.iter().any(|n| n.text == export_name) {
+            continue;
+        }
+        let member = imp.members.iter().find(|mem| mem.name.text == export_name);
+        if !imp.members.is_empty() && member.is_none() {
+            continue;
+        }
+        let visible = member
+            .and_then(|mem| mem.as_name.as_ref())
+            .map_or(export_name, |n| n.text.as_str());
+        let binding = match &imp.alias {
+            Some(alias) => format!("{}/{visible}", alias.text),
+            None => visible.to_owned(),
+        };
+        names.insert(binding);
+    }
+    for mut decl in &m.decls {
+        while let Decl::Attributed { inner, .. } = decl {
+            decl = inner;
+        }
+        if let Decl::Equation { eq, .. } = decl {
+            names.remove(&eq.name.text);
+        }
+    }
+    names.into_iter().collect()
+}
+
+// Only a directly qualified data/query import proves `by` here.
+// Imported `data/table` lookup operators also respect top-level and parameter shadowing.
 struct ProbeScope<'a> {
     tables: &'a HashMap<String, String>,
     by_names: Vec<String>,
+    lookup_total_names: Vec<String>,
+    equiv_rep_names: Vec<String>,
+    same_equiv_names: Vec<String>,
 }
 
-struct IndexProbe<'t> {
-    table_key: String,
-    column: String,
-    project: &'t Term,
-    want: &'t Term,
-    source: &'t Term,
+enum IndexProbe<'t> {
+    Single {
+        table_key: String,
+        column: String,
+        project: &'t Term,
+        want: &'t Term,
+        source: &'t VarPath,
+    },
+    Pair {
+        table_key: String,
+        c1: String,
+        c2: String,
+        want: &'t Term,
+        source: &'t VarPath,
+    },
 }
 
 impl<'a> ProbeScope<'a> {
     fn new(m: &Module, tables: &'a HashMap<String, String>) -> Self {
-        let by_names = m.imports.iter().filter_map(|imp| {
-            let alias = imp.alias.as_ref()?;
-            if imp.path.parts().join("/") != "data/query"
-                || imp.hidden.iter().any(|n| n.text == "by")
-                || !imp.members.is_empty()
-            {
-                return None;
+        let by_names = m
+            .imports
+            .iter()
+            .filter_map(|imp| {
+                let alias = imp.alias.as_ref()?;
+                if imp.path.parts().join("/") != "data/query"
+                    || imp.hidden.iter().any(|n| n.text == "by")
+                {
+                    return None;
+                }
+                let member = imp.members.iter().find(|mem| mem.name.text == "by");
+                if !imp.members.is_empty() && member.is_none() {
+                    return None;
+                }
+                let visible = member
+                    .and_then(|mem| mem.as_name.as_ref())
+                    .map_or("by", |n| n.text.as_str());
+                Some(format!("{}/{visible}", alias.text))
+            })
+            .collect();
+        Self {
+            tables,
+            by_names,
+            lookup_total_names: imported_op_names(m, "data/table", "lookup-total"),
+            equiv_rep_names: imported_op_names(m, "data/table", "equiv-rep"),
+            same_equiv_names: imported_op_names(m, "data/table", "same-equiv?"),
+        }
+    }
+
+    fn is_safe_param(&self, pat: &Pat) -> bool {
+        match pat {
+            Pat::Var(n, _) => {
+                !self.tables.contains_key(&n.text)
+                    && !self.lookup_total_names.contains(&n.text)
+                    && !self.equiv_rep_names.contains(&n.text)
+                    && !self.same_equiv_names.contains(&n.text)
             }
-            Some(format!("{}/by", alias.text))
-        }).collect();
-        Self { tables, by_names }
+            _ => false,
+        }
     }
 
     fn probe<'t>(&self, term: &'t Term) -> Option<IndexProbe<'t>> {
         let (head, args) = flatten_call(term);
-        let [project, want, table] = args.as_slice() else { return None };
-        let Term::Var(callee) = head else { return None };
-        if !self.by_names.contains(&var_path_string(callee)) {
+        let [project, want, table] = args.as_slice() else {
+            return None;
+        };
+        let callee = head_var_name(head)?.replace('.', "/");
+        if !self.by_names.contains(&callee) {
             return None;
         }
-        let Term::Var(source) = table else { return None };
+        let Term::Var(source) = table else {
+            return None;
+        };
         let key = resolve_in_scope(self.tables, &var_path_string(source))?;
-        let col = extract_field_getter(project)?;
-        Some(IndexProbe { table_key: key, column: col, project, want, source: table })
+        if let Some(col) = extract_field_getter(project) {
+            return Some(IndexProbe::Single {
+                table_key: key,
+                column: col,
+                project,
+                want,
+                source,
+            });
+        }
+        if let Some((c1, c2)) = extract_pair_field_getters(project) {
+            return Some(IndexProbe::Pair {
+                table_key: key,
+                c1,
+                c2,
+                want,
+                source,
+            });
+        }
+        None
     }
 }
 
@@ -3486,12 +4826,13 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
         &wrap_locals_into_body(sp, &qd.locals, qd.body.clone()),
     );
     if qd.pats.is_empty() {
+        let qn_lit = Term::Str(qd.name.clone(), sp);
         if let Some((base_e, step_lam)) = try_bancilhon_nullary(sp, &qd.name, &body) {
             return (
                 Vec::new(),
                 mk_app(
-                    q_helper("solve-nullary-seminaive", sp),
-                    vec![max_iters_lit(sp), base_e, step_lam],
+                    q_helper("solve-nullary-seminaive-named", sp),
+                    vec![qn_lit, max_iters_lit(sp), base_e, step_lam],
                     sp,
                 ),
             );
@@ -3504,8 +4845,8 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
         return (
             Vec::new(),
             mk_app(
-                q_helper("solve-nullary-fixpoint", sp),
-                vec![max_iters_lit(sp), step_lam],
+                q_helper("solve-nullary-fixpoint-named", sp),
+                vec![qn_lit, max_iters_lit(sp), step_lam],
                 sp,
             ),
         );
@@ -3521,8 +4862,13 @@ fn lower_single_query_def(qd: &QueryDefInfo) -> (Vec<Pat>, Term) {
     );
     let solver_call = match &qd.summary {
         QuerySummaryKind::Rel => mk_app(
-            q_helper("solve-unary-fixpoint", sp),
-            vec![max_iters_lit(sp), seed_e, step_lam],
+            q_helper("solve-unary-fixpoint-named", sp),
+            vec![
+                Term::Str(qd.name.clone(), sp),
+                max_iters_lit(sp),
+                seed_e,
+                step_lam,
+            ],
             sp,
         ),
         QuerySummaryKind::Min => mk_app(
@@ -4045,7 +5391,17 @@ fn fnv64_bytes(bytes: &[u8]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-fn hash_rel_scalar(sc: CsrKeyScalar, v: &RelVal) -> Option<u64> {
+fn csr_hash_pair_u64(h1: u64, h2: u64) -> u64 {
+    let mut h = if h1 == 0 { 1 } else { h1 };
+    let w2 = if h2 == 0 { 1 } else { h2 };
+    for &b in &w2.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV64_PRIME);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn hash_rel_scalar(sc: &CsrKeyScalar, v: &RelVal) -> Option<u64> {
     match (sc, v) {
         (CsrKeyScalar::Str, RelVal::Str(s)) => Some(fnv64_bytes(s.as_bytes())),
         (CsrKeyScalar::Symbol, RelVal::Sym(s) | RelVal::Str(s)) => Some(fnv64_bytes(s.as_bytes())),
@@ -4067,56 +5423,79 @@ fn hash_rel_scalar(sc: CsrKeyScalar, v: &RelVal) -> Option<u64> {
         (CsrKeyScalar::Nat | CsrKeyScalar::U64, RelVal::Int(n)) if *n >= 0 => {
             u64::try_from(*n).ok().map(|u| fnv64_bytes(&u.to_le_bytes()))
         }
+        (CsrKeyScalar::Enum(ctors), RelVal::Con(cname, args)) if args.is_empty() => {
+            let short = last_seg(cname);
+            let ord = ctors.iter().position(|c| last_seg(c) == short)? as u64;
+            Some(fnv64_bytes(&ord.to_le_bytes()))
+        }
         _ => None,
     }
 }
 
-fn infer_col_scalar(col_ty: Option<&Type>, rows: &[RelVal], col: &str) -> Option<CsrKeyScalar> {
-    if let Some(Type::Con(cp, _)) = col_ty {
-        match last_seg(&con_path_string(cp)) {
-            "String" => return Some(CsrKeyScalar::Str),
-            "Int" => return Some(CsrKeyScalar::Int),
-            "Nat" => return Some(CsrKeyScalar::Nat),
-            "Bool" => return Some(CsrKeyScalar::Bool),
-            "Char" => return Some(CsrKeyScalar::Char),
-            "Symbol" => return Some(CsrKeyScalar::Symbol),
-            "I64" => return Some(CsrKeyScalar::I64),
-            "U64" => return Some(CsrKeyScalar::U64),
-            _ => {}
+fn infer_type_or_val_scalar(
+    fenv: &FiniteDomainEnv,
+    mname: &str,
+    ty_opt: Option<&Type>,
+    sample_val: Option<&RelVal>,
+) -> Option<CsrKeyScalar> {
+    if let Some(ty) = ty_opt {
+        if let Type::Con(cp, _) = ty {
+            match last_seg(&con_path_string(cp)) {
+                "String" => return Some(CsrKeyScalar::Str),
+                "Int" => return Some(CsrKeyScalar::Int),
+                "Nat" => return Some(CsrKeyScalar::Nat),
+                "Bool" => return Some(CsrKeyScalar::Bool),
+                "Char" => return Some(CsrKeyScalar::Char),
+                "Symbol" => return Some(CsrKeyScalar::Symbol),
+                "I64" => return Some(CsrKeyScalar::I64),
+                "U64" => return Some(CsrKeyScalar::U64),
+                _ => {}
+            }
+        }
+        if let Some(ctors) = fenv.nullary_enum_ctors(mname, ty) {
+            return Some(CsrKeyScalar::Enum(ctors));
         }
     }
-    if let Some(RelVal::Record { fields, .. }) = rows.first() {
-        if let Some((_, fv)) = fields.iter().find(|(k, _)| k == col) {
-            return match fv {
-                RelVal::Str(_) => Some(CsrKeyScalar::Str),
-                RelVal::Int(_) => Some(CsrKeyScalar::Int),
-                RelVal::Nat(_) => Some(CsrKeyScalar::Nat),
-                RelVal::Bool(_) => Some(CsrKeyScalar::Bool),
-                RelVal::Char(_) => Some(CsrKeyScalar::Char),
-                RelVal::Sym(_) => Some(CsrKeyScalar::Symbol),
-                _ => None,
-            };
-        }
+    if let Some(fv) = sample_val {
+        return match fv {
+            RelVal::Str(_) => Some(CsrKeyScalar::Str),
+            RelVal::Int(_) => Some(CsrKeyScalar::Int),
+            RelVal::Nat(_) => Some(CsrKeyScalar::Nat),
+            RelVal::Bool(_) => Some(CsrKeyScalar::Bool),
+            RelVal::Char(_) => Some(CsrKeyScalar::Char),
+            RelVal::Sym(_) => Some(CsrKeyScalar::Symbol),
+            RelVal::Con(cname, args) if args.is_empty() => {
+                let owner = fenv.ctor_owner.get(last_seg(cname))?;
+                let adt = fenv.datas.get(owner)?;
+                if !adt.ctors.is_empty() && adt.ctors.iter().all(|(_, fs)| fs.is_empty()) {
+                    Some(CsrKeyScalar::Enum(
+                        adt.ctors.iter().map(|(c, _)| c.clone()).collect(),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
     }
     None
 }
 
-fn encode_xidt_slab(col: &str, sc: CsrKeyScalar, rows: &[RelVal]) -> Option<Vec<u8>> {
-    let n = rows.len();
-    let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
-    for (idx, row) in rows.iter().enumerate() {
-        let RelVal::Record { fields, .. } = row else {
-            return None;
-        };
-        let (_, fv) = fields.iter().find(|(k, _)| k == col)?;
-        let kh = hash_rel_scalar(sc, fv)?;
-        if let Some((_, bucket)) = groups.iter_mut().find(|(gh, _)| *gh == kh) {
-            bucket.push(idx as u32);
-        } else {
-            groups.push((kh, vec![idx as u32]));
-        }
-    }
+fn infer_col_scalar(
+    fenv: &FiniteDomainEnv,
+    mname: &str,
+    col_ty: Option<&Type>,
+    rows: &[RelVal],
+    col: &str,
+) -> Option<CsrKeyScalar> {
+    let sample = rows.first().and_then(|r| match r {
+        RelVal::Record { fields, .. } => fields.iter().find(|(k, _)| k == col).map(|(_, v)| v),
+        _ => None,
+    });
+    infer_type_or_val_scalar(fenv, mname, col_ty, sample)
+}
 
+fn encode_xidt_groups(n: usize, groups: &[(u64, Vec<u32>)]) -> Vec<u8> {
     let want = if n < 2 { 4 } else { n * 2 };
     let bcount = want.next_power_of_two().max(4);
     let mask = (bcount - 1) as u64;
@@ -4130,7 +5509,7 @@ fn encode_xidt_slab(col: &str, sc: CsrKeyScalar, rows: &[RelVal]) -> Option<Vec<
 
     let csr_base = 16 + bcount * 16;
     let mut cur_start = 0u32;
-    for (kh, ids) in &groups {
+    for (kh, ids) in groups {
         let clen = ids.len() as u32;
         let mut slot = (*kh & mask) as usize;
         for _ in 0..bcount {
@@ -4150,7 +5529,67 @@ fn encode_xidt_slab(col: &str, sc: CsrKeyScalar, rows: &[RelVal]) -> Option<Vec<
         }
         cur_start += clen;
     }
-    Some(slab)
+    slab
+}
+
+fn encode_xidt_slab(col: &str, sc: &CsrKeyScalar, rows: &[RelVal]) -> Option<Vec<u8>> {
+    let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let RelVal::Record { fields, .. } = row else {
+            return None;
+        };
+        let (_, fv) = fields.iter().find(|(k, _)| k == col)?;
+        let kh = hash_rel_scalar(sc, fv)?;
+        if let Some((_, bucket)) = groups.iter_mut().find(|(gh, _)| *gh == kh) {
+            bucket.push(idx as u32);
+        } else {
+            groups.push((kh, vec![idx as u32]));
+        }
+    }
+    Some(encode_xidt_groups(rows.len(), &groups))
+}
+
+fn encode_xidt_pair_slab(
+    c1: &str,
+    c2: &str,
+    sc1: &CsrKeyScalar,
+    sc2: &CsrKeyScalar,
+    rows: &[RelVal],
+) -> Option<Vec<u8>> {
+    let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let RelVal::Record { fields, .. } = row else {
+            return None;
+        };
+        let (_, fv1) = fields.iter().find(|(k, _)| k == c1)?;
+        let (_, fv2) = fields.iter().find(|(k, _)| k == c2)?;
+        let kh1 = hash_rel_scalar(sc1, fv1)?;
+        let kh2 = hash_rel_scalar(sc2, fv2)?;
+        let kh = csr_hash_pair_u64(kh1, kh2);
+        if let Some((_, bucket)) = groups.iter_mut().find(|(gh, _)| *gh == kh) {
+            bucket.push(idx as u32);
+        } else {
+            groups.push((kh, vec![idx as u32]));
+        }
+    }
+    Some(encode_xidt_groups(rows.len(), &groups))
+}
+
+fn encode_xidt_tuple_fst_slab(sc: &CsrKeyScalar, rows: &[RelVal]) -> Option<Vec<u8>> {
+    let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let RelVal::Tuple(xs) = row else {
+            return None;
+        };
+        let fst = xs.first()?;
+        let kh = hash_rel_scalar(sc, fst)?;
+        if let Some((_, bucket)) = groups.iter_mut().find(|(gh, _)| *gh == kh) {
+            bucket.push(idx as u32);
+        } else {
+            groups.push((kh, vec![idx as u32]));
+        }
+    }
+    Some(encode_xidt_groups(rows.len(), &groups))
 }
 
 fn bytes_to_rodata_term(sp: Span, slab: &[u8]) -> Term {
@@ -4293,11 +5732,24 @@ fn collect_indexed_columns(
     term: &Term,
     out: &mut Vec<(String, String)>,
 ) {
-    if let Some(probe) = scope.probe(term) {
-        let pair = (probe.table_key, probe.column);
-        if !out.contains(&pair) {
-            out.push(pair);
+    match scope.probe(term) {
+        Some(IndexProbe::Single {
+            table_key, column, ..
+        }) => {
+            let pair = (table_key, column);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
         }
+        Some(IndexProbe::Pair {
+            table_key, c1, c2, ..
+        }) => {
+            let pair = (table_key, format!("{c1}+{c2}"));
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+        None => {}
     }
     match term {
         Term::App(f, args, _) => {
@@ -4366,15 +5818,226 @@ fn collect_indexed_columns(
     }
 }
 
-fn lookup_table_csr_col(
+fn ctor_arg_types(mut ty: &Type) -> Vec<Type> {
+    let mut out = Vec::new();
+    loop {
+        match ty {
+            Type::Forall(_, inner, _)
+            | Type::Constraint(_, inner, _)
+            | Type::SpliceConstraint(_, inner, _)
+            | Type::Comp(_, inner, _) => {
+                ty = inner;
+            }
+            Type::Fun { arg, res, .. } | Type::DepFun(_, arg, _, res, _) => {
+                out.push((**arg).clone());
+                ty = res;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+#[crate::grows_stack]
+fn synth_dense_tag_term(sp: Span, depth: usize, shape: &DenseKeyShape, key_e: &Term) -> Term {
+    match shape {
+        DenseKeyShape::Unit => Term::Int("0".into(), sp),
+        DenseKeyShape::Bool => Term::If {
+            cond: Box::new(key_e.clone()),
+            then: Box::new(Term::Int("1".into(), sp)),
+            els: Box::new(Term::Int("0".into(), sp)),
+            cond_attrs: Default::default(),
+            then_attrs: Default::default(),
+            else_attrs: Default::default(),
+            span: sp,
+        },
+        DenseKeyShape::Enum(ctors) => {
+            let mut alts = Vec::with_capacity(ctors.len().max(1));
+            if ctors.is_empty() {
+                alts.push(Alt::Arm(AltArm {
+                    attrs: Vec::new(),
+                    pat: Pat::Wild(sp),
+                    guard: None,
+                    guard_attrs: Vec::new(),
+                    body: Term::Int("0".into(), sp),
+                    span: sp,
+                }));
+            } else {
+                for (idx, c) in ctors.iter().enumerate() {
+                    alts.push(Alt::Arm(AltArm {
+                        attrs: Vec::new(),
+                        pat: Pat::Con(mk_con_path(c, sp), Vec::new(), sp),
+                        guard: None,
+                        guard_attrs: Vec::new(),
+                        body: Term::Int(idx.to_string(), sp),
+                        span: sp,
+                    }));
+                }
+            }
+            Term::Case(Box::new(key_e.clone()), alts, sp)
+        }
+        DenseKeyShape::Option(inner, _) => {
+            let vnm = format!("__dt_opt_{depth}");
+            let inner_tag = synth_dense_tag_term(sp, depth + 1, inner, &mk_var(None, &vnm, sp));
+            let plus_one = mk_app(
+                mk_var(Some("__cinch_rel_m"), "wrapping-add-u64", sp),
+                vec![Term::Int("1".into(), sp), inner_tag],
+                sp,
+            );
+            let alts = vec![
+                Alt::Arm(AltArm {
+                    attrs: Vec::new(),
+                    pat: Pat::Con(mk_con_path("None", sp), Vec::new(), sp),
+                    guard: None,
+                    guard_attrs: Vec::new(),
+                    body: Term::Int("0".into(), sp),
+                    span: sp,
+                }),
+                Alt::Arm(AltArm {
+                    attrs: Vec::new(),
+                    pat: Pat::Con(
+                        mk_con_path("Some", sp),
+                        vec![Pat::Var(Name::new(&vnm, sp), sp)],
+                        sp,
+                    ),
+                    guard: None,
+                    guard_attrs: Vec::new(),
+                    body: plus_one,
+                    span: sp,
+                }),
+            ];
+            Term::Case(Box::new(key_e.clone()), alts, sp)
+        }
+        DenseKeyShape::Pair(s1, s2, _) => {
+            let card2 = s2.cardinality();
+            let va = format!("__dt_fst_{depth}");
+            let vb = format!("__dt_snd_{depth}");
+            let t1 = synth_dense_tag_term(sp, depth + 1, s1, &mk_var(None, &va, sp));
+            let t2 = synth_dense_tag_term(sp, depth + 1, s2, &mk_var(None, &vb, sp));
+            let scaled = mk_app(
+                mk_var(Some("__cinch_rel_m"), "wrapping-mul-u64", sp),
+                vec![t1, Term::Int(card2.to_string(), sp)],
+                sp,
+            );
+            let summed = mk_app(
+                mk_var(Some("__cinch_rel_m"), "wrapping-add-u64", sp),
+                vec![scaled, t2],
+                sp,
+            );
+            let alts = vec![Alt::Arm(AltArm {
+                attrs: Vec::new(),
+                pat: Pat::Tuple(
+                    vec![
+                        Pat::Var(Name::new(&va, sp), sp),
+                        Pat::Var(Name::new(&vb, sp), sp),
+                    ],
+                    sp,
+                ),
+                guard: None,
+                guard_attrs: Vec::new(),
+                body: summed,
+                span: sp,
+            })];
+            Term::Case(Box::new(key_e.clone()), alts, sp)
+        }
+    }
+}
+
+fn synth_csr_hash_fn_term(sp: Span, sc: &CsrKeyScalar) -> Term {
+    match sc {
+        CsrKeyScalar::Enum(ctors) => {
+            let arg = mk_var(None, "__ek", sp);
+            let tag = synth_dense_tag_term(sp, 0, &DenseKeyShape::Enum(ctors.clone()), &arg);
+            Term::Lam(
+                vec![Pat::Var(Name::new("__ek", sp), sp)],
+                Box::new(mk_app(t_helper("csr-hash-u64", sp), vec![tag], sp)),
+                sp,
+            )
+        }
+        _ => t_helper(sc.hash_helper(), sp),
+    }
+}
+
+fn lookup_table_csr_single<'a>(
     tkey: &str,
     col: &str,
-    specs: &[IndexedTableSpec],
-) -> Option<CsrKeyScalar> {
-    specs
-        .iter()
-        .find(|s| s.tbl_key == tkey)
-        .and_then(|it| it.cols.iter().find(|(c, _)| c == col).map(|(_, sc)| *sc))
+    specs: &'a [IndexedTableSpec],
+) -> Option<(&'a IndexedTableSpec, CsrKeyScalar)> {
+    let it = specs.iter().find(|s| s.tbl_key == tkey)?;
+    for entry in &it.cols {
+        if let CsrIndexEntry::Single(c, sc) = entry {
+            if c == col {
+                return Some((it, sc.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn lookup_table_csr_pair<'a>(
+    tkey: &str,
+    c1: &str,
+    c2: &str,
+    specs: &'a [IndexedTableSpec],
+) -> Option<(&'a IndexedTableSpec, CsrKeyScalar, CsrKeyScalar)> {
+    let it = specs.iter().find(|s| s.tbl_key == tkey)?;
+    for entry in &it.cols {
+        if let CsrIndexEntry::Pair(ec1, ec2, sc1, sc2) = entry {
+            if ec1 == c1 && ec2 == c2 {
+                return Some((it, sc1.clone(), sc2.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn tbl_as_table_term(sp: Span, tspec: &IndexedTableSpec, tbl_vp: &VarPath) -> Term {
+    let base = Term::Var(tbl_vp.clone());
+    if tspec.is_total {
+        mk_app(t_helper("total-to-table", sp), vec![base], sp)
+    } else {
+        base
+    }
+}
+
+fn is_scope_fn_term(allowed: &[String], term: &Term) -> bool {
+    head_var_name(term).is_some_and(|raw| {
+        let norm = raw.replace('.', "/");
+        allowed.contains(&norm)
+    })
+}
+
+fn match_lookup_total_call(scope: &ProbeScope<'_>, term: &Term) -> Option<(Span, Term, VarPath)> {
+    let (head, args) = flatten_call(term);
+    if is_scope_fn_term(&scope.lookup_total_names, head) && args.len() == 2 {
+        if let Term::Var(vp) = args[1] {
+            return Some((term.span(), args[0].clone(), vp.clone()));
+        }
+    }
+    None
+}
+
+fn match_equiv_rep_call(scope: &ProbeScope<'_>, term: &Term) -> Option<(Span, Term, VarPath)> {
+    let (head, args) = flatten_call(term);
+    if is_scope_fn_term(&scope.equiv_rep_names, head) && args.len() == 2 {
+        if let Term::Var(vp) = args[1] {
+            return Some((term.span(), args[0].clone(), vp.clone()));
+        }
+    }
+    None
+}
+
+fn match_same_equiv_call(
+    scope: &ProbeScope<'_>,
+    term: &Term,
+) -> Option<(Span, Term, Term, VarPath)> {
+    let (head, args) = flatten_call(term);
+    if is_scope_fn_term(&scope.same_equiv_names, head) && args.len() == 3 {
+        if let Term::Var(vp) = args[2] {
+            return Some((term.span(), args[0].clone(), args[1].clone(), vp.clone()));
+        }
+    }
+    None
 }
 
 // Keep the surrounding one, do and pure applications intact. None of those
@@ -4385,20 +6048,119 @@ fn rewrite_csr_probes(
     specs: &[IndexedTableSpec],
     term: &Term,
 ) -> Term {
-    if let Some(probe) = scope.probe(term) {
-        if let Some(sc) = lookup_table_csr_col(&probe.table_key, &probe.column, specs) {
-            let sp = term.span();
-            return mk_app(
-                q_helper("by-index", sp),
-                vec![
-                    Term::Str(probe.column, sp),
-                    t_helper(sc.hash_helper(), sp),
-                    probe.project.clone(),
-                    rewrite_csr_probes(scope, specs, probe.want),
-                    probe.source.clone(),
-                ],
-                sp,
-            );
+    match scope.probe(term) {
+        Some(IndexProbe::Single {
+            table_key,
+            column,
+            project,
+            want,
+            source,
+        }) => {
+            if let Some((tspec, sc)) = lookup_table_csr_single(&table_key, &column, specs) {
+                let sp = term.span();
+                let hk = synth_csr_hash_fn_term(sp, &sc);
+                let want1 = rewrite_csr_probes(scope, specs, want);
+                let tbl_arg = tbl_as_table_term(sp, tspec, source);
+                return mk_app(
+                    q_helper("by-index", sp),
+                    vec![Term::Str(column, sp), hk, project.clone(), want1, tbl_arg],
+                    sp,
+                );
+            }
+        }
+        Some(IndexProbe::Pair {
+            table_key,
+            c1,
+            c2,
+            want,
+            source,
+        }) => {
+            if let Some((tspec, sc1, sc2)) = lookup_table_csr_pair(&table_key, &c1, &c2, specs) {
+                let sp = term.span();
+                let hk1 = synth_csr_hash_fn_term(sp, &sc1);
+                let hk2 = synth_csr_hash_fn_term(sp, &sc2);
+                let col_lit = Term::Str(format!("{c1}+{c2}"), sp);
+                let p1 = mk_field_optic(&c1, sp);
+                let p2 = mk_field_optic(&c2, sp);
+                let want1 = rewrite_csr_probes(scope, specs, want);
+                let tbl_arg = tbl_as_table_term(sp, tspec, source);
+                if let Term::Tuple(items, _) = &want1 {
+                    if items.len() == 2 {
+                        return mk_app(
+                            q_helper("by-index2", sp),
+                            vec![
+                                col_lit,
+                                hk1,
+                                hk2,
+                                p1,
+                                items[0].clone(),
+                                p2,
+                                items[1].clone(),
+                                tbl_arg,
+                            ],
+                            sp,
+                        );
+                    }
+                }
+                return mk_app(
+                    q_helper("by-index2-pair", sp),
+                    vec![col_lit, hk1, hk2, p1, p2, want1, tbl_arg],
+                    sp,
+                );
+            }
+        }
+        None => {}
+    }
+
+    if let Some((lsp, key_e, tbl_vp)) = match_lookup_total_call(scope, term) {
+        let raw_tbl = var_path_string(&tbl_vp);
+        if let Some(tkey) = resolve_in_scope(scope.tables, &raw_tbl) {
+            if let Some(tspec) = specs.iter().find(|s| s.tbl_key == tkey && s.is_total) {
+                if let Some(dshape) = &tspec.dense_key {
+                    let key1 = rewrite_csr_probes(scope, specs, &key_e);
+                    let tag_e = synth_dense_tag_term(lsp, 0, dshape, &key1);
+                    return mk_app(
+                        t_helper("lookup-total-dense", lsp),
+                        vec![tag_e, Term::Var(tbl_vp)],
+                        lsp,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some((esp, x_e, tbl_vp)) = match_equiv_rep_call(scope, term) {
+        let raw_tbl = var_path_string(&tbl_vp);
+        if let Some(tkey) = resolve_in_scope(scope.tables, &raw_tbl) {
+            if let Some(tspec) = specs.iter().find(|s| s.tbl_key == tkey && s.is_equiv) {
+                if let Some(sc) = &tspec.equiv_scalar {
+                    let x1 = rewrite_csr_probes(scope, specs, &x_e);
+                    let hk = synth_csr_hash_fn_term(esp, sc);
+                    return mk_app(
+                        t_helper("equiv-rep-index", esp),
+                        vec![hk, x1, Term::Var(tbl_vp)],
+                        esp,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some((esp, x_e, y_e, tbl_vp)) = match_same_equiv_call(scope, term) {
+        let raw_tbl = var_path_string(&tbl_vp);
+        if let Some(tkey) = resolve_in_scope(scope.tables, &raw_tbl) {
+            if let Some(tspec) = specs.iter().find(|s| s.tbl_key == tkey && s.is_equiv) {
+                if let Some(sc) = &tspec.equiv_scalar {
+                    let x1 = rewrite_csr_probes(scope, specs, &x_e);
+                    let y1 = rewrite_csr_probes(scope, specs, &y_e);
+                    let hk = synth_csr_hash_fn_term(esp, sc);
+                    return mk_app(
+                        t_helper("same-equiv-index?", esp),
+                        vec![hk, x1, y1, Term::Var(tbl_vp)],
+                        esp,
+                    );
+                }
+            }
         }
     }
 
@@ -4408,6 +6170,22 @@ fn rewrite_csr_probes(
             args.iter()
                 .map(|a| rewrite_csr_probes(scope, specs, a))
                 .collect(),
+            *sp,
+        ),
+        Term::Proj(b, f, sp) => Term::Proj(
+            Box::new(rewrite_csr_probes(scope, specs, b)),
+            f.clone(),
+            *sp,
+        ),
+        Term::Neg(x, sp) => Term::Neg(Box::new(rewrite_csr_probes(scope, specs, x)), *sp),
+        Term::Ann(x, ty, sp) => Term::Ann(
+            Box::new(rewrite_csr_probes(scope, specs, x)),
+            ty.clone(),
+            *sp,
+        ),
+        Term::TypeApp(x, ty, sp) => Term::TypeApp(
+            Box::new(rewrite_csr_probes(scope, specs, x)),
+            ty.clone(),
             *sp,
         ),
         Term::If {
@@ -4439,6 +6217,33 @@ fn rewrite_csr_probes(
                 .collect(),
             *sp,
         ),
+        Term::Record {
+            con,
+            spread,
+            fields,
+            span,
+        } => Term::Record {
+            con: con.clone(),
+            spread: spread
+                .as_ref()
+                .map(|s| Box::new(rewrite_csr_probes(scope, specs, s))),
+            fields: fields
+                .iter()
+                .map(|fi| match fi {
+                    RecordFieldInit::Field {
+                        path,
+                        value: Some(v),
+                        span: fsp,
+                    } => RecordFieldInit::Field {
+                        path: path.clone(),
+                        value: Some(rewrite_csr_probes(scope, specs, v)),
+                        span: *fsp,
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
+            span: *span,
+        },
         Term::Do {
             provider,
             stmts,
@@ -4557,6 +6362,7 @@ fn ensure_rel_helper_imports(m: &mut Module) {
         ("data/bytes", "__cinch_rel_b"),
         ("meta/attr", "__cinch_rel_a"),
         ("data/reflect", "__cinch_rel_r"),
+        ("data/machine", "__cinch_rel_m"),
     ];
     let mut new_imports = Vec::new();
     for (mod_path, alias) in helpers {
@@ -4638,10 +6444,57 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     // The seed stages the user slice before it installs library interfaces.
     // Register the evaluator's query operations with their actual owner so
     // selections and aliases use the same path as application and graph edges.
-    members.insert("data/query", vec![
-        "guard", "pure", "empty", "singleton", "union", "each", "by", "into-query",
-        "any?", "none?", "count", "one", "to-list", "to-set", "min", "max", "group-by", "sort-by",
-    ]);
+    members.insert(
+        "data/query",
+        vec![
+            "guard",
+            "pure",
+            "empty",
+            "singleton",
+            "union",
+            "each",
+            "by",
+            "into-query",
+            "any?",
+            "none?",
+            "count",
+            "one",
+            "to-list",
+            "to-set",
+            "min",
+            "max",
+            "group-by",
+            "sort-by",
+            "labeled",
+            "explain",
+            "explain-all",
+            "trace-steps",
+        ],
+    );
+    members.insert(
+        "data/table",
+        vec![
+            "open",
+            "open-keyed",
+            "open-equiv",
+            "equiv-from-pairs",
+            "equiv-rep",
+            "same-equiv?",
+            "equiv-classes",
+            "close",
+            "close-total",
+            "lookup-total",
+            "total-to-table",
+            "total-rows-list",
+            "total-size",
+            "from-list",
+            "to-list",
+            "rows-list",
+            "size",
+            "is-empty",
+            "member",
+        ],
+    );
     let values: HashMap<_, _> = modules.iter()
         .map(|m| (m.name.text.clone(), value_scope(m, &members)))
         .collect();
@@ -4657,13 +6510,25 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     }).collect();
 
     // 2. Initialize compile-time relational store (`meta/tables/*` + `table/from-json` + `table/from-list`).
+    let finite_env = FiniteDomainEnv::build(modules);
     let mut store: BTreeMap<String, Vec<RelVal>> = BTreeMap::new();
+    let mut equiv_ufs: HashMap<String, RelEquivUf> = HashMap::new();
+    let mut total_keys_map: HashMap<String, Vec<RelVal>> = HashMap::new();
+    let mut prov = RelProvenanceStore::default();
     populate_meta_reflection(modules, &mut store);
+    for (tk, rows) in &store {
+        for r in rows {
+            prov.record_fact(tk, r.clone(), "reflection", Span::new(1, 1), Vec::new());
+        }
+    }
 
     for td in &tables {
         match &td.kind {
             TableKind::FromJson(rel_path) => {
                 let rows = load_json_table_rows(scx, &td.mod_name, rel_path, td.span)?;
+                for r in &rows {
+                    prov.record_fact(&td.key, r.clone(), "table/from-json", td.span, Vec::new());
+                }
                 store.insert(td.key.clone(), rows);
             }
             TableKind::FromList(list_e) => {
@@ -4672,11 +6537,20 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     values: &values,
                     fn_defs: &fn_defs,
                     query_defs: &qdef_map,
+                    total_keys: None,
+                    prov: None,
                     query_memo: HashMap::new(),
                     query_active: HashSet::new(),
                 };
                 let rows = coerce_val_to_rows(ecx.eval(16_000, &td.mod_name, &[], list_e));
+                for r in &rows {
+                    prov.record_fact(&td.key, r.clone(), "table/from-list", td.span, Vec::new());
+                }
                 store.insert(td.key.clone(), rows);
+            }
+            TableKind::OpenEquiv => {
+                equiv_ufs.insert(td.key.clone(), RelEquivUf::default());
+                store.entry(td.key.clone()).or_default();
             }
             _ => {
                 store.entry(td.key.clone()).or_default();
@@ -4766,6 +6640,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             values: &values,
             fn_defs: &fn_defs,
             query_defs: &qdef_map,
+            total_keys: None,
+            prov: None,
             query_memo: HashMap::new(),
             query_active: HashSet::new(),
         };
@@ -4787,6 +6663,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 ("value".into(), val_rv),
             ],
         };
+        prov.record_fact(&tkey, row_rv.clone(), "meta/attr", site.span, Vec::new());
         push_unique_val(store.entry(tkey).or_default(), row_rv);
     }
 
@@ -4891,10 +6768,24 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         }
     }
     for td in &tables {
-        if let TableKind::Close(src_e) = &td.kind {
-            let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
-            let scope = EdgeScope::new(&values[&td.mod_name], &res);
-            extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close", src_e, &mut meta_edges);
+        match &td.kind {
+            TableKind::Close(src_e) => {
+                let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
+                let scope = EdgeScope::new(&values[&td.mod_name], &res);
+                extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close", src_e, &mut meta_edges);
+            }
+            TableKind::CloseTotal(proj_e, src_e) => {
+                let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
+                let scope = EdgeScope::new(&values[&td.mod_name], &res);
+                extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close-total", proj_e, &mut meta_edges);
+                extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close-total", src_e, &mut meta_edges);
+            }
+            TableKind::EquivFromPairs(pairs_e) => {
+                let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
+                let scope = EdgeScope::new(&values[&td.mod_name], &res);
+                extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/equiv-from-pairs", pairs_e, &mut meta_edges);
+            }
+            _ => {}
         }
     }
     for qd in &all_qdefs {
@@ -4903,9 +6794,10 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         extract_query_edges(qd, &scope, &mut meta_edges);
     }
 
-    let mut meta_nodes: Vec<String> = tables.iter().map(|t| t.key.clone()).collect();
+    let mut meta_roots: Vec<String> = tables.iter().map(|t| t.key.clone()).collect();
+    meta_roots.extend(inserts.iter().filter_map(|mi| mi.tbl_key.clone()));
+    let mut meta_nodes: Vec<String> = meta_roots.clone();
     meta_nodes.extend(all_qdefs.iter().map(|q| q.key.clone()));
-    meta_nodes.extend(inserts.iter().filter_map(|mi| mi.tbl_key.clone()));
     let meta_sccs = stratify_graph(&meta_nodes, &meta_edges);
     let meta_only_sccs: Vec<RelScc> = meta_sccs
         .iter()
@@ -4913,6 +6805,22 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         .cloned()
         .collect();
     check_stratification("E-META-STRATIFY", &meta_only_sccs, &meta_edges)?;
+
+    let mut reachable_meta: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = meta_roots;
+    while let Some(node) = frontier.pop() {
+        if reachable_meta.insert(node.clone()) {
+            for edge in &meta_edges {
+                if edge.from == node && !reachable_meta.contains(&edge.to) {
+                    frontier.push(edge.to.clone());
+                }
+            }
+        }
+    }
+    let active_meta_sccs: Vec<RelScc> = meta_sccs
+        .into_iter()
+        .filter(|scc| scc.nodes.iter().any(|n| reachable_meta.contains(n)))
+        .collect();
 
     let is_insertable = |tk: &str| -> bool {
         if let Some(ex) = tk.strip_prefix("meta/tables/") {
@@ -4936,57 +6844,261 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             .is_none_or(|td| td.is_open)
     };
 
-    for scc in &meta_sccs {
+    let diag_key = canon_meta_table("diagnostics");
+    let equiv_keys: HashSet<String> = tables
+        .iter()
+        .filter(|td| matches!(td.kind, TableKind::OpenEquiv | TableKind::EquivFromPairs(_)))
+        .map(|td| td.key.clone())
+        .collect();
+
+    for scc in &active_meta_sccs {
         let scc_set: HashSet<&str> = scc.nodes.iter().map(String::as_str).collect();
         for round in 1..=META_ROUND_LIMIT {
-            let mut growth_site = None;
+            let mut growth_site: Option<Span> = None;
             for mi in &inserts {
                 let Some(tk) = &mi.tbl_key else { continue };
                 if !scc_set.contains(tk.as_str()) || !is_insertable(tk) {
                     continue;
                 }
-                let rows = {
+                let triples = {
+                    let res = |raw: &str| resolve_meta_node(&mi.mod_name, raw);
                     let mut ecx = EvalCtx {
                         store: &store,
                         values: &values,
                         fn_defs: &fn_defs,
                         query_defs: &qdef_map,
+                        total_keys: Some(&total_keys_map),
+                        prov: Some(&prov),
                         query_memo: HashMap::new(),
                         query_active: HashSet::new(),
                     };
-                    coerce_val_to_rows(ecx.eval(24_000, &mi.mod_name, &[], &mi.rows_term))
+                    let init_env = [TrackedEnv {
+                        vars: Vec::new(),
+                        pids: Vec::new(),
+                        label: String::new(),
+                    }];
+                    let default_lbl = format!(
+                        "meta insert {} ({}:{})",
+                        last_seg(tk),
+                        mi.span.line(),
+                        mi.span.col()
+                    );
+                    eval_tracked_rows(
+                        24_000,
+                        &mut ecx,
+                        &mi.mod_name,
+                        &res,
+                        &prov,
+                        &default_lbl,
+                        &init_env,
+                        &mi.rows_term,
+                    )
                 };
-                let bucket = store.entry(tk.clone()).or_default();
-                for r in rows {
-                    if push_unique_val(bucket, r) {
-                        growth_site = Some(mi.span);
+
+                if equiv_keys.contains(tk) {
+                    let uf = equiv_ufs.entry(tk.clone()).or_default();
+                    let mut changed = false;
+                    for (r, rlbl, pids) in triples {
+                        prov.record_fact(tk, r.clone(), &rlbl, mi.span, pids);
+                        if uf.union_rows(std::slice::from_ref(&r)) {
+                            changed = true;
+                        }
                     }
-                }
-            }
-            for td in &tables {
-                if !scc_set.contains(td.key.as_str()) {
-                    continue;
-                }
-                if let TableKind::Close(src_e) = &td.kind {
-                    let rows = {
-                        let mut ecx = EvalCtx {
-                            store: &store,
-                            values: &values,
-                            fn_defs: &fn_defs,
-                            query_defs: &qdef_map,
-                            query_memo: HashMap::new(),
-                            query_active: HashSet::new(),
+                    if changed {
+                        store.insert(tk.clone(), uf.canonical_pairs());
+                        growth_site.get_or_insert(mi.span);
+                    }
+                } else {
+                    let is_diag = tk == &diag_key;
+                    let bucket = store.entry(tk.clone()).or_default();
+                    for (raw_r, rlbl, pids) in triples {
+                        let r = if is_diag {
+                            prov.attach_witness_to_diag(raw_r, &pids)
+                        } else {
+                            raw_r
                         };
-                        coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], src_e))
-                    };
-                    let bucket = store.entry(td.key.clone()).or_default();
-                    for r in rows {
-                        if push_unique_val(bucket, r) {
-                            growth_site = Some(td.span);
+                        if push_unique_val(bucket, r.clone()) {
+                            if !is_diag {
+                                prov.record_fact(tk, r, &rlbl, mi.span, pids);
+                            }
+                            growth_site.get_or_insert(mi.span);
                         }
                     }
                 }
             }
+
+            for qd in &all_qdefs {
+                if !scc_set.contains(qd.key.as_str()) || !qd.pats.is_empty() {
+                    continue;
+                }
+                let triples = {
+                    let res = |raw: &str| resolve_meta_node(&qd.mod_name, raw);
+                    let mut temp_store = store.clone();
+                    let cur_facts: Vec<RelVal> = prov
+                        .by_table
+                        .get(&qd.key)
+                        .map(|q_ids| {
+                            q_ids
+                                .iter()
+                                .map(|&id| prov.entries[id].fact.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    temp_store.insert(qd.key.clone(), cur_facts);
+                    let mut ecx = EvalCtx {
+                        store: &temp_store,
+                        values: &values,
+                        fn_defs: &fn_defs,
+                        query_defs: &qdef_map,
+                        total_keys: Some(&total_keys_map),
+                        prov: Some(&prov),
+                        query_memo: HashMap::new(),
+                        query_active: HashSet::new(),
+                    };
+                    let init_env = [TrackedEnv {
+                        vars: Vec::new(),
+                        pids: Vec::new(),
+                        label: String::new(),
+                    }];
+                    let body = wrap_locals_into_body(qd.span, &qd.locals, qd.body.clone());
+                    eval_tracked_rows(
+                        24_000,
+                        &mut ecx,
+                        &qd.mod_name,
+                        &res,
+                        &prov,
+                        &qd.name,
+                        &init_env,
+                        &body,
+                    )
+                };
+                let prev_len = prov.entries.len();
+                for (r, rlbl, pids) in triples {
+                    prov.record_fact(&qd.key, r, &rlbl, qd.span, pids);
+                }
+                if prov.entries.len() > prev_len {
+                    growth_site.get_or_insert(qd.span);
+                }
+            }
+
+            for td in &tables {
+                if !scc_set.contains(td.key.as_str()) {
+                    continue;
+                }
+                match &td.kind {
+                    TableKind::Close(src_e) => {
+                        let triples = {
+                            let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
+                            let mut ecx = EvalCtx {
+                                store: &store,
+                                values: &values,
+                                fn_defs: &fn_defs,
+                                query_defs: &qdef_map,
+                                total_keys: Some(&total_keys_map),
+                                prov: Some(&prov),
+                                query_memo: HashMap::new(),
+                                query_active: HashSet::new(),
+                            };
+                            let init_env = [TrackedEnv {
+                                vars: Vec::new(),
+                                pids: Vec::new(),
+                                label: String::new(),
+                            }];
+                            eval_tracked_rows(
+                                24_000,
+                                &mut ecx,
+                                &td.mod_name,
+                                &res,
+                                &prov,
+                                "table/close",
+                                &init_env,
+                                src_e,
+                            )
+                        };
+                        let bucket = store.entry(td.key.clone()).or_default();
+                        for (r, rlbl, pids) in triples {
+                            if push_unique_val(bucket, r.clone()) {
+                                prov.record_fact(&td.key, r, &rlbl, td.span, pids);
+                                growth_site.get_or_insert(td.span);
+                            }
+                        }
+                    }
+                    TableKind::EquivFromPairs(pairs_e) => {
+                        let rows = {
+                            let mut ecx = EvalCtx {
+                                store: &store,
+                                values: &values,
+                                fn_defs: &fn_defs,
+                                query_defs: &qdef_map,
+                                total_keys: Some(&total_keys_map),
+                                prov: Some(&prov),
+                                query_memo: HashMap::new(),
+                                query_active: HashSet::new(),
+                            };
+                            coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], pairs_e))
+                        };
+                        let uf = equiv_ufs.entry(td.key.clone()).or_default();
+                        if uf.union_rows(&rows) {
+                            let canon = uf.canonical_pairs();
+                            for r in &canon {
+                                prov.record_fact(
+                                    &td.key,
+                                    r.clone(),
+                                    "table/equiv-from-pairs",
+                                    td.span,
+                                    Vec::new(),
+                                );
+                            }
+                            store.insert(td.key.clone(), canon);
+                            growth_site.get_or_insert(td.span);
+                        }
+                    }
+                    TableKind::CloseTotal(proj_e, src_e) => {
+                        let (keys, rows) = {
+                            let mut ecx = EvalCtx {
+                                store: &store,
+                                values: &values,
+                                fn_defs: &fn_defs,
+                                query_defs: &qdef_map,
+                                total_keys: Some(&total_keys_map),
+                                prov: Some(&prov),
+                                query_memo: HashMap::new(),
+                                query_active: HashSet::new(),
+                            };
+                            let raw_rows =
+                                coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], src_e));
+                            let pfn = ecx.eval(16_000, &td.mod_name, &[], proj_e);
+                            let ks: Vec<RelVal> = raw_rows
+                                .iter()
+                                .map(|r| ecx.apply_val(8_000, &td.mod_name, pfn.clone(), r.clone()))
+                                .collect();
+                            (ks, raw_rows)
+                        };
+                        let bucket = store.entry(td.key.clone()).or_default();
+                        let mut changed = false;
+                        for r in rows {
+                            if push_unique_val(bucket, r.clone()) {
+                                prov.record_fact(
+                                    &td.key,
+                                    r,
+                                    "table/close-total",
+                                    td.span,
+                                    Vec::new(),
+                                );
+                                changed = true;
+                            }
+                        }
+                        if changed || !total_keys_map.contains_key(&td.key) {
+                            total_keys_map.insert(td.key.clone(), keys);
+                        }
+                        if changed {
+                            growth_site.get_or_insert(td.span);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             let Some(site) = growth_site else { break };
             if round == META_ROUND_LIMIT {
                 return Err(Error::at(
@@ -4996,6 +7108,77 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         scc.nodes.join(", ")
                     ),
                 ));
+            }
+        }
+
+        // Validate and canonically order any `CloseTotal` tables that converged in this SCC
+        // so downstream strata observe the exact `Finite` domain order!
+        for td in &tables {
+            if !scc_set.contains(td.key.as_str()) {
+                continue;
+            }
+            if let TableKind::CloseTotal(proj_e, src_e) = &td.kind {
+                let mut ecx = EvalCtx {
+                    store: &store,
+                    values: &values,
+                    fn_defs: &fn_defs,
+                    query_defs: &qdef_map,
+                    total_keys: Some(&total_keys_map),
+                    prov: Some(&prov),
+                    query_memo: HashMap::new(),
+                    query_active: HashSet::new(),
+                };
+                let src_rows = coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], src_e));
+                let pfn = ecx.eval(16_000, &td.mod_name, &[], proj_e);
+                let mut seen: Vec<(RelVal, RelVal)> = Vec::new();
+                for r in src_rows {
+                    let kv = ecx.apply_val(8_000, &td.mod_name, pfn.clone(), r.clone());
+                    if let Some((_, prev_r)) = seen.iter().find(|(sk, _)| sk == &kv) {
+                        if prev_r != &r {
+                            return Err(Error::at(
+                                td.span,
+                                format!(
+                                    "E-TABLE-KEY-CONFLICT: conflicting rows for key `{}` in total table `{}`",
+                                    render_rel_val(&kv),
+                                    td.name
+                                ),
+                            ));
+                        }
+                    } else {
+                        seen.push((kv, r));
+                    }
+                }
+                let eff_key_ty = td.key_ty.clone().or_else(|| {
+                    seen.first()
+                        .and_then(|(k0, _)| finite_env.infer_key_ty_from_sample(td.span, k0))
+                });
+                if let Some(kty) = &eff_key_ty {
+                    if let Some(domain) =
+                        finite_env.enumerate_domain(&td.mod_name, kty, 0, &mut ecx)
+                    {
+                        let mut missing = Vec::new();
+                        let mut ordered_rows = Vec::with_capacity(domain.len());
+                        for d in &domain {
+                            if let Some((_, row)) = seen.iter().find(|(sk, _)| sk == d) {
+                                ordered_rows.push(row.clone());
+                            } else {
+                                missing.push(render_rel_val(d));
+                            }
+                        }
+                        if !missing.is_empty() {
+                            return Err(Error::at(
+                                td.span,
+                                format!(
+                                    "E-TABLE-INCOMPLETE: total table `{}` is missing row(s) for Finite key variant(s): {}",
+                                    td.name,
+                                    missing.join(", ")
+                                ),
+                            ));
+                        }
+                        store.insert(td.key.clone(), ordered_rows);
+                        total_keys_map.insert(td.key.clone(), domain);
+                    }
+                }
             }
         }
     }
@@ -5009,6 +7192,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 values: &values,
                 fn_defs: &fn_defs,
                 query_defs: &qdef_map,
+                total_keys: Some(&total_keys_map),
+                prov: Some(&prov),
                 query_memo: HashMap::new(),
                 query_active: HashSet::new(),
             };
@@ -5042,10 +7227,18 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     .find(|(k, _)| k == "severity")
                     .is_none_or(|(_, v)| match v {
                         RelVal::Con(c, _) => last_seg(c) == "Error",
+                        RelVal::Sym(s) => last_seg(s) == "Error",
                         RelVal::Str(s) => s.eq_ignore_ascii_case("error"),
                         _ => true,
                     });
                 if is_err {
+                    let code = fields
+                        .iter()
+                        .find_map(|(k, v)| match (k.as_str(), v) {
+                            ("code", RelVal::Str(s)) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "META".into());
                     let msg = fields
                         .iter()
                         .find_map(|(k, v)| match (k.as_str(), v) {
@@ -5053,16 +7246,44 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                             _ => None,
                         })
                         .unwrap_or_else(|| "compile-time diagnostic error".into());
+                    let mut full_msg = format!("[{code}] {msg}");
+                    for key in ["notes", "code_flow"] {
+                        if let Some((_, RelVal::List(items))) =
+                            fields.iter().find(|(k, _)| k == key)
+                        {
+                            for it in items {
+                                match it {
+                                    RelVal::Tuple(xs) if xs.len() == 2 => match (&xs[0], &xs[1]) {
+                                        (RelVal::SpanVal(ln, col), RelVal::Str(nmsg))
+                                            if *ln > 0 =>
+                                        {
+                                            full_msg.push_str(&format!(
+                                                "\n  note ({ln}:{col}): {nmsg}"
+                                            ));
+                                        }
+                                        (_, RelVal::Str(nmsg)) => {
+                                            full_msg.push_str(&format!("\n  note: {nmsg}"));
+                                        }
+                                        _ => {}
+                                    },
+                                    RelVal::Str(nmsg) => {
+                                        full_msg.push_str(&format!("\n  note: {nmsg}"));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     let sp = fields
                         .iter()
                         .find_map(|(k, v)| match (k.as_str(), v) {
-                            ("span", RelVal::SpanVal(l, c)) => {
-                                Some(Span::new(*l as u32, *c as u32))
+                            ("span", RelVal::SpanVal(l, c)) if *l > 0 => {
+                                Some(Span::new(*l as u32, (*c).max(1) as u32))
                             }
                             _ => None,
                         })
                         .unwrap_or_else(|| Span::new(1, 1));
-                    return Err(Error::at(sp, msg));
+                    return Err(Error::at(sp, full_msg));
                 }
             }
         }
@@ -5214,7 +7435,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         .collect();
     let mut proj_cols: Vec<(String, String)> = Vec::new();
     for td in &tables {
-        if let TableKind::OpenKeyed(key_e) = &td.kind {
+        if let TableKind::OpenKeyed(key_e) | TableKind::CloseTotal(key_e, _) = &td.kind {
             if let Some(col) = extract_field_getter(key_e) {
                 let pair = (td.key.clone(), col);
                 if !proj_cols.contains(&pair) {
@@ -5278,38 +7499,119 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
 
         let mut idx_pairs = Vec::new();
         let mut csr_cols = Vec::new();
-        for (tk, col) in &proj_cols {
+        for (tk, col_spec) in &proj_cols {
             if tk != &td.key {
                 continue;
             }
-            let col_ty = rec_fields.iter().find(|(c, _)| c == col).map(|(_, t)| t);
-            let Some(sc) = infer_col_scalar(col_ty, &rows, col) else {
-                continue;
-            };
-            let Some(slab) = encode_xidt_slab(col, sc, &rows) else {
-                continue;
-            };
-            idx_pairs.push(Term::Tuple(
-                vec![Term::Str(col.clone(), sp), bytes_to_rodata_term(sp, &slab)],
-                sp,
-            ));
-            csr_cols.push((col.clone(), sc));
+            if let Some((c1, c2)) = col_spec.split_once('+') {
+                let col_ty1 = rec_fields.iter().find(|(c, _)| c == c1).map(|(_, t)| t);
+                let col_ty2 = rec_fields.iter().find(|(c, _)| c == c2).map(|(_, t)| t);
+                let Some(sc1) = infer_col_scalar(&finite_env, &td.mod_name, col_ty1, &rows, c1)
+                else {
+                    continue;
+                };
+                let Some(sc2) = infer_col_scalar(&finite_env, &td.mod_name, col_ty2, &rows, c2)
+                else {
+                    continue;
+                };
+                let Some(slab) = encode_xidt_pair_slab(c1, c2, &sc1, &sc2, &rows) else {
+                    continue;
+                };
+                idx_pairs.push(Term::Tuple(
+                    vec![
+                        Term::Str(col_spec.clone(), sp),
+                        bytes_to_rodata_term(sp, &slab),
+                    ],
+                    sp,
+                ));
+                csr_cols.push(CsrIndexEntry::Pair(c1.to_string(), c2.to_string(), sc1, sc2));
+            } else {
+                let col_ty = rec_fields
+                    .iter()
+                    .find(|(c, _)| c == col_spec)
+                    .map(|(_, t)| t);
+                let Some(sc) = infer_col_scalar(&finite_env, &td.mod_name, col_ty, &rows, col_spec)
+                else {
+                    continue;
+                };
+                let Some(slab) = encode_xidt_slab(col_spec, &sc, &rows) else {
+                    continue;
+                };
+                idx_pairs.push(Term::Tuple(
+                    vec![
+                        Term::Str(col_spec.clone(), sp),
+                        bytes_to_rodata_term(sp, &slab),
+                    ],
+                    sp,
+                ));
+                csr_cols.push(CsrIndexEntry::Single(col_spec.clone(), sc));
+            }
         }
+
+        let is_total = matches!(td.kind, TableKind::CloseTotal(_, _));
+        let is_equiv = matches!(
+            td.kind,
+            TableKind::OpenEquiv | TableKind::EquivFromPairs(_)
+        );
+
+        let mut equiv_scalar = None;
+        if is_equiv {
+            let elem_ty = match &td.row_ty {
+                Some(Type::Tuple(ts, _)) if !ts.is_empty() => Some(&ts[0]),
+                _ => None,
+            };
+            let sample_elem = rows.first().and_then(|r| match r {
+                RelVal::Tuple(xs) => xs.first(),
+                _ => None,
+            });
+            if let Some(sc) =
+                infer_type_or_val_scalar(&finite_env, &td.mod_name, elem_ty, sample_elem)
+            {
+                if let Some(slab) = encode_xidt_tuple_fst_slab(&sc, &rows) {
+                    idx_pairs.push(Term::Tuple(
+                        vec![Term::Str("#fst".into(), sp), bytes_to_rodata_term(sp, &slab)],
+                        sp,
+                    ));
+                    equiv_scalar = Some(sc);
+                }
+            }
+        }
+
+        let dense_key = if is_total {
+            let eff_kty = td.key_ty.clone().or_else(|| {
+                total_keys_map
+                    .get(&td.key)
+                    .and_then(|ks| ks.first())
+                    .and_then(|k0| finite_env.infer_key_ty_from_sample(sp, k0))
+            });
+            eff_kty.and_then(|kty| finite_env.dense_key_shape(&td.mod_name, &kty))
+        } else {
+            None
+        };
 
         let arr_e = mk_app(
             mk_var(Some("__cinch_rel_arr"), "from-list", sp),
             vec![Term::List(row_terms, sp)],
             sp,
         );
+        let ctor_helper = if is_total {
+            "total-from-rodata"
+        } else {
+            "from-rodata"
+        };
         let rodata_e = mk_app(
-            t_helper("from-rodata", sp),
+            t_helper(ctor_helper, sp),
             vec![arr_e, Term::List(idx_pairs, sp)],
             sp,
         );
         rodata_map.insert(td.key.clone(), rodata_e);
-        if !csr_cols.is_empty() {
+        if !csr_cols.is_empty() || dense_key.is_some() || equiv_scalar.is_some() {
             csr_specs.push(IndexedTableSpec {
                 tbl_key: td.key.clone(),
+                is_total,
+                is_equiv,
+                dense_key,
+                equiv_scalar,
                 cols: csr_cols,
             });
         }
@@ -5336,9 +7638,9 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 let eq_mut = Arc::make_mut(eq);
                 if let Some(ro_rhs) = rodata_map.get(&tkey) {
                     eq_mut.body = ro_rhs.clone();
-                } else if eq_mut.locals.is_empty() && eq_mut.pats.iter().all(|pat| {
-                    matches!(pat, Pat::Var(n, _) if !sc.contains_key(&n.text))
-                }) {
+                } else if eq_mut.locals.is_empty()
+                    && eq_mut.pats.iter().all(|pat| probes.is_safe_param(pat))
+                {
                     eq_mut.body = rewrite_csr_probes(&probes, &csr_specs, &eq_mut.body);
                 }
             }

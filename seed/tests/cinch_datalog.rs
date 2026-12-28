@@ -184,3 +184,65 @@ fn lexical_bindings_hide_relations_only_in_their_scope() {
     assert_runs_zero("lexical_parameter");
     assert_refused_with("lexical_initializer", "E-META-STRATIFY");
 }
+
+#[test]
+fn total_table_over_finite_keys_exhaustiveness_conflicts_and_rodata_lowering() {
+    assert_runs_zero("total_table_finite");
+    assert_refused_with("total_table_incomplete", "E-TABLE-INCOMPLETE");
+    assert_refused_with("total_table_incomplete", "Lower");
+    assert_refused_with("total_table_conflict", "E-TABLE-KEY-CONFLICT");
+
+    let src = source("cinch_datalog", "total_table_finite");
+    let ir = emit_ir(&src).expect("emit LLVM IR for total_table_finite");
+    assert!(
+        ir.contains("roarr") && ir.contains("private unnamed_addr constant"),
+        "expected static `.rodata` dense row array for `TotalTable` in LLVM IR"
+    );
+    for chunk in ir.split("define ") {
+        let header = chunk.lines().next().unwrap_or("");
+        if header.contains("role_policies") || header.contains("role-policies") {
+            assert!(
+                !chunk.contains("@cinch_array_from_list"),
+                "converged `TotalTable` must lower directly to `.rodata`, not `@cinch_array_from_list`:\n{chunk}"
+            );
+        }
+    }
+}
+
+#[test]
+fn seminaive_derivation_provenance_explain_and_multispan_diagnostic_witness() {
+    assert_runs_zero("provenance_explain");
+    assert_refused_with("provenance_diag_witness", "E-TAINT-FLOW");
+    assert_refused_with("provenance_diag_witness", "derivation step 1");
+    assert_refused_with("provenance_diag_witness", "derivation step 2");
+}
+
+#[test]
+fn union_find_equivalence_relations_and_rodata_csr_rep_lookup() {
+    assert_runs_zero("equiv_union_find");
+
+    let src = source("cinch_datalog", "equiv_union_find");
+    let ir = emit_ir(&src).expect("emit LLVM IR for equiv_union_find");
+    assert!(
+        (ir.contains("\\58\\49\\44\\54") || ir.contains("XIDT"))
+            && ir.contains("roarr")
+            && ir.contains("robytes"),
+        "expected static `.rodata` `XIDT` `#fst` CSR index and canonical row array for `Table Equiv` in LLVM IR"
+    );
+}
+
+#[test]
+fn composite_two_column_rodata_csr_indexes_and_meta_foreign_key() {
+    assert_runs_zero("composite_csr_lookup");
+    assert_runs_zero("foreign_key_valid");
+    assert_refused_with("foreign_key_dangling", "E-FK-USER");
+
+    let src = source("cinch_datalog", "composite_csr_lookup");
+    let ir = emit_ir(&src).expect("emit LLVM IR for composite_csr_lookup");
+    assert!(
+        (ir.contains("\\58\\49\\44\\54") || ir.contains("XIDT"))
+            && ir.contains("roarr")
+            && ir.contains("robytes"),
+        "expected static `.rodata` composite `XIDT` CSR hash-index slab in LLVM IR"
+    );
+}

@@ -17971,7 +17971,10 @@ impl CoreEmitter<'_, '_> {
                     {
                         return self.extract_const_u8_list(&args[0]).is_some();
                     }
-                    if s.starts_with("data/table.from-rodata") && args.len() == 2 {
+                    if (s.starts_with("data/table.from-rodata")
+                        || s.starts_with("data/table.total-from-rodata"))
+                        && args.len() == 2
+                    {
                         return self.is_rodata_const_core(&args[0])
                             && self.is_rodata_const_core(&args[1]);
                     }
@@ -18067,7 +18070,10 @@ impl CoreEmitter<'_, '_> {
                         let u8s = self.extract_const_u8_list(&args[0]).unwrap();
                         return Ok(StaticWord::Ptr(self.emit_rodata_bytes_global(&u8s)));
                     }
-                    if s.starts_with("data/table.from-rodata") && args.len() == 2 {
+                    if (s.starts_with("data/table.from-rodata")
+                        || s.starts_with("data/table.total-from-rodata"))
+                        && args.len() == 2
+                    {
                         let w0 = self.emit_rodata_static_word(&args[0])?;
                         let w1 = self.emit_rodata_static_word(&args[1])?;
                         let unit = self.unit.clone();
@@ -18134,7 +18140,7 @@ impl CoreEmitter<'_, '_> {
                         field_words.push(self.emit_rodata_static_word(a)?);
                     }
                     let unit = self.unit.clone();
-                    let tag = if cid.as_str() == "data/table.MkTable" { "rotable" } else { "roctor" };
+                    let tag = if cid.as_str() == "data/table.MkTable" || cid.as_str() == "data/table.MkTotalTable" { "rotable" } else { "roctor" };
                     let sym = self.b.dec_name(&format!("{unit}.{tag}"));
                     let blk = static_shaped_block(self.reg, &sym, block::KIND_CTOR, desc, &field_words);
                     self.b.global(blk);
@@ -18154,6 +18160,7 @@ impl CoreEmitter<'_, '_> {
                     || s.starts_with("data/bytes.FromList_Bytes.from-list")
                     || s.starts_with("data/array.from-list")
                     || s.starts_with("data/table.from-rodata")
+                    || s.starts_with("data/table.total-from-rodata")
             }
             Core::Prim(PrimOp::Array { op: crate::arrays::ArrayOp::FromList, packed: None, .. }) => true,
             Core::Ctor(_, _) => !args.is_empty(),

@@ -28,15 +28,17 @@ import cinch/meta/tables (
 import cinch/meta/tables (populate-resolved-instances, reflect-generated-instances)
 import cinch/meta/types (
   MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVList, MVModulePath, MVNat, MVOption, MVSpan,
-  MVString, MVSymbol, MVTypeDeclAst, MVTypeExpr, MVValueDeclAst, MetaSiteCtx, MetaTableStore,
-  MetaVal, empty-table-store, has-meta-work, meta-val-eq, table-insert-row, table-insert-val,
-  table-replace-rows, table-rows, table-total-rows
+  MVString, MVSymbol, MVTuple, MVTypeDeclAst, MVTypeExpr, MVValueDeclAst, MetaSiteCtx,
+  MetaTableStore, MetaVal, empty-table-store, has-meta-work, meta-val-eq, table-insert-row,
+  table-insert-val, table-replace-rows, table-rows, table-total-rows
 )
 import cinch/meta/types (normalize-table-name)
 import cinch/parse (parse-generated-declarations)
 import cinch/parse/token (Fix)
-import cinch/rel/engine (run-rel-pipeline)
+import cinch/rel/engine (run-rel-pipeline-with-report)
+import cinch/rel/types (RelInspectionReport)
 import cinch/report (Diagnostic)
+import cinch/soa/index (nat-to-u64-clamped)
 import data/bool (not)
 import data/bytes
 import data/hash-map (HashMap, empty, to-list)
@@ -52,9 +54,10 @@ import text/scan (
   join, string-contains, string-drop, string-ends-with, string-index-of, string-split-on,
   string-starts-with, string-strip
 )
+import text/show (nat-to-string)
 
 export collect-snapshot-paths, has-meta-work, run-meta-program, run-meta-inspection,
-  run-resolution-lints
+  run-meta-inspection-with-rel, run-resolution-lints
 
 default-meta-fixes: List (String, Fix)
 default-meta-fixes =
@@ -92,10 +95,10 @@ data MetaOutput = {
 }
 
 -- | Execute all Step 1/2 relational rules, `meta insert` strata, `meta/attr` tables,
--- `.rodata` CSR table reification, and runtime `query` lowering.
-run-meta-inspection: Program -> HashMap String Bytes -> (Program, MetaTableStore, List String, List Diagnostic)
-run-meta-inspection prog loaded-snaps =
-  if not (has-meta-work prog) then (prog, empty-table-store, [], [])
+-- `.rodata` CSR table reification, and runtime `query` lowering, returning `RelInspectionReport`.
+run-meta-inspection-with-rel: Program -> HashMap String Bytes -> (Program, MetaTableStore, RelInspectionReport, List String, List Diagnostic)
+run-meta-inspection-with-rel prog loaded-snaps =
+  if not (has-meta-work prog) then (prog, empty-table-store, RelInspectionReport [] [], [], [])
   else
     let fn-env = build-fn-env prog in
     let store0 = populate-reflection-tables prog empty-table-store in
@@ -104,13 +107,18 @@ run-meta-inspection prog loaded-snaps =
         allow-gov-errs = check-inline-allow-governance loaded-snaps (prog.modules)
         store2 = insert-fact-decls fn-env prog store1
         parse-gen-insts = \rows -> filter-map generated-instances (tag-origin-rows (prog.modules) rows)
-        (rel-prog, store3, rel-errs) = run-rel-pipeline fn-env reads-resolution parse-gen-insts prog store2
+        (rel-prog, store3, rel-report, rel-errs) = run-rel-pipeline-with-report fn-env reads-resolution parse-gen-insts prog store2
         cap-errs = check-manifest-capabilities loaded-snaps store3
     in case materialize-sinks fn-env rel-prog store3 (snap-errs <> quote-args-errs <> allow-gov-errs <> rel-errs <> cap-errs) of
       (updated, notes, errors) ->
-        if not (any (\m -> any late-lint (module-decls m)) (updated.modules)) then (updated, store3, notes, errors)
+        if not (any (\m -> any late-lint (module-decls m)) (updated.modules)) then (updated, store3, rel-report, notes, errors)
         else let frozen = filter-map freeze-input (to-list loaded-snaps)
-             in (Program (updated.span) (map (retain-lint-inputs frozen) (updated.modules)), store3, notes, errors)
+             in (Program (updated.span) (map (retain-lint-inputs frozen) (updated.modules)), store3, rel-report, notes, errors)
+
+run-meta-inspection: Program -> HashMap String Bytes -> (Program, MetaTableStore, List String, List Diagnostic)
+run-meta-inspection prog loaded-snaps =
+  case run-meta-inspection-with-rel prog loaded-snaps of
+    (updated, store3, _, notes, errors) -> (updated, store3, notes, errors)
 
 -- | Execute all Step 1/2 relational rules and materialize declarations & diagnostics.
 run-meta-program: Program -> HashMap String Bytes -> (Program, List String, List Diagnostic)
@@ -964,6 +972,14 @@ parse-synthetic-list mname sp srcs acc errs = case srcs of
     Err msg -> parse-synthetic-list mname sp rest acc (Diagnostic "bootstrap.meta" sp msg : errs)
     Ok ds -> parse-synthetic-list mname sp rest (acc <> ds) errs
 
+format-diag-note-mv: MetaVal -> Option String
+format-diag-note-mv mv = case mv of
+  MVTuple [MVSpan ln col, MVString nmsg] ->
+    if ln > 0 then Some ("  note (" <> nat-to-string ln <> ":" <> nat-to-string col <> "): " <> nmsg)
+    else Some ("  note: " <> nmsg)
+  MVString nmsg -> Some ("  note: " <> nmsg)
+  _ -> None
+
 collect-diag-rows: List (List (String, MetaVal)) -> List String -> List Diagnostic -> (List String, List Diagnostic)
 collect-diag-rows rows notes errs = case rows of
   [] -> (reverse notes, reverse errs)
@@ -971,9 +987,19 @@ collect-diag-rows rows notes errs = case rows of
     let sev = case lookup "severity" row of Some (MVSymbol s) -> s; _ -> "Info" in
     let code = case lookup "code" row of Some (MVString c) -> c; _ -> "META" in
     let msg = case lookup "message" row of Some (MVString m) -> m; _ -> "" in
-    let line = "[" <> code <> "] " <> msg in
+    let sp = case lookup "span" row of
+          Some (MVSpan ln col) | ln > 0 ->
+            Span 0 0 (nat-to-u64-clamped ln) (nat-to-u64-clamped (if col == 0 then 1 else col))
+          _ -> Span 0 0 1 1 in
+    let row-notes = case lookup "notes" row of Some (MVList ns) -> ns; _ -> [] in
+    let row-flow = case lookup "code_flow" row of Some (MVList cfs) -> cfs; _ -> [] in
+    let rendered-notes = filter-map format-diag-note-mv (row-notes <> row-flow) in
+    let note-suffix = case rendered-notes of
+          [] -> ""
+          ns -> "\n" <> join "\n" ns in
+    let line = "[" <> code <> "] " <> msg <> note-suffix in
     if sev == "Error" then
-      collect-diag-rows rest notes (Diagnostic "bootstrap.meta" (Span 0 0 1 1) line : errs)
+      collect-diag-rows rest notes (Diagnostic "bootstrap.meta" sp line : errs)
     else
       collect-diag-rows rest (line : notes) errs
 

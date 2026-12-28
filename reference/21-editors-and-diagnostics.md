@@ -223,18 +223,23 @@ Security and code-scanning pipelines need multi-step witness paths, not just a s
 
 Manual cleanups across dozens of lint sites waste developer time, while unverified regex replacements risk breaking builds. Running `cinch fix` applies patches recorded in `compiler/Diagnostic.suggest_edit` directly to your `.cinch` files. Pass `--strict` to re-run the incremental typechecker in memory after each patch and discard any suggestion that fails to compile cleanly.
 
-## Explaining derived diagnostics (`cinch meta explain`)
+## Explaining derived diagnostics (`cinch meta explain` and causal witnesses)
 
-When a custom rule fires an unexpected error, you need to see which source declarations triggered the chain. Running `cinch meta explain <Table> <key>` prints the compiler's recorded `DerivationTrace`: the exact rule, evaluation stratum, iteration, and source spans that produced that diagnostic or row (including `compiler/WrapFn` wrapper selections).
+When a custom rule fires an unexpected error, you need to see which source declarations triggered the chain. Whenever a `meta insert diagnostics` rule draws premises from a derived `Table Open` relation (such as multi-hop taint or call reachability), the compiler automatically attaches multi-span `derivation step` notes tracing each hop from base facts to the failing site. Running `cinch meta explain <Table> <key>` prints the full recorded `DerivationTrace` (including `compiler/WrapFn` wrapper selections), and [`query/explain`](../library/data/query.md) reconstructs breadth-first `ProofTrace` trees inside Cinch code.
 
 ## Metaprogramming and wrapper diagnostic codes
 
-Errors from custom `meta` rules and `compiler/WrapFn` instrumentation carry stable codes so you can look them up or suppress warnings selectively:
+Errors from Cinch-syntax Datalog tables, `query` stratification, custom `meta` rules, and `compiler/WrapFn` instrumentation carry stable codes so you can look them up or suppress warnings selectively:
 
 | Code | Cause |
 | --- | --- |
-| `E-META-STRATIFY` | Cyclic rule dependency crosses a negative or aggregate boundary (`none?`, `count`, etc.). |
-| `E-META-CONFLICT` | Two rules write conflicting values to the same key in a `Const` or `#[check-conflicts]` lattice. |
+| `E-QUERY-STRATIFY` | Recursive `query` dependency cycle crosses a negative or aggregate barrier (`none?`, `count`, `group-by`, `sort-by`). |
+| `E-META-STRATIFY` | Cyclic compile-time rule dependency crosses a negative or aggregate boundary (`none?`, `count`, etc.). |
+| `E-META-TARGET` | `meta insert` target is a dynamic expression rather than a static top-level `Table Open` or `Table Equiv` binding. |
+| `E-META-CONFLICT` | Two rules write conflicting values to the same key in `table/open-keyed`, a `Const` lattice, or a `#[check-conflicts]` lattice. |
+| `E-TABLE-INCOMPLETE` | `table/close-total` omits one or more inhabitants of `Finite k`. |
+| `E-TABLE-KEY-CONFLICT` | `table/close-total` receives conflicting unequal rows for the same inhabitant of `Finite k`. |
+| `E-META-CONVERGENCE` | Compile-time `Table Open` / `Table Equiv` stratum did not converge within the 128-round limit. |
 | `E-META-ORPHAN` | Generated `InstanceDecl` violates instance coherence or orphan ownership rules. |
 | `E-META-UNHANDLED-DERIVE` | `deriving (...)` names a signature with no matching deriver rule in scope. |
 | `E-META-HIDDEN-SYMBOL` | Reference touches a symbol hidden by `compiler/HideSymbol` in that scope. |

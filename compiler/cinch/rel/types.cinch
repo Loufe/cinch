@@ -1,6 +1,7 @@
 -- | cinch/rel/types: pure L2 data contracts for relational stratification,
--- query planning, compile-time `meta insert` / `Table` convergence, zero-keyword
--- typed attributes (`meta/attr`), and `.rodata` `XIDT` CSR hash-index emission.
+-- query planning, compile-time `meta insert` / `Table` / `TotalTable` / `Table Equiv`
+-- convergence, semi-naive derivation provenance, zero-keyword typed attributes
+-- (`meta/attr`), `.rodata` `XIDT` CSR hash-index emission, and LSP inspection.
 
 import cinch/ast (Expr, Pat, TypeExpr)
 import data/bytes
@@ -13,7 +14,9 @@ export EdgePolarity (..), RelEdge (..), RelScc (..)
 export QuerySummaryKind (..), QueryDefInfo (..)
 export TableKind (..), TableDefInfo (..), MetaInsertInfo (..)
 export TypedAttrDef (..), TypedAttrAttachment (..)
-export CsrKeyScalar (..), IndexedTableSpec (..), ProbeScope (..), IndexProbe (..)
+export CsrKeyScalar (..), CsrIndexEntry (..), DenseKeyShape (..), IndexedTableSpec (..)
+export RelTableSummary (..), RelCsrProbeSite (..), RelInspectionReport (..)
+export ProbeScope (..), IndexProbe (..)
 
 -- Dependency polarity in the relational precedence graph:
 -- `EdgePos` for monotone operations (`<-`, `each`, `by`, `<>`, `any?`, `min`, `max`, `fold`);
@@ -55,11 +58,14 @@ data QueryDefInfo = {
   qd-summary: QuerySummaryKind,
 }
 
--- Top-level `Table` constructor forms recognized by the relational engine.
+-- Top-level `Table` / `TotalTable` constructor forms recognized by the relational engine.
 data TableKind
   | TblOpen: TableKind
   | TblOpenKeyed: Expr -> TableKind
+  | TblOpenEquiv: TableKind
+  | TblEquivFromPairs: Expr -> TableKind
   | TblClose: Expr -> TableKind
+  | TblCloseTotal: Expr -> Expr -> TableKind
   | TblFromJson: String -> TableKind
   | TblFromList: Expr -> TableKind
   | TblAttr: List String -> TableKind
@@ -72,7 +78,9 @@ data TableDefInfo = {
   td-span: Span,
   td-sig: Option TypeExpr,
   td-is-open: Bool,
+  td-key-ty: Option TypeExpr,
   td-row-ty: Option TypeExpr,
+  td-mode-str: String,
   td-kind: TableKind,
 }
 
@@ -106,7 +114,7 @@ data TypedAttrAttachment = {
   taa-payload-expr: Expr,
 }
 
--- Scalar key domain eligible for zero-allocation `.rodata` `XIDT` CSR hashing.
+-- Scalar/enum key domain eligible for zero-allocation `.rodata` `XIDT` CSR hashing.
 data CsrKeyScalar
   | CsrKeyString: CsrKeyScalar
   | CsrKeyInt: CsrKeyScalar
@@ -117,24 +125,69 @@ data CsrKeyScalar
   | CsrKeyBytes: CsrKeyScalar
   | CsrKeyI64: CsrKeyScalar
   | CsrKeyU64: CsrKeyScalar
+  | CsrKeyEnum: List String -> CsrKeyScalar
+
+-- Single-column or composite 2-column `.rodata` `XIDT` CSR index entry.
+data CsrIndexEntry
+  | CsrSingleCol: String -> CsrKeyScalar -> CsrIndexEntry
+  | CsrPairCols: String -> String -> CsrKeyScalar -> CsrKeyScalar -> CsrIndexEntry
+
+-- Finite domain dense ordinal tag descriptor for zero-allocation `lookup-total-dense`.
+data DenseKeyShape
+  | DenseUnit: DenseKeyShape
+  | DenseBool: DenseKeyShape
+  | DenseEnum: List String -> DenseKeyShape
+  | DenseOption: DenseKeyShape -> Nat -> DenseKeyShape
+  | DensePair: DenseKeyShape -> DenseKeyShape -> Nat -> DenseKeyShape
 
 data IndexedTableSpec = {
   its-tbl-key: String,
-  its-cols: List (String, CsrKeyScalar),
+  its-is-total: Bool,
+  its-is-equiv: Bool,
+  its-dense-key: Option DenseKeyShape,
+  its-equiv-scalar: Option CsrKeyScalar,
+  its-cols: List CsrIndexEntry,
 }
 
--- Directly imported query operators and table bindings available to the planner.
+-- Converged compile-time table summary for LSP hover / CodeLens / elaboration info.
+data RelTableSummary = {
+  rts-mod: String,
+  rts-name: String,
+  rts-key: String,
+  rts-span: Span,
+  rts-kind-label: String,
+  rts-row-count: Nat,
+  rts-insert-sites: Nat,
+  rts-csr-cols: List String,
+  rts-sample-rows: List String,
+}
+
+-- Static `.rodata` CSR / dense O(1) probe site recorded for LSP hover & inlay badges.
+data RelCsrProbeSite = {
+  rcp-mod: String,
+  rcp-span: Span,
+  rcp-tbl-key: String,
+  rcp-tbl-name: String,
+  rcp-col-label: String,
+  rcp-fused-one: Bool,
+}
+
+data RelInspectionReport = {
+  rir-tables: List RelTableSummary,
+  rir-csr-probes: List RelCsrProbeSite,
+}
+
+-- Directly imported query/table operators and table bindings available to the planner.
 data ProbeScope = {
   probe-by-names: List String,
+  probe-lookup-total-names: List String,
+  probe-equiv-rep-names: List String,
+  probe-same-equiv-names: List String,
   probe-tables: HashMap String String,
 }
 
--- Preserve the source expressions through column discovery and lowering.
-data IndexProbe = {
-  ip-span: Span,
-  ip-table-key: String,
-  ip-column: String,
-  ip-project: Expr,
-  ip-want: Expr,
-  ip-source: Expr,
-}
+-- Preserve the source expressions through single-column and composite 2-column
+-- `.rodata` CSR discovery and lowering.
+data IndexProbe
+  | ProbeSingle: Span -> String -> String -> String -> Expr -> Expr -> IndexProbe
+  | ProbePair: Span -> String -> String -> String -> String -> Expr -> Expr -> IndexProbe

@@ -1,6 +1,6 @@
 # Standard library (`cinch/stdlib`)
 
-Standard library API reference extracted from checked compiler interfaces across **550 modules** and **21,532 indexed declarations**. Published under [`/packages/stdlib/`](/packages/stdlib/) alongside the [package catalogue](/packages/).
+Standard library API reference extracted from checked compiler interfaces across **551 modules** and **21,583 indexed declarations**. Published under [`/packages/stdlib/`](/packages/stdlib/) alongside the [package catalogue](/packages/).
 
 <form class="doc-hoogle-box" action="/packages/search/" method="get" role="search">
 <label for="lib-index-search">Search by symbol name or type signature</label>
@@ -159,7 +159,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [data/distinct/nat-bits](data/distinct/nat-bits.md) | 3 | Data.Distinct.NatBits: internal dense bitset + sparse bignum seen-set for Nat keys, isolating data/mutable/bit-set (BitSet r) from data/distinct's zero-argument BitSet strategy type. |
 | [data/elf](data/elf.md) | 131 | Bounds-checked ELF32 and ELF64 (little/big-endian) parser for headers, segments, sections, symbols, relocations, dynamic tables and zlib-compressed sections. |
 | [data/enum](data/enum.md) | 6 | Finite enumeration and the class behind inclusive range literals, including an explicit next element for a step. |
-| [data/finite](data/finite.md) | 7 | Exact finite domain enumeration for algebraic data, records, and compile-time state-machine action parameters. |
+| [data/finite](data/finite.md) | 8 | Exact finite domain enumeration for algebraic data, records, and compile-time state-machine action parameters. |
 | [data/float](data/float.md) | 91 | Binary64 mathematics: roundings, roots, exponentials, logarithms, powers, trigonometric, hyperbolic and special functions (erf, Gamma, Bessel) and FMA as branch-free kernels, bit-identical on every target. |
 | [data/from-list](data/from-list.md) | 1 | The opt-in collection-literal vocabulary used to interpret [elements] at the expected container type. |
 | [data/from-map](data/from-map.md) | 1 | The opt-in map-literal vocabulary used to interpret {key => value} at the expected container type. |
@@ -207,7 +207,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [data/path](data/path.md) | 11 | Platform path values and composition/conversion operations used by filesystem and process APIs. |
 | [data/pe](data/pe.md) | 123 | Bounds-checked PE32, PE32+ and COFF binary parser for headers, data directories, sections, COFF symbols, imports and exports. |
 | [data/producer](data/producer.md) | 10 | Partial producer vocabulary, distinct from codata whose next observation is guaranteed productive. |
-| [data/query](data/query.md) | 39 | Relational `Query a` comprehensions, `.field`-indexed `by` probes, monotone `Semilattice` summaries, stratified groupings, and semi-naive/Magic-Set/WCOJ fixed-point solvers. |
+| [data/query](data/query.md) | 54 | Relational `Query a` comprehensions, single- and composite-key `.rodata` CSR `by` probes, lazy semi-naive derivation provenance (`labeled`, `explain`, `ProofTrace`), monotone `Semilattice` summaries, stratified groupings, and Magic-Set/WCOJ fixed-point solvers. |
 | [data/rand](data/rand.md) | 26 | Pseudorandom sources as values (PCG and ChaCha8) and their distributions: bounded integers, floats, permutations, ziggurat normal and exponential variates, and Zipf. |
 | [data/rational](data/rational.md) | 14 | Rational numbers with explicit denominator/error policy and arithmetic operations. |
 | [data/reflect](data/reflect.md) | 25 | Reflection handles for relational metaprogramming: module paths, source spans and the rule-site capability a `meta table` column or `meta fn` parameter names. |
@@ -227,7 +227,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [data/string-io](data/string-io.md) | 14 | In-memory string-oriented I/O utilities with explicit state and error results. |
 | [data/suffix-array](data/suffix-array.md) | 13 | Immutable O(n log n) suffix arrays over raw bytes with binary-search lookup, regex search and checked versioned binary serialization. |
 | [data/symbol](data/symbol.md) | 2 | Interned symbols: one word per name cell, identity equality, lexicographic spelling order, and String conversions. |
-| [data/table](data/table.md) | 31 | Phantom-moded relational tables (`Table Open a` and `Table Closed a`) with `.rodata` static row arrays and `XIDT` open-addressed CSR hash-index probes. |
+| [data/table](data/table.md) | 53 | Phantom-moded relational tables (`Table Open a`, `Table Closed a`, `Table Equiv (a, a)`) and exhaustive `TotalTable k a` over `Finite k`, backed by `.rodata` static row arrays, Union-Find equivalence classes, and 1- or 2-column `XIDT` CSR hash indexes. |
 | [data/target](data/target.md) | 9 | Target/platform and worker vocabulary used by the compiler-supported runtime and target examples. |
 | [data/tensor](data/tensor.md) | 5 | Immutable row-major tensors with checked runtime shapes of any rank. |
 | [data/time/arithmetic](data/time/arithmetic.md) | 33 | Calendar-aware spans applied to dates, wall-clock times, date-times and instants, with explicit overflow results. |
@@ -549,6 +549,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [meta/compiler](meta/compiler.md) | 9 | Row builders for the writable `compiler/*` sinks, so a rule writes `diag/warning` instead of spelling the eight columns of a diagnostic row. |
 | [meta/derive](meta/derive.md) | 4 | Queries a deriver asks about the fields and constructors of a type. |
 | [meta/derive/eq](meta/derive/eq.md) | 0 | The deriver behind `deriving (Eq)`. |
+| [meta/derive/finite](meta/derive/finite.md) | 0 | The deriver behind `deriving (Finite)`. |
 | [meta/derive/from-json](meta/derive/from-json.md) | 0 | The deriver behind `deriving (FromJSON)`. |
 | [meta/derive/generic](meta/derive/generic.md) | 0 | The deriver behind `deriving (Generic)`. |
 | [meta/derive/json-layout](meta/derive/json-layout.md) | 3 | How the ToJSON and FromJSON derivers lay out constructors under the `#[json(...)]` options. |
@@ -558,7 +559,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [meta/lint/hlint](meta/lint/hlint.md) | 2 | meta/lint/hlint: standard equational & structural idiom (idiom/) diagnostic builders (design/hlint-catalog.md). |
 | [meta/lint/perf](meta/lint/perf.md) | 5 | meta/lint/perf: standard runtime-hazard (perf/, sql/, test/) diagnostic builders for lint-rules/.cinch (design/lint-and-deslop.md §5). |
 | [meta/lint/slop](meta/lint/slop.md) | 5 | meta/lint/slop: standard AI-slop & verification integrity (slop/) diagnostic builders (design/lint-and-deslop.md §6). |
-| [meta/tables](meta/tables.md) | 21 | First-class `Table Closed` compiler reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`) and `Table Open` compiler sinks (`diagnostics`, `value-decls`, `instance-decls`). |
+| [meta/tables](meta/tables.md) | 23 | First-class `Table Closed` compiler reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`), `Table Open` compiler sinks (`diagnostics`, `value-decls`, `instance-decls`), and declarative `check-foreign-key` referential integrity checks. |
 | [meta/trace-registry](meta/trace-registry.md) | 0 | A rule that builds a typed trace registry from the codec instances a module declares. |
 
 ## net

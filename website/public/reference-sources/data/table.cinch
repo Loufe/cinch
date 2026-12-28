@@ -13,6 +13,7 @@ import data/bool (not)
 import data/bytes as bytes
 import data/char as char
 import data/core (Cons, List, Nil, None, Option, Some)
+import data/finite (Finite, enumerate)
 import data/int hiding (
   add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
   mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
@@ -21,7 +22,7 @@ import data/int hiding (
 import data/int as int
 import data/list as list
 import data/machine (
-  bit-and-u64, bit-xor-u64, eq-u32, eq-u64, ge-i64, lt-i64, u32-to-nat,
+  bit-and-u64, bit-xor-u64, eq-u32, eq-u64, ge-i64, lt-i64, lt-u64, u32-to-nat,
   u32-to-u64, u8-to-u64, wrapping-add-i64, wrapping-add-u64, wrapping-i64-to-u32,
   wrapping-i64-to-u64, wrapping-mul-i64, wrapping-mul-u64, wrapping-shr-u64, wrapping-sub-i64,
   wrapping-u64-to-i64, wrapping-u64-to-u8
@@ -38,13 +39,22 @@ import data/symbol (sym-name)
 import relation/eq (Eq, (/=), (==))
 import relation/ord (Ord, (<), (<=), (>), (>=))
 
-export Open, Closed, Table, MkTable
+export Open, Closed, Equiv, Table, MkTable
+export WritableTable, writable-table-witness, WritableTable_Open, WritableTable_Equiv
+export TotalTable, MkTotalTable, close-total, total-from-rodata
+export lookup-total, lookup-total-dense, total-to-table, total-rows-list, total-size
 export open, open-keyed, close, from-list, from-json, from-rodata
+export open-equiv, equiv-from-pairs, equiv-rep, equiv-rep-csr, equiv-rep-index
+export same-equiv?, same-equiv-csr?, same-equiv-index?, equiv-classes
 export to-array, to-list, rows-list, to-set, size, is-empty, member
 export csr-magic, csr-hash-bytes, csr-hash-string, csr-hash-u64, csr-hash-i64
-export csr-hash-int, csr-hash-nat, csr-hash-bool, csr-hash-char, csr-hash-symbol
-export build-csr-index, index-by, has-csr-index, probe-csr, probe-csr-one
-export Foldable_Table, Eq_Table
+export csr-hash-int, csr-hash-nat, csr-hash-bool, csr-hash-char, csr-hash-symbol, csr-hash-pair
+export build-csr-index, index-by, has-csr-index, probe-csr, probe-csr-one, probe-csr2, probe-csr2-one
+export Foldable_Table, Eq_Table, Foldable_TotalTable, Eq_TotalTable
+
+foreign import ccall "cinch.runtime.slotsNew" slots-new: forall a. U64 -> Array a
+foreign import ccall "cinch.runtime.slotsRead" slots-read: forall a. Array a -> U64 -> a
+foreign import ccall "cinch.runtime.slotsWrite" slots-write: forall a. Array a -> U64 -> a -> Unit
 
 -- Uninhabited phantom tag for compile-time extensible collector tables.
 data Open
@@ -52,11 +62,32 @@ data Open
 -- Uninhabited phantom tag for sealed read-only tables.
 data Closed
 
+-- Uninhabited phantom tag for Union-Find-backed equivalence relation tables.
+data Equiv
+
 -- Contiguous row array paired with optional named `XIDT` CSR hash-index slabs.
 -- For compile-time converged tables, both the row array and every CSR `Bytes`
 -- slab live directly in `.rodata` as immortal (`rc == 0`) static constants.
 data Table mode a
   | MkTable: Array a -> List (String, Bytes) -> Table mode a
+
+-- Phantom capability restricting `meta insert` targets to `Open` and `Equiv`
+-- (never `Closed`).
+signature WritableTable mode
+  writable-table-witness: Table mode Unit -> Unit
+
+instance WritableTable_Open: WritableTable Open
+  writable-table-witness _ = ()
+
+instance WritableTable_Equiv: WritableTable Equiv
+  writable-table-witness _ = ()
+
+-- Exhaustive, duplicate-free total function table keyed over every inhabitant
+-- of `Finite k`. Converged top-level `close-total` bindings verify exact domain
+-- coverage at compile time (`E-TABLE-INCOMPLETE` / `E-TABLE-KEY-CONFLICT`) and
+-- place rows in `.rodata` in canonical `Finite` ordinal order for O(1) lookup.
+data TotalTable k a
+  | MkTotalTable: Array a -> List (String, Bytes) -> TotalTable k a
 
 -- Declare an open compile-time collector table (`meta insert` target).
 open: forall a. Table Open a
@@ -67,6 +98,11 @@ open = MkTable array/empty Nil
 open-keyed: forall a k. (ek: Eq k) => (a -> k) -> Table Open a
 open-keyed _ = MkTable array/empty Nil
 
+-- Declare a compile-time extensible equivalence relation (`meta insert` target)
+-- backed by path-compressed Union-Find over interned elements (`O(N * alpha(N))`).
+open-equiv: forall a. (ea: Eq a) => Table Equiv (a, a)
+open-equiv = MkTable array/empty Nil
+
 -- Seal any `Foldable` source (`Table Open a`, `Query a`, `List a`, `Option a`)
 -- into a read-only `Table Closed a` view.
 close: forall f a. (ff: Foldable f) => f a -> Table Closed a
@@ -75,6 +111,10 @@ close src = MkTable (array/from-list (foldable/to-list src)) Nil
 -- Construct a table directly from `.rodata` static row and CSR index slabs.
 from-rodata: forall mode a. Array a -> List (String, Bytes) -> Table mode a
 from-rodata rs idxs = MkTable rs idxs
+
+-- Construct a `TotalTable` directly from `.rodata` dense row and CSR index slabs.
+total-from-rodata: forall k a. Array a -> List (String, Bytes) -> TotalTable k a
+total-from-rodata rs idxs = MkTotalTable rs idxs
 
 -- Compile-time JSON snapshot table (`Closed` so rules cannot mutate snapshot rows).
 from-json: forall a. String -> Table Closed a
@@ -134,7 +174,7 @@ member want tbl = list-contains want (rows-list tbl)
 -- ---------------------------------------------------------------------------
 
 csr-magic: U32
-csr-magic = 1414087768
+csr-magic = 1413761368
 
 fnv64-offset: U64
 fnv64-offset = 14695981039346656037
@@ -206,6 +246,11 @@ csr-hash-char c = csr-hash-nat (char/code c)
 
 csr-hash-symbol: Symbol -> U64
 csr-hash-symbol sym = csr-hash-string (sym-name sym)
+
+-- Deterministic 64-bit composite hash combining two non-zero column hashes
+-- without allocating a tuple at runtime (matches compiler `.rodata` 2-key CSR).
+csr-hash-pair: U64 -> U64 -> U64
+csr-hash-pair h1 h2 = hash-u64-bytes (nonzero-hash h2) 8 (nonzero-hash h1)
 
 -- ---------------------------------------------------------------------------
 -- Bounds-checked zero-`Nat` little-endian readers & writers for `XIDT` slabs
@@ -529,3 +574,377 @@ list-eq-rows xs ys = case (xs, ys) of
 instance Eq_Table mode a: (ea: Eq a) => Eq (Table mode a)
   (==) x y = list-eq-rows (rows-list x) (rows-list y)
   (/=) x y = not (list-eq-rows (rows-list x) (rows-list y))
+
+-- ---------------------------------------------------------------------------
+-- Zero-allocation composite 2-column `.rodata` / runtime `XIDT` CSR probes
+-- ---------------------------------------------------------------------------
+
+#[decreases(rem)]
+collect-csr-matches2: forall a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  Array a -> Bytes -> I64 -> Nat -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> List a -> List a
+collect-csr-matches2 rs slab off rem proj1 want1 proj2 want2 acc =
+  if rem == 0 then list/reverse acc
+  else
+    let row-id = u32-to-nat (csr-read-u32 slab off) in
+    let next-acc = case array/get rs row-id of
+          Some row ->
+            if proj1 row == want1 && proj2 row == want2 then Cons row acc else acc
+          None -> acc in
+    collect-csr-matches2 rs slab (wrapping-add-i64 off 4) (rem - 1) proj1 want1 proj2 want2 next-acc
+
+#[decreases(rem)]
+find-first-csr-match2: forall a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  Array a -> Bytes -> I64 -> Nat -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> Option a
+find-first-csr-match2 rs slab off rem proj1 want1 proj2 want2 =
+  if rem == 0 then None
+  else
+    let row-id = u32-to-nat (csr-read-u32 slab off) in
+    case array/get rs row-id of
+      Some row ->
+        if proj1 row == want1 && proj2 row == want2 then Some row
+        else find-first-csr-match2 rs slab (wrapping-add-i64 off 4) (rem - 1) proj1 want1 proj2 want2
+      None -> find-first-csr-match2 rs slab (wrapping-add-i64 off 4) (rem - 1) proj1 want1 proj2 want2
+
+#[decreases(fuel)]
+probe-buckets-list2: forall a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  Array a -> Bytes -> U64 -> U64 -> I64 -> U64 -> Nat -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> List a
+probe-buckets-list2 rs slab key-h mask csr-base slot fuel proj1 want1 proj2 want2 =
+  if fuel == 0 then Nil
+  else
+    let slot-i64 = wrapping-u64-to-i64 slot in
+    let off = wrapping-add-i64 16 (wrapping-mul-i64 slot-i64 16) in
+    let sh = csr-read-u64 slab off in
+    if eq-u64 sh 0 then Nil
+    else if eq-u64 sh key-h then
+      let cstart = wrapping-u64-to-i64 (u32-to-u64 (csr-read-u32 slab (wrapping-add-i64 off 8))) in
+      let clen = u32-to-nat (csr-read-u32 slab (wrapping-add-i64 off 12)) in
+      let ids-off = wrapping-add-i64 csr-base (wrapping-mul-i64 cstart 4) in
+      collect-csr-matches2 rs slab ids-off clen proj1 want1 proj2 want2 Nil
+    else
+      let next-slot = bit-and-u64 (wrapping-add-u64 slot 1) mask in
+      probe-buckets-list2 rs slab key-h mask csr-base next-slot (fuel - 1) proj1 want1 proj2 want2
+
+#[decreases(fuel)]
+probe-buckets-one2: forall a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  Array a -> Bytes -> U64 -> U64 -> I64 -> U64 -> Nat -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> Option a
+probe-buckets-one2 rs slab key-h mask csr-base slot fuel proj1 want1 proj2 want2 =
+  if fuel == 0 then None
+  else
+    let slot-i64 = wrapping-u64-to-i64 slot in
+    let off = wrapping-add-i64 16 (wrapping-mul-i64 slot-i64 16) in
+    let sh = csr-read-u64 slab off in
+    if eq-u64 sh 0 then None
+    else if eq-u64 sh key-h then
+      let cstart = wrapping-u64-to-i64 (u32-to-u64 (csr-read-u32 slab (wrapping-add-i64 off 8))) in
+      let clen = u32-to-nat (csr-read-u32 slab (wrapping-add-i64 off 12)) in
+      let ids-off = wrapping-add-i64 csr-base (wrapping-mul-i64 cstart 4) in
+      find-first-csr-match2 rs slab ids-off clen proj1 want1 proj2 want2
+    else
+      let next-slot = bit-and-u64 (wrapping-add-u64 slot 1) mask in
+      probe-buckets-one2 rs slab key-h mask csr-base next-slot (fuel - 1) proj1 want1 proj2 want2
+
+#[decreases(n - idx)]
+scan-fallback-list2: forall a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  Array a -> Nat -> Nat -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> List a -> List a
+scan-fallback-list2 rs idx n proj1 want1 proj2 want2 acc =
+  if idx < n then
+    let next-acc = case array/get rs idx of
+          Some row ->
+            if proj1 row == want1 && proj2 row == want2 then Cons row acc else acc
+          None -> acc in
+    scan-fallback-list2 rs (idx + 1) n proj1 want1 proj2 want2 next-acc
+  else list/reverse acc
+
+#[decreases(n - idx)]
+scan-fallback-one2: forall a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  Array a -> Nat -> Nat -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> Option a
+scan-fallback-one2 rs idx n proj1 want1 proj2 want2 =
+  if idx < n then
+    case array/get rs idx of
+      Some row ->
+        if proj1 row == want1 && proj2 row == want2 then Some row
+        else scan-fallback-one2 rs (idx + 1) n proj1 want1 proj2 want2
+      None -> scan-fallback-one2 rs (idx + 1) n proj1 want1 proj2 want2
+  else None
+
+-- Composite 2-column CSR probe without tuple allocation (`proj1 row == want1 && proj2 row == want2`).
+probe-csr2: forall mode a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  String -> U64 -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> Table mode a -> List a
+probe-csr2 col key-h proj1 want1 proj2 want2 tbl = case tbl of
+  MkTable rs idxs -> case lookup-csr col idxs of
+    Some slab ->
+      let magic = csr-read-u32 slab 0 in
+      if eq-u32 magic csr-magic then
+        let mask-u32 = csr-read-u32 slab 4 in
+        let bcount-u32 = csr-read-u32 slab 8 in
+        let mask = u32-to-u64 mask-u32 in
+        let bcount = u32-to-u64 bcount-u32 in
+        let bcount-nat = u32-to-nat bcount-u32 in
+        let csr-base = wrapping-add-i64 16 (wrapping-mul-i64 (wrapping-u64-to-i64 bcount) 16) in
+        let kh = nonzero-hash key-h in
+        probe-buckets-list2 rs slab kh mask csr-base (bit-and-u64 kh mask) bcount-nat proj1 want1 proj2 want2
+      else scan-fallback-list2 rs 0 (array/length rs) proj1 want1 proj2 want2 Nil
+    None -> scan-fallback-list2 rs 0 (array/length rs) proj1 want1 proj2 want2 Nil
+
+-- Zero-allocation single-row composite 2-column CSR probe (`query/one` fusion).
+probe-csr2-one: forall mode a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
+  String -> U64 -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> Table mode a -> Option a
+probe-csr2-one col key-h proj1 want1 proj2 want2 tbl = case tbl of
+  MkTable rs idxs -> case lookup-csr col idxs of
+    Some slab ->
+      let magic = csr-read-u32 slab 0 in
+      if eq-u32 magic csr-magic then
+        let mask-u32 = csr-read-u32 slab 4 in
+        let bcount-u32 = csr-read-u32 slab 8 in
+        let mask = u32-to-u64 mask-u32 in
+        let bcount = u32-to-u64 bcount-u32 in
+        let bcount-nat = u32-to-nat bcount-u32 in
+        let csr-base = wrapping-add-i64 16 (wrapping-mul-i64 (wrapping-u64-to-i64 bcount) 16) in
+        let kh = nonzero-hash key-h in
+        probe-buckets-one2 rs slab kh mask csr-base (bit-and-u64 kh mask) bcount-nat proj1 want1 proj2 want2
+      else scan-fallback-one2 rs 0 (array/length rs) proj1 want1 proj2 want2
+    None -> scan-fallback-one2 rs 0 (array/length rs) proj1 want1 proj2 want2
+
+-- ---------------------------------------------------------------------------
+-- Exhaustive `TotalTable k a` over `Finite k` (`O(1)` total lookup without `Option`)
+-- ---------------------------------------------------------------------------
+
+find-row-by-key: forall k a. (ek: Eq k) => (a -> k) -> k -> List a -> Option a
+find-row-by-key proj want rows = case rows of
+  Nil -> None
+  Cons r rest -> if proj r == want then Some r else find-row-by-key proj want rest
+
+order-rows-by-finite: forall k a. (ek: Eq k) => (a -> k) -> List k -> List a -> List a -> List a
+order-rows-by-finite proj keys rows acc = case keys of
+  Nil -> list/reverse acc
+  Cons k rest -> case find-row-by-key proj k rows of
+    Some r -> order-rows-by-finite proj rest rows (Cons r acc)
+    None -> order-rows-by-finite proj rest rows acc
+
+-- Seal an open collector table into a `TotalTable k a` ordered densely over
+-- `Finite k`. Top-level bindings are verified for compile-time exhaustiveness
+-- (`E-TABLE-INCOMPLETE`) and key uniqueness (`E-TABLE-KEY-CONFLICT`).
+close-total: forall k a. (fk: Finite k, ek: Eq k) => (a -> k) -> Table Open a -> TotalTable k a
+close-total proj src =
+  let ordered = order-rows-by-finite proj (enumerate ()) (rows-list src) Nil in
+  MkTotalTable (array/from-list ordered) Nil
+
+find-finite-index: forall k. (ek: Eq k) => k -> List k -> U64 -> U64
+find-finite-index want xs idx = case xs of
+  Nil -> 0
+  Cons x rest ->
+    if want == x then idx
+    else find-finite-index want rest (wrapping-add-u64 idx 1)
+
+-- Total lookup over `TotalTable k a`: returns `a` directly (never `Option a`).
+-- Lowered to `lookup-total-dense` O(1) `.rodata` array indexing by `RelPlan`.
+lookup-total: forall k a. (fk: Finite k, ek: Eq k) => k -> TotalTable k a -> a
+lookup-total want tbl = case tbl of
+  MkTotalTable rs _ ->
+    let idx = find-finite-index want (enumerate ()) 0 in
+    slots-read rs idx
+
+-- Zero-allocation O(1) `.rodata` dense slot read emitted by `RelPlan`.
+lookup-total-dense: forall k a. U64 -> TotalTable k a -> a
+lookup-total-dense idx tbl = case tbl of
+  MkTotalTable rs _ -> slots-read rs idx
+
+-- Zero-copy conversion from `TotalTable k a` to `Table Closed a`.
+total-to-table: forall k a. TotalTable k a -> Table Closed a
+total-to-table tbl = case tbl of
+  MkTotalTable rs idxs -> MkTable rs idxs
+
+total-rows-list: forall k a. TotalTable k a -> List a
+total-rows-list tbl = case tbl of
+  MkTotalTable rs _ -> array/to-list rs
+
+total-size: forall k a. TotalTable k a -> Nat
+total-size tbl = case tbl of
+  MkTotalTable rs _ -> array/length rs
+
+instance Foldable_TotalTable k: Foldable (TotalTable k)
+  foldr f z tbl = case tbl of
+    MkTotalTable rs _ -> table-foldr-loop f z rs (array/length rs)
+  foldl f z tbl = case tbl of
+    MkTotalTable rs _ -> table-foldl-loop f z rs 0 (array/length rs)
+  to-list tbl = total-rows-list tbl
+  null tbl = case tbl of
+    MkTotalTable rs _ -> array/is-empty rs
+  length tbl = nat/to-int (total-size tbl)
+  fold-until step z tbl = case tbl of
+    MkTotalTable rs _ -> table-fold-until-loop step z rs 0 (array/length rs)
+
+instance Eq_TotalTable k a: (ea: Eq a) => Eq (TotalTable k a)
+  (==) x y = list-eq-rows (total-rows-list x) (total-rows-list y)
+  (/=) x y = not (list-eq-rows (total-rows-list x) (total-rows-list y))
+
+-- ---------------------------------------------------------------------------
+-- Path-compressed Union-Find Equivalence Relations (`Table Equiv (a, a)`)
+-- ---------------------------------------------------------------------------
+
+nat-to-u64-safe: Nat -> U64
+nat-to-u64-safe n = case nat/checked-to-i64 n of
+  Some v -> wrapping-i64-to-u64 v
+  None -> 0
+
+lookup-interned: forall a. (ea: Eq a) => a -> List (U64, a) -> Option U64
+lookup-interned want xs = case xs of
+  Nil -> None
+  Cons (id, y) rest -> if want == y then Some id else lookup-interned want rest
+
+intern-one-elem: forall a. (ea: Eq a) => a -> List (U64, a) -> Nat -> (U64, List (U64, a), Nat)
+intern-one-elem x rev-elems count = case lookup-interned x rev-elems of
+  Some id -> (id, rev-elems, count)
+  None ->
+    let id = nat-to-u64-safe count in
+    (id, Cons (id, x) rev-elems, count + 1)
+
+intern-equiv-pairs: forall a. (ea: Eq a) =>
+  List (a, a) -> List (U64, a) -> Nat -> List (U64, U64) -> (List a, Nat, List (U64, U64))
+intern-equiv-pairs pairs rev-elems count rev-edges = case pairs of
+  Nil ->
+    let elems = list/reverse (list/map (\(_, v) -> v) rev-elems) in
+    (elems, count, list/reverse rev-edges)
+  Cons (u, v) rest ->
+    case intern-one-elem u rev-elems count of
+      (uid, rev1, c1) ->
+        case intern-one-elem v rev1 c1 of
+          (vid, rev2, c2) ->
+            intern-equiv-pairs rest rev2 c2 (Cons (uid, vid) rev-edges)
+
+#[decreases(n - idx)]
+uf-init-slots: Array U64 -> Array U64 -> Array U64 -> U64 -> Nat -> Nat -> Unit
+uf-init-slots parents ranks canon sentinel idx n =
+  if idx < n then
+    let i-u64 = nat-to-u64-safe idx in
+    let _ = slots-write parents i-u64 i-u64 in
+    let _ = slots-write ranks i-u64 0 in
+    let _ = slots-write canon i-u64 sentinel in
+    uf-init-slots parents ranks canon sentinel (idx + 1) n
+  else ()
+
+#[decreases(fuel)]
+uf-find-loop: Array U64 -> U64 -> Nat -> U64
+uf-find-loop parents x fuel =
+  if fuel == 0 then x
+  else
+    let p = slots-read parents x in
+    if eq-u64 p x then x
+    else
+      let gp = slots-read parents p in
+      let _ = slots-write parents x gp in
+      uf-find-loop parents gp (fuel - 1)
+
+uf-union-one: Array U64 -> Array U64 -> Nat -> U64 -> U64 -> Unit
+uf-union-one parents ranks fuel u v =
+  let ru = uf-find-loop parents u fuel in
+  let rv = uf-find-loop parents v fuel in
+  if eq-u64 ru rv then ()
+  else
+    let rku = slots-read ranks ru in
+    let rkv = slots-read ranks rv in
+    if lt-u64 rku rkv then slots-write parents ru rv
+    else if lt-u64 rkv rku then slots-write parents rv ru
+    else
+      let _ = slots-write parents rv ru in
+      slots-write ranks ru (wrapping-add-u64 rku 1)
+
+uf-union-edges: Array U64 -> Array U64 -> Nat -> List (U64, U64) -> Unit
+uf-union-edges parents ranks fuel edges = case edges of
+  Nil -> ()
+  Cons (u, v) rest ->
+    let _ = uf-union-one parents ranks fuel u v in
+    uf-union-edges parents ranks fuel rest
+
+#[decreases(n - idx)]
+uf-canon-pairs: forall a. Array a -> Array U64 -> Array U64 -> U64 -> Nat -> Nat -> List (a, a) -> List (a, a)
+uf-canon-pairs elem-arr parents canon sentinel idx n acc =
+  if idx < n then
+    let i-u64 = nat-to-u64-safe idx in
+    let root = uf-find-loop parents i-u64 n in
+    let cur-rep = slots-read canon root in
+    let rep-id =
+          if eq-u64 cur-rep sentinel then
+            let _ = slots-write canon root i-u64 in i-u64
+          else cur-rep in
+    let el = slots-read elem-arr i-u64 in
+    let rep = slots-read elem-arr rep-id in
+    uf-canon-pairs elem-arr parents canon sentinel (idx + 1) n (Cons (el, rep) acc)
+  else list/reverse acc
+
+-- Construct a `Table Equiv (a, a)` in O(N * alpha(N)) using path-compressed,
+-- rank-balanced Union-Find without materializing O(N^2) transitive closure pairs.
+-- Stores one canonical `(element, first_seen_class_rep)` row per distinct element.
+equiv-from-pairs: forall a. (ea: Eq a) => List (a, a) -> Table Equiv (a, a)
+equiv-from-pairs pairs = case pairs of
+  Nil -> MkTable array/empty Nil
+  _ ->
+    case intern-equiv-pairs pairs Nil 0 Nil of
+      (elems, m, edges) ->
+        if m == 0 then MkTable array/empty Nil
+        else
+          let elem-arr = array/from-list elems in
+          let m-u64 = nat-to-u64-safe m in
+          let parents = slots-new m-u64 in
+          let ranks = slots-new m-u64 in
+          let canon = slots-new m-u64 in
+          let _ = uf-init-slots parents ranks canon m-u64 0 m in
+          let _ = uf-union-edges parents ranks m edges in
+          let canon-rows = uf-canon-pairs elem-arr parents canon m-u64 0 m Nil in
+          MkTable (array/from-list canon-rows) Nil
+
+-- Canonical representative of `x` in `tbl` (returns `x` itself by reflexivity if unseen).
+-- Lowered to `equiv-rep-csr` O(1) `.rodata` `"#fst"` lookup by `RelPlan`.
+equiv-rep: forall a. (ea: Eq a) => a -> Table Equiv (a, a) -> a
+equiv-rep x tbl = case tbl of
+  MkTable rs _ ->
+    case scan-fallback-one rs 0 (array/length rs) (\(el, _) -> el) x of
+      Some (_, rep) -> rep
+      None -> x
+
+-- Specialized O(1) `.rodata` `"#fst"` CSR canonical representative lookup.
+equiv-rep-csr: forall a. (ea: Eq a) => U64 -> a -> Table Equiv (a, a) -> a
+equiv-rep-csr kh x tbl = case probe-csr-one "#fst" kh (\(el, _) -> el) x tbl of
+  Some (_, rep) -> rep
+  None -> x
+
+-- Keep the key expression single-use when lowering `equiv-rep` over a static `.rodata` `Table Equiv`.
+equiv-rep-index: forall a. (ea: Eq a) => (a -> U64) -> a -> Table Equiv (a, a) -> a
+equiv-rep-index hk x tbl = equiv-rep-csr (hk x) x tbl
+
+-- Test whether `x` and `y` belong to the same equivalence class in `tbl`.
+same-equiv?: forall a. (ea: Eq a) => a -> a -> Table Equiv (a, a) -> Bool
+same-equiv? x y tbl =
+  if x == y then True
+  else equiv-rep x tbl == equiv-rep y tbl
+
+-- Specialized O(1) `.rodata` `"#fst"` CSR equivalence test.
+same-equiv-csr?: forall a. (ea: Eq a) => U64 -> U64 -> a -> a -> Table Equiv (a, a) -> Bool
+same-equiv-csr? kh-x kh-y x y tbl =
+  if x == y then True
+  else equiv-rep-csr kh-x x tbl == equiv-rep-csr kh-y y tbl
+
+-- Keep both key expressions single-use when lowering `same-equiv?` over a static `.rodata` `Table Equiv`.
+same-equiv-index?: forall a. (ea: Eq a) => (a -> U64) -> a -> a -> Table Equiv (a, a) -> Bool
+same-equiv-index? hk x y tbl =
+  if x == y then True
+  else equiv-rep-csr (hk x) x tbl == equiv-rep-csr (hk y) y tbl
+
+equiv-class-insert: forall a. (ea: Eq a) => a -> a -> List (a, List a) -> List (a, List a)
+equiv-class-insert el rep groups = case groups of
+  Nil -> Cons (rep, Cons el Nil) Nil
+  Cons (grep, members) rest ->
+    if rep == grep then
+      let next-members = if list-contains el members then members else Cons el members in
+      Cons (grep, next-members) rest
+    else Cons (grep, members) (equiv-class-insert el rep rest)
+
+equiv-classes-loop: forall a. (ea: Eq a) => List (a, a) -> List (a, List a) -> List (a, List a)
+equiv-classes-loop pairs groups = case pairs of
+  Nil -> list/map (\(rep, rev-members) -> (rep, list/reverse rev-members)) groups
+  Cons (el, rep) rest -> equiv-classes-loop rest (equiv-class-insert el rep groups)
+
+-- Partition all elements in `tbl` into `(canonical_rep, class_members)` classes.
+equiv-classes: forall a. (ea: Eq a) => Table Equiv (a, a) -> List (a, List a)
+equiv-classes tbl = equiv-classes-loop (rows-list tbl) Nil
+

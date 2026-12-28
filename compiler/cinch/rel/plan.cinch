@@ -13,11 +13,13 @@ import cinch/ast (
   decl-spine, decls-of, expr-span, module-decls, pat-span
 )
 import cinch/ast as ast
-import cinch/rel/stratify (edge-scope, check-stratification, extract-rel-edges, stratify-graph)
+import cinch/rel/finite (synth-dense-tag-expr)
+import cinch/rel/stratify (check-stratification, edge-scope, extract-rel-edges, stratify-graph)
 import cinch/rel/types (
-  CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
-  CsrKeySymbol, CsrKeyU64, EdgePos, IndexProbe, IndexedTableSpec, ProbeScope, QueryDefInfo, QuerySummaryKind, RelEdge,
-  RelScc, SummaryFold, SummaryFoldWiden, SummaryMax, SummaryMin, SummaryRel
+  CsrIndexEntry, CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyEnum, CsrKeyI64, CsrKeyInt, CsrKeyNat,
+  CsrKeyScalar, CsrKeyString, CsrKeySymbol, CsrKeyU64, CsrPairCols, CsrSingleCol, DenseEnum, EdgePos,
+  IndexProbe, IndexedTableSpec, ProbePair, ProbeScope, ProbeSingle, QueryDefInfo, QuerySummaryKind,
+  RelCsrProbeSite, RelEdge, RelScc, SummaryFold, SummaryFoldWiden, SummaryMax, SummaryMin, SummaryRel
 )
 import cinch/report (Diagnostic)
 import data/bool (not)
@@ -30,9 +32,9 @@ import data/list (
 import data/nat
 import data/option (None, Option, Some)
 import text/lex/token (Span)
-import text/scan (string-ends-with, string-split-on, string-starts-with)
+import text/scan (join, string-ends-with, string-split-on, string-starts-with)
 
-export collect-indexed-columns, rewrite-csr-probes
+export collect-indexed-columns, rewrite-csr-probes, rewrite-csr-probes-with-sites
 export lower-module-queries, lower-expr-local-queries
 export ensure-rel-helper-imports
 
@@ -57,6 +59,15 @@ mk-app4 sp fn a b c d = EApp sp (mk-app3 sp fn a b c) d
 
 mk-app5: Span -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr
 mk-app5 sp fn a b c d e = EApp sp (mk-app4 sp fn a b c d) e
+
+mk-app7: Span -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr
+mk-app7 sp fn a b c d e f g = EApp sp (EApp sp (mk-app5 sp fn a b c d e) f) g
+
+mk-app8: Span -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr -> Expr
+mk-app8 sp fn a b c d e f g h = EApp sp (mk-app7 sp fn a b c d e f g) h
+
+mk-field-optic: Span -> String -> Expr
+mk-field-optic sp col = EOptic sp (OpticField col) (EOpticEnd sp)
 
 arg-spine-list: Expr -> List Expr
 arg-spine-list sp = case sp of
@@ -91,13 +102,34 @@ is-named-call want fn-e = case fn-e of
   ETypeApp _ inner _ -> is-named-call want inner
   _ -> False
 
+extract-bound-proj: String -> Expr -> Option String
+extract-bound-proj binder expr = case expr of
+  EProject _ (EVar _ v) col | v == binder -> Some col
+  EApp _ (EOptic _ (OpticField col) (EOpticEnd _)) (EVar _ v) | v == binder -> Some col
+  _ -> None
+
 extract-field-getter: Expr -> Option String
 extract-field-getter expr = case expr of
   EOptic _ (OpticField col) (EOpticEnd _) -> Some col
-  ELam _ [PVar _ v] (EProject _ (EVar _ v2) col) | v == v2 -> Some col
+  ELam _ [PVar _ v] body -> extract-bound-proj v body
   _ -> None
 
--- Qualified imports are unambiguous here. Unqualified calls keep their
+extract-pair-field-getters: Expr -> Option (String, String)
+extract-pair-field-getters expr = case expr of
+  ELam _ [PVar _ v] (ETuple _ (EArg _ e1 (EArg _ e2 (EArgsEnd _)))) ->
+    case (extract-bound-proj v e1, extract-bound-proj v e2) of
+      (Some c1, Some c2) -> Some (c1, c2)
+      _ -> None
+  _ -> None
+
+lookup-probe-table: ProbeScope -> String -> Option String
+lookup-probe-table scope raw =
+  let slashed = join "/" (string-split-on "." raw) in
+  case hash-map/lookup slashed scope.probe-tables of
+    Some k -> Some k
+    None -> hash-map/lookup raw scope.probe-tables
+
+-- Qualified imports are unambiguous here. Unqualified `by` calls keep their
 -- ordinary semantics until the compiler has resolved lexical bindings.
 match-probe: ProbeScope -> Expr -> Option IndexProbe
 match-probe scope expr = case expr of
@@ -109,11 +141,18 @@ match-probe scope expr = case expr of
 
 resolve-probe: ProbeScope -> Span -> String -> Expr -> Expr -> Expr -> Option IndexProbe
 resolve-probe scope sp fn proj want src =
-  if not (elem fn scope.probe-by-names) then None
-  else case (extract-field-getter proj, src) of
-    (Some col, EVar _ raw) -> case hash-map/lookup raw scope.probe-tables of
-      Some key -> Some (IndexProbe sp key col proj want src)
-      None -> None
+  let fn-norm = join "/" (string-split-on "." fn) in
+  if not (elem fn-norm scope.probe-by-names) then None
+  else case src of
+    EVar _ raw ->
+      case lookup-probe-table scope raw of
+        None -> None
+        Some key ->
+          case extract-field-getter proj of
+            Some col -> Some (ProbeSingle sp key raw col proj want)
+            None -> case extract-pair-field-getters proj of
+              Some (c1, c2) -> Some (ProbePair sp key raw c1 c2 proj want)
+              None -> None
     _ -> None
 
 -- Collect free variable names mentioned in `expr` (conservative syntactic set).
@@ -167,15 +206,16 @@ map-arg-spine f sp = case sp of
   _ -> sp
 
 -- ---------------------------------------------------------------------------
--- 1. Projected column discovery & `.rodata` CSR probe lowering
+-- 1. Projected column discovery & `.rodata` CSR / dense / Equiv O(1) lowering
 -- ---------------------------------------------------------------------------
 
--- Discover every `(table-key, col-name)` queried via `by .col want tbl` across `expr`.
+-- Discover every `(table-key, col-or-pair-spec)` queried via qualified `by` across `expr`.
 #[diverges]
 collect-indexed-columns: ProbeScope -> Expr -> List (String, String)
 collect-indexed-columns scope expr =
   let here = case match-probe scope expr of
-        Some probe -> [(probe.ip-table-key, probe.ip-column)]
+        Some (ProbeSingle _ tkey _ col _ _) -> [(tkey, col)]
+        Some (ProbePair _ tkey _ c1 c2 _ _) -> [(tkey, c1 <> "+" <> c2)]
         None -> []
   in here <> collect-indexed-children scope expr
 
@@ -184,6 +224,7 @@ collect-indexed-children: ProbeScope -> Expr -> List (String, String)
 collect-indexed-children scope expr = case expr of
   EApp _ f a -> collect-indexed-columns scope f <> collect-indexed-columns scope a
   EBin _ _ l r -> collect-indexed-columns scope l <> collect-indexed-columns scope r
+  EProject _ b _ -> collect-indexed-columns scope b
   ELam _ _ b -> collect-indexed-columns scope b
   ELet _ bs b -> collect-indexed-columns scope bs <> collect-indexed-columns scope b
   ELetRec _ bs b -> collect-indexed-columns scope bs <> collect-indexed-columns scope b
@@ -212,43 +253,234 @@ csr-hash-helper-name sc = case sc of
   CsrKeyBytes -> "csr-hash-bytes"
   CsrKeyI64 -> "csr-hash-i64"
   CsrKeyU64 -> "csr-hash-u64"
+  CsrKeyEnum _ -> "csr-hash-u64"
 
-lookup-table-csr-col: String -> String -> List IndexedTableSpec -> Option CsrKeyScalar
-lookup-table-csr-col tkey col specs = case find (\s -> s.its-tbl-key == tkey) specs of
+synth-csr-hash-fn: Span -> CsrKeyScalar -> Expr
+synth-csr-hash-fn sp sc = case sc of
+  CsrKeyEnum ctors ->
+    ELam sp [PVar sp "__ek"]
+      (EApp sp (t-helper sp "csr-hash-u64") (synth-dense-tag-expr sp 0 (DenseEnum ctors) (EVar sp "__ek")))
+  _ ->
+    t-helper sp (csr-hash-helper-name sc)
+
+find-single-col-entry: String -> List CsrIndexEntry -> Option CsrKeyScalar
+find-single-col-entry want entries = case entries of
+  [] -> None
+  CsrSingleCol col sc : rest -> if col == want then Some sc else find-single-col-entry want rest
+  _ : rest -> find-single-col-entry want rest
+
+find-pair-col-entry: String -> String -> List CsrIndexEntry -> Option (CsrKeyScalar, CsrKeyScalar)
+find-pair-col-entry w1 w2 entries = case entries of
+  [] -> None
+  CsrPairCols c1 c2 sc1 sc2 : rest ->
+    if c1 == w1 && c2 == w2 then Some (sc1, sc2) else find-pair-col-entry w1 w2 rest
+  _ : rest -> find-pair-col-entry w1 w2 rest
+
+lookup-table-csr-single: String -> String -> List IndexedTableSpec -> Option (IndexedTableSpec, CsrKeyScalar)
+lookup-table-csr-single tkey col specs = case find (\s -> s.its-tbl-key == tkey) specs of
   None -> None
-  Some it -> lookup col it.its-cols
+  Some it -> case find-single-col-entry col it.its-cols of
+    Some sc -> Some (it, sc)
+    None -> None
+
+lookup-table-csr-pair: String -> String -> String -> List IndexedTableSpec -> Option (IndexedTableSpec, CsrKeyScalar, CsrKeyScalar)
+lookup-table-csr-pair tkey c1 c2 specs = case find (\s -> s.its-tbl-key == tkey) specs of
+  None -> None
+  Some it -> case find-pair-col-entry c1 c2 it.its-cols of
+    Some (sc1, sc2) -> Some (it, sc1, sc2)
+    None -> None
+
+tbl-as-table-expr: Span -> IndexedTableSpec -> String -> Expr
+tbl-as-table-expr tsp tspec raw-tbl =
+  if tspec.its-is-total then EApp tsp (t-helper tsp "total-to-table") (EVar tsp raw-tbl)
+  else EVar tsp raw-tbl
+
+is-scope-fn: List String -> Expr -> Bool
+is-scope-fn allowed fn-e = case fn-e of
+  EVar _ raw -> elem (join "/" (string-split-on "." raw)) allowed
+  ETypeApp _ inner _ -> is-scope-fn allowed inner
+  _ -> False
+
+match-lookup-total-call: ProbeScope -> Expr -> Option (Span, Expr, Span, String)
+match-lookup-total-call scope expr = case expr of
+  EApp sp (EApp _ fn key-e) (EVar tsp raw-tbl) | is-scope-fn scope.probe-lookup-total-names fn ->
+    Some (sp, key-e, tsp, raw-tbl)
+  EBin sp "|>" (EVar tsp raw-tbl) (EApp _ fn key-e) | is-scope-fn scope.probe-lookup-total-names fn ->
+    Some (sp, key-e, tsp, raw-tbl)
+  _ -> None
+
+match-equiv-rep-call: ProbeScope -> Expr -> Option (Span, Expr, Span, String)
+match-equiv-rep-call scope expr = case expr of
+  EApp sp (EApp _ fn x-e) (EVar tsp raw-tbl) | is-scope-fn scope.probe-equiv-rep-names fn ->
+    Some (sp, x-e, tsp, raw-tbl)
+  EBin sp "|>" (EVar tsp raw-tbl) (EApp _ fn x-e) | is-scope-fn scope.probe-equiv-rep-names fn ->
+    Some (sp, x-e, tsp, raw-tbl)
+  _ -> None
+
+match-same-equiv-call: ProbeScope -> Expr -> Option (Span, Expr, Expr, Span, String)
+match-same-equiv-call scope expr = case expr of
+  EApp sp (EApp _ (EApp _ fn x-e) y-e) (EVar tsp raw-tbl) | is-scope-fn scope.probe-same-equiv-names fn ->
+    Some (sp, x-e, y-e, tsp, raw-tbl)
+  EBin sp "|>" (EVar tsp raw-tbl) (EApp _ (EApp _ fn x-e) y-e) | is-scope-fn scope.probe-same-equiv-names fn ->
+    Some (sp, x-e, y-e, tsp, raw-tbl)
+  _ -> None
 
 -- Do not infer the meaning of surrounding `one` or `pure` calls from a
--- recognized probe. The helper computes the hash from an already evaluated key.
-#[diverges]
+-- recognized probe. Helpers compute hashes from already evaluated single-use keys.
 rewrite-csr-probes: ProbeScope -> List IndexedTableSpec -> Expr -> Expr
 rewrite-csr-probes scope specs expr =
-  case match-probe scope expr of
-    Some probe -> case lookup-table-csr-col probe.ip-table-key probe.ip-column specs of
-      Some sc ->
-        let sp = probe.ip-span
-            hash-key = t-helper sp (csr-hash-helper-name sc)
-            want = rewrite-csr-probes scope specs probe.ip-want
-        in mk-app5 sp (q-helper sp "by-index") (ast/ELitStr sp probe.ip-column) hash-key probe.ip-project want probe.ip-source
-      None -> rewrite-csr-children scope specs expr
-    None -> rewrite-csr-children scope specs expr
+  case rewrite-csr-probes-with-sites "" scope specs expr of
+    (e, _) -> e
 
 #[diverges]
-rewrite-csr-children: ProbeScope -> List IndexedTableSpec -> Expr -> Expr
-rewrite-csr-children scope specs expr = case expr of
-  EApp sp f a -> EApp sp (rewrite-csr-probes scope specs f) (rewrite-csr-probes scope specs a)
-  EBin sp op l r -> EBin sp op (rewrite-csr-probes scope specs l) (rewrite-csr-probes scope specs r)
-  -- Nested binders can shadow a module table. Only the first statement
-  -- precedes all local bindings in the block.
-  EDo sp (EArg asp first rest) -> EDo sp (EArg asp (rewrite-csr-probes scope specs first) rest)
-  EBind sp n v -> EBind sp n (rewrite-csr-probes scope specs v)
-  EIf sp c y n -> EIf sp (rewrite-csr-probes scope specs c) (rewrite-csr-probes scope specs y) (rewrite-csr-probes scope specs n)
-  ETuple sp xs -> ETuple sp (map-arg-spine (rewrite-csr-probes scope specs) xs)
-  EList sp xs -> EList sp (map-arg-spine (rewrite-csr-probes scope specs) xs)
-  ERecord sp nm fs -> ERecord sp nm (rewrite-csr-probes scope specs fs)
-  ERecordInit sp p (Some v) r -> ERecordInit sp p (Some (rewrite-csr-probes scope specs v)) (rewrite-csr-probes scope specs r)
-  ERecordField sp nm v r -> ERecordField sp nm (rewrite-csr-probes scope specs v) (rewrite-csr-probes scope specs r)
-  _ -> expr
+rewrite-csr-probes-with-sites:
+  String ->
+  ProbeScope ->
+  List IndexedTableSpec ->
+  Expr ->
+  (Expr, List RelCsrProbeSite)
+rewrite-csr-probes-with-sites mname scope specs expr =
+  case match-probe scope expr of
+    Some (ProbeSingle sp tkey raw-tbl col proj want-e) ->
+      case lookup-table-csr-single tkey col specs of
+        Some (tspec, sc) ->
+          let (want1, s1) = rewrite-csr-probes-with-sites mname scope specs want-e
+              hk = synth-csr-hash-fn sp sc
+              tbl-arg = tbl-as-table-expr sp tspec raw-tbl
+              site = RelCsrProbeSite mname sp tkey (last-seg raw-tbl) ("." <> col) False
+          in (mk-app5 sp (q-helper sp "by-index") (ast/ELitStr sp col) hk proj want1 tbl-arg, site : s1)
+        None -> rewrite-csr-children mname scope specs expr
+    Some (ProbePair sp tkey raw-tbl c1 c2 _ want-e) ->
+      case lookup-table-csr-pair tkey c1 c2 specs of
+        Some (tspec, sc1, sc2) ->
+          let (want1, s1) = rewrite-csr-probes-with-sites mname scope specs want-e
+              hk1 = synth-csr-hash-fn sp sc1
+              hk2 = synth-csr-hash-fn sp sc2
+              col-lit = ast/ELitStr sp (c1 <> "+" <> c2)
+              p1 = mk-field-optic sp c1
+              p2 = mk-field-optic sp c2
+              tbl-arg = tbl-as-table-expr sp tspec raw-tbl
+              site = RelCsrProbeSite mname sp tkey (last-seg raw-tbl) ("(." <> c1 <> ", ." <> c2 <> ")") False
+              call-e = case want1 of
+                ETuple _ (EArg _ w1 (EArg _ w2 (EArgsEnd _))) ->
+                  mk-app8 sp (q-helper sp "by-index2") col-lit hk1 hk2 p1 w1 p2 w2 tbl-arg
+                _ ->
+                  mk-app7 sp (q-helper sp "by-index2-pair") col-lit hk1 hk2 p1 p2 want1 tbl-arg
+          in (call-e, site : s1)
+        None -> rewrite-csr-children mname scope specs expr
+    None ->
+      case match-lookup-total-call scope expr of
+        Some (lsp, key-e, tsp, raw-tbl) ->
+          case lookup-probe-table scope raw-tbl of
+            Some tkey -> case find (\s -> s.its-tbl-key == tkey && s.its-is-total) specs of
+              Some tspec -> case tspec.its-dense-key of
+                Some dshape ->
+                  let (key1, s1) = rewrite-csr-probes-with-sites mname scope specs key-e
+                      tag-e = synth-dense-tag-expr lsp 0 dshape key1
+                      site = RelCsrProbeSite mname lsp tkey (last-seg raw-tbl) "dense Finite O(1)" True
+                  in (mk-app2 lsp (t-helper lsp "lookup-total-dense") tag-e (EVar tsp raw-tbl), site : s1)
+                None -> rewrite-csr-children mname scope specs expr
+              None -> rewrite-csr-children mname scope specs expr
+            None -> rewrite-csr-children mname scope specs expr
+        None ->
+          case match-equiv-rep-call scope expr of
+            Some (esp, x-e, tsp, raw-tbl) ->
+              case lookup-probe-table scope raw-tbl of
+                Some tkey -> case find (\s -> s.its-tbl-key == tkey && s.its-is-equiv) specs of
+                  Some tspec -> case tspec.its-equiv-scalar of
+                    Some sc ->
+                      let (x1, s1) = rewrite-csr-probes-with-sites mname scope specs x-e
+                          hk = synth-csr-hash-fn esp sc
+                          site = RelCsrProbeSite mname esp tkey (last-seg raw-tbl) "#fst (Union-Find rep)" True
+                      in (mk-app3 esp (t-helper esp "equiv-rep-index") hk x1 (EVar tsp raw-tbl), site : s1)
+                    None -> rewrite-csr-children mname scope specs expr
+                  None -> rewrite-csr-children mname scope specs expr
+                None -> rewrite-csr-children mname scope specs expr
+            None ->
+              case match-same-equiv-call scope expr of
+                Some (esp, x-e, y-e, tsp, raw-tbl) ->
+                  case lookup-probe-table scope raw-tbl of
+                    Some tkey -> case find (\s -> s.its-tbl-key == tkey && s.its-is-equiv) specs of
+                      Some tspec -> case tspec.its-equiv-scalar of
+                        Some sc ->
+                          let (x1, s1) = rewrite-csr-probes-with-sites mname scope specs x-e
+                              (y1, s2) = rewrite-csr-probes-with-sites mname scope specs y-e
+                              hk = synth-csr-hash-fn esp sc
+                              site = RelCsrProbeSite mname esp tkey (last-seg raw-tbl) "#fst (Union-Find rep)" True
+                          in (mk-app4 esp (t-helper esp "same-equiv-index?") hk x1 y1 (EVar tsp raw-tbl), site : (s1 <> s2))
+                        None -> rewrite-csr-children mname scope specs expr
+                      None -> rewrite-csr-children mname scope specs expr
+                    None -> rewrite-csr-children mname scope specs expr
+                None -> rewrite-csr-children mname scope specs expr
+
+#[diverges]
+rewrite-csr-spine:
+  String ->
+  ProbeScope ->
+  List IndexedTableSpec ->
+  Expr ->
+  (Expr, List RelCsrProbeSite)
+rewrite-csr-spine mname scope specs sp = case sp of
+  EArg s x rest ->
+    let (x1, sx) = rewrite-csr-probes-with-sites mname scope specs x
+        (r1, sr) = rewrite-csr-spine mname scope specs rest
+    in (EArg s x1 r1, sx <> sr)
+  _ -> (sp, [])
+
+#[diverges]
+rewrite-csr-children:
+  String ->
+  ProbeScope ->
+  List IndexedTableSpec ->
+  Expr ->
+  (Expr, List RelCsrProbeSite)
+rewrite-csr-children mname scope specs expr =
+  let rw = rewrite-csr-probes-with-sites mname scope specs in
+  case expr of
+    EApp sp f a ->
+      let (f1, sf) = rw f
+          (a1, sa) = rw a
+      in (EApp sp f1 a1, sf <> sa)
+    EBin sp op l r ->
+      let (l1, sl) = rw l
+          (r1, sr) = rw r
+      in (EBin sp op l1 r1, sl <> sr)
+    EProject sp b col ->
+      let (b1, sb) = rw b in (EProject sp b1 col, sb)
+    ENeg sp x ->
+      let (x1, sx) = rw x in (ENeg sp x1, sx)
+    EAnn sp x ty ->
+      let (x1, sx) = rw x in (EAnn sp x1 ty, sx)
+    ETypeApp sp x ty ->
+      let (x1, sx) = rw x in (ETypeApp sp x1 ty, sx)
+    -- Nested binders can shadow a module table or imported helper. Only the
+    -- first statement precedes all local bindings in the block.
+    EDo sp (EArg asp first rest) ->
+      let (f1, sf) = rw first in (EDo sp (EArg asp f1 rest), sf)
+    EBind sp n v ->
+      let (v1, sv) = rw v in (EBind sp n v1, sv)
+    EIf sp c y n ->
+      let (c1, sc) = rw c
+          (y1, sy) = rw y
+          (n1, sn) = rw n
+      in (EIf sp c1 y1 n1, sc <> sy <> sn)
+    ETuple sp xs ->
+      let (xs1, sxs) = rewrite-csr-spine mname scope specs xs
+      in (ETuple sp xs1, sxs)
+    EList sp xs ->
+      let (xs1, sxs) = rewrite-csr-spine mname scope specs xs
+      in (EList sp xs1, sxs)
+    ERecord sp nm fs ->
+      let (fs1, sfs) = rw fs in (ERecord sp nm fs1, sfs)
+    ERecordInit sp p (Some v) r ->
+      let (v1, sv) = rw v
+          (r1, sr) = rw r
+      in (ERecordInit sp p (Some v1) r1, sv <> sr)
+    ERecordField sp nm v r ->
+      let (v1, sv) = rw v
+          (r1, sr) = rw r
+      in (ERecordField sp nm v1 r1, sv <> sr)
+    _ -> (expr, [])
 
 -- ---------------------------------------------------------------------------
 -- 2. Stratified Runtime `query` Fixed-Point Lowering (Top-Level & Local)
@@ -497,15 +729,16 @@ rewrite-query-bare-pure sp pats body =
 lower-single-query-def: QueryDefInfo -> (List Pat, Expr)
 lower-single-query-def qd =
   let sp = qd.qd-span
+      qname-lit = ast/ELitStr sp qd.qd-name
       query-body = rewrite-query-bare-pure sp qd.qd-pats qd.qd-body
   in case qd.qd-pats of
     [] ->
       case try-bancilhon-nullary sp qd.qd-name query-body of
         Some (base-e, step-lam) ->
-          ([], mk-app3 sp (q-helper sp "solve-nullary-seminaive") (max-iters-lit sp) base-e step-lam)
+          ([], mk-app4 sp (q-helper sp "solve-nullary-seminaive-named") qname-lit (max-iters-lit sp) base-e step-lam)
         None ->
           let step-lam = ELam sp [PVar sp "__rel_ora"] (subst-var qd.qd-name (EVar sp "__rel_ora") query-body)
-          in ([], mk-app2 sp (q-helper sp "solve-nullary-fixpoint") (max-iters-lit sp) step-lam)
+          in ([], mk-app3 sp (q-helper sp "solve-nullary-fixpoint-named") qname-lit (max-iters-lit sp) step-lam)
     pats ->
       let (outer-pats, seed-e, key-pat, mk-curried) = pack-query-params sp pats
           curried-ora = mk-curried (EVar sp "__rel_ora")
@@ -515,7 +748,7 @@ lower-single-query-def qd =
           step-lam = ELam sp [PVar sp "__rel_ora", key-pat] body2
           solver-call = case qd.qd-summary of
             SummaryRel ->
-              mk-app3 sp (q-helper sp "solve-unary-fixpoint") (max-iters-lit sp) seed-e step-lam
+              mk-app4 sp (q-helper sp "solve-unary-fixpoint-named") qname-lit (max-iters-lit sp) seed-e step-lam
             SummaryMin _ ->
               mk-app3 sp (q-helper sp "solve-unary-min") (max-iters-lit sp) seed-e step-lam
             SummaryMax _ ->
@@ -904,3 +1137,4 @@ ensure-rel-helper-imports sp ds =
     |> ensure-one-alias sp "data/bytes" "__cinch_rel_b"
     |> ensure-one-alias sp "meta/attr" "__cinch_rel_a"
     |> ensure-one-alias sp "data/reflect" "__cinch_rel_r"
+    |> ensure-one-alias sp "data/machine" "__cinch_rel_m"
