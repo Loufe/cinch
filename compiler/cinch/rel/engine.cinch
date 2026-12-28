@@ -31,10 +31,10 @@ import cinch/parse/token (Fix)
 import cinch/rel/plan (
   ensure-rel-helper-imports, lower-module-queries, prepare-queries
 )
-import cinch/rel/physical as physical
+import cinch/rel/runtime as runtime
 import cinch/rel/ir as ir
-import cinch/rel/elaborate (Scope, elaborate, scope)
-import cinch/rel/stratify (check-stratification, dependencies, stratify-graph)
+import cinch/rel/elaborate (Scope, elaborate, helper-scope, scope)
+import cinch/rel/stratify (check-stratification, dependencies-with, stratify-graph)
 import cinch/rel/types (
   CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat, CsrKeyScalar, CsrKeyString,
   CsrKeySymbol, CsrKeyU64, EdgePos, IndexedTableSpec, MetaInsertInfo, RelEdge, RelScc,
@@ -74,7 +74,7 @@ import text/scan (
 )
 import text/show (int-to-string, nat-to-string)
 
-export run-rel-pipeline
+export run-rel-pipeline, explain-rel-plan
 
 rel-parse-fixes: List (String, Fix)
 rel-parse-fixes =
@@ -678,19 +678,19 @@ data Producer = {
   program: ir/Program,
 }
 
-run-producer: MetaFnEnv -> List String -> MetaTableStore -> Producer -> MetaTableStore
-run-producer fn-env nodes store item =
-  if not (elem item.target nodes) then store
-  else
+run-producers: MetaFnEnv -> List String -> MetaTableStore -> List Producer -> Option MetaTableStore
+run-producers fn-env nodes store items = case items of
+  [] -> Some store
+  item : rest | elem item.target nodes ->
     let st = MetaEvalState fn-env store (MetaSiteCtx item.home item.span)
-        (mv, _) = eval-logical 20000 st [] item.program (ir/root item.program)
-    in foldl (\acc v -> table-insert-val item.home item.target v acc) store (unwrap-eval-rows mv)
+        (mv, final) = eval-logical 20000 st [] item.program (ir/root item.program)
+    in if (final.eval-fns).query-exhausted then None
+       else
+         let next = foldl (\acc v -> table-insert-val item.home item.target v acc) store (unwrap-eval-rows mv)
+         in run-producers fn-env nodes next rest
+  _ : rest -> run-producers fn-env nodes store rest
 
--- A successful stratum has observed a full round without growth.
--- Only this result can feed the next stratum or static table emission.
-meta-round-limit: Nat
-meta-round-limit = 128
-
+-- Only a stable result may feed another stratum or static emission.
 solve-strata: (List String -> MetaTableStore -> Option MetaTableStore) -> MetaTableStore -> List RelScc -> Result (List String) MetaTableStore
 solve-strata solve store sccs = case sccs of
   [] -> Ok store
@@ -713,20 +713,22 @@ run-scc-fixpoint:
 run-scc-fixpoint rounds-left fn-env ms parse-insts scc-nodes sources inserts rules store =
   if rounds-left == 0 then None
   else
-    let before = table-total-rows store
-        s1 = foldl (run-producer fn-env scc-nodes) store inserts
-        s2 = foldl (\acc lr ->
-          if elem lr.lri-head scc-nodes then
-            eval-rule-body 20000 (MetaEvalState fn-env acc (MetaSiteCtx lr.lri-mod lr.lri-span)) lr.lri-body
-          else acc) s1 rules
-        s3 = foldl (run-producer fn-env scc-nodes) s2 sources
-        s4 =
-          if elem "compiler/InstanceDecl" scc-nodes || elem "__legacy_rule__" scc-nodes then
-            reflect-generated-instances ms (parse-insts (table-rows "compiler/InstanceDecl" s3)) s3
-          else s3
-        after = table-total-rows s4
-    in if after == before then Some s4
-       else run-scc-fixpoint (saturating-sub rounds-left 1) fn-env ms parse-insts scc-nodes sources inserts rules s4
+    case run-producers fn-env scc-nodes store inserts of
+      None -> None
+      Some s1 ->
+        let s2 = foldl (\acc lr ->
+              if elem lr.lri-head scc-nodes then
+                eval-rule-body 20000 (MetaEvalState fn-env acc (MetaSiteCtx lr.lri-mod lr.lri-span)) lr.lri-body
+              else acc) s1 rules
+        in case run-producers fn-env scc-nodes s2 sources of
+          None -> None
+          Some s3 ->
+            let after =
+                  if elem "compiler/InstanceDecl" scc-nodes || elem "__legacy_rule__" scc-nodes then
+                    reflect-generated-instances ms (parse-insts (table-rows "compiler/InstanceDecl" s3)) s3
+                  else s3
+            in if table-total-rows after == table-total-rows store then Some after
+               else run-scc-fixpoint (saturating-sub rounds-left 1) fn-env ms parse-insts scc-nodes sources inserts rules after
 
 -- Check `table/open-keyed` duplicate-key conflicts (`E-META-CONFLICT`).
 check-keyed-conflicts: MetaFnEnv -> List TableDefInfo -> MetaTableStore -> List Diagnostic
@@ -1066,63 +1068,41 @@ extract-keyed-col kind = case kind of
   TblOpenKeyed (EOptic _ (OpticField col) (EOpticEnd _)) -> Some col
   _ -> None
 
-dedup-str-pairs: List (String, String) -> List (String, String) -> List (String, String)
-dedup-str-pairs xs seen = case xs of
+resolve-row: MetaFnEnv -> HashMap String (List (String, TypeExpr)) -> TableDefInfo -> ir/RowSchema
+resolve-row env records td = case td.td-row-ty of
+  Some (TName sp name) ->
+    let ty = TName sp name
+    in case hash-map/lookup name (visible-definitions env td.td-mod) of
+      Some owner -> case hash-map/lookup owner records of
+        Some fields -> ir/RecordRow owner ty fields
+        None -> ir/UnknownRow
+      None -> ir/DeclaredRow ty
+  Some ty -> ir/DeclaredRow ty
+  None -> ir/UnknownRow
+
+dedup-requests: List (String, ir/Key) -> List (String, ir/Key) -> List (String, ir/Key)
+dedup-requests xs seen = case xs of
   [] -> reverse seen
-  (a, b) : rest ->
-    if any (\(sa, sb) -> sa == a && sb == b) seen then dedup-str-pairs rest seen
-    else dedup-str-pairs rest ((a, b) : seen)
-
-collect-all-projected-cols: (String -> List Pat -> Scope) -> List TableDefInfo -> List Module -> List (String, String)
-collect-all-projected-cols scopes tables ms =
-  let from-exprs = case tables of
-        [] -> []
-        _ -> concat-map (\m ->
-          if is-stdlib-rel-mod m.name then []
-          else collect-mod-projected (scopes m.name) (module-decls m)) ms
-      from-keyed = filter-map (\td -> case extract-keyed-col td.td-kind of Some c -> Some (td.td-key, c); None -> None) tables
-  in dedup-str-pairs (from-keyed <> from-exprs) []
-
-#[diverges]
-collect-mod-projected: (List Pat -> Scope) -> List Decl -> List (String, String)
-collect-mod-projected res ds = case ds of
-  [] -> []
-  DFun _ _ clauses : rest ->
-    concat-map (\(ps, b) ->
-      let p = elaborate (res ps) None b in physical/requested-columns p (ir/root p)) clauses <> collect-mod-projected res rest
-  DInstance _ _ _ _ _ body : rest ->
-    collect-mod-projected res (decls-of body) <> collect-mod-projected res rest
-  DDecl _ a b : rest -> collect-mod-projected res (a : b : rest)
-  DGeneratedGroup _ _ _ inner : rest -> collect-mod-projected res (decls-of inner <> rest)
-  _ : rest -> collect-mod-projected res rest
+  (t, key) : rest ->
+    if any (\(s, k) -> s == t && ir/key-name k == ir/key-name key) seen then dedup-requests rest seen
+    else dedup-requests rest ((t, key) : seen)
 
 build-rodata-tables:
-  MetaFnEnv ->
-  HashMap String (List (String, TypeExpr)) ->
-  List (String, String) ->
+  List (String, ir/Key) ->
   List TableDefInfo ->
   MetaTableStore ->
   (HashMap String Expr, List IndexedTableSpec)
-build-rodata-tables fn-env rec-schemas proj-cols tables store = case tables of
+build-rodata-tables proj-cols tables store = case tables of
   [] -> (empty, [])
   td : rest ->
-    let (more-exprs, more-specs) = build-rodata-tables fn-env rec-schemas proj-cols rest store
+    let (more-exprs, more-specs) = build-rodata-tables proj-cols rest store
         vals = table-vals td.td-key store
         sp = td.td-span
     in case reify-meta-list sp td.td-row-ty vals of
       None -> (more-exprs, more-specs)
       Some row-exprs ->
         let wanted-cols = map (\(_, c) -> c) (filter (\(tk, _) -> tk == td.td-key) proj-cols)
-            rec-fields = case td.td-row-ty of
-              Some (TName _ rn) ->
-                case hash-map/lookup rn (visible-definitions fn-env td.td-mod) of
-                  Some key -> (case hash-map/lookup key rec-schemas of Some fs -> fs; None -> [])
-                  None -> []
-              _ -> []
-            keys = case td.td-row-ty of
-              Some ty -> ("", ty) : rec-fields
-              None -> rec-fields
-            (idx-pairs, csr-cols) = build-table-csr-slabs sp keys vals wanted-cols
+            (idx-pairs, csr-cols) = build-table-csr-slabs sp vals wanted-cols
             arr-e = EApp sp (EVar sp "__cinch_rel_arr/from-list") (EList sp (list-to-arg-spine sp row-exprs))
             idxs-e = EList sp (list-to-arg-spine sp idx-pairs)
             rodata-e = EApp sp (EApp sp (EVar sp "__cinch_rel_t/from-rodata") arr-e) idxs-e
@@ -1133,16 +1113,15 @@ build-rodata-tables fn-env rec-schemas proj-cols tables store = case tables of
 
 build-table-csr-slabs:
   Span ->
-  List (String, TypeExpr) ->
   List MetaVal ->
-  List String ->
+  List ir/Key ->
   (List Expr, List (String, CsrKeyScalar))
-build-table-csr-slabs sp rec-fields rows cols = case cols of
+build-table-csr-slabs sp rows cols = case cols of
   [] -> ([], [])
-  col : rest ->
-    let (more-es, more-cs) = build-table-csr-slabs sp rec-fields rows rest
-        col-ty = lookup col rec-fields
-    in case declared-scalar col-ty of
+  key : rest ->
+    let (more-es, more-cs) = build-table-csr-slabs sp rows rest
+        col = ir/key-name key
+    in case declared-scalar (Some (ir/key-type key)) of
       None -> (more-es, more-cs)
       Some sc ->
         case encode-xidt-slab col sc rows of
@@ -1162,57 +1141,6 @@ typed-attr-hint-decl tad =
       csv = join "," tad.tad-targets
   in DInlineHint tad.tad-span tad.tad-name (Ok ("typed-attr:" <> f2 <> ":" <> csv))
 
-#[diverges]
-rewrite-mod-rel-decls:
-  (Expr -> Bool) ->
-  String ->
-  HashMap String TypeExpr ->
-  (List Pat -> Scope) ->
-  HashMap String Expr ->
-  List IndexedTableSpec ->
-  List Decl ->
-  List Decl
-rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs ds = case ds of
-  [] -> []
-  d @(DMeta _ (MetaInsert _ _ _ rows-e)) : rest ->
-    if is-late-lint rows-e then
-      d : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
-    else
-      -- Stripped after compile-time evaluation and witness generation.
-      rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
-  DFun sp nm clauses : rest ->
-    let tkey = mname <> "/" <> nm in
-    case hash-map/lookup tkey rodata-map of
-      Some rodata-rhs ->
-        let init-wit = case hash-map/lookup nm sigs of
-              Some sig-ty ->
-                let wnm = "__cinch_tbl_init_chk_" <> nm
-                in [DSig sp wnm sig-ty, DFun sp wnm clauses]
-              None -> []
-        in (DFun sp nm [([], rodata-rhs)] : init-wit)
-             <> rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
-      None ->
-        let clauses1 = map (\(ps, b) ->
-              case csr-specs of
-                [] -> (ps, b)
-                _ ->
-                  let p = elaborate (probes ps) (hash-map/lookup nm sigs) b
-                  in (ps, physical/lower csr-specs p (ir/root p))) clauses
-        in DFun sp nm clauses1 : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
-  DInstance sp imp nm ps capp body : rest ->
-    let bds = rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (decls-of body)
-    in DInstance sp imp nm ps capp (decl-spine sp bds) : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
-  DGeneratedGroup sp owner tag inner : rest ->
-    if owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__" then
-      DGeneratedGroup sp owner tag inner : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
-    else
-      let ids = rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (decls-of inner)
-      in DGeneratedGroup sp owner tag (decl-spine sp ids) : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
-  DDecl _ a b : rest ->
-    rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs (a : b : rest)
-  d : rest ->
-    d : rewrite-mod-rel-decls is-late-lint mname sigs probes rodata-map csr-specs rest
-
 -- ---------------------------------------------------------------------------
 -- 6. Public Entry Point: `run-rel-pipeline`
 -- ---------------------------------------------------------------------------
@@ -1225,8 +1153,60 @@ run-rel-pipeline:
   MetaTableStore ->
   (Program, MetaTableStore, List Diagnostic)
 run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
+  case execute None fn-env is-late-lint parse-insts prog store0 of
+    (result, store, errors, _) -> (result, store, errors)
+
+-- Standalone inspection parses just the requested file. Fill missing
+-- library imports, without overriding any source binding (including a
+-- shadowing function) or treating arbitrary suffixes as definitions.
+inspection-import: HashMap String String -> Decl -> HashMap String String
+inspection-import defs d = case d of
+  DImport _ path _ alias members hidden _ ->
+    foldl (\acc name ->
+      let selected = find (\(nm, _) -> nm == name) members
+          visible = case (alias, members, selected) of
+            (Some al, [], _) -> Some (al <> "/" <> name)
+            (_, _, Some (_, Some renamed)) -> Some renamed
+            (_, _, Some _) -> Some name
+            (None, [], _) -> Some name
+            _ -> None
+      in case visible of
+        Some raw | not (elem name hidden) -> case hash-map/lookup raw acc of
+          None -> hash-map/insert raw (path <> "/" <> name) acc
+          Some _ -> acc
+        _ -> acc) defs (ir/library-members path)
+  _ -> defs
+
+inspection-env: MetaFnEnv -> List Module -> MetaFnEnv
+inspection-env env ms =
+  let defs = foldl (\acc m ->
+        let visible = foldl inspection-import (visible-definitions env m.name) (module-decls m)
+        in hash-map/insert m.name visible acc) env.definitions ms
+  in MetaFnEnv env.fn-clauses env.query-fns defs env.query-programs False False [] empty []
+
+-- The CLI supplies the source file's reflection store. Use the same
+-- scheduler, emitted slab inventory and physical decisions as compilation.
+explain-rel-plan: MetaFnEnv -> Program -> MetaTableStore -> String -> Result String String
+explain-rel-plan env prog store want =
+  case execute (Some want) (inspection-env env prog.modules) (\_ -> False) (\_ -> []) prog store of
+    (_, _, err : _, _) -> Err err.message
+    (_, _, [], []) -> Err ("unknown meta rule `" <> want <> "`")
+    (_, _, [], lines) -> Ok (join "\n" lines)
+
+execute:
+  Option String ->
+  MetaFnEnv ->
+  (Expr -> Bool) ->
+  (List (List (String, MetaVal)) -> List (String, List Decl)) ->
+  Program ->
+  MetaTableStore ->
+  (Program, MetaTableStore, List Diagnostic, List String)
+execute requested fn-env is-late-lint parse-insts prog store0 =
   let ms = prog.modules
       (tables, attr-defs) = discover-all-tables ms
+      records = case tables of [] -> empty; _ -> collect-rec-schemas ms
+      schemas = foldl (\acc td -> hash-map/insert td.td-key (resolve-row fn-env records td) acc) empty tables
+      schema-for = \tk -> case hash-map/lookup tk schemas of Some row -> row; None -> ir/UnknownRow
       table-keys = foldl (\acc td -> hash-map/insert td.td-key True acc) empty tables
       mod-scopes = foldl (\acc m -> hash-map/insert m.name (build-mod-table-scope fn-env m table-keys) acc) empty ms
       -- Pre-register every discovered table (preserving any rows already loaded by `table/from-json`)
@@ -1253,13 +1233,20 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       resolve-node = \mname raw ->
         let sc = case hash-map/lookup mname mod-scopes of Some s -> s; None -> empty in
         case resolve-in-scope sc raw of
-          Some tk -> Some (ir/Table (ir/TableId tk))
+          Some tk -> Some (ir/Table (ir/TableId tk) (schema-for tk))
           None ->
             case hash-map/lookup (join "/" (string-split-on "." raw)) (visible-definitions fn-env mname) of
               Some key | hash-map/lookup key fn-env.query-fns == Some True -> Some (ir/Query (ir/QueryId key))
               _ -> None
 
       scope-for = \home -> scope (visible-definitions fn-env home) (resolve-node home)
+      helpers = \key arity -> case hash-map/lookup key fn-env.fn-clauses of
+        Some (home, clauses) | not (is-stdlib-rel-mod home) ->
+          filter-map (\(pats, body) ->
+            if length-nat pats == arity then Some (elaborate (helper-scope (scope-for home []) pats) None body)
+            else None) clauses
+        _ -> []
+      dependencies = dependencies-with helpers
       qdefs = prepare-queries scope-for ms
       q-keys = map (\q -> q.qd-key) qdefs
       plans = foldl (\acc q -> case ir/source q.qd-program (ir/root q.qd-program) of
@@ -1292,35 +1279,46 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
       sccs = stratify-graph all-nodes all-edges
       meta-only-sccs = filter (\scc -> any (\n -> not (elem n q-keys)) scc.scc-nodes) sccs
       meta-strat-errs = check-stratification "E-META-STRATIFY" meta-only-sccs all-edges
-      solve = \nodes store -> run-scc-fixpoint meta-round-limit evaluator ms parse-insts nodes sources inserts legacy-rules store
+      solve = \nodes store -> run-scc-fixpoint ir/round-limit evaluator ms parse-insts nodes sources inserts legacy-rules store
       prior-errors = attr-errs <> ins-errs <> meta-strat-errs
   in case meta-strat-errs of
-    _ : _ -> (prog, store0, prior-errors)
+    _ : _ -> (prog, store0, prior-errors, [])
     [] -> case solve-strata solve store2 sccs of
       Err nodes ->
         let site = case find (\td -> elem td.td-key nodes) tables of
               Some td -> td.td-span
               None -> prog.span
-            message = "E-META-CONVERGENCE: " <> join ", " nodes <> " still growing after " <> nat-to-string meta-round-limit <> " rounds"
-        in (prog, store0, prior-errors <> [Diagnostic "bootstrap.meta" site message])
+            message = "E-META-CONVERGENCE: " <> join ", " nodes <> " still growing after " <> nat-to-string ir/round-limit <> " rounds"
+        in (prog, store0, prior-errors <> [Diagnostic "bootstrap.meta" site message], [])
       Ok store3 ->
         let conflict-errs = check-keyed-conflicts fn-env tables store3
             -- Lower recursion only after the meta tables have stabilized.
             (lowered-ms, query-strat-errs) = lower-module-queries (visible-definitions fn-env) qdefs q-edges ms
             -- Build static indexes for explicit probes against the converged rows.
-            rec-schemas = collect-rec-schemas lowered-ms
-            proj-cols = collect-all-projected-cols scope-for tables lowered-ms
-            (rodata-map, csr-specs) = build-rodata-tables fn-env rec-schemas proj-cols tables store3
-            final-ms = map (\m ->
+            enabled = case (tables, requested) of ([], None) -> False; _ -> True
+            prepared = map (\m ->
+              let ds = module-decls m
+                  pending = if is-stdlib-rel-mod m.name then []
+                            else runtime/prepare enabled is-late-lint (collect-mod-sigs ds empty) (scope-for m.name) ds
+              in (m, pending)) lowered-ms
+            keyed = filter-map (\td -> case extract-keyed-col td.td-kind of
+              Some c -> case ir/field-key (schema-for td.td-key) c of
+                Some key -> Some (td.td-key, key)
+                None -> None
+              None -> None) tables
+            probes = concat-map (\(_, items) -> concat-map runtime/requests items) prepared
+            proj-cols = dedup-requests (keyed <> probes) []
+            (rodata-map, csr-specs) = build-rodata-tables proj-cols tables store3
+            final-ms = map (\(m, items) ->
               if is-stdlib-rel-mod m.name then m
               else
-                let mds = module-decls m
-                    probes = scope-for m.name
-                    sigs = collect-mod-sigs mds empty
-                    ds1 = rewrite-mod-rel-decls is-late-lint m.name sigs probes rodata-map csr-specs mds
+                let ds1 = concat-map (runtime/finish m.name rodata-map csr-specs) items
                     attr-hints = map typed-attr-hint-decl (filter (\a -> a.tad-mod == m.name) attr-defs)
                     wits = case hash-map/lookup m.name wit-map1 of Some ws -> ws; None -> []
                     ds2 = ensure-rel-helper-imports m.span (attr-hints <> ds1 <> wits)
-                in Module m.span m.name (decl-spine m.span ds2)) lowered-ms
+                in Module m.span m.name (decl-spine m.span ds2)) prepared
             all-errs = prior-errors <> conflict-errs <> query-strat-errs
-        in (Program prog.span final-ms, store3, all-errs)
+            report = case requested of
+              None -> []
+              Some want -> concat-map (\(m, items) -> concat-map (runtime/describe m.name want csr-specs) items) prepared
+        in (Program prog.span final-ms, store3, all-errs, report)

@@ -70,6 +70,7 @@ data MetaFnEnv = {
   query-fns: HashMap String Bool,
   definitions: HashMap String (HashMap String String),
   query-programs: HashMap String (List Pat, ir/Program),
+  query-exhausted: Bool,
   query-in-loop: Bool,
   query-active: List Nat,
   query-memo: HashMap Nat MetaVal,
@@ -103,11 +104,11 @@ build-fn-env prog =
         let defs = foldr (\(Binding name _ (GlobalId owner member _)) index ->
               hash-map/insert name (owner <> "/" <> member) index) empty bindings
         in hash-map/insert home defs acc) empty (hash-map/to-list scopes)
-  in MetaFnEnv fns qfns definitions empty False [] empty []
+  in MetaFnEnv fns qfns definitions empty False False [] empty []
 
 with-query-programs: MetaFnEnv -> HashMap String (List Pat, ir/Program) -> MetaFnEnv
 with-query-programs f plans =
-  MetaFnEnv f.fn-clauses f.query-fns f.definitions plans False [] empty []
+  MetaFnEnv f.fn-clauses f.query-fns f.definitions plans False False [] empty []
 
 visible-definitions: MetaFnEnv -> String -> HashMap String String
 visible-definitions fn-env home = case hash-map/lookup home fn-env.definitions of
@@ -171,9 +172,9 @@ definition-key home name fn-env =
     Some key -> key
     None -> if has-slash-or-dot name then written else home <> "/" <> name
 
-is-query-fn: String -> String -> MetaFnEnv -> Bool
-is-query-fn orig fname fn-env =
-  case hash-map/lookup (orig <> "/" <> last-qual-seg fname) (fn-env.query-fns) of
+is-query-fn: String -> MetaFnEnv -> Bool
+is-query-fn fname fn-env =
+  case hash-map/lookup fname (fn-env.query-fns) of
     Some True -> True
     _ -> False
 
@@ -424,7 +425,7 @@ eval-logical fuel st env p i =
         run = \s child -> eval-logical f s env p child
         host = \s -> eval-meta-expr f s env (ir/source p i)
     in case (ir/operation p i, args) of
-      (ir/Read (ir/Table (ir/TableId key)), []) -> (MVList (table-vals key st.eval-tables), st)
+      (ir/Read (ir/Table (ir/TableId key) _), []) -> (MVList (table-vals key st.eval-tables), st)
       (ir/Read (ir/Query (ir/QueryId key)), []) -> case hash-map/lookup key (st.eval-fns).fn-clauses of
         Some (home, [([], body)]) -> eval-fn-invocation f st home key [] [([], body)]
         Some (home, clauses) -> (MVClo home key [] clauses, st)
@@ -742,7 +743,7 @@ dedup-meta-loop xs seen = case xs of
 
 set-fn-loop-state: Bool -> List Nat -> HashMap Nat MetaVal -> List QueryVisit -> MetaFnEnv -> MetaFnEnv
 set-fn-loop-state in-loop active memo visited fn-env =
-  MetaFnEnv (fn-env.fn-clauses) (fn-env.query-fns) (fn-env.definitions) fn-env.query-programs in-loop active memo visited
+  MetaFnEnv (fn-env.fn-clauses) (fn-env.query-fns) (fn-env.definitions) fn-env.query-programs fn-env.query-exhausted in-loop active memo visited
 
 -- Within a solve the visit list only grows. Give each distinct call a
 -- dense slot, shared by the active stack, worklist and answer memo.
@@ -750,13 +751,12 @@ set-fn-loop-state in-loop active memo visited fn-env =
 intern-query-call:
   String -> String -> List MetaVal -> List (List Pat, Expr) -> List QueryVisit -> (Nat, List QueryVisit)
 intern-query-call orig fname args clauses visits =
-  let member = last-qual-seg fname
-      same-call = \v -> v.qv-orig == orig && v.qv-fname == member && meta-val-eq (MVTuple v.qv-args) (MVTuple args)
+  let same-call = \v -> v.qv-orig == orig && v.qv-fname == fname && meta-val-eq (MVTuple v.qv-args) (MVTuple args)
   in case find same-call visits of
     Some v -> (v.qv-key, visits)
     None ->
       let slot = list-len-qv visits
-      in (slot, visits <> [QueryVisit slot orig member args clauses])
+      in (slot, visits <> [QueryVisit slot orig fname args clauses])
 
 normalize-query-out: MetaVal -> MetaVal
 normalize-query-out v = case v of
@@ -777,7 +777,7 @@ merge-query-memo prev-opt raw-new =
 #[diverges]
 eval-fn-invocation: Nat -> MetaEvalState -> String -> String -> List MetaVal -> List (List Pat, Expr) -> (MetaVal, MetaEvalState)
 eval-fn-invocation fuel st orig fname args clauses =
-  if not (is-query-fn orig fname (st.eval-fns)) then
+  if not (is-query-fn fname (st.eval-fns)) then
     let fn-st = MetaEvalState (st.eval-fns) (st.eval-tables) (MetaSiteCtx orig ((st.eval-site).site-span)) in
     case eval-clo-clauses fuel fn-st args clauses of
       (v, s1) -> (v, MetaEvalState (s1.eval-fns) (s1.eval-tables) (st.eval-site))
@@ -806,7 +806,7 @@ eval-fn-invocation fuel st orig fname args clauses =
              fenv0 = set-fn-loop-state True [] empty initial fenv
              st0 = MetaEvalState fenv0 (st.eval-tables) (st.eval-site)
              (_, st1) = eval-fn-invocation fuel st0 orig fname args clauses
-             st2 = run-query-fixpoint-rounds 64 fuel st1
+             st2 = run-query-fixpoint-rounds ir/round-limit fuel st1
              final-v = case hash-map/lookup ckey ((st2.eval-fns).query-memo) of
                Some mv -> mv
                None -> MVList []
@@ -819,7 +819,10 @@ is-empty-stack xs = case xs of [] -> True; _ -> False
 #[diverges]
 run-query-fixpoint-rounds: Nat -> Nat -> MetaEvalState -> MetaEvalState
 run-query-fixpoint-rounds rounds-left fuel st =
-  if rounds-left == 0 then st
+  if rounds-left == 0 then
+    let e = st.eval-fns
+        failed = MetaFnEnv e.fn-clauses e.query-fns e.definitions e.query-programs True False [] empty []
+    in MetaEvalState failed st.eval-tables st.eval-site
   else
     let visited = (st.eval-fns).query-visited
         (st1, changed) = step-query-visits fuel st visited False

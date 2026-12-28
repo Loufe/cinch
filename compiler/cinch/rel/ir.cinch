@@ -1,20 +1,27 @@
 -- | A per-body logical program. Node IDs are local to the program. Globals
 -- cross the surface boundary by their defining key. A local is addressed by
 -- its distance from the innermost binder, independent of the written name.
+import algebra/semigroup ((<>))
 import cinch/ast (Expr, TypeExpr, expr-span)
 import cinch/soa/index (
   ExtraPool, ExtraRange, NodeId, extra-empty, extra-push-all, extra-range-to-list, node-id-raw, u64-to-nat-clamped
 )
 import cinch/soa/table (SpanTable, span-table-empty, span-table-get-or, span-table-push)
 import data/array as array
-import cinch/soa/storable (PackedCol, pcol-get, pcol-empty, pcol-push-only)
-import data/list (Cons, List, Nil, map, reverse)
+import cinch/soa/storable (FrozenCol, PackedCol, fcol-from-packed, fcol-get, pcol-empty, pcol-push-only)
+import data/list (Cons, List, Nil, filter-map, lookup, map, reverse)
 import data/option (None, Option, Some)
 import text/lex/token (Span)
 
-export TableId (..), QueryId (..), BinderId (..), Reference (..)
+export RowSchema (..), Key (..), field-key, key-name, key-type
+export round-limit, TableId (..), QueryId (..), BinderId (..), Reference (..)
 export Primitive (..), Operation (..), Program, Builder, empty-builder, emit, seal
-export operation, children, source, root, site, result-type, arity, barrier, primitive, evaluator-name
+export operation, children, source, root, site, result-type, arity, barrier, primitive, evaluator-name, library-members
+
+-- Both the demand memo and the outer table stratum must observe a stable
+-- round. Exhaustion in either solver invalidates the entire result.
+round-limit: Nat
+round-limit = 128
 
 data TableId
   | TableId: String -> TableId
@@ -26,10 +33,41 @@ data QueryId
 data BinderId
   | BinderId: U64 -> BinderId
 
+-- Record fields belong to their declaring type, even if another module
+-- has a same-shaped record. The original source type remains available to
+-- the checker. A missing declaration never acquires a key from sample data.
+data RowSchema
+  | UnknownRow: RowSchema
+  | DeclaredRow: TypeExpr -> RowSchema
+  | RecordRow: String -> TypeExpr -> List (String, TypeExpr) -> RowSchema
+
+data Key
+  | FieldKey: String -> String -> TypeExpr -> Key
+  | WholeRow: TypeExpr -> Key
+
+field-key: RowSchema -> String -> Option Key
+field-key schema name = case schema of
+  RecordRow owner _ fields -> case lookup name fields of
+    Some ty -> Some (FieldKey owner name ty)
+    None -> None
+  _ -> None
+
+-- XIDT reserves the empty label for a whole-row key.
+key-name: Key -> String
+key-name key = case key of
+  FieldKey _ name _ -> name
+  WholeRow _ -> ""
+
+key-type: Key -> TypeExpr
+key-type key = case key of
+  FieldKey _ _ ty -> ty
+  WholeRow ty -> ty
+
 data Reference
-  | Table: TableId -> Reference
+  | Table: TableId -> RowSchema -> Reference
   | Query: QueryId -> Reference
   | Bound: BinderId -> Reference
+  | Formal: Nat -> Reference
   | Builtin: Primitive -> Reference
   | Global: String -> Reference
   | Unresolved: String -> Reference
@@ -58,30 +96,41 @@ data Primitive
   | Empty: Primitive
   | Member: Primitive
 
+-- Standalone plan inspection has import declarations but no library
+-- source modules. Use the same primitive inventory for that surface.
+inventory: List (String, String, Primitive)
+inventory =
+  [ ("data/table", "member", Member)
+  , ("data/query", "each", Each)
+  , ("data/query", "into-query", IntoQuery)
+  , ("data/query", "singleton", Singleton)
+  , ("data/query", "by", Restrict)
+  , ("data/query", "union", Union)
+  , ("data/query", "guard", Guard)
+  , ("data/query", "any?", Exists)
+  , ("data/query", "none?", Absent)
+  , ("data/query", "count", Count)
+  , ("data/query", "one", First)
+  , ("data/query", "group-by", Group)
+  , ("data/query", "sort-by", Sort)
+  , ("data/query", "to-list", CollectList)
+  , ("data/query", "to-set", CollectSet)
+  , ("data/query", "min", Minimum)
+  , ("data/query", "max", Maximum)
+  , ("data/query", "fold", Fold)
+  , ("data/query", "fold-widen", Widen)
+  , ("data/query", "empty", Empty)
+  , ("data/bool", "not", Negation)
+  ]
+
+library-members: String -> List String
+library-members owner = filter-map (\(home, name, _) -> if home == owner then Some name else None) inventory
+
+definitions: List (String, Primitive)
+definitions = map (\(home, name, op) -> (home <> "/" <> name, op)) inventory
+
 primitive: String -> Option Primitive
-primitive key = case key of
-  "data/table/member" -> Some Member
-  "data/query/each" -> Some Each
-  "data/query/into-query" -> Some IntoQuery
-  "data/query/singleton" -> Some Singleton
-  "data/query/by" -> Some Restrict
-  "data/query/union" -> Some Union
-  "data/query/guard" -> Some Guard
-  "data/query/any?" -> Some Exists
-  "data/query/none?" -> Some Absent
-  "data/query/count" -> Some Count
-  "data/query/one" -> Some First
-  "data/query/group-by" -> Some Group
-  "data/query/sort-by" -> Some Sort
-  "data/query/to-list" -> Some CollectList
-  "data/query/to-set" -> Some CollectSet
-  "data/query/min" -> Some Minimum
-  "data/query/max" -> Some Maximum
-  "data/query/fold" -> Some Fold
-  "data/query/fold-widen" -> Some Widen
-  "data/query/empty" -> Some Empty
-  "data/bool/not" -> Some Negation
-  _ -> None
+primitive key = lookup key definitions
 
 evaluator-name: Primitive -> String
 evaluator-name op = case op of
@@ -156,7 +205,7 @@ data Builder = {
 
 data Program = {
   ops: Array Operation,
-  inputs: PackedCol NodeId ExtraRange,
+  inputs: FrozenCol NodeId ExtraRange,
   pool: ExtraPool,
   origins: Array Expr,
   sites: SpanTable,
@@ -179,7 +228,7 @@ emit acc op args expr = case acc of
 seal: Option TypeExpr -> Expr -> (Builder, NodeId) -> Program
 seal sig expr pair = case pair of
   (Builder ops ranges pool origins sites, entry) ->
-    Program (array/from-list (reverse ops)) ranges pool (array/from-list (reverse origins)) sites entry sig expr
+    Program (array/from-list (reverse ops)) (fcol-from-packed ranges) pool (array/from-list (reverse origins)) sites entry sig expr
 
 root: Program -> NodeId
 root p = p.entry
@@ -201,6 +250,6 @@ site: Program -> NodeId -> Span
 site p i = span-table-get-or p.sites (node-id-raw i) (expr-span p.original)
 
 children: Program -> NodeId -> List NodeId
-children p i = case pcol-get p.inputs i of
+children p i = case fcol-get p.inputs i of
   Some slice -> map NodeId (extra-range-to-list p.pool slice)
   None -> []

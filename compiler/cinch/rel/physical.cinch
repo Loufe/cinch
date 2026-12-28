@@ -2,10 +2,10 @@
 -- requests a slab, justifies a rewrite and supplies the plan explanation.
 import algebra/semigroup ((<>))
 import cinch/ast (
-  EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EDo, EIf, ELam, EList, ELitStr, EOptic, EOpticEnd,
-  EProject, ETuple, EVar, Expr, OpticField, PVar
+  EApp, ELam, ELitStr, EOptic, EOpticEnd, EProject, EVar, Expr, OpticField, PVar
 )
 import cinch/rel/ir as ir
+import cinch/rel/residual (residualize)
 import cinch/rel/types (
   Access, AllMatches, CsrKeyBool, CsrKeyBytes, CsrKeyChar, CsrKeyI64, CsrKeyInt, CsrKeyNat,
   CsrKeyScalar, CsrKeyString, CsrKeySymbol, CsrKeyU64, Demand, FirstMatch, IndexProbe,
@@ -83,8 +83,14 @@ first-input p i =
 probe: ir/Program -> NodeId -> Demand -> Option IndexProbe
 probe p i demand = case (ir/operation p i, ir/children p i) of
   (ir/Invoke ir/Restrict, [proj, want, src]) -> case (field p proj, ir/operation p src, ir/source p src) of
-    (Some col, ir/Read (ir/Table (ir/TableId key)), EVar _ _) ->
-      Some (IndexProbe (ir/site p i) key col demand (ir/source p proj) (ir/source p want) (ir/source p src))
+    (Some col, ir/Read (ir/Table (ir/TableId key) schema), EVar _ _) ->
+      case ir/field-key schema col of
+        Some typed -> case demand of
+          FirstMatch (ELam _ _ (EProject _ _ result)) -> case ir/field-key schema result of
+            None -> None
+            Some _ -> Some (IndexProbe (ir/site p i) key typed demand (ir/source p proj) (ir/source p want) (ir/source p src))
+          _ -> Some (IndexProbe (ir/site p i) key typed demand (ir/source p proj) (ir/source p want) (ir/source p src))
+        None -> None
     _ -> None
   _ -> None
 
@@ -94,15 +100,15 @@ candidate p i = case (ir/operation p i, ir/children p i) of
     Some (src, project) -> probe p src (FirstMatch project)
     None -> None
   (ir/Invoke ir/Member, [want, src]) -> case (ir/operation p src, ir/source p src) of
-    (ir/Read (ir/Table (ir/TableId key)), EVar _ _) ->
-      Some (IndexProbe (ir/site p i) key "" Membership (identity (ir/site p i)) (ir/source p want) (ir/source p src))
+    (ir/Read (ir/Table (ir/TableId key) (ir/DeclaredRow ty)), EVar _ _) ->
+      Some (IndexProbe (ir/site p i) key (ir/WholeRow ty) Membership (identity (ir/site p i)) (ir/source p want) (ir/source p src))
     _ -> None
   (ir/Invoke ir/Restrict, _) -> probe p i AllMatches
   _ -> None
 
 choose: List IndexedTableSpec -> ir/Program -> NodeId -> Access
 choose specs p i = case candidate p i of
-  Some item -> case lookup-table-csr-col item.ip-table-key item.ip-column specs of
+  Some item -> case lookup-table-csr-col item.ip-table-key (ir/key-name item.ip-column) specs of
     Some scalar -> Indexed item scalar
     None -> Scan "no compatible declared key and encoded index"
   None -> case ir/operation p i of
@@ -111,35 +117,16 @@ choose specs p i = case candidate p i of
     ir/Invoke ir/Restrict -> Scan "by requires a direct static table and field"
     _ -> Scan ""
 
--- Only descend through expressions whose residual form we can preserve.
--- Flattened multi-argument calls keep their original syntax on fallback.
-inputs: ir/Program -> NodeId -> List NodeId
-inputs p i =
-  let args = ir/children p i in
-  case (ir/operation p i, ir/source p i) of
-    (ir/Invoke _, EApp _ _ _) -> case args of [_] -> args; _ -> []
-    (ir/Invoke _, EBin _ _ _ _) -> case args of [_] -> args; _ -> []
-    (ir/Apply, _) -> args
-    (ir/Combine, _) -> args
-    (ir/Branch, _) -> args
-    (ir/Comprehension, _) -> args
-    (ir/Generate _, _) -> args
-    (_, EList _ _) -> args
-    (_, ETuple _ _) -> args
-    (_, ELam _ _ _) -> args
-    (_, EAnn _ _ _) -> args
-    _ -> []
-
 #[diverges]
-requested-columns: ir/Program -> NodeId -> List (String, String)
+requested-columns: ir/Program -> NodeId -> List (String, ir/Key)
 requested-columns p i = case candidate p i of
   Some item -> [(item.ip-table-key, item.ip-column)]
-  None -> concat-map (requested-columns p) (inputs p i)
+  None -> concat-map (requested-columns p) (ir/children p i)
 
 emit-indexed: IndexProbe -> CsrKeyScalar -> Expr
 emit-indexed item sc =
   let sp = item.ip-span
-      col = ELitStr sp item.ip-column
+      col = ELitStr sp (ir/key-name item.ip-column)
       hash-key = EVar sp ("__cinch_rel_t/" <> csr-hash-helper-name sc)
       apply = \name args -> foldl (EApp sp) (EVar sp name) args
       common = [col, hash-key, item.ip-project, item.ip-want]
@@ -148,33 +135,10 @@ emit-indexed item sc =
     AllMatches -> apply "__cinch_rel_q/by-index" (common <> [item.ip-source])
     Membership -> apply "__cinch_rel_t/member-index" [hash-key, item.ip-want, item.ip-source]
 
-replace-args: Expr -> List Expr -> Expr
-replace-args spine args = case (spine, args) of
-  (EArg sp _ rest, x : xs) -> EArg sp x (replace-args rest xs)
-  _ -> spine
-
-#[diverges]
 lower: List IndexedTableSpec -> ir/Program -> NodeId -> Expr
-lower specs p i = case choose specs p i of
-  Indexed item sc -> emit-indexed item sc
-  Scan _ ->
-    let original = ir/source p i
-        args = map (lower specs p) (inputs p i)
-    in case (original, args) of
-      (EApp sp fn _, [v]) -> EApp sp fn v
-      (EApp sp _ _, [fn, v]) -> EApp sp fn v
-      (EBin sp "|>" _ fn, [v]) -> EBin sp "|>" v fn
-      (EBin sp "$" fn _, [v]) -> EBin sp "$" fn v
-      (EBin sp "|>" _ _, [fn, v]) -> EBin sp "|>" v fn
-      (EBin sp op _ _, [l, r]) -> EBin sp op l r
-      (EIf sp _ _ _, [c, y, n]) -> EIf sp c y n
-      (EDo sp xs, _) -> EDo sp (replace-args xs args)
-      (EBind sp name _, [v]) -> EBind sp name v
-      (ELam sp pats _, [v]) -> ELam sp pats v
-      (EAnn sp _ ty, [v]) -> EAnn sp v ty
-      (EList sp xs, _) -> EList sp (replace-args xs args)
-      (ETuple sp xs, _) -> ETuple sp (replace-args xs args)
-      _ -> original
+lower specs p = residualize p (\i -> case choose specs p i of
+  Indexed item sc -> Some (emit-indexed item sc)
+  Scan _ -> None)
 
 #[diverges]
 explain: List IndexedTableSpec -> ir/Program -> NodeId -> List String
@@ -184,8 +148,10 @@ explain specs p i = case choose specs p i of
           FirstMatch _ -> "one(by) -> first matching row"
           AllMatches -> "by -> all matching rows"
           Membership -> "member -> whole-row equality"
-        target = if item.ip-column == "" then item.ip-table-key else item.ip-table-key <> "." <> item.ip-column
+        target = case item.ip-column of
+          ir/WholeRow _ -> item.ip-table-key
+          ir/FieldKey owner label _ -> item.ip-table-key <> "." <> label <> " declared by " <> owner
     in [detail <> " via CSR " <> target <> " (" <> csr-hash-helper-name sc <> ")"]
   Scan reason ->
-    let rest = concat-map (explain specs p) (inputs p i)
+    let rest = concat-map (explain specs p) (ir/children p i)
     in if reason == "" then rest else ("generic call (" <> reason <> ")") : rest

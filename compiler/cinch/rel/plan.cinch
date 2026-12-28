@@ -14,6 +14,7 @@ import cinch/ast (
 )
 import cinch/ast as ast
 import cinch/rel/ir as ir
+import cinch/rel/residual (residualize)
 import cinch/rel/elaborate (Scope, elaborate, scope)
 import cinch/soa/index (NodeId)
 import cinch/rel/stratify (check-stratification, dependencies, stratify-graph)
@@ -31,6 +32,7 @@ import data/list (
 )
 import data/nat
 import data/option (None, Option, Some)
+import text/show (nat-to-string)
 import text/lex/token (Span)
 import text/scan (string-ends-with, string-split-on, string-starts-with)
 
@@ -72,43 +74,6 @@ spine-to-pats p = case p of
   PArg _ x rest -> x : spine-to-pats rest
   _ -> []
 
--- Collect free variable names mentioned in `expr` (conservative syntactic set).
-#[diverges]
-free-vars: Expr -> List String
-free-vars expr = case expr of
-  EVar _ n -> [n]
-  EProject _ b _ -> free-vars b
-  EApp _ f a -> free-vars f <> free-vars a
-  EBin _ _ l r -> free-vars l <> free-vars r
-  ENeg _ x -> free-vars x
-  EIf _ c y n -> free-vars c <> free-vars y <> free-vars n
-  ETuple _ xs -> concat-map free-vars (arg-spine-list xs)
-  EList _ xs -> concat-map free-vars (arg-spine-list xs)
-  ECon _ _ xs -> concat-map free-vars (arg-spine-list xs)
-  ERecord _ _ fs -> free-vars fs
-  ERecordField _ _ v r -> free-vars v <> free-vars r
-  ERecordInit _ p vo r ->
-    let ve = case vo of
-          Some v -> free-vars v
-          None -> (case p of [single] -> [single]; _ -> [])
-    in ve <> free-vars r
-  ERecordSpread _ b fs -> free-vars b <> free-vars fs
-  ELam _ ps body ->
-    let bound = concat-map pat-vars ps
-    in filter (\v -> not (elem v bound)) (free-vars body)
-  EDo _ stmts -> free-vars-do stmts
-  EAnn _ x _ -> free-vars x
-  ETypeApp _ x _ -> free-vars x
-  _ -> []
-
-#[diverges]
-free-vars-do: Expr -> List String
-free-vars-do stmts = case stmts of
-  EArg _ (EBind _ nm rhs) rest ->
-    free-vars rhs <> filter (\v -> v /= nm) (free-vars-do rest)
-  EArg _ s rest -> free-vars s <> free-vars-do rest
-  _ -> []
-
 #[diverges]
 pat-vars: Pat -> List String
 pat-vars p = case p of
@@ -116,11 +81,6 @@ pat-vars p = case p of
   PTuple _ xs -> concat-map pat-vars (spine-to-pats xs)
   PArg _ x r -> pat-vars x <> pat-vars r
   _ -> []
-
-map-arg-spine: (Expr -> Expr) -> Expr -> Expr
-map-arg-spine f sp = case sp of
-  EArg s x rest -> EArg s (f x) (map-arg-spine f rest)
-  _ -> sp
 
 -- ---------------------------------------------------------------------------
 -- 2. Stratified Runtime `query` Fixed-Point Lowering (Top-Level & Local)
@@ -144,7 +104,7 @@ query-summary p =
 -- Only an actual query union (or its semigroup syntax) may be split
 -- into base and recursive branches for semi-naive iteration.
 #[diverges]
-split-union-branches: ir/Program -> NodeId -> List Expr
+split-union-branches: ir/Program -> NodeId -> List NodeId
 split-union-branches p i =
   let split = case ir/operation p i of
         ir/Combine -> True
@@ -152,7 +112,7 @@ split-union-branches p i =
         _ -> False
   in case ir/children p i of
     [a, b] | split -> split-union-branches p a <> split-union-branches p b
-    _ -> [ir/source p i]
+    _ -> [i]
 
 join-union-branches: Span -> List Expr -> Expr
 join-union-branches sp branches = case branches of
@@ -160,122 +120,67 @@ join-union-branches sp branches = case branches of
   [one] -> one
   first : rest -> foldl (\acc b -> mk-app2 sp (q-helper sp "union") acc b) first rest
 
+-- Redirect only resolved recursive reads. A same-spelled local, a
+-- shadowed pure and an ordinary function named union are untouched.
+redirect: ir/Program -> List (String, Expr) -> NodeId -> Expr
+redirect p oracles = residualize p (\i -> case ir/operation p i of
+  ir/Read (ir/Query (ir/QueryId key)) -> lookup key oracles
+  ir/Read (ir/Unresolved "pure") -> Some (q-helper (ir/site p i) "singleton")
+  ir/Read (ir/Global "category/applicative/pure") -> Some (q-helper (ir/site p i) "singleton")
+  _ -> None)
+
+query-expression: QueryDefInfo -> List (String, Expr) -> Expr
+query-expression q oracles = redirect q.qd-program oracles (ir/root q.qd-program)
+
+#[diverges]
+reads-query: ir/Program -> String -> NodeId -> Bool
+reads-query p key i = case ir/operation p i of
+  ir/Read (ir/Query (ir/QueryId target)) -> target == key
+  _ -> any (reads-query p key) (ir/children p i)
+
 try-bancilhon-nullary: Span -> String -> ir/Program -> Option (Expr, Expr)
-try-bancilhon-nullary sp qname body =
-  let branches = map (rewrite-query-bare-pure sp []) (split-union-branches body (ir/root body))
-      base-bs = filter (\b -> not (elem qname (free-vars b))) branches
-      rec-bs = filter (\b -> elem qname (free-vars b)) branches
-  in case (base-bs, rec-bs) of
+try-bancilhon-nullary sp key p =
+  let branches = split-union-branches p (ir/root p)
+      base = filter (\b -> not (reads-query p key b)) branches
+      recs = filter (reads-query p key) branches
+  in case (base, recs) of
     ([], _) -> None
     (_, []) -> None
-    _ ->
-      case expand-all-delta-branches sp qname rec-bs of
-        None -> None
-        Some delta-variants ->
-          let base-e = join-union-branches sp base-bs
-              step-body = join-union-branches sp delta-variants
-              step-lam = ELam sp [PVar sp "__rel_tot", PVar sp "__rel_delta"] step-body
-          in Some (base-e, step-lam)
+    _ -> case delta-branches p key recs of
+      None -> None
+      Some variants ->
+        let base-e = join-union-branches sp (map (redirect p []) base)
+            step-body = join-union-branches sp variants
+            step-lam = ELam sp [PVar sp "__rel_tot", PVar sp "__rel_delta"] step-body
+        in Some (base-e, step-lam)
 
-expand-all-delta-branches: Span -> String -> List Expr -> Option (List Expr)
-expand-all-delta-branches sp qname branches = case branches of
+-- Each variant replaces just one recursive generator by the previous
+-- round's delta. A recursive use elsewhere keeps the generic solver.
+delta-branches: ir/Program -> String -> List NodeId -> Option (List Expr)
+delta-branches p key branches = case branches of
   [] -> Some []
-  b : rest -> case (expand-one-delta-branch sp qname b, expand-all-delta-branches sp qname rest) of
-    (Some vs, Some more) -> Some (vs <> more)
+  b : rest -> case (ir/operation p b, delta-branches p key rest) of
+    (ir/Comprehension, Some more) ->
+      let steps = ir/children p b
+          recursive = filter (reads-query p key) steps
+      in case recursive of
+        [] -> None
+        _ -> if any (\i -> case ir/operation p i of ir/Generate _ -> False; _ -> True) recursive then None
+             else Some (map (delta-variant p key (ir/site p b) steps) recursive <> more)
     _ -> None
 
-expand-one-delta-branch: Span -> String -> Expr -> Option (List Expr)
-expand-one-delta-branch sp qname branch = case branch of
-  EDo dsp stmts ->
-    let slist = arg-spine-list stmts
-        rec-count = count-rec-binds qname slist
-    in if rec-count == 0 then None
-       else Some (build-delta-variants dsp qname slist 0 rec-count)
-  _ -> None
-
-count-rec-binds: String -> List Expr -> Nat
-count-rec-binds qname stmts = case stmts of
-  [] -> 0
-  (EBind _ _ rhs) : rest ->
-    (if elem qname (free-vars rhs) then 1 else 0) + count-rec-binds qname rest
-  _ : rest -> count-rec-binds qname rest
-
-#[diverges]
-build-delta-variants: Span -> String -> List Expr -> Nat -> Nat -> List Expr
-build-delta-variants dsp qname stmts idx total =
-  if idx >= total then []
-  else
-    let rewritten = rewrite-stmts-delta qname stmts 0 idx
-    in EDo dsp (list-to-arg-spine dsp rewritten) : build-delta-variants dsp qname stmts (idx + 1) total
-
-rewrite-stmts-delta: String -> List Expr -> Nat -> Nat -> List Expr
-rewrite-stmts-delta qname stmts cur-rec target-rec = case stmts of
-  [] -> []
-  (EBind bsp nm rhs) : rest ->
-    if elem qname (free-vars rhs) then
-      let rep = if cur-rec == target-rec then "__rel_delta" else "__rel_tot"
-          rhs1 = subst-var qname (EVar bsp rep) rhs
-      in EBind bsp nm rhs1 : rewrite-stmts-delta qname rest (cur-rec + 1) target-rec
-    else
-      EBind bsp nm rhs : rewrite-stmts-delta qname rest cur-rec target-rec
-  s : rest ->
-    subst-var qname (EVar (expr-span s) "__rel_tot") s : rewrite-stmts-delta qname rest cur-rec target-rec
-
--- Alpha-respecting variable substitution for recursive query call rewriting.
-#[diverges]
-subst-var: String -> Expr -> Expr -> Expr
-subst-var target-nm replacement expr = case expr of
-  EVar _ v -> if v == target-nm then replacement else expr
-  EApp sp f a -> EApp sp (subst-var target-nm replacement f) (subst-var target-nm replacement a)
-  EBin sp op l r -> EBin sp op (subst-var target-nm replacement l) (subst-var target-nm replacement r)
-  ENeg sp x -> ENeg sp (subst-var target-nm replacement x)
-  EProject sp b col -> EProject sp (subst-var target-nm replacement b) col
-  EIf sp c y n -> EIf sp (subst-var target-nm replacement c) (subst-var target-nm replacement y) (subst-var target-nm replacement n)
-  ELam sp ps b ->
-    if elem target-nm (concat-map pat-vars ps) then expr
-    else ELam sp ps (subst-var target-nm replacement b)
-  ELet sp bs b ->
-    ELet sp (subst-var target-nm replacement bs) (subst-var target-nm replacement b)
-  ELetRec sp bs b ->
-    ELetRec sp (subst-var target-nm replacement bs) (subst-var target-nm replacement b)
-  ELetScope sp b -> ELetScope sp (subst-var target-nm replacement b)
-  ELocalGroup sp bs b ->
-    ELocalGroup sp (subst-var target-nm replacement bs) (subst-var target-nm replacement b)
-  ELocalStrict sp p v r ->
-    ELocalStrict sp p (subst-var target-nm replacement v) (subst-var target-nm replacement r)
-  EBinding sp n v r ->
-    let v1 = subst-var target-nm replacement v
-        r1 = if n == target-nm then r else subst-var target-nm replacement r
-    in EBinding sp n v1 r1
-  EDo sp stmts -> EDo sp (list-to-arg-spine sp (subst-do-stmts target-nm replacement (arg-spine-list stmts)))
-  ECase sp s alts -> ECase sp (subst-var target-nm replacement s) (subst-var target-nm replacement alts)
-  EAlt sp p b r ->
-    let b1 = if elem target-nm (pat-vars p) then b else subst-var target-nm replacement b
-    in EAlt sp p b1 (subst-var target-nm replacement r)
-  ETuple sp xs -> ETuple sp (map-arg-spine (subst-var target-nm replacement) xs)
-  EList sp xs -> EList sp (map-arg-spine (subst-var target-nm replacement) xs)
-  ECon sp nm xs -> ECon sp nm (map-arg-spine (subst-var target-nm replacement) xs)
-  ERecord sp nm fs -> ERecord sp nm (subst-var target-nm replacement fs)
-  ERecordInit sp p (Some v) r -> ERecordInit sp p (Some (subst-var target-nm replacement v)) (subst-var target-nm replacement r)
-  ERecordField sp nm v r -> ERecordField sp nm (subst-var target-nm replacement v) (subst-var target-nm replacement r)
-  EAnn sp x ty -> EAnn sp (subst-var target-nm replacement x) ty
-  ETypeApp sp x ty -> ETypeApp sp (subst-var target-nm replacement x) ty
-  _ -> expr
-
-subst-do-stmts: String -> Expr -> List Expr -> List Expr
-subst-do-stmts target-nm replacement stmts = case stmts of
-  [] -> []
-  (EBind bsp nm rhs) : rest ->
-    let rhs1 = subst-var target-nm replacement rhs
-        rest1 = if nm == target-nm then rest else subst-do-stmts target-nm replacement rest
-    in EBind bsp nm rhs1 : rest1
-  s : rest -> subst-var target-nm replacement s : subst-do-stmts target-nm replacement rest
+delta-variant: ir/Program -> String -> Span -> List NodeId -> NodeId -> Expr
+delta-variant p key sp steps selected =
+  let stmt = \i ->
+        let rep = if i == selected then "__rel_delta" else "__rel_tot"
+        in redirect p [(key, EVar (ir/site p i) rep)] i
+  in EDo sp (list-to-arg-spine sp (map stmt steps))
 
 -- Build `(param-names, seed-tuple-expr, tuple-pat, curried-oracle-wrapper)` for N >= 1 params.
 pack-query-params: Span -> List Pat -> (List Pat, Expr, Pat, Expr -> Expr)
 pack-query-params sp pats =
   let indexed = number-pats 0 pats
-      fresh-pats = map (\(i, p) -> case p of PVar _ _ -> p; _ -> PVar (pat-span p) ("__qp_" <> show-small-nat i)) indexed
+      fresh-pats = map (\(i, p) -> case p of PVar _ _ -> p; _ -> PVar (pat-span p) ("__qp_" <> nat-to-string i)) indexed
       pnames = map (\(_, p) -> case p of PVar _ nm -> nm; _ -> "__qp_0") (number-pats 0 fresh-pats)
       orig-case = \inner -> wrap-pat-matches sp (zip pnames pats) inner
   in case pnames of
@@ -299,43 +204,25 @@ number-pats i ps = case ps of
   [] -> []
   p : rest -> (i, p) : number-pats (i + 1) rest
 
-show-small-nat: Nat -> String
-show-small-nat n =
-  if n == 0 then "0"
-  else if n == 1 then "1"
-  else if n == 2 then "2"
-  else if n == 3 then "3"
-  else if n == 4 then "4"
-  else if n == 5 then "5"
-  else if n == 6 then "6"
-  else if n == 7 then "7"
-  else "8"
-
 max-iters-lit: Span -> Expr
 max-iters-lit sp = ast/ELitInt sp "65536"
-
-rewrite-query-bare-pure: Span -> List Pat -> Expr -> Expr
-rewrite-query-bare-pure sp pats body =
-  if elem "pure" (concat-map pat-vars pats) then body
-  else subst-var "pure" (q-helper sp "singleton") body
 
 -- Lower a single `QueryDefInfo` to its new `(List Pat, Expr)` clause.
 lower-single-query-def: QueryDefInfo -> (List Pat, Expr)
 lower-single-query-def qd =
   let sp = qd.qd-span
-      query-body = rewrite-query-bare-pure sp qd.qd-pats (ir/source qd.qd-program (ir/root qd.qd-program))
   in case qd.qd-pats of
     [] ->
-      case try-bancilhon-nullary sp qd.qd-name qd.qd-program of
+      case try-bancilhon-nullary sp qd.qd-key qd.qd-program of
         Some (base-e, step-lam) ->
           ([], mk-app3 sp (q-helper sp "solve-nullary-seminaive") (max-iters-lit sp) base-e step-lam)
         None ->
-          let step-lam = ELam sp [PVar sp "__rel_ora"] (subst-var qd.qd-name (EVar sp "__rel_ora") query-body)
+          let step-lam = ELam sp [PVar sp "__rel_ora"] (query-expression qd [(qd.qd-key, EVar sp "__rel_ora")])
           in ([], mk-app2 sp (q-helper sp "solve-nullary-fixpoint") (max-iters-lit sp) step-lam)
     pats ->
       let (outer-pats, seed-e, key-pat, mk-curried) = pack-query-params sp pats
           curried-ora = mk-curried (EVar sp "__rel_ora")
-          body1 = subst-var qd.qd-name curried-ora query-body
+          body1 = query-expression qd [(qd.qd-key, curried-ora)]
           -- Re-wrap non-PVar patterns if needed on key-pat
           body2 = wrap-pat-matches sp (zip (concat-map pat-vars [key-pat]) pats) body1
           step-lam = ELam sp [PVar sp "__rel_ora", key-pat] body2
@@ -357,14 +244,12 @@ lower-mutual-pair: QueryDefInfo -> QueryDefInfo -> ((List Pat, Expr), (List Pat,
 lower-mutual-pair qa qb =
   let spa = qa.qd-span
       spb = qb.qd-span
-      ba0 = rewrite-query-bare-pure spa qa.qd-pats (ir/source qa.qd-program (ir/root qa.qd-program))
-      bb0 = rewrite-query-bare-pure spb qb.qd-pats (ir/source qb.qd-program (ir/root qb.qd-program))
   in case (qa.qd-pats, qb.qd-pats) of
     ([], []) ->
       let step-a = ELam spa [PVar spa "__ora_a", PVar spa "__ora_b"]
-            (subst-var qb.qd-name (EVar spa "__ora_b") (subst-var qa.qd-name (EVar spa "__ora_a") ba0))
+            (query-expression qa [(qa.qd-key, EVar spa "__ora_a"), (qb.qd-key, EVar spa "__ora_b")])
           step-b = ELam spb [PVar spb "__ora_a", PVar spb "__ora_b"]
-            (subst-var qb.qd-name (EVar spb "__ora_b") (subst-var qa.qd-name (EVar spb "__ora_a") bb0))
+            (query-expression qb [(qa.qd-key, EVar spb "__ora_a"), (qb.qd-key, EVar spb "__ora_b")])
           pair-call-a = mk-app3 spa (q-helper spa "solve-mutual-nullary") (max-iters-lit spa) step-a step-b
           pair-call-b = mk-app3 spb (q-helper spb "solve-mutual-nullary") (max-iters-lit spb) step-a step-b
           proj-fst = ECase spa pair-call-a (EAlt spa (PTuple spa (pats-to-spine spa [PVar spa "__ra", PWild spa])) (EVar spa "__ra") (ast/EAltsEnd spa))
@@ -375,8 +260,8 @@ lower-mutual-pair qa qb =
           (out-pb, seed-b, kpat-b, mk-cur-b) = pack-query-params spb pats-b
           cur-a = mk-cur-a (EVar spa "__ora_a")
           cur-b = mk-cur-b (EVar spb "__ora_b")
-          ba1 = subst-var qb.qd-name cur-b (subst-var qa.qd-name cur-a ba0)
-          bb1 = subst-var qb.qd-name cur-b (subst-var qa.qd-name cur-a bb0)
+          ba1 = query-expression qa [(qa.qd-key, cur-a), (qb.qd-key, cur-b)]
+          bb1 = query-expression qb [(qa.qd-key, cur-a), (qb.qd-key, cur-b)]
           step-a = ELam spa [PVar spa "__ora_a", PVar spa "__ora_b", kpat-a] ba1
           step-b = ELam spb [PVar spb "__ora_a", PVar spb "__ora_b", kpat-b] bb1
           call-a = mk-app4 spa (q-helper spa "solve-mutual-unary-a") (max-iters-lit spa) seed-a step-a step-b
@@ -428,7 +313,7 @@ desugar-multi-clause sp clauses = case clauses of
 gen-arg-names: Nat -> Nat -> List String
 gen-arg-names i n =
   if i >= n then []
-  else ("__qclause_" <> show-small-nat i) : gen-arg-names (i + 1) n
+  else ("__qclause_" <> nat-to-string i) : gen-arg-names (i + 1) n
 
 query-info: Scope -> String -> String -> String -> Span -> Option TypeExpr -> List Pat -> Expr -> QueryDefInfo
 query-info sc home nm key sp sig pats body =
@@ -701,6 +586,18 @@ expr-uses-alias pref expr = case expr of
   ELetRec _ bs b -> expr-uses-alias pref bs || expr-uses-alias pref b
   ELetScope _ b -> expr-uses-alias pref b
   ELocalGroup _ bs b -> expr-uses-alias pref bs || expr-uses-alias pref b
+  ELocalMemo _ _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
+  ELocalSignature _ _ _ r -> expr-uses-alias pref r
+  EDoLet _ _ bs -> expr-uses-alias pref bs
+  EProject _ v _ -> expr-uses-alias pref v
+  EAnn _ v _ -> expr-uses-alias pref v
+  ETypeApp _ v _ -> expr-uses-alias pref v
+  ETemplateScope _ _ v -> expr-uses-alias pref v
+  ENeg _ v -> expr-uses-alias pref v
+  ast/EGuarded _ c b -> expr-uses-alias pref c || expr-uses-alias pref b
+  ast/EWith _ bs b -> expr-uses-alias pref bs || expr-uses-alias pref b
+  ERecordSpread _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
+  ERecordInit _ _ None r -> expr-uses-alias pref r
   ELocalStrict _ _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
   EBinding _ _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
   EDo _ stmts -> any (expr-uses-alias pref) (arg-spine-list stmts)

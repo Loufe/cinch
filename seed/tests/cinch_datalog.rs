@@ -211,3 +211,15 @@ fn indexed_first_and_membership_agree_with_scans() {
     assert!(!calls("filtered", fused) && !calls("scan", fused));
     assert!(calls("filtered", "query.by$2dindex"));
 }
+
+#[test]
+fn helpers_propagate_captured_and_argument_barriers() {
+    assert_refused_with("helper_capture", "E-META-STRATIFY");
+    assert_refused_with("helper_parameter", "E-META-STRATIFY");
+}
+
+#[test]
+fn recursive_demand_must_stabilize_before_emitting_the_table() {
+    assert_runs_zero("query_finite");
+    assert_refused_with("query_unbounded", "E-META-CONVERGENCE");
+}
