@@ -287,3 +287,70 @@ fn optic_postfix_completion_badges_lenses_elab_info_and_verified_quick_fixes() {
 
     c.close();
 }
+
+#[test]
+fn datalog_table_hover_and_rodata_csr_badges() {
+    let src = fixture("datalog_hover_and_csr_badges");
+    let (mut c, notes) = start(src);
+    empty_diags(&notes);
+
+    // 1. Hover + `meta/elab-info` on top-level `Table Open` (`routes`: 3 converged rows, 2 insert sites).
+    let routes_hover = c.hover(URI, src, "routes = open", 2);
+    contains(&routes_hover, "3");
+    contains(&routes_hover, "converged row(s)");
+    contains(&routes_hover, "2");
+    contains(&routes_hover, "`meta insert` site(s)");
+
+    let routes_elab = c.at("meta/elab-info", URI, src, "routes = open", 2)["result"].clone();
+    assert_eq!(routes_elab["kind"], text("convergedTable"));
+    assert_eq!(routes_elab["rowCount"].num(), 3);
+    assert_eq!(routes_elab["insertSites"].num(), 2);
+
+    // 2. Hover + `meta/elab-info` on `TotalTable` (`role-quotas`: 2 converged rows).
+    let total_hover = c.hover(URI, src, "role-quotas = close-total", 3);
+    contains(&total_hover, "TotalTable");
+    contains(&total_hover, "2");
+    contains(&total_hover, "converged row(s)");
+
+    let total_elab = c.at("meta/elab-info", URI, src, "role-quotas = close-total", 3)["result"].clone();
+    assert_eq!(total_elab["kind"], text("convergedTable"));
+    assert_eq!(total_elab["rowCount"].num(), 2);
+
+    // 3. Hover + `meta/elab-info` on `meta/attr` table (`endpoint-tag`: 1 converged attachment row).
+    let attr_hover = c.hover(URI, src, "endpoint-tag = attr", 3);
+    contains(&attr_hover, "1");
+    contains(&attr_hover, "converged row(s)");
+
+    // 4. Hover, inlay hints, and `meta/elab-info` on single-key and composite 2-key `.rodata` CSR probes.
+    let single_probe_hover = c.hover(URI, src, "query/by (.path) p routes", 6);
+    contains(&single_probe_hover, "[rodata CSR]");
+    contains(&single_probe_hover, "[CSR O(1)]");
+    contains(&single_probe_hover, "path");
+
+    let pair_probe_hover = c.hover(URI, src, "query/by (\\r -> (r.method, r.path))", 6);
+    contains(&pair_probe_hover, "[rodata CSR]");
+    contains(&pair_probe_hover, "[CSR O(1)]");
+    contains(&pair_probe_hover, "(.method, .path)");
+
+    let pair_probe_elab =
+        c.at("meta/elab-info", URI, src, "query/by (\\r -> (r.method, r.path))", 6)["result"].clone();
+    assert_eq!(pair_probe_elab["kind"], text("rodataCsrProbe"));
+    assert_eq!(pair_probe_elab["badge"], text("[CSR O(1)]"));
+    assert_eq!(pair_probe_elab["detail"], text("[rodata CSR]"));
+    assert_eq!(pair_probe_elab["column"], text("(.method, .path)"));
+
+    let hints = c.request("textDocument/inlayHint", doc(URI))["result"].clone();
+    assert!(
+        hints.arr().iter().any(|h| h["label"].str().contains("[CSR O(1)]")),
+        "expected `[CSR O(1)]` inlay hint on static `.rodata` CSR probes, got: {hints:?}"
+    );
+
+    let lenses = c.request("textDocument/codeLens", doc(URI))["result"].clone();
+    let lens_titles: Vec<_> = lenses.arr().iter().map(|l| l["command"]["title"].str()).collect();
+    assert!(
+        lens_titles.iter().any(|t| t.contains("3 converged row(s)") && t.contains("2 meta insert site(s)")),
+        "expected converged row/site code lens on `routes`, got: {lens_titles:?}"
+    );
+
+    c.close();
+}

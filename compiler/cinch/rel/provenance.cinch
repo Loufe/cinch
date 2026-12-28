@@ -1,0 +1,452 @@
+-- | cinch/rel/provenance: compile-time breadth-first first-discovery provenance
+-- DAG recording `(rule_label, premise_ids)` across `meta insert` and `query`
+-- strata, plus automatic multi-span derivation witness chain attachment onto
+-- `compiler/Diagnostic` rows derived from recursive `Table Open` / `query` premises.
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  EApp, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECon, EDo, EDoLet, ELet, ELitStr,
+  ELocalEnd, ELocalSignature, ELocalStrict, EVar, Expr, Pat
+)
+import cinch/meta/eval (MetaEvalState, MetaFnEnv, eval-meta-expr, match-pat, visible-definitions)
+import cinch/meta/types (
+  MVBool, MVCon, MVList, MVNat, MVOption, MVRecord, MVSpan, MVString, MVTuple, MVUnit, MetaSiteCtx,
+  MetaTableStore, MetaVal, meta-val-eq, meta-val-render, table-insert-val, table-vals
+)
+import cinch/nominal (names-definition)
+import cinch/resolve/scope (do-binder-name)
+import cinch/soa/index (u64-to-nat-clamped)
+import data/bool (not)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (
+  List, any, concat-map, elem, filter, filter-map, find, foldl, length-nat, lookup, map, reverse
+)
+import data/nat (saturating-sub)
+import data/option (None, Option, Some)
+import text/lex (span-col)
+import text/lex as lex
+import text/lex/token (Span)
+import text/scan (string-split-on)
+import text/show (nat-to-string)
+
+export RelProvEntry (..), RelProvenanceStore (..), empty-prov-store
+export record-prov-fact, eval-insert-with-provenance
+export populate-compile-query-prov
+export prov-explain-table-fact, prov-trace-table-fact
+
+data RelProvEntry = {
+  rpe-id: Nat,
+  rpe-table: String,
+  rpe-fact: MetaVal,
+  rpe-rule: String,
+  rpe-rule-span: Span,
+  rpe-depth: Nat,
+  rpe-premise-ids: List Nat,
+}
+
+data RelProvenanceStore = {
+  rps-next-id: Nat,
+  rps-entries: List RelProvEntry,
+  rps-by-table: HashMap String (List RelProvEntry),
+}
+
+empty-prov-store: RelProvenanceStore
+empty-prov-store = RelProvenanceStore 0 [] empty
+
+last-seg: String -> String
+last-seg s =
+  let p1 = last-of s (string-split-on "/" s)
+  in last-of p1 (string-split-on "." p1)
+
+last-of: String -> List String -> String
+last-of fb xs = case xs of
+  [] -> fb
+  [x] -> x
+  _ : rest -> last-of fb rest
+
+arg-spine-list: Expr -> List Expr
+arg-spine-list sp = case sp of
+  EArg _ x rest -> x : arg-spine-list rest
+  _ -> []
+
+dedup-nats: List Nat -> List Nat -> List Nat
+dedup-nats xs acc = case xs of
+  [] -> reverse acc
+  n : rest ->
+    if elem n acc then dedup-nats rest acc
+    else dedup-nats rest (n : acc)
+
+lookup-prov-entry: Nat -> List RelProvEntry -> Option RelProvEntry
+lookup-prov-entry fid entries = find (\e -> e.rpe-id == fid) entries
+
+lookup-fact-id-in-table: String -> MetaVal -> RelProvenanceStore -> Option Nat
+lookup-fact-id-in-table tkey val prov =
+  case hash-map/lookup tkey prov.rps-by-table of
+    None -> None
+    Some entries ->
+      case find (\e -> meta-val-eq e.rpe-fact val) entries of
+        Some e -> Some e.rpe-id
+        None -> None
+
+max-premise-depth-prov: List Nat -> List RelProvEntry -> Nat -> Nat
+max-premise-depth-prov pids entries best = case pids of
+  [] -> best
+  pid : rest ->
+    let d = case lookup-prov-entry pid entries of
+          Some e -> e.rpe-depth + 1
+          None -> 1
+    in max-premise-depth-prov rest entries (if d > best then d else best)
+
+-- Record a fact on breadth-first first discovery (no-op if already present in `tkey`).
+record-prov-fact:
+  String ->
+  MetaVal ->
+  String ->
+  Span ->
+  List Nat ->
+  RelProvenanceStore ->
+  RelProvenanceStore
+record-prov-fact tkey val rule-lbl rule-sp raw-pids prov =
+  let existing = case hash-map/lookup tkey prov.rps-by-table of Some es -> es; None -> []
+  in if any (\e -> meta-val-eq e.rpe-fact val) existing then prov
+     else
+       let pids = dedup-nats raw-pids []
+           depth = case pids of
+             [] -> 0
+             _ -> max-premise-depth-prov pids prov.rps-entries 1
+           fid = prov.rps-next-id
+           entry = RelProvEntry fid tkey val rule-lbl rule-sp depth pids
+           by-tbl1 = hash-map/insert tkey (existing <> [entry]) prov.rps-by-table
+       in RelProvenanceStore (fid + 1) (prov.rps-entries <> [entry]) by-tbl1
+
+is-data-query-op: MetaEvalState -> List (String, MetaVal) -> String -> String -> Bool
+is-data-query-op st vars raw member =
+  if any (\(k, _) -> k == raw) vars then False
+  else
+    let defs = visible-definitions st.eval-fns (st.eval-site).site-module
+        norm = case string-split-on "." raw of
+          [a, b] -> a <> "/" <> b
+          _ -> raw
+    in case hash-map/lookup norm defs of
+      Some def-key -> def-key == "data/query/" <> member
+      None -> names-definition raw ("data/query." <> member)
+
+-- Detect whether a generator RHS `x <- rhs` draws rows from a tracked table or query.
+extract-source-rel-key:
+  MetaEvalState ->
+  List (String, MetaVal) ->
+  (String -> Option String) ->
+  Expr ->
+  Option String
+extract-source-rel-key st vars resolve-rel rhs = case rhs of
+  EVar _ raw ->
+    if any (\(k, _) -> k == raw) vars then None
+    else resolve-rel raw
+  ECon _ raw (EArgsEnd _) -> resolve-rel raw
+  EApp _ (EVar _ fn) inner
+    | is-data-query-op st vars fn "each"
+      || is-data-query-op st vars fn "into-query"
+      || is-data-query-op st vars fn "to-list" ->
+    extract-source-rel-key st vars resolve-rel inner
+  EApp _ (EApp _ (EApp _ (EVar _ fn) _) _) src | is-data-query-op st vars fn "by" ->
+    extract-source-rel-key st vars resolve-rel src
+  EBin _ "|>" src (EApp _ (EApp _ (EVar _ fn) _) _) | is-data-query-op st vars fn "by" ->
+    extract-source-rel-key st vars resolve-rel src
+  EApp _ (EApp _ (EVar _ fn) (ELitStr _ _)) inner | is-data-query-op st vars fn "labeled" ->
+    extract-source-rel-key st vars resolve-rel inner
+  _ -> None
+
+unwrap-into-list: MetaVal -> List MetaVal
+unwrap-into-list mv = case mv of
+  MVList xs -> xs
+  MVOption (Some x) -> [x]
+  _ -> []
+
+data TrackedEnv = {
+  te-vars: List (String, MetaVal),
+  te-pids: List Nat,
+  te-label: String,
+}
+
+#[diverges]
+bind-local-let-vars: Nat -> MetaEvalState -> List (String, MetaVal) -> Expr -> List (String, MetaVal)
+bind-local-let-vars fuel st env bs = case bs of
+  EBindingsEnd _ -> env
+  EBinding _ nm rhs rest ->
+    let (v, _) = eval-meta-expr fuel st env rhs
+    in bind-local-let-vars fuel st ((nm, v) : env) rest
+  ELocalEnd _ -> env
+  ELocalStrict _ pat rhs rest ->
+    let (v, _) = eval-meta-expr fuel st env rhs
+        env1 = case match-pat pat v env of Some e -> e; None -> env
+    in bind-local-let-vars fuel st env1 rest
+  ELocalSignature _ _ _ rest ->
+    bind-local-let-vars fuel st env rest
+  _ -> env
+
+shared-vars: List TrackedEnv -> List (String, MetaVal)
+shared-vars tenvs = case tenvs of
+  te : _ -> te.te-vars
+  [] -> []
+
+-- Evaluate an expression into `(row, rule_label_override, premise_ids)` triples!
+#[diverges]
+eval-tracked-rows:
+  Nat ->
+  MetaEvalState ->
+  (String -> Option String) ->
+  RelProvenanceStore ->
+  String ->
+  List TrackedEnv ->
+  Expr ->
+  List (MetaVal, String, List Nat)
+eval-tracked-rows fuel st resolve-rel prov default-lbl tenvs expr =
+  if fuel == 0 then []
+  else
+    let f1 = saturating-sub fuel 1
+        svars = shared-vars tenvs
+    in case expr of
+      EBin _ "<>" a b ->
+        eval-tracked-rows f1 st resolve-rel prov default-lbl tenvs a
+          <> eval-tracked-rows f1 st resolve-rel prov default-lbl tenvs b
+      EApp _ (EApp _ (EVar _ fn) a) b | is-data-query-op st svars fn "union" ->
+        eval-tracked-rows f1 st resolve-rel prov default-lbl tenvs a
+          <> eval-tracked-rows f1 st resolve-rel prov default-lbl tenvs b
+      EApp _ (EApp _ (EVar _ fn) (ELitStr _ lbl)) inner | is-data-query-op st svars fn "labeled" ->
+        let tagged = map (\te -> TrackedEnv te.te-vars te.te-pids lbl) tenvs
+        in eval-tracked-rows f1 st resolve-rel prov lbl tagged inner
+      EDo _ stmts ->
+        eval-tracked-do f1 st resolve-rel prov default-lbl tenvs (arg-spine-list stmts)
+      _ ->
+        concat-map (\te ->
+          let src-opt = extract-source-rel-key st te.te-vars resolve-rel expr
+              (mv, _) = eval-meta-expr f1 st te.te-vars expr
+              vals = unwrap-into-list mv
+              lbl = if te.te-label /= "" then te.te-label else default-lbl
+          in map (\v ->
+               let extra = case src-opt of
+                     Some sk -> (case lookup-fact-id-in-table sk v prov of Some fid -> [fid]; None -> [])
+                     None -> []
+               in (v, lbl, dedup-nats (te.te-pids <> extra) [])) vals) tenvs
+
+#[diverges]
+eval-tracked-do:
+  Nat ->
+  MetaEvalState ->
+  (String -> Option String) ->
+  RelProvenanceStore ->
+  String ->
+  List TrackedEnv ->
+  List Expr ->
+  List (MetaVal, String, List Nat)
+eval-tracked-do fuel st resolve-rel prov default-lbl tenvs stmts = case stmts of
+  [] -> []
+  [last-s] ->
+    eval-tracked-rows fuel st resolve-rel prov default-lbl tenvs last-s
+  stmt : rest -> case stmt of
+    EBind _ raw-binder rhs ->
+      let binder = do-binder-name raw-binder
+          next-tenvs = concat-map (\te ->
+            let src-opt = extract-source-rel-key st te.te-vars resolve-rel rhs
+                (mv, _) = eval-meta-expr fuel st te.te-vars rhs
+                vals = unwrap-into-list mv
+            in map (\v ->
+                 let extra = case src-opt of
+                       Some sk -> (case lookup-fact-id-in-table sk v prov of Some fid -> [fid]; None -> [])
+                       None -> []
+                     vars1 = if binder == "_" then te.te-vars else (binder, v) : te.te-vars
+                 in TrackedEnv vars1 (dedup-nats (te.te-pids <> extra) []) te.te-label) vals) tenvs
+      in eval-tracked-do fuel st resolve-rel prov default-lbl next-tenvs rest
+    EDoLet _ _ bs ->
+      let next-tenvs = map (\te -> TrackedEnv (bind-local-let-vars fuel st te.te-vars bs) te.te-pids te.te-label) tenvs
+      in eval-tracked-do fuel st resolve-rel prov default-lbl next-tenvs rest
+    ELet _ bs _ ->
+      let next-tenvs = map (\te -> TrackedEnv (bind-local-let-vars fuel st te.te-vars bs) te.te-pids te.te-label) tenvs
+      in eval-tracked-do fuel st resolve-rel prov default-lbl next-tenvs rest
+    _ ->
+      let next-tenvs = concat-map (\te ->
+            let (mv, _) = eval-meta-expr fuel st te.te-vars stmt
+                vals = unwrap-into-list mv
+            in map (\_ -> te) vals) tenvs
+      in eval-tracked-do fuel st resolve-rel prov default-lbl next-tenvs rest
+
+-- Extract a source `(line, col)` span embedded inside a fact value if present.
+#[diverges]
+extract-val-span: MetaVal -> Option (Nat, Nat)
+extract-val-span v = case v of
+  MVSpan ln col | ln > 0 -> Some (ln, col)
+  MVRecord fs ->
+    case lookup "span" fs of
+      Some (MVSpan ln col) | ln > 0 -> Some (ln, col)
+      _ -> find-first-span (map (\(_, fv) -> fv) fs)
+  MVTuple xs -> find-first-span xs
+  MVCon _ xs -> find-first-span xs
+  MVOption (Some inner) -> extract-val-span inner
+  _ -> None
+
+#[diverges]
+find-first-span: List MetaVal -> Option (Nat, Nat)
+find-first-span xs = case xs of
+  [] -> None
+  x : rest -> case extract-val-span x of
+    Some sc -> Some sc
+    None -> find-first-span rest
+
+entry-effective-span: RelProvEntry -> Option (Nat, Nat)
+entry-effective-span e = case extract-val-span e.rpe-fact of
+  Some sc -> Some sc
+  None ->
+    let ln = u64-to-nat-clamped (lex/span-line e.rpe-rule-span)
+        col = u64-to-nat-clamped (span-col e.rpe-rule-span)
+    in if ln > 0 then Some (ln, col) else None
+
+#[diverges]
+collect-prov-ancestor-ids: Nat -> List Nat -> List RelProvEntry -> List Nat -> List Nat
+collect-prov-ancestor-ids fuel frontier entries visited =
+  if fuel == 0 then visited
+  else case frontier of
+    [] -> visited
+    fid : rest ->
+      if elem fid visited then collect-prov-ancestor-ids fuel rest entries visited
+      else
+        let prems = case lookup-prov-entry fid entries of
+              Some e -> e.rpe-premise-ids
+              None -> []
+        in collect-prov-ancestor-ids (saturating-sub fuel 1) (prems <> rest) entries (fid : visited)
+
+lineage-entries-for-pids: List Nat -> RelProvenanceStore -> List RelProvEntry
+lineage-entries-for-pids pids prov =
+  let needed = collect-prov-ancestor-ids (length-nat prov.rps-entries + 1) pids prov.rps-entries []
+  in filter (\e -> elem e.rpe-id needed) prov.rps-entries
+
+build-witness-notes: List RelProvEntry -> Nat -> List String -> List MetaVal
+build-witness-notes entries step-no seen-keys = case entries of
+  [] -> []
+  e : rest ->
+    let fact-txt = meta-val-render e.rpe-fact
+        tbl-short = last-seg e.rpe-table
+    in case entry-effective-span e of
+      None -> build-witness-notes rest step-no seen-keys
+      Some (ln, col) ->
+        let dedup-key = nat-to-string ln <> ":" <> nat-to-string col <> ":" <> fact-txt in
+        if elem dedup-key seen-keys then
+          build-witness-notes rest step-no seen-keys
+        else
+          let note-msg = "derivation step " <> nat-to-string step-no <> " (`" <> tbl-short <> "`): " <> fact-txt
+              note-pair = MVTuple [MVSpan ln col, MVString note-msg]
+          in note-pair : build-witness-notes rest (step-no + 1) (dedup-key : seen-keys)
+
+attach-witness-to-diag: MetaVal -> List Nat -> RelProvenanceStore -> MetaVal
+attach-witness-to-diag val pids prov =
+  case pids of
+    [] -> val
+    _ ->
+      let lineage = lineage-entries-for-pids pids prov
+          is-derived = any (\e -> e.rpe-depth > 0 || not (case e.rpe-premise-ids of [] -> True; _ -> False)) lineage
+      in if not is-derived then val
+         else
+           let auto-notes = build-witness-notes lineage 1 [] in
+           case (auto-notes, val) of
+             ([], _) -> val
+             (_, MVRecord fs) ->
+               let prev-notes = case lookup "notes" fs of Some (MVList ns) -> ns; _ -> []
+                   fs1 = set-field-val "notes" (MVList (prev-notes <> auto-notes)) fs
+               in MVRecord fs1
+             _ -> val
+
+set-field-val: String -> MetaVal -> List (String, MetaVal) -> List (String, MetaVal)
+set-field-val k v fs = case fs of
+  [] -> [(k, v)]
+  (fk, fv) : rest ->
+    if fk == k then (k, v) : rest else (fk, fv) : set-field-val k v rest
+
+-- Evaluate a `meta insert` or `table/close` expression, recording first-discovery
+-- provenance and attaching recursive derivation witness chains to `compiler/Diagnostic`.
+eval-insert-with-provenance:
+  MetaFnEnv ->
+  (String -> Option String) ->
+  String ->
+  Span ->
+  String ->
+  String ->
+  Expr ->
+  MetaTableStore ->
+  RelProvenanceStore ->
+  (MetaTableStore, RelProvenanceStore)
+eval-insert-with-provenance fn-env resolve-rel mname sp tkey default-rule expr store prov =
+  let st = MetaEvalState fn-env store (MetaSiteCtx mname sp)
+      init-tenv = [TrackedEnv [] [] ""]
+      triples = eval-tracked-rows 20000 st resolve-rel prov default-rule init-tenv expr
+      is-diag = tkey == "compiler/Diagnostic"
+  in foldl (\(cur-store, cur-prov) (raw-v, rlbl, pids) ->
+       let v = if is-diag then attach-witness-to-diag raw-v pids cur-prov else raw-v
+           already = any (meta-val-eq v) (table-vals tkey cur-store)
+           next-store = table-insert-val mname tkey v cur-store
+           next-prov = if already || is-diag then cur-prov
+                       else record-prov-fact tkey v rlbl sp pids cur-prov
+       in (next-store, next-prov)) (store, prov) triples
+
+-- Populate provenance entries for compile-time nullary `query` definitions in an SCC.
+populate-compile-query-prov:
+  MetaFnEnv ->
+  (String -> Option String) ->
+  String ->
+  Span ->
+  String ->
+  Expr ->
+  MetaTableStore ->
+  RelProvenanceStore ->
+  RelProvenanceStore
+populate-compile-query-prov fn-env resolve-rel mname sp qkey body store prov =
+  let st = MetaEvalState fn-env store (MetaSiteCtx mname sp)
+      -- Seed temporary table view in `st` from already-discovered `qkey` provenance facts
+      cur-entries = case hash-map/lookup qkey prov.rps-by-table of Some es -> es; None -> []
+      cur-vals = map (\e -> e.rpe-fact) cur-entries
+      temp-store = foldl (\acc v -> table-insert-val mname qkey v acc) store cur-vals
+      st1 = MetaEvalState fn-env temp-store (MetaSiteCtx mname sp)
+      triples = eval-tracked-rows 20000 st1 resolve-rel prov (last-seg qkey) [TrackedEnv [] [] ""] body
+  in foldl (\p (v, rlbl, pids) -> record-prov-fact qkey v rlbl sp pids p) prov triples
+
+entry-to-proof-step-mv: List RelProvEntry -> RelProvEntry -> MetaVal
+entry-to-proof-step-mv all-entries e =
+  let prems = filter-map (\pid ->
+        case lookup-prov-entry pid all-entries of
+          Some pe -> Some pe.rpe-fact
+          None -> None) e.rpe-premise-ids
+  in MVRecord
+    [ ("id", MVNat e.rpe-id)
+    , ("fact", e.rpe-fact)
+    , ("rule", MVString e.rpe-rule)
+    , ("depth", MVNat e.rpe-depth)
+    , ("premise-ids", MVList (map MVNat e.rpe-premise-ids))
+    , ("premises", MVList prems)
+    ]
+
+prov-trace-table-fact: String -> MetaVal -> RelProvenanceStore -> List MetaVal
+prov-trace-table-fact tkey goal prov =
+  case hash-map/lookup tkey prov.rps-by-table of
+    None -> []
+    Some entries ->
+      case find (\e -> meta-val-eq e.rpe-fact goal) entries of
+        None -> []
+        Some goal-e ->
+          let lineage = lineage-entries-for-pids [goal-e.rpe-id] prov
+          in map (entry-to-proof-step-mv prov.rps-entries) lineage
+
+prov-explain-table-fact: String -> MetaVal -> RelProvenanceStore -> MetaVal
+prov-explain-table-fact tkey goal prov =
+  case hash-map/lookup tkey prov.rps-by-table of
+    None -> MVOption None
+    Some entries ->
+      case find (\e -> meta-val-eq e.rpe-fact goal) entries of
+        None -> MVOption None
+        Some goal-e ->
+          let lineage = lineage-entries-for-pids [goal-e.rpe-id] prov
+              steps-mv = map (entry-to-proof-step-mv prov.rps-entries) lineage
+          in MVOption (Some (MVRecord
+            [ ("goal", goal-e.rpe-fact)
+            , ("rule", MVString goal-e.rpe-rule)
+            , ("depth", MVNat goal-e.rpe-depth)
+            , ("steps", MVList steps-mv)
+            ]))
