@@ -186,6 +186,51 @@ fn lexical_bindings_hide_relations_only_in_their_scope() {
 }
 
 #[test]
+fn first_and_negated_existence_are_negative_dependencies() {
+    assert_refused_with("one_negative_cycle", "E-META-STRATIFY");
+    assert_refused_with("negative_existence", "E-META-STRATIFY");
+}
+
+// Specialization may append an ABI suffix. Exclude lifted lambdas and
+// calls from other functions, including the implementation of the helper.
+fn main_calls(ir: &str, name: &str, callee: &str) -> bool {
+    let symbol = format!(".Main.{}", name.replace('-', "$2d"));
+    ir.split("define ").any(|body| {
+        let header = body.lines().next().unwrap_or_default();
+        header.split_once(&symbol).is_some_and(|(_, tail)| {
+            tail.starts_with('#') || tail.starts_with('"')
+        }) && body.lines().any(|line| line.contains("call ") && line.contains(callee))
+    })
+}
+
+#[test]
+fn indexed_first_and_membership_agree_with_scans() {
+    assert_runs_zero("first_and_membership");
+    if std::env::var_os("CINCH_TEST_COMPILER").is_none() {
+        return; // The seed checks semantics. Only Stage 3 selects these plans.
+    }
+    let ir = emit_ir(&source("cinch_datalog", "first_and_membership")).unwrap();
+    let calls = |name, callee| main_calls(&ir, name, callee);
+    let fused = "query.one$2dby$2dindex";
+    assert!(calls("direct", fused) && calls("projected", fused));
+    assert!(calls("contains", "table.member$2dindex"));
+    assert!(!calls("filtered", fused) && !calls("scan", fused));
+    assert!(calls("filtered", "query.by$2dindex"));
+}
+
+#[test]
+fn helpers_propagate_captured_and_argument_barriers() {
+    assert_refused_with("helper_capture", "E-META-STRATIFY");
+    assert_refused_with("helper_parameter", "E-META-STRATIFY");
+}
+
+#[test]
+fn recursive_demand_must_stabilize_before_emitting_the_table() {
+    assert_runs_zero("query_finite");
+    assert_refused_with("query_unbounded", "E-META-CONVERGENCE");
+}
+
+#[test]
 fn total_table_over_finite_keys_exhaustiveness_conflicts_and_rodata_lowering() {
     assert_runs_zero("total_table_finite");
     assert_refused_with("total_table_incomplete", "E-TABLE-INCOMPLETE");
@@ -239,6 +284,13 @@ fn composite_two_column_rodata_csr_indexes_and_meta_foreign_key() {
 
     let src = source("cinch_datalog", "composite_csr_lookup");
     let ir = emit_ir(&src).expect("emit LLVM IR for composite_csr_lookup");
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let first = "query.one$2dby$2dindex2$2dpair";
+        let all = "query.by$2dindex2$2dpair";
+        assert!(main_calls(&ir, "handler-for", first));
+        assert!(main_calls(&ir, "handlers-for-method-tier", all));
+        assert!(!main_calls(&ir, "cell-weight", first));
+    }
     assert!(
         (ir.contains("\\58\\49\\44\\54") || ir.contains("XIDT"))
             && ir.contains("roarr")

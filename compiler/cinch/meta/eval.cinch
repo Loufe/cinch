@@ -26,7 +26,8 @@ import cinch/rel/equiv (
 )
 import cinch/resolve (source-binding-scopes)
 import cinch/resolve/scope (Binding, GlobalId)
-import cinch/soa/index (u64-to-nat-clamped)
+import cinch/rel/ir as ir
+import cinch/soa/index (NodeId, u64-to-nat-clamped)
 import data/bool (not)
 import data/char (
   code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii,
@@ -56,7 +57,7 @@ import text/show (int-to-string, nat-to-string)
 
 export MetaFnEnv (..), MetaEvalState (..)
 export apply-meta-val, build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body, match-pat
-export dedup-meta-vals, visible-definitions
+export dedup-meta-vals, visible-definitions, with-query-programs, eval-logical
 export kebab-case-str, pascal-case-str
 
 data QueryVisit = {
@@ -71,6 +72,8 @@ data MetaFnEnv = {
   fn-clauses: HashMap String (String, List (List Pat, Expr)),
   query-fns: HashMap String Bool,
   definitions: HashMap String (HashMap String String),
+  query-programs: HashMap String (List Pat, ir/Program),
+  query-exhausted: Bool,
   query-in-loop: Bool,
   query-active: List Nat,
   query-memo: HashMap Nat MetaVal,
@@ -104,7 +107,11 @@ build-fn-env prog =
         let defs = foldr (\(Binding name _ (GlobalId owner member _)) index ->
               hash-map/insert name (owner <> "/" <> member) index) empty bindings
         in hash-map/insert home defs acc) empty (hash-map/to-list scopes)
-  in MetaFnEnv fns qfns definitions False [] empty []
+  in MetaFnEnv fns qfns definitions empty False False [] empty []
+
+with-query-programs: MetaFnEnv -> HashMap String (List Pat, ir/Program) -> MetaFnEnv
+with-query-programs f plans =
+  MetaFnEnv f.fn-clauses f.query-fns f.definitions plans False False [] empty []
 
 visible-definitions: MetaFnEnv -> String -> HashMap String String
 visible-definitions fn-env home = case hash-map/lookup home fn-env.definitions of
@@ -168,9 +175,9 @@ definition-key home name fn-env =
     Some key -> key
     None -> if has-slash-or-dot name then written else home <> "/" <> name
 
-is-query-fn: String -> String -> MetaFnEnv -> Bool
-is-query-fn orig fname fn-env =
-  case hash-map/lookup (orig <> "/" <> last-qual-seg fname) (fn-env.query-fns) of
+is-query-fn: String -> MetaFnEnv -> Bool
+is-query-fn fname fn-env =
+  case hash-map/lookup fname (fn-env.query-fns) of
     Some True -> True
     _ -> False
 
@@ -361,19 +368,7 @@ eval-meta-expr fuel st env expr =
         (MVList (eval-query-expr f st env (ERecord sp rname fields)), st)
       else eval-record-expr f st env fields
     EDo _ stmts -> eval-query-do f st [env] (exprs-of stmts)
-    EProject _ target field ->
-      let (v, s1) = eval-meta-expr f st env target in
-      case v of
-        MVRecord fvals -> case lookup field fvals of
-          Some fv -> (fv, s1)
-          None -> case lookup (join "_" (string-split-on "-" field)) fvals of
-            Some fv2 -> (fv2, s1)
-            None -> (MVUnit, s1)
-        MVSpan ln col ->
-          if field == "line" then (MVNat ln, s1)
-          else if field == "col" || field == "column" then (MVNat col, s1)
-          else (MVUnit, s1)
-        _ -> (MVUnit, s1)
+    EProject _ target field -> project-value field (eval-meta-expr f st env target)
     EOptic _ (OpticField field) (EOpticEnd _) ->
       (MVBuiltin ("#proj:" <> field) [], st)
     EIf _ cond yes no -> case eval-meta-expr f st env cond of
@@ -395,6 +390,117 @@ eval-meta-expr fuel st env expr =
     ETemplateScope _ _ inner -> eval-meta-expr f st env inner
     EQuote _ payload -> eval-quote-payload f st env payload
     _ -> (MVUnit, st)
+
+project-value: String -> (MetaVal, MetaEvalState) -> (MetaVal, MetaEvalState)
+project-value field (v, s1) = case v of
+  MVRecord fvals -> case lookup field fvals of
+    Some fv -> (fv, s1)
+    None -> case lookup (join "_" (string-split-on "-" field)) fvals of
+      Some fv2 -> (fv2, s1)
+      None -> (MVUnit, s1)
+  MVSpan ln col ->
+    if field == "line" then (MVNat ln, s1)
+    else if field == "col" || field == "column" then (MVNat col, s1)
+    else (MVUnit, s1)
+  _ -> (MVUnit, s1)
+
+-- Each query visit uses its original definition's program. Guards and
+-- ordinary host clauses keep the meta evaluator's pattern semantics.
+#[diverges]
+eval-query-clauses: Nat -> MetaEvalState -> String -> List MetaVal -> List (List Pat, Expr) -> (MetaVal, MetaEvalState)
+eval-query-clauses fuel st key args clauses =
+  case hash-map/lookup key (st.eval-fns).query-programs of
+    Some (pats, program) -> case match-pat-list pats args [] of
+      Some env -> eval-logical fuel st env program (ir/root program)
+      None -> (MVUnit, st)
+    None -> eval-clo-clauses fuel st args clauses
+
+-- Read the operation, never rediscover its identity from the source word.
+-- Scalar code, class-dispatched folds and legacy record filters stay in
+-- the host evaluator. Carry the demand memo through every generator row.
+#[diverges]
+eval-logical: Nat -> MetaEvalState -> List (String, MetaVal) -> ir/Program -> NodeId -> (MetaVal, MetaEvalState)
+eval-logical fuel st env p i =
+  if fuel == 0 then (MVUnit, st)
+  else
+    let f = saturating-sub fuel 1
+        args = ir/children p i
+        run = \s child -> eval-logical f s env p child
+        host = \s -> eval-meta-expr f s env (ir/source p i)
+    in case (ir/operation p i, args) of
+      (ir/Read (ir/Table (ir/TableId key) _), []) -> (MVList (table-vals key st.eval-tables), st)
+      (ir/Read (ir/Query (ir/QueryId key)), []) -> case hash-map/lookup key (st.eval-fns).fn-clauses of
+        Some (home, [([], body)]) -> eval-fn-invocation f st home key [] [([], body)]
+        Some (home, clauses) -> (MVClo home key [] clauses, st)
+        None -> host st
+      (ir/Read (ir/Builtin ir/Empty), []) -> (MVList [], st)
+      (ir/Invoke ir/Fold, _) -> host st
+      (ir/Invoke ir/Widen, _) -> host st
+      (ir/Invoke op, _) ->
+        let (vs, s1) = logical-args f st env p args
+        in apply-builtin f s1 (ir/evaluator-name op) vs
+      (ir/Apply, [fn, arg]) -> case ir/source p i of
+        EBin _ "|>" _ _ ->
+          let (v, s1) = run st arg
+              (fv, s2) = run s1 fn
+          in apply-meta-val f s2 fv v
+        _ ->
+          let (fv, s1) = run st fn
+              (v, s2) = run s1 arg
+          in apply-meta-val f s2 fv v
+      (ir/Combine, [a, b]) ->
+        let (x, s1) = run st a
+            (y, s2) = run s1 b
+        in (eval-binary-op "<>" x y, s2)
+      (ir/Branch, [cond, yes, no]) -> case run st cond of
+        (MVBool True, s1) -> run s1 yes
+        (_, s1) -> run s1 no
+      (ir/Project field, [obj]) -> project-value field (run st obj)
+      (ir/Comprehension, _) -> logical-do f st p [env] args
+      _ -> host st
+
+#[diverges]
+logical-args: Nat -> MetaEvalState -> List (String, MetaVal) -> ir/Program -> List NodeId -> (List MetaVal, MetaEvalState)
+logical-args fuel st env p args = case args of
+  [] -> ([], st)
+  i : more ->
+    let (v, s1) = eval-logical fuel st env p i
+        (vs, s2) = logical-args fuel s1 env p more
+    in (v : vs, s2)
+
+#[diverges]
+logical-do: Nat -> MetaEvalState -> ir/Program -> List (List (String, MetaVal)) -> List NodeId -> (MetaVal, MetaEvalState)
+logical-do fuel st p envs steps = case steps of
+  [] -> (MVList [], st)
+  [tail] -> logical-tail fuel st p envs tail []
+  step : rest -> case ir/source p step of
+    EDoLet _ _ bs -> logical-do fuel st p (map (\env -> bind-local-group-env fuel st env bs) envs) rest
+    ELet _ bs _ -> logical-do fuel st p (map (\env -> bind-let-env fuel st env bs) envs) rest
+    _ ->
+      let (name, rhs) = case (ir/operation p step, ir/children p step) of
+            (ir/Generate n, [child]) -> (Some n, child)
+            _ -> (None, step)
+          (next, s1) = logical-bind fuel st p envs name rhs []
+      in logical-do fuel s1 p next rest
+
+#[diverges]
+logical-bind: Nat -> MetaEvalState -> ir/Program -> List (List (String, MetaVal)) -> Option String -> NodeId -> List (List (String, MetaVal)) -> (List (List (String, MetaVal)), MetaEvalState)
+logical-bind fuel st p envs binder rhs acc = case envs of
+  [] -> (reverse acc, st)
+  env : more ->
+    let (v, s1) = eval-logical fuel st env p rhs
+        next = foldl (\out x -> case binder of
+          Some name | name /= "_" -> ((name, x) : env) : out
+          _ -> env : out) acc (unwrap-into-query-val v)
+    in logical-bind fuel s1 p more binder rhs next
+
+#[diverges]
+logical-tail: Nat -> MetaEvalState -> ir/Program -> List (List (String, MetaVal)) -> NodeId -> List MetaVal -> (MetaVal, MetaEvalState)
+logical-tail fuel st p envs i acc = case envs of
+  [] -> (MVList (reverse acc), st)
+  env : more ->
+    let (v, s1) = eval-logical fuel st env p i
+    in logical-tail fuel s1 p more i (reverse (unwrap-into-query-val v) <> acc)
 
 #[diverges]
 eval-expr-list: Nat -> MetaEvalState -> List (String, MetaVal) -> List Expr -> List MetaVal -> (List MetaVal, MetaEvalState)
@@ -640,7 +746,7 @@ dedup-meta-loop xs seen = case xs of
 
 set-fn-loop-state: Bool -> List Nat -> HashMap Nat MetaVal -> List QueryVisit -> MetaFnEnv -> MetaFnEnv
 set-fn-loop-state in-loop active memo visited fn-env =
-  MetaFnEnv (fn-env.fn-clauses) (fn-env.query-fns) (fn-env.definitions) in-loop active memo visited
+  MetaFnEnv (fn-env.fn-clauses) (fn-env.query-fns) (fn-env.definitions) fn-env.query-programs fn-env.query-exhausted in-loop active memo visited
 
 -- Within a solve the visit list only grows. Give each distinct call a
 -- dense slot, shared by the active stack, worklist and answer memo.
@@ -648,13 +754,12 @@ set-fn-loop-state in-loop active memo visited fn-env =
 intern-query-call:
   String -> String -> List MetaVal -> List (List Pat, Expr) -> List QueryVisit -> (Nat, List QueryVisit)
 intern-query-call orig fname args clauses visits =
-  let member = last-qual-seg fname
-      same-call = \v -> v.qv-orig == orig && v.qv-fname == member && meta-val-eq (MVTuple v.qv-args) (MVTuple args)
+  let same-call = \v -> v.qv-orig == orig && v.qv-fname == fname && meta-val-eq (MVTuple v.qv-args) (MVTuple args)
   in case find same-call visits of
     Some v -> (v.qv-key, visits)
     None ->
       let slot = list-len-qv visits
-      in (slot, visits <> [QueryVisit slot orig member args clauses])
+      in (slot, visits <> [QueryVisit slot orig fname args clauses])
 
 normalize-query-out: MetaVal -> MetaVal
 normalize-query-out v = case v of
@@ -675,7 +780,7 @@ merge-query-memo prev-opt raw-new =
 #[diverges]
 eval-fn-invocation: Nat -> MetaEvalState -> String -> String -> List MetaVal -> List (List Pat, Expr) -> (MetaVal, MetaEvalState)
 eval-fn-invocation fuel st orig fname args clauses =
-  if not (is-query-fn orig fname (st.eval-fns)) then
+  if not (is-query-fn fname (st.eval-fns)) then
     let fn-st = MetaEvalState (st.eval-fns) (st.eval-tables) (MetaSiteCtx orig ((st.eval-site).site-span)) in
     case eval-clo-clauses fuel fn-st args clauses of
       (v, s1) -> (v, MetaEvalState (s1.eval-fns) (s1.eval-tables) (st.eval-site))
@@ -693,7 +798,7 @@ eval-fn-invocation fuel st orig fname args clauses =
                let act1 = ckey : (fenv.query-active)
                    fenv1 = set-fn-loop-state True act1 (fenv.query-memo) vis1 fenv
                    fn-st = MetaEvalState fenv1 (st.eval-tables) (MetaSiteCtx orig ((st.eval-site).site-span))
-                   (raw-v, s1) = eval-clo-clauses fuel fn-st args clauses
+                   (raw-v, s1) = eval-query-clauses fuel fn-st fname args clauses
                    s1-fenv = s1.eval-fns
                    (merged-v, _) = merge-query-memo (hash-map/lookup ckey (s1-fenv.query-memo)) raw-v
                    memo2 = hash-map/insert ckey merged-v (s1-fenv.query-memo)
@@ -704,7 +809,7 @@ eval-fn-invocation fuel st orig fname args clauses =
              fenv0 = set-fn-loop-state True [] empty initial fenv
              st0 = MetaEvalState fenv0 (st.eval-tables) (st.eval-site)
              (_, st1) = eval-fn-invocation fuel st0 orig fname args clauses
-             st2 = run-query-fixpoint-rounds 64 fuel st1
+             st2 = run-query-fixpoint-rounds ir/round-limit fuel st1
              final-v = case hash-map/lookup ckey ((st2.eval-fns).query-memo) of
                Some mv -> mv
                None -> MVList []
@@ -717,7 +822,10 @@ is-empty-stack xs = case xs of [] -> True; _ -> False
 #[diverges]
 run-query-fixpoint-rounds: Nat -> Nat -> MetaEvalState -> MetaEvalState
 run-query-fixpoint-rounds rounds-left fuel st =
-  if rounds-left == 0 then st
+  if rounds-left == 0 then
+    let e = st.eval-fns
+        failed = MetaFnEnv e.fn-clauses e.query-fns e.definitions e.query-programs True False [] empty []
+    in MetaEvalState failed st.eval-tables st.eval-site
   else
     let visited = (st.eval-fns).query-visited
         (st1, changed) = step-query-visits fuel st visited False
@@ -732,7 +840,7 @@ step-query-visits fuel st visits any-changed = case visits of
     let fenv = st.eval-fns
         fenv-act = set-fn-loop-state True [qv.qv-key] (fenv.query-memo) (fenv.query-visited) fenv
         fn-st = MetaEvalState fenv-act (st.eval-tables) (MetaSiteCtx (qv.qv-orig) ((st.eval-site).site-span))
-        (raw-v, s1) = eval-clo-clauses fuel fn-st (qv.qv-args) (qv.qv-clauses)
+        (raw-v, s1) = eval-query-clauses fuel fn-st qv.qv-fname (qv.qv-args) (qv.qv-clauses)
         s1-fenv = s1.eval-fns
         prev-count = list-len-qv (fenv.query-visited)
         new-count = list-len-qv (s1-fenv.query-visited)

@@ -46,7 +46,7 @@ export lookup-total, lookup-total-dense, total-to-table, total-rows-list, total-
 export open, open-keyed, close, from-list, from-json, from-rodata
 export open-equiv, equiv-from-pairs, equiv-rep, equiv-rep-csr, equiv-rep-index
 export same-equiv?, same-equiv-csr?, same-equiv-index?, equiv-classes
-export to-array, to-list, rows-list, to-set, size, is-empty, member
+export to-array, to-list, rows-list, to-set, size, is-empty, member, member-index
 export csr-magic, csr-hash-bytes, csr-hash-string, csr-hash-u64, csr-hash-i64
 export csr-hash-int, csr-hash-nat, csr-hash-bool, csr-hash-char, csr-hash-symbol, csr-hash-pair
 export build-csr-index, index-by, has-csr-index, probe-csr, probe-csr-one, probe-csr2, probe-csr2-one
@@ -164,9 +164,26 @@ is-empty: forall mode a. Table mode a -> Bool
 is-empty tbl = case tbl of
   MkTable rs _ -> array/is-empty rs
 
--- Membership check over `tbl`.
+-- Linear in row count. Stop at the first match without building a list.
 member: forall mode a. (ea: Eq a) => a -> Table mode a -> Bool
-member want tbl = list-contains want (rows-list tbl)
+member want tbl = case tbl of
+  MkTable rs _ -> member-at want rs 0 (array/length rs)
+
+#[decreases(n - i)]
+member-at: forall a. (ea: Eq a) => a -> Array a -> Nat -> Nat -> Bool
+member-at want rs i n =
+  if i < n then case array/get rs i of
+    Some row -> if want == row then True else member-at want rs (i + 1) n
+    None -> False
+  else False
+
+-- The compiler reserves the empty index name for the entire scalar row.
+-- Probe candidates still undergo equality checks, including on collisions.
+member-index: forall mode a. (ea: Eq a) => (a -> U64) -> a -> Table mode a -> Bool
+member-index hash-key want tbl =
+  case probe-csr-one "" (hash-key want) (\x -> x) want tbl of
+    Some _ -> True
+    None -> False
 
 -- ---------------------------------------------------------------------------
 -- Deterministic 64-bit FNV-1a key hashes (shared bit-for-bit with compiler
@@ -285,7 +302,7 @@ csr-write-u64 buf off val =
   else ()
 
 -- ---------------------------------------------------------------------------
--- `XIDT` CSR open-addressed index construction & O(1) zero-alloc probing
+-- `XIDT` CSR open-addressed index construction and candidate probing
 -- ---------------------------------------------------------------------------
 
 lookup-csr: String -> List (String, Bytes) -> Option Bytes
@@ -381,7 +398,7 @@ scan-fallback-one rs idx n proj want =
   else None
 
 -- Probe `tbl` for rows where `proj row == want` using the named `XIDT` CSR
--- hash index in O(1) when present (falling back to linear scan otherwise).
+-- hash index when present (falling back to linear scan otherwise).
 probe-csr: forall mode a k. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> Table mode a -> List a
 probe-csr col key-h proj want tbl = case tbl of
   MkTable rs idxs -> case lookup-csr col idxs of
@@ -399,7 +416,7 @@ probe-csr col key-h proj want tbl = case tbl of
       else scan-fallback-list rs 0 (array/length rs) proj want Nil
     None -> scan-fallback-list rs 0 (array/length rs) proj want Nil
 
--- Zero-list-allocation O(1) single-row lookup over `.rodata` or runtime CSR index.
+-- First matching row without an intermediate list over `.rodata` or runtime CSR index.
 probe-csr-one: forall mode a k. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> Table mode a -> Option a
 probe-csr-one col key-h proj want tbl = case tbl of
   MkTable rs idxs -> case lookup-csr col idxs of

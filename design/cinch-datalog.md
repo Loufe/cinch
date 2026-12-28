@@ -14,8 +14,7 @@ This document records the design of Cinch's unified runtime and compile-time rel
    - `query f: ... -> Query b` tabulates a recursive or relational function via semi-naive least fixed point at **both** runtime and compile time.
    - `meta insert <open-table> <rows>` is the sole top-level compile-time write statement, replacing `fact`, `meta rule`, and `meta lint`.
    - Typed attributes are ordinary `Table Closed (Attached a)` bindings constructed with `meta/attr/attr` or `meta/attr/attr-defaults`—eliminating `meta attr` grammar, the global `attr/*` pseudo-module, and manual `AttrArg` string parsing.
-3. **Zero-allocation `.rodata` static tables:**
-   - Any top-level `Table Open a` or `Table Closed a` whose row type `a` has a runtime representation converges at compile time and lowers directly into immortal (`rc == 0`) LLVM `internal constant` blocks in `.rodata`, paired with precomputed `XIDT` open-addressed CSR hash-index byte slabs (`KIND_BYTES_STATIC`) for `O(1)` zero-allocation runtime lookups.
+3. **Static table storage.** Representable converged tables can use immortal LLVM constants with precomputed CSR indexes. A static table can still participate in a query that allocates.
 
 ---
 
@@ -43,7 +42,8 @@ This document records the design of Cinch's unified runtime and compile-time rel
 - Table discovery first maps direct imports and local shadows to builder identities. A matching suffix on a user function confers no table semantics.
 - Recursive calls share a demand cell only when the defining module, member, and argument values agree. Display text is unsuitable as an identity because it loses tuple boundaries.
 - Static emission requires a stable table stratum. A stratum still growing at the 128-round limit reports `E-META-CONVERGENCE`. The limit can reject a finite chain that needs more rounds.
-- A qualified `data/query` probe on a known table can use a static index. The planner leaves unqualified operators and possible shadowing bindings on the generic path. The indexed helper receives the hash function and evaluates the key once. It leaves surrounding computations intact.
+- The [relational IR](typed-relational-ir.md) records resolved operations, row declarations and field owners. Static probes evaluate the key once. First-result fusion requires a direct probe and identity or field projection. An intervening guard must see every candidate until it succeeds.
+- `table/member` normally scans the array in order. A known scalar table can carry a whole-row index. A candidate still has to compare equal to the requested row.
 - Ordinary comprehensions retain source order. The explicit `solve-wcoj-triangles` helper requires one ordered key type. A future planner must establish key types, source independence, and observable row semantics before selecting such a join. An equality between projections alone supplies none of those guarantees.
 - **`.rodata` `XIDT` CSR Hash Index (`Bytes` `KIND_BYTES_STATIC`):**
   - 16-byte LE header: `[magic = 0x54494458 : U32, mask : U32, bucket_count : U32, entry_count : U32]`

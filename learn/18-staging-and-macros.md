@@ -1,6 +1,6 @@
 # 18. Compile-time rules, queries, and macros
 
-Every growing codebase accumulates tables and rules that ordinary function types do not express on their own: static lookup tables that must run with zero heap allocations, graph reachability across cyclic dependencies, architectural invariants over tagged declarations, or repetitive boilerplate instances. Rather than bolting on a separate macro scripting language, Cinch models **Datalog tables and relational queries directly in ordinary Cinch syntax**—using the same `Table` types, `do` comprehensions, and recursive `query` fixed-point functions at runtime and at compile time.
+Cinch uses the same table types, `do` comprehensions and recursive `query` functions for runtime lookups and compile-time rules. You can use them to collect HTTP status codes from several modules, follow cycles in a dependency graph or check an architectural rule over tagged declarations.
 
 Prerequisites: [modules](08-modules.md) for imports and package boundaries, [signatures and instances](09-signatures-and-instances.md) for typeclasses, and [handlers and sequencing](11-handlers-and-sequencing.md) for `do` blocks. The full specification is in [relational metaprogramming, Datalog, and wrapping](../reference/14-staging-and-macros.md).
 
@@ -12,7 +12,7 @@ In Cinch, a table schema is an ordinary `data` record, and a table is a value of
 - **`Table Equiv (a, a)`** (`open-equiv`, `equiv-from-pairs`) is an equivalence relation backed by path-compressed Union-Find (`O(N * alpha(N))`), storing one canonical `(element, rep)` row per distinct element instead of `O(N^2)` transitive-closure pairs.
 - **`Table Closed a`** (`close`, `from-list`, `from-json`) is a sealed, read-only table. Trying to `meta insert` into a `Table Closed a` is a compile-time type error because `Closed` has no `WritableTable` instance.
 
-When compilation finishes, every top-level `Table` and `TotalTable` whose row type has a runtime layout converges and lowers directly into **immortal (`.rodata`, `rc == 0`) static constants** in your native binary, paired with precomputed open-addressed Compressed Sparse Row (`XIDT` CSR) hash indexes for every 1- or 2-column key probed with `query/by`:
+After a table stabilizes, the compiler can store its rows in the binary as **immortal constants** in `.rodata`. For eligible scalar keys it can also store a compressed sparse row (CSR) index. The index maps each hash to candidate row positions. The lookup still checks equality, so two different keys with the same hash stay distinct.
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -56,7 +56,8 @@ statuses = from-list
   , StatusInfo { code = 404, reason = "Not Found" }
   ]
 
--- O(1) zero-allocation `.rodata` CSR lookup (`query/one` + `query/by` fusion)
+-- A compatible static index lets the compiler find the first matching row
+-- and return its media type without building a list of matches.
 media-for-ext: String -> Option String
 media-for-ext k = query/one $ do
   m <- query/by (.ext) k mimes
@@ -181,7 +182,7 @@ main = (lookup-total Parse budgets).ms
 
 ## Equivalence relations with Union-Find (`Table Equiv`)
 
-Computing symmetric, transitive equivalence classes with naive Datalog rules materializes `O(N^2)` pairs per connected component. Declaring `open-equiv` (or building `equiv-from-pairs` at runtime) backs the relation with rank-balanced, path-compressed Union-Find, storing one canonical `(element, rep)` row per seen value and lowering `equiv-rep` and `same-equiv?` to `O(1)` `.rodata` `"#fst"` CSR lookups:
+Computing symmetric, transitive equivalence classes with naive Datalog rules materializes `O(N^2)` pairs per connected component. Declaring `open-equiv` (or building `equiv-from-pairs` at runtime) backs the relation with rank-balanced, path-compressed Union-Find, storing one canonical `(element, rep)` row per seen value and allowing `equiv-rep` and `same-equiv?` to probe a `"#fst"` CSR index when available.
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -215,10 +216,10 @@ main =
 Queries in [`data/query`](../library/data/query.md) are ordinary `do` blocks whose expected type is `Query a`:
 
 - **`x <- src`** draws rows from any `IntoQuery` source (`Table mode`, `TotalTable k`, `Query`, `List`, `Set`, or `Option`), and **`x <- query/each row.items`** unnests any `Foldable` field (`Array`, `List`, `Set`, `Option`, `Table`).
-- **`r <- query/by (.field) key src`** probes a single column, and **`r <- query/by (\r -> (r.method, r.path)) (m, p) src`** probes a **composite 2-column key**, building `"method+path"` `.rodata` `XIDT` CSR slabs and probing in `O(1)` with zero tuple allocation.
-- **`query/guard cond`** filters rows; the query planner splits `&&` conjunctions and lifts single or paired field equalities (`c.gx == x && c.gy == y`) into `.rodata` CSR probes or indexed hash joins.
+- **`r <- query/by (.field) key src`** selects rows by equality. Two direct fields, as in `query/by (\r -> (r.method, r.path)) (m, p) src`, can use a composite index. The compiler needs both declared field types and an index it can encode for every row.
+- **`query/guard cond`** filters rows where it appears. In a first-result query, a guard can discard the first match and let a later one through.
 - **`q1 <> q2`** (from `algebra/semigroup`) or **`query/union q1 q2`** combines branches.
-- **`any?`**, **`none?`**, **`count`**, **`one`**, **`min`**, **`max`**, **`fold`**, **`group-by`**, **`sort-by`**, **`to-list`**, and **`to-set`** test, summarize, or materialize results in deterministic canonical order.
+- **`any?`**, **`none?`**, **`count`**, **`one`**, **`min`**, **`max`**, **`fold`**, **`group-by`**, **`sort-by`**, **`to-list`**, and **`to-set`** test, summarize, or materialize results according to the operator. `one` observes the first row in source order. A direct `one (by (.field) key table)` or a single generator followed by a field projection can avoid building the intermediate list. This optimization depends on the selected plan.
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -348,7 +349,7 @@ main =
 To guarantee a unique, order-independent fixed point, Cinch groups `query` functions and `Table Open` rules into dependency layers (**stratification**):
 
 - **Positive operations** (`<-`, `by`, `each`, `<>`, `any?`, `min`, `max`, `fold`) only grow monotonically and may participate freely in recursive cycles.
-- **Negative and aggregate barriers** (`none?`, `count`, `group-by`, `sort-by`) wait until their input stratum settles. If a `query` negates itself in a cycle, Cinch rejects it at compile time with `E-QUERY-STRATIFY`:
+- **Negative and aggregate barriers** (`none?`, `one`, `count`, `group-by`, `sort-by`) wait until their input stratum settles. If a `query` negates itself in a cycle, Cinch rejects it at compile time with `E-QUERY-STRATIFY`:
 
 <!-- cinch:reject contains="E-QUERY-STRATIFY" -->
 ```cinch
@@ -763,14 +764,14 @@ cinch meta graph --strata && \
   cinch meta diff HEAD~1..HEAD
 ```
 
-In your editor, [`cinch lsp`](../reference/27-language-server.md) surfaces the same converged facts live: hovering a `Table`, `TotalTable`, `Table Equiv`, or `meta/attr` binding shows its converged row count, `meta insert` site count, `.rodata` CSR index keys, and sample rows; code lenses summarize `<N> converged row(s) · <M> meta insert site(s)` above table definitions; and static `.rodata` `query/by` probes display inline `[CSR O(1)]` (`[rodata CSR]`) badges.
+In your editor, [`cinch lsp`](../reference/27-language-server.md) surfaces the same converged facts live: hovering a `Table`, `TotalTable`, `Table Equiv`, or `meta/attr` binding shows its converged row count, `meta insert` site count, `.rodata` CSR index keys, and sample rows; code lenses summarize `<N> converged row(s) · <M> meta insert site(s)` above table definitions; and static `.rodata` `query/by` probes display inline `[CSR O(1)]` (`[rodata CSR]`) badges. The badge refers to expected directory access. The cost of hashing and checking candidate rows depends on the key and data distribution.
 
 # What the compiler enforces
 
 - `WritableTable mode` enforces write authority statically across `Table Open a`, `Table Equiv (a, a)`, and `Table Closed a`: only static `Open` and `Equiv` bindings accept `meta insert` (`E-META-TARGET` rejects dynamic target expressions), while converged top-level tables lower to immortal `.rodata` row slabs and 1- or 2-column `XIDT` CSR hash indexes.
 - `TotalTable k a` (`close-total`) verifies at compile time that every inhabitant of `Finite k` is covered (`E-TABLE-INCOMPLETE`) without conflicting payloads (`E-TABLE-KEY-CONFLICT`), placing rows densely in `.rodata` for `O(1)` `lookup-total` indexing without `Option`.
 - `meta/attr` and `meta/attr-defaults` return `Table Closed (Attached a)` bindings scoped through ordinary module imports, validating `AttrTarget` attachment sites and typechecking payloads before sealing against forgery.
-- Tarjan SCC stratification orders `query` definitions and `meta insert` / `meta rule` dependencies so cycles through negation (`none?`) or aggregates (`count`, `group-by`, `sort-by`) fail with `E-QUERY-STRATIFY` or `E-META-STRATIFY`, non-convergent table strata fail with `E-META-CONVERGENCE`, and cyclic type generation fails with `E-META-GEN-CYCLE`.
+- Tarjan SCC stratification orders `query` definitions and `meta insert` / `meta rule` dependencies so cycles through negation (`none?`), first-row selection (`one`) or aggregates (`count`, `group-by`, `sort-by`) fail with `E-QUERY-STRATIFY` or `E-META-STRATIFY`, and cyclic type generation fails with `E-META-GEN-CYCLE`. A compile-time stratum or recursive query that keeps growing through round 128 fails with `E-META-CONVERGENCE`.
 - Code templates (`quote-value`, `quote-instance`, `quote-type`, `quote-decls`) enforce lexical hygiene, and every emitted declaration passes normal type, effect, and ownership checking with expansion provenance attached.
 - Compile-time evaluation runs in a pure deterministic sandbox; external inputs enter only via `table/from-json` or `snapshot`, and package manifests control which `compiler/*` sinks a plugin module may write (`E-META-CAPABILITY`).
 
@@ -784,18 +785,18 @@ In your editor, [`cinch lsp`](../reference/27-language-server.md) surfaces the s
 | `close-total` omitting an inhabitant of `Finite k` | `E-TABLE-INCOMPLETE` |
 | `close-total` receiving two unequal rows for the same `Finite k` inhabitant | `E-TABLE-KEY-CONFLICT` |
 | `#[my-attr(...)]` on a disallowed declaration kind or wrong payload type | disallowed `AttrTarget` or payload `type mismatch` |
-| A recursive `query` or `meta insert` cycle through `none?`, `count`, `group-by`, or `sort-by` | `E-QUERY-STRATIFY` or `E-META-STRATIFY` |
-| A compile-time table stratum still growing at round 128 | `E-META-CONVERGENCE` |
+| A recursive `query` or `meta insert` cycle through `none?`, `one`, `count`, `group-by`, or `sort-by` | `E-QUERY-STRATIFY` or `E-META-STRATIFY` |
+| A compile-time table or recursive query is still growing after 128 rounds | `E-META-CONVERGENCE` |
 | A quotation template that splices a mismatched type | `type mismatch` with template and expansion provenance |
 | Writing a `compiler/*` sink without manifest permission | `E-META-CAPABILITY` |
 
 # Exercises
 
-**Exercise 1.** You want a lookup table of HTTP status codes that several modules populate at compile time, with `O(1)` zero-allocation lookups by numeric code at runtime and a compile-time error if two modules register different reason phrases for `404`. How should you declare, populate, and query the table?
+**Exercise 1.** You want a lookup table of HTTP status codes that several modules populate at compile time, with indexed first-row lookups by numeric code at runtime and a compile-time error if two modules register different reason phrases for `404`. How should you declare, populate, and query the table?
 
 <details><summary>Answer</summary>
 
-Declare `statuses: Table Open Status = open-keyed (.code)` in a shared module, let modules contribute rows with `meta insert statuses [...]`, and look up codes at runtime with `query/one $ do { s <- query/by (.code) code statuses; pure s.reason }`. `open-keyed (.code)` rejects conflicting definitions for `404` with `E-META-CONFLICT`, and the converged table lowers into `.rodata` with a prebuilt `XIDT` CSR hash index on `.code`.
+Declare `statuses: Table Open Status = open-keyed (.code)` in a shared module, let modules contribute rows with `meta insert statuses [...]`, and look up codes at runtime with `query/one $ do { s <- query/by (.code) code statuses; pure s.reason }`. `open-keyed (.code)` rejects conflicting definitions for `404` with `E-META-CONFLICT`, and the converged table lowers into `.rodata` with a prebuilt `XIDT` CSR hash index on `.code`. A miss gives `None`. If the planner cannot prove that the index is compatible, the same expression works by scanning.
 
 </details>
 

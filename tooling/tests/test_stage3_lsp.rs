@@ -331,6 +331,7 @@ fn datalog_table_hover_and_rodata_csr_badges() {
     contains(&pair_probe_hover, "[rodata CSR]");
     contains(&pair_probe_hover, "[CSR O(1)]");
     contains(&pair_probe_hover, "(.method, .path)");
+    contains(&pair_probe_hover, "fused first match");
 
     let pair_probe_elab =
         c.at("meta/elab-info", URI, src, "query/by (\\r -> (r.method, r.path))", 6)["result"].clone();
@@ -338,6 +339,7 @@ fn datalog_table_hover_and_rodata_csr_badges() {
     assert_eq!(pair_probe_elab["badge"], text("[CSR O(1)]"));
     assert_eq!(pair_probe_elab["detail"], text("[rodata CSR]"));
     assert_eq!(pair_probe_elab["column"], text("(.method, .path)"));
+    assert_eq!(pair_probe_elab["fusedOne"], Json::Bool(true));
 
     let hints = c.request("textDocument/inlayHint", doc(URI))["result"].clone();
     assert!(

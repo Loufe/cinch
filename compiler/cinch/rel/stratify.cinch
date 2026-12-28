@@ -2,237 +2,84 @@
 -- relational stratification checker (`E-QUERY-STRATIFY` and `E-META-STRATIFY`).
 
 import algebra/semigroup ((<>))
-import cinch/ast (
-  EAlt, EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, ECase, ECon, EDo, EDoLet, EIf, ELam,
-  ELet, ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalSignature, ELocalStrict, ENeg, EProject, ERecord,
-  ERecordField, ERecordInit, ERecordSpread, ETuple, ETypeApp, EUnit, EVar, Expr, Pat
-)
+import cinch/rel/ir as ir
+import cinch/soa/index (NodeId)
 import cinch/rel/types (EdgeNeg, EdgePolarity, EdgePos, RelEdge, RelScc)
 import cinch/report (Diagnostic)
-import cinch/resolve/scope (
-  do-binder-name, group-binding-sites, group-memo-names, group-site-name, pattern-names, patterns-names
-)
 import data/bool (not)
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
-import data/list (Cons, List, Nil, any, concat-map, elem, filter, foldl, map, reverse)
+import data/list (Cons, List, Nil, any, concat-map, elem, filter, foldl, length-nat, map, nth, reverse)
 import data/nat
 import data/option (None, Option, Some)
-import text/lex/token (Span)
-import text/scan (join, string-split-on)
+import text/scan (join)
 
-export EdgeScope, edge-scope, extract-rel-edges, stratify-graph, check-stratification
+export dependencies, dependencies-with, stratify-graph, check-stratification
 
--- Resolve an occurrence once in its module. The graph contains only table
--- and query nodes, while an edge's polarity also depends on ordinary imports.
-data EdgeScope = {
-  edge-names: HashMap String String,
-  edge-node: String -> Option String,
-  edge-locals: List String,
+-- Polarity is an observation of an operation, independent of how its
+-- arguments were applied ($, pipe, aliases, qualification or type apps).
+dependencies: String -> String -> ir/Program -> List RelEdge
+dependencies owner via program = dependencies-with (\_ _ -> []) owner via program
+
+data Context = {
+  owner: String,
+  helpers: String -> Nat -> List ir/Program,
+  active: List String,
+  actuals: List (List RelEdge),
 }
 
-edge-scope: HashMap String String -> (String -> Option String) -> List Pat -> EdgeScope
-edge-scope names node pats = EdgeScope names node (patterns-names pats)
+dependencies-with: (String -> Nat -> List ir/Program) -> String -> String -> ir/Program -> List RelEdge
+dependencies-with helpers owner via p = edges (Context owner helpers [] []) p EdgePos via (ir/root p)
 
--- A lexical binder hides both a graph node and an imported operator. Keep
--- qualified references intact and restore the outer scope at sibling branches.
-bind-locals: EdgeScope -> List String -> EdgeScope
-bind-locals scope names = EdgeScope scope.edge-names scope.edge-node (names <> scope.edge-locals)
-
-referenced-node: EdgeScope -> String -> Option String
-referenced-node scope raw =
-  if elem raw scope.edge-locals then None else (scope.edge-node) raw
-
-operator-key: EdgeScope -> String -> Option String
-operator-key scope raw =
-  let written = join "/" (string-split-on "." raw)
-  in if elem written scope.edge-locals then None
-     else case hash-map/lookup written scope.edge-names of
-       Some key -> Some key
-       None -> Some written
-
-neg-barrier-op: EdgeScope -> Expr -> Option String
-neg-barrier-op scope fn-expr = case fn-expr of
-  EVar _ raw -> case operator-key scope raw of
-    Some "data/query/none?" -> Some "none?"
-    Some "data/query/count" -> Some "count"
-    Some "data/query/one" -> Some "one"
-    Some "data/query/group-by" -> Some "group-by"
-    Some "data/query/sort-by" -> Some "sort-by"
-    Some "data/query/to-list" -> Some "to-list"
-    Some "data/query/to-set" -> Some "to-set"
-    _ -> None
-  ETypeApp _ inner _ -> neg-barrier-op scope inner
-  _ -> None
-
-is-not-fn: EdgeScope -> Expr -> Bool
-is-not-fn scope fn-expr = case fn-expr of
-  EVar _ raw -> elem (operator-key scope raw) [Some "not", Some "data/bool/not"]
-  _ -> False
-
-is-any-call: EdgeScope -> Expr -> Bool
-is-any-call scope expr = case expr of
-  EApp _ (EVar _ raw) _ -> operator-key scope raw == Some "data/query/any?"
-  EBin _ "|>" _ (EVar _ raw) -> operator-key scope raw == Some "data/query/any?"
-  _ -> False
-
-combine-pol: EdgePolarity -> EdgePolarity -> EdgePolarity
-combine-pol p1 p2 = case (p1, p2) of
-  (EdgeNeg, _) -> EdgeNeg
-  (_, EdgeNeg) -> EdgeNeg
-  _ -> EdgePos
-
--- Extract all positive and negative dependency edges from `from-key` inside `expr`.
+-- Ordinary calls evaluate their operands even if the callee ignores them.
+-- A summary adds captured reads and propagates barriers to the particular
+-- formal that was inspected. Never expand a recursive helper indefinitely.
 #[diverges]
-extract-rel-edges: String -> EdgeScope -> EdgePolarity -> String -> Expr -> List RelEdge
-extract-rel-edges from-key scope pol cur-op expr = case expr of
-  EVar sp raw ->
-    case referenced-node scope raw of
-      Some dest-key -> [RelEdge from-key dest-key pol cur-op sp]
-      None -> []
-  ECon sp raw args ->
-    let head-edges = case referenced-node scope raw of
-          Some dest-key -> [RelEdge from-key dest-key pol cur-op sp]
-          None -> []
-    in head-edges <> extract-rel-edges from-key scope pol cur-op args
-  ERecord sp raw fields ->
-    let head-edges = case referenced-node scope raw of
-          Some dest-key -> [RelEdge from-key dest-key pol cur-op sp]
-          None -> []
-    in head-edges <> extract-rel-edges from-key scope pol cur-op fields
-  ERecordField _ _ val rest ->
-    extract-rel-edges from-key scope pol cur-op val
-      <> extract-rel-edges from-key scope pol cur-op rest
-  ERecordInit _ _ val-opt rest ->
-    let ve = case val-opt of Some v -> extract-rel-edges from-key scope pol cur-op v; None -> []
-    in ve <> extract-rel-edges from-key scope pol cur-op rest
-  ERecordSpread _ base fields ->
-    extract-rel-edges from-key scope pol cur-op base
-      <> extract-rel-edges from-key scope pol cur-op fields
-  EProject _ base _ ->
-    extract-rel-edges from-key scope pol cur-op base
-  EApp _ fn arg ->
-    if is-not-fn scope fn && is-any-call scope arg then
-      extract-rel-edges from-key scope EdgeNeg "not (any? ...)" arg
-    else case neg-barrier-op scope fn of
-      Some bop ->
-        extract-rel-edges from-key scope pol cur-op fn
-          <> extract-rel-edges from-key scope EdgeNeg bop arg
-      None ->
-        case fn of
-          EApp _ fn2 arg1 ->
-            case neg-barrier-op scope fn2 of
-              Some bop2 ->
-                extract-rel-edges from-key scope pol cur-op fn2
-                  <> extract-rel-edges from-key scope pol cur-op arg1
-                  <> extract-rel-edges from-key scope EdgeNeg bop2 arg
-              None ->
-                extract-rel-edges from-key scope pol cur-op fn
-                  <> extract-rel-edges from-key scope pol cur-op arg
-          _ ->
-            extract-rel-edges from-key scope pol cur-op fn
-              <> extract-rel-edges from-key scope pol cur-op arg
-  EBin _ op lhs rhs ->
-    if op == "|>" then
-      case neg-barrier-op scope rhs of
-        Some bop ->
-          extract-rel-edges from-key scope EdgeNeg bop lhs
-            <> extract-rel-edges from-key scope pol cur-op rhs
-        None ->
-          case rhs of
-            EApp _ rfn rarg ->
-              case neg-barrier-op scope rfn of
-                Some bop2 ->
-                  extract-rel-edges from-key scope EdgeNeg bop2 lhs
-                    <> extract-rel-edges from-key scope pol cur-op rarg
-                None ->
-                  extract-rel-edges from-key scope pol cur-op lhs
-                    <> extract-rel-edges from-key scope pol cur-op rhs
-            _ ->
-              extract-rel-edges from-key scope pol cur-op lhs
-                <> extract-rel-edges from-key scope pol cur-op rhs
-    else if op == "$" then
-      case neg-barrier-op scope lhs of
-        Some bop ->
-          extract-rel-edges from-key scope EdgeNeg bop rhs
-        None ->
-          extract-rel-edges from-key scope pol cur-op lhs
-            <> extract-rel-edges from-key scope pol cur-op rhs
-    else
-      extract-rel-edges from-key scope pol cur-op lhs
-        <> extract-rel-edges from-key scope pol cur-op rhs
-  ENeg _ inner -> extract-rel-edges from-key scope pol cur-op inner
-  ELam _ pats body -> extract-rel-edges from-key (bind-locals scope (patterns-names pats)) pol cur-op body
-  ELet _ binds body -> case binding-edges from-key scope pol cur-op binds of
-    (edges, inner) -> edges <> extract-rel-edges from-key inner pol cur-op body
-  ELetRec _ binds body -> case group-edges from-key scope pol cur-op True binds of
-    (edges, inner) -> edges <> extract-rel-edges from-key inner pol cur-op body
-  ELetScope _ body -> extract-rel-edges from-key scope pol cur-op body
-  ELocalGroup _ binds body -> case group-edges from-key scope pol cur-op False binds of
-    (edges, inner) -> edges <> extract-rel-edges from-key inner pol cur-op body
-  EIf _ c y n ->
-    extract-rel-edges from-key scope pol cur-op c
-      <> extract-rel-edges from-key scope pol cur-op y
-      <> extract-rel-edges from-key scope pol cur-op n
-  ECase _ scrut alts ->
-    extract-rel-edges from-key scope pol cur-op scrut
-      <> extract-rel-edges from-key scope pol cur-op alts
-  EAlt _ pat body rest ->
-    extract-rel-edges from-key (bind-locals scope (pattern-names pat)) pol cur-op body
-      <> extract-rel-edges from-key scope pol cur-op rest
-  EAnn _ inner _ -> extract-rel-edges from-key scope pol cur-op inner
-  ETypeApp _ inner _ -> extract-rel-edges from-key scope pol cur-op inner
-  EDo _ stmts -> do-edges from-key scope pol cur-op stmts
-  ETuple _ items -> extract-rel-edges from-key scope pol cur-op items
-  EList _ items -> extract-rel-edges from-key scope pol cur-op items
-  EArg _ x rest ->
-    extract-rel-edges from-key scope pol cur-op x
-      <> extract-rel-edges from-key scope pol cur-op rest
-  EArgsEnd _ -> []
-  _ -> []
-
--- Follow the resolver's visibility rules. Strict bindings take effect
--- after their initializer. Memo bodies see the entire group.
-#[diverges]
-binding-edges: String -> EdgeScope -> EdgePolarity -> String -> Expr -> (List RelEdge, EdgeScope)
-binding-edges owner scope pol op binds = case binds of
-  EBinding _ name rhs rest ->
-    case binding-edges owner (bind-locals scope [name]) pol op rest of
-      (more, inner) -> (extract-rel-edges owner scope pol op rhs <> more, inner)
-  _ -> ([], scope)
+helper-edges: Context -> EdgePolarity -> String -> String -> List (List RelEdge) -> List RelEdge
+helper-edges ctx pol via key actuals =
+  if elem key ctx.active then []
+  else
+    let bodies = (ctx.helpers) key (length-nat actuals)
+        next = Context ctx.owner ctx.helpers (key : ctx.active) actuals
+    in concat-map (\p -> edges next p pol via (ir/root p)) bodies
 
 #[diverges]
-group-edges: String -> EdgeScope -> EdgePolarity -> String -> Bool -> Expr -> (List RelEdge, EdgeScope)
-group-edges owner scope pol op recursive binds =
-  let inner = bind-locals scope (map group-site-name (group-binding-sites binds))
-      initial = if recursive then inner else bind-locals scope (group-memo-names binds)
-  in (local-edges owner initial inner pol op binds, inner)
+call-head: ir/Program -> NodeId -> List NodeId -> (NodeId, List NodeId)
+call-head p i args = case (ir/operation p i, ir/children p i) of
+  (ir/Apply, [fn, arg]) -> call-head p fn (arg : args)
+  _ -> (i, args)
 
 #[diverges]
-local-edges: String -> EdgeScope -> EdgeScope -> EdgePolarity -> String -> Expr -> List RelEdge
-local-edges owner strict inner pol op binds = case binds of
-  ELocalStrict _ pat rhs rest ->
-    extract-rel-edges owner strict pol op rhs
-      <> local-edges owner (bind-locals strict (pattern-names pat)) inner pol op rest
-  ELocalMemo _ _ rhs rest ->
-    extract-rel-edges owner inner pol op rhs <> local-edges owner strict inner pol op rest
-  ELocalSignature _ _ _ rest -> local-edges owner strict inner pol op rest
-  _ -> []
-
-#[diverges]
-do-edges: String -> EdgeScope -> EdgePolarity -> String -> Expr -> List RelEdge
-do-edges owner scope pol op statements = case statements of
-  EArg _ (EBind _ name rhs) rest ->
-    let binder = do-binder-name name
-        next = if binder == "_" then scope else bind-locals scope [binder]
-    in extract-rel-edges owner scope pol op rhs <> do-edges owner next pol op rest
-  EArg _ (EDoLet _ _ binds) rest -> case group-edges owner scope pol op False binds of
-    (edges, inner) -> edges <> do-edges owner inner pol op rest
-  EArg _ (ELet _ binds (EUnit _)) rest -> case binding-edges owner scope pol op binds of
-    (edges, inner) -> edges <> do-edges owner inner pol op rest
-  EArg _ first rest ->
-    extract-rel-edges owner scope pol op first <> do-edges owner scope pol op rest
-  _ -> []
+edges: Context -> ir/Program -> EdgePolarity -> String -> NodeId -> List RelEdge
+edges ctx p pol via i =
+  let args = ir/children p i
+      visit = edges ctx p pol via
+      edge = \dest -> RelEdge ctx.owner dest pol via (ir/site p i)
+  in case ir/operation p i of
+    ir/Read (ir/Table (ir/TableId key) _) -> edge key : concat-map visit args
+    ir/Read (ir/Query (ir/QueryId key)) -> edge key : concat-map visit args
+    ir/Read (ir/Formal pos) -> case (pol, nth pos ctx.actuals) of
+      (EdgePos, Some reads) -> reads
+      (EdgeNeg, Some reads) ->
+        map (\e -> RelEdge ctx.owner e.edge-dest EdgeNeg via e.edge-span) reads
+      _ -> []
+    ir/Read (ir/Global key) -> helper-edges ctx pol via key [] <> concat-map visit args
+    ir/Apply ->
+      let (head, operands) = call-head p i []
+          actuals = map visit operands
+          strict = concat-map (\xs -> xs) actuals
+      in case ir/operation p head of
+        ir/Read (ir/Global key) -> strict <> helper-edges ctx pol via key actuals
+        _ -> visit head <> strict
+    ir/Invoke ir/Negation -> case args of
+      [child] -> case ir/operation p child of
+        ir/Invoke ir/Exists -> edges ctx p EdgeNeg "not (any? ...)" child
+        _ -> visit child
+      _ -> concat-map visit args
+    ir/Invoke op -> case ir/barrier op of
+      Some name -> concat-map (edges ctx p EdgeNeg name) args
+      None -> concat-map visit args
+    _ -> concat-map visit args
 
 -- ---------------------------------------------------------------------------
 -- Tarjan's Strongly Connected Components (returns bottom-up dependency order:

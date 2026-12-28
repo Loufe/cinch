@@ -8,14 +8,13 @@ import cinch/ast (
   EApp, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECon, EDo, EDoLet, ELet, ELitStr,
   ELocalEnd, ELocalSignature, ELocalStrict, EVar, Expr, Pat
 )
-import cinch/meta/eval (MetaEvalState, MetaFnEnv, eval-meta-expr, match-pat, visible-definitions)
+import cinch/meta/eval (MetaEvalState, MetaFnEnv, eval-meta-expr, match-pat, eval-logical)
 import cinch/meta/types (
   MVBool, MVCon, MVList, MVNat, MVOption, MVRecord, MVSpan, MVString, MVTuple, MVUnit, MetaSiteCtx,
   MetaTableStore, MetaVal, meta-val-eq, meta-val-render, table-insert-val, table-vals
 )
-import cinch/nominal (names-definition)
-import cinch/resolve/scope (do-binder-name)
-import cinch/soa/index (u64-to-nat-clamped)
+import cinch/rel/ir as ir
+import cinch/soa/index (NodeId, u64-to-nat-clamped)
 import data/bool (not)
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
@@ -64,11 +63,6 @@ last-of fb xs = case xs of
   [] -> fb
   [x] -> x
   _ : rest -> last-of fb rest
-
-arg-spine-list: Expr -> List Expr
-arg-spine-list sp = case sp of
-  EArg _ x rest -> x : arg-spine-list rest
-  _ -> []
 
 dedup-nats: List Nat -> List Nat -> List Nat
 dedup-nats xs acc = case xs of
@@ -120,41 +114,17 @@ record-prov-fact tkey val rule-lbl rule-sp raw-pids prov =
            by-tbl1 = hash-map/insert tkey (existing <> [entry]) prov.rps-by-table
        in RelProvenanceStore (fid + 1) (prov.rps-entries <> [entry]) by-tbl1
 
-is-data-query-op: MetaEvalState -> List (String, MetaVal) -> String -> String -> Bool
-is-data-query-op st vars raw member =
-  if any (\(k, _) -> k == raw) vars then False
-  else
-    let defs = visible-definitions st.eval-fns (st.eval-site).site-module
-        norm = case string-split-on "." raw of
-          [a, b] -> a <> "/" <> b
-          _ -> raw
-    in case hash-map/lookup norm defs of
-      Some def-key -> def-key == "data/query/" <> member
-      None -> names-definition raw ("data/query." <> member)
-
--- Detect whether a generator RHS `x <- rhs` draws rows from a tracked table or query.
-extract-source-rel-key:
-  MetaEvalState ->
-  List (String, MetaVal) ->
-  (String -> Option String) ->
-  Expr ->
-  Option String
-extract-source-rel-key st vars resolve-rel rhs = case rhs of
-  EVar _ raw ->
-    if any (\(k, _) -> k == raw) vars then None
-    else resolve-rel raw
-  ECon _ raw (EArgsEnd _) -> resolve-rel raw
-  EApp _ (EVar _ fn) inner
-    | is-data-query-op st vars fn "each"
-      || is-data-query-op st vars fn "into-query"
-      || is-data-query-op st vars fn "to-list" ->
-    extract-source-rel-key st vars resolve-rel inner
-  EApp _ (EApp _ (EApp _ (EVar _ fn) _) _) src | is-data-query-op st vars fn "by" ->
-    extract-source-rel-key st vars resolve-rel src
-  EBin _ "|>" src (EApp _ (EApp _ (EVar _ fn) _) _) | is-data-query-op st vars fn "by" ->
-    extract-source-rel-key st vars resolve-rel src
-  EApp _ (EApp _ (EVar _ fn) (ELitStr _ _)) inner | is-data-query-op st vars fn "labeled" ->
-    extract-source-rel-key st vars resolve-rel inner
+-- A projected generator inherits provenance only from its resolved source.
+#[diverges]
+source-key: ir/Program -> NodeId -> Option String
+source-key p i = case (ir/operation p i, ir/children p i) of
+  (ir/Read (ir/Table (ir/TableId k) _), _) -> Some k
+  (ir/Read (ir/Query (ir/QueryId k)), _) -> Some k
+  (ir/Invoke ir/Each, [src]) -> source-key p src
+  (ir/Invoke ir/IntoQuery, [src]) -> source-key p src
+  (ir/Invoke ir/CollectList, [src]) -> source-key p src
+  (ir/Invoke ir/Restrict, [_, _, src]) -> source-key p src
+  (ir/Invoke ir/Label, [_, src]) -> source-key p src
   _ -> None
 
 unwrap-into-list: MetaVal -> List MetaVal
@@ -170,106 +140,90 @@ data TrackedEnv = {
 }
 
 #[diverges]
-bind-local-let-vars: Nat -> MetaEvalState -> List (String, MetaVal) -> Expr -> List (String, MetaVal)
+bind-local-let-vars:
+  Nat -> MetaEvalState -> List (String, MetaVal) -> Expr -> (List (String, MetaVal), MetaEvalState)
 bind-local-let-vars fuel st env bs = case bs of
-  EBindingsEnd _ -> env
   EBinding _ nm rhs rest ->
-    let (v, _) = eval-meta-expr fuel st env rhs
-    in bind-local-let-vars fuel st ((nm, v) : env) rest
-  ELocalEnd _ -> env
+    let (v, s1) = eval-meta-expr fuel st env rhs
+    in bind-local-let-vars fuel s1 ((nm, v) : env) rest
   ELocalStrict _ pat rhs rest ->
-    let (v, _) = eval-meta-expr fuel st env rhs
+    let (v, s1) = eval-meta-expr fuel st env rhs
         env1 = case match-pat pat v env of Some e -> e; None -> env
-    in bind-local-let-vars fuel st env1 rest
-  ELocalSignature _ _ _ rest ->
-    bind-local-let-vars fuel st env rest
-  _ -> env
+    in bind-local-let-vars fuel s1 env1 rest
+  ELocalSignature _ _ _ rest -> bind-local-let-vars fuel st env rest
+  _ -> (env, st)
 
-shared-vars: List TrackedEnv -> List (String, MetaVal)
-shared-vars tenvs = case tenvs of
-  te : _ -> te.te-vars
-  [] -> []
+premises: RelProvenanceStore -> Option String -> MetaVal -> List Nat -> List Nat
+premises prov src v pids = case src of
+  Some sk -> case lookup-fact-id-in-table sk v prov of
+    Some fid -> dedup-nats (pids <> [fid]) []
+    None -> pids
+  None -> pids
 
--- Evaluate an expression into `(row, rule_label_override, premise_ids)` triples!
+-- Thread evaluation state through every branch, including branches that
+-- produced no rows. A failed demand solve must invalidate the stratum.
 #[diverges]
 eval-tracked-rows:
-  Nat ->
-  MetaEvalState ->
-  (String -> Option String) ->
-  RelProvenanceStore ->
-  String ->
-  List TrackedEnv ->
-  Expr ->
-  List (MetaVal, String, List Nat)
-eval-tracked-rows fuel st resolve-rel prov default-lbl tenvs expr =
-  if fuel == 0 then []
+  Nat -> MetaEvalState -> ir/Program -> RelProvenanceStore -> String -> List TrackedEnv ->
+  NodeId -> (List (MetaVal, String, List Nat), MetaEvalState)
+eval-tracked-rows fuel st p prov default-lbl tenvs i =
+  if fuel == 0 then ([], st)
   else
     let f1 = saturating-sub fuel 1
-        svars = shared-vars tenvs
-    in case expr of
-      EBin _ "<>" a b ->
-        eval-tracked-rows f1 st resolve-rel prov default-lbl tenvs a
-          <> eval-tracked-rows f1 st resolve-rel prov default-lbl tenvs b
-      EApp _ (EApp _ (EVar _ fn) a) b | is-data-query-op st svars fn "union" ->
-        eval-tracked-rows f1 st resolve-rel prov default-lbl tenvs a
-          <> eval-tracked-rows f1 st resolve-rel prov default-lbl tenvs b
-      EApp _ (EApp _ (EVar _ fn) (ELitStr _ lbl)) inner | is-data-query-op st svars fn "labeled" ->
-        let tagged = map (\te -> TrackedEnv te.te-vars te.te-pids lbl) tenvs
-        in eval-tracked-rows f1 st resolve-rel prov lbl tagged inner
-      EDo _ stmts ->
-        eval-tracked-do f1 st resolve-rel prov default-lbl tenvs (arg-spine-list stmts)
-      _ ->
-        concat-map (\te ->
-          let src-opt = extract-source-rel-key st te.te-vars resolve-rel expr
-              (mv, _) = eval-meta-expr f1 st te.te-vars expr
-              vals = unwrap-into-list mv
-              lbl = if te.te-label /= "" then te.te-label else default-lbl
-          in map (\v ->
-               let extra = case src-opt of
-                     Some sk -> (case lookup-fact-id-in-table sk v prov of Some fid -> [fid]; None -> [])
-                     None -> []
-               in (v, lbl, dedup-nats (te.te-pids <> extra) [])) vals) tenvs
+        args = ir/children p i
+        both = \a b ->
+          let (xs, s1) = eval-tracked-rows f1 st p prov default-lbl tenvs a
+              (ys, s2) = eval-tracked-rows f1 s1 p prov default-lbl tenvs b
+          in (xs <> ys, s2)
+        ordinary = \state ->
+          let src = source-key p i
+              (rev, final) = foldl (\(acc, s) te ->
+                let (mv, s1) = eval-logical f1 s te.te-vars p i
+                    lbl = if te.te-label /= "" then te.te-label else default-lbl
+                    out = foldl (\xs v -> (v, lbl, premises prov src v te.te-pids) : xs) acc (unwrap-into-list mv)
+                in (out, s1)) ([], state) tenvs
+          in (reverse rev, final)
+    in case (ir/operation p i, args) of
+      (ir/Combine, [a, b]) -> both a b
+      (ir/Invoke ir/Union, [a, b]) -> both a b
+      (ir/Invoke ir/Label, [name, inner]) -> case ir/source p name of
+        ELitStr _ lbl ->
+          let tagged = map (\te -> TrackedEnv te.te-vars te.te-pids lbl) tenvs
+          in eval-tracked-rows f1 st p prov lbl tagged inner
+        _ -> ordinary st
+      (ir/Comprehension, _) -> eval-tracked-do f1 st p prov default-lbl tenvs args
+      _ -> ordinary st
 
 #[diverges]
 eval-tracked-do:
-  Nat ->
-  MetaEvalState ->
-  (String -> Option String) ->
-  RelProvenanceStore ->
-  String ->
-  List TrackedEnv ->
-  List Expr ->
-  List (MetaVal, String, List Nat)
-eval-tracked-do fuel st resolve-rel prov default-lbl tenvs stmts = case stmts of
-  [] -> []
-  [last-s] ->
-    eval-tracked-rows fuel st resolve-rel prov default-lbl tenvs last-s
-  stmt : rest -> case stmt of
-    EBind _ raw-binder rhs ->
-      let binder = do-binder-name raw-binder
-          next-tenvs = concat-map (\te ->
-            let src-opt = extract-source-rel-key st te.te-vars resolve-rel rhs
-                (mv, _) = eval-meta-expr fuel st te.te-vars rhs
-                vals = unwrap-into-list mv
-            in map (\v ->
-                 let extra = case src-opt of
-                       Some sk -> (case lookup-fact-id-in-table sk v prov of Some fid -> [fid]; None -> [])
-                       None -> []
-                     vars1 = if binder == "_" then te.te-vars else (binder, v) : te.te-vars
-                 in TrackedEnv vars1 (dedup-nats (te.te-pids <> extra) []) te.te-label) vals) tenvs
-      in eval-tracked-do fuel st resolve-rel prov default-lbl next-tenvs rest
-    EDoLet _ _ bs ->
-      let next-tenvs = map (\te -> TrackedEnv (bind-local-let-vars fuel st te.te-vars bs) te.te-pids te.te-label) tenvs
-      in eval-tracked-do fuel st resolve-rel prov default-lbl next-tenvs rest
-    ELet _ bs _ ->
-      let next-tenvs = map (\te -> TrackedEnv (bind-local-let-vars fuel st te.te-vars bs) te.te-pids te.te-label) tenvs
-      in eval-tracked-do fuel st resolve-rel prov default-lbl next-tenvs rest
-    _ ->
-      let next-tenvs = concat-map (\te ->
-            let (mv, _) = eval-meta-expr fuel st te.te-vars stmt
-                vals = unwrap-into-list mv
-            in map (\_ -> te) vals) tenvs
-      in eval-tracked-do fuel st resolve-rel prov default-lbl next-tenvs rest
+  Nat -> MetaEvalState -> ir/Program -> RelProvenanceStore -> String -> List TrackedEnv ->
+  List NodeId -> (List (MetaVal, String, List Nat), MetaEvalState)
+eval-tracked-do fuel st p prov default-lbl tenvs stmts = case stmts of
+  [] -> ([], st)
+  [tail] -> eval-tracked-rows fuel st p prov default-lbl tenvs tail
+  stmt : rest ->
+    let (binder, rhs) = case (ir/operation p stmt, ir/children p stmt) of
+          (ir/Generate name, [child]) -> (Some name, child)
+          _ -> (None, stmt)
+        src = source-key p rhs
+        local = \bs te state ->
+          let (vars, s1) = bind-local-let-vars fuel state te.te-vars bs
+          in ([TrackedEnv vars te.te-pids te.te-label], s1)
+        advance = \te state -> case ir/source p stmt of
+          EDoLet _ _ bs -> local bs te state
+          ELet _ bs _ -> local bs te state
+          _ ->
+            let (mv, s1) = eval-logical fuel state te.te-vars p rhs
+                next = map (\v -> case binder of
+                  Some name ->
+                    let vars = if name == "_" then te.te-vars else (name, v) : te.te-vars
+                    in TrackedEnv vars (premises prov src v te.te-pids) te.te-label
+                  None -> te) (unwrap-into-list mv)
+            in (next, s1)
+        (rev, final) = foldl (\(acc, state) te ->
+          let (xs, s1) = advance te state
+          in (reverse xs <> acc, s1)) ([], st) tenvs
+    in eval-tracked-do fuel final p prov default-lbl (reverse rev) rest
 
 -- Extract a source `(line, col)` span embedded inside a fact value if present.
 #[diverges]
@@ -365,48 +319,49 @@ set-field-val k v fs = case fs of
 -- provenance and attaching recursive derivation witness chains to `compiler/Diagnostic`.
 eval-insert-with-provenance:
   MetaFnEnv ->
-  (String -> Option String) ->
   String ->
   Span ->
   String ->
   String ->
-  Expr ->
+  ir/Program ->
   MetaTableStore ->
   RelProvenanceStore ->
-  (MetaTableStore, RelProvenanceStore)
-eval-insert-with-provenance fn-env resolve-rel mname sp tkey default-rule expr store prov =
+  (MetaTableStore, RelProvenanceStore, Bool)
+eval-insert-with-provenance fn-env mname sp tkey default-rule expr store prov =
   let st = MetaEvalState fn-env store (MetaSiteCtx mname sp)
       init-tenv = [TrackedEnv [] [] ""]
-      triples = eval-tracked-rows 20000 st resolve-rel prov default-rule init-tenv expr
+      (triples, final) = eval-tracked-rows 20000 st expr prov default-rule init-tenv (ir/root expr)
       is-diag = tkey == "compiler/Diagnostic"
-  in foldl (\(cur-store, cur-prov) (raw-v, rlbl, pids) ->
+      accumulate = \(cur-store, cur-prov) (raw-v, rlbl, pids) ->
        let v = if is-diag then attach-witness-to-diag raw-v pids cur-prov else raw-v
            already = any (meta-val-eq v) (table-vals tkey cur-store)
            next-store = table-insert-val mname tkey v cur-store
            next-prov = if already || is-diag then cur-prov
                        else record-prov-fact tkey v rlbl sp pids cur-prov
-       in (next-store, next-prov)) (store, prov) triples
+       in (next-store, next-prov)
+      (s1, p1) = foldl accumulate (store, prov) triples
+  in (s1, p1, (final.eval-fns).query-exhausted)
 
 -- Populate provenance entries for compile-time nullary `query` definitions in an SCC.
 populate-compile-query-prov:
   MetaFnEnv ->
-  (String -> Option String) ->
   String ->
   Span ->
   String ->
-  Expr ->
+  ir/Program ->
   MetaTableStore ->
   RelProvenanceStore ->
-  RelProvenanceStore
-populate-compile-query-prov fn-env resolve-rel mname sp qkey body store prov =
+  (RelProvenanceStore, Bool)
+populate-compile-query-prov fn-env mname sp qkey body store prov =
   let st = MetaEvalState fn-env store (MetaSiteCtx mname sp)
       -- Seed temporary table view in `st` from already-discovered `qkey` provenance facts
       cur-entries = case hash-map/lookup qkey prov.rps-by-table of Some es -> es; None -> []
       cur-vals = map (\e -> e.rpe-fact) cur-entries
       temp-store = foldl (\acc v -> table-insert-val mname qkey v acc) store cur-vals
       st1 = MetaEvalState fn-env temp-store (MetaSiteCtx mname sp)
-      triples = eval-tracked-rows 20000 st1 resolve-rel prov (last-seg qkey) [TrackedEnv [] [] ""] body
-  in foldl (\p (v, rlbl, pids) -> record-prov-fact qkey v rlbl sp pids p) prov triples
+      (triples, final) = eval-tracked-rows 20000 st1 body prov (last-seg qkey) [TrackedEnv [] [] ""] (ir/root body)
+      next = foldl (\p (v, rlbl, pids) -> record-prov-fact qkey v rlbl sp pids p) prov triples
+  in (next, (final.eval-fns).query-exhausted)
 
 entry-to-proof-step-mv: List RelProvEntry -> RelProvEntry -> MetaVal
 entry-to-proof-step-mv all-entries e =

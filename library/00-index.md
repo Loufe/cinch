@@ -1,6 +1,6 @@
 # Standard library (`cinch/stdlib`)
 
-Standard library API reference extracted from checked compiler interfaces across **551 modules** and **21,583 indexed declarations**. Published under [`/packages/stdlib/`](/packages/stdlib/) alongside the [package catalogue](/packages/).
+Standard library API reference extracted from checked compiler interfaces across **551 modules** and **21,586 indexed declarations**. Published under [`/packages/stdlib/`](/packages/stdlib/) alongside the [package catalogue](/packages/).
 
 <form class="doc-hoogle-box" action="/packages/search/" method="get" role="search">
 <label for="lib-index-search">Search by symbol name or type signature</label>
@@ -207,7 +207,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [data/path](data/path.md) | 11 | Platform path values and composition/conversion operations used by filesystem and process APIs. |
 | [data/pe](data/pe.md) | 123 | Bounds-checked PE32, PE32+ and COFF binary parser for headers, data directories, sections, COFF symbols, imports and exports. |
 | [data/producer](data/producer.md) | 10 | Partial producer vocabulary, distinct from codata whose next observation is guaranteed productive. |
-| [data/query](data/query.md) | 54 | Relational `Query a` comprehensions, single- and composite-key `.rodata` CSR `by` probes, lazy semi-naive derivation provenance (`labeled`, `explain`, `ProofTrace`), monotone `Semilattice` summaries, stratified groupings, and Magic-Set/WCOJ fixed-point solvers. |
+| [data/query](data/query.md) | 56 | Relational `Query a` comprehensions, single- and composite-key `.rodata` CSR `by` probes, lazy semi-naive derivation provenance (`labeled`, `explain`, `ProofTrace`), monotone `Semilattice` summaries, stratified groupings, and Magic-Set/WCOJ fixed-point solvers. |
 | [data/rand](data/rand.md) | 26 | Pseudorandom sources as values (PCG and ChaCha8) and their distributions: bounded integers, floats, permutations, ziggurat normal and exponential variates, and Zipf. |
 | [data/rational](data/rational.md) | 14 | Rational numbers with explicit denominator/error policy and arithmetic operations. |
 | [data/reflect](data/reflect.md) | 25 | Reflection handles for relational metaprogramming: module paths, source spans and the rule-site capability a `meta table` column or `meta fn` parameter names. |
@@ -227,7 +227,7 @@ Standard library API reference extracted from checked compiler interfaces across
 | [data/string-io](data/string-io.md) | 14 | In-memory string-oriented I/O utilities with explicit state and error results. |
 | [data/suffix-array](data/suffix-array.md) | 13 | Immutable O(n log n) suffix arrays over raw bytes with binary-search lookup, regex search and checked versioned binary serialization. |
 | [data/symbol](data/symbol.md) | 2 | Interned symbols: one word per name cell, identity equality, lexicographic spelling order, and String conversions. |
-| [data/table](data/table.md) | 53 | Phantom-moded relational tables (`Table Open a`, `Table Closed a`, `Table Equiv (a, a)`) and exhaustive `TotalTable k a` over `Finite k`, backed by `.rodata` static row arrays, Union-Find equivalence classes, and 1- or 2-column `XIDT` CSR hash indexes. |
+| [data/table](data/table.md) | 54 | Phantom-moded relational tables (`Table Open a`, `Table Closed a`, `Table Equiv (a, a)`) and exhaustive `TotalTable k a` over `Finite k`, backed by `.rodata` static row arrays, Union-Find equivalence classes, and 1- or 2-column `XIDT` CSR hash indexes. |
 | [data/target](data/target.md) | 9 | Target/platform and worker vocabulary used by the compiler-supported runtime and target examples. |
 | [data/tensor](data/tensor.md) | 5 | Immutable row-major tensors with checked runtime shapes of any rank. |
 | [data/time/arithmetic](data/time/arithmetic.md) | 33 | Calendar-aware spans applied to dates, wall-clock times, date-times and instants, with explicit overflow results. |

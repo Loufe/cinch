@@ -40,7 +40,7 @@ export IntoQuery, into-query
 export IntoQuery_Query, IntoQuery_List, IntoQuery_Option, IntoQuery_Set, IntoQuery_Table, IntoQuery_TotalTable
 export Semigroup_Query, Monoid_Query, Functor_Query, Applicative_Query, Monad_Query, Foldable_Query
 export empty, singleton, union, each, by, by-index, by-index2, by-index2-pair
-export by-csr, one-by-csr, by-csr2, one-by-csr2, guard
+export by-csr, one-by-index, one-by-index2-pair, one-by-csr, by-csr2, one-by-csr2, guard
 export any?, none?, count, one, to-list, to-set
 export min, max, fold, fold-widen, group-by, sort-by
 export solve-nullary-fixpoint, solve-nullary-fixpoint-named
@@ -385,18 +385,30 @@ by-index2-pair col hk1 hk2 proj1 proj2 want tbl = case want of
 by-csr: forall mode a k. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> Table mode a -> Query a
 by-csr col kh proj want tbl = mk-query (probe-csr col kh proj want tbl)
 
--- Specialized zero-list-allocation O(1) single-row `.rodata` lookup.
+-- A fused first match evaluates the key once. Only the matching row is
+-- projected. The compiler admits identity and direct field projections.
+one-by-index: forall mode a k b. (ek: Eq k) => String -> (k -> U64) -> (a -> k) -> k -> (a -> b) -> Table mode a -> Option b
+one-by-index col hash-key proj want project tbl =
+  one-by-csr col (hash-key want) proj want project tbl
+
+-- Explicit first match with a precomputed hash, without a result list.
 one-by-csr: forall mode a k b. (ek: Eq k) => String -> U64 -> (a -> k) -> k -> (a -> b) -> Table mode a -> Option b
 one-by-csr col kh proj want map-fn tbl = case probe-csr-one col kh proj want tbl of
   None -> None
   Some row -> Some (map-fn row)
 
--- Specialized O(1) composite 2-column `.rodata` / CSR hash-indexed probe (zero tuple allocation).
+-- Composite probe using both keys for equality checks.
 by-csr2: forall mode a k1 k2. (ek1: Eq k1, ek2: Eq k2) =>
   String -> U64 -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> Table mode a -> Query a
 by-csr2 col kh proj1 want1 proj2 want2 tbl = mk-query (probe-csr2 col kh proj1 want1 proj2 want2 tbl)
 
--- Specialized zero-allocation single-row composite 2-column `.rodata` lookup.
+-- Evaluate the pair once, then probe only until both keys match.
+one-by-index2-pair: forall mode a k1 k2 b. (ek1: Eq k1, ek2: Eq k2) =>
+  String -> (k1 -> U64) -> (k2 -> U64) -> (a -> k1) -> (a -> k2) -> (k1, k2) -> (a -> b) -> Table mode a -> Option b
+one-by-index2-pair col hk1 hk2 proj1 proj2 want project tbl = case want of
+  (w1, w2) -> one-by-csr2 col (csr-hash-pair (hk1 w1) (hk2 w2)) proj1 w1 proj2 w2 project tbl
+
+-- First composite match with a precomputed hash.
 one-by-csr2: forall mode a k1 k2 b. (ek1: Eq k1, ek2: Eq k2) =>
   String -> U64 -> (a -> k1) -> k1 -> (a -> k2) -> k2 -> (a -> b) -> Table mode a -> Option b
 one-by-csr2 col kh proj1 want1 proj2 want2 map-fn tbl =
@@ -430,7 +442,7 @@ any? src = case query-rows (into-query src) of
   Nil -> False
   Cons _ _ -> True
 
--- Stratified negated existential check (compiles to O(1) anti-join).
+-- Stratified negated existential check over the input rows.
 none?: forall f a. (iq: IntoQuery f) => f a -> Bool
 none? src = case query-rows (into-query src) of
   Nil -> True

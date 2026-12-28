@@ -4,8 +4,8 @@
 -- (`meta/attr`), `.rodata` `XIDT` CSR hash-index emission, and LSP inspection.
 
 import cinch/ast (Expr, Pat, TypeExpr)
+import cinch/rel/ir as ir
 import data/bytes
-import data/hash-map (HashMap)
 import data/list (List)
 import data/option (Option)
 import text/lex/token (Span)
@@ -16,11 +16,11 @@ export TableKind (..), TableDefInfo (..), MetaInsertInfo (..)
 export TypedAttrDef (..), TypedAttrAttachment (..)
 export CsrKeyScalar (..), CsrIndexEntry (..), DenseKeyShape (..), IndexedTableSpec (..)
 export RelTableSummary (..), RelCsrProbeSite (..), RelInspectionReport (..)
-export ProbeScope (..), IndexProbe (..)
+export Demand (..), IndexProbe (..), Access (..)
 
 -- Dependency polarity in the relational precedence graph:
 -- `EdgePos` for monotone operations (`<-`, `each`, `by`, `<>`, `any?`, `min`, `max`, `fold`);
--- `EdgeNeg` for stratified non-monotone barriers (`none?`, `count`, `group-by`, `sort-by`, `to-list`, `to-set`).
+-- `EdgeNeg` for stratified non-monotone barriers (`none?`, `one`, `count`, `group-by`, `sort-by`, `to-list`, `to-set`).
 data EdgePolarity
   | EdgePos: EdgePolarity
   | EdgeNeg: EdgePolarity
@@ -54,7 +54,7 @@ data QueryDefInfo = {
   qd-span: Span,
   qd-sig: Option TypeExpr,
   qd-pats: List Pat,
-  qd-body: Expr,
+  qd-program: ir/Program,
   qd-summary: QuerySummaryKind,
 }
 
@@ -177,17 +177,24 @@ data RelInspectionReport = {
   rir-csr-probes: List RelCsrProbeSite,
 }
 
--- Directly imported query/table operators and table bindings available to the planner.
-data ProbeScope = {
-  probe-by-names: List String,
-  probe-lookup-total-names: List String,
-  probe-equiv-rep-names: List String,
-  probe-same-equiv-names: List String,
-  probe-tables: HashMap String String,
+-- A whole-row key never aliases a record label. The empty string is its
+-- encoding only at the XIDT boundary, where field names are nonempty.
+data Demand
+  | AllMatches: Demand
+  | FirstMatch: Expr -> Demand
+  | Membership: Demand
+
+data IndexProbe = {
+  ip-span: Span,
+  ip-table-key: String,
+  ip-column: ir/Key,
+  ip-demand: Demand,
+  ip-project: Expr,
+  ip-want: Expr,
+  ip-source: Expr,
 }
 
--- Preserve the source expressions through single-column and composite 2-column
--- `.rodata` CSR discovery and lowering.
-data IndexProbe
-  | ProbeSingle: Span -> String -> String -> String -> Expr -> Expr -> IndexProbe
-  | ProbePair: Span -> String -> String -> String -> String -> Expr -> Expr -> IndexProbe
+data Access
+  | Scan: String -> Access
+  | Indexed: IndexProbe -> CsrIndexEntry -> Expr -> Access
+  | Direct: Span -> String -> String -> Expr -> Access

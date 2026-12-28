@@ -789,16 +789,33 @@ fn push_unique_val(vec: &mut Vec<RelVal>, v: RelVal) -> bool {
 // 1. Polarity-aware dependency extraction & Tarjan SCC stratification
 // ---------------------------------------------------------------------------
 
+struct HelperBodies<'a> {
+    definitions: &'a HashMap<String, Vec<Equation>>,
+    scopes: &'a HashMap<String, ValueScope>,
+    resolve: &'a dyn Fn(&str, &str) -> Option<String>,
+}
+
 #[derive(Clone)]
 struct EdgeScope<'a> {
     bindings: &'a ValueScope,
     node: &'a dyn Fn(&str) -> Option<String>,
     locals: Vec<Name>,
+    helpers: Option<&'a HelperBodies<'a>>,
+    active: Vec<String>,
+    arguments: HashMap<String, Vec<RelEdge>>,
 }
 
 impl<'a> EdgeScope<'a> {
     fn new(bindings: &'a ValueScope, node: &'a dyn Fn(&str) -> Option<String>) -> Self {
-        Self { bindings, node, locals: Vec::new() }
+        Self {
+            bindings, node, locals: Vec::new(), helpers: None,
+            active: Vec::new(), arguments: HashMap::new(),
+        }
+    }
+
+    fn with_helpers(mut self, helpers: &'a HelperBodies<'a>) -> Self {
+        self.helpers = Some(helpers);
+        self
     }
 
     fn bind(&mut self, pat: &Pat) {
@@ -814,20 +831,25 @@ impl<'a> EdgeScope<'a> {
     }
 
     fn is_local(&self, raw: &str) -> bool {
-        self.locals.iter().rev().any(|name| name.text == raw)
+        self.arguments.contains_key(raw) || self.locals.iter().rev().any(|name| name.text == raw)
     }
 
     fn referenced_node(&self, raw: &str) -> Option<String> {
         if self.is_local(raw) { None } else { (self.node)(raw) }
     }
 
-    fn barrier(&self, raw: &str) -> Option<&str> {
+    fn barrier(&self, raw: &str, arity: usize) -> Option<&str> {
         if self.is_local(raw) {
             return None;
         }
-        let member = self.bindings.get(raw)?.strip_prefix("data/query/")?;
-        match member {
-            "none?" | "count" | "group-by" | "sort-by" | "to-list" | "to-set" | "one" => Some(member),
+        let key = self.bindings.get(raw)?;
+        if key == "data/table/member" && arity == 2 {
+            return Some("member");
+        }
+        let member = key.strip_prefix("data/query/")?;
+        match (member, arity) {
+            ("none?" | "count" | "to-list" | "to-set" | "one", 1)
+            | ("group-by" | "sort-by", 2) => Some(member),
             _ => None,
         }
     }
@@ -881,6 +903,55 @@ fn extract_query_edges(q: &QueryDefInfo, scope: &EdgeScope<'_>, out: &mut Vec<Re
     extract_rel_edges(&q.key, &inner, Polarity::Pos, "query", &q.body, out);
 }
 
+// Follow saturated, first-order source helpers only. Actual arguments retain
+// their caller spans. Captured references resolve in the defining module.
+fn helper_edges(
+    owner: &str,
+    scope: &EdgeScope<'_>,
+    raw: &str,
+    args: &[&Term],
+    pol: Polarity,
+    via: &str,
+    out: &mut Vec<RelEdge>,
+) -> Option<()> {
+    let helpers = scope.helpers?;
+    if scope.is_local(raw) || scope.referenced_node(raw).is_some() {
+        return None;
+    }
+    let key = scope.bindings.get(raw)?;
+    let eqs = helpers.definitions.get(key)?;
+    let (home, _) = key.rsplit_once('/')?;
+    if scope.active.contains(key) || !eqs.iter().any(|eq| eq.pats.len() == args.len()) {
+        return None;
+    }
+    let mut operands = Vec::new();
+    for arg in args {
+        let mut reads = Vec::new();
+        extract_rel_edges(owner, scope, pol, via, arg, &mut reads);
+        out.extend(reads.iter().cloned());
+        operands.push(reads);
+    }
+    let resolve = |name: &str| (helpers.resolve)(home, name);
+    for eq in eqs.iter().filter(|eq| eq.pats.len() == args.len()) {
+        let mut inner = EdgeScope::new(helpers.scopes.get(home)?, &resolve).with_helpers(helpers);
+        inner.active.clone_from(&scope.active);
+        inner.active.push(key.clone());
+        for (pat, reads) in eq.pats.iter().zip(&operands) {
+            let mut names = Vec::new();
+            crate::ast::pat_names(pat, &mut names);
+            for name in names {
+                inner.arguments.insert(name.text, reads.clone());
+            }
+        }
+        extract_local_edges(owner, &mut inner, pol, via, &eq.locals, false, out);
+        if let Some(guard) = &eq.guard {
+            extract_rel_edges(owner, &inner, pol, via, guard, out);
+        }
+        extract_rel_edges(owner, &inner, pol, via, &eq.body, out);
+    }
+    Some(())
+}
+
 #[crate::grows_stack]
 fn extract_rel_edges(
     owner_key: &str,
@@ -892,7 +963,22 @@ fn extract_rel_edges(
 ) {
     let (head, args) = flatten_call(term);
     if let Some(hname) = head_var_name(head) {
-        if let Some(next_via) = scope.barrier(&hname).filter(|_| !args.is_empty()) {
+        if helper_edges(owner_key, scope, &hname, &args, pol, via, out).is_some() {
+            return;
+        }
+        let not = !scope.is_local(&hname)
+            && scope.bindings.get(&hname).map_or(hname == "not", |key| key == "data/bool/not");
+        if not && args.len() == 1 {
+            let arg = args[0];
+            let (inner, operands) = flatten_call(arg);
+            if operands.len() == 1 && head_var_name(inner).is_some_and(|name| {
+                !scope.is_local(&name) && scope.bindings.get(&name).is_some_and(|k| k == "data/query/any?")
+            }) {
+                extract_rel_edges(owner_key, scope, Polarity::Neg, "not (any? ...)", arg, out);
+                return;
+            }
+        }
+        if let Some(next_via) = scope.barrier(&hname, args.len()) {
             for a in args {
                 extract_rel_edges(owner_key, scope, Polarity::Neg, next_via, a, out);
             }
@@ -902,6 +988,18 @@ fn extract_rel_edges(
     match term {
         Term::Var(vp) => {
             let raw = var_path_string(vp);
+            if let Some(reads) = scope.arguments.get(&raw) {
+                if !scope.locals.iter().any(|name| name.text == raw) {
+                    out.extend(reads.iter().cloned().map(|mut edge| {
+                        if pol == Polarity::Neg {
+                            edge.pol = pol;
+                            edge.via = via.to_owned();
+                        }
+                        edge
+                    }));
+                }
+                return;
+            }
             if let Some(dep) = scope.referenced_node(&raw) {
                 out.push(RelEdge {
                     from: owner_key.to_string(),
@@ -2424,9 +2522,20 @@ struct EvalCtx<'a> {
     prov: Option<&'a RelProvenanceStore>,
     query_memo: HashMap<(String, Vec<RelVal>), RelVal>,
     query_active: HashSet<(String, Vec<RelVal>)>,
+    query_exhausted: bool,
 }
 
 impl<'a> EvalCtx<'a> {
+    fn require_convergence(&self, span: Span) -> Result<()> {
+        if self.query_exhausted {
+            return Err(Error::at(
+                span,
+                format!("E-META-CONVERGENCE: recursive query still growing after {META_ROUND_LIMIT} rounds"),
+            ));
+        }
+        Ok(())
+    }
+
     fn eval(&mut self, fuel: usize, mod_name: &str, env: &[(String, RelVal)], term: &Term) -> RelVal {
         if fuel == 0 {
             return RelVal::Unit;
@@ -2787,9 +2896,10 @@ impl<'a> EvalCtx<'a> {
         }
 
         // Outermost demand: iterate all demanded cells in `query_memo` to fixed point!
-        for _round in 0..128 {
+        for round in 1..=META_ROUND_LIMIT {
             let keys: Vec<(String, Vec<RelVal>)> = self.query_memo.keys().cloned().collect();
             let mut changed = false;
+            let before = keys.len();
             for k in keys {
                 let Some(qd) = self.query_defs.get(&k.0).cloned() else {
                     continue;
@@ -2801,8 +2911,11 @@ impl<'a> EvalCtx<'a> {
                     changed = true;
                 }
             }
-            if !changed {
+            if !changed && self.query_memo.len() == before {
                 break;
+            }
+            if round == META_ROUND_LIMIT {
+                self.query_exhausted = true;
             }
         }
         self.query_memo.get(&cell).cloned().unwrap_or(RelVal::Unit)
@@ -3038,6 +3151,9 @@ impl<'a> EvalCtx<'a> {
             }
             ("any?", [src]) => RelVal::Bool(!coerce_val_to_rows(src.clone()).is_empty()),
             ("none?", [src]) => RelVal::Bool(coerce_val_to_rows(src.clone()).is_empty()),
+            ("member", [want, src]) if name == "data/table/member" => {
+                RelVal::Bool(coerce_val_to_rows(src.clone()).contains(want))
+            }
             ("count", [src]) => {
                 let mut distinct = Vec::new();
                 for row in coerce_val_to_rows(src.clone()) {
@@ -4301,100 +4417,24 @@ fn collect_pat_vars(pat: &Pat, out: &mut HashSet<String>) {
 
 // Preserve do-block order and the source equality constraints. Selecting a
 // physical join here would introduce new typeclass requirements before checking.
-fn return_type_head(ty: &Type) -> &str {
-    match ty {
-        Type::Forall(_, b, _)
-        | Type::Constraint(_, b, _)
-        | Type::Fun { res: b, .. }
-        | Type::DepFun(_, _, _, b, _)
-        | Type::Comp(_, b, _) => return_type_head(b),
-        Type::App(h, _, _) => return_type_head(h),
-        Type::Con(cp, _) => cp.segments.last().map(|s| s.text.as_str()).unwrap_or(""),
-        _ => "",
+fn classify_query_summary(bindings: &ValueScope, pats: &[Pat], body: &Term) -> QuerySummaryKind {
+    let (head, args) = flatten_call(body);
+    let Some(raw) = head_var_name(head) else { return QuerySummaryKind::Rel };
+    let mut bound = HashSet::new();
+    for pat in pats {
+        collect_pat_vars(pat, &mut bound);
     }
-}
-
-#[crate::grows_stack]
-fn find_fold_widen_args(term: &Term) -> Option<(Term, Term)> {
-    let (head, args) = flatten_call(term);
-    if is_named_call("fold-widen", head) && args.len() >= 2 {
-        return Some((args[0].clone(), args[1].clone()));
+    if bound.contains(&raw) {
+        return QuerySummaryKind::Rel;
     }
-    match term {
-        Term::App(f, a, _) => find_fold_widen_args(f).or_else(|| a.iter().find_map(find_fold_widen_args)),
-        Term::If { cond, then, els, .. } => find_fold_widen_args(cond)
-            .or_else(|| find_fold_widen_args(then))
-            .or_else(|| find_fold_widen_args(els)),
-        Term::Case(_, alts, _) => alts
-            .iter()
-            .find_map(|a| a.as_arm().and_then(|arm| find_fold_widen_args(&arm.body))),
-        Term::Let(_, b, _) | Term::Letrec(_, b, _) => find_fold_widen_args(b),
-        _ => None,
-    }
-}
-
-#[crate::grows_stack]
-fn term_mentions_call(want: &str, term: &Term) -> bool {
-    match term {
-        Term::Var(vp) => last_seg(&var_path_string(vp)) == want,
-        Term::App(f, args, _) => {
-            term_mentions_call(want, f) || args.iter().any(|a| term_mentions_call(want, a))
+    match (bindings.get(&raw).map(String::as_str), args.as_slice()) {
+        (Some("data/query/max"), [_]) => QuerySummaryKind::Max,
+        (Some("data/query/min"), [_]) => QuerySummaryKind::Min,
+        (Some("data/query/fold"), [_]) => QuerySummaryKind::Fold,
+        (Some("data/query/fold-widen"), [thr, wfn, _]) => {
+            QuerySummaryKind::FoldWiden((*thr).clone(), (*wfn).clone())
         }
-        Term::Lam(_, b, _)
-        | Term::Ann(b, _, _)
-        | Term::Neg(b, _)
-        | Term::Proj(b, _, _)
-        | Term::TypeApp(b, _, _) => term_mentions_call(want, b),
-        Term::Let(ds, b, _) | Term::Letrec(ds, b, _) => {
-            ds.iter().any(|ld| match ld {
-                LocalDecl::Eq { body, .. }
-                | LocalDecl::Bind { body, .. }
-                | LocalDecl::Lazy { body, .. } => term_mentions_call(want, body),
-                LocalDecl::Sig { .. } => false,
-            }) || term_mentions_call(want, b)
-        }
-        Term::If { cond, then, els, .. } => {
-            term_mentions_call(want, cond)
-                || term_mentions_call(want, then)
-                || term_mentions_call(want, els)
-        }
-        Term::Case(scrut, alts, _) => {
-            term_mentions_call(want, scrut)
-                || alts
-                    .iter()
-                    .any(|a| a.as_arm().is_some_and(|arm| term_mentions_call(want, &arm.body)))
-        }
-        Term::Do { stmts, .. } => stmts.iter().any(|s| match s {
-            DoStmt::Bind { term: t, .. }
-            | DoStmt::Using { term: t, .. }
-            | DoStmt::Expr { term: t, .. } => term_mentions_call(want, t),
-            _ => false,
-        }),
-        _ => false,
-    }
-}
-
-fn classify_query_summary(sig: Option<&Type>, body: &Term) -> QuerySummaryKind {
-    if let Some((thr, wfn)) = find_fold_widen_args(body) {
-        return QuerySummaryKind::FoldWiden(thr, wfn);
-    }
-    let ret_head = sig.map(return_type_head);
-    if ret_head == Some("Query") {
-        QuerySummaryKind::Rel
-    } else if ret_head == Some("Option") {
-        if term_mentions_call("max", body) && !term_mentions_call("min", body) {
-            QuerySummaryKind::Max
-        } else {
-            QuerySummaryKind::Min
-        }
-    } else if term_mentions_call("fold", body) {
-        QuerySummaryKind::Fold
-    } else if term_mentions_call("max", body) {
-        QuerySummaryKind::Max
-    } else if term_mentions_call("min", body) {
-        QuerySummaryKind::Min
-    } else {
-        QuerySummaryKind::Rel
+        _ => QuerySummaryKind::Rel,
     }
 }
 
@@ -5066,7 +5106,7 @@ fn lower_local_decls(bindings: &ValueScope, decls: &[LocalDecl]) -> Result<Vec<L
             if let Some(raw_inner) = unwrapped {
                 let inner = lower_term_local_queries(bindings, raw_inner)?;
                 let sig = sigs.get(&name.text).cloned();
-                let summary = classify_query_summary(sig.as_ref(), &inner);
+                let summary = classify_query_summary(bindings, pats, &inner);
                 qdefs.push(QueryDefInfo {
                     mod_name: "<local>".into(),
                     name: name.text.clone(),
@@ -5362,7 +5402,7 @@ fn collect_module_query_defs(m: &Module) -> Vec<QueryDefInfo> {
             )
         };
         let sig = sigs.get(&nm).cloned();
-        let summary = classify_query_summary(sig.as_ref(), &body);
+        let summary = QuerySummaryKind::Rel;
         out.push(QueryDefInfo {
             mod_name: mname.clone(),
             name: nm.clone(),
@@ -6431,12 +6471,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         }
     }
 
-    let qdef_map: HashMap<String, QueryDefInfo> = all_qdefs
-        .iter()
-        .map(|q| (q.key.clone(), q.clone()))
-        .collect();
     let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
-    for key in fn_defs.keys().chain(qdef_map.keys()) {
+    for key in fn_defs.keys().chain(all_qdefs.iter().map(|q| &q.key)) {
         if let Some((owner, name)) = key.rsplit_once('/') {
             members.entry(owner).or_default().push(name);
         }
@@ -6465,6 +6501,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             "max",
             "group-by",
             "sort-by",
+            "fold",
+            "fold-widen",
             "labeled",
             "explain",
             "explain-all",
@@ -6495,8 +6533,16 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             "member",
         ],
     );
+    members.entry("data/bool").or_default().push("not");
     let values: HashMap<_, _> = modules.iter()
         .map(|m| (m.name.text.clone(), value_scope(m, &members)))
+        .collect();
+    for q in &mut all_qdefs {
+        q.summary = classify_query_summary(&values[&q.mod_name], &q.pats, &q.body);
+    }
+    let qdef_map: HashMap<String, QueryDefInfo> = all_qdefs
+        .iter()
+        .map(|q| (q.key.clone(), q.clone()))
         .collect();
     // Insert targets, attributes and indexing require a table. Keep the
     // resolved definition, including its owner, when projecting that subset.
@@ -6528,23 +6574,6 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 let rows = load_json_table_rows(scx, &td.mod_name, rel_path, td.span)?;
                 for r in &rows {
                     prov.record_fact(&td.key, r.clone(), "table/from-json", td.span, Vec::new());
-                }
-                store.insert(td.key.clone(), rows);
-            }
-            TableKind::FromList(list_e) => {
-                let mut ecx = EvalCtx {
-                    store: &store,
-                    values: &values,
-                    fn_defs: &fn_defs,
-                    query_defs: &qdef_map,
-                    total_keys: None,
-                    prov: None,
-                    query_memo: HashMap::new(),
-                    query_active: HashSet::new(),
-                };
-                let rows = coerce_val_to_rows(ecx.eval(16_000, &td.mod_name, &[], list_e));
-                for r in &rows {
-                    prov.record_fact(&td.key, r.clone(), "table/from-list", td.span, Vec::new());
                 }
                 store.insert(td.key.clone(), rows);
             }
@@ -6644,6 +6673,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             prov: None,
             query_memo: HashMap::new(),
             query_active: HashSet::new(),
+            query_exhausted: false,
         };
         let val_rv = ecx.eval(16_000, &site.mod_name, &[], &payload_term);
         let mem_rv = match &site.member {
@@ -6759,30 +6789,32 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         values.get(mname)?.get(raw).filter(|key| q_keys.contains(*key)).cloned()
     };
 
+    let helpers = HelperBodies { definitions: &fn_defs, scopes: &values, resolve: &resolve_meta_node };
     let mut meta_edges: Vec<RelEdge> = Vec::new();
     for mi in &inserts {
         if let Some(tk) = &mi.tbl_key {
             let res = |raw: &str| resolve_meta_node(&mi.mod_name, raw);
-            let scope = EdgeScope::new(&values[&mi.mod_name], &res);
+            let scope = EdgeScope::new(&values[&mi.mod_name], &res).with_helpers(&helpers);
             extract_rel_edges(tk, &scope, Polarity::Pos, "meta insert", &mi.rows_term, &mut meta_edges);
         }
     }
     for td in &tables {
         match &td.kind {
-            TableKind::Close(src_e) => {
+            TableKind::Close(src_e) | TableKind::FromList(src_e) => {
                 let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
-                let scope = EdgeScope::new(&values[&td.mod_name], &res);
-                extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close", src_e, &mut meta_edges);
+                let scope = EdgeScope::new(&values[&td.mod_name], &res).with_helpers(&helpers);
+                let via = if matches!(td.kind, TableKind::Close(_)) { "table/close" } else { "table/from-list" };
+                extract_rel_edges(&td.key, &scope, Polarity::Pos, via, src_e, &mut meta_edges);
             }
             TableKind::CloseTotal(proj_e, src_e) => {
                 let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
-                let scope = EdgeScope::new(&values[&td.mod_name], &res);
+                let scope = EdgeScope::new(&values[&td.mod_name], &res).with_helpers(&helpers);
                 extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close-total", proj_e, &mut meta_edges);
                 extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close-total", src_e, &mut meta_edges);
             }
             TableKind::EquivFromPairs(pairs_e) => {
                 let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
-                let scope = EdgeScope::new(&values[&td.mod_name], &res);
+                let scope = EdgeScope::new(&values[&td.mod_name], &res).with_helpers(&helpers);
                 extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/equiv-from-pairs", pairs_e, &mut meta_edges);
             }
             _ => {}
@@ -6790,7 +6822,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     }
     for qd in &all_qdefs {
         let res = |raw: &str| resolve_meta_node(&qd.mod_name, raw);
-        let scope = EdgeScope::new(&values[&qd.mod_name], &res);
+        let scope = EdgeScope::new(&values[&qd.mod_name], &res).with_helpers(&helpers);
         extract_query_edges(qd, &scope, &mut meta_edges);
     }
 
@@ -6871,6 +6903,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         prov: Some(&prov),
                         query_memo: HashMap::new(),
                         query_active: HashSet::new(),
+                        query_exhausted: false,
                     };
                     let init_env = [TrackedEnv {
                         vars: Vec::new(),
@@ -6883,7 +6916,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         mi.span.line(),
                         mi.span.col()
                     );
-                    eval_tracked_rows(
+                    let rows = eval_tracked_rows(
                         24_000,
                         &mut ecx,
                         &mi.mod_name,
@@ -6892,7 +6925,9 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         &default_lbl,
                         &init_env,
                         &mi.rows_term,
-                    )
+                    );
+                    ecx.require_convergence(mi.span)?;
+                    rows
                 };
 
                 if equiv_keys.contains(tk) {
@@ -6954,6 +6989,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         prov: Some(&prov),
                         query_memo: HashMap::new(),
                         query_active: HashSet::new(),
+                        query_exhausted: false,
                     };
                     let init_env = [TrackedEnv {
                         vars: Vec::new(),
@@ -6961,7 +6997,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         label: String::new(),
                     }];
                     let body = wrap_locals_into_body(qd.span, &qd.locals, qd.body.clone());
-                    eval_tracked_rows(
+                    let rows = eval_tracked_rows(
                         24_000,
                         &mut ecx,
                         &qd.mod_name,
@@ -6970,7 +7006,9 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                         &qd.name,
                         &init_env,
                         &body,
-                    )
+                    );
+                    ecx.require_convergence(qd.span)?;
+                    rows
                 };
                 let prev_len = prov.entries.len();
                 for (r, rlbl, pids) in triples {
@@ -6986,7 +7024,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     continue;
                 }
                 match &td.kind {
-                    TableKind::Close(src_e) => {
+                    TableKind::Close(src_e) | TableKind::FromList(src_e) => {
                         let triples = {
                             let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
                             let mut ecx = EvalCtx {
@@ -6998,22 +7036,25 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                                 prov: Some(&prov),
                                 query_memo: HashMap::new(),
                                 query_active: HashSet::new(),
+                                query_exhausted: false,
                             };
                             let init_env = [TrackedEnv {
                                 vars: Vec::new(),
                                 pids: Vec::new(),
                                 label: String::new(),
                             }];
-                            eval_tracked_rows(
+                            let rows = eval_tracked_rows(
                                 24_000,
                                 &mut ecx,
                                 &td.mod_name,
                                 &res,
                                 &prov,
-                                "table/close",
+                                if matches!(td.kind, TableKind::Close(_)) { "table/close" } else { "table/from-list" },
                                 &init_env,
                                 src_e,
-                            )
+                            );
+                            ecx.require_convergence(td.span)?;
+                            rows
                         };
                         let bucket = store.entry(td.key.clone()).or_default();
                         for (r, rlbl, pids) in triples {
@@ -7034,8 +7075,11 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                                 prov: Some(&prov),
                                 query_memo: HashMap::new(),
                                 query_active: HashSet::new(),
+                                query_exhausted: false,
                             };
-                            coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], pairs_e))
+                            let rows = coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], pairs_e));
+                            ecx.require_convergence(td.span)?;
+                            rows
                         };
                         let uf = equiv_ufs.entry(td.key.clone()).or_default();
                         if uf.union_rows(&rows) {
@@ -7064,6 +7108,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                                 prov: Some(&prov),
                                 query_memo: HashMap::new(),
                                 query_active: HashSet::new(),
+                                query_exhausted: false,
                             };
                             let raw_rows =
                                 coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], src_e));
@@ -7072,6 +7117,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                                 .iter()
                                 .map(|r| ecx.apply_val(8_000, &td.mod_name, pfn.clone(), r.clone()))
                                 .collect();
+                            ecx.require_convergence(td.span)?;
                             (ks, raw_rows)
                         };
                         let bucket = store.entry(td.key.clone()).or_default();
@@ -7127,6 +7173,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                     prov: Some(&prov),
                     query_memo: HashMap::new(),
                     query_active: HashSet::new(),
+                    query_exhausted: false,
                 };
                 let src_rows = coerce_val_to_rows(ecx.eval(24_000, &td.mod_name, &[], src_e));
                 let pfn = ecx.eval(16_000, &td.mod_name, &[], proj_e);
@@ -7196,6 +7243,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 prov: Some(&prov),
                 query_memo: HashMap::new(),
                 query_active: HashSet::new(),
+                query_exhausted: false,
             };
             let kfn = ecx.eval(16_000, &td.mod_name, &[], key_e);
             let mut seen: Vec<(RelVal, RelVal)> = Vec::new();
@@ -7319,13 +7367,10 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     let mut q_lowered: HashMap<String, (Vec<Pat>, Term)> = HashMap::new();
     if !all_qdefs.is_empty() {
         let all_qkeys: Vec<String> = all_qdefs.iter().map(|q| q.key.clone()).collect();
-        let mut q_edges = Vec::new();
-        for q in &all_qdefs {
-            let bindings = &values[&q.mod_name];
-            let resolve_q = |raw: &str| bindings.get(raw).filter(|key| q_keys.contains(*key)).cloned();
-            let scope = EdgeScope::new(bindings, &resolve_q);
-            extract_query_edges(q, &scope, &mut q_edges);
-        }
+        let q_edges: Vec<_> = meta_edges.iter()
+            .filter(|e| q_keys.contains(&e.from) && q_keys.contains(&e.to))
+            .cloned()
+            .collect();
         let q_sccs = stratify_graph(&all_qkeys, &q_edges);
         check_stratification("E-QUERY-STRATIFY", &q_sccs, &q_edges)?;
         for scc in &q_sccs {
