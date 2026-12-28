@@ -744,19 +744,96 @@ fn push_unique_val(vec: &mut Vec<RelVal>, v: RelVal) -> bool {
 // 1. Polarity-aware dependency extraction & Tarjan SCC stratification
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct EdgeScope<'a> {
     bindings: &'a ValueScope,
     node: &'a dyn Fn(&str) -> Option<String>,
+    locals: Vec<Name>,
 }
 
-impl EdgeScope<'_> {
+impl<'a> EdgeScope<'a> {
+    fn new(bindings: &'a ValueScope, node: &'a dyn Fn(&str) -> Option<String>) -> Self {
+        Self { bindings, node, locals: Vec::new() }
+    }
+
+    fn bind(&mut self, pat: &Pat) {
+        crate::ast::pat_names(pat, &mut self.locals);
+    }
+
+    fn with_params(&self, pats: &[Pat]) -> Self {
+        let mut inner = self.clone();
+        for pat in pats {
+            inner.bind(pat);
+        }
+        inner
+    }
+
+    fn is_local(&self, raw: &str) -> bool {
+        self.locals.iter().rev().any(|name| name.text == raw)
+    }
+
+    fn referenced_node(&self, raw: &str) -> Option<String> {
+        if self.is_local(raw) { None } else { (self.node)(raw) }
+    }
+
     fn barrier(&self, raw: &str) -> Option<&str> {
+        if self.is_local(raw) {
+            return None;
+        }
         let member = self.bindings.get(raw)?.strip_prefix("data/query/")?;
         match member {
             "none?" | "count" | "group-by" | "sort-by" | "to-list" | "to-set" | "one" => Some(member),
             _ => None,
         }
     }
+}
+
+/// Strict bindings see earlier definitions. Memo bodies and recursive
+/// groups see the entire group. Only the continuation inherits the new names.
+fn extract_local_edges(
+    owner: &str,
+    scope: &mut EdgeScope<'_>,
+    pol: Polarity,
+    via: &str,
+    decls: &[LocalDecl],
+    recursive: bool,
+    out: &mut Vec<RelEdge>,
+) {
+    let mut all = scope.clone();
+    for decl in decls {
+        match decl {
+            LocalDecl::Eq { name, .. } => all.locals.push(name.clone()),
+            LocalDecl::Bind { pat, .. } => all.bind(pat),
+            LocalDecl::Lazy { pat, .. } => {
+                all.bind(pat);
+                scope.bind(pat);
+            }
+            LocalDecl::Sig { .. } => {}
+        }
+    }
+    for decl in decls {
+        let visible = if recursive { &all } else { &*scope };
+        match decl {
+            LocalDecl::Eq { name, pats, body, .. } => {
+                extract_rel_edges(owner, &visible.with_params(pats), pol, via, body, out);
+                scope.locals.push(name.clone());
+            }
+            LocalDecl::Bind { pat, body, .. } => {
+                extract_rel_edges(owner, visible, pol, via, body, out);
+                scope.bind(pat);
+            }
+            LocalDecl::Lazy { body, .. } => extract_rel_edges(owner, &all, pol, via, body, out),
+            LocalDecl::Sig { .. } => {}
+        }
+    }
+}
+
+fn extract_query_edges(q: &QueryDefInfo, scope: &EdgeScope<'_>, out: &mut Vec<RelEdge>) {
+    let mut inner = scope.with_params(&q.pats);
+    if !q.locals.is_empty() {
+        extract_local_edges(&q.key, &mut inner, Polarity::Pos, "query", &q.locals, false, out);
+    }
+    extract_rel_edges(&q.key, &inner, Polarity::Pos, "query", &q.body, out);
 }
 
 #[crate::grows_stack]
@@ -780,7 +857,7 @@ fn extract_rel_edges(
     match term {
         Term::Var(vp) => {
             let raw = var_path_string(vp);
-            if let Some(dep) = (scope.node)(&raw) {
+            if let Some(dep) = scope.referenced_node(&raw) {
                 out.push(RelEdge {
                     from: owner_key.to_string(),
                     to: dep,
@@ -792,7 +869,7 @@ fn extract_rel_edges(
         }
         Term::Con(cp) => {
             let raw = con_path_string(cp);
-            if let Some(dep) = (scope.node)(&raw) {
+            if let Some(dep) = scope.referenced_node(&raw) {
                 out.push(RelEdge {
                     from: owner_key.to_string(),
                     to: dep,
@@ -808,8 +885,10 @@ fn extract_rel_edges(
                 extract_rel_edges(owner_key, scope, pol, via, x, out);
             }
         }
-        Term::Lam(_, b, _)
-        | Term::Ann(b, _, _)
+        Term::Lam(pats, b, _) => {
+            extract_rel_edges(owner_key, &scope.with_params(pats), pol, via, b, out);
+        }
+        Term::Ann(b, _, _)
         | Term::Neg(b, _)
         | Term::Proj(b, _, _)
         | Term::TypeApp(b, _, _)
@@ -817,15 +896,10 @@ fn extract_rel_edges(
             extract_rel_edges(owner_key, scope, pol, via, b, out);
         }
         Term::Let(ds, b, _) | Term::Letrec(ds, b, _) => {
-            for ld in ds {
-                if let LocalDecl::Eq { body, .. }
-                | LocalDecl::Bind { body, .. }
-                | LocalDecl::Lazy { body, .. } = ld
-                {
-                    extract_rel_edges(owner_key, scope, pol, via, body, out);
-                }
-            }
-            extract_rel_edges(owner_key, scope, pol, via, b, out);
+            let mut inner = scope.clone();
+            let recursive = matches!(term, Term::Letrec(..));
+            extract_local_edges(owner_key, &mut inner, pol, via, ds, recursive, out);
+            extract_rel_edges(owner_key, &inner, pol, via, b, out);
         }
         Term::If { cond, then, els, .. } => {
             extract_rel_edges(owner_key, scope, pol, via, cond, out);
@@ -836,10 +910,12 @@ fn extract_rel_edges(
             extract_rel_edges(owner_key, scope, pol, via, scrut, out);
             for alt in alts {
                 if let Some(arm) = alt.as_arm() {
+                    let mut inner = scope.clone();
+                    inner.bind(&arm.pat);
                     if let Some(g) = &arm.guard {
-                        extract_rel_edges(owner_key, scope, pol, via, g, out);
+                        extract_rel_edges(owner_key, &inner, pol, via, g, out);
                     }
-                    extract_rel_edges(owner_key, scope, pol, via, &arm.body, out);
+                    extract_rel_edges(owner_key, &inner, pol, via, &arm.body, out);
                 }
             }
         }
@@ -859,25 +935,21 @@ fn extract_rel_edges(
             }
         }
         Term::Do { stmts, .. } => {
-            for s in stmts {
-                match s {
-                    DoStmt::Bind { term: t, .. }
-                    | DoStmt::Using { term: t, .. }
-                    | DoStmt::Expr { term: t, .. } => {
-                        extract_rel_edges(owner_key, scope, pol, via, t, out);
+            let mut inner = scope.clone();
+            for statement in stmts {
+                match statement {
+                    DoStmt::Bind { pat, term, .. } | DoStmt::Using { pat, term, .. } => {
+                        extract_rel_edges(owner_key, &inner, pol, via, term, out);
+                        if let DoStmt::Using { close: Some(close), .. } = statement {
+                            extract_rel_edges(owner_key, &inner, pol, via, close, out);
+                        }
+                        inner.bind(pat);
                     }
                     DoStmt::Let { decls, .. } => {
-                        for ld in decls {
-                            if let LocalDecl::Eq { body, .. }
-                            | LocalDecl::Bind { body, .. }
-                            | LocalDecl::Lazy { body, .. } = ld
-                            {
-                                extract_rel_edges(owner_key, scope, pol, via, body, out);
-                            }
-                        }
+                        extract_local_edges(owner_key, &mut inner, pol, via, decls, false, out);
                     }
-                    DoStmt::Splice { body, .. } => {
-                        extract_rel_edges(owner_key, scope, pol, via, body, out);
+                    DoStmt::Expr { term, .. } | DoStmt::Splice { body: term, .. } => {
+                        extract_rel_edges(owner_key, &inner, pol, via, term, out);
                     }
                 }
             }
@@ -3670,7 +3742,7 @@ fn lower_local_decls(bindings: &ValueScope, decls: &[LocalDecl]) -> Result<Vec<L
         let mut edges = Vec::new();
         for q in &qdefs {
             let resolve_q = |raw: &str| qkeys.iter().find(|k| k.as_str() == raw).cloned();
-            extract_rel_edges(&q.key, &EdgeScope { bindings, node: &resolve_q }, Polarity::Pos, "query", &q.body, &mut edges);
+            extract_query_edges(q, &EdgeScope::new(bindings, &resolve_q), &mut edges);
         }
         let sccs = stratify_graph(&qkeys, &edges);
         check_stratification("E-QUERY-STRATIFY", &sccs, &edges)?;
@@ -4814,21 +4886,21 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     for mi in &inserts {
         if let Some(tk) = &mi.tbl_key {
             let res = |raw: &str| resolve_meta_node(&mi.mod_name, raw);
-            let scope = EdgeScope { bindings: &values[&mi.mod_name], node: &res };
+            let scope = EdgeScope::new(&values[&mi.mod_name], &res);
             extract_rel_edges(tk, &scope, Polarity::Pos, "meta insert", &mi.rows_term, &mut meta_edges);
         }
     }
     for td in &tables {
         if let TableKind::Close(src_e) = &td.kind {
             let res = |raw: &str| resolve_meta_node(&td.mod_name, raw);
-            let scope = EdgeScope { bindings: &values[&td.mod_name], node: &res };
+            let scope = EdgeScope::new(&values[&td.mod_name], &res);
             extract_rel_edges(&td.key, &scope, Polarity::Pos, "table/close", src_e, &mut meta_edges);
         }
     }
     for qd in &all_qdefs {
         let res = |raw: &str| resolve_meta_node(&qd.mod_name, raw);
-        let scope = EdgeScope { bindings: &values[&qd.mod_name], node: &res };
-        extract_rel_edges(&qd.key, &scope, Polarity::Pos, "query", &qd.body, &mut meta_edges);
+        let scope = EdgeScope::new(&values[&qd.mod_name], &res);
+        extract_query_edges(qd, &scope, &mut meta_edges);
     }
 
     let mut meta_nodes: Vec<String> = tables.iter().map(|t| t.key.clone()).collect();
@@ -5030,8 +5102,8 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         for q in &all_qdefs {
             let bindings = &values[&q.mod_name];
             let resolve_q = |raw: &str| bindings.get(raw).filter(|key| q_keys.contains(*key)).cloned();
-            let scope = EdgeScope { bindings, node: &resolve_q };
-            extract_rel_edges(&q.key, &scope, Polarity::Pos, "query", &q.body, &mut q_edges);
+            let scope = EdgeScope::new(bindings, &resolve_q);
+            extract_query_edges(q, &scope, &mut q_edges);
         }
         let q_sccs = stratify_graph(&all_qkeys, &q_edges);
         check_stratification("E-QUERY-STRATIFY", &q_sccs, &q_edges)?;

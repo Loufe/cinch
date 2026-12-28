@@ -176,3 +176,11 @@ fn aggregate_edges_follow_the_query_definition() {
     assert_runs_zero("ordinary_count");
     assert_refused_with("renamed_negative_cycle", "E-META-STRATIFY");
 }
+
+#[test]
+fn lexical_bindings_hide_relations_only_in_their_scope() {
+    assert_runs_zero("lexical_edges");
+    assert_runs_zero("lexical_operator");
+    assert_runs_zero("lexical_parameter");
+    assert_refused_with("lexical_initializer", "E-META-STRATIFY");
+}

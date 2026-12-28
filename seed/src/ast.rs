@@ -3727,7 +3727,7 @@ fn hyg_type_scoped(t: &Type, cx: &mut HygCx, sc: &mut HygScope) -> Result<Type> 
 }
 
 #[crate::grows_stack]
-fn pat_names(p: &Pat, names: &mut Vec<Name>) {
+pub(crate) fn pat_names(p: &Pat, names: &mut Vec<Name>) {
     match p {
         Pat::Var(n, _) => names.push(n.clone()),
         Pat::As(n, inner, _) => { names.push(n.clone()); pat_names(inner, names); }
