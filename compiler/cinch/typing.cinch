@@ -550,6 +550,13 @@ uquals-task-regions qs = case qs of
   UQCons name ty rest -> task-regions ty <> uquals-task-regions rest
 task-region-present: UType -> list/List UType -> Bool
 task-region-present region regions = any (equal-type region) regions
+-- Two paths to a local carry the same captures. Keep the first path
+-- to each region so knot-escape still reports the first recursive slot.
+merge-captures: list/List UType -> list/List UType -> list/List UType
+merge-captures left right = case (left, right) of
+  ([], _) -> right
+  (_, []) -> left
+  _ -> left <> filter (\region -> not (task-region-present region left)) right
 task-outlives: list/List UType -> UType -> UType -> UType -> Bool
 task-outlives scopes owner destination captured = if equal-type owner captured || equal-type destination captured then True
   else if not (task-region-present captured scopes) then task-region-present destination scopes
@@ -568,10 +575,12 @@ task-evidence-regions evidence = case evidence of
 task-scoped-type: UType -> Bool
 task-scoped-type ty = case (scope-parameters (task-base ty), task-parts (task-base ty)) of (None, None) -> False; other -> True
 task-free-regions: list/List TaskLocal -> list/List (Nat, UType) -> list/List UType
-task-free-regions env free = concat-map (\(id, ty) -> task-regions ty <> (case task-local id env of
-  Some (TaskLocal key declared regions shared owned) -> regions
-  Some (TaskKnotLocal key declared region regions) -> region : regions
-  _ -> [])) free
+task-free-regions env free = foldr (\(id, ty) rest ->
+  let captured = case task-local id env of
+        Some (TaskLocal _ _ regions _ _) -> regions
+        Some (TaskKnotLocal _ _ region regions) -> region : regions
+        _ -> []
+  in task-regions ty <> merge-captures captured rest) [] free
 task-free-sharing: TypingContext -> list/List (Nat, UType) -> Bool
 task-free-sharing context free = all (\(id, ty) -> task-handle-type ty || task-shareable context [] 64 ty) free
 task-free-scopes: list/List TaskLocal -> list/List (Nat, UType) -> Bool
@@ -697,7 +706,10 @@ split-use-error context sp ty p guards = case binding-prefix context ty p guards
 task-pattern-use-error-with: TypingContext -> Bool -> CorePattern -> CoreTerm -> Option (Span, String)
 task-pattern-use-error-with context allow-many = pattern-bindings-error context allow-many []
 task-traces-merge: TaskTrace -> TaskTrace -> TaskTrace
-task-traces-merge a b = TaskTrace (first-task-error (a.trace-error) (b.trace-error)) (a.trace-regions <> b.trace-regions) (a.trace-shared && b.trace-shared)
+task-traces-merge a b = TaskTrace
+  (first-task-error (a.trace-error) (b.trace-error))
+  (merge-captures (a.trace-regions) (b.trace-regions))
+  (a.trace-shared && b.trace-shared)
 #[diverges]
 task-trace-list: TypingContext -> list/List TaskLocal -> list/List UType -> Bool -> list/List CoreTerm -> TaskTrace
 task-trace-list context env scopes consuming terms = foldr (\first acc -> task-traces-merge (task-trace context env scopes consuming first) acc) (TaskTrace None [] True) terms
@@ -1138,7 +1150,7 @@ task-call-trace context env scopes sp escaping result f x = case task-forwarded-
         escapes = first-task-error transfer-error (if is-ctor then None else knot-escape sp (input.trace-regions))
         failure = first-task-error (function.trace-error) (first-task-error (input.trace-error) (first-task-error honesty escapes))
     in task-result-trace context result (TaskTrace failure
-      (function.trace-regions <> input.trace-regions <> task-regions (core-type x))
+      (merge-captures (function.trace-regions) (input.trace-regions) <> task-regions (core-type x))
       (function.trace-shared && input.trace-shared && task-shareable context [] 64 (core-type x)))
 task-constructor-call: CoreTerm -> Bool
 task-constructor-call term = case term of
