@@ -84,3 +84,38 @@ compare compilers within each mode. An older precompiled wrapper cannot
 benefit from a change in how its body is compiled.
 
 See the [Stage 3 atomic results](atomic-results.md) for measurements and limitations.
+
+### Synchronized atomic measurements
+
+For an interval spanning just the workers, use
+
+```sh
+python3 tooling/bench_dictionaries.py "$BASE" "$NEW" "$OUT" \
+    --cases atomic1 atomic2 atomic4 --window returned \
+    --count 8000000 --runs 21 --builds 7
+```
+
+All three implementations call the same benchmark-only C11 timer. The last
+arrival starts a monotonic clock and the last completion stops it. The
+interval includes releasing the barrier and scheduling delays. It excludes
+thread creation, joins and reporting. A ten-second rendezvous timeout fails
+the run if there are too few active workers. Use `--window discarded` to
+ignore the old value or `--window returned` to sum it locally and check the
+combined sum against n(n−1)/2. This checksum complements the final count.
+It cannot prove linearizability. Both modes use relaxed operations.
+
+Each build round now shuffles all four compiler and client combinations.
+Edit times use one changed request per freshly warmed resident session.
+Raw arrays are paired by round within a case. Use `--own-provider` with
+independently built stage directories to link each client against its own
+provider. The flag selects artifacts and verifies their manifest hashes.
+It does not rebuild them. Identical provider hashes are common with pinned
+bootstraps. Keep the shared-provider comparison to isolate client codegen.
+
+To independently compile the atomic provider, pass `--rebuild-atomic` in
+place of `--own-provider`. Each compiler runs `--emit-object` on a verbatim
+copy of the same standard library source under the fresh module name
+`bench/atomic`. Each measured client imports that module from its own new
+interface pack. This keeps the rest of the pinned library and runtime and
+prevents resolving a call against the atomic module already in the pin.
+The one-time module build is recorded separately in `providers/*/rebuild.json`.

@@ -1,4 +1,4 @@
-"""Measure dictionary specialization with two Stage 3 compilers on one provider."""
+"""Measure dictionary specialization with two Stage 3 compilers and hand-written controls."""
 import argparse
 import json
 import os
@@ -8,7 +8,7 @@ from statistics import median
 import subprocess
 import time
 
-from callback_benchmark import CLANG, ROOT, run, text_bytes
+from callback_benchmark import CLANG, ROOT, digest, run, text_bytes
 
 
 def algorithm(case, generic, n):
@@ -74,10 +74,10 @@ main = if loop {token} {n} 0 == ({value}: I64) then 0 else 1
 """
 
 
-def atomic(generic, n, workers, mode="provider"):
+def atomic(generic, n, workers, mode="provider", window=None, module_path="effect/concurrent/atomic"):
     src = "import data/machine\n"
     if mode == "provider":
-        src += "import effect/concurrent/atomic as atomic\nimport effect/concurrent/atomic (Relaxed)\n"
+        src += f"import {module_path} as atomic\nimport {module_path} (Relaxed)\n"
     else:
         # Keep the library implementations verbatim, omitting only the
         # module declarations and imports already provided by this client.
@@ -111,23 +111,64 @@ instance Add_I64: Add I64
         prefix, order = module + ("" if generic else "i64-"), "Relaxed"
         update = prefix + "fetch-add"
         constraint = module + "Num"
-    ty = f"forall a. {constraint} a => {param} -> a" if generic else f"{param} -> I64"
-    call = f"bump cell (1: I64) {n}"
+    returned = window == "returned"
+    value = "old" if returned else "_"
+    previous = "old"
+    if returned and generic and mode != "cell":
+        src += """
+
+signature Sample a
+  as-word: a -> I64
+
+instance Sample_I64: Sample I64
+  as-word x = x
+"""
+        constraint = f"({constraint} a, Sample a)"
+        previous = "(as-word old)"
+    else:
+        constraint += " a"
+    ty = f"forall a. {constraint} => {param} -> a" if generic else f"{param} -> I64"
+    total_ty = "I64 -> " if returned else ""
+    total = " total" if returned else ""
+    step = f" (wrapping-add-i64 total {previous})" if returned else ""
+    call = f"bump cell (1: I64) {n}" + (" 0" if returned else "")
     src += f"""
 
 #[decreases(n)]
-bump: {ty} -> I64 -> [MVar] I64
-bump cell delta n =
-  if n < 1 then 0
+bump: {ty} -> I64 -> {total_ty}[MVar] I64
+bump cell delta n{total} =
+  if n < 1 then {total.strip() or "0"}
   else do
-    _ <- {update} cell delta {order}
-    bump cell delta (wrapping-sub-i64 n 1)
+    {value} <- {update} cell delta {order}
+    bump cell delta (wrapping-sub-i64 n 1){step}
 
 """
+    if window:
+        src += f"""
+foreign import ccall "window_enter" enter: I64 -> [IO] I64
+foreign import ccall "window_leave" leave: I64 -> I64 -> [IO] I64
+foreign import ccall "window_report" report: I64 -> [IO] I64
+
+timed: {cell} -> [IO, MVar] I64
+timed cell = do
+  _ <- enter {workers}
+  checksum <- {call}
+  leave {workers} checksum
+
+"""
+        call = "timed cell"
+    count = n * workers
+    validation = f"actual == {count}"
+    report = ""
+    if window:
+        expected = count * (count - 1) // 2 if returned else 0
+        report = f"  verdict <- report {expected}\n"
+        validation += " && verdict == 0"
+    validation = f"if {validation} then 0 else 1"
     if workers == 1:
-        effects = "MVar"
+        effects = "IO, MVar" if window else "MVar"
         work = f"  _ <- {call}\n"
-        check = "if actual == " + str(n) + " then 0 else 1"
+        check = validation
     else:
         effects = "Async r, Cancel r, IO, MVar"
         handles = "abcd"[:workers]
@@ -141,19 +182,19 @@ work cell = withScope $ \\s -> do
         src += "  joinAllOrCancel s " + " ".join(handles) + "\n\n"
         work = "  result <- work cell\n"
         check = f"""case result of
-    Ok _ -> if actual == {workers*n} then 0 else 1
+    Ok _ -> {validation}
     Err _ -> 2"""
     src += f"""#[diverges]
 main: [{effects}] Int
 main = do
   cell <- {prefix}new (0: I64)
 {work}  actual <- {prefix}load cell {order}
-  {check}
+{report}  {check}
 """
     return src
 
 
-def incremental(work, compiler, flags, source, runs):
+def incremental(work, compiler, flags, source):
     # A real body edit on every timed request, excluding session startup.
     src = work / "Main.cinch"
     edit = source.replace("then 0 else 1", "then 0 else 9")
@@ -165,7 +206,7 @@ def incremental(work, compiler, flags, source, runs):
         try:
             if proc.stdout.readline() != "ready\n":
                 raise RuntimeError("no --serve-ir handshake")
-            for i in range(runs + 1):
+            for i in range(2):
                 src.write_text(edit if i % 2 else source)
                 start = time.perf_counter_ns()
                 proc.stdin.write("\n")
@@ -182,37 +223,94 @@ def incremental(work, compiler, flags, source, runs):
             src.write_text(source)
     if proc.returncode:
         raise RuntimeError("session failed")
-    return times[1:]
+    return times[1]
 
 
-def build(work, compiler, stage, source, repeats):
+def provider(stage):
     manifest = stage / "base-objects.json"
     cfg = json.loads(manifest.read_text())
-    flags = ["--interfaces", stage / "base.cpk", "--objects", manifest]
+    for name in ("object", "metadata"):
+        path = stage / "base.cpk" if name == "metadata" else Path(cfg[name])
+        if digest(path) != cfg[name + "_sha256"]:
+            raise ValueError(f"{path} differs from {manifest}")
+    return cfg, ["--interfaces", stage / "base.cpk", "--objects", manifest]
+
+
+def rebuild_atomic(stage, work):
+    # A fresh identity avoids accidentally calling the version in the pin.
+    # The compiler produces a complete linked provider and interface pack.
+    cfg, flags = provider(stage)
+    source = ROOT / "packages/stdlib/effect/concurrent/atomic.cinch"
+    module = work / "bench/atomic.cinch"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_bytes(source.read_bytes())
+    for name in ("library.ll", "library.o", "base.cpk"):
+        (work / name).unlink(missing_ok=True)
+    start = time.perf_counter_ns()
+    run(work, stage / "cinch", "--emit-object", *flags, "bench/atomic.cinch",
+        "library.ll", "library.o", "base.cpk")
+    elapsed = time.perf_counter_ns() - start
+    for name, path in (("object", work / "library.o"), ("metadata", work / "base.cpk")):
+        cfg[name], cfg[name + "_sha256"] = str(path), digest(path)
+    (work / "base-objects.json").write_text(json.dumps(cfg) + "\n")
+    receipt = dict(build_ns=elapsed, compiler=digest(stage / "cinch"),
+                   source=digest(module), provider=cfg["object_sha256"])
+    (work / "rebuild.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    return provider(work)
+
+
+def build(work, compiler, library, source, extra, row):
+    cfg, flags = library
     work.mkdir(parents=True, exist_ok=True)
     (work / "Main.cinch").write_text(source)
-    clean = []
-    emit = []
-    for _ in range(repeats):
-        for name in ["bench.ll", "bench.o", "bench"]:
-            (work / name).unlink(missing_ok=True)
-        start = time.perf_counter_ns()
-        run(work, compiler, "--emit-ir", "--release", *flags, "Main.cinch", "bench.ll")
-        emit.append(time.perf_counter_ns() - start)
-        run(work, CLANG, "-O2", "-c", "bench.ll", "-o", "bench.o")
-        run(work, CLANG, "bench.o", cfg["object"], cfg["runtime_archive"],
-            "-ldl", "-lpthread", "-lm", "-o", "bench")
-        clean.append(time.perf_counter_ns() - start)
-    (work / "bench.asm").write_text(run(work, "llvm-objdump", "-d", "bench.o").stdout)
-    return dict(clean_ns=clean, emit_ns=emit, text_bytes=text_bytes(work),
-                exe_bytes=(work / "bench").stat().st_size,
-                edit_ns=incremental(work, compiler, flags, source, repeats))
+    for name in ["bench.ll", "bench.o", "bench"]:
+        (work / name).unlink(missing_ok=True)
+    start = time.perf_counter_ns()
+    run(work, compiler, "--emit-ir", "--release", *flags, "Main.cinch", "bench.ll")
+    row["emit_ns"].append(time.perf_counter_ns() - start)
+    run(work, CLANG, "-O2", "-c", "bench.ll", "-o", "bench.o")
+    run(work, CLANG, "bench.o", *extra, cfg["object"], cfg["runtime_archive"],
+        "-ldl", "-lpthread", "-lm", "-o", "bench")
+    row["clean_ns"].append(time.perf_counter_ns() - start)
+    row["edit_ns"].append(incremental(work, compiler, flags, source))
+
+
+def compile_case(args, case, workers, stages, extra, rng):
+    jobs = {}
+    items = {}
+    path = "bench/atomic" if args.rebuild_atomic else "effect/concurrent/atomic"
+    for generic in (True, False):
+        source = (atomic(generic, args.count, workers, args.atomic_mode, args.window, path)
+                  if case.startswith("atomic") else algorithm(case, generic, args.count))
+        for label, (compiler, library) in stages.items():
+            key = label + ("-generic" if generic else "-mono")
+            jobs[key] = (args.out.resolve() / case / key, compiler, library, source)
+            items[key] = dict(clean_ns=[], emit_ns=[], edit_ns=[], samples_ns=[])
+    # Each block contains each variant once. Pair raw samples by block.
+    for _ in range(args.builds):
+        order = list(jobs)
+        rng.shuffle(order)
+        for key in order:
+            build(*jobs[key], extra, items[key])
+    for key, (work, compiler, (cfg, _), _) in jobs.items():
+        (work / "bench.asm").write_text(run(work, "llvm-objdump", "-d", "bench.o").stdout)
+        items[key].update(text_bytes=text_bytes(work), exe_bytes=(work / "bench").stat().st_size,
+                          exe_sha256=digest(work / "bench"), client_sha256=digest(work / "bench.o"),
+                          provider_sha256=cfg["object_sha256"], metadata_sha256=cfg["metadata_sha256"])
+    return items
 
 
 def main():
     cases = ["recursive", "nested", "chain", "mutual", "cycle", "atomic1", "atomic2", "atomic4"]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--atomic-mode", choices=["provider", "source", "cell"], default="provider")
+    parser.add_argument("--window", choices=["discarded", "returned"],
+                        help="time synchronized workers using the same clock in all languages")
+    providers = parser.add_mutually_exclusive_group()
+    providers.add_argument("--own-provider", action="store_true",
+                           help="use each compiler's own interfaces, object and runtime")
+    providers.add_argument("--rebuild-atomic", action="store_true",
+                           help="build a fresh atomic provider with each compiler")
     parser.add_argument("--cases", nargs="+", choices=cases, default=cases)
     parser.add_argument("baseline", type=Path, help="Stage 3 directory with provider")
     parser.add_argument("candidate", type=Path, help="Stage 3 directory")
@@ -225,23 +323,40 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     if min(args.runs, args.count, args.builds) <= 0:
         parser.error("counts must be positive")
+    if args.rebuild_atomic and (args.atomic_mode != "provider" or
+                                any(not c.startswith("atomic") for c in args.cases)):
+        parser.error("--rebuild-atomic requires provider mode with only atomic cases")
     refs = ROOT / "benchmarks/dictionaries"
-    run(out, "rustc", "-O", refs / "atomic.rs", "-o", "rust")
-    run(out, "clang++", "-std=c++17", "-O3", "-pthread", refs / "atomic.cpp", "-o", "cpp")
+    rust_flags, cpp_flags, extra = [], [], []
+    if args.window:
+        if any(not c.startswith("atomic") for c in args.cases):
+            parser.error("--window requires only atomic cases")
+        if args.count * max(int(c[-1]) for c in args.cases) > 2**32:
+            parser.error("checksum would exceed a signed 64-bit word")
+        extra = [out / "window.o"]
+        run(out, CLANG, "-std=c11", "-O2", "-c", refs / "window.c", "-o", *extra)
+        rust_flags = ["--cfg", "window", "-C", "link-arg=window.o"]
+        cpp_flags = ["-DWINDOW", *extra]
+        if args.window == "returned":
+            rust_flags += ["--cfg", "returned"]
+            cpp_flags += ["-DRETURNED"]
+    run(out, "rustc", "-O", refs / "atomic.rs", *rust_flags, "-o", "rust")
+    run(out, "clang++", "-std=c++17", "-O3", "-pthread", refs / "atomic.cpp", *cpp_flags, "-o", "cpp")
     (out / "config.json").write_text(json.dumps(
         {key: str(value) if isinstance(value, Path) else value
          for key, value in vars(args).items()}, indent=2) + "\n")
     rng = random.Random(675)
+    candidate = args.candidate.resolve()
+    stages = {}
+    for key, stage in (("base", base), ("new", candidate)):
+        if args.rebuild_atomic:
+            library = rebuild_atomic(stage, out / "providers" / key)
+        else:
+            library = provider(stage if args.own_provider else base)
+        stages[key] = (stage / "cinch", library)
     for case in args.cases:
         workers = int(case[-1]) if case.startswith("atomic") else 1
-        items = {}
-        for generic in [True, False]:
-            source = (atomic(generic, args.count, workers, args.atomic_mode) if case.startswith("atomic")
-                      else algorithm(case, generic, args.count))
-            for label, stage in [("base", base), ("new", args.candidate.resolve())]:
-                key = label + ("-generic" if generic else "-mono")
-                metrics = build(out / case / key, stage / "cinch", base, source, args.builds)
-                items[key] = dict(metrics, samples_ns=[])
+        items = compile_case(args, case, workers, stages, extra, rng)
         commands = {key: (out / case / key, "./bench") for key in items}
         if case.startswith("atomic"):
             for key in ["rust", "cpp"]:
@@ -253,8 +368,8 @@ def main():
             rng.shuffle(order)
             for key in order:
                 start = time.perf_counter_ns()
-                run(*commands[key], env=env)
-                elapsed = time.perf_counter_ns() - start
+                proc = run(*commands[key], env=env)
+                elapsed = int(proc.stdout) if args.window else time.perf_counter_ns() - start
                 if i:
                     items[key]["samples_ns"].append(elapsed)
         for key, row in items.items():
