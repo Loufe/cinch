@@ -558,7 +558,9 @@ pub fn check_library_fixture_native(dir: &Path, entry: &str) -> Result<(), Strin
     if interfaces.is_empty() { return Err("Native library fixture produced no checked interfaces".into()); }
     for iface in interfaces {
         let module = &iface.module;
-        if module == "Cinch" || module.starts_with("Cinch.") {
+        if module == "cinch" || module.starts_with("cinch/")
+            || module == "Cinch" || module.starts_with("Cinch.")
+        {
             return Err(format!("Native library fixture contains compiler implementation module {module}"));
         }
     }
