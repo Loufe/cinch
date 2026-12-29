@@ -20,19 +20,157 @@ fn native_access_borrows_the_cell_and_preserves_ordering() {
     let back_edge = body.split("self.loop:").nth(1).expect("tail loop");
     assert!(back_edge.contains("#access"), "{body}");
     assert!(!back_edge.contains("cinch.typed.rc."), "{body}");
-    for inst in [
-        "load atomic i64, ptr %cell acquire",
-        "store atomic i64 %arg1, ptr %cell release",
-        "atomicrmw xchg ptr %cell, i64 %arg1 seq_cst",
-        "atomicrmw add ptr %cell, i64 %arg1 monotonic, align 8, !tbaa !14",
-        "atomicrmw sub ptr %cell, i64 %arg1 acq_rel",
-        "atomicrmw or ptr %cell, i64 %arg1 release",
-        "atomicrmw xor ptr %cell, i64 %arg1 acquire",
-        "atomicrmw and ptr %cell, i64 %arg1 monotonic",
-        "cmpxchg ptr %cell, i64 %arg1, i64 %arg2 acq_rel acquire",
-        "fence seq_cst",
+    assert_native_orders(&ir);
+}
+
+// Follow the actual switch destinations. Every helper contains all legal
+// instructions even when two order codes have been wired up backwards.
+fn block<'a>(body: &'a str, label: &str) -> &'a str {
+    let (_, rest) = body
+        .split_once(&format!("\n{label}:\n"))
+        .unwrap_or_else(|| panic!("missing {label} in {body}"));
+    let len = rest
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with(' '))
+        .map(str::len)
+        .sum::<usize>();
+    &rest[..len]
+}
+
+fn dispatch<'a>(body: &'a str, label: &str, arg: u8, legal: &[usize]) -> Vec<(usize, &'a str)> {
+    let switch = block(body, label);
+    assert!(
+        switch.contains(&format!("switch i64 %arg{arg}, label %fallback [")),
+        "{switch}"
+    );
+    let mut edges = switch
+        .lines()
+        .filter_map(|line| {
+            let (code, dest) = line
+                .trim()
+                .strip_prefix("i64 ")?
+                .split_once(", label %")
+                .unwrap();
+            Some((code.parse::<usize>().unwrap(), dest))
+        })
+        .collect::<Vec<_>>();
+    edges.sort_by_key(|edge| edge.0);
+    assert_eq!(
+        edges.iter().map(|edge| edge.0).collect::<Vec<_>>(),
+        legal,
+        "{switch}"
+    );
+    edges
+}
+
+fn assert_native_orders(ir: &str) {
+    let orders = ["monotonic", "acquire", "release", "acq_rel", "seq_cst"];
+    let loads: &[usize] = &[0, 1, 4];
+    let all: &[usize] = &[0, 1, 2, 3, 4];
+    // Rows are success order codes, columns are relaxed/acquire/seq_cst failure.
+    let cas_success = [[0, 1, 4], [1, 1, 4], [2, 3, 4], [3, 3, 4], [4, 4, 4]];
+    for (name, runtime, arg, legal, instruction) in [
+        ("Load", "load", 1, loads, "load atomic i64, ptr %cell"),
+        (
+            "Store",
+            "store",
+            2,
+            &[0, 2, 4],
+            "store atomic i64 %arg1, ptr %cell",
+        ),
+        (
+            "Swap",
+            "swap",
+            2,
+            all,
+            "atomicrmw xchg ptr %cell, i64 %arg1",
+        ),
+        (
+            "FetchAdd",
+            "fetch_add",
+            2,
+            all,
+            "atomicrmw add ptr %cell, i64 %arg1",
+        ),
+        (
+            "FetchSub",
+            "fetch_sub",
+            2,
+            all,
+            "atomicrmw sub ptr %cell, i64 %arg1",
+        ),
+        (
+            "FetchAnd",
+            "fetch_and",
+            2,
+            all,
+            "atomicrmw and ptr %cell, i64 %arg1",
+        ),
+        (
+            "FetchOr",
+            "fetch_or",
+            2,
+            all,
+            "atomicrmw or ptr %cell, i64 %arg1",
+        ),
+        (
+            "FetchXor",
+            "fetch_xor",
+            2,
+            all,
+            "atomicrmw xor ptr %cell, i64 %arg1",
+        ),
+        (
+            "Cas",
+            "cas",
+            3,
+            all,
+            "cmpxchg ptr %cell, i64 %arg1, i64 %arg2",
+        ),
+        ("Fence", "fence", 0, &[1, 2, 3, 4], "fence"),
     ] {
-        assert!(ir.contains(inst), "missing {inst}");
+        let body = ir
+            .split("\ndefine ")
+            .find(|definition| {
+                let header = definition.lines().next().unwrap();
+                header.contains(&format!("atomic{name}.")) && header.contains("#access")
+            })
+            .unwrap_or_else(|| panic!("missing atomic{name} helper"))
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(
+            block(body, "fallback").contains(&format!("@cinch_atomic_{runtime}(")),
+            "{body}"
+        );
+        for (code, arm) in dispatch(body, "entry", arg, legal) {
+            if name == "Cas" {
+                for ((failure, cas), success) in dispatch(body, arm, 4, loads)
+                    .into_iter()
+                    .zip(cas_success[code])
+                {
+                    let expected = format!(
+                        "{instruction} {} {}, align 8, !tbaa ",
+                        orders[success], orders[failure]
+                    );
+                    assert!(
+                        block(body, cas).contains(&expected),
+                        "CAS {code}/{failure} expected {expected} in {body}"
+                    );
+                }
+            } else {
+                let suffix = if name == "Fence" {
+                    "\n"
+                } else {
+                    ", align 8, !tbaa "
+                };
+                let expected = format!("{instruction} {}{suffix}", orders[code]);
+                assert!(
+                    block(body, arm).contains(&expected),
+                    "{name} {code} expected {expected} in {body}"
+                );
+            }
+        }
     }
 }
 
