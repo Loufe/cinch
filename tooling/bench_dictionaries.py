@@ -391,9 +391,6 @@ def main():
             cpp_flags += ["-DRETURNED"]
     run(out, "rustc", "-O", refs / "atomic.rs", *rust_flags, "-o", "rust")
     run(out, "clang++", "-std=c++17", "-O3", "-pthread", refs / "atomic.cpp", *cpp_flags, "-o", "cpp")
-    (out / "config.json").write_text(json.dumps(
-        {key: str(value) if isinstance(value, Path) else value
-         for key, value in vars(args).items()}, indent=2) + "\n")
     rng = random.Random(675)
     candidate = args.candidate.resolve()
     stages = {}
@@ -403,6 +400,17 @@ def main():
         else:
             library = provider(stage if args.own_provider else base)
         stages[key] = (stage / "cinch", library)
+    config = {key: str(value) if isinstance(value, Path) else value
+              for key, value in vars(args).items()}
+    config["artifacts"] = {
+        label: dict(compiler=digest(compiler), runtime=digest(Path(cfg["runtime_archive"])),
+                    provider=cfg["object_sha256"], metadata=cfg["metadata_sha256"],
+                    target=cfg["target"])
+        for label, (compiler, (cfg, _)) in stages.items()
+    }
+    config["tools"] = {tool: run(out, tool, "--version").stdout.splitlines()[0]
+                       for tool in (CLANG, "clang++", "rustc", "llvm-objdump")}
+    (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     for case in args.cases:
         workers = int(case[-1]) if case.startswith("atomic") else 1
         items = compile_case(args, case, workers, stages, extra, rng)

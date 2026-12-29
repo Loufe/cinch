@@ -16,6 +16,47 @@ usage arrows and only-quantifiers are excluded. The pass limits growth to
 8 clones per base callee and 96 total per invocation. These are optimization
 guards. Calls outside them must retain ordinary generic semantics.
 
+## Follow-up audit against main at `548a73bd0`
+
+That revision already propagates a nested static evidence tree through
+new workers until the queue is empty. A worker enters the memo before its
+body is visited, so self calls, mutually recursive calls and longer cycles
+can reuse it. The restrictions on types and evidence described above
+still apply. In particular, a dynamic dictionary remains a generic call.
+
+Two gaps remained. First, every supplied definition could spend the
+specialization budget, even an unused private caller. Second, imported
+static calls without regions could remain behind the provider ABI.
+The follow-up changes address these as follows.
+
+* Start at process entry points and opaque roots supplied by lowering.
+  Follow residual global uses, including function values. If an edge
+  specializes, visit the new worker. If it stays generic, visit the
+  original definition. With no root information visit all definitions.
+  Preserve input order for emission. This is conservative reachability,
+  so it includes both branches of a residual conditional.
+* Share the memo and the limits of 8 workers per callee and 96 overall
+  across both rounds of partial evaluation. Recompute the reachable set
+  after online evaluation. With more *live* requests than the budget,
+  discovery order still determines which requests get workers.
+* Request portable provider bodies for static dictionary calls and
+  saturated effectful calls with a known nullary constructor. Recheck
+  private dependencies against their owning interface. Only recognized
+  cell intrinsics can use a private foreign row, and their declared
+  scheme and effects must match the compiler's kernel plan. A provider
+  with no usable portable body keeps the ordinary calling convention.
+* Infer borrowing from checked instance fields and shared builtin call
+  metadata. A partial self call may be fused later into a back edge
+  carrying a fresh value. Conservatively retain ownership in that case.
+
+The regression cases in `seed/tests/dict_specialization.rs` include both
+declaration orders for 16 unused callers and a live seventeenth request,
+a separately compiled recursive provider with client-defined nested
+instances, and an ownership test that passes a fresh list through a fused
+tail call. `seed/tests/atomic_lowering.rs` checks the switch destinations
+for each valid order, including all 15 CAS pairs, and the borrowed
+generic and direct loops using the standard library import.
+
 ## Native concurrency inventory
 
 Paths below are relative to `packages/stdlib`. This is a source inventory,
