@@ -781,7 +781,9 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
         }
         let diagnostic = std::fs::read_to_string(diagnostics).ok().filter(|text| !text.trim().is_empty())
             .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned());
-        return Err(format!("selected Cinch compiler exited {:?}: {diagnostic}\ninvocation: {}", output.status.code(), work.display()));
+        // Refusal tests match the diagnostic. The project name can contain the expected text.
+        eprintln!("invocation: {}", work.display());
+        return Err(format!("selected Cinch compiler exited {:?}: {diagnostic}", output.status.code()));
     }
     if let Some(options) = &request.link {
         let config = objects.as_ref().ok_or("linking selected IR requires its library object configuration")?;

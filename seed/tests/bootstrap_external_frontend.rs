@@ -73,6 +73,7 @@ fn selected_frontend_failures_and_non_base_interfaces_never_fall_back() {
     std::fs::write(dir.join("fail-compiler"), "").unwrap();
     let error = drive(&frontend, Mode::Check, &dir, entry, None).unwrap_err();
     assert!(error.contains("selected checker refused"), "{error}");
+    assert!(!error.contains(".cinch-self-tests"), "{error}");
     std::fs::remove_file(dir.join("selected-was-invoked")).unwrap();
     std::fs::write(&frontend.interfaces, "{\"schema\":1,\"interfaces\":[[\"Cinch.Infer\",\"hash\",\"body.cinchif\"]]}").unwrap();
     let error = drive(&frontend, Mode::Check, &dir, entry, None).unwrap_err();
