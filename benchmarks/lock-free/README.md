@@ -34,3 +34,30 @@ duplicate returns fail the run. The separate package tests check all slot
 indices. The references implement the same protocols with Rust and C++
 standard atomics. Their results describe these protocols only. Queue,
 deque and map library comparisons need separate workloads.
+
+## SPSC comparison
+
+`run_spsc.py` adds five capacities with one dedicated producer and one
+dedicated consumer per queue. The Cinch endpoints run in scoped tasks.
+The references run in native threads. All three send the same increasing
+sequence of U64 values and check FIFO order inside the measured interval.
+The final empty check runs after the join. Full and empty attempts retry
+immediately. A transfer counts one delivered word. Wall time starts when
+both roles arrive and ends when the last finishes.
+
+The comparison uses [rtrb 0.3.6](https://crates.io/crates/rtrb/0.3.6)
+and [Rigtorp SPSCQueue v2.0.1](https://github.com/rigtorp/SPSCQueue/tree/cd49c7cb430fbb298d981c1793c0d46348c4c9d5).
+Supply unpacked sources. The runner records source and binary hashes,
+uses Rust's default std feature and requires a C++20 compiler.
+
+```sh
+python3 benchmarks/lock-free/run_spsc.py build/bootstrap/stage3 /tmp/spsc-results \
+    --rtrb /path/to/rtrb-0.3.6 --rigtorp /path/to/SPSCQueue/include
+```
+
+Usable capacities are 1, 8, 64, 1024 and 4096 words. Each language gets
+one warmup and 21 measured trials per capacity in randomized blocks.
+The managed Cinch implementation reads both cursors each attempt. The
+reference implementations can cache the peer's cursor and use contiguous
+payload storage. These are implementation differences included in the
+measurement. The runner does not control CPU affinity.

@@ -9,7 +9,7 @@ from statistics import median
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-MODULE = HERE.parents[1] / "packages/lock-free/src/lock-free/word.cinch"
+MODULES = HERE.parents[1] / "packages/lock-free/src/lock-free"
 CASES = ("counter", "ready", "slots", "mailbox")
 REGIMES = ((1, False), (2, False), (4, False), (2, True), (4, True))
 
@@ -18,31 +18,38 @@ def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def build(stage, out):
+def build_native(stage, out, name):
     def run(*cmd):
         subprocess.run(cmd, check=True, cwd=out, timeout=600)
 
     run("clang", "-O2", "-std=c11", "-c", HERE / "config.c", HERE.parent / "dictionaries/window.c")
+    # Publish a separate provider. Calls must cross the actual interface.
+    (out / "lock-free").mkdir(exist_ok=True)
+    (out / f"lock-free/{name}.cinch").write_bytes((MODULES / f"{name}.cinch").read_bytes())
+    (out / "Main.cinch").write_bytes((HERE / f"{name}.cinch").read_bytes())
+    manifest = stage / "base-objects.json"
+    cfg = json.loads(manifest.read_text())
+    run(stage / "cinch", "--emit-object", "--interfaces", stage / "base.cpk",
+        "--objects", manifest, f"lock-free/{name}.cinch", "library.ll", "library.o", f"{name}.cpk")
+    for key, path in (("object", out / "library.o"), ("metadata", out / f"{name}.cpk")):
+        cfg[key], cfg[key + "_sha256"] = str(path), digest(path)
+    (out / "objects.json").write_text(json.dumps(cfg) + "\n")
+    run(stage / "cinch", "--emit-ir", "--release", "--interfaces", f"{name}.cpk",
+        "--objects", "objects.json", "Main.cinch", f"{name}.ll")
+    run("clang", "-O2", f"{name}.ll", "library.o", "config.o", "window.o", cfg["runtime_archive"],
+        "-ldl", "-lm", "-pthread", "-o", "native")
+
+
+def build(stage, out):
+    build_native(stage, out, "word")
+
+    def run(*cmd):
+        subprocess.run(cmd, check=True, cwd=out, timeout=600)
+
     run("clang++", "-std=c++17", "-O3", "-pthread", HERE / "word.cpp", "config.o",
         "window.o", "-o", "cpp")
     run("rustc", "-O", HERE / "word.rs", "-C", "link-arg=config.o", "-C", "link-arg=window.o",
         "-o", "rust")
-
-    # Publish a separate provider. Calls must cross the actual interface.
-    (out / "lock-free").mkdir(exist_ok=True)
-    (out / "lock-free/word.cinch").write_bytes(MODULE.read_bytes())
-    (out / "Main.cinch").write_bytes((HERE / "word.cinch").read_bytes())
-    manifest = stage / "base-objects.json"
-    cfg = json.loads(manifest.read_text())
-    run(stage / "cinch", "--emit-object", "--interfaces", stage / "base.cpk",
-        "--objects", manifest, "lock-free/word.cinch", "library.ll", "library.o", "word.cpk")
-    for key, path in (("object", out / "library.o"), ("metadata", out / "word.cpk")):
-        cfg[key], cfg[key + "_sha256"] = str(path), digest(path)
-    (out / "objects.json").write_text(json.dumps(cfg) + "\n")
-    run(stage / "cinch", "--emit-ir", "--release", "--interfaces", "word.cpk",
-        "--objects", "objects.json", "Main.cinch", "word.ll")
-    run("clang", "-O2", "word.ll", "library.o", "config.o", "window.o", cfg["runtime_archive"],
-        "-ldl", "-lm", "-pthread", "-o", "native")
 
 
 def samples(out, count, runs):
@@ -83,7 +90,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     build(stage, out)
     receipt = dict(count=args.count, runs=args.runs, compiler=digest(stage / "cinch"),
-                   source=digest(MODULE), binaries={e: digest(out / e) for e in ("native", "cpp", "rust")})
+                   source=digest(MODULES / "word.cinch"), binaries={e: digest(out / e) for e in ("native", "cpp", "rust")})
     (out / "config.json").write_text(json.dumps(receipt, indent=2) + "\n")
     samples(out, args.count, args.runs)
 

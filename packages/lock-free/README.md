@@ -1,4 +1,4 @@
-# Single-word coordination
+# Managed lock-free coordination
 
 `lock-free/word` uses managed 64-bit atomic cells. Operations on an existing
 cell use a bounded number of hardware atomics. The progress guarantee depends
@@ -29,3 +29,25 @@ a four-task race. The race
 checks a full notification mask, the number of successful slot claims and
 the sum of successful counter increments. The attempt budget follows from
 the finite number of successful state changes in each phase.
+
+## Single-producer, single-consumer ring
+
+`lock-free/spsc` provides a managed bounded FIFO of U64 values. Pass a
+nonzero U32 capacity to `ring`. Give the producer endpoint to one task and
+the consumer endpoint to another. The API distinguishes those roles but
+cannot enforce exclusive access to a copied endpoint. Concurrent use of
+the same endpoint violates the queue contract. Transfer an endpoint to
+another task only after synchronizing with its previous owner.
+
+`offer` returns false on full. `poll` returns None on empty. Neither spins.
+Each side owns its cursor and acquires the peer's cursor before accessing
+the payload. The producer's release store publishes the pending word, and
+the consumer's release store makes the slot reusable. A spare slot keeps
+full and empty distinct at every wrap, including capacity one.
+
+The array holds independently allocated managed atomic cells. This costs
+one allocation per slot at construction and an extra indirection on access.
+There is no cache-line separation guarantee for cursor allocations. The
+boundary test covers zero capacity, one slot, overwrite rejection, repeated
+wraparound and the full U64 payload range. The two-task benchmark checks
+FIFO order for every message.
