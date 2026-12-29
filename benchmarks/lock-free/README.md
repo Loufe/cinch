@@ -88,3 +88,24 @@ tests. Keys have distinct start buckets in the Cinch implementation.
 This workload excludes collisions in that table, growth, deletion and
 simultaneous writes to one key. The reference maps support a broader
 domain and use different hashing and locking policies.
+
+## Immutable snapshots
+
+`run_snapshot.py` compares the Cinch version pool with
+[arc-swap 1.7.1](https://crates.io/crates/arc-swap/1.7.1) and C++20
+`std::atomic<std::shared_ptr<const Snapshot>>`. The latter need not be
+lock-free. The Rust crate is locked in `snapshot/Cargo.lock`.
+
+```sh
+python3 benchmarks/lock-free/run_snapshot.py build/bootstrap/stage3 /tmp/snapshot-results
+```
+
+One, two or four readers run alone. One or three readers also run with
+one writer. Each worker performs 100,000 successful operations. The
+writer alternates between two prebuilt eight-word values. Every read
+checks all words against the possible versions. The final version is
+checked after joining. Throughput counts reads and publications together.
+Cinch retries failed attempts and uses six versions. It copies into the
+store on publication and out on read. Rust and C++ can publish a shared
+immutable allocation and read through a protected reference. The cost
+of those different lifetime strategies is included.

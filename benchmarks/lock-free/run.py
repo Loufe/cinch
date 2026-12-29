@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 from statistics import median
 import subprocess
 
@@ -33,6 +34,14 @@ def sample_times(out, key, env, rng, runs, count, unit):
     (out / f"{key}.json").write_text(json.dumps(data, indent=2) + "\n")
     for exe, times in data.items():
         print(key, exe, f"{count * 1000 / median(times):.2f} M {unit}/s", flush=True)
+
+
+def build_rust(out, package, binary):
+    subprocess.run(["cargo", "rustc", "--release", "--locked", "--manifest-path",
+                    HERE / package / "Cargo.toml", "--target-dir", out / "target", "--",
+                    "-C", f"link-arg={out / 'config.o'}", "-C", f"link-arg={out / 'window.o'}"],
+                   check=True, cwd=out, timeout=600)
+    shutil.copy(out / "target/release" / binary, out / "rust")
 
 
 def build_native(stage, out, name):

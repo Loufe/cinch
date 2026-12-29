@@ -4,10 +4,9 @@ import json
 import os
 from pathlib import Path
 import random
-import shutil
 import subprocess
 
-from run import HERE, LANGUAGES, MODULES, REGIMES, build_native, digest, sample_times
+from run import HERE, LANGUAGES, MODULES, REGIMES, build_native, build_rust, digest, sample_times
 
 
 def build_references(out, phmap):
@@ -16,10 +15,7 @@ def build_references(out, phmap):
 
     run("clang++", "-std=c++17", "-O3", "-DNDEBUG", "-pthread", "-I", phmap,
         HERE / "map.cpp", "config.o", "window.o", "-o", "cpp")
-    run("cargo", "rustc", "--release", "--locked", "--manifest-path", HERE / "map/Cargo.toml",
-        "--target-dir", out / "target", "--", "-C", f"link-arg={out / 'config.o'}",
-        "-C", f"link-arg={out / 'window.o'}")
-    shutil.copy(out / "target/release/word-reference", out / "rust")
+    build_rust(out, "map", "word-reference")
 
 
 def samples(out, count, runs):
