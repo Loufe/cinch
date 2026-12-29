@@ -2522,6 +2522,10 @@ impl BootstrapContext {
         Ok(())
     }
 
+    fn changed_source_directory(&self) -> PathBuf {
+        self.build.join("changed-source/stage2")
+    }
+
     pub fn check_changed_source(&self) -> Result<(), String> {
         let candidate = self.runtime_provider()?;
         let selected = crate::base_artifact::selected_provider(self, &candidate.configuration, &candidate.identity)?;
@@ -2539,7 +2543,7 @@ impl BootstrapContext {
         }
         let updated = replace_once_bytes(check_bytes, marker, changed_marker);
         files.insert(name.into(), updated);
-        let directory = self.build.join("changed-source/stage2");
+        let directory = self.changed_source_directory();
         let compiler = self.build_self(
             &self.build.join("stage2/cinch"),
             &files,
@@ -4152,6 +4156,29 @@ fn find_stage_baseline<'a>(baseline: &'a Json, stage: u32) -> Option<&'a Json> {
     None
 }
 
+// CPU and wait4 RSS depend on the machine and build configuration. Keep
+// artifact comparisons on the canonical stage even when these totals differ.
+fn performance_totals<'a>(stage: u32, telemetry: &Json, baseline: &'a Json) -> Option<&'a Json> {
+    let host = telemetry.get("host")?.as_object()?;
+    let config = telemetry.get("config")?.as_object()?;
+    let profiles = baseline.get("performance_profiles")?.as_array()?;
+    profiles.iter().find_map(|profile| {
+        if profile.get_u64("stage")? != u64::from(stage)
+            || profile.get("host")?.as_object()? != host
+            || profile.get("config")?.as_object()? != config
+        {
+            return None;
+        }
+        let totals = profile.get("totals")?;
+        // An incomplete profile must not disable either regression check.
+        totals.get_u64("sys_cpu_ms")?;
+        if totals.get_u64("user_cpu_ms")? == 0 || totals.get_u64("peak_rss_bytes")? == 0 {
+            return None;
+        }
+        Some(totals)
+    })
+}
+
 pub fn check_telemetry_warnings(stage: u32, telemetry: &Json, baseline_doc: &Json) -> Vec<String> {
     const MAX_FN_LIMIT: u64 = 5 * 1024 * 1024;
     let mut warnings = Vec::new();
@@ -4194,7 +4221,8 @@ pub fn check_telemetry_warnings(stage: u32, telemetry: &Json, baseline_doc: &Jso
         }
     }
 
-    if let (Some(ct), Some(bt)) = (telemetry.get("totals"), base.get("totals")) {
+    let totals = performance_totals(stage, telemetry, baseline_doc).or_else(|| base.get("totals"));
+    if let (Some(ct), Some(bt)) = (telemetry.get("totals"), totals) {
         if let (Some(cur_rss), Some(base_rss)) =
             (ct.get_u64("peak_rss_bytes"), bt.get_u64("peak_rss_bytes"))
         {
@@ -4263,12 +4291,18 @@ impl BootstrapContext {
         let ts = sys::utc_timestamp_now();
         let mut host_map = self.host.as_object().cloned().unwrap_or_default();
         host_map.insert("cores".into(), Json::Int(sys::cpu_count() as i128));
-        let config = json::obj([
+        let mut settings = vec![
             ("jobs", Json::Int(self.jobs as i128)),
             ("shards", Json::Int(self.shards as i128)),
             ("pgo", Json::Bool(pgo_on)),
             ("opt_level", Json::Int(opt_level as i128)),
-        ]);
+        ];
+        // The changed-source probe is built by Stage 2, so it also reports
+        // stage=3. Keep it separate from an ordinary unoptimized Stage 3.
+        if directory == self.changed_source_directory() {
+            settings.push(("workload", Json::Str("changed-source".into())));
+        }
+        let config = json::obj(settings);
         let user_cpu_ms: u64 = steps.iter().map(|s| s.user_cpu_ms).sum();
         let sys_cpu_ms: u64 = steps.iter().map(|s| s.sys_cpu_ms).sum();
         let peak_rss_bytes: u64 = steps.iter().map(|s| s.max_rss_bytes).max().unwrap_or(0);
@@ -4477,6 +4511,50 @@ mod telemetry_tests {
     }
 
     #[test]
+    fn performance_profiles_only_replace_matching_stage_cpu_and_rss() {
+        let baseline = r#"{
+            "stage2": {"totals": {"user_cpu_ms": 100, "peak_rss_bytes": 100}},
+            "stage3": {"totals": {"user_cpu_ms": 100, "peak_rss_bytes": 100},
+                       "artifacts_bytes": {"base.cpk": 100}},
+            "performance_profiles": [{
+                "host": {"system": "Linux", "cores": 4},
+                "config": {"jobs": 2, "pgo": true},
+                "stage": 3, "totals": {"user_cpu_ms": 190, "sys_cpu_ms": 10, "peak_rss_bytes": 200}
+            }]
+        }"#;
+        let current = r#"{
+            "host": {"system": "Linux", "cores": 4}, "config": {"jobs": 2, "pgo": true},
+            "totals": {"user_cpu_ms": 230, "sys_cpu_ms": 10, "peak_rss_bytes": 260},
+            "artifacts_bytes": {"base.cpk": 126}, "ir_stats": {"max_fn_bytes": 5242881}
+        }"#;
+        let check = |stage, report: &str, reference: &str| {
+            check_telemetry_warnings(
+                stage,
+                &json::parse(report).unwrap(),
+                &json::parse(reference).unwrap(),
+            )
+        };
+        // At exactly +20% CPU and +30% RSS, only the artifact and function warn.
+        let warnings = check(3, current, baseline);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("base.cpk")));
+        assert!(warnings.iter().any(|w| w.contains("max_fn_bytes")));
+        assert_eq!(check(2, current, baseline).len(), 3);
+        for report in [
+            current.replace("Linux", "Darwin"),
+            current.replace("true", "false"),
+            current.replace("config", "missing"),
+            current.replace("230", "231").replace("260", "261"),
+        ] {
+            let warnings = check(3, &report, baseline);
+            assert!(warnings.iter().any(|w| w.contains("total CPU")));
+            assert!(warnings.iter().any(|w| w.contains("peak_rss_bytes")));
+        }
+        let incomplete = baseline.replace("200", "null");
+        assert_eq!(check(3, current, &incomplete).len(), 4);
+    }
+
+    #[test]
     fn emit_stage_telemetry_writes_json_and_jsonl_without_touching_stage_json() {
         let dir = sys::TempDir::new("telemetry-emit-").unwrap();
         let build = dir.path().join("build/bootstrap");
@@ -4529,6 +4607,14 @@ mod telemetry_tests {
         );
         let jsonl = fs::read_to_string(build.join("telemetry.jsonl")).unwrap();
         assert_eq!(jsonl.lines().count(), 1);
+        assert!(tele.get("config").unwrap().get("workload").is_none());
+        let probe = ctx.changed_source_directory();
+        fs::create_dir_all(&probe).unwrap();
+        let report = ctx.emit_stage_telemetry(3, &probe, 1250, &steps, false, 0, &log).unwrap();
+        assert_eq!(
+            report.get("config").unwrap().get_str("workload"),
+            Some("changed-source")
+        );
     }
 
     #[test]
