@@ -36,33 +36,40 @@ def sample_times(out, key, env, rng, runs, count, unit):
         print(key, exe, f"{count * 1000 / median(times):.2f} M {unit}/s", flush=True)
 
 
-def build_rust(out, package, binary):
+def build_rust(out, package, binary, extra=()):
+    flags = [part for obj in extra for part in ("-C", f"link-arg={out / obj}")]
     subprocess.run(["cargo", "rustc", "--release", "--locked", "--manifest-path",
                     HERE / package / "Cargo.toml", "--target-dir", out / "target", "--",
-                    "-C", f"link-arg={out / 'config.o'}", "-C", f"link-arg={out / 'window.o'}"],
+                    "-C", f"link-arg={out / 'config.o'}", "-C", f"link-arg={out / 'window.o'}", *flags],
                    check=True, cwd=out, timeout=600)
     shutil.copy(out / "target/release" / binary, out / "rust")
 
 
-def build_native(stage, out, name):
+def build_native(stage, out, name, dependencies=(), extra=()):
     def run(*cmd):
         subprocess.run(cmd, check=True, cwd=out, timeout=600)
 
     run("clang", "-O2", "-std=c11", "-c", HERE / "config.c", HERE.parent / "dictionaries/window.c")
     # Publish a separate provider. Calls must cross the actual interface.
     (out / "lock-free").mkdir(exist_ok=True)
-    (out / f"lock-free/{name}.cinch").write_bytes((MODULES / f"{name}.cinch").read_bytes())
     (out / "Main.cinch").write_bytes((HERE / f"{name}.cinch").read_bytes())
     manifest = stage / "base-objects.json"
+    interfaces = stage / "base.cpk"
     cfg = json.loads(manifest.read_text())
-    run(stage / "cinch", "--emit-object", "--interfaces", stage / "base.cpk",
-        "--objects", manifest, f"lock-free/{name}.cinch", "library.ll", "library.o", f"{name}.cpk")
-    for key, path in (("object", out / "library.o"), ("metadata", out / f"{name}.cpk")):
-        cfg[key], cfg[key + "_sha256"] = str(path), digest(path)
-    (out / "objects.json").write_text(json.dumps(cfg) + "\n")
+    for module in (*dependencies, name):
+        source = f"lock-free/{module}.cinch"
+        (out / source).write_bytes((MODULES / f"{module}.cinch").read_bytes())
+        prefix = "library" if module == name else module
+        run(stage / "cinch", "--emit-object", "--interfaces", interfaces,
+            "--objects", manifest, source, f"{prefix}.ll", f"{prefix}.o", f"{module}.cpk")
+        interfaces = out / f"{module}.cpk"
+        manifest = out / ("objects.json" if module == name else f"{prefix}-objects.json")
+        for key, path in (("object", out / f"{prefix}.o"), ("metadata", interfaces)):
+            cfg[key], cfg[key + "_sha256"] = str(path), digest(path)
+        manifest.write_text(json.dumps(cfg) + "\n")
     run(stage / "cinch", "--emit-ir", "--release", "--interfaces", f"{name}.cpk",
         "--objects", "objects.json", "Main.cinch", f"{name}.ll")
-    run("clang", "-O2", f"{name}.ll", "library.o", "config.o", "window.o", cfg["runtime_archive"],
+    run("clang", "-O2", f"{name}.ll", "library.o", "config.o", "window.o", *extra, cfg["runtime_archive"],
         "-ldl", "-lm", "-pthread", "-o", "native")
 
 

@@ -109,3 +109,41 @@ Cinch retries failed attempts and uses six versions. It copies into the
 store on publication and out on read. Rust and C++ can publish a shared
 immutable allocation and read through a protected reference. The cost
 of those different lifetime strategies is included.
+
+## Short queues, stacks and stealing
+
+`run_deque.py` adds 20 cases. The default 120,000 tickets are divided
+among the workers, with each transfer counting one push and one removal.
+Each worker retries unsuccessful attempts immediately. Transfer counts
+are fixed per worker and the sum of removed tickets must match the sum of
+the integers from 1 through the total. The checksum cannot detect every
+combination of lost and duplicated messages. The package tests check exact
+membership in a smaller four-way race.
+
+| Workload | Five regimes | Rust | C++ |
+| --- | --- | --- | --- |
+| FIFO | One worker fills and drains batches of 1, 2, 4, 8 or 12, checking each item | Crossbeam ArrayQueue | Rigtorp MPMCQueue |
+| MPMC | 1P/2C, 2P/1C, 1P/3C, 2P/2C and 3P/1C, capacity 8 | Crossbeam ArrayQueue | Rigtorp MPMCQueue |
+| Stack | Push then pop, shared with 1, 2 or 4 workers and private with 2 or 4 | lockfree Stack | Boost.Lockfree stack |
+| Stealing | Owner pushes, 1/2/3 thieves take all or 1/2 thieves take half and owner pops half | Crossbeam LIFO worker | Taskflow BoundedTaskQueue |
+
+Each worker has at most one outstanding stack push. The Rust stack uses
+dynamic nodes. Boost and Cinch have space for eight. The stealing cases
+limit the queue to eight tasks. The Crossbeam owner checks length before
+pushing into its growable deque. Taskflow uses pointers into one allocation
+as word-sized tickets. Mixed owners attempt a pop on a failed push or
+after each even ticket while they have remaining quota. After pushing,
+they finish any remaining local pops. Retry counts and the distribution
+of latency across workers can differ. The measurements do not establish
+a library's progress guarantees.
+
+The Rust dependencies are locked in `deque/Cargo.lock`. Supply the include
+roots for [Rigtorp MPMCQueue v1.0](https://github.com/rigtorp/MPMCQueue/tree/v1.0),
+[Boost 1.83](https://www.boost.org/releases/1.83.0/) and
+[Taskflow v3.10.0](https://github.com/taskflow/taskflow/tree/v3.10.0).
+
+```sh
+python3 benchmarks/lock-free/run_deque.py build/bootstrap/stage3 /tmp/deque-results \
+    --rigtorp /path/to/MPMCQueue/include --boost /path/to/boost/include \
+    --taskflow /path/to/taskflow
+```
