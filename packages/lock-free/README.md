@@ -51,3 +51,21 @@ There is no cache-line separation guarantee for cursor allocations. The
 boundary test covers zero capacity, one slot, overwrite rejection, repeated
 wraparound and the full U64 payload range. The two-task benchmark checks
 FIFO order for every message.
+
+## Concurrent word map
+
+`lock-free/word-map` maps U32 keys other than the maximum U32 to any U32
+value. Choose a fixed capacity with `empty`. The table cannot grow or
+delete keys. It uses the key modulo capacity and linear probing, so
+clustered residues and high load factors can result in long scans.
+`insert` reports `Added`, `Replaced old`, `Full` or `InvalidKey`. A full
+table still accepts replacements. `lookup` returns None on a miss.
+
+Each occupied slot holds a nonzero key tag and its payload in one managed
+atomic word. An acquire load observes a snapshot of both parts. The first
+release CAS on an empty slot publishes the pair. A losing writer examines
+the winner's key before moving on. Keys never change, so subsequent
+replacements can exchange the whole word and return the displaced value
+without a retry loop. Every operation probes at most the table capacity.
+A miss linearizes at the first empty slot or the last probe of a full
+table. Insertion and replacement linearize at their successful RMW.
