@@ -51,6 +51,7 @@ import cinch/infer/context (
   ImportedSyntax, TypeContext, canonical-identity, context-body-bindings, context-kind,
   empty-family-context, field, root-name
 )
+import cinch/infer/convert (check-convert-coherence)
 import cinch/infer/driver (
   LawSampling, PreparedContracts, PreparedModule, check-data-closed, check-imported-instance-laws,
   check-law-instances, check-source-laws, check-source-rewrites, check-upgrade-declarations,
@@ -671,9 +672,14 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
         [] -> (case check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) imported-div specs datas core todo-store of
           (rows, facts, checked) -> (rows, facts, check-inhabited datas (collect-initial-div ds core) core checked))
         other -> ([], [], todo-store) in
-  let (redundant-pat-rows, pat-store) = case store-errors verified of
+  let (redundant-pat-rows, pat-store0) = case store-errors verified of
         [] -> check-redundant-patterns tuning home ds term-store
         other -> ([], term-store) in
+  let (convert-warn-rows, pat-store) = case store-errors pat-store0 of
+        [] ->
+          let local-inst-rows = list/map (\i -> let inst = (i: CoreInstance) in (inst.s, inst.name, inst.scheme)) instances in
+          check-convert-coherence (tuning.jpl || module-has-jpl-profile ds) home ds datas (env-inventory env) local-inst-rows pat-store0
+        other -> ([], pat-store0) in
   let retained-classes = (case (retain, store-error-count pat-store) of
     (True, 0) -> checked-imported-classes ordered-classes rows classes linked-kinds descriptions (reference-index (list/map (\r -> (r: CoreClass).name) descriptions))
     (True, other) -> descriptions
@@ -697,7 +703,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let encoded-repr-sites = list/map (\pair -> case pair of (u, k) -> ("#repr-site:" <> u, k)) repr-sites in
   let encoded-repr-assumps = list/map (\pair -> case pair of (m, e) -> ("#repr-assump:" <> m, e)) repr-assumps in
   let encoded-redundant-divs = list/map (\pair -> case pair of (m, msg) -> ("#redundant-diverges:" <> m, msg)) redundant-div-rows in
-  let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) redundant-pat-rows in
+  let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows) in
   let encoded-divergence = list/map (\(name, stated) -> ("#may-diverge:" <> name, stated)) divergence-rows in
   let all-proof-rows = proof-todo-rows <> encoded-repr-assumps <> encoded-repr-sites <> encoded-redundant-divs <> encoded-redundant-pats <> encoded-divergence in
   let (mutation-laws, mutation-store) = if retain && store-error-count export-store == 0 then

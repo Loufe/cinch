@@ -2745,6 +2745,7 @@ impl Checker {
                     if ty_has_ty_param_effect(&ty)
                         || matches!(exp, Ty::Prim(Scalar::F32 | Scalar::F64))
                         || quotation_expected
+                        || Self::is_convert_callee(&core)
                     {
                         let mut cur = &ty;
                         let mut ok = true;
@@ -2929,12 +2930,26 @@ impl Checker {
                                             });
                                         }
                                     }
-                                    self.check_call_argument(
+                                    let prev_conv_hint = if args.len() == 1 && Self::is_convert_callee(&core) {
+                                        let cod_z = self.uni.zonk(&cod);
+                                        if self.uni.free_metas(&cod_z).is_empty() {
+                                            Some(self.convert_target_hint.replace(cod_z))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let arg_res = self.check_call_argument(
                                         env, a, &dom,
                                         &|| Ty::Fun(dom.clone(), m, eff.clone(), cod.clone()), &mut core,
                                         &mut call_binds, &mut retained_method,
                                         !callee_obligs.is_empty() || Checker::has_positional_result(&cod),
-                                    )?
+                                    );
+                                    if let Some(prev) = prev_conv_hint {
+                                        self.convert_target_hint = prev;
+                                    }
+                                    arg_res?
                                 };
                                 let c = if logical {
                                     self.retain_native_call_proof(c, &mut core, &call_args, &mut call_binds, a.span())?
@@ -5366,7 +5381,15 @@ impl Checker {
                         return Ok(bcore);
                     }
                 }
-                let (mut core, mut ty) = self.infer(env, term)?;
+                let saved_conv_hint = self.convert_target_hint.take();
+                let (mut core, mut ty) = match self.infer(env, term) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.convert_target_hint = saved_conv_hint;
+                        return Err(e);
+                    }
+                };
+                self.convert_target_hint = saved_conv_hint;
                 let exp_z = self.uni.zonk(expected);
                 if !matches!(exp_z, Ty::Thunk { .. } | Ty::Meta(_)) {
                     if let Ty::Thunk { eff, inner } = self.uni.zonk(&ty) {
@@ -5545,6 +5568,7 @@ impl Checker {
             // Constructors, lambdas and proof terms retain bidirectional checking.
             // Preserve `check`'s expected carrier before a generic float
             // call discharges obligations for its literal arguments.
+            let saved_conv_hint = self.convert_target_hint.take();
             let inferred = if matches!(expected_z, Ty::Prim(Scalar::F32 | Scalar::F64)) {
                 let saved = self.app_expected.replace(expected.clone());
                 let result = self.infer(env, argument);
@@ -5553,6 +5577,7 @@ impl Checker {
             } else {
                 self.infer(env, argument)
             };
+            self.convert_target_hint = saved_conv_hint;
             let (checked, actual) = inferred?;
             self.check_subsume(env, argument, &actual, expected)?;
             let actual = self.uni.zonk(&actual);
@@ -5839,7 +5864,126 @@ impl Checker {
                 }
             }
         }
+        if self.current_check_fn == "data/convert.retype"
+            && self.repr_into_holds(&inf, &exp, &env.dicts, &self.uni.0.borrow(), 16)
+        {
+            return Ok(());
+        }
+        if let Some(target_ty) = self.convert_target_hint.take() {
+            if matches!(exp, Ty::Meta(_))
+                && !matches!(inf, Ty::Meta(_))
+                && self.refine_view(&inf).is_none()
+            {
+                if let Some(refined_src) =
+                    self.try_find_refined_convert_source(env, term, &inf, &target_ty)
+                {
+                    if self.uni.unify(&exp, &refined_src).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         self.unify_arg(&inf, &exp).map_err(|m| Error::at(term.span(), m))
+    }
+
+    fn is_convert_callee(mut core: &ECore) -> bool {
+        loop {
+            match core {
+                ECore::At(_, inner) => core = inner,
+                ECore::App(head, _) => core = head,
+                ECore::Global(id, _) => {
+                    return matches!(id.as_str(), "data/convert.into" | "into");
+                }
+                ECore::DictProj(_, 0, Some((sig, _)), _) => {
+                    return matches!(
+                        sig.as_str(),
+                        "data/convert.As" | "data/convert.From" | "As" | "From"
+                    );
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn try_find_refined_convert_source(
+        &mut self,
+        env: &Env,
+        term: &ast::Term,
+        val_ty: &Ty,
+        target_ty: &Ty,
+    ) -> Option<Ty> {
+        let mut refined_cands: Vec<(Ty, String, PTerm)> = Vec::new();
+        for cls in ["data/convert.From", "From"] {
+            let Some(idxs) = self.resolution_class_indices(cls) else {
+                continue;
+            };
+            let idxs = idxs.to_vec();
+            for i in idxs {
+                let inst = self.resolution_instances()[i].clone();
+                if !inst.implicit || inst.target.args.len() != 2 {
+                    continue;
+                }
+                let trial = self.uni.snapshot();
+                let mut fresh = HashMap::new();
+                for p in &inst.params {
+                    fresh.insert(p.clone(), self.uni.fresh());
+                }
+                for (p, _) in &inst.val_params {
+                    fresh.insert(p.clone(), self.uni.fresh_idx());
+                }
+                for p in &inst.prop_params {
+                    fresh.insert(p.clone(), self.uni.fresh_prop());
+                }
+                let target =
+                    Self::subst_full_class(&inst.target, &fresh, &HashMap::new(), &HashMap::new());
+                let dst_ok = self.uni.unify(&target.args[1], target_ty).is_ok();
+                if !dst_ok {
+                    self.uni.rollback_to(trial);
+                    continue;
+                }
+                let src_z = self.uni.zonk(&target.args[0]);
+                if let Some(RefineView {
+                    base: Some(base),
+                    pred,
+                    binder,
+                }) = self.refine_view(&src_z)
+                {
+                    if self.uni.unify(&base, val_ty).is_ok() {
+                        let resolved_src = self.uni.zonk(&src_z);
+                        let resolved_pred = self.uni.resolve_prop(&pred);
+                        self.uni.rollback_to(trial);
+                        if self.uni.free_metas(&resolved_src).is_empty() {
+                            refined_cands.push((resolved_src, binder, resolved_pred));
+                        }
+                        continue;
+                    }
+                } else if self.uni.unify(&src_z, val_ty).is_ok() {
+                    // An unrefined `From val_ty target_ty` exists; never upgrade automatically.
+                    self.uni.rollback_to(trial);
+                    return None;
+                }
+                self.uni.rollback_to(trial);
+            }
+        }
+        if refined_cands.is_empty() {
+            return None;
+        }
+        let it = self.required_term_index(term, env).ok()?;
+        let ev = self.evidence_in(env);
+        for (refined_src, binder, pred) in refined_cands {
+            let inst = pred.subst(&binder, &it);
+            let proved = match self.static_obligation(&inst) {
+                Ok(ObligStatus::Checked) => true,
+                Ok(ObligStatus::Disproved | ObligStatus::Timeout) | Err(_) => false,
+                Ok(ObligStatus::Unsupported | ObligStatus::Unresolved) => {
+                    self.discharge_conjuncts(&ev, &inst, term.span()).is_ok()
+                }
+            };
+            if proved {
+                return Some(refined_src);
+            }
+        }
+        None
     }
 
     /// A numeral inside an application (`Some (c, 1)`) is checked before

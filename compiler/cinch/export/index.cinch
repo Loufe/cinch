@@ -603,6 +603,61 @@ collect-share-type-rows rows acc = case rows of
 loaded-share-usage: list/List LoadedInterface -> HashMap String UsageShape -> HashMap String UsageShape
 loaded-share-usage interfaces acc = foldl (\a first -> collect-share-type-rows (field "types" (field "exports" ((first: LoadedInterface).doc))) a) acc interfaces
 
+declared-type-roles-opt: String -> list/List Decl -> Option Json
+declared-type-roles-opt owner declarations = case declarations of
+  [] -> None
+  DInlineHint _ name (Ok h) : rest ->
+    if name == owner && string/byte-length h > 5 && string/slice h 0 5 == "role:" then
+      Some (strings (parse-role-csv (string/slice h 5 (string/byte-length h))))
+    else declared-type-roles-opt owner rest
+  DExternal _ name "type" _ metadata : rest ->
+    if name == owner then
+      case field "roles" metadata of
+        JArr a b -> Some (JArr a b)
+        _ -> declared-type-roles-opt owner rest
+    else declared-type-roles-opt owner rest
+  _ : rest -> declared-type-roles-opt owner rest
+
+parse-role-csv-chars: list/List Char -> list/List Char -> list/List String -> list/List String
+parse-role-csv-chars cs cur acc = case cs of
+  [] ->
+    let s = trim-ascii-str (string/pack (list/reverse cur)) in
+    if s == "" then list/reverse acc else list/reverse (s : acc)
+  c : rest ->
+    if code c == 44 then
+      let s = trim-ascii-str (string/pack (list/reverse cur)) in
+      parse-role-csv-chars rest [] (if s == "" then acc else s : acc)
+    else parse-role-csv-chars rest (c : cur) acc
+
+trim-leading-spaces: list/List Char -> list/List Char
+trim-leading-spaces cs = case cs of
+  c : rest | code c == 32 || code c == 9 -> trim-leading-spaces rest
+  _ -> cs
+
+trim-ascii-str: String -> String
+trim-ascii-str s = string/pack (list/reverse (trim-leading-spaces (list/reverse (trim-leading-spaces (string/unpack s)))))
+
+parse-role-csv: String -> list/List String
+parse-role-csv raw = parse-role-csv-chars (string/unpack raw) [] []
+
+imported-type-roles-in-rows: String -> Json -> Option Json
+imported-type-roles-in-rows identity rows = case rows of
+  JArr row rest ->
+    if text (field "identity" row) == identity then
+      case field "roles" row of
+        JArr a b -> Some (JArr a b)
+        _ -> imported-type-roles-in-rows identity rest
+    else imported-type-roles-in-rows identity rest
+  _ -> None
+
+imported-type-roles: list/List LoadedInterface -> String -> Option Json
+imported-type-roles interfaces identity = case interfaces of
+  [] -> None
+  first : rest ->
+    case imported-type-roles-in-rows identity (field "types" (field "exports" ((first: LoadedInterface).doc))) of
+      Some r -> Some r
+      None -> imported-type-roles rest identity
+
 type-row: Elaboration -> list/List LoadedInterface -> HashMap String UsageShape -> DeclarationReferences -> Json -> String -> CoreData -> Result String Json
 type-row typed interfaces share-usage references surface name declaration =
   let owner = core-data-name declaration
@@ -611,18 +666,23 @@ type-row typed interfaces share-usage references surface name declaration =
       is-cap = is-capability-decl owner declarations
       exposure = surface-exposure name surface
       mult-opt = declared-type-mult-opt owner declarations
+      local-roles-opt = declared-type-roles-opt owner declarations
       all-share-usage = source-mult-usage declarations share-usage
   in case export-global owner of
     Err error -> Err error
-    Ok identity -> case imported-codata-row interfaces identity of
+    Ok identity ->
+      let roles-opt = case local-roles-opt of
+            Some r -> Some r
+            None -> imported-type-roles interfaces identity
+      in case imported-codata-row interfaces identity of
       Some row -> Ok (set-field "name" (JStr name) row)
       None -> case codata-label-contract owner declarations of
-        Some labels -> build-type-row name "codata" is-cap False exposure mult-opt labels (data-nominal declarations declaration) (codata-rows typed interfaces references name owner labels constructors)
+        Some labels -> build-type-row name "codata" is-cap False exposure mult-opt roles-opt labels (data-nominal declarations declaration) (codata-rows typed interfaces references name owner labels constructors)
         None ->
           let is-share = (case mult-opt of Some _ -> False; None -> data-is-structurally-share (elaboration-data typed) all-share-usage declaration) in
           case record-label-contract owner declarations of
-            Some labels -> build-type-row name "record" is-cap is-share exposure mult-opt labels (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
-            None -> build-type-row name "data" is-cap is-share exposure mult-opt JArrEnd (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
+            Some labels -> build-type-row name "record" is-cap is-share exposure mult-opt roles-opt labels (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
+            None -> build-type-row name "data" is-cap is-share exposure mult-opt roles-opt JArrEnd (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
 -- What the module wrote for this type: `full` for `T (..)` and for a
 -- name the export list does not narrow, `abstract` for a plain `T`. A
 -- re-export keeps the declaring row's answer, so a `(..)` item cannot
@@ -633,17 +693,18 @@ surface-exposure name rows = case rows of
   other -> "full"
 exposure-spelling: String -> String
 exposure-spelling spelling = if spelling == "abstract" then "abstract" else "full"
-build-type-row: String -> String -> Bool -> Bool -> String -> Option String -> Json -> Result String Json -> Result String Json -> Result String Json
-build-type-row name kind is-cap is-share exposure mult-opt labels nominal constructors = case (nominal, constructors) of
+build-type-row: String -> String -> Bool -> Bool -> String -> Option String -> Option Json -> Json -> Result String Json -> Result String Json -> Result String Json
+build-type-row name kind is-cap is-share exposure mult-opt roles-opt labels nominal constructors = case (nominal, constructors) of
     (Ok nominal, Ok constructors) ->
       let tail = case field "usage" nominal of JArr first rest -> JObj "ownership" nominal JObjEnd; other -> JObjEnd in
       let tail2 = if is-cap then JObj "capability" (JBool True) tail else tail
           tail3 = if is-share then JObj "share" (JBool True) tail2 else tail2
           tail4 = (case mult-opt of Some m | m == "%1" || m == "%aff" -> JObj "mult" (JStr m) tail3; _ -> tail3)
+          tail5 = (case roles-opt of Some rjson -> JObj "roles" rjson tail4; None -> tail4)
       in Ok (JObj "name" (JStr name)
       (JObj "identity" (field "identity" nominal) (JObj "kind" (JStr kind)
         (JObj "params" (field "params" nominal) (JObj "parameters" (field "parameters" nominal)
-          (JObj "ctors" constructors (JObj "fields" labels (JObj "exposure" (JStr exposure) (JObj "refinement" JNull tail4)))))))))
+          (JObj "ctors" constructors (JObj "fields" labels (JObj "exposure" (JStr exposure) (JObj "refinement" JNull tail5)))))))))
     (Err error, other) -> Err error
     (other, Err error) -> Err error
 constructor-present: String -> list/List CoreData -> Bool

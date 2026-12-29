@@ -298,6 +298,13 @@ match-pat pat val env = case pat of
     else if cname == "Some" then case (ps, val) of
       ([ip], MVOption (Some iv)) -> match-pat ip iv env
       _ -> None
+    else if cname == "ModulePath" then case (ps, val) of ([ip], MVModulePath s) -> match-pat ip (MVString s) env; _ -> None
+    else if cname == "TypeExpr" then case (ps, val) of ([ip], MVTypeExpr s) -> match-pat ip (MVString s) env; _ -> None
+    else if cname == "ExprAst" then case (ps, val) of ([ip], MVExprAst s) -> match-pat ip (MVString s) env; _ -> None
+    else if cname == "TypeDeclAst" then case (ps, val) of ([ip], MVTypeDeclAst _ s) -> match-pat ip (MVString s) env; _ -> None
+    else if cname == "ValueDeclAst" then case (ps, val) of ([ip], MVValueDeclAst _ s) -> match-pat ip (MVString s) env; _ -> None
+    else if cname == "InstanceDeclAst" then case (ps, val) of ([ip], MVInstanceDeclAst _ s) -> match-pat ip (MVString s) env; _ -> None
+    else if cname == "DeclAst" then case (ps, val) of ([ip], MVDeclAst _ s) -> match-pat ip (MVString s) env; _ -> None
     else case val of
       MVCon vc vargs | last-qual-seg vc == cname -> match-pat-list ps vargs env
       _ -> None
@@ -578,23 +585,34 @@ eval-con: Nat -> MetaEvalState -> List (String, MetaVal) -> Span -> String -> Li
 eval-con fuel st env sp raw-name args =
   let cname = last-qual-seg raw-name in
   let (vs, s1) = eval-expr-list fuel st env args [] in
-  if cname == "True" && is-empty-vs vs then (MVBool True, s1)
-  else if cname == "False" && is-empty-vs vs then (MVBool False, s1)
-  else if cname == "Nil" && is-empty-vs vs then (MVList [], s1)
+  (construct-meta-con s1 cname vs, s1)
+
+construct-meta-con: MetaEvalState -> String -> List MetaVal -> MetaVal
+construct-meta-con st cname vs =
+  let origin = (st.eval-site).site-module in
+  if cname == "True" && is-empty-vs vs then MVBool True
+  else if cname == "False" && is-empty-vs vs then MVBool False
+  else if cname == "Nil" && is-empty-vs vs then MVList []
   else if cname == "Cons" then case vs of
-    [h, MVList t] -> (MVList (h : t), s1)
-    _ -> (MVCon cname vs, s1)
-  else if cname == "None" && is-empty-vs vs then (MVOption None, s1)
+    [h, MVList t] -> MVList (h : t)
+    _ -> MVCon cname vs
+  else if cname == "None" && is-empty-vs vs then MVOption None
   else if cname == "Some" then case vs of
-    [v] -> (MVOption (Some v), s1)
-    _ -> (MVCon cname vs, s1)
-  else if cname == "ModulePath" then case vs of [MVString p] -> (MVModulePath p, s1); _ -> (MVCon cname vs, s1)
+    [v] -> MVOption (Some v)
+    _ -> MVCon cname vs
+  else if cname == "ModulePath" then case vs of [MVString p] -> MVModulePath p; _ -> MVCon cname vs
+  else if cname == "TypeExpr" then case vs of [MVString p] -> MVTypeExpr p; _ -> MVCon cname vs
+  else if cname == "ExprAst" then case vs of [MVString p] -> MVExprAst p; _ -> MVCon cname vs
+  else if cname == "TypeDeclAst" then case vs of [MVString p] -> MVTypeDeclAst origin p; _ -> MVCon cname vs
+  else if cname == "ValueDeclAst" then case vs of [MVString p] -> MVValueDeclAst origin p; _ -> MVCon cname vs
+  else if cname == "InstanceDeclAst" then case vs of [MVString p] -> MVInstanceDeclAst origin p; _ -> MVCon cname vs
+  else if cname == "DeclAst" then case vs of [MVString p] -> MVDeclAst origin p; _ -> MVCon cname vs
   else if cname == "Span" then case vs of
-    [MVInt l, MVInt c] -> (MVSpan (safe-int-nat l) (safe-int-nat c), s1)
-    [MVNat l, MVNat c] -> (MVSpan l c, s1)
-    _ -> (MVCon cname vs, s1)
-  else if cname == "()" && is-empty-vs vs then (MVUnit, s1)
-  else (MVCon cname vs, s1)
+    [MVInt l, MVInt c] -> MVSpan (safe-int-nat l) (safe-int-nat c)
+    [MVNat l, MVNat c] -> MVSpan l c
+    _ -> MVCon cname vs
+  else if cname == "()" && is-empty-vs vs then MVUnit
+  else MVCon cname vs
 
 is-empty-vs: List MetaVal -> Bool
 is-empty-vs vs = case vs of [] -> True; _ -> False
@@ -747,6 +765,7 @@ apply-meta-val fuel st fv av =
       let next-args = acc <> [av] in
       if builtin-ready name next-args then apply-builtin f st name next-args
       else (MVBuiltin name next-args, st)
+    MVCon cname acc -> (construct-meta-con st cname (acc <> [av]), st)
     _ -> (MVUnit, st)
 
 -- ---------------------------------------------------------------------------
@@ -953,6 +972,7 @@ meta-library-unary =
   , "text/show.show", "text/show.int-to-string", "text/show.nat-to-string", "data/string.from-nat", "data/string.from-int"
   , "data/string.concat-all", "data/string.pack", "data/string.unpack", "data/string.sb-is-empty", "data/list.is-empty", "data/table.is-empty"
   , "data/string.length", "data/list.length", "category/foldable.length", "data/table.size", "data/table.total-size", "data/char.is-ascii-digit"
+  , "data/char.is-ascii-space", "data/char.digit-value"
   , "data/char.is-ascii-upper", "data/char.is-ascii-lower", "data/char.is-ascii-alpha-numeric", "data/char.to-lower-ascii"
   , "data/char.to-upper-ascii", "data/bool.not", "data/option.is-some", "data/option.is-none", "data/option.to-list"
   , "category/foldable.to-list", "data/query.to-list", "data/query.to-set", "data/table.to-list", "data/table.rows-list"
@@ -968,7 +988,7 @@ meta-library-binary =
   ["data/string.concat", "data/string.join", "data/string.has-prefix", "text/scan.string-starts-with"
   , "text/scan.string-ends-with", "data/char.eq", "data/reflect.has-attr", "data/reflect.has-attr-in", "data/option.map"
   , "data/result.map", "data/list.map", "category/foldable.fold-map", "data/list.filter", "data/list.find"
-  , "category/foldable.find", "data/list.any", "category/foldable.any", "data/list.all", "category/foldable.all"
+  , "category/foldable.find", "data/list.elem", "category/foldable.elem", "data/list.any", "category/foldable.any", "data/list.all", "category/foldable.all"
   , "data/list.partition", "data/list.drop", "data/list.take", "data/list.nth", "data/list.zip", "data/list.append"
   , "data/list.sort-by", "data/query.sort-by", "data/query.group-by", "data/query.union", "data/table.member", "data/list.lookup"
   , "data/table.close-total", "data/table.lookup-total", "data/table.equiv-rep"
@@ -1089,6 +1109,14 @@ apply-builtin fuel st name args =
     [MVString s] -> (MVList (chars-to-meta-vals (unpack s)), st)
     _ -> (MVList [], st)
   else if name == "data/char.is-ascii-digit" then case args of [MVChar c] -> (MVBool (is-ascii-digit c), st); _ -> (MVBool False, st)
+  else if name == "data/char.is-ascii-space" then case args of
+    [MVChar c] -> let n = char/code c in (MVBool (n == 32 || (n >= 9 && n <= 13)), st)
+    _ -> (MVBool False, st)
+  else if name == "data/char.digit-value" then case args of
+    [MVChar c] ->
+      let n = char/code c in
+      (MVOption (if n >= 48 && n <= 57 then Some (MVNat (saturating-sub n 48)) else None), st)
+    _ -> (MVOption None, st)
   else if name == "data/char.is-ascii-upper" then case args of [MVChar c] -> (MVBool (is-ascii-upper c), st); _ -> (MVBool False, st)
   else if name == "data/char.is-ascii-lower" then case args of [MVChar c] -> (MVBool (is-ascii-lower c), st); _ -> (MVBool False, st)
   else if name == "data/char.is-ascii-alpha-numeric" then case args of [MVChar c] -> (MVBool (is-ascii-alpha-numeric c), st); _ -> (MVBool False, st)
@@ -1151,7 +1179,7 @@ apply-builtin fuel st name args =
     [MVList xs] -> (MVList (meta-equiv-classes xs), st)
     _ -> (MVList [], st)
   else if name == "data/table.open-keyed" then (MVList [], st)
-  else if name == "data/table.member" then case args of
+  else if elem name ["data/table.member", "data/list.elem", "category/foldable.elem"] then case args of
     [want, MVList xs] -> (MVBool (any (meta-val-eq want) xs), st)
     _ -> (MVBool False, st)
   else if name == "data/query.labeled" then case args of

@@ -660,6 +660,8 @@ pub struct TypeExport {
     pub mult: Option<String>,
     /// M1.3c Area 4: `Some("Local" | "Package" | "World")` when declared via `open data`.
     pub open_scope: Option<String>,
+    /// Optional explicit `#[role(...)]` parameter annotations (`"nominal"`, `"representational"`, `"phantom"`, etc.).
+    pub roles: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1649,6 +1651,9 @@ impl Iface {
                     if let (JsonValue::Obj(row), Some(os)) = (&mut value, &t.open_scope) {
                         row.insert("open_scope".into(), os.into());
                     }
+                    if let (JsonValue::Obj(row), Some(rs)) = (&mut value, &t.roles) {
+                        row.insert("roles".into(), rs.into());
+                    }
                     value
                 }),
             ),
@@ -2209,6 +2214,15 @@ impl Iface {
                 open_scope: match o.get("open_scope") {
                     Some(JsonValue::Null) | None => None,
                     Some(v) => Some(v.as_str()?.to_string()),
+                },
+                roles: match o.get("roles") {
+                    Some(JsonValue::Null) | None => None,
+                    Some(v) => Some(
+                        v.as_array()?
+                            .iter()
+                            .map(|e| Ok(e.as_str()?.to_string()))
+                            .collect::<Result<Vec<_>, ParseError>>()?,
+                    ),
                 },
             };
             if let Some(proof) = &exported.ownership {
@@ -4302,6 +4316,7 @@ mod tests {
             share: false,
             mult: None,
             open_scope: None,
+            roles: None,
             name: "Tree".into(),
             identity: "Main.Tree".into(),
             params: vec!["a".into()],
@@ -4523,6 +4538,7 @@ mod tests {
             share: true,
             mult: None,
             open_scope: None,
+            roles: None,
         });
         let text = iface.to_json();
         assert!(text.contains("\"private\":true"), "private ctor must serialize private flag");
@@ -4556,6 +4572,7 @@ mod tests {
             share: false,
             mult: None,
             open_scope: None,
+            roles: None,
         });
         let text = iface.to_json();
         let decoded = Iface::from_json(&text).expect("complete private field proof");

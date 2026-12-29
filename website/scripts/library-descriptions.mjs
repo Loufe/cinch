@@ -543,4 +543,6 @@ export const DESCRIPTIONS = {
 'meta/attr':"Zero-keyword typed attributes as sealed `Table Closed (Attached a)` values with target validation (`AttrTarget`) and optional record defaults (`attr-defaults`).",
 'meta/tables':"First-class `Table Closed` compiler reflection tables (`modules`, `types`, `fields`, `ctors`, `functions`, `calls`), `Table Open` compiler sinks (`diagnostics`, `value-decls`, `instance-decls`), and declarative `foreign-key` referential integrity checks.",
 'meta/derive/finite':"The deriver behind `deriving (Finite)`.",
+'data/convert':"Coherent lossless (`From`), reflexive (`As`, `into`, `via`), fallible (`TryFrom`, `try-into`), higher-kinded (`FromK`), and zero-cost representation (`ReprInto`, `retype`) conversions backed by apartness (`#`), `Prism`/`Iso` bitvector proofs, refinement upgrades, and thin-category coherence.",
+'meta/derive/convert':"The visibility- and refinement-aware deriver behind `#[derive(Convert)]` and `deriving (Convert)`.",
 };

@@ -6648,6 +6648,7 @@ impl<'a> Parser<'a> {
                                 | Decl::TypeAlias(_)
                                 | Decl::OpaqueType(_)
                                 | Decl::TypeFamily(_)
+                                | Decl::TypeInstance(_)
                                 | Decl::Signature(_)
                         ) {
                             return Err(Error::at(
@@ -6680,7 +6681,12 @@ impl<'a> Parser<'a> {
                 if self.at(&Tok::Where) {
                     return Err(self.err("Draft 0.3 removed `where` on `quote-instance`"));
                 }
-                let mut items = self.parse_block_items("the `quote-instance` block", |p| {
+                let mut decls = self.parse_block_items("the `quote-instance` block", |p| {
+                    if matches!(p.peek_tok(), Tok::TypeKw)
+                        && matches!(p.peek_tok_at(1), Some(Tok::Instance))
+                    {
+                        return Ok(Decl::TypeInstance(p.parse_type_instance()?));
+                    }
                     let named = if matches!(p.peek_tok(), Tok::VarId(k) if k == "named")
                         && matches!(p.peek_tok_at(1), Some(Tok::Instance))
                     {
@@ -6689,17 +6695,23 @@ impl<'a> Parser<'a> {
                     } else {
                         false
                     };
-                    p.parse_instance(named)
+                    Ok(Decl::Instance(p.parse_instance(named)?))
                 })?;
-                if items.len() != 1 {
+                if decls.is_empty() {
                     return Err(Error::at(
                         span,
-                        "`quote-instance` requires exactly one `instance` declaration",
+                        "`quote-instance` requires at least one `instance` or `type instance` declaration",
                     ));
                 }
+                let body = if decls.len() == 1 && matches!(decls.first(), Some(Decl::Instance(_))) {
+                    let Decl::Instance(inst) = decls.remove(0) else { unreachable!() };
+                    QuoteBody::Instance(Box::new(inst))
+                } else {
+                    QuoteBody::Decls(decls)
+                };
                 Ok(Term::QuoteBlock {
                     kind: QuoteKind::Instance,
-                    body: QuoteBody::Instance(Box::new(items.remove(0))),
+                    body,
                     span,
                 })
             }
@@ -7554,6 +7566,16 @@ impl<'a> Parser<'a> {
     fn parse_single_constraint_item(&mut self, ty: Type) -> Result<Oblig> {
         let span = ty.span();
         match &ty {
+            Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "#" && terms.len() == 2 => {
+                Ok(Oblig::Class(Constraint {
+                    name: None,
+                    class: ConPath {
+                        segments: vec![Name::new("Apart", ops[0].span)],
+                    },
+                    args: terms.clone(),
+                    span,
+                }))
+            }
             Type::Con(p, _)
                 if matches!(p.parts().as_slice(), ["True"] | ["False"] | ["Not"]) =>
             {
@@ -7579,7 +7601,7 @@ impl<'a> Parser<'a> {
         while let Some(tok) = self.peek_tok_at(k) {
             match tok {
                 Tok::Attr { .. } | Tok::Semicolon => k += 1,
-                Tok::Data | Tok::Codata | Tok::Opaque | Tok::Signature => return true,
+                Tok::Data | Tok::Codata | Tok::Opaque | Tok::Signature | Tok::TypeKw => return true,
                 Tok::VarId(s) if matches!(s.as_str(), "type" | "open" | "record") => return true,
                 _ => return false,
             }
@@ -9383,6 +9405,18 @@ fn reduce_ty(vals: &mut Vec<Type>, op: Name, span: Span) -> Result<()> {
             span,
         );
         Type::Exists(k_name, Box::new(int_ty), Box::new(eq), span)
+    } else if op.text == "#" {
+        let f = Type::Con(
+            ConPath {
+                segments: vec![Name::new("Apart", op.span)],
+            },
+            op.span,
+        );
+        Type::App(
+            Box::new(Type::App(Box::new(f), Box::new(lhs), span)),
+            Box::new(rhs),
+            span,
+        )
     } else {
         let f = Type::Var(op.clone(), op.span);
         Type::App(
@@ -9405,7 +9439,7 @@ fn type_op_fixity(op: &Name, fix: &FixityTable) -> Result<(i8, Assoc)> {
     if op.text == "^" {
         return Ok((10, Assoc::Right));
     }
-    if op.text == "%|" {
+    if op.text == "%|" || op.text == "#" {
         return Ok((4, Assoc::None));
     }
     if let Some((assoc, prec)) = fix.get(&op.text) {
@@ -9415,7 +9449,7 @@ fn type_op_fixity(op: &Name, fix: &FixityTable) -> Result<(i8, Assoc)> {
         "^" => (8, Assoc::Right),
         "*" => (7, Assoc::Left),
         "+" | "-" => (6, Assoc::Left),
-        "<" | "<=" | ">" | ">=" | "==" | "=" | "/=" | "!=" | "%|" => (4, Assoc::None),
+        "<" | "<=" | ">" | ">=" | "==" | "=" | "/=" | "!=" | "%|" | "#" => (4, Assoc::None),
         "&&" => (3, Assoc::Right),
         "||" => (2, Assoc::Right),
         "==>" => (1, Assoc::Right),
