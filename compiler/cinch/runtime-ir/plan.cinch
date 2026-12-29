@@ -103,7 +103,7 @@ export number, padding-words, pattern-type, program-allows-cross-module, program
   program-ownership, program-returns-unique, program-uses-par, program-wasm, program-wasm32,
   program-word-bits, proof-stage-arities, quant-word-class, raw-integer, recursive-call, refuse,
   render-globals, representation
-export resolve-view-proxy, row-can-yield, row-guarded, runtime-givens, runtime-parameters,
+export closed-methods, resolve-view-proxy, row-can-yield, row-guarded, runtime-givens, runtime-parameters,
   runtime-source-call, runtime-source-class, runtime-source-pop, runtime-source-push,
   runtime-source-set-trace, runtime-source-slots, runtime-source-word-call, scheme-supported,
   shared-global, source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments
@@ -1272,9 +1272,25 @@ drop-givens: Nat -> list/List CoreGiven -> list/List CoreGiven
 drop-givens count givens = drop count givens
 remove-given: Nat -> list/List CoreGiven -> list/List CoreGiven
 remove-given index givens = take index givens <> drop (index + 1) givens
+-- The implicit self dictionary is bound by the method worker. Only the
+-- remaining evidence needs runtime argument slots, including method givens.
+method-givens: CoreInstance -> CoreDefinition -> list/List CoreGiven
+method-givens owner d = remove-given (length-nat (scheme-requirements (owner.scheme))) (d.givens)
+
+-- Index once while we have the actual instance fields. ANF can then use
+-- the same evidence layout without inferring ownership from a symbol name.
+closed-methods: list/List CoreInstance -> HashMap String Bool
+closed-methods instances =
+  let add-owner = \acc owner ->
+        let add-field = \index field ->
+              let d = (field: CoreDictionaryField).field-definition in
+              if is-empty (method-givens owner d) then hash-map/insert (d.name) True index else index
+        in foldl add-field acc ((owner: CoreInstance).fields)
+  in foldl add-owner hash-map/empty instances
+
 runtime-givens: Writer -> CoreDefinition -> list/List CoreGiven
 runtime-givens w d = case field-owner (d.name) ((writer-program w).instances) of
-  Some owner -> remove-given (length-nat (scheme-requirements (owner.scheme))) (d.givens)
+  Some owner -> method-givens owner d
   None -> d.givens
 given-types: list/List CoreGiven -> list/List UType
 given-types givens = map given-type givens

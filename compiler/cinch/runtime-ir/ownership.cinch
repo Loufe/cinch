@@ -16,7 +16,7 @@ import cinch/core/grind/simplex (erased-pattern)
 import cinch/foreign
 import cinch/source-emission
 import cinch/runtime-artifact (runtime-header-format)
-import cinch/builtin (array-plan, mvar-arity, mvar-plan, fast-bytes-intrinsic, platform-intrinsic)
+import cinch/builtin (atomic-access, atomic-cell-access, array-plan, mvar-arity, mvar-plan, fast-bytes-intrinsic, platform-intrinsic)
 import cinch/index
 import cinch/nominal (global-data-core-none, global-data-core-some)
 import cinch/instance
@@ -45,7 +45,7 @@ export array-head-class, bool-at-slot, borrowed-local-word, builtin-arguments, b
 export count-line-class, deferred-constructor, deferred-let, deferred-value, drop-bools, drop-if, drop-locals, drop-terms, emit-bubble-walk, emit-niche-encode, emit-niche-pack, emit-stack-borrow-mut, emit-yield-guard, erased-constructor-call, ev-label-hash, external-prim-isa-mask, extract-option-alts, fast-bytes-builtin, known-method-sym
 export field-words, flat-field-types, foreign-abi-coherent, foreign-argument-types, foreign-c-parameter-types-for, foreign-c-result, foreign-c-type-for, foreign-marshal, foreign-marshal-one, foreign-null-message, foreign-symbol-plans, free-reuse-token, fval-field-ids, given-borrow-drops, imported-total-body, in-loop-locals, inline-abi-agrees, inline-arithmetic
 export inline-body-shape, inline-bytes-eq, inline-fused-num-cmp, inline-immediates-width-cond, inline-int-divrem, inline-known-binary-op, inline-known-unary, inline-known-unary-op, inline-linear, inline-nat-divrem, inline-nat-sub, inline-operation, inline-ordering, inline-runtime, inline-sort, inline-sorts, inline-string-cmp, is-bare-value-local
-export is-immortal-borrow-arg, is-int-const, is-local-id, is-string-type, isa-mask-covers, knot-local, knot-pointer, knot-read, local-isa-scope, lookup-hints, matching-reuse-ctor, mvar-argument-classes, mvar-monomorphic, name-listed, nat-to-hex, native-classes, pad-word-args, primitive-immediate-arguments
+export atomic-borrow-mask, is-immortal-borrow-arg, is-int-const, is-local-id, is-string-type, isa-mask-covers, knot-local, knot-pointer, knot-read, local-isa-scope, lookup-hints, matching-reuse-ctor, mvar-argument-classes, mvar-monomorphic, name-listed, nat-to-hex, native-classes, pad-word-args, primitive-immediate-arguments
 export program-imported-borrows, reader-run-action, reader-unbox, request-layout, request-tuple-shape, reset-partition-fields, resolve-array-op, resolve-foreign-target, runtime-source-let, single-direct-move-slot, split-atomic-args, stamp-reuse-header, store-reuse-words, switch-join, symbol-for-dictionary, tag-group-switch-entries, take-bools, take-terms
 export term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-call-kind, typed-values, unwrap-let-var, val-refusal, wide-refusal, writer-capture-list-deep-unique, writer-type-is-deep-unique, writer-type-is-non-nullary-unique, apply-one-returning, emit-using-close, typed-self-tail-call
 
@@ -600,7 +600,7 @@ mvar-argument-classes operation element =
   else [1]
 
 mvar-monomorphic: Nat -> Bool
-mvar-monomorphic operation = (operation >= 20 && operation <= 30) || operation >= 42
+mvar-monomorphic operation = operation == 20 || atomic-access operation || operation >= 42
 
 -- | Evaluate a checked MVar/RwLock/Atomic/Channel/Select call in ordinary argument order and refuse unsupported wide storage.
 builtin-known: String -> Bool
@@ -648,6 +648,10 @@ array-class-actuals-for-move operation actuals =
 -- `array-plan`, `builtin-known`) when not shadowed by a user `ForeignPlan`.
 -- Transfers last-use `Local`s at `rc == 1` (`0` pre-call `dup`, `0` post-call
 -- `drop`) into `bytesEnsureUnique`, `slotsEnsureUnique`, `arrayEnsureUnique`, etc.
+atomic-borrow-mask: Nat -> list/List Bool
+atomic-borrow-mask operation =
+  if atomic-cell-access operation then True : (false-flags (mvar-arity operation - 1)) else []
+
 runtime-builtin-call-mask: Writer -> String -> list/List UType -> Nat -> Option (list/List Bool)
 runtime-builtin-call-mask w name actuals arity =
   if arity == 0 || (case program-foreign-binding name (writer-program w) of Some _ -> True; None -> False) then None
@@ -655,8 +659,7 @@ runtime-builtin-call-mask w name actuals arity =
     Some (operation, _) ->
       if mvar-monomorphic operation then
         if list-non-empty actuals || arity /= mvar-arity operation then None
-        else if operation >= 21 && operation <= 29 then Some (True : (false-flags (arity - 1)))
-        else Some []
+        else Some (atomic-borrow-mask operation)
       else case class-vector (w.context) actuals of
         Some [element] | element <= 2 && bool/not (is-val-class element) && arity == mvar-arity operation -> Some []
         other -> None
