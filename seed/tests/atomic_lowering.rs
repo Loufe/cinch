@@ -211,19 +211,46 @@ fn imported_generic_and_direct_calls_borrow_in_the_loop() {
     if external_frontend::configured().unwrap().is_none() || !cfg!(target_pointer_width = "64") {
         return;
     }
+    assert_imported_loops(&ir);
+}
+
+fn assert_imported_loops(ir: &str) {
+    // At this point LLVM has not yet inlined the private wrapper. Only
+    // consider helpers defined in this client and called from this loop.
+    let functions: Vec<_> = ir
+        .split("\ndefine ")
+        .skip(1)
+        .filter_map(|f| f.split_once("\n}").map(|(body, _)| body))
+        .collect();
+    let native_add = |body: &str| {
+        body.lines().any(|line| {
+            line.contains("call ") && line.contains("atomicFetchAdd.") && line.contains("#access")
+        })
+    };
+    let borrowed = |body: &str| !body.contains("cinch.typed.rc.") && !body.contains("@__apply");
     for name in [".bump", ".direct"] {
-        let body = ir
-            .split("\ndefine ")
+        let body = functions
+            .iter()
             .filter(|f| f.lines().next().unwrap().contains(name))
-            .filter_map(|f| f.split_once("\n}"))
-            .find_map(|(f, _)| f.split_once("self.loop:").map(|(_, body)| body))
+            .find_map(|f| f.split_once("self.loop:").map(|(_, body)| body))
             .unwrap_or_else(|| panic!("missing tail loop for {name}"));
-        assert!(
+        assert!(borrowed(body), "{name}: {body}");
+        let through_wrapper = functions.iter().any(|helper| {
+            let Some((header, inner)) = helper.split_once('\n') else {
+                return false;
+            };
+            if !header.starts_with("private ") || !native_add(inner) || !borrowed(inner) {
+                return false;
+            }
+            let Some((_, signature)) = header.split_once('@') else {
+                return false;
+            };
+            let Some((symbol, _)) = signature.split_once('(') else {
+                return false;
+            };
             body.lines()
-                .any(|line| line.contains("atomicFetchAdd.") && line.contains("#access")),
-            "{name}: {body}"
-        );
-        assert!(!body.contains("cinch.typed.rc."), "{name}: {body}");
-        assert!(!body.contains("@__apply"), "{name}: {body}");
+                .any(|line| line.contains("call ") && line.contains(&format!("@{symbol}(")))
+        });
+        assert!(native_add(body) || through_wrapper, "{name}: {body}");
     }
 }
