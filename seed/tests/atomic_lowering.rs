@@ -201,3 +201,29 @@ fn closed_instance_method_borrows_projected_cell() {
         .unwrap();
     assert!(!method.contains("cinch.typed.rc."), "{method}");
 }
+
+#[test]
+fn imported_generic_and_direct_calls_borrow_in_the_loop() {
+    let source = cinch_corpus::source("atomic_lowering", "imported");
+    let (code, _, ir) =
+        source_frontend::run_project_ir_at_scope(&[("Main.cinch", source)], true).unwrap();
+    assert_eq!(code, 42);
+    if external_frontend::configured().unwrap().is_none() || !cfg!(target_pointer_width = "64") {
+        return;
+    }
+    for name in [".bump", ".direct"] {
+        let body = ir
+            .split("\ndefine ")
+            .filter(|f| f.lines().next().unwrap().contains(name))
+            .filter_map(|f| f.split_once("\n}"))
+            .find_map(|(f, _)| f.split_once("self.loop:").map(|(_, body)| body))
+            .unwrap_or_else(|| panic!("missing tail loop for {name}"));
+        assert!(
+            body.lines()
+                .any(|line| line.contains("atomicFetchAdd.") && line.contains("#access")),
+            "{name}: {body}"
+        );
+        assert!(!body.contains("cinch.typed.rc."), "{name}: {body}");
+        assert!(!body.contains("@__apply"), "{name}: {body}");
+    }
+}
