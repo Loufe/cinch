@@ -45,14 +45,9 @@ def build_rust(out, package, binary, extra=()):
     shutil.copy(out / "target/release" / binary, out / "rust")
 
 
-def build_native(stage, out, name, dependencies=(), extra=()):
-    def run(*cmd):
-        subprocess.run(cmd, check=True, cwd=out, timeout=600)
-
-    run("clang", "-O2", "-std=c11", "-c", HERE / "config.c", HERE.parent / "dictionaries/window.c")
-    # Publish a separate provider. Calls must cross the actual interface.
-    (out / "lock-free").mkdir(exist_ok=True)
-    (out / "Main.cinch").write_bytes((HERE / f"{name}.cinch").read_bytes())
+def build_provider(stage, out, name, dependencies):
+    """Compile each dependency and the public module into an interface pack."""
+    (out / "lock-free").mkdir()
     manifest = stage / "base-objects.json"
     interfaces = stage / "base.cpk"
     cfg = json.loads(manifest.read_text())
@@ -60,17 +55,34 @@ def build_native(stage, out, name, dependencies=(), extra=()):
         source = f"lock-free/{module}.cinch"
         (out / source).write_bytes((MODULES / f"{module}.cinch").read_bytes())
         prefix = "library" if module == name else module
-        run(stage / "cinch", "--emit-object", "--interfaces", interfaces,
-            "--objects", manifest, source, f"{prefix}.ll", f"{prefix}.o", f"{module}.cpk")
+        subprocess.run([stage / "cinch", "--emit-object", "--interfaces", interfaces,
+                        "--objects", manifest, source, f"{prefix}.ll", f"{prefix}.o", f"{module}.cpk"],
+                       check=True, cwd=out, timeout=600)
+        (out / source).unlink()
         interfaces = out / f"{module}.cpk"
         manifest = out / ("objects.json" if module == name else f"{prefix}-objects.json")
         for key, path in (("object", out / f"{prefix}.o"), ("metadata", interfaces)):
             cfg[key], cfg[key + "_sha256"] = str(path), digest(path)
         manifest.write_text(json.dumps(cfg) + "\n")
-    run(stage / "cinch", "--emit-ir", "--release", "--interfaces", f"{name}.cpk",
-        "--objects", "objects.json", "Main.cinch", f"{name}.ll")
-    run("clang", "-O2", f"{name}.ll", "library.o", "config.o", "window.o", *extra, cfg["runtime_archive"],
-        "-ldl", "-lm", "-pthread", "-o", "native")
+    return interfaces, manifest, cfg
+
+
+def build_client(stage, out, provider, client, name, extra=()):
+    interfaces, manifest, cfg = provider
+    (out / "Main.cinch").write_bytes(client)
+    subprocess.run([stage / "cinch", "--emit-ir", "--release", "--interfaces", interfaces,
+                    "--objects", manifest, "Main.cinch", f"{name}.ll"], check=True, cwd=out, timeout=600)
+    subprocess.run(["clang", "-O2", f"{name}.ll", cfg["object"], *extra, cfg["runtime_archive"],
+                    "-ldl", "-lm", "-pthread", "-o", "native"], check=True, cwd=out, timeout=600)
+
+
+def build_native(stage, out, name, dependencies=(), extra=(), client=None):
+    subprocess.run(["clang", "-O2", "-std=c11", "-c", HERE / "config.c", HERE.parent / "dictionaries/window.c"],
+                   cwd=out, check=True, timeout=600)
+    provider = build_provider(stage, out, name, dependencies)
+    if client is None:
+        client = (HERE / f"{name}.cinch").read_bytes()
+    build_client(stage, out, provider, client, name, ("config.o", "window.o", *extra))
 
 
 def build(stage, out):

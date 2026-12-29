@@ -127,3 +127,37 @@ For up to four concurrent participants choose capacity at most 12 to
 leave three spare slots for other tasks. At capacity 15 an empty logical
 position does not guarantee a physical slot is free. The algorithm is
 designed for small queues and does not scale to arbitrary depths.
+
+## Sparse radix map
+
+`lock-free/radix` indexes 16-bit keys (passed as U32) and holds any U32
+value. Its 1,024 directory entries use the high ten bits of the key.
+Each published page covers 64 keys selected by the low six bits. The
+argument to `empty` is a payload word budget. It is rounded down to
+whole pages and capped at 4,096 words, so at most 64 distinct prefixes
+can be installed. The directory takes another 1,024 managed cells when
+the budget permits at least one page.
+
+The first insert for a prefix claims an unused zeroed page from a slot
+pool. A release CAS publishes its index. A losing writer returns the
+unused page and acquires the winner's index. No operation changes the
+directory entry once installed. All keys in an installed page remain
+usable even if the pool is exhausted. Reads linearize at the absent
+directory entry or the acquired value. Writes and removals exchange a
+single word. `remove` clears the key without retiring the page.
+
+`Unavailable` can indicate temporary contention during page installation
+or permanent exhaustion. A key over 65,535 returns `InvalidKey` on
+insertion and None on lookup or removal.
+
+## Testing
+
+From the repository root on Linux, run
+
+```sh
+python3 benchmarks/lock-free/check.py build/bootstrap/stage3 --repeats 8
+```
+
+This compiles the modules separately, removes their temporary sources,
+and compiles each package test against the resulting provider. It checks
+the exit status and leak diagnostics with one and four scheduler threads.

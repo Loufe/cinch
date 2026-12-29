@@ -147,3 +147,15 @@ python3 benchmarks/lock-free/run_deque.py build/bootstrap/stage3 /tmp/deque-resu
     --rigtorp /path/to/MPMCQueue/include --boost /path/to/boost/include \
     --taskflow /path/to/taskflow
 ```
+
+Add `--radix` to the map command and use a new output directory to run
+the same five workloads on the Cinch radix map. Only the import changes.
+The directory has 1,024 entries. Sixteen of the 32 available pages are
+used. DashMap and parallel-hashmap serve as general concurrent map
+controls with the same keys and updates. Neither is a radix trie.
+
+## Coverage
+
+Together the drivers cover 60 workloads in 12 families. The cases are
+a reconstruction from the family descriptions. No original matrix or
+recovered source was available to establish an exact match.
