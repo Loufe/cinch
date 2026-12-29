@@ -10,12 +10,29 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 MODULES = HERE.parents[1] / "packages/lock-free/src/lock-free"
+LANGUAGES = ("native", "rust", "cpp")
 CASES = ("counter", "ready", "slots", "mailbox")
 REGIMES = ((1, False), (2, False), (4, False), (2, True), (4, True))
 
 
 def digest(path):
     return sha256(path.read_bytes()).hexdigest()
+
+
+def sample_times(out, key, env, rng, runs, count, unit):
+    data = {exe: [] for exe in LANGUAGES}
+    for trial in range(runs + 1):
+        order = list(data)
+        rng.shuffle(order)
+        for exe in order:
+            elapsed = int(subprocess.check_output([out / exe], cwd=out, env=env, timeout=120))
+            if elapsed <= 0:
+                raise ValueError(f"{exe}: invalid time {elapsed}")
+            if trial:
+                data[exe].append(elapsed)
+    (out / f"{key}.json").write_text(json.dumps(data, indent=2) + "\n")
+    for exe, times in data.items():
+        print(key, exe, f"{count * 1000 / median(times):.2f} M {unit}/s", flush=True)
 
 
 def build_native(stage, out, name):

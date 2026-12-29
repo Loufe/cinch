@@ -5,13 +5,11 @@ import json
 import os
 from pathlib import Path
 import random
-from statistics import median
 import subprocess
 
-from run import HERE, MODULES, build_native, digest
+from run import HERE, LANGUAGES, MODULES, build_native, digest, sample_times
 
 CAPACITIES = (1, 8, 64, 1024, 4096)
-LANGUAGES = ("native", "rust", "cpp")
 
 
 def source_digest(src):
@@ -42,19 +40,7 @@ def samples(out, count, runs):
     rng = random.Random(675)
     for capacity in CAPACITIES:
         env = dict(os.environ, CINCH_THREADS="2", WORD_CASE=str(capacity), WORD_COUNT=str(count))
-        data = {exe: [] for exe in LANGUAGES}
-        for trial in range(runs + 1):
-            order = list(data)
-            rng.shuffle(order)
-            for exe in order:
-                elapsed = int(subprocess.check_output([out / exe], cwd=out, env=env, timeout=120))
-                if elapsed <= 0:
-                    raise ValueError(f"{exe}: invalid time {elapsed}")
-                if trial:
-                    data[exe].append(elapsed)
-        (out / f"spsc-{capacity}.json").write_text(json.dumps(data, indent=2) + "\n")
-        for exe, times in data.items():
-            print(capacity, exe, f"{count * 1000 / median(times):.2f} M transfers/s", flush=True)
+        sample_times(out, f"spsc-{capacity}", env, rng, runs, count, "transfers")
 
 
 def main():

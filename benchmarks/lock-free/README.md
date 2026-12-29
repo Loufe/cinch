@@ -61,3 +61,30 @@ The managed Cinch implementation reads both cursors each attempt. The
 reference implementations can cache the peer's cursor and use contiguous
 payload storage. These are implementation differences included in the
 measurement. The runner does not control CPU affinity.
+
+## Concurrent word maps
+
+`run_map.py` compares the fixed-capacity Cinch word map against
+[DashMap 6.1.0](https://crates.io/crates/dashmap/6.1.0) and
+[parallel-hashmap 2.0.0](https://github.com/greg7mdp/parallel-hashmap/tree/v2.0.0).
+Both reference maps use 16 synchronized shards. C++ uses the mutex-enabled
+`parallel_flat_hash_map_m` alias. The Rust dependencies are locked in
+`map/Cargo.lock`. Supply the C++ source directory containing
+`parallel_hashmap/phmap.h`.
+
+```sh
+python3 benchmarks/lock-free/run_map.py build/bootstrap/stage3 /tmp/map-results \
+    --phmap /path/to/parallel-hashmap-2.0.0
+```
+
+All three request space for 2,048 entries and preload 1,024 U32 keys
+with their own values. Each worker cycles through those keys from a
+different offset, replacing one in sixteen values and reading the rest.
+The writer for a key toggles bit 10 each visit and checks the exact
+previous value. A reader checks the key and accepts either generation.
+Workers write disjoint key sets and can read each other's writes. The
+five sharing regimes, clock boundaries and sample counts match the word
+tests. Keys have distinct start buckets in the Cinch implementation.
+This workload excludes collisions in that table, growth, deletion and
+simultaneous writes to one key. The reference maps support a broader
+domain and use different hashing and locking policies.
