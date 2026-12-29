@@ -102,3 +102,28 @@ word per version, plus the reference counts and current index.
 The test races two writers with two readers in a two-slot store, checks
 that no mixed version is observed, then publishes another hundred times
 after all readers leave to detect stranded pins.
+
+## Short queues, stacks and stealing
+
+`lock-free/deque` provides a bounded MPMC deque for 1 to 15 U64 values.
+Push adds to the newest end, pop claims the newest item, and steal
+claims the oldest. Use push and steal for FIFO order, or push and pop for
+a stack. Owner and thief roles are optional. Any task can use either end.
+
+Each item resides in one of 15 managed atomic cells. The order word stores
+a sequence of nonzero four-bit cell IDs. A push acquires a free slot,
+writes its payload and publishes the ID by release CAS. A losing writer
+immediately returns its reservation. An acquire CAS removes an ID before
+the winner reads the cell. Even if the same sequence of IDs appears
+again, the winner takes the current payload. No speculative payload is
+carried across the CAS. All changes to the order word are RMWs, preserving
+the release sequence. Returning the slot only after reading prevents a
+writer from overwriting an in-flight value.
+
+`AtLimit` describes a full or empty queue at the initial load.
+`Contended` means a CAS failed or all physical slots were in use.
+Neither operation spins. Tasks paused during a transfer hold a slot.
+For up to four concurrent participants choose capacity at most 12 to
+leave three spare slots for other tasks. At capacity 15 an empty logical
+position does not guarantee a physical slot is free. The algorithm is
+designed for small queues and does not scale to arbitrary depths.
