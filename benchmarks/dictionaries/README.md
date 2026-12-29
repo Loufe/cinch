@@ -119,3 +119,12 @@ copy of the same standard library source under the fresh module name
 interface pack. This keeps the rest of the pinned library and runtime and
 prevents resolving a call against the atomic module already in the pin.
 The one-time module build is recorded separately in `providers/*/rebuild.json`.
+
+Each case also produces `comparisons.json`. Changes in time and throughput
+are medians of paired percentage changes. Positive values mean more time or
+higher throughput, respectively. Size differences are in bytes. At six or
+more pairs the report includes a distribution-free sign-test interval for
+the median, with nominal coverage of at least 95% under independent sampling.
+Seven pairs use the full observed range. Rounds on a shared VM can be
+correlated, and the intervals are per comparison without correction for
+multiple cases. Treat small shifts cautiously.

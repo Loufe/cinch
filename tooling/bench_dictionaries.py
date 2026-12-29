@@ -1,6 +1,7 @@
 """Measure dictionary specialization with two Stage 3 compilers and hand-written controls."""
 import argparse
 import json
+from math import comb
 import os
 from pathlib import Path
 import random
@@ -300,6 +301,43 @@ def compile_case(args, case, workers, stages, extra, rng):
     return items
 
 
+def paired_change(before, after):
+    """Median relative change and a two-sided sign-test interval by round."""
+    if len(before) != len(after) or not before or min(before + after) <= 0:
+        raise ValueError("paired measurements need equal numbers of positive samples")
+    changes = sorted(100 * (y / x - 1) for x, y in zip(before, after))
+    result = {"median_pct": median(changes), "n": len(changes)}
+    # Under a continuous distribution the number of observations below
+    # the true median is Binomial(n, 1/2). Trim symmetric tails only while
+    # total excluded mass stays <= 5%. Six pairs is the minimum for a
+    # finite interval. Ties give conservative coverage.
+    n, tail = len(changes), 0
+    for i in range(n // 2):
+        tail += comb(n, i)
+        if 40 * tail > 2**n:
+            break
+        result.update(interval_pct=[changes[i], changes[-i - 1]],
+                      coverage=1 - 2 * tail / 2**n)
+    return result
+
+
+def compare(items):
+    result = {}
+    for kind in ("generic", "mono"):
+        base, new = items["base-" + kind], items["new-" + kind]
+        row = {metric: paired_change(base[metric], new[metric])
+               for metric in ("emit_ns", "clean_ns", "edit_ns")}
+        row["throughput"] = paired_change(new["samples_ns"], base["samples_ns"])
+        row.update({metric: new[metric] - base[metric] for metric in ("text_bytes", "exe_bytes")})
+        result[kind] = row
+    generic = items["new-generic"]["samples_ns"]
+    result["generic_throughput_vs"] = {
+        label: paired_change(generic, items[label]["samples_ns"])
+        for label in ("new-mono", "rust", "cpp") if label in items
+    }
+    return result
+
+
 def main():
     cases = ["recursive", "nested", "chain", "mutual", "cycle", "atomic1", "atomic2", "atomic4"]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -376,6 +414,7 @@ def main():
             row["mops"] = args.count * workers * 1000 / median(row["samples_ns"])
             print(case, key, round(row["mops"], 2), flush=True)
         (out / case / "results.json").write_text(json.dumps(items, indent=2) + "\n")
+        (out / case / "comparisons.json").write_text(json.dumps(compare(items), indent=2) + "\n")
 
 
 if __name__ == "__main__":
