@@ -641,16 +641,23 @@ check-mvar-kernel-scheme sp actual wanted st =
     add-error sp ("MVar intrinsic requires its exact checked polymorphic kernel scheme and effects: " <> display-type-text (scheme-body wanted)) st
   else st
 
--- | Match both the resolved value contract and its defining foreign row against one canonical plan.
-register-imported-mvar: Span -> String -> Scheme -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
-register-imported-mvar sp name actual classes context env st = case context-mvar-observation name context of
+-- | Check the defining observation against the kernel plan. Public
+-- bindings additionally have a resolved value scheme, which must agree.
+-- A private dependency gets its scheme only from the checked observation.
+register-imported-mvar: Span -> String -> Option Scheme -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
+register-imported-mvar sp name published classes context env st = case context-mvar-observation name context of
   Some row -> (case (field "external" row, field "type" row) of
     (JStr symbol, JStr declared) -> (case mvar-plan symbol of
       Some (operation, canonical) -> (case (parse-scheme symbol (to-bytes canonical), parse-scheme name (to-bytes declared)) of
         (Parsed expected [], Parsed cached []) -> (case make-scheme False classes context [] (kernel-canonical-type expected) st of
           (wanted, ready) -> case make-scheme False classes context [] (kernel-canonical-type cached) ready of
             (foreign-scheme, checked) ->
-              let matched = check-mvar-kernel-scheme sp actual wanted (check-mvar-kernel-scheme sp foreign-scheme wanted checked) in
+              let observed = check-mvar-kernel-scheme sp foreign-scheme wanted checked
+                  actual = case published of Some sc -> sc; None -> foreign-scheme
+                  matched = case published of
+                    Some sc -> check-mvar-kernel-scheme sp sc wanted observed
+                    None -> observed
+              in
               if store-error-count matched > store-error-count checked then (env, matched) else case lookup-binding name env of
                 Some prior -> (env, add-error sp "duplicate imported MVar binding" matched)
                 None -> ((MkIntrinsicBinding name actual symbol) : env, matched))

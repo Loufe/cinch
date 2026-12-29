@@ -6,7 +6,7 @@ import cinch/ast/codec (
   portable-law-syntax, qualify-default-clauses, source-clauses-document, source-identity-expr,
   source-identity-type, source-law-document
 )
-import cinch/builtin/names (primitive-type-names)
+import cinch/builtin/names (primitive-type-names, sealed-cell-types)
 import cinch/document
 import cinch/nominal (
   global-algebra-arithmetic-nonzero, global-data-core-cons, global-data-core-nil, interface-global,
@@ -300,10 +300,29 @@ decode-declarations sp globals syntax = case syntax of
     (Some declaration, Some more) -> Some (declaration : more)
     other -> None)
   other -> None
+-- The seed encodes ordinary data with an optional kind, constructor
+-- binders and deriving declarations. Only recheck the simple form here.
+seed-constructors: Json -> Option Json
+seed-constructors rows = case rows of
+  JArrEnd -> Some JArrEnd
+  JArr (JArr (JStr name) (JArr JArrEnd (JArr ty JArrEnd))) rest ->
+    (case seed-constructors rest of
+      Some more -> Some (JArr (array [JStr name, ty]) more)
+      None -> None)
+  _ -> None
+
+decode-schema2-row: Span -> (String -> Option String) -> Json -> Option Decl
+decode-schema2-row sp globals row = case row of
+  JArr (JStr "DData") (JArr (JStr name) (JArr params (JArr JNull (JArr fields (JArr JArrEnd JArrEnd))))) ->
+    (case seed-constructors fields of
+      Some ctors -> decode-declaration sp globals (array [JStr "DData", JStr name, params, ctors])
+      None -> None)
+  _ -> decode-declaration sp globals row
+
 decode-schema2-declarations: Span -> (String -> Option String) -> Json -> list/List Decl
 decode-schema2-declarations sp globals syntax = case syntax of
   JArrEnd -> []
-  JArr first rest -> case decode-declaration sp globals first of
+  JArr first rest -> case decode-schema2-row sp globals first of
     Some declaration -> declaration : decode-schema2-declarations sp globals rest
     None -> decode-schema2-declarations sp globals rest
   other -> []
@@ -534,7 +553,7 @@ check-native-table sp doc table =
           other -> None
 -- Kernel predicate operators are type syntax, not unqualified value names.
 portable-type-reference: (String -> Option String) -> String -> Option String
-portable-type-reference globals name = if elem name ["==", "/=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "/", "%", "^"] then Some name else globals name
+portable-type-reference globals name = if elem name sealed-cell-types || elem name ["==", "/=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "/", "%", "^"] then Some name else globals name
 primitive-optional-expression: Span -> (String -> Option String) -> Json -> Option (Option Expr)
 primitive-optional-expression sp globals syntax = case syntax of JNull -> Some None; other -> case default-expression sp globals [] syntax of Some expression -> Some (Some expression); None -> None
 primitive-expressions-document: list/List Expr -> Json
