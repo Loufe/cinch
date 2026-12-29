@@ -1,0 +1,92 @@
+"""Measure identical single-word operations on shared and private cells."""
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import random
+from statistics import median
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+MODULE = HERE.parents[1] / "packages/lock-free/src/lock-free/word.cinch"
+CASES = ("counter", "ready", "slots")
+REGIMES = ((1, False), (2, False), (4, False), (2, True), (4, True))
+
+
+def digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def build(stage, out):
+    def run(*cmd):
+        subprocess.run(cmd, check=True, cwd=out, timeout=600)
+
+    run("clang", "-O2", "-std=c11", "-c", HERE / "config.c", HERE.parent / "dictionaries/window.c")
+    run("clang++", "-std=c++17", "-O3", "-pthread", HERE / "word.cpp", "config.o",
+        "window.o", "-o", "cpp")
+    run("rustc", "-O", HERE / "word.rs", "-C", "link-arg=config.o", "-C", "link-arg=window.o",
+        "-o", "rust")
+
+    # Publish a separate provider. Calls must cross the actual interface.
+    (out / "lock-free").mkdir(exist_ok=True)
+    (out / "lock-free/word.cinch").write_bytes(MODULE.read_bytes())
+    (out / "Main.cinch").write_bytes((HERE / "word.cinch").read_bytes())
+    manifest = stage / "base-objects.json"
+    cfg = json.loads(manifest.read_text())
+    run(stage / "cinch", "--emit-object", "--interfaces", stage / "base.cpk",
+        "--objects", manifest, "lock-free/word.cinch", "library.ll", "library.o", "word.cpk")
+    for key, path in (("object", out / "library.o"), ("metadata", out / "word.cpk")):
+        cfg[key], cfg[key + "_sha256"] = str(path), digest(path)
+    (out / "objects.json").write_text(json.dumps(cfg) + "\n")
+    run(stage / "cinch", "--emit-ir", "--release", "--interfaces", "word.cpk",
+        "--objects", "objects.json", "Main.cinch", "word.ll")
+    run("clang", "-O2", "word.ll", "library.o", "config.o", "window.o", cfg["runtime_archive"],
+        "-ldl", "-lm", "-pthread", "-o", "native")
+
+
+def samples(out, count, runs):
+    rng = random.Random(675)
+    for mode, name in enumerate(CASES):
+        for threads, private in REGIMES:
+            env = dict(os.environ, CINCH_THREADS=str(threads), WORD_CASE=str(mode),
+                       WORD_THREADS=str(threads), WORD_COUNT=str(count), WORD_PRIVATE=str(int(private)))
+            key = f"{name}-{threads}-{'private' if private else 'shared'}"
+            data = {exe: [] for exe in ("native", "cpp", "rust")}
+            for trial in range(runs + 1):
+                order = list(data)
+                rng.shuffle(order)
+                for exe in order:
+                    output = subprocess.check_output([out / exe], cwd=out, env=env, text=True, timeout=120)
+                    successes, ns = map(int, output.split())
+                    if not (0 < successes <= count * threads and ns > 0):
+                        raise ValueError(f"{key} {exe}: invalid output {output}")
+                    if trial:
+                        data[exe].append(dict(successes=successes, ns=ns))
+            (out / f"{key}.json").write_text(json.dumps(data, indent=2) + "\n")
+            for exe, trials in data.items():
+                attempts = median(count * threads * 1000 / t["ns"] for t in trials)
+                wins = median(t["successes"] * 1000 / t["ns"] for t in trials)
+                print(key, exe, f"{attempts:.2f} M attempts/s, {wins:.2f} M successes/s", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--count", type=int, default=1_000_000)
+    parser.add_argument("--runs", type=int, default=21)
+    args = parser.parse_args()
+    if not 0 < args.count < 2**61 or args.runs < 1:
+        parser.error("require positive runs and count in [1, 2^61)")
+    out, stage = args.out.resolve(), args.stage.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    build(stage, out)
+    receipt = dict(count=args.count, runs=args.runs, compiler=digest(stage / "cinch"),
+                   source=digest(MODULE), binaries={e: digest(out / e) for e in ("native", "cpp", "rust")})
+    (out / "config.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    samples(out, args.count, args.runs)
+
+
+if __name__ == "__main__":
+    main()
