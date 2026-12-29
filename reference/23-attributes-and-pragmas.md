@@ -83,6 +83,7 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | `#[constant-time]` | Function declaration | Implies `#[no-instrument]` and rejects `[Telemetry]` sinks in the body | Yes |
 | `#[lsp-badge("...")]` | `meta lattice` declaration | Renders converged non-bottom lattice values as inline editor badges | No |
 | `#[delegate(Sig)]` | Single-field `data` / `newtype` declaration | Delegates `Sig` instance methods to the wrapped inner type | Yes |
+| `#[role(r1, ...)]` | `data` / `record` / `opaque` declaration | Declares type-parameter coercion roles (`nominal` / `_`, `representational`, `phantom`) verified for `ReprInto` / `retype` (omitted defaults to `nominal`; see [Chapter 34](34-generic-conversions.md)) | Yes |
 | `#[derive(C, ...)]` | `data` declaration | Same as a `deriving (C, ...)` clause: one `compiler/DeriveRequest` row per class | No (the derived instances are) |
 | `#[json(option, ...)]` | `data` declaration | Options of the built-in `ToJSON`/`FromJSON` derivers (`field_label`, `sum`, `omit_nothing`, ...), also the request's `options`; an unknown option is an error | No (the derived instances are) |
 | `#[json(flatten)]` | Record field | Marks the field flattened for a JSON deriver; it reads the attribute from `meta/fields.attrs` | No |

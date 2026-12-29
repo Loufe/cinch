@@ -247,6 +247,9 @@ Errors from Cinch-syntax Datalog tables, `query` stratification, custom `meta` r
 | `E-META-GEN-CYCLE` | Generated declaration cycle feeds back into `meta/types` or `meta/fields`. |
 | `E-META-NONCONVERGENT` | Rule evaluation exceeded `#[meta-limit(...)]` iterations or row limits without converging. |
 | `W-META-CARTESIAN` | Query joins unrelated tables without a shared key (silence with `#[allow(meta-cartesian)]`). |
+| `E-CONVERT-REFL` | Reflexive `From` instance whose head unifies its source and target types (`As_Refl` owns identity conversions; see [Chapter 34](34-generic-conversions.md)). |
+| `W-CONVERT-CYCLE` | Mutual `From` edges `A -> B` and `B -> A` without an `Iso` witness (control with `#![allow(convert-cycle)]` / `#![deny(convert-cycle)]`). |
+| `W-CONVERT-DIAMOND` | Direct `From A C` edge and two-hop path `A -> B -> C` without a `FromCommutes A B C` witness (control with `#![allow(convert-diamond)]` / `#![deny(convert-diamond)]`). |
 
 | Wrapper code | Cause |
 | --- | --- |
