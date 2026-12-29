@@ -1328,6 +1328,18 @@ type-holds-borrow ty = let base = task-base ty in case borrowed-carrier base of
     other -> False)
 escaping-k-captures-region: list/List (Nat, UType) -> Bool
 escaping-k-captures-region free = any (\(id, ty) -> type-holds-borrow ty || task-type-holds-memo ty || task-scoped-type ty) free
+-- A lambda's type can be closed while its environment retains the slot.
+-- Its free variables include uses in nested lambdas.
+#[diverges]
+local-slot-capture-error: UType -> list/List CoreTerm -> Option (Span, String)
+local-slot-capture-error region terms = case terms of
+  [] -> None
+  term : rest -> case term of
+    CLambda sp _ _ _ ->
+      if all (\(_, ty) -> scope-region-closed region ty) (task-free [] term) then
+        local-slot-capture-error region rest
+      else Some (sp, "region escape: a closure captures a withLocal slot")
+    _ -> local-slot-capture-error region (runtime-term-children term <> rest)
 par-term-error: TypingContext -> CaptureUsage -> list/List (Nat, String, UType) -> CoreTerm -> Option (Span, String)
 par-term-error context owned bound term = par-term-error-in context False False owned bound term
 #[diverges]
@@ -1345,10 +1357,15 @@ par-term-error-in context in-scope in-memo owned bound term = case term of
       (first-task-error (par-callback-error context (owned.ids) bound sp "parMap" True callback)
         (first-task-error (par-term-error-in context in-scope in-memo owned bound callback) (par-term-error-in context in-scope in-memo owned bound input)))
   CPrimitive sp ty op (CArgument at inner (CArgumentsEnd end)) | (op == "val-local-scope") ->
-    let ms-err = (if row-has-multishot-effect (context.effects) (core-effects inner) then
-          Some (sp, "a #[multishot] effect cannot escape a `withLocal` stack-allocated scope")
-        else None) in
-    first-task-error ms-err (par-term-error-in context in-scope in-memo owned bound inner)
+    if row-has-multishot-effect (context.effects) (core-effects inner) then
+      Some (sp, "a #[multishot] effect cannot escape a `withLocal` stack-allocated scope")
+    else case par-term-error-in context in-scope in-memo owned bound inner of
+      Some error -> Some error
+      None -> case inner of
+        CLet _ _ _ _ sc _ body -> case mutable-borrow (scheme-body sc) of
+          Some (region, _) -> local-slot-capture-error region [body]
+          None -> None
+        _ -> None
   CPrimitive sp ty op args -> par-children-error-in context in-scope in-memo owned bound (term-children term)
   CScope sp ty region evidence callback ->
     let cb-row = (case scope-callback-parts (core-type callback) of
