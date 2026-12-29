@@ -54,11 +54,14 @@ python3 tooling/bench_dictionaries.py ../baseline/build/bootstrap/stage3 \
 
 The baseline provider, interface and runtime stay fixed. Each case directory
 retains source, release IR, object, disassembly, executable and JSON samples.
-Compare medians within a row. Clean time includes a fresh compiler process,
-IR emission, Clang -O2 and linking against the prebuilt library. It excludes
+Use `--discard-executables` to remove client binaries after sampling and
+retain their sizes and hashes. Each clean build starts in an empty directory
+so earlier interface packs and manifests cannot carry across trials.
+Clean time includes a fresh compiler process, release IR emission, Clang
+-O2 and linking against the prebuilt library. It excludes
 rebuilding that library and does not flush filesystem caches. Edit time covers
-a resident `--serve-ir` request after changing the failure return code, through
-IR emission only. It excludes startup, the initial request, Clang and linking.
+a resident `--serve-ir` request at the default development profile after
+changing the failure return code, through IR emission only. It excludes startup, the initial request, Clang and linking.
 Text size sums the client's executable text sections before linking.
 
 The generic and monomorphic variants use the same recurrence or shared atomic

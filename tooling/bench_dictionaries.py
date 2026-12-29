@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 from statistics import median
 import subprocess
+import tempfile
 import time
 
 from callback_benchmark import CLANG, ROOT, digest, run, text_bytes
@@ -261,11 +262,19 @@ def rebuild_atomic(stage, work):
 
 
 def build(work, compiler, library, source, extra, row):
-    cfg, flags = library
+    # Keep compiler side outputs (including build/Main.cpk) out of
+    # subsequent trials. Move the measured products after both timers stop.
     work.mkdir(parents=True, exist_ok=True)
-    (work / "Main.cinch").write_text(source)
-    for name in ["bench.ll", "bench.o", "bench"]:
-        (work / name).unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=work) as trial:
+        fresh = Path(trial)
+        (fresh / "Main.cinch").write_text(source)
+        measure_build(fresh, compiler, library, source, extra, row)
+        for name in ("Main.cinch", "bench.ll", "bench.o", "bench", "edit.ll"):
+            (fresh / name).replace(work / name)
+
+
+def measure_build(work, compiler, library, source, extra, row):
+    cfg, flags = library
     start = time.perf_counter_ns()
     run(work, compiler, "--emit-ir", "--release", *flags, "Main.cinch", "bench.ll")
     row["emit_ns"].append(time.perf_counter_ns() - start)
@@ -353,6 +362,8 @@ def main():
     parser.add_argument("baseline", type=Path, help="Stage 3 directory with provider")
     parser.add_argument("candidate", type=Path, help="Stage 3 directory")
     parser.add_argument("out", type=Path)
+    parser.add_argument("--discard-executables", action="store_true",
+                        help="remove each generated client binary after sampling, keeping IR and objects")
     parser.add_argument("--count", type=int, default=2_000_000)
     parser.add_argument("--builds", type=int, default=3)
     parser.add_argument("--runs", type=int, default=7)
@@ -415,6 +426,10 @@ def main():
             print(case, key, round(row["mops"], 2), flush=True)
         (out / case / "results.json").write_text(json.dumps(items, indent=2) + "\n")
         (out / case / "comparisons.json").write_text(json.dumps(compare(items), indent=2) + "\n")
+        if args.discard_executables:
+            for work, exe, *_ in commands.values():
+                if exe == "./bench":
+                    (work / exe).unlink()
 
 
 if __name__ == "__main__":
