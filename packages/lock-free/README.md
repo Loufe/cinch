@@ -69,3 +69,36 @@ replacements can exchange the whole word and return the displaced value
 without a retry loop. Every operation probes at most the table capacity.
 A miss linearizes at the first empty slot or the last probe of a full
 table. Insertion and replacement linearize at their successful RMW.
+
+## Bounded read-copy-update snapshots
+
+`lock-free/snapshot` stores a fixed-width array of U64 words in a pool of
+two or more versions. The initial value determines the width. A read
+returns a fresh immutable copy. Clients never hold a pin after the call.
+Publication replaces the whole snapshot and supports multiple writers.
+It does not check the previous value. Use it for independent replacements,
+not a read-modify-write sequence.
+
+The current slot owns one reference. A writer scans once, reserving a
+zero-count slot with a strong CAS, fills it and exchanges the current
+index. That exchange publishes the new slot and transfers the writer's
+reference to it. The writer then drops the old publication reference.
+Readers pin a nonzero reference count with a strong CAS and recheck
+the current index before copying. A delayed reader may have pinned a
+newer version at the same index. The validation load is its linearization
+point, and its pin prevents further reuse until the copy completes.
+The index and counts use sequential consistency. The payload uses relaxed
+accesses ordered by publication and pinning.
+
+`try-publish` reports `WrongWidth` for an invalid payload and `Busy` if
+it cannot reserve a slot in one scan. `try-read` returns None if pinning
+or validation fails. Attempts are bounded. A stalled participant can
+occupy a version, and a small pool can prevent other writers from
+publishing until a version becomes available. Do not assume a retry loop
+will always complete. Each attempt costs up to a pool scan plus work
+linear in the snapshot width. Storage costs one managed cell per payload
+word per version, plus the reference counts and current index.
+
+The test races two writers with two readers in a two-slot store, checks
+that no mixed version is observed, then publishes another hundred times
+after all readers leave to detect stranded pins.
