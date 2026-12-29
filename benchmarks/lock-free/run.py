@@ -10,7 +10,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 MODULE = HERE.parents[1] / "packages/lock-free/src/lock-free/word.cinch"
-CASES = ("counter", "ready", "slots")
+CASES = ("counter", "ready", "slots", "mailbox")
 REGIMES = ((1, False), (2, False), (4, False), (2, True), (4, True))
 
 

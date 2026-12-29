@@ -16,7 +16,7 @@ using std::memory_order_acquire;
 using std::memory_order_relaxed;
 using std::memory_order_release;
 
-[[gnu::noinline]] static int64_t measure(Cell& cell, int64_t mode, int index, int64_t n) {
+[[gnu::noinline]] static int64_t measure(Cell& cell, int64_t mode, int index, int64_t n, int64_t& balance) {
     int64_t wins = 0;
     switch (mode) {
     case 0:
@@ -45,6 +45,18 @@ using std::memory_order_release;
             }
         }
         break;
+    case 3: {
+        int64_t taken = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            uint64_t empty = 0;
+            wins += cell.compare_exchange_strong(empty, 1, memory_order_release, memory_order_relaxed);
+            const auto payload = cell.exchange(0, memory_order_acquire);
+            if (payload > 1) std::abort();
+            taken += payload;
+        }
+        balance = wins - taken;
+        break;
+    }
     default:
         std::abort();
     }
@@ -59,9 +71,10 @@ int main() {
     std::vector<int64_t> totals(workers);
     auto worker = [&](int index) {
         Cell local(initial);
+        int64_t balance = 0;
         window_enter(workers);
-        auto wins = measure(separate ? local : shared, mode, index, n);
-        window_leave(workers, 0);
+        auto wins = measure(separate ? local : shared, mode, index, n, balance);
+        window_leave(workers, balance);
         if (mode == 0 && separate && local.load(memory_order_relaxed) != uint64_t(wins))
             std::abort();
         totals[index] = wins;

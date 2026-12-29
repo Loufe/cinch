@@ -10,6 +10,7 @@ export Attempt, Applied, AtLimit, Contended
 export Counter, counter, count, try-add, try-subtract
 export ReadySet, ready-set, signal, try-take, drain
 export SlotPool, slots, try-acquire, release-slot
+export Mailbox, mailbox, try-send, receive
 
 -- | AtLimit means the operation could not succeed at the observed state.
 -- Contended means another operation changed the state before our CAS.
@@ -105,3 +106,23 @@ try-acquire (MkSlotPool _ cell) = take-lowest cell
 release-slot: SlotPool -> U32 -> [MVar] Bool
 release-slot (MkSlotPool capacity cell) index =
   if index >= capacity then False else publish cell index
+
+-- | A single-slot channel for U32 messages. Multiple senders and receivers
+-- may share it. A zero cell is empty. Widening before the increment leaves
+-- all 2^32 payloads available, including zero and the maximum value.
+data Mailbox | MkMailbox AtomicU64
+
+mailbox: Unit -> [MVar] Mailbox
+mailbox () = MkMailbox (u64-new 0)
+
+-- | Publish only into an empty mailbox. False leaves the message in place.
+try-send: Mailbox -> U32 -> [MVar] Bool
+try-send (MkMailbox cell) message =
+  u64-cas cell 0 (wrapping-add-u64 (u32-to-u64 message) 1) Release Relaxed
+
+-- | Claim the current message and empty the slot in one atomic exchange.
+-- Acquire observes the writes preceding the corresponding successful send.
+receive: Mailbox -> [MVar] (Option U32)
+receive (MkMailbox cell) = do
+  word <- u64-swap cell 0 Acquire
+  if word == 0 then None else Some (wrapping-u64-to-u32 (wrapping-sub-u64 word 1))

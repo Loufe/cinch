@@ -5,7 +5,7 @@ cell use a bounded number of hardware atomics. The progress guarantee depends
 on lock-free 64-bit operations on the target and excludes allocation, task
 scheduling and memory reclamation.
 
-A successful attempt linearizes at its compare-and-swap. `AtLimit` describes
+An `Applied` result linearizes at its compare-and-swap. `AtLimit` describes
 the initial load. `Contended` reports a failed strong compare-and-swap, so a
 caller can back off, check cancellation or retry. No operation waits for a
 specific thread to run.
@@ -19,8 +19,13 @@ specific thread to run.
   ordering on handoff. Release an index once, after its last use. The pool
   cannot detect a stale release after the same index has been acquired again.
   It manages availability only. The caller chooses storage for the slots.
+* A single-slot mailbox carries the full U32 range. A successful send
+  publishes a message with release ordering. A receive exchanges the slot
+  with empty using acquire ordering. Sending into a full slot returns false,
+  and receiving from an empty slot returns `None`. Neither operation waits.
 
-The two test programs cover boundary values and a four-task race. The race
+The tests cover boundary values, two competing senders and receivers, and
+a four-task race. The race
 checks a full notification mask, the number of successful slot claims and
 the sum of successful counter increments. The attempt budget follows from
 the finite number of successful state changes in each phase.

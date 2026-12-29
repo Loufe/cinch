@@ -9,7 +9,7 @@ unsafe extern "C" {
 }
 
 #[inline(never)]
-fn measure(cell: &AtomicU64, mode: i64, index: i64, n: i64) -> i64 {
+fn measure(cell: &AtomicU64, mode: i64, index: i64, n: i64) -> (i64, i64) {
     let mut wins = 0;
     match mode {
         0 => {
@@ -42,9 +42,19 @@ fn measure(cell: &AtomicU64, mode: i64, index: i64, n: i64) -> i64 {
                 }
             }
         }
+        3 => {
+            let mut taken = 0;
+            for _ in 0..n {
+                wins += cell.compare_exchange(0, 1, Release, Relaxed).is_ok() as i64;
+                let payload = cell.swap(0, Acquire);
+                assert!(payload <= 1);
+                taken += payload as i64;
+            }
+            return (wins, wins - taken);
+        }
         _ => unreachable!(),
     }
-    wins
+    (wins, 0)
 }
 
 fn main() {
@@ -55,8 +65,8 @@ fn main() {
         let local = AtomicU64::new(initial);
         let cell = std::hint::black_box(if private == 1 { &local } else { &shared });
         unsafe { window_enter(workers) };
-        let wins = measure(cell, mode, index, n);
-        unsafe { window_leave(workers, 0) };
+        let (wins, balance) = measure(cell, mode, index, n);
+        unsafe { window_leave(workers, balance) };
         if mode == 0 && private == 1 {
             assert_eq!(local.load(Relaxed), wins as u64);
         }
