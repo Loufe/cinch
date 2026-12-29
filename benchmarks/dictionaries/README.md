@@ -1,0 +1,86 @@
+# Dictionary specialization audit
+
+Baseline `4c816d18e62cb31d48f46189916c0589c2b9cd80` on GitHub main.
+
+| Requirement | Baseline implementation in compiler/cinch |
+| --- | --- |
+| Recursive static evidence | `partial-eval/online.cinch` checks instance types, actuals and the full argument spine, substitutes givens recursively and unfolds instance methods with sub-evidence. First-class uses of a non-leaf dictionary still trigger a conservative fallback. |
+| Concrete types | `partial-eval/domain.cinch` accepts representation-closed user constructors, applications, tuples, arrows, rows and scoped polymorphism. `dict-spec.cinch` abstracts erased regions, including nested rigid regions. This is general across carriers, with exclusions for unresolved types and some dependent forms. |
+| Direct recursion | The original pass builds a worker without givens and walks its body to redirect matching self calls. |
+| Transitive and mutual recursion | The memo table can close cycles but only three whole-program scans run per invocation. A clone created on the last scan only gets self redirection. `partial-eval.cinch` invokes the pass again after one online round with fresh memo and name counter. Online unfolding can hide missed edges in small examples. |
+| Demand | Concrete qualified global value uses request clones. Each scan visits all supplied definitions, including unrelated ones. There is no independent reachability analysis here. |
+
+Eligibility also requires at least one instance, matching arity and a small body
+(up to 220 Core nodes). Private types, value openings, instance methods,
+usage arrows and only-quantifiers are excluded. The pass limits growth to
+8 clones per base callee and 96 total per invocation. These are optimization
+guards. Calls outside them must retain ordinary generic semantics.
+
+## Native concurrency inventory
+
+Paths below are relative to `packages/stdlib`. This is a source inventory,
+without claims of progress guarantees beyond the implementations inspected.
+
+* `effect/concurrent/atomic` supplies managed typed word cells, including
+  numeric fetch-add, with separate monomorphic entry points. `prim/atomic`
+  supplies raw-address operations with explicit alignment and Arm LSE variants.
+* `engine/ring/spsc` has an aligned 64-byte envelope ring and mesh with
+  explicit DMA lifetime. `engine/ring/disruptor` supports multiple producers
+  and sequence gating. A broadcast sequencer has different delivery semantics
+  from an MPMC queue with competing consumers.
+* `effect/channel` provides bounded FIFO and rendezvous semantics using
+  a mutex. `data/concurrent/hash-map` uses 64 MVar shards.
+  `data/mutable/deque` is region-local. None establishes a corresponding
+  general lock-free queue, concurrent word map or work-stealing deque.
+* No matching general native lock-free FIFO/MPMC, mailbox, stack, stealing
+  deque, bounded counter, ready set, slot pool, word/radix map or RCU snapshot
+  module was located. Check recovered sources before rebuilding these.
+* `benchmarks/engine` includes batched SPSC and `seed/tests` has pinned
+  worker and leak tests. The 60-case comparison matrix was not found.
+  Compare identical payloads, capacities, delivery, producer/consumer splits,
+  ordering, contention, lifetime and retry policies before ranking libraries.
+
+See [validation and benchmark results](results.md).
+
+## Paired measurements on Linux
+
+Build two isolated checkouts with `tooling/bootstrap.sh --no-pgo -j 4 check`.
+From the candidate checkout run
+
+```sh
+python3 tooling/bench_dictionaries.py ../baseline/build/bootstrap/stage3 \
+    build/bootstrap/stage3 build/dict-results --builds 3 --runs 7 --count 8000000
+```
+
+The baseline provider, interface and runtime stay fixed. Each case directory
+retains source, release IR, object, disassembly, executable and JSON samples.
+Compare medians within a row. Clean time includes a fresh compiler process,
+IR emission, Clang -O2 and linking against the prebuilt library. It excludes
+rebuilding that library and does not flush filesystem caches. Edit time covers
+a resident `--serve-ir` request after changing the failure return code, through
+IR emission only. It excludes startup, the initial request, Clang and linking.
+Text size sums the client's executable text sections before linking.
+
+The generic and monomorphic variants use the same recurrence or shared atomic
+increment count. The chain has ten forwarding functions, mutual recursion
+alternates between two functions, the long cycle traverses eight, and the
+nested case uses two instance layers.
+Checksums and final counts must match. Times are end-to-end including process
+and worker startup, with one warmup, randomized paired order and no CPU pinning.
+Atomic tests use one relaxed I64 cell and discard the old value. One worker
+runs directly. Two and four use scoped Cinch tasks with the corresponding
+thread budget or native Rust and C++ threads. Scheduling and start times can
+differ. The references measure standard hardware atomics, not queue libraries.
+
+### Atomic lowering controls
+
+For the atomic cases, add `--atomic-mode source` to compile the checked
+standard-library implementations in the same unit as the loop, or
+`--atomic-mode cell` to exercise the underlying managed cell intrinsics
+without a wrapper. Cell mode compares a generic numeric increment through a
+local instance with a direct call. The default `--atomic-mode provider`
+keeps the normal prebuilt imports. Use separate output directories and
+compare compilers within each mode. An older precompiled wrapper cannot
+benefit from a change in how its body is compiled.
+
+See the [Stage 3 atomic results](atomic-results.md) for measurements and limitations.

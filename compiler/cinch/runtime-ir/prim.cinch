@@ -42,6 +42,7 @@ import cinch/runtime-ir/array (
   scalar-comparison-predicate, scalar-worker-operands, scalar-worker-to-u32, slot-lower,
   starts-with-dot-range, wrapping-word-worker
 )
+import cinch/runtime-ir/atomic as atomic
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/runtime-ir/foreign (
@@ -374,6 +375,18 @@ mvar-call hooks definitions locals w sp name actuals givens args = case mvar-pla
   Some (operation, scheme) ->
     if mvar-monomorphic operation then
       if list-non-empty actuals || list-non-empty givens then unsupported w sp "Monomorphic concurrency intrinsic takes no representation parameters"
+      else if operation >= 21 && operation <= 30 && length-nat args == mvar-arity operation then
+        -- Only saturated calls borrow. A partial application owns its
+        -- captures and still enters the ordinary consuming worker.
+        let worker = specialized-name name [0]
+            native = atomic/native-access w operation
+            access = cat [worker, "#access"]
+            target = if native then symbol access else atomic-runtime-extern operation
+            prepared = if native then request-demand (AtomicAccessDemand access operation) w else w
+            mask = if operation == 30 then [] else [True]
+        in case eval-borrow-args hooks definitions locals prepared args mask of
+          (ready, values, drops) -> case call ready target values of
+            (called, result) -> (drop-locals drops called, result)
       else let parameters = mvar-argument-classes operation 0 in
         let count = mvar-arity operation in let worker = specialized-name name [0] in
         (case hooks.hook-exprs definitions locals (request-demand (MVarDemand name [0]) w) (take-terms count args) of
