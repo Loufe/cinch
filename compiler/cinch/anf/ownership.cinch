@@ -860,7 +860,13 @@ borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym se
     case lookup-pid a pids of
       Some pidx -> mask-set-bit owned pidx
       None -> owned
-  else if eq-u8 tag anf-tag-lit || eq-u8 tag anf-tag-global then
+  else if eq-u8 tag anf-tag-global then
+    -- A bare self alias is the zero-argument case of the prefix below.
+    -- Direct saturated calls analyze their operands without visiting the head.
+    if eq-u32 a self-sym && is-plain-cuse-flags (anf-slab-flags slab nid) then
+      bit-or-u64 owned self-mask
+    else owned
+  else if eq-u8 tag anf-tag-lit then
     owned
   else if eq-u8 tag anf-tag-if then
     let o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
@@ -908,8 +914,15 @@ borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym se
       is-plain-head = eq-u8 htag anf-tag-global && is-plain-cuse-flags hflags
       callee-sym = anf-slab-a slab head
       o0 =
-        if in-tail && is-plain-head && eq-u32 callee-sym self-sym && eq-u16 n-args self-arity then
-          check-self-tail-args-anf slab syms b 0 ext self-mask bvars owned
+        -- RuntimeIr can fuse a let-bound prefix with a later saturated
+        -- call. The prefix itself is not in tail position and its remaining
+        -- operands are unknown here. A fresh value on that back edge must
+        -- have an owner in the next iteration, so do not lend these slots.
+        if is-plain-head && eq-u32 callee-sym self-sym then
+          (if gt-u16 self-arity n-args then bit-or-u64 owned self-mask
+           else if in-tail && eq-u16 n-args self-arity then
+             check-self-tail-args-anf slab syms b 0 ext self-mask bvars owned
+           else owned)
         else owned
     in if is-plain-head then
       if sym-pool-has-flag-u32 syms callee-sym sflag-readonly-builtin then
