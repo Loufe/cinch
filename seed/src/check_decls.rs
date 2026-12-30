@@ -57605,12 +57605,27 @@ impl Checker {
                     Some(cs) => {
                         let cs_split = crate::meta_tables::split_meta_symbol(cs);
                         let req_split = crate::meta_tables::split_meta_symbol(req_sig);
-                        match (cs_split, req_split) {
+                        let exact = match (cs_split, req_split) {
                             (Some(_), Some(_)) => cs == req_sig,
                             (None, Some((_, req_member))) => cs == req_member,
                             (Some((_, cs_member)), None) => cs_member == req_sig,
                             (None, None) => cs == req_sig,
-                        }
+                        };
+                        let convert_companion = req_sig == "data/convert/Convert"
+                            && matches!(
+                                cs,
+                                "data/convert/From"
+                                    | "data/convert/TryFrom"
+                                    | "data/convert/Iso"
+                                    | "data/convert/Prism"
+                                    | "data/convert/TryError"
+                                    | "From"
+                                    | "TryFrom"
+                                    | "Iso"
+                                    | "Prism"
+                                    | "TryError"
+                            );
+                        exact || convert_companion
                     }
                 };
                 sig_owned && target_matches && class_matches

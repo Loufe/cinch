@@ -15,15 +15,14 @@
 
 import data/array as array
 import data/bool (not, (&&))
+import data/char as char
 import data/core (Err, List, None, Ok, Option, Result, Some)
 import data/list as list
+import data/nat as nat
 import data/option as option
-import data/query (Query)
-import data/query as query
 import data/result as result
 import data/string as string
-import data/table (Table)
-import data/table as table
+import data/wide as wide
 import prim/machine (
   eq-i16, eq-i32, eq-i64, eq-i8, eq-u16, eq-u32, eq-u64, eq-u8, ge-i16, ge-i32, ge-i64, ge-i8,
   i16-to-i32, i16-to-i64, i32-to-i64, i8-to-i16, i8-to-i32, i8-to-i64, le-i16, le-i32, le-i64,
@@ -36,11 +35,12 @@ import prim/machine (
   wrapping-u64-to-u16, wrapping-u64-to-u32, wrapping-u64-to-u8
 )
 import relation/eq ((==))
+import relation/ord ((<=))
 import text/show (Show, show)
 
-export OutOfRange (..), RefineError (..), TryError
+export OutOfRange (..), RefineError (..), InvalidChar (..), Utf8Error (..), TryError
 export From, from, TryFrom, try-from, As, (as), into, via, try-into, try-into-err, try-preview
-export FromK, from-k
+export FromK, from-k, AsK, as-k, into-k
 export Convert, convert-witness
 export retype
 export Proxy2 (..), Proxy3 (..)
@@ -55,13 +55,15 @@ export fits-i16-in-u8, fits-i32-in-u8, fits-i64-in-u8, fits-i32-in-u16, fits-i64
   fits-i64-in-u32
 export fits-i64-in-u64, fits-u64-in-i64
 export Eq_OutOfRange, Show_OutOfRange, Eq_RefineError, Show_RefineError
-export As_Refl, As_From
-export From_Option, From_List, From_Array
+export Eq_InvalidChar, Show_InvalidChar, Eq_Utf8Error, Show_Utf8Error
+export As_Refl, As_From, AsK_Refl, AsK_FromK
+export From_Option, From_List, From_Array, From_Result
 export FromK_Option_List, FromK_List_Array, FromK_Array_List
-export FromK_List_Query, FromK_Array_Query, FromK_Option_Query, FromK_Table_Query
 export From_U8_U16, From_U8_U32, From_U8_U64, From_U16_U32, From_U16_U64, From_U32_U64
 export From_I8_I16, From_I8_I32, From_I8_I64, From_I16_I32, From_I16_I64, From_I32_I64
 export From_U8_I16, From_U8_I32, From_U8_I64, From_U16_I32, From_U16_I64, From_U32_I64
+export From_Nat_Int, From_RefinedInt_Nat, From_U64_U128, From_I64_I128, From_Char_U32,
+  From_String_Bytes
 export TryFrom_U16_U8, TryFrom_U32_U8, TryFrom_U64_U8, TryFrom_U32_U16, TryFrom_U64_U16,
   TryFrom_U64_U32
 export TryFrom_I16_I8, TryFrom_I32_I8, TryFrom_I64_I8, TryFrom_I32_I16, TryFrom_I64_I16,
@@ -69,6 +71,8 @@ export TryFrom_I16_I8, TryFrom_I32_I8, TryFrom_I64_I8, TryFrom_I32_I16, TryFrom_
 export TryFrom_I16_U8, TryFrom_I32_U8, TryFrom_I64_U8, TryFrom_I32_U16, TryFrom_I64_U16,
   TryFrom_I64_U32
 export TryFrom_I64_U64, TryFrom_U64_I64
+export TryFrom_U128_U64, TryFrom_I128_I64, TryFrom_I128_U128, TryFrom_U128_I128
+export TryFrom_Int_Nat, TryFrom_U32_Char, TryFrom_Bytes_String
 export Prism_U8_U16, Prism_U8_U32, Prism_U8_U64, Prism_U16_U32, Prism_U16_U64, Prism_U32_U64
 export Prism_I8_I16, Prism_I8_I32, Prism_I8_I64, Prism_I16_I32, Prism_I16_I64, Prism_I32_I64
 export Prism_U8_I16, Prism_U8_I32, Prism_U8_I64, Prism_U16_I32, Prism_U16_I64, Prism_U32_I64
@@ -111,6 +115,28 @@ instance Eq_RefineError: relation/eq/Eq RefineError
 instance Show_RefineError: Show RefineError
   show e = case e of
     RefineError msg -> string/concat-all ["RefineError(", show msg, ")"]
+
+-- Failure token for invalid Unicode scalar values (`TryFrom U32 Char`).
+data InvalidChar
+  | InvalidChar: InvalidChar
+
+instance Eq_InvalidChar: relation/eq/Eq InvalidChar
+  (==) _ _ = True
+  (/=) _ _ = False
+
+instance Show_InvalidChar: Show InvalidChar
+  show _ = "InvalidChar"
+
+-- Failure token for invalid UTF-8 byte sequences (`TryFrom Bytes String`).
+data Utf8Error
+  | Utf8Error: Utf8Error
+
+instance Eq_Utf8Error: relation/eq/Eq Utf8Error
+  (==) _ _ = True
+  (/=) _ _ = False
+
+instance Show_Utf8Error: Show Utf8Error
+  show _ = "Utf8Error"
 
 -- Open type family: `(s, t)` uniquely determines the fallible conversion error
 -- without introducing unconstrained error metavariables in pipelines.
@@ -163,6 +189,21 @@ try-into-err x = result/map-err into (try-from x)
 -- Higher-kinded natural transformation between `Type -> Type` type constructors.
 signature FromK (f: Type -> Type) (g: Type -> Type)
   from-k: forall a. f a -> g a
+
+-- Reflexive closure of `FromK` (`f a -> g a`, admitting `f ~ g`).
+signature AsK (f: Type -> Type) (g: Type -> Type)
+  as-k: forall a. f a -> g a
+
+instance AsK_Refl (f: Type -> Type): AsK f f
+  as-k x = x
+
+instance AsK_FromK (f: Type -> Type) (g: Type -> Type): (f Unit # g Unit, fk: FromK f g) => AsK f g
+  as-k x = from-k x
+
+-- Forward / type-application-friendly higher-kinded conversion (`into-k @Query xs`).
+#[inline]
+into-k: forall (g: Type -> Type) (f: Type -> Type) a. (c: AsK f g) => f a -> g a
+into-k x = as-k x
 
 -- Marker signature targeted by `#[derive(Convert)]` / `deriving (Convert)`.
 signature Convert a
@@ -281,6 +322,9 @@ instance From_List a b: (f: From a b) => From (List a) (List b)
 instance From_Array a b: (f: From a b) => From (Array a) (Array b)
   from xs = array/map from xs
 
+instance From_Result e a b: (f: From a b) => From (Result e a) (Result e b)
+  from r = result/map from r
+
 instance FromK_Option_List: FromK Option List
   from-k opt = case opt of
     Some x -> [x]
@@ -291,18 +335,6 @@ instance FromK_List_Array: FromK List Array
 
 instance FromK_Array_List: FromK Array List
   from-k xs = array/to-list xs
-
-instance FromK_List_Query: FromK List Query
-  from-k xs = query/into-query xs
-
-instance FromK_Array_Query: FromK Array Query
-  from-k xs = query/each xs
-
-instance FromK_Option_Query: FromK Option Query
-  from-k opt = query/into-query opt
-
-instance FromK_Table_Query mode: FromK (Table mode) Query
-  from-k tbl = query/into-query tbl
 
 -- ---------------------------------------------------------------------------
 -- 5. Lossless fixed-width machine integer widenings (`From`)
@@ -824,3 +856,73 @@ proof widening-diamonds-commute-mixed:
   && Eq (u16-to-i64 b16) (u32-to-i64 (u16-to-u32 b16))
   && Eq (u16-to-i64 b16) (i32-to-i64 (u16-to-i32 b16))
 widening-diamonds-commute-mixed b8 b16 = by bv_decide
+
+-- ---------------------------------------------------------------------------
+-- 9. Standard domain conversions (`Nat`/`Int`, `U128`/`I128`, `Char`/`U32`,
+--    and UTF-8 `String`/`Bytes`).
+-- ---------------------------------------------------------------------------
+
+instance From_Nat_Int: From Nat Int
+  from n = nat/to-int n
+
+type instance TryError Int Nat = OutOfRange
+
+instance TryFrom_Int_Nat: TryFrom Int Nat
+  try-from x = if 0 <= x then Ok (nat/from-int x) else Err OutOfRange
+
+instance From_RefinedInt_Nat: From { n: Int | n >= 0 } Nat
+  from x = nat/from-int x
+
+instance From_U64_U128: From U64 U128
+  from x = wide/u64-to-u128 x
+
+instance From_I64_I128: From I64 I128
+  from x = wide/i64-to-i128 x
+
+type instance TryError U128 U64 = OutOfRange
+
+instance TryFrom_U128_U64: TryFrom U128 U64
+  try-from x = case wide/checked-u128-to-u64 x of
+    Some y -> Ok y
+    None -> Err OutOfRange
+
+type instance TryError I128 I64 = OutOfRange
+
+instance TryFrom_I128_I64: TryFrom I128 I64
+  try-from x = case wide/checked-i128-to-i64 x of
+    Some y -> Ok y
+    None -> Err OutOfRange
+
+type instance TryError I128 U128 = OutOfRange
+
+instance TryFrom_I128_U128: TryFrom I128 U128
+  try-from x = case wide/checked-i128-to-u128 x of
+    Some y -> Ok y
+    None -> Err OutOfRange
+
+type instance TryError U128 I128 = OutOfRange
+
+instance TryFrom_U128_I128: TryFrom U128 I128
+  try-from x = case wide/checked-u128-to-i128 x of
+    Some y -> Ok y
+    None -> Err OutOfRange
+
+instance From_Char_U32: From Char U32
+  from c = char/to-u32 c
+
+type instance TryError U32 Char = InvalidChar
+
+instance TryFrom_U32_Char: TryFrom U32 Char
+  try-from n = case char/from-u32 n of
+    Some c -> Ok c
+    None -> Err InvalidChar
+
+instance From_String_Bytes: From String Bytes
+  from s = string/to-bytes s
+
+type instance TryError Bytes String = Utf8Error
+
+instance TryFrom_Bytes_String: TryFrom Bytes String
+  try-from b = case string/from-bytes b of
+    Some s -> Ok s
+    None -> Err Utf8Error

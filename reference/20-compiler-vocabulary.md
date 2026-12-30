@@ -513,6 +513,7 @@ Everything outside the tables above lives in standard-library `.cinch` modules (
 | Machine scalars | `data/machine` | `checked-add-u8`, `u8-to-i32`, `max-bound-i64` |
 | Text, bytes, symbols, chars | `data/string`, `data/bytes`, `data/symbol`, `data/char` | `string/to-bytes`, `bytes/get`, `intern`, `char/code` |
 | Containers | `data/list`, `data/option`, `data/result`, `data/map` | `option/map`, `Ok`, `map-lookup` |
+| Generic conversions | `data/convert`, `meta/derive/convert` | `From`, `TryFrom`, `As`, `FromK`, `AsK`, `into`, `via`, `try-into`, `into-k`, `retype`, `Iso`, `Prism`, `FromCommutes`, `Convert` (with built-in constraints `Apart` / `s # t` and `ReprInto`) |
 | Relational tables & Datalog | `data/table`, `data/query`, `data/finite` | `Table`, `TotalTable`, `Open`, `Closed`, `Equiv`, `close-total`, `lookup-total`, `open-equiv`, `Query`, `by`, `explain`, `min`, `fold` |
 | Optics | `optic`, `optic/mapped` | `Optic`, `IxOptic`, `get`, `preview`, `set`, `over`, `>>>` |
 | Relational metaprogramming | `meta/attr`, `meta/tables`, `meta/derive/finite`, `meta/compiler`, `meta/ast`, `meta/lattice`, `meta/derive`, `meta/std`, `meta/taint` | `attr`, `attr-defaults`, `Attached`, `foreign-key`, `diag/error`, `Lattice`, `ParamNeeds`, `TaintConfig` |

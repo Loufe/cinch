@@ -3,7 +3,7 @@ import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import data/string as string
-import cinch/nominal (GlobalSymbol)
+import cinch/nominal (GlobalSymbol, process-entry-name)
 import cinch/ast (Module, module-decls, Decl, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
 import cinch/elaboration (CheckedProgram)
 import cinch/runtime-ir/cache
@@ -41,7 +41,7 @@ import cinch/anf/slab (
   anf-summary-uses-concurrency, anf-summary-uses-par, anf-summary-uses-view-proxies
 )
 import cinch/anf/summary (
-  AnfBundle, anf-build-bundle, anf-check-test-and-bench-boundaries, anf-def-uses-ev-and-val-ops,
+  AnfBundle, anf-build-with-methods, anf-check-test-and-bench-boundaries, anf-def-uses-ev-and-val-ops,
   anf-program-concurrency-and-vp, anf-propagate-foreign-isa-bundle
 )
 import cinch/borrow (ImportedBorrows, empty-imported-borrows, same-borrow-modes)
@@ -54,7 +54,7 @@ import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, parti
 
 import data/hash-map (HashMap)
 import cinch/runtime-ir/promotion (forward-depth, ww-plan)
-import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, claim-shared, constructor, definition-all-parameters, definition-context, definition-parameters, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, program-uses-par, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, worker-uses-ev, writer-program)
+import cinch/runtime-ir/plan (closed-methods, BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, claim-shared, constructor, definition-all-parameters, definition-context, definition-parameters, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, program-uses-par, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, worker-uses-ev, writer-program)
 import cinch/runtime-ir/llvm (class-owner, count-line-class-obj, count-line-leaf, immortal-word, instance-binding, is-immortal-enum-type, is-leaf-drop-type, is-published-monomorphic-dict, is-source-dict-name, method-at, method-own-classes, method-reference, request-shape-for, runtime-source-count, same-classes, unsupported)
 import cinch/runtime-ir/ownership (apply-words, builtin-known, count-line-class, emit-bubble-walk, external-prim-isa-mask, foreign-c-result, foreign-c-type-for, foreign-marshal-one, in-loop-locals, inline-body-shape, lookup-hints, name-listed, program-imported-borrows, typed-call, wide-refusal)
 import cinch/runtime-ir/array (cpr-plan, analyze-worker, definition-has-non-word, definition-result-llvm, par-prefix, pattern-types, peel-arrows, plain-demand, primitive-worker-isa, same-planned-class-slots, value-signature)
@@ -260,7 +260,7 @@ index-bindings-and-anf checked definitions =
       bindings = reverse (elaboration-bindings elab)
       callable = index-callable bindings (CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty)
       (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map/empty hash-map/empty [] hash-map/empty) False
-      anf-bundle = anf-build-bundle definitions
+      anf-bundle = anf-build-with-methods (closed-methods (elaboration-instances elab)) definitions
       foreigns = if has-isa then propagate-foreign-isa-on-bundle anf-bundle foreigns-raw else foreigns-raw
       decls = elaboration-declarations elab
       mult-usage = collect-decl-mult-usage decls hash-map/empty
@@ -1222,17 +1222,12 @@ runtime-entry: list/List CoreDefinition -> Option CoreDefinition -> Result (list
 runtime-entry definitions found = case definitions of
   [] -> Ok found
   d : rest -> let name = d.name in
-    if bool/not (name == "main" || name == "Main.main" || name == "main.main" || qualified-entry-name name) then runtime-entry rest found
+    if bool/not (process-entry-name name) then runtime-entry rest found
     else case found of
       None -> runtime-entry rest (Some d)
       Some prior -> case d of
         CoreDefinition sp n scheme openings givens private clauses ->
           Err [Diagnostic "bootstrap.check" sp "several modules of the entry file define `main`; the entry file's `main` is unique"]
-qualified-entry-name: String -> Bool
-qualified-entry-name name = let bytes = to-bytes name in let n = len bytes in
-  n > 7 && get bytes 0 == 109 && get bytes 1 == 46 &&
-    get bytes (n - 5) == 46 && get bytes (n - 4) == 109 && get bytes (n - 3) == 97 &&
-    get bytes (n - 2) == 105 && get bytes (n - 1) == 110
 export-symbol-conflict: String -> list/List CheckedBinding -> Bool
 export-symbol-conflict symbol bindings = any (\binding -> case checked-foreign-plan binding of
   Some plan -> symbol == (plan.boundary).symbol
@@ -1351,7 +1346,7 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
     w0 = empty-writer-with-plan planned-tails NoInline
     frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs definitions w0 hash-map/empty else hash-map/empty
     imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty
-    anf-bundle = (case prebuilt-anf of Some b -> b; None -> anf-build-bundle definitions)
+    anf-bundle = (case prebuilt-anf of Some b -> b; None -> anf-build-with-methods (closed-methods (info.instances)) definitions)
     anf-sum = anf-bundle.abun-summary
     new-concurrent = (program-ownership info).concurrent || anf-summary-uses-concurrency anf-sum
     has-vp-anf = anf-summary-uses-view-proxies anf-sum

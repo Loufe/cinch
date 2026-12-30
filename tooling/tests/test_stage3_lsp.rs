@@ -48,20 +48,53 @@ fn invalidated(g: &Json) { let hs: Vec<_> = g["hypotheses"].arr().iter().filter(
 }
 #[test]
 fn primitive_proof_through_a_helper() {
-    let src = fixture("primitive_proof_through_a_helper");
-    let (mut client, diagnostics) = start(src);
-    empty_diags(&diagnostics);
-    kind(&client.goal(URI, src, "by bv_decide", 3), "proved");
+    check_editor_proof("primitive_proof_through_a_helper", &[], "proved");
+}
+
+#[test]
+fn editor_proofs_follow_the_selected_target() {
+    let case = "editor_target_width";
+    check_editor_proof(case, &["--target", "x86_64-unknown-linux-gnu"], "failed");
+    check_editor_proof(case, &["--target", "wasm32-unknown-unknown"], "proved");
+}
+
+fn check_editor_proof(case: &str, args: &[&str], expected: &str) {
+    let src = fixture(case);
+    let mut client = Lsp::with_args(args);
+    client.initialize();
+    let diagnostics = client.open(URI, src);
+    let goal = client.goal(URI, src, "by bv_decide", 3);
     client.close();
 
+    let path = root().join(format!("seed/tests/cinch/stage3_lsp/{case}.cinch"));
     let mut cmd = std::process::Command::new(compiler());
-    cmd.arg("--interfaces").arg(base()).arg("proof-state")
-        .arg(root().join("seed/tests/cinch/stage3_lsp/primitive_proof_through_a_helper.cinch"))
+    cmd.args(args)
+        .arg("--interfaces")
+        .arg(base())
+        .arg("proof-state")
+        .arg(path)
         .arg("--json");
     let output = run(cmd);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let state = parse(std::str::from_utf8(&output.stdout).unwrap());
-    kind(&state["goals"][0], "proved");
+    for result in [&goal, &state["goals"][0]] {
+        kind(result, expected);
+        if expected == "failed" {
+            contains(result["status"]["reason"].str(), "Disproved");
+        }
+    }
+    if expected == "proved" {
+        empty_diags(&diagnostics);
+    } else {
+        let [diagnostic] = diags(&diagnostics) else {
+            panic!("{diagnostics:?}")
+        };
+        contains(diagnostic["message"].str(), "Disproved");
+    }
 }
 
 #[test] fn failing_proof_and_goals_list() {

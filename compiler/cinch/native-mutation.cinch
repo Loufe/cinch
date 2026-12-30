@@ -1,6 +1,7 @@
 import algebra/semigroup
 import cinch/ast
 import cinch/ast as ast
+import cinch/builtin (mvar-plan)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
   CEArgument, CEInstance, CMethod, CQualElim, CQualifiedUse, CScope, CUse, CoreEvidence, CoreTerm,
@@ -103,6 +104,9 @@ native-declaration-names declaration = case declaration of
   DCodata sp name params fields -> [name]
   DClass sp name params members -> name : native-member-names (decls-of members)
   DMutateAttr sp name attribute -> [name]
+  -- A checked private dependency is a definition for subsequent demand
+  -- rounds. Re-adding it as an extension would register the binding twice.
+  DExternal _ name "native-cell" None JNull -> [name]
   DExternal sp name category syntax metadata -> []
   other -> case decl-name declaration of Some name -> [name]; None -> []
 native-member-names: list/List Decl -> list/List String
@@ -544,23 +548,30 @@ foreign-rows identity owner rows = case rows of
     other -> False) || foreign-rows identity owner rest
   other -> False
 
--- Materialize only a demanded public value paired with its own admitted
--- module's foreign declaration. Its full type and body contract are still
--- checked by ordinary external registration, not by this association join.
-demanded-foreign-header: String -> list/List Decl -> Option Decl -> Result String (Option Decl)
-demanded-foreign-header name declarations selected = case declarations of
+-- Public values retain their checked header. For a private dependency
+-- only a compiler-known cell operation may use the owning module's
+-- intrinsic row. Infer rechecks the full scheme against the kernel ABI.
+-- Never synthesize a public value or grant authority to arbitrary FFI.
+demanded-foreign-header: Bool -> String -> list/List Decl -> Option Decl -> Result String (Option Decl)
+demanded-foreign-header allow-cells name declarations selected = case declarations of
   [] -> Ok selected
   DInterface sp owner hash doc : rest ->
     case unique-defining-foreign-row (canonical name) owner (field "foreign" (field "exports" doc)) None of
       Err reason -> Err reason
-      Ok None -> demanded-foreign-header name rest selected
+      Ok None -> demanded-foreign-header allow-cells name rest selected
       Ok (Some row) -> case unique-foreign-public-value (canonical name) owner (field "values" (field "exports" doc)) None of
         Err reason -> Err reason
-        Ok None -> demanded-foreign-header name rest selected
+        Ok None -> (case (field "kind" row, field "external" row) of
+          (JStr "intrinsic", JStr symbol) | allow-cells -> (case mvar-plan symbol of
+            Some _ -> (case selected of
+              Some _ -> Err "ambiguous defining intrinsic declaration"
+              None -> demanded-foreign-header allow-cells name rest (Some (DExternal sp name "native-cell" None JNull)))
+            None -> demanded-foreign-header allow-cells name rest selected)
+          _ -> demanded-foreign-header allow-cells name rest selected)
         Ok (Some value) -> case selected of
           Some prior -> Err "demanded foreign value has ambiguous defining module authority"
-          None -> demanded-foreign-header name rest (Some (DExternal sp name "value" None value))
-  other : rest -> demanded-foreign-header name rest selected
+          None -> demanded-foreign-header allow-cells name rest (Some (DExternal sp name "value" None value))
+  other : rest -> demanded-foreign-header allow-cells name rest selected
 unique-foreign-public-value: String -> String -> Json -> Option Json -> Result String (Option Json)
 unique-foreign-public-value identity owner values selected = case values of
   JArr value rest -> case field "symbol" value of
@@ -617,7 +628,7 @@ expand-native-roots references viewed declarations roots =
       Err errors -> Err errors
       Ok pool -> let source = declaration-index viewed empty in
         let portable = pool.declarations in
-        case demand-native references viewed declarations pool source portable roots empty [] [] of
+        case demand-native False references viewed declarations pool source portable roots empty [] [] of
           Err errors -> Err errors
           Ok (added, dependencies) ->
             let owned = bool-index (concat-map native-declaration-names added) empty in
@@ -629,7 +640,7 @@ expand-native-roots references viewed declarations roots =
 native-proof-roots-supported: (Decl -> list/List String) -> list/List Decl -> list/List Decl -> NativePool -> HashMap String (list/List Decl) -> HashMap String (list/List Decl) -> list/List String -> list/List String
 native-proof-roots-supported references original retained pool source portable candidates = case candidates of
   [] -> []
-  root : rest -> case demand-native references original retained pool source portable [root] empty [] [] of
+  root : rest -> case demand-native True references original retained pool source portable [root] empty [] [] of
     Ok (added, dependencies) -> case contract-declarations pool added of
       Ok _ -> root : native-proof-roots-supported references original retained pool source portable rest
       Err _ -> native-proof-roots-supported references original retained pool source portable rest
@@ -645,7 +656,7 @@ native-proof-expansion-partition viewed used references declarations explicit =
             roots = native-proof-roots-supported references viewed declarations pool source portable explicit
         in case roots of
           [] -> Ok ([], declarations, [], [], False, None)
-          selected -> case demand-native references viewed declarations pool source portable selected empty [] [] of
+          selected -> case demand-native True references viewed declarations pool source portable selected empty [] [] of
             Err errors -> Err errors
             Ok (added, dependencies) ->
               let owned = bool-index (concat-map native-declaration-names added) empty in
@@ -665,37 +676,39 @@ native-retention owned declarations = case declarations of
     (retained, retired) -> if keep-external owned declaration && bool/not (root-metadata declaration)
       then (declaration : retained, retired) else (retained, declaration : retired)
 #[diverges]
-demand-native: (Decl -> list/List String) -> list/List Decl -> list/List Decl -> NativePool -> HashMap String (list/List Decl) -> HashMap String (list/List Decl) -> list/List String -> HashMap String Bool -> list/List Decl -> list/List String -> Result (list/List Diagnostic) (list/List Decl, list/List String)
-demand-native references original retained pool source portable pending seen added dependencies = case pending of
+demand-native: Bool -> (Decl -> list/List String) -> list/List Decl -> list/List Decl -> NativePool -> HashMap String (list/List Decl) -> HashMap String (list/List Decl) -> list/List String -> HashMap String Bool -> list/List Decl -> list/List String -> Result (list/List Diagnostic) (list/List Decl, list/List String)
+demand-native allow-cells references original retained pool source portable pending seen added dependencies = case pending of
   [] -> Ok (added, dependencies)
-  name : rest -> if present name seen then demand-native references original retained pool source portable rest seen added dependencies else
+  name : rest -> if present name seen then demand-native allow-cells references original retained pool source portable rest seen added dependencies else
     let visited = hash-map/insert name True seen
         next = if canonical name == "effect/test/mutate.core-value" then reflection-roots original <> rest else rest
     in case hash-map/lookup name source of
       Some declarations -> let reached = concat-map references declarations in
-        demand-native references original retained pool source portable (reached <> next) visited added (reached <> dependencies)
+        demand-native allow-cells references original retained pool source portable (reached <> next) visited added (reached <> dependencies)
       None -> case hash-map/lookup name portable of
         Some declarations ->
           let fresh = filter (source-needed original) declarations
               names = concat-map native-declaration-names declarations
               reached = concat-map references fresh <> contracted-type-names original declarations
-          in demand-native references original retained pool (declaration-index fresh source) portable (reached <> next) (bool-index names visited) (added <> fresh) (reached <> dependencies)
-        None -> case demanded-foreign-header name original None of
+          in demand-native allow-cells references original retained pool (declaration-index fresh source) portable (reached <> next) (bool-index names visited) (added <> fresh) (reached <> dependencies)
+        None -> case demanded-foreign-header allow-cells name original None of
           Err reason -> Err [Diagnostic "bootstrap.mutate" (Span 0 0 1 1) reason]
           Ok (Some header) -> case header of
-            DExternal sp symbol category syntax metadata -> case existing-demanded-foreign-header name metadata retained False of
+            DExternal _ _ "native-cell" _ _ ->
+              demand-native allow-cells references original retained pool source portable next visited (added <> [header]) (name : dependencies)
+            DExternal sp symbol "value" syntax metadata -> case existing-demanded-foreign-header name metadata retained False of
               Err reason -> Err [Diagnostic "bootstrap.mutate" sp reason]
-              Ok True -> demand-native references original retained pool source portable next visited added dependencies
+              Ok True -> demand-native allow-cells references original retained pool source portable next visited added dependencies
               Ok False -> let reached = references header in
-                demand-native references original retained pool source portable (reached <> next) visited (added <> [header]) (reached <> dependencies)
+                demand-native allow-cells references original retained pool source portable (reached <> next) visited (added <> [header]) (reached <> dependencies)
             other -> Err [Diagnostic "bootstrap.mutate" (Span 0 0 1 1) "invalid demanded foreign value header"]
           Ok None -> case late-refinement-header name original of
-            Some header -> demand-native references original retained pool source portable next visited (added <> [header]) (name : dependencies)
+            Some header -> demand-native allow-cells references original retained pool source portable next visited (added <> [header]) (name : dependencies)
             None -> if foreign-identity name original && bool/not (selected-native-header name original) then
               Err [Diagnostic "bootstrap.mutate" (Span 0 0 1 1) ("native checked execution requires private foreign declaration: " <> canonical name)]
               else if present name (pool.unsupported) && bool/not (foreign-identity name original) && bool/not (admitted-refinement-header name original) && bool/not (admitted-signature-header name original) then
               Err [Diagnostic "bootstrap.mutate" (Span 0 0 1 1) ("native checked execution requires unsupported portable body: " <> canonical name <> " (selected headers: " <> native-demand-headers name original <> ")")]
-              else demand-native references original retained pool source portable next visited added dependencies
+              else demand-native allow-cells references original retained pool source portable next visited added dependencies
 
 native-mutation-targets: list/List Decl -> list/List String
 native-mutation-targets declarations = case declarations of
