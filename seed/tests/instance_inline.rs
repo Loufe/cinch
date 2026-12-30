@@ -16,6 +16,15 @@ fn method_headers(ir: &str) -> Vec<&str> {
         .collect()
 }
 
+fn body<'a>(ir: &'a str, symbol: &str) -> &'a str {
+    ir.split("\ndefine ")
+        .find(|f| f.lines().next().is_some_and(|h| h.contains(symbol)))
+        .unwrap_or_else(|| panic!("missing definition of {symbol}"))
+        .split("\n}")
+        .next()
+        .unwrap()
+}
+
 #[test]
 fn method_overrides_follow_class_slots_and_stay_local_to_the_instance() {
     let Some(ir) = release_ir("policies") else {
@@ -43,7 +52,10 @@ fn nested_conditional_instances_reach_the_transparent_leaf() {
     let Some(ir) = release_ir("nested") else {
         return;
     };
-    for line in ir.lines().filter(|line| line.contains("call ")) {
+    // Constructor closures in main may use __apply to build the input.
+    // The operation under test starts with the already constructed value.
+    let reader = body(&ir, ".unwrap");
+    for line in reader.lines().filter(|line| line.contains("call ")) {
         assert!(
             !line.contains("#instance-method:") && !line.contains("@__apply"),
             "{line}"
@@ -63,9 +75,17 @@ fn recursive_method_preserves_a_finite_back_edge() {
             .any(|h| h.contains("Sum_Tree:0") && h.contains(" alwaysinline")),
         "{headers:?}"
     );
-    assert!(ir
-        .lines()
-        .any(|l| l.contains("call ") && l.contains("Sum_Tree:0")));
+    // Both branches recurse. Repeatedly copying the same method would
+    // double the number of calls on each pass through the tree.
+    let count = |s: &str| {
+        s.lines()
+            .filter(|l| l.contains("call ") && l.contains("Sum_Tree:0"))
+            .count()
+    };
+    let worker = body(&ir, "Sum_Tree:0");
+    assert_eq!(count(worker), 2, "{worker}");
+    let caller = body(&ir, ".evaluate");
+    assert!((1..=4).contains(&count(caller)), "{caller}");
 }
 
 #[test]
@@ -97,4 +117,18 @@ fn malformed_and_duplicate_instance_hints_are_diagnosed() {
         let err = source_frontend::check_sources(source, "Main.cinch").unwrap_err();
         assert!(err.contains(expected), "{case}: {err}");
     }
+}
+
+#[test]
+fn an_inherited_method_uses_the_instance_default() {
+    let Some(ir) = release_ir("default") else {
+        return;
+    };
+    let headers = method_headers(&ir);
+    assert!(
+        headers
+            .iter()
+            .any(|h| h.contains("Choose_Int:1") && h.contains(" noinline")),
+        "{headers:?}"
+    );
 }
