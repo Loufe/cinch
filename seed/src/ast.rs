@@ -1758,6 +1758,8 @@ pub struct InstDecl {
     pub target: Type,
     pub methods: Vec<Equation>,
     pub method_sigs: Vec<(Name, Type)>,
+    /// Prefix attributes on method signatures or equations, grouped at checking.
+    pub method_attrs: Vec<(Name, Vec<Attribute>)>,
     pub repr_builders: Vec<ReprBuilder>,
     pub repr_justifies: Vec<ReprJustify>,
     pub repr_specializes: Vec<ReprSpecialize>,

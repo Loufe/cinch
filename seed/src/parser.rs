@@ -1136,7 +1136,8 @@ impl<'a> Parser<'a> {
                 body: Term::Con(Self::trace_path("effect/throw.RedactedAttachment", span)),
                 locals: vec![], attrs: vec![], span,
             }],
-            method_sigs: vec![], repr_builders: vec![], repr_justifies: vec![], repr_specializes: vec![],
+            method_sigs: vec![],
+            method_attrs: Vec::new(), repr_builders: vec![], repr_justifies: vec![], repr_specializes: vec![],
             resolve_ladder: None, resolve_rank: 0, span,
         })
     }
@@ -1169,7 +1170,8 @@ impl<'a> Parser<'a> {
                     decls.push(Decl::Instance(InstDecl {
                         named: true, name, params: vec![], forall_binders: vec![], ctx: vec![],
                         target: Type::App(Box::new(Type::Con(marker.class, span)), Box::new(marker.args[0].clone()), span),
-                        methods: vec![], method_sigs: vec![], repr_builders: vec![], repr_justifies: vec![],
+                        methods: vec![], method_sigs: vec![],
+                        method_attrs: Vec::new(), repr_builders: vec![], repr_justifies: vec![],
                         repr_specializes: vec![], resolve_ladder: None, resolve_rank: 0, span,
                     }));
                 }
@@ -3197,6 +3199,7 @@ impl<'a> Parser<'a> {
             Justify(ReprJustify),
             Specialize(ReprSpecialize),
         }
+        let mut method_attrs = Vec::new();
         let items = self.parse_block_items("the instance block", |p| {
             if is_represent && matches!(p.peek_tok(), Tok::VarId(s) if s == "justify") {
                 let jspan = p.bump().span;
@@ -3248,12 +3251,16 @@ impl<'a> Parser<'a> {
                 let body = p.parse_term()?;
                 return Ok(InstItem::Builder(ReprBuilder { ctor, pats, body, span: bspan }));
             }
+            let attrs = p.parse_attr_list()?;
             if p.parse_modifier()?.is_some() {
                 return Err(p.err(
                     "modifiers on instance methods are not supported in the bootstrap slice",
                 ));
             }
             let name = p.parse_value_name()?;
+            if !attrs.is_empty() {
+                method_attrs.push((name.clone(), attrs));
+            }
             if p.at(&Tok::Colon) {
                 p.bump();
                 let ty = p.parse_type()?;
@@ -3289,6 +3296,7 @@ impl<'a> Parser<'a> {
             target,
             methods,
             method_sigs,
+            method_attrs,
             repr_builders,
             repr_justifies,
             repr_specializes,
