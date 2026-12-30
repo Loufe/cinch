@@ -103,3 +103,31 @@ fn qualified_nested_effectful_stages_keep_arguments_after_their_prefix() {
         b"1F2G3",
     );
 }
+
+/// Applying the last dictionary in a loop must keep both halves of the result on a bounded stack.
+#[test]
+fn qualified_wide_results_reuse_the_call_frame() {
+    run(common::cinch_corpus::source(
+        "qualified_calls",
+        "qualified_wide_results_reuse_the_call_frame",
+    ));
+}
+
+/// The apply stub stores both registers even when the source record is smaller.
+#[test]
+fn qualified_record_results_fill_two_words() {
+    let ir = run(common::cinch_corpus::source(
+        "qualified_calls",
+        "qualified_record_results_fill_two_words",
+    ));
+    if common::external_frontend::configured().unwrap().is_some() {
+        let body = ir
+            .split("define { i64, i64 } @\"cinch.typed.m.Main.force$2dvalue\"")
+            .nth(1)
+            .expect("qualified record consumer")
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(body.contains("alloca { i64, i64 }, align 8"), "{body}");
+    }
+}

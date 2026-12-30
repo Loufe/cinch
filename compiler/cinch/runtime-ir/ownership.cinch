@@ -38,7 +38,7 @@ import cinch/document
 import cinch/target (isa-capability-bit)
 import data/hash-map (HashMap)
 import cinch/runtime-ir/plan (BindingIndex, CallableBindings, ForeignBindings, NoInline, ProgramInfo, RuntimeContext, Writer, active-niche-layout, arg-word-classes, argument-words, arguments, arity, base, call, cat, class-bindings, constructor, data-declaration, decision-word-type, dictionary-name, display-global-name, empty-queue, entry, ev-in-ev-function, ev-label-key, ev-string-hash, foreign-type-equal, fresh, head, imm-word-bound, insn-parts, insn2, insn3, insn4, insn5, insn6, is-val-class, join, line, line-label, list-non-empty, local, named, program-arch, program-returns-unique, program-wasm32, record-imm-bound, refuse, row-guarded, runtime-source-call, runtime-source-set-trace, runtime-source-word-call, scheme-supported, source-scheme-classes, symbol, type-arg-list, uniform-owner, val-class-align, val-class-size, value-llvm, value-llvms, wide-type, word-class, word-type, worker-definition, writer-program, ev-runtime-label-hash)
-import cinch/runtime-ir/llvm (all-i64-llvms, apply-ret-needs-sret, builtin-classes, class-vector, constant-word, constructor-context, count-line-class-obj, count-op, data-descriptor, description-escaped, description-field, descriptor-symbol, same-block-shape, external-shape, gep-i64-slot, is-single-ctor-data, load-word, machine-integer-builtin, nat-arithmetic-builtin, nat-runtime-extern, niche-pow2, niche-word-literal, program-callable-bindings, program-foreign-binding, regular-constructor, request-data, runtime-source-count, same-classes, shape-description, store-fields, string-bytes, term-uses, typed-words, val-code, wide-code, with-descriptor, word-codes)
+import cinch/runtime-ir/llvm (all-i64-llvms, apply-argument-buffer, apply-ret-needs-sret, apply-with-result-buffer, builtin-classes, class-vector, constant-word, constructor-context, count-line-class-obj, count-op, data-descriptor, description-escaped, description-field, descriptor-symbol, same-block-shape, external-shape, gep-i64-slot, is-single-ctor-data, load-word, machine-integer-builtin, nat-arithmetic-builtin, nat-runtime-extern, niche-pow2, niche-word-literal, program-callable-bindings, program-foreign-binding, regular-constructor, request-data, runtime-source-count, same-classes, shape-description, store-fields, string-bytes, term-uses, typed-words, val-code, wide-code, with-descriptor, word-codes)
 
 export ImportedBinary, ImportedConstant, ImportedLocal, ImportedNot, ImportedOperations, SwitchJoin (..), alloc-last-type, alloc-unbox-handle, alternatives-llvm, any-borrowed-local, any-wide-term, apply-one, apply-word-batch, apply-words, arena-err-helper, arena-helper-symbol, arena-ok-helper, array-argument-classes
 export array-head-class, bool-at-slot, borrowed-local-word, builtin-arguments, builtin-borrow-mask, builtin-known, builtin-result-class, builtin-result-llvm, builtin-saved-tys, call-spine, case-scrutinee-only, clause-pattern-irrefutable, collect-string-arms, collect-tag-groups, compare-typed, compare-word, constructor-call-context, count-line
@@ -47,7 +47,7 @@ export field-words, flat-field-types, foreign-abi-coherent, foreign-argument-typ
 export inline-body-shape, inline-bytes-eq, inline-fused-num-cmp, inline-immediates-width-cond, inline-int-divrem, inline-known-binary-op, inline-known-unary, inline-known-unary-op, inline-linear, inline-nat-divrem, inline-nat-sub, inline-operation, inline-ordering, inline-runtime, inline-sort, inline-sorts, inline-string-cmp, is-bare-value-local
 export is-immortal-borrow-arg, is-int-const, is-local-id, is-string-type, isa-mask-covers, knot-local, knot-pointer, knot-read, local-isa-scope, lookup-hints, matching-reuse-ctor, mvar-argument-classes, name-listed, nat-to-hex, native-classes, pad-word-args, primitive-immediate-arguments
 export program-imported-borrows, reader-run-action, reader-unbox, request-layout, request-tuple-shape, reset-partition-fields, resolve-array-op, resolve-foreign-target, runtime-source-let, single-direct-move-slot, split-atomic-args, stamp-reuse-header, store-reuse-words, switch-join, symbol-for-dictionary, tag-group-switch-entries, take-bools, take-terms
-export term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-call-kind, typed-values, unwrap-let-var, val-refusal, wide-refusal, writer-capture-list-deep-unique, writer-type-is-deep-unique, writer-type-is-non-nullary-unique, apply-one-returning, emit-using-close, typed-self-tail-call
+export term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-call-kind, typed-values, unwrap-let-var, val-refusal, wide-refusal, writer-capture-list-deep-unique, writer-type-is-deep-unique, writer-type-is-non-nullary-unique, apply-words-class, emit-using-close, typed-self-tail-call
 
 export emit-yield-guard-with, bounds-fit-imm, bounds-mul-safe, runtime-builtin-call-mask
 #[diverges]
@@ -385,29 +385,12 @@ apply-one w function value =
   let (one, result) = fresh w "%v"
       called = insn-parts one ["  ", result, " = call i64 @__apply.1(i64 ", function, ", i64 ", value, ")"]
   in (called, result)
--- One word applied to a closure whose result is a wide scalar or an
--- unboxed record wider than a word: such a closure writes its result
--- through an out pointer passed after its arguments, as `apply-terms-class`
--- passes it for a general application.
-apply-one-returning: Writer -> String -> String -> Nat -> (Writer, String)
-apply-one-returning w function value ret-class =
-  if bool/not (apply-ret-needs-sret ret-class) then apply-one w function value else
-  let wide = ret-class == 3
-      sz = val-class-size ret-class
-      al = val-class-align ret-class
-      (w1, argv) = fresh w "%argv"
-      (w2, retbuf) = fresh (store-fields (insn3 w1 "  " argv " = alloca [2 x i64], align 8") argv 0 [value]) "%retbuf"
-      (w3, outw) = fresh w2 "%outw"
-      (w4, outslot) = fresh w3 "%ptr"
-      (w5, ignored) = fresh w4 "%v"
-      slot = if wide then insn3 w5 "  " retbuf " = alloca i128, align 8"
-        else insn6 w5 "  " retbuf " = alloca [" (nat-to-string sz) " x i8], align " (nat-to-string al)
-      called = insn-parts (insn4 (insn5 (insn5 slot "  " outw " = ptrtoint ptr " retbuf " to i64") "  " outslot " = getelementptr i64, ptr " argv ", i64 1") "  store i64 " outw ", ptr " outslot)
-        ["  ", ignored, " = call i64 @__apply(i64 ", function, ", i64 2, ptr ", argv, ")"]
-  in if wide then
-      let (w6, result) = fresh called "%v" in (insn5 w6 "  " result " = load i128, ptr " retbuf ", align 8", result)
-    else if sz > 16 || al > 16 then (called, retbuf)
-    else let (w6, pair) = fresh called "%v" in (insn5 w6 "  " pair " = load { i64, i64 }, ptr " retbuf ", align 8", pair)
+apply-words-class: Writer -> String -> list/List String -> Nat -> (Writer, String)
+apply-words-class w function values ret-class =
+  if bool/not (apply-ret-needs-sret ret-class) then apply-word-batch w function values else
+  let count = length-nat values
+      (frame, argv) = apply-argument-buffer w (count + 1)
+  in apply-with-result-buffer (store-fields frame argv 0 values) function argv count ret-class
 -- A proof lambda is a delayed zero-argument closure. Its body starts only
 -- at the checked erased application, never when the closure is created.
 any-wide-term: RuntimeContext -> list/List CoreTerm -> Bool

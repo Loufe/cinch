@@ -42,8 +42,8 @@ import cinch/runtime-ir/alloc (
 )
 import cinch/runtime-ir/array (
   analyze-worker, any-val-term, args-have-frame-borrowed, capture-types, capture-values, class-llvm,
-  class-method-slots, copy-closure-bytes, copy-givens, def-isa-mask, definition-result-llvm,
-  definition-self-values, definition-sret-result, definition-wide-result, dictionary-map,
+  class-method-slots, copy-closure-bytes, copy-givens, def-isa-mask, definition-result-class,
+  definition-result-llvm, definition-self-values, definition-sret-result, dictionary-map,
   external-param-types, factory-bindings, function-is-multiversion, given-word, known-rec-locals,
   length-word, merged-arguments, non-word-signature, pattern-types, peel-arrows, physical-words,
   quant-has-type-or-effect-kind, read-index-local, ready-value, rec-needs-closure,
@@ -60,7 +60,7 @@ import cinch/runtime-ir/ev (
   ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape
 )
 import cinch/runtime-ir/foreign (
-  apply-values, class-vectors, dup-capture-pairs, erased-region-arguments, ev-fresh-id, ev-lift-app,
+  class-vectors, dup-capture-pairs, erased-region-arguments, ev-fresh-id, ev-lift-app,
   ev-lift-arg-spine, ev-op-arity, ev-operation-closure, external-field-map, float-app-let-chain,
   hashmap-mono-target, imported-native-body, known-self, lambda-parameters, lookup-known-worker,
   lower-handler, method-physical-slot, moved-local, note-version, poly-class-binders,
@@ -70,9 +70,9 @@ import cinch/runtime-ir/foreign (
 )
 import cinch/runtime-ir/join-frame (scoped-thunk)
 import cinch/runtime-ir/llvm (
-  StaticBits, apply-ret-needs-sret, class-owner, class-vector, closure-word-classes,
-  concrete-scheme, constant-word, count-op, data-descriptor, emit-gep-offset,
-  erased-region-parameters, external-binding, external-call-compatible, external-shape,
+  StaticBits, apply-argument-buffer, apply-ret-needs-sret, apply-with-result-buffer, class-owner,
+  class-vector, closure-word-classes, concrete-scheme, constant-word, count-op, data-descriptor,
+  emit-gep-offset, erased-region-parameters, external-binding, external-call-compatible, external-shape,
   handler-local-id, has-strict-values, imported-method-unit, instance-binding, instance-named,
   load-word, local-function-value, method-at, method-own-classes, method-reference,
   niche-ctor-lookup, niche-word-literal, pattern-binds, payload-words, program-foreign-binding,
@@ -89,9 +89,9 @@ import cinch/runtime-ir/match (
 )
 import cinch/runtime-ir/ownership (
   ImportedBinary, ImportedConstant, ImportedLocal, ImportedNot, ImportedOperations, any-wide-term,
-  apply-one, apply-word-batch, apply-words, borrowed-local-word, builtin-known, compare-word,
-  constructor-call-context, count-line, deferred-constructor, deferred-let, deferred-value,
-  drop-bools, drop-if, drop-locals, drop-terms, emit-bubble-walk, emit-niche-encode,
+  apply-one, apply-word-batch, apply-words, apply-words-class, borrowed-local-word, builtin-known,
+  compare-word, constructor-call-context, count-line, deferred-constructor, deferred-let,
+  deferred-value, drop-bools, drop-if, drop-locals, drop-terms, emit-bubble-walk, emit-niche-encode,
   emit-niche-pack, emit-using-close, emit-yield-guard, emit-yield-guard-with,
   erased-constructor-call, external-prim-isa-mask, foreign-abi-coherent, foreign-argument-types,
   foreign-c-result, foreign-marshal, foreign-symbol-plans, given-borrow-drops, imported-total-body,
@@ -140,7 +140,7 @@ import cinch/type/subst (type-kind, typed-index-admissible, typed-index-carrier)
 import cinch/type/syntax (
   BufferLength, KType, Quant, UCon, UEnd, UForall, UFun, UIndex, UIndexByteLength, UIndexCall,
   UIndexConstructor, UIndexForget, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength,
-  URow, UType, WordToNat, carrier-tree, index-of-type, quants-list, type-text, value-carrier
+  UQCons, UQual, URow, UType, WordToNat, carrier-tree, index-of-type, quants-list, type-text, value-carrier
 )
 import data/array as data-array
 import data/bytes (len)
@@ -148,6 +148,7 @@ import data/bytes as bytes
 import data/hash-map as hash-map
 import data/list (all, filter-map)
 import data/list as list
+import data/option (from)
 import data/string (to-bytes)
 import text/lex/token (Span)
 import text/scan (string-split-on, string-starts-with)
@@ -296,12 +297,12 @@ expression-inner definitions locals w input = let term = late-case locals w inpu
       let fid = ev-fresh-id locals term in
       expression definitions locals w (CLet sp ty fid "#evpe" (mono (core-type value)) value (CPolyElim sp ty (CLocal sp (core-type value) fid "#evpe" []) args))
     else (poly-project (expr-hooks ())) definitions locals w sp ty value args
-  CQualIntro sp ty givens body -> qual-intro definitions locals w sp givens body
+  CQualIntro sp ty givens body -> qual-intro definitions locals w sp ty givens body
   CQualElim sp ty value evs ->
     if ev-in-ev-function locals && term-can-yield value then
       let fid = ev-fresh-id locals term in
       expression definitions locals w (CLet sp ty fid "#evqe" (mono (core-type value)) value (CQualElim sp ty (CLocal sp (core-type value) fid "#evqe" []) evs))
-    else qual-elim definitions locals w sp value evs
+    else qual-elim definitions locals w ty value evs
   CCase sp ty value alternatives ->
     if ev-in-ev-function locals && term-can-yield value then
       let fid = ev-fresh-id locals term in
@@ -603,41 +604,21 @@ apply-terms-class: list/List CoreDefinition -> list/List Local -> Writer -> Stri
 apply-terms-class definitions locals w function terms ret-class = case terms of
   [] -> (w, function)
   other ->
-    if not (any-val-term (w.context) terms) && not (any-wide-term (w.context) terms) && not (apply-ret-needs-sret ret-class) then
+    let needs-sret = apply-ret-needs-sret ret-class
+    in if not needs-sret && not (any-val-term (w.context) terms) && not (any-wide-term (w.context) terms) then
       apply-terms definitions locals w function terms
     else
       case expressions definitions ((Discard (UFun (UCon "Int" KType) (UCon "Int" KType)) function) : locals) w terms of
         (evaluated, values) ->
-          let arg-tys = term-types terms in
-          let arg-words = payload-words (evaluated.context) arg-tys in
-          let needs-sret = apply-ret-needs-sret ret-class in
-          let total-words = arg-words + (if needs-sret then 1 else 0) in
-          let (w1, argv) = fresh evaluated "%argv" in
-          let w2 = insn5 w1 "  " argv " = alloca [" (nat-to-string total-words) " x i64], align 8"
-              w3 = store-typed-slots w2 argv 0 arg-tys values
-          in if ret-class == 3 then
-            let (w4, retbuf) = fresh w3 "%retbuf" in
-            let (w5, outw) = fresh w4 "%outw" in
-            let (w6, outslot) = fresh w5 "%ptr" in
-            let (w7, ignored) = fresh w6 "%v" in
-            let (w8, wide-res) = fresh w7 "%v" in
-            let called = insn-parts (insn4 (insn6 (insn5 (insn3 w8 "  " retbuf " = alloca i128, align 8") "  " outw " = ptrtoint ptr " retbuf " to i64") "  " outslot " = getelementptr i64, ptr " argv ", i64 " (nat-to-string arg-words)) "  store i64 " outw ", ptr " outslot) ["  ", ignored, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string total-words, ", ptr ", argv, ")"] in
-            (insn5 called "  " wide-res " = load i128, ptr " retbuf ", align 8", wide-res)
-          else if needs-sret then
-            let sz = val-class-size ret-class in
-            let al = val-class-align ret-class in
-            let (w4, retbuf) = fresh w3 "%retbuf" in
-            let (w5, outw) = fresh w4 "%outw" in
-            let (w6, outslot) = fresh w5 "%ptr" in
-            let (w7, ignored) = fresh w6 "%v" in
-            let packed = (insn-parts (insn4 (insn6 (insn5 (insn6 w7 "  " retbuf " = alloca [" (nat-to-string sz) " x i8], align " (nat-to-string al)) "  " outw " = ptrtoint ptr " retbuf " to i64") "  " outslot " = getelementptr i64, ptr " argv ", i64 " (nat-to-string arg-words)) "  store i64 " outw ", ptr " outslot) ["  ", ignored, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string total-words, ", ptr ", argv, ")"]) in
-            if sz > 16 || al > 16 then (packed, retbuf)
-            else
-              let (w8, pair) = fresh packed "%v" in
-              (insn5 w8 "  " pair " = load { i64, i64 }, ptr " retbuf ", align 8", pair)
+          let arg-tys = term-types terms
+              arg-words = payload-words (evaluated.context) arg-tys
+              total-words = arg-words + (if needs-sret then 1 else 0)
+              (frame, argv) = apply-argument-buffer evaluated total-words
+              stored = store-typed-slots frame argv 0 arg-tys values
+          in if needs-sret then apply-with-result-buffer stored function argv arg-words ret-class
           else
-            let (w4, result) = fresh w3 "%v" in
-            (insn-parts w4 ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string total-words, ", ptr ", argv, ")"], result)
+            let (ready, result) = fresh stored "%v" in
+            (insn-parts ready ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string total-words, ", ptr ", argv, ")"], result)
 #[diverges]
 apply-terms: list/List CoreDefinition -> list/List Local -> Writer -> String -> list/List CoreTerm -> (Writer, String)
 apply-terms definitions locals w function terms = case terms of
@@ -1274,11 +1255,7 @@ function-call-inner definitions locals w sp (WorkerBinding d uses-ev has-val-ops
             let poly-ev = uses-ev && any quant-has-type-or-effect-kind (scheme-params (d.scheme)) in
             let target-name = if poly-ev then ev-specialized-name (d.name) classes actuals else specialized-name (d.name) classes in
             let request-fn w0 = if poly-ev then request-demand (EvDemand (d.name) classes actuals) w0 else demand-worker (d.name) classes w0 in
-            let def-ret-class = (case d.clauses of
-              (CoreClause _ pats body) : _ -> (case proof-stage-arities pats 0 of
-                [_] -> (case word-class context (core-type body) of Some c -> c; None -> 0)
-                other -> 0)
-              [] -> 0) in
+            let def-ret-class = definition-result-class context d in
             if length-nat givens < length-nat required || length-nat args < count then
             (case class-vector context all-types of
               Some parameter-classes -> case expressions definitions locals (request-fn indexed) args of
@@ -1498,15 +1475,13 @@ dynamic-method definitions locals w sp ty slot receiver extra = case evidence-va
         let field-ty = case extra of [] -> ty; other -> UFun (UCon "Unit" KType) ty in
         let retained = count-op True field-ty field loaded
             released = count-op False (evidence-type receiver) dictionary retained
-        in case evidences definitions locals released extra of
-          (given, values) -> apply-values given field values
+        in apply-evidences definitions locals released ty field extra
 dictionary-fields: list/List CoreDefinition -> CoreInstance -> list/List Nat -> list/List CoreGiven -> list/List Local -> String -> list/List MethodSlot -> Writer -> Writer
 dictionary-fields definitions owner classes context locals pointer fields w = case fields of
   [] -> w
   (MethodSlot logical physical own-codes) : rest -> case field-at logical (owner.fields) of
     Some field -> if strict-value-field w owner field then dictionary-fields definitions owner classes context locals pointer rest w else
       let d = field.field-definition in
-      if definition-wide-result w d (classes <> own-codes) then refuse w (Span 0 0 1 1) wide-refusal else
       (case copy-givens context locals w of
         (copied, values) -> case function-call definitions locals copied (Span 0 0 1 1) d [] (classes <> own-codes) values [] of
           (ready, value) -> let stored = store-one ready pointer (1 + physical) value in
@@ -1701,19 +1676,27 @@ emit-lambda scoped locals w sp parameter body =
           case capture-values saved planned of
             (ready, values) -> if scoped then scoped-thunk sp name classes ret-class (capture-types saved) values ready
               else closure-with sp name classes ret-class (capture-types saved) values ready)
-qual-intro: list/List CoreDefinition -> list/List Local -> Writer -> Span -> list/List CoreGiven -> CoreTerm -> (Writer, String)
-qual-intro definitions locals w sp givens body = case givens of
-  [] -> expression definitions locals w body
-  g : rest ->
-    let (w1, _) = fresh w "%q" in
-    let id = 900000000 + w1.next in
-    let next = case rest of [] -> body; more -> CQualIntro sp (core-type body) more body in
-    let wrapped = CWith sp (core-type next) g (CLocal sp (g.ty) id "#qual-arg" []) next in
-    lambda definitions locals w1 sp (CPVar sp (g.ty) id "#qual-arg") wrapped
-qual-elim: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> list/List CoreEvidence -> (Writer, String)
-qual-elim definitions locals w sp value evs = case expression definitions locals w value of
-  (ready, fn-word) -> case evidences definitions locals ready evs of
-    (ready2, ev-words) -> apply-words ready2 fn-word ev-words
+qual-intro: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> list/List CoreGiven -> CoreTerm -> (Writer, String)
+qual-intro definitions locals w sp ty givens body = case (givens, ty) of
+  ([], _) -> expression definitions locals w body
+  (g : rest, UQual (UQCons _ _ qs) inner) ->
+    -- Each dictionary introduces a lambda. Until the last one, its result
+    -- is a closure even when the body returns a wide scalar.
+    let (w1, _) = fresh w "%q"
+        id = 900000000 + w1.next
+        next = case rest of [] -> body; more -> CQualIntro sp (UQual qs inner) more body
+        wrapped = CWith sp (core-type next) g (CLocal sp (g.ty) id "#qual-arg" []) next
+    in lambda definitions locals w1 sp (CPVar sp (g.ty) id "#qual-arg") wrapped
+  _ -> unsupported w sp "a qualified value needs a type for each dictionary"
+qual-elim: list/List CoreDefinition -> list/List Local -> Writer -> UType -> CoreTerm -> list/List CoreEvidence -> (Writer, String)
+qual-elim definitions locals w ty value evs = case expression definitions locals w value of
+  (ready, fn-word) -> apply-evidences definitions locals ready ty fn-word evs
+-- Supplying the last dictionary can return the value itself.
+apply-evidences: list/List CoreDefinition -> list/List Local -> Writer -> UType -> String -> list/List CoreEvidence -> (Writer, String)
+apply-evidences definitions locals w ty function evs = case evs of
+  [] -> (w, function)
+  _ -> case evidences definitions locals w evs of
+    (ready, values) -> apply-words-class ready function values (from 0 (word-class (ready.context) ty))
 plan-recursive-workers: CoreTerm -> Writer -> (Writer, list/List RecursiveWorker)
 plan-recursive-workers members w = case members of
   CRecursiveBindingsEnd -> (w, [])

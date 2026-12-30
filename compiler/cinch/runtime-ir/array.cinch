@@ -30,7 +30,7 @@ import cinch/runtime-ir/byte-access (bytes-fast-path)
 import cinch/runtime-ir/family-spec (type-is-closed)
 import cinch/runtime-ir/llvm (
   StaticAddress, StaticBits, StaticWord, all-i64-llvms, class-vector, constructor-tag, count-op,
-  description-escaped, description-field, descriptor-symbol, final-result, id-present, load-word,
+  description-escaped, description-field, descriptor-symbol, id-present, load-word,
   local-in-recursive-functions, machine-integer-builtin, method-own-quants, nat-arithmetic-builtin,
   niche-ctor-lookup, pattern-binds, program-concurrent, regular-constructor, repr-param-count,
   runtime-source-pair-captures, runtime-type-equal, shape-description, store-fields, term-uses,
@@ -72,7 +72,7 @@ import data/hash-map (HashMap)
 import data/hash-map as hash-map
 import data/list (all, filter, filter-map, find, lookup, map, take)
 import data/list as list
-import data/option (is-some)
+import data/option (from, is-some)
 import data/string (compare)
 import data/string as string
 import function/combinators (snd)
@@ -90,8 +90,8 @@ export TrmcStep (..), all-clause-patterns-irrefutable, all-i64-types, allocate-k
   copy-closure-bytes, copy-givens, count-call, cpr-agg-type, cpr-borrow-mask, cpr-emit-insert,
   cpr-plan, csr-borrow-mask, def-isa-mask, default-own, definition-has-non-word, analyze-worker,
   worker-binding-for, non-word-signature,
-  quant-has-type-or-effect-kind, definition-result-llvm, definition-self-values,
-  definition-sret-result, definition-wide-result, description-word, dictionary-map, ev-apply-words,
+  quant-has-type-or-effect-kind, definition-result-class, definition-result-llvm,
+  definition-self-values, definition-sret-result, description-word, dictionary-map, ev-apply-words,
   ev-bound-pairs, ev-opening-rigid-pairs, ev-root-pairs, ev-subst-clauses, ev-unpack-args,
   external-param-types, factory-bindings, float-compare-word, foreign-null-declarations,
   function-hints, function-is-multiversion, given-word, inline-admitted, inline-depth,
@@ -709,10 +709,13 @@ definition-result-llvm context d = case d.clauses of
     [count] -> value-llvm context (core-type body)
     other -> "i64")
   [] -> "i64"
-definition-wide-result: Writer -> CoreDefinition -> list/List Nat -> Bool
-definition-wide-result w d classes = case definition-context d classes w of
-  Some context -> wide-type context (final-result (scheme-body (d.scheme)))
-  None -> False
+-- The apply stub returns the result of this stage. A later stage can
+-- produce a wide value even when this one returns a closure.
+definition-result-class: RuntimeContext -> CoreDefinition -> Nat
+definition-result-class context d = case d.clauses of
+  (CoreClause _ pats body) : _ | list-is-singleton (proof-stage-arities pats 0) ->
+    from 0 (word-class context (core-type body))
+  _ -> 0
 local-given-match: String -> Local -> Option (UType, String)
 local-given-match symbol l = case l of
   GivenLocal name ty word -> if name == symbol then Some (ty, word) else None
@@ -795,14 +798,9 @@ static-method w d classes = case definition-context d classes w of
     let parameters = definition-parameters d
         required = runtime-givens w d
         quiet = list-null (definition-value-dependencies w d) && list-null (opening-value-types (d.openings))
-    in if quiet && (length-nat required > 0 || length-nat parameters > 0) && not (wide-type context (final-result (scheme-body (d.scheme)))) then
-      let ret-class = (case d.clauses of
-        (CoreClause _ pats body) : _ -> (case proof-stage-arities pats 0 of
-          [_] -> (case word-class context (core-type body) of Some c -> c; None -> 0)
-          other -> 0)
-        [] -> 0) in
+    in if quiet && (length-nat required > 0 || length-nat parameters > 0) then
       (case class-vector context (given-types required <> pattern-types parameters) of
-        Some pcs -> Some (pcs, ret-class)
+        Some pcs -> Some (pcs, definition-result-class context d)
         None -> None)
     else None
   None -> None
