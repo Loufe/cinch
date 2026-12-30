@@ -59,7 +59,8 @@ import data/machine (
 import data/option (None, Option, Some)
 import relation/eq (Eq)
 import text/lex/token (Span)
-import text/scan (string-starts-with)
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
 import text/show (nat-to-string)
 
 export lower-core-defs-to-anf
@@ -875,8 +876,8 @@ lower-clauses bld def-sp clauses ar0 cl-count acc = case clauses of
 u32-to-u64-low32: U16 -> U32
 u32-to-u64-low32 w = wrapping-u64-to-u32 (u16-to-u64 w)
 
-compute-def-flags: SymPool -> U32 -> CoreDefinition -> U16 -> U16
-compute-def-flags syms name-sym d first-arity = case d of
+compute-def-flags: HashMap String Bool -> SymPool -> U32 -> CoreDefinition -> U16 -> U16
+compute-def-flags closed syms name-sym d first-arity = case d of
   CoreDefinition _ _ _ openings givens _ clauses ->
     let
       no-givens = (case givens of Nil -> True; _ -> False)
@@ -891,7 +892,9 @@ compute-def-flags syms name-sym d first-arity = case d of
       -- RuntimeIr binds it as KnownSelf, so it occupies no argument
       -- slot. Keep other givens and the pure-openings flag unchanged.
       only-self = case givens of
-        Cons _ Nil -> string-starts-with "#instance-method:" d.name
+        Cons _ Nil -> case hash-map/lookup (d.name) closed of
+          Some True -> True
+          _ -> False
         _ -> False
       borrow-ok =
         bool/not is-main-or-proxy
@@ -922,8 +925,8 @@ reset-builder-max-local bld = case bld of
       ab-max-local = 0,
     }
 
-lower-one-def: AnfBuilder %1 -> CoreDefinition -> AnfBuilder
-lower-one-def bld d = case d of
+lower-one-def: HashMap String Bool -> AnfBuilder %1 -> CoreDefinition -> AnfBuilder
+lower-one-def closed bld d = case d of
   CoreDefinition def-sp def-name def-scheme _ _ _ def-clauses ->
     let
       def-ty = scheme-body def-scheme
@@ -943,7 +946,7 @@ lower-one-def bld d = case d of
     in case bld4 of
       AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
         let
-          dflags = compute-def-flags syms name-sym d first-arity
+          dflags = compute-def-flags closed syms name-sym d first-arity
           row = AnfDefRow {
             adef-name-sym = name-sym,
             adef-start-node = start-idx,
@@ -976,10 +979,10 @@ count-non-erased-u16 pats acc = case pats of
     let next = if is-erased-pat p then acc else wrapping-add-u16 acc 1
     in count-non-erased-u16 rest next
 
-lower-def-list: AnfBuilder %1 -> List CoreDefinition -> AnfBuilder
-lower-def-list bld defs = case defs of
+lower-def-list: HashMap String Bool -> AnfBuilder %1 -> List CoreDefinition -> AnfBuilder
+lower-def-list closed bld defs = case defs of
   Nil -> bld
-  Cons d rest -> lower-def-list (lower-one-def bld d) rest
+  Cons d rest -> lower-def-list closed (lower-one-def closed bld d) rest
 
 list-len-u64: forall a. List a -> U64 -> U64
 list-len-u64 xs acc = case xs of
@@ -988,14 +991,14 @@ list-len-u64 xs acc = case xs of
 
 -- | Lower a list of `CoreDefinition`s in one post-order pass into
 -- `(SymPool, TypePool, AnfSlab)`.
-lower-core-defs-to-anf: List CoreDefinition -> (SymPool, TypePool, AnfSlab)
-lower-core-defs-to-anf defs =
+lower-core-defs-to-anf: HashMap String Bool -> List CoreDefinition -> (SymPool, TypePool, AnfSlab)
+lower-core-defs-to-anf closed defs =
   let
     n-defs = list-len-u64 defs 0
     cap-defs = if eq-u64 n-defs 0 then 16 else n-defs
     cap-nodes = wrapping-mul-u64 cap-defs 16
     bld0 = anf-builder-with-capacity cap-defs (if eq-u64 cap-nodes 0 then 256 else cap-nodes)
-    done = lower-def-list bld0 defs
+    done = lower-def-list closed bld0 defs
   in case done of
     AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls def-rows _ ->
       (syms, tpool, AnfSlab {

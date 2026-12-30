@@ -10,7 +10,7 @@
 
 import data/list as list
 import data/hash-map as hash-map
-import cinch/nominal (GlobalSymbol)
+import cinch/nominal (GlobalSymbol, process-entry-name)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreEvidence, CoreGiven, CoreTerm)
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types, opening-value-types)
 import cinch/type/syntax (KRegion, Quant, UApp, UArg, UBound, UCon, UForall, UFun, UFunEff, UQCons, UQEnd, UQual, UQuals, URefine, URigid, URow, URowJoin, UTuple, UType, UVia, type-text)
@@ -24,18 +24,22 @@ import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with)
 import algebra/semigroup
 
-export pe-specialize-dicts
+export pe-specialize-dicts, empty-dict-state, PeDictState
 
 data PeDictState = {
   memo: HashMap String String,
   per-callee: HashMap String Nat,
   made: Nat,
   clones: list/List CoreDefinition,
-  first-id: Nat,
+  next-region: Nat,
+  calls: list/List String,
 }
 
--- Each invocation reserves its own range of worker names. Online evaluation
--- can expose more calls to the same callee between the two invocations.
+-- Both sides of online evaluation share the worker table and growth limits.
+-- Reserve exactly as many rigid ids as each worker's evidence needs.
+empty-dict-state: PeDictState
+empty-dict-state = PeDictState empty empty 0 [] 910000000 []
+
 clone-limit: Nat
 clone-limit = 96
 
@@ -67,7 +71,7 @@ pe-index-dict-eligible: list/List CoreDefinition -> HashMap String CoreDefinitio
 pe-index-dict-eligible defs acc = case defs of
   [] -> acc
   d : rest ->
-    let next = if pe-dict-eligible d then hash-map/insert (d.name) d acc else acc in
+    let next = if pe-dict-eligible d then hash-map/insert ((d: CoreDefinition).name) d acc else acc in
     pe-index-dict-eligible rest next
 
 pe-is-region-param: Quant -> Bool
@@ -241,8 +245,8 @@ pe-get-or-make-dict-clone def fixed evidence st =
       in if st.made >= clone-limit || count >= 8 then (st, None)
       else
         let qbase = pe-max-quant-id (scheme-params (def.scheme)) + 1
-            worker-id = st.first-id + st.made
-            rbase = 910000000 + worker-id * 32
+            worker-id = st.made
+            rbase = st.next-region
             (extra-qs, extra-ops, extra-bsub, extra-rsub) = pe-build-extra-regions qbase rbase extra-regs
             fixed-for-scheme = map (substitute-rigid-types extra-bsub) fixed
             fixed-for-body = map (substitute-rigid-types extra-rsub) fixed
@@ -263,13 +267,20 @@ pe-get-or-make-dict-clone def fixed evidence st =
                       (hash-map/insert base-callee (count + 1) (st.per-callee))
                       (st.made + 1)
                       (clone-def : (st.clones))
-                      (st.first-id)
+                      (rbase + length-nat extra-regs)
+                      (st.calls)
                 in (next-st, Some (cname, extra-actuals))
           other -> (st, None)
+
+-- Follow the residual call graph. When a call specializes, only the new
+-- worker is demanded. A dynamic or over-budget call keeps its original edge.
+demand: String -> PeDictState -> PeDictState
+demand name st = PeDictState { ..st, calls = name : (st.calls) }
 
 #[diverges]
 pe-dict-rw-term: HashMap String CoreDefinition -> PeDictState -> CoreTerm -> (PeDictState, CoreTerm)
 pe-dict-rw-term eligible st term = case term of
+  CUse _ _ (GlobalSymbol name) _ _ -> (demand name st, term)
   CQualifiedUse sp ty (GlobalSymbol name) "value" actuals evidence ->
     case hash-map/lookup name eligible of
       Some def | length-nat actuals == length-nat (scheme-params (def.scheme))
@@ -277,12 +288,13 @@ pe-dict-rw-term eligible st term = case term of
                  && any pe-ev-is-instance evidence
                  && all pe-ev-is-static evidence ->
         let (regions, fixed) = pe-split-regions def actuals in
-        if not (pe-types-rep-closed fixed) then (st, term)
+        if not (pe-types-rep-closed fixed) then (demand name st, term)
         else case pe-get-or-make-dict-clone def fixed evidence st of
           (st1, Some (cname, extra-actuals)) ->
-            (st1, CUse sp ty (GlobalSymbol cname) "value" (regions <> extra-actuals))
-          (st1, None) -> (st1, term)
-      other -> (st, term)
+            (demand cname st1, CUse sp ty (GlobalSymbol cname) "value" (regions <> extra-actuals))
+          (st1, None) -> (demand name st1, term)
+      other -> (demand name st, term)
+  CQualifiedUse _ _ (GlobalSymbol name) _ _ _ -> (demand name st, term)
   CApply sp ty f x ->
     case pe-dict-rw-term eligible st f of
       (st1, f1) -> case pe-dict-rw-term eligible st1 x of
@@ -402,30 +414,58 @@ pe-dict-rw-clauses eligible st clauses = case clauses of
       (st1, body1) -> case pe-dict-rw-clauses eligible st1 rest of
         (st2, rest1) -> (st2, (CoreClause sp pats body1) : rest1)
 
-pe-dict-rw-defs: HashMap String CoreDefinition -> PeDictState -> list/List CoreDefinition -> (PeDictState, list/List CoreDefinition)
-pe-dict-rw-defs eligible st defs = case defs of
-  [] -> (st, [])
-  d : rest ->
-    case pe-dict-rw-clauses eligible st (d.clauses) of
-      (st1, cls1) ->
-        let d1 = CoreDefinition (d.s) (d.name) (d.scheme) (d.openings) (d.givens) (d.private-types) cls1 in
-        case pe-dict-rw-defs eligible st1 rest of
-          (st2, rest1) -> (st2, d1 : rest1)
+-- Only the discovery queue changes order. Preserve the input order for
+-- downstream passes and leave unreachable definitions intact for the emitter.
+type Definitions = HashMap String CoreDefinition
 
--- Only substitution into a fresh clone can expose another static call.
--- Drain each batch in discovery order. Every clone is memoized before its
--- body is visited, so self and mutual recursion take the same lookup path.
--- A nonempty next batch strictly increases made, bounded by clone-limit.
+rewritten: Definitions -> CoreDefinition -> CoreDefinition
+rewritten done d = case hash-map/lookup (d.name) done of
+  Some result -> result
+  None -> d
+
+-- One visit per reachable definition. Workers enter the memo before their
+-- bodies are visited, so recursive edges (including cycles) are memo hits.
 #[diverges]
-drain: HashMap String CoreDefinition -> PeDictState -> list/List CoreDefinition -> list/List CoreDefinition
-drain eligible st batch =
-  case pe-dict-rw-defs eligible st batch of
-    (next, rewritten) -> case next.clones of
-      [] -> rewritten
-      pending -> rewritten <> drain eligible (PeDictState { ..next, clones = [] }) (reverse pending)
+drain: Definitions -> Definitions -> PeDictState -> Definitions -> list/List String -> (PeDictState, Definitions)
+drain eligible index st done pending = case pending of
+  [] -> case st.calls of
+    [] -> (st, done)
+    calls -> drain eligible index (PeDictState { ..st, calls = [] }) done (reverse calls)
+  name : rest -> case hash-map/lookup name done of
+    Some _ -> drain eligible index st done rest
+    None -> case hash-map/lookup name index of
+      None -> drain eligible index st done rest
+      Some d -> case pe-dict-rw-clauses eligible st (d.clauses) of
+        (next, clauses) ->
+          let result = CoreDefinition { ..d, clauses = clauses }
+          in drain eligible index next (hash-map/insert name result done) rest
 
-pe-specialize-dicts: Nat -> list/List CoreDefinition -> list/List CoreDefinition
-pe-specialize-dicts pass defs =
+-- Fresh workers are queued separately from original definitions. Each batch
+-- strictly increases made, bounded by clone-limit. The second round indexes
+-- workers from the first round like any other existing definition.
+#[diverges]
+batches: Definitions -> Definitions -> PeDictState -> Definitions -> list/List String -> (PeDictState, Definitions, list/List CoreDefinition)
+batches eligible index st done roots =
+  case drain eligible index st done roots of
+    (next, visited) -> case next.clones of
+      [] -> (next, visited, [])
+      pending ->
+        let workers = reverse pending
+            extended = foldl (\acc d -> hash-map/insert ((d: CoreDefinition).name) d acc) index workers
+            names = map (\d -> (d: CoreDefinition).name) workers
+        in case batches eligible extended (PeDictState { ..next, clones = [] }) visited names of
+          (final, results, more) -> (final, results, workers <> more)
+
+pe-specialize-dicts: PeDictState -> HashMap String Bool -> list/List CoreDefinition -> (PeDictState, list/List CoreDefinition)
+pe-specialize-dicts initial opaque-set defs =
   let eligible = pe-index-dict-eligible defs empty
-      initial = PeDictState empty empty 0 [] (pass * clone-limit)
-  in if hash-map/is-empty eligible then defs else drain eligible initial defs
+  in if hash-map/is-empty eligible then (initial, defs) else
+    let index = foldl (\acc d -> hash-map/insert ((d: CoreDefinition).name) d acc) empty defs
+        is-root = \d -> case hash-map/lookup ((d: CoreDefinition).name) opaque-set of
+          Some _ -> True
+          None -> process-entry-name (d.name)
+        roots = filter is-root defs
+        -- A standalone definition list may have no entry or export metadata.
+        names = map (\d -> (d: CoreDefinition).name) (if is-empty roots then defs else roots)
+    in case batches eligible index initial empty names of
+      (final, results, workers) -> (final, map (rewritten results) (defs <> workers))

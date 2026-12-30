@@ -282,10 +282,31 @@ pub fn run_project_files_with_ir(files: &[(&str, &str)]) -> Result<(i32, String,
     run_project_ir_at_scope(files, false)
 }
 
+fn read_program_ir(exe: &Path) -> Result<String, String> {
+    let ir = exe.with_extension("ll");
+    std::fs::read_to_string(&ir).map_err(|error| format!("{}: {error}", ir.display()))
+}
+
 pub fn run_project_ir_at_scope(files: &[(&str, &str)], whole: bool) -> Result<(i32, String, String), String> {
-    run_project_build(files, b"", &[], whole, |exe| {
-        let ir = exe.with_extension("ll");
-        std::fs::read_to_string(&ir).map_err(|error| format!("{}: {error}", ir.display()))
+    run_project_build(files, b"", &[], whole, read_program_ir)
+}
+
+/// A single-file staged build normally uses the development profile.
+/// Request release lowering explicitly and inspect the IR we actually link.
+pub fn run_release_with_ir(source: &str) -> Result<(i32, String, String), String> {
+    let files = [("Main.cinch", source)];
+    let Some(frontend) = external_frontend::configured()? else {
+        return run_project_ir_at_scope(&files, true);
+    };
+    importing_project(&files, |dir, entry| {
+        let executable = dir.join("program");
+        let opts = driver::DriverOptions { opt_level: Some(2), ..Default::default() };
+        let mut request = external_frontend::options_request(Mode::Build, &opts)?;
+        request.flags.push("--release".into());
+        let code = external_frontend::drive_profile(
+            &frontend, Mode::Build, dir, entry, Some(executable.clone()), &request,
+        )?;
+        inspect_and_run(code, &executable, b"", &[], read_program_ir)
     })
 }
 
@@ -309,24 +330,34 @@ pub(crate) fn run_project_build<T>(
         } else {
             super::build_executable_with_profile(dir, entry, &executable, &TargetProfile::native())?
         };
-        if code != 0 {
-            return Err(format!("building source project returned {code}"));
-        }
-        let artifact = inspect(&executable)?;
-        let mut command = Command::new(&executable);
-        command.env("CINCH_HEAP_LIMIT", "32M")
-            .env("CINCH_RC_DEBUG", "1").env("CINCH_LEAK_CHECK", "1");
-        command.envs(environment.iter().copied());
-        let mut client = super::kafka_broker::BoundedClient::spawn(command)
-            .map_err(|error| error.to_string())?;
-        client.send(input).map_err(|error| error.to_string())?;
-        client.close_input();
-        let output = client.wait(std::time::Duration::from_secs(10))
-            .map_err(|error| error.to_string())?;
-        let code = output.status.code().ok_or("source project terminated without an exit code")?;
-        let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
-        Ok((code, stdout, artifact))
+        inspect_and_run(code, &executable, input, environment, inspect)
     })
+}
+
+fn inspect_and_run<T>(
+    code: i32,
+    executable: &Path,
+    input: &[u8],
+    environment: &[(&str, &str)],
+    inspect: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<(i32, String, T), String> {
+    if code != 0 {
+        return Err(format!("building source project returned {code}"));
+    }
+    let artifact = inspect(executable)?;
+    let mut command = Command::new(executable);
+    command.env("CINCH_HEAP_LIMIT", "32M")
+        .env("CINCH_RC_DEBUG", "1").env("CINCH_LEAK_CHECK", "1");
+    command.envs(environment.iter().copied());
+    let mut client = super::kafka_broker::BoundedClient::spawn(command)
+        .map_err(|error| error.to_string())?;
+    client.send(input).map_err(|error| error.to_string())?;
+    client.close_input();
+    let output = client.wait(std::time::Duration::from_secs(10))
+        .map_err(|error| error.to_string())?;
+    let code = output.status.code().ok_or("source project terminated without an exit code")?;
+    let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    Ok((code, stdout, artifact))
 }
 
 pub fn run_source_objects(source: &str, objects: &[&str]) -> Result<i32, String> {
