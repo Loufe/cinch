@@ -18,6 +18,8 @@ guards. Calls outside them must retain ordinary generic semantics.
 
 ## Follow-up audit against main at `548a73bd0`
 
+See the [follow-up measurements and raw trials](reachability-results.md).
+
 That revision already propagates a nested static evidence tree through
 new workers until the queue is empty. A worker enters the memo before its
 body is visited, so self calls, mutually recursive calls and longer cycles
