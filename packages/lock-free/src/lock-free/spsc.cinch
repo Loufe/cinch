@@ -2,10 +2,10 @@
 -- Only one task may use each endpoint at a time. Endpoint types distinguish
 -- the roles but do not prevent a caller from copying an endpoint.
 import data/array as array
-import data/list (List)
 import data/machine (u32-to-nat, u32-to-u64, wrapping-add-u64, wrapping-u64-to-u32)
 import effect/concurrent/atomic (
   Acquire, AtomicU64, Relaxed, Release, u64-load, u64-new, u64-store)
+import lock-free/word (zeroed-cells)
 
 export Producer, Consumer, ring, offer, poll
 
@@ -19,23 +19,13 @@ data Ring = {
 data Producer | SendEnd Ring
 data Consumer | ReceiveEnd Ring
 
--- Allocate distinct managed cells. Replicating a single handle would
--- silently alias every slot. Slot order is immaterial before publication.
-#[decreases(n)]
-storage: Nat -> List AtomicU64 -> [MVar] (Array AtomicU64)
-storage n acc =
-  if n == 0 then array/from-list acc
-  else do
-    cell <- u64-new 0
-    storage (n - 1) (cell : acc)
-
 -- | Return None for zero capacity. One extra slot disambiguates full and
 -- empty. Indices stay in [0, capacity] without wrapping a sequence counter.
 ring: U32 -> [MVar] (Option (Producer, Consumer))
 ring capacity =
   if capacity == 0 then None
   else do
-    cells <- storage (u32-to-nat capacity + 1) []
+    cells <- zeroed-cells (u32-to-nat capacity + 1)
     reader <- u64-new 0
     writer <- u64-new 0
     let shared = Ring cells (u32-to-u64 capacity) reader writer

@@ -89,6 +89,12 @@ This workload excludes collisions in that table, growth, deletion and
 simultaneous writes to one key. The reference maps support a broader
 domain and use different hashing and locking policies.
 
+Add `--radix` to the map command and use a new output directory to run
+the same five workloads on the Cinch radix map. Only the import changes.
+The directory has 1,024 entries. Sixteen of the 32 available pages are
+used. DashMap and parallel-hashmap serve as general concurrent map
+controls with the same keys and updates. Neither is a radix trie.
+
 ## Immutable snapshots
 
 `run_snapshot.py` compares the Cinch version pool with
@@ -147,12 +153,6 @@ python3 benchmarks/lock-free/run_deque.py build/bootstrap/stage3 /tmp/deque-resu
     --rigtorp /path/to/MPMCQueue/include --boost /path/to/boost/include \
     --taskflow /path/to/taskflow
 ```
-
-Add `--radix` to the map command and use a new output directory to run
-the same five workloads on the Cinch radix map. Only the import changes.
-The directory has 1,024 entries. Sixteen of the 32 available pages are
-used. DashMap and parallel-hashmap serve as general concurrent map
-controls with the same keys and updates. Neither is a radix trie.
 
 ## Coverage
 

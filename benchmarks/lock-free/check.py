@@ -5,24 +5,24 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from run import MODULES, build_client, build_provider
+from run import DEPENDENCIES, MODULES, build_client, build_provider
 
 TESTS = MODULES.parents[1] / "tests"
 SUITES = {
-    "word": ((), ("word", "contention", "mailbox")),
-    "spsc": ((), ("spsc",)),
-    "word-map": ((), ("word_map",)),
-    "deque": (("word",), ("deque",)),
-    "radix": (("word",), ("radix",)),
-    "snapshot": ((), ("snapshot",)),
+    "word": ("word", "contention", "mailbox"),
+    "spsc": ("spsc",),
+    "word-map": ("word_map",),
+    "deque": ("deque",),
+    "radix": ("radix",),
+    "snapshot": ("snapshot",),
 }
 
 
 def check(stage, module, repeats):
-    dependencies, tests = SUITES[module]
+    tests = SUITES[module]
     with tempfile.TemporaryDirectory() as work:
         root = Path(work).resolve()
-        provider = build_provider(stage, root, module, dependencies)
+        provider = build_provider(stage, root, module)
         for test in tests:
             client = (TESTS / f"{test}_test.cinch").read_bytes()
             out = root / test
@@ -47,8 +47,8 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("repeats must be positive")
-    covered = {f"{test}_test.cinch" for _, tests in SUITES.values() for test in tests}
-    if covered != {p.name for p in TESTS.glob("*_test.cinch")}:
+    covered = {f"{test}_test.cinch" for tests in SUITES.values() for test in tests}
+    if SUITES.keys() != DEPENDENCIES.keys() or covered != {p.name for p in TESTS.glob("*_test.cinch")}:
         raise ValueError(f"update SUITES for tests under {TESTS}")
     for module in args.modules:
         check(args.stage.resolve(), module, args.repeats)

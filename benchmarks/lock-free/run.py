@@ -45,13 +45,23 @@ def build_rust(out, package, binary, extra=()):
     shutil.copy(out / "target/release" / binary, out / "rust")
 
 
-def build_provider(stage, out, name, dependencies):
+DEPENDENCIES = {
+    "word": (), "snapshot": (),
+    "spsc": ("word",), "word-map": ("word",), "radix": ("word",), "deque": ("word",),
+}
+
+
+def source_hashes(name):
+    return {m: digest(MODULES / f"{m}.cinch") for m in (*DEPENDENCIES[name], name)}
+
+
+def build_provider(stage, out, name):
     """Compile each dependency and the public module into an interface pack."""
     (out / "lock-free").mkdir()
     manifest = stage / "base-objects.json"
     interfaces = stage / "base.cpk"
     cfg = json.loads(manifest.read_text())
-    for module in (*dependencies, name):
+    for module in (*DEPENDENCIES[name], name):
         source = f"lock-free/{module}.cinch"
         (out / source).write_bytes((MODULES / f"{module}.cinch").read_bytes())
         prefix = "library" if module == name else module
@@ -76,10 +86,10 @@ def build_client(stage, out, provider, client, name, extra=()):
                     "-ldl", "-lm", "-pthread", "-o", "native"], check=True, cwd=out, timeout=600)
 
 
-def build_native(stage, out, name, dependencies=(), extra=(), client=None):
+def build_native(stage, out, name, extra=(), client=None):
     subprocess.run(["clang", "-O2", "-std=c11", "-c", HERE / "config.c", HERE.parent / "dictionaries/window.c"],
                    cwd=out, check=True, timeout=600)
-    provider = build_provider(stage, out, name, dependencies)
+    provider = build_provider(stage, out, name)
     if client is None:
         client = (HERE / f"{name}.cinch").read_bytes()
     build_client(stage, out, provider, client, name, ("config.o", "window.o", *extra))
@@ -135,7 +145,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     build(stage, out)
     receipt = dict(count=args.count, runs=args.runs, compiler=digest(stage / "cinch"),
-                   source=digest(MODULES / "word.cinch"), binaries={e: digest(out / e) for e in ("native", "cpp", "rust")})
+                   source=source_hashes("word"), binaries={e: digest(out / e) for e in ("native", "cpp", "rust")})
     (out / "config.json").write_text(json.dumps(receipt, indent=2) + "\n")
     samples(out, args.count, args.runs)
 

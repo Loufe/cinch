@@ -6,7 +6,7 @@ from pathlib import Path
 import random
 import subprocess
 
-from run import HERE, LANGUAGES, MODULES, REGIMES, build_native, build_rust, digest, sample_times
+from run import HERE, LANGUAGES, REGIMES, build_native, build_rust, digest, sample_times, source_hashes
 
 
 def plans(count):
@@ -61,10 +61,10 @@ def main():
     out, stage = args.out.resolve(), args.stage.resolve()
     out.mkdir(parents=True, exist_ok=False)
     subprocess.run(["clang", "-O2", "-std=c11", "-c", HERE / "deque.c"], cwd=out, check=True)
-    build_native(stage, out, "deque", dependencies=("word",), extra=("deque.o",))
+    build_native(stage, out, "deque", extra=("deque.o",))
     build_references(out, args.rigtorp.resolve(), args.boost.resolve(), args.taskflow.resolve())
     receipt = dict(count=args.count, runs=args.runs, compiler=digest(stage / "cinch"),
-                   source={m: digest(MODULES / f"{m}.cinch") for m in ("word", "deque")},
+                   source=source_hashes("deque"),
                    references={"rust_lock": digest(HERE / "deque/Cargo.lock"),
                                "rigtorp": digest(args.rigtorp / "rigtorp/MPMCQueue.h"),
                                "boost": digest(args.boost / "boost/lockfree/stack.hpp"),

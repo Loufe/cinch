@@ -6,7 +6,7 @@ from pathlib import Path
 import random
 import subprocess
 
-from run import HERE, LANGUAGES, MODULES, REGIMES, build_native, build_rust, digest, sample_times
+from run import HERE, LANGUAGES, REGIMES, build_native, build_rust, digest, sample_times, source_hashes
 
 
 def build_references(out, phmap):
@@ -47,11 +47,10 @@ def main():
     if client.count(b"lock-free/word-map") != 1:
         raise ValueError("expected exactly one map import")
     client = client.replace(b"lock-free/word-map", f"lock-free/{module}".encode())
-    dependencies = ("word",) if args.radix else ()
-    build_native(stage, out, module, dependencies=dependencies, client=client)
+    build_native(stage, out, module, client=client)
     build_references(out, phmap)
     receipt = dict(count=args.count, runs=args.runs, compiler=digest(stage / "cinch"),
-                   source={m: digest(MODULES / f"{m}.cinch") for m in (*dependencies, module)},
+                   source=source_hashes(module),
                    references={"dashmap_lock": digest(HERE / "map/Cargo.lock"),
                                "phmap": digest(phmap / "parallel_hashmap/phmap.h")},
                    binaries={e: digest(out / e) for e in LANGUAGES})

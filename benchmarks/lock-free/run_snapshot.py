@@ -6,7 +6,7 @@ from pathlib import Path
 import random
 import subprocess
 
-from run import HERE, LANGUAGES, MODULES, build_native, build_rust, digest, sample_times
+from run import HERE, LANGUAGES, build_native, build_rust, digest, sample_times, source_hashes
 
 
 def build_references(out):
@@ -39,7 +39,7 @@ def main():
     build_native(stage, out, "snapshot")
     build_references(out)
     receipt = dict(count=args.count, runs=args.runs, compiler=digest(stage / "cinch"),
-                   source=digest(MODULES / "snapshot.cinch"),
+                   source=source_hashes("snapshot"),
                    references={"arc_swap_lock": digest(HERE / "snapshot/Cargo.lock")},
                    binaries={e: digest(out / e) for e in LANGUAGES})
     (out / "config.json").write_text(json.dumps(receipt, indent=2) + "\n")

@@ -7,7 +7,7 @@ from pathlib import Path
 import random
 import subprocess
 
-from run import HERE, LANGUAGES, MODULES, build_native, digest, sample_times
+from run import HERE, LANGUAGES, build_native, digest, sample_times, source_hashes
 
 CAPACITIES = (1, 8, 64, 1024, 4096)
 
@@ -58,7 +58,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     sources = build(stage, out, args.rtrb.resolve(), args.rigtorp.resolve())
     receipt = dict(count=args.count, runs=args.runs, compiler=digest(stage / "cinch"),
-                   source=digest(MODULES / "spsc.cinch"), references=sources,
+                   source=source_hashes("spsc"), references=sources,
                    binaries={e: digest(out / e) for e in LANGUAGES})
     (out / "config.json").write_text(json.dumps(receipt, indent=2) + "\n")
     samples(out, args.count, args.runs)
