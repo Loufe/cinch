@@ -65,7 +65,7 @@ import cinch/lsp/types (
 )
 import cinch/meta/driver (has-meta-work, run-meta-inspection-with-rel)
 import cinch/meta/types (empty-table-store)
-import cinch/parallel (parse-nat-word)
+import cinch/parallel (CompileTuning, parse-nat-word)
 import cinch/parse (parse-program, parse-program-with-index)
 import cinch/proof-goals (
   GoalFailed, GoalHole, GoalHypothesis, GoalProved, GoalSiteKind, GoalStatus, GoalTodo, HypActive,
@@ -744,8 +744,8 @@ split-user-ext-mods n ms =
 has-mod-name: String -> list/List Module -> Bool
 has-mod-name wanted ms = any (\m -> ((m: Module).name) == wanted) ms
 
-reanalyze: LspState -> [IO] LspState
-reanalyze st =
+reanalyze: CompileTuning -> LspState -> [IO] LspState
+reanalyze tuning st =
   let docs = st.lsp-docs
       ifaces = st.lsp-interfaces
       base-schemes = index-interface-schemes ifaces hash-map/empty
@@ -790,7 +790,7 @@ reanalyze st =
               LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags [] defs base-schemes type-members (st.lsp-fingerprints) [] datalog-idx (st.lsp-shutdown)
             Ok (expanded, _) ->
               let (resolved, res-errs) = resolve-program-with expanded active-ifaces in
-              let elab = elaborate-for-lsp active-ifaces "cinch" resolved in
+              let elab = elaborate-for-lsp tuning active-ifaces "cinch" resolved in
               let machines = case res-errs of [] -> inspect-lsp-machines active-ifaces resolved; _ -> [] in
               let elab-errs = explain-expansion-errors expanded (elab.errors) in
               let raw-diags = case res-errs of
@@ -1121,8 +1121,8 @@ update-fingerprint key fp-opt fps = case fp-opt of
   Some fp -> hash-map/insert key fp fps
   None -> hash-map/delete key fps
 
-handle-message: LspState -> Bytes -> [IO] (LspState, list/List Json, Bool)
-handle-message st body = case parse-json "<lsp>" body of
+handle-message: CompileTuning -> LspState -> Bytes -> [IO] (LspState, list/List Json, Bool)
+handle-message tuning st body = case parse-json "<lsp>" body of
   Failed _ -> (st, [error-response None (-32700) "parse error"], False)
   Parsed req _ ->
     let id-opt = json-get "id" req in
@@ -1161,7 +1161,7 @@ handle-message st body = case parse-json "<lsp>" body of
           st1 = LspState (st.lsp-root-uri) (st.lsp-root-path) (st.lsp-interfaces) (st.lsp-explicit-ifaces) (upsert-doc key text (st.lsp-docs)) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (st.lsp-schemes) (st.lsp-type-members) fps1 (st.lsp-machines) (st.lsp-datalog) (st.lsp-shutdown)
       in if is-core-uri key then (st1, [publish-single-note st1 key text], False)
          else do
-           st2 <- reanalyze st1
+           st2 <- reanalyze tuning st1
            (st2, publish-all-notes st2, False)
     else if method == "textDocument/didChange" then
       let uri = extract-doc-uri params in
@@ -1185,7 +1185,7 @@ handle-message st body = case parse-json "<lsp>" body of
                 _ -> False in
           if same-semantic then (st1, [], False)
           else do
-            st2 <- reanalyze st1
+            st2 <- reanalyze tuning st1
             (st2, publish-all-notes st2, False)
     else if method == "textDocument/didClose" then
       let uri = extract-doc-uri params
@@ -1193,7 +1193,7 @@ handle-message st body = case parse-json "<lsp>" body of
           fps1 = hash-map/delete key (st.lsp-fingerprints)
           st1 = LspState (st.lsp-root-uri) (st.lsp-root-path) (st.lsp-interfaces) (st.lsp-explicit-ifaces) (remove-doc key (st.lsp-docs)) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (st.lsp-schemes) (st.lsp-type-members) fps1 (st.lsp-machines) (st.lsp-datalog) (st.lsp-shutdown)
       in do
-        st2 <- reanalyze st1
+        st2 <- reanalyze tuning st1
         (st2, [diagnostics-note uri []], False)
     else if method == "textDocument/hover" then
       let (uri, line, col) = extract-doc-pos params
@@ -1340,15 +1340,15 @@ handle-message st body = case parse-json "<lsp>" body of
 -- ------------------------------------------------------------- main loop
 
 #[diverges]
-lsp-loop: Bytes -> Bytes -> LspState -> [IO] Int
-lsp-loop nl cr st = case read-lsp-frame nl cr of
+lsp-loop: CompileTuning -> Bytes -> Bytes -> LspState -> [IO] Int
+lsp-loop tuning nl cr st = case read-lsp-frame nl cr of
   None -> 0
   Some body -> do
-    msg-res <- handle-message st body
+    msg-res <- handle-message tuning st body
     case msg-res of
       (next, replies, done) -> do
         write-lsp-frames replies
-        if done then 0 else lsp-loop nl cr next
+        if done then 0 else lsp-loop tuning nl cr next
 
 parse-lsp-interfaces-arg: Option String -> list/List String -> Option String
 parse-lsp-interfaces-arg current words = case words of
@@ -1356,8 +1356,8 @@ parse-lsp-interfaces-arg current words = case words of
   "--interfaces" : path : rest -> parse-lsp-interfaces-arg (Some path) rest
   _ : rest -> parse-lsp-interfaces-arg current rest
 
-run-lsp: Option String -> list/List String -> [IO] Int
-run-lsp manifest-opt extra-args = do
+run-lsp: CompileTuning -> Option String -> list/List String -> [IO] Int
+run-lsp tuning manifest-opt extra-args = do
   let effective = parse-lsp-interfaces-arg manifest-opt extra-args
   loaded-pair <- case effective of
         Some path -> case read-interfaces path of
@@ -1367,7 +1367,7 @@ run-lsp manifest-opt extra-args = do
   case loaded-pair of
     (ifaces, explicit) -> do
       let st = empty-lsp-state ifaces explicit
-      lsp-loop (to-bytes "\n") (to-bytes "\r") st
+      lsp-loop tuning (to-bytes "\n") (to-bytes "\r") st
 
 data ProofStateArgs = {
   ps-file: Option String,
@@ -1405,8 +1405,8 @@ render-goals-text gs = case gs of
       [] -> header
       _ : _ -> concat-all [header, "---\n", render-goals-text rest]
 
-run-proof-state-cli: Option String -> list/List String -> [IO] Int
-run-proof-state-cli manifest-opt extra-args =
+run-proof-state-cli: CompileTuning -> Option String -> list/List String -> [IO] Int
+run-proof-state-cli tuning manifest-opt extra-args =
   let parsed = parse-ps-args extra-args (ProofStateArgs None None False manifest-opt) in
   case parsed.ps-file of
     None -> do
@@ -1429,7 +1429,7 @@ run-proof-state-cli manifest-opt extra-args =
           case loaded-pair of
             (ifaces, explicit) -> do
               let st0 = LspState "" "" ifaces explicit [(file-path, src)] [] [] [] hash-map/empty [] hash-map/empty [] empty-datalog-lsp-index False
-              st1 <- reanalyze st0
+              st1 <- reanalyze tuning st0
               let matched = filter-goals-line (parsed.ps-line) (st1.lsp-goals)
               case parsed.ps-json of
                 True -> do

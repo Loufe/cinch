@@ -46,6 +46,24 @@ fn invalidated(g: &Json) { let hs: Vec<_> = g["hypotheses"].arr().iter().filter(
     }
     let g = c.goal(URI,src,"by assumption",5); kind(&g,"proved"); assert_eq!(g["status"]["byTactic"],text("assumption")); has_hyp(&g,"bound",None);
 }
+#[test]
+fn primitive_proof_through_a_helper() {
+    let src = fixture("primitive_proof_through_a_helper");
+    let (mut client, diagnostics) = start(src);
+    empty_diags(&diagnostics);
+    kind(&client.goal(URI, src, "by bv_decide", 3), "proved");
+    client.close();
+
+    let mut cmd = std::process::Command::new(compiler());
+    cmd.arg("--interfaces").arg(base()).arg("proof-state")
+        .arg(root().join("seed/tests/cinch/stage3_lsp/primitive_proof_through_a_helper.cinch"))
+        .arg("--json");
+    let output = run(cmd);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let state = parse(std::str::from_utf8(&output.stdout).unwrap());
+    kind(&state["goals"][0], "proved");
+}
+
 #[test] fn failing_proof_and_goals_list() {
     let src = fixture("failing_proof_and_proof_goals_list"); let (mut c,n) = start(src); assert!(!diags(&n).is_empty());
     let md = c.hover(URI,src,"by omega",3); contains(&md,"Unsolved goal"); contains(&md,"⊢ i < n");
