@@ -4,8 +4,8 @@ import data/list as list
 import data/bool as bool
 import data/string as string
 import cinch/nominal (GlobalSymbol, process-entry-name)
-import cinch/ast (Module, module-decls, decls-of, Decl, DInstance, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
-import cinch/elaboration (CheckedProgram)
+import cinch/ast (Module, module-decls, decls-of, Decl, DInstance, DFun, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
+import cinch/elaboration (CheckedProgram, guarded-members, source-method-symbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (elaboration-core, elaboration-data, elaboration-declarations, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-bindings, elaboration-type-families, elaboration-promoted-fns, CheckedBinding, checked-name, checked-scheme, checked-role, checked-foreign-plan, checked-c-exports, checked-body-binding)
@@ -373,15 +373,23 @@ collect-inline-hints-decls ds acc = case ds of
   other : rest -> collect-inline-hints-decls rest acc
 
 -- A hint on the instance supplies the default, including inherited methods.
--- Use the checked class slots, never the order of the instance equations.
-method-hint: Span -> String -> Option String -> HashMap String String -> CoreClassMethod -> Option Decl
-method-hint sp name fallback overrides member =
-  let selected = case hash-map/lookup (class-method-name member) overrides of
+method-hint: Span -> Option String -> HashMap String String -> String -> String -> Option Decl
+method-hint sp fallback overrides member worker =
+  let selected = case hash-map/lookup member overrides of
         Some hint -> Some hint
         None -> fallback
   in case selected of
     None -> None
-    Some hint -> Some (DInlineHint sp (dictionary-method-symbol name (class-method-slot member)) (Ok hint))
+    Some hint -> Some (DInlineHint sp worker (Ok hint))
+
+-- Instances with method preconditions lower to individual functions in
+-- conditional-definitions. They have no dictionary slots to annotate.
+guarded-method-hints: String -> list/List Decl -> (String -> String -> Option Decl) -> list/List Decl
+guarded-method-hints name members select = case export-global name of
+  Err _ -> []
+  Ok identity -> list/filter-map (\member -> case member of
+    DFun _ local _ -> select local (source-method-symbol identity local)
+    _ -> None) members
 
 instance-class-methods: String -> list/List CoreInstance -> list/List CoreClass -> list/List CoreClassMethod
 instance-class-methods name instances classes = case find-instance name instances of
@@ -403,11 +411,16 @@ instance-inline-decls checked =
       classes = elaboration-classes typed
       project = \decl -> case decl of
         DInstance sp _ name _ _ body ->
-          let overrides = collect-inline-hints-decls (decls-of body) hash-map/empty
+          let members = decls-of body
+              overrides = collect-inline-hints-decls members hash-map/empty
               fallback = hash-map/lookup name defaults
+              select = method-hint sp fallback overrides
           in case (fallback, hash-map/is-empty overrides) of
             (None, True) -> []
-            _ -> list/filter-map (method-hint sp name fallback overrides) (instance-class-methods name instances classes)
+            _ | guarded-members members -> guarded-method-hints name members select
+            -- Use checked class slots, never the order of the instance equations.
+            _ -> list/filter-map (\member -> select (class-method-name member)
+                   (dictionary-method-symbol name (class-method-slot member))) (instance-class-methods name instances classes)
         _ -> []
   in concat-map project decls
 

@@ -131,3 +131,24 @@ fn an_inherited_method_uses_the_instance_default() {
         "{headers:?}"
     );
 }
+
+#[test]
+fn guarded_signature_overrides_the_instance_on_a_private_function() {
+    let Some(ir) = release_ir("guarded") else {
+        return;
+    };
+    let points = body(&ir, "Score_Entry$2epoints");
+    assert!(
+        points.lines().next().unwrap().contains(" noinline"),
+        "{points}"
+    );
+    for line in ir
+        .lines()
+        .filter(|l| l.contains("Score_Entry$2ebonus"))
+    {
+        assert!(
+            !line.starts_with("define ") || line.contains(" alwaysinline"),
+            "{line}"
+        );
+    }
+}
