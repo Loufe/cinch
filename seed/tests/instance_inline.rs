@@ -31,20 +31,19 @@ fn method_overrides_follow_class_slots_and_stay_local_to_the_instance() {
         return;
     };
     let headers = method_headers(&ir);
-    let kept: Vec<_> = headers.iter().filter(|h| h.contains(" noinline")).collect();
-    assert!(
-        kept.iter().any(|h| h.contains("Score_Count:0")),
-        "{headers:?}"
-    );
-    assert!(
-        kept.iter().any(|h| h.contains("Score_Entry:1")),
-        "{headers:?}"
-    );
-    assert!(
-        kept.iter()
-            .all(|h| h.contains("Score_Count:0") || h.contains("Score_Entry:1")),
-        "{headers:?}"
-    );
+    let total = body(&ir, ".total");
+    for slot in ["Score_Count:0", "Score_Entry:1"] {
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.contains(slot) && h.contains(" noinline")),
+            "{headers:?}"
+        );
+        assert!(total.contains(slot), "{total}");
+    }
+    for slot in ["Score_Count:1", "Score_Entry:0"] {
+        assert!(!total.contains(slot), "{total}");
+    }
 }
 
 #[test]
