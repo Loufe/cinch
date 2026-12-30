@@ -95,6 +95,16 @@ Cross-compiling the candidate's one-worker generic IR with
 retry loop with `-march=armv8-a` and `ldadd` with `-march=armv8.1-a+lse`.
 This checks instruction selection only. Runtime trials used x86-64.
 
+For ordinary imports each candidate loop spans 46 bytes including ten
+`lock incq` instructions, with no calls. At two and four workers those
+bytes match the concrete version. At one worker the register assignment
+differs. The paired throughput change for generic Cinch was positive at
+two and four workers, with an inconclusive one-worker result. The generic
+client text grew by 96–160 bytes and its four-worker executable grew by
+4,160 bytes. In all six atomic cases the paired generic versus handwritten
+throughput interval includes zero. The earlier throughput
+figures from the lost workspace lack a recovered harness for direct comparison.
+
 ## Candidate and handwritten controls
 
 Rates are millions of operations per second. Intervals use the paired
@@ -106,6 +116,9 @@ uncertain. It cannot establish equivalence.
 | rebuilt 1 | 209.67 | 223.75 | 232.79 | 196.88 | -5.5% [-13.2, +26.5] |
 | rebuilt 2 | 115.95 | 86.00 | 113.30 | 103.43 | +10.0% [-14.2, +55.1] |
 | rebuilt 4 | 100.66 | 114.01 | 115.34 | 124.51 | -14.8% [-17.4, +13.3] |
+| imported 1 | 221.90 | 229.67 | 229.07 | 203.91 | +5.6% [-18.1, +22.6] |
+| imported 2 | 118.94 | 131.34 | 116.92 | 106.37 | -5.9% [-29.7, +10.3] |
+| imported 4 | 104.64 | 108.27 | 109.16 | 94.85 | +2.9% [-8.0, +12.0] |
 
 ## Medians and sizes
 
@@ -119,6 +132,12 @@ Each cell shows baseline → candidate.
 | rebuilt 2 | mono | 68.83 → 86.00 | 17,490.3 → 17,440.0 | 281.3 → 202.8 | 2,594 → 2,754 | 43,880,320 → 43,880,320 |
 | rebuilt 4 | generic | 64.07 → 100.66 | 14,872.2 → 19,057.2 | 202.0 → 253.0 | 3,026 → 3,410 | 43,880,592 → 43,880,616 |
 | rebuilt 4 | mono | 68.79 → 114.01 | 14,221.7 → 17,112.4 | 179.4 → 240.7 | 3,026 → 3,378 | 43,880,592 → 43,880,592 |
+| imported 1 | generic | 192.17 → 221.90 | 19,472.6 → 21,180.8 | 184.9 → 195.4 | 1,122 → 1,282 | 43,799,568 → 43,799,656 |
+| imported 1 | mono | 195.75 → 229.67 | 18,225.3 → 17,782.0 | 204.3 → 218.5 | 1,122 → 1,154 | 43,799,568 → 43,799,568 |
+| imported 2 | generic | 78.22 → 118.94 | 16,763.8 → 16,120.4 | 212.4 → 160.2 | 2,546 → 2,642 | 43,800,152 → 43,800,216 |
+| imported 2 | mono | 75.48 → 131.34 | 15,624.9 → 19,220.7 | 193.1 → 173.2 | 2,546 → 2,610 | 43,800,152 → 43,800,152 |
+| imported 4 | generic | 69.93 → 104.64 | 18,971.0 → 16,338.4 | 248.4 → 191.3 | 2,978 → 3,138 | 43,800,432 → 43,804,592 |
+| imported 4 | mono | 77.04 → 108.27 | 13,398.8 → 17,313.0 | 195.0 → 236.9 | 2,978 → 3,106 | 43,800,432 → 43,804,528 |
 
 ## Paired changes
 
@@ -138,3 +157,9 @@ correlate trials. No correction for multiple comparisons was applied.
 | rebuilt 2 | mono | +58.1% [+38.0, +92.5] | +5.0% [-38.0, +35.3] | -21.4% [-74.4, +141.2] |
 | rebuilt 4 | generic | +57.2% [+44.3, +86.7] | +25.1% [-11.3, +54.4] | +26.2% [-56.8, +571.0] |
 | rebuilt 4 | mono | +80.0% [+40.9, +105.7] | +9.1% [-5.1, +49.4] | +26.8% [-44.6, +189.6] |
+| imported 1 | generic | +16.6% [-9.5, +35.8] | +6.4% [-10.6, +29.2] | +28.1% [-52.4, +144.2] |
+| imported 1 | mono | +11.9% [-11.4, +45.7] | -11.3% [-44.4, +54.6] | +21.8% [-78.1, +194.5] |
+| imported 2 | generic | +53.8% [+29.9, +95.5] | +17.5% [-16.0, +51.9] | -16.6% [-83.8, +666.8] |
+| imported 2 | mono | +78.8% [+55.7, +110.9] | +5.9% [-14.1, +69.3] | -10.3% [-55.7, +34.1] |
+| imported 4 | generic | +43.0% [+26.0, +70.6] | -6.7% [-19.3, +5.9] | -10.9% [-42.2, +116.2] |
+| imported 4 | mono | +35.5% [+19.4, +70.5] | +26.4% [-29.8, +52.5] | -13.1% [-20.1, +81.7] |
