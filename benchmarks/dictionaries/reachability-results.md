@@ -120,6 +120,14 @@ work but leaves a substantial optimization opportunity. Its gap to the
 generic loop was already present on main. The concrete edit time increased
 in every paired trial, with a median increase of 21.8%.
 
+Both the two-function and eight-function cycles have matching generic and
+concrete `.text` before relocation. For each of the five local cases and
+each source variant the whole object also matches across compilers.
+For example, the generic mutual-recursion median fell from 164 to 137
+million steps/s despite identical objects. All paired local throughput
+intervals comparing compilers include zero. The main gain in these trials
+comes from exposing previously opaque imported operations.
+
 ## Candidate and handwritten controls
 
 Rates are millions of operations per second. Intervals use the paired
@@ -137,6 +145,8 @@ uncertain. It cannot establish equivalence.
 | recursive | 125.48 | 142.91 | — | — | -6.6% [-39.8, +12.1] |
 | nested | 89.56 | 19.71 | — | — | +562.6% [+284.9, +676.3] |
 | chain | 82.26 | 85.03 | — | — | -0.2% [-12.0, +16.9] |
+| mutual | 136.70 | 157.12 | — | — | +4.7% [-16.0, +23.0] |
+| cycle | 178.60 | 155.66 | — | — | -4.3% [-10.9, +39.5] |
 
 ## Medians and sizes
 
@@ -162,6 +172,10 @@ Each cell shows baseline → candidate.
 | nested | mono | 22.44 → 19.71 | 13,254.3 → 16,151.9 | 143.2 → 170.0 | 626 → 626 | 43,798,952 → 43,798,952 |
 | chain | generic | 82.40 → 82.26 | 15,615.3 → 13,076.4 | 220.5 → 284.4 | 546 → 546 | 43,799,480 → 43,799,480 |
 | chain | mono | 69.92 → 85.03 | 16,214.3 → 15,109.0 | 180.3 → 209.3 | 546 → 546 | 43,799,416 → 43,799,416 |
+| mutual | generic | 163.74 → 136.70 | 16,725.5 → 14,059.0 | 238.3 → 183.4 | 402 → 402 | 43,798,992 → 43,798,992 |
+| mutual | mono | 153.76 → 157.12 | 13,974.6 → 15,168.0 | 189.2 → 254.9 | 402 → 402 | 43,798,976 → 43,798,976 |
+| cycle | generic | 171.80 → 178.60 | 15,791.4 → 14,807.7 | 254.8 → 258.0 | 690 → 690 | 43,799,320 → 43,799,320 |
+| cycle | mono | 159.15 → 155.66 | 14,623.8 → 15,701.6 | 288.6 → 298.5 | 690 → 690 | 43,799,272 → 43,799,272 |
 
 ## Paired changes
 
@@ -193,3 +207,7 @@ correlate trials. No correction for multiple comparisons was applied.
 | nested | mono | -3.5% [-26.0, +12.0] | -4.6% [-18.2, +36.8] | +21.8% [+4.8, +121.8] |
 | chain | generic | +3.8% [-7.4, +17.5] | -16.4% [-39.1, +35.7] | +3.3% [-42.5, +105.5] |
 | chain | mono | +12.3% [-11.4, +38.1] | +6.1% [-31.2, +15.7] | -1.4% [-25.3, +192.0] |
+| mutual | generic | +2.3% [-16.4, +13.4] | -16.2% [-26.3, +4.0] | -23.0% [-83.4, +43.6] |
+| mutual | mono | +1.7% [-25.6, +13.3] | +2.1% [-22.0, +36.1] | -3.5% [-48.0, +121.5] |
+| cycle | generic | +7.0% [-11.0, +32.0] | -5.8% [-31.1, +19.7] | +3.2% [-37.9, +75.1] |
+| cycle | mono | +1.2% [-8.9, +15.0] | +2.4% [-26.8, +24.3] | -8.6% [-49.1, +89.5] |
