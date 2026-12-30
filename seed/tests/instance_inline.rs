@@ -142,13 +142,7 @@ fn guarded_signature_overrides_the_instance_on_a_private_function() {
         points.lines().next().unwrap().contains(" noinline"),
         "{points}"
     );
-    for line in ir
-        .lines()
-        .filter(|l| l.contains("Score_Entry$2ebonus"))
-    {
-        assert!(
-            !line.starts_with("define ") || line.contains(" alwaysinline"),
-            "{line}"
-        );
-    }
+    let total = body(&ir, ".total");
+    assert!(total.contains("Score_Entry$2epoints"), "{total}");
+    assert!(!total.contains("Score_Entry$2ebonus"), "{total}");
 }
