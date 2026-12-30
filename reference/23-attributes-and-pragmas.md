@@ -26,8 +26,8 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | `#[likely]` | Same decision positions as `weight` | Shorthand for weight `2000` | No |
 | `#[unlikely]` | Same decision positions as `weight` | Shorthand for weight `1` | No |
 | `#[cold]` | Decision positions, or function declaration | Weight `0` on a branch; `cold` entry hint on a function | No |
-| `#[inline]`, `#[inline(always\|never)]` | Function declaration | Discretionary, always, or never-inline hint | No |
-| `#[noinline]` | Function declaration | Equivalent to `#[inline(never)]` | No |
+| `#[inline]`, `#[inline(always\|never)]` | Function, instance or instance method | Discretionary, always, or never-inline hint | No |
+| `#[noinline]` | Function, instance or instance method | Equivalent to `#[inline(never)]` | No |
 | `#[unroll(N\|disable\|0)]` | Function declaration | Loop-unrolling hint (`N` in `1..=2147483647`, or `disable`/`0`) | No |
 
 ## Representation, fields, and foreign boundaries
@@ -391,7 +391,8 @@ Common rejections:
 
 # Function optimization hints: `inline`, `noinline`, `unroll`, and `cold`
 
-All function hints are purely advisory: they leave `iface_hash` unchanged, do not alter typechecking, and are rejected on `foreign` declarations.
+Function hints guide optimization without changing a function's type or `iface_hash`.
+They are rejected on `foreign` declarations.
 
 | Spelling | Meaning | LLVM IR lowering |
 | --- | --- | --- |
@@ -401,6 +402,35 @@ All function hints are purely advisory: they leave `iface_hash` unchanged, do no
 | `#[unroll(N)]` (`1 <= N <= 2147483647`) | Unroll loop by factor `N` | `!{!"llvm.loop.unroll.count", i32 N}` on loop back-edges |
 | `#[unroll(disable)]`, `#[unroll(0)]` | Disable loop unrolling | `!{!"llvm.loop.unroll.disable"}` on loop back-edges |
 | `#[cold]` | Mark function entry unlikely | `cold` |
+
+An instance hint sets the default for all of its methods. Override it on a
+method signature or equation to change just that implementation. The
+override covers every clause, even if the methods appear in a different
+order from the class signature.
+
+<!-- cinch:run exit=42 -->
+```cinch
+signature Score a
+  points: a -> Int
+  bonus: a -> Int
+
+#[repr(transparent)]
+data Count = { raw-count: Int }
+
+#[inline(always)]
+instance Score Count
+  points count = count.raw-count
+  #[noinline]
+  bonus count = count.raw-count + 2
+
+main: Int
+main = points (Count { raw-count = 20 }) + bonus (Count { raw-count = 20 })
+```
+
+Inlining requires a known callee and an available body. Nested
+instances can unfold repeatedly at different types. For a recursive
+method the compiler can leave a call where unfolding would repeat the
+same method at the same type.
 
 Rules:
 

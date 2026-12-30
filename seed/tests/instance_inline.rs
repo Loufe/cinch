@@ -1,0 +1,100 @@
+mod common;
+
+use common::{cinch_corpus, external_frontend, source_frontend};
+
+fn release_ir(case: &str) -> Option<String> {
+    let source = cinch_corpus::source("instance_inline", case);
+    let (exit, _, ir) = source_frontend::run_release_with_ir(source).unwrap();
+    assert_eq!(exit, 42, "{case}");
+    external_frontend::configured().unwrap().map(|_| ir)
+}
+
+fn method_headers(ir: &str) -> Vec<&str> {
+    ir.lines()
+        .filter(|line| line.starts_with("define ") && line.contains("#instance-method:"))
+        .filter(|line| !line.contains(".app\"("))
+        .collect()
+}
+
+#[test]
+fn method_overrides_follow_class_slots_and_stay_local_to_the_instance() {
+    let Some(ir) = release_ir("policies") else {
+        return;
+    };
+    let headers = method_headers(&ir);
+    let kept: Vec<_> = headers.iter().filter(|h| h.contains(" noinline")).collect();
+    assert!(
+        kept.iter().any(|h| h.contains("Score_Count:0")),
+        "{headers:?}"
+    );
+    assert!(
+        kept.iter().any(|h| h.contains("Score_Entry:1")),
+        "{headers:?}"
+    );
+    assert!(
+        kept.iter()
+            .all(|h| h.contains("Score_Count:0") || h.contains("Score_Entry:1")),
+        "{headers:?}"
+    );
+}
+
+#[test]
+fn nested_conditional_instances_reach_the_transparent_leaf() {
+    let Some(ir) = release_ir("nested") else {
+        return;
+    };
+    for line in ir.lines().filter(|line| line.contains("call ")) {
+        assert!(
+            !line.contains("#instance-method:") && !line.contains("@__apply"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn recursive_method_preserves_a_finite_back_edge() {
+    let Some(ir) = release_ir("recursive") else {
+        return;
+    };
+    let headers = method_headers(&ir);
+    assert!(
+        headers
+            .iter()
+            .any(|h| h.contains("Sum_Tree:0") && h.contains(" alwaysinline")),
+        "{headers:?}"
+    );
+    assert!(ir
+        .lines()
+        .any(|l| l.contains("call ") && l.contains("Sum_Tree:0")));
+}
+
+#[test]
+fn residual_workers_receive_the_requested_llvm_attributes() {
+    let Some(ir) = release_ir("residual") else {
+        return;
+    };
+    let headers = method_headers(&ir);
+    for (slot, hint) in [(0, " alwaysinline"), (1, " inlinehint")] {
+        let marker = format!("Value_Flag:{slot}");
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.contains(&marker) && h.contains(hint)),
+            "{headers:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_and_duplicate_instance_hints_are_diagnosed() {
+    for (case, expected) in [
+        ("duplicate", "inline hint"),
+        ("invalid", "always"),
+        ("invalid_header", "inline hint"),
+        ("misplaced", "only inline hints"),
+    ] {
+        let source = cinch_corpus::source("instance_inline", case);
+        let err = source_frontend::check_sources(source, "Main.cinch").unwrap_err();
+        assert!(err.contains(expected), "{case}: {err}");
+    }
+}
