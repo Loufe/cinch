@@ -159,3 +159,15 @@ python3 benchmarks/lock-free/run_deque.py build/bootstrap/stage3 /tmp/deque-resu
 Together the drivers cover 60 workloads in 12 families. The cases are
 a reconstruction from the family descriptions. No original matrix or
 recovered source was available to establish an exact match.
+
+## Provider profiles
+
+The benchmark and package test runners request `--release` for both
+`--emit-object` providers and `--emit-ir` clients. The
+[default-provider samples](default-provider-samples.json) preserve a
+separate control run from `79892b2fd`, which used the default compilation
+strategy for the providers and release clients. Each JSON group records
+the actual counts, tool artifacts and language samples by trial. Word
+samples include the number of successes and elapsed nanoseconds. Other
+groups record elapsed nanoseconds. Pair languages only within each case
+and run. The two profile runs were sequential and can differ in VM load.

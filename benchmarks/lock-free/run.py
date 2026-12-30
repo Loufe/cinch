@@ -65,7 +65,7 @@ def build_provider(stage, out, name):
         source = f"lock-free/{module}.cinch"
         (out / source).write_bytes((MODULES / f"{module}.cinch").read_bytes())
         prefix = "library" if module == name else module
-        subprocess.run([stage / "cinch", "--emit-object", "--interfaces", interfaces,
+        subprocess.run([stage / "cinch", "--emit-object", "--release", "--interfaces", interfaces,
                         "--objects", manifest, source, f"{prefix}.ll", f"{prefix}.o", f"{module}.cpk"],
                        check=True, cwd=out, timeout=600)
         (out / source).unlink()
