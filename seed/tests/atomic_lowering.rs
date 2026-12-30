@@ -205,8 +205,7 @@ fn closed_instance_method_borrows_projected_cell() {
 #[test]
 fn imported_generic_and_direct_calls_borrow_in_the_loop() {
     let source = cinch_corpus::source("atomic_lowering", "imported");
-    let (code, _, ir) =
-        source_frontend::run_project_ir_at_scope(&[("Main.cinch", source)], true).unwrap();
+    let (code, _, ir) = source_frontend::run_release_with_ir(source).unwrap();
     assert_eq!(code, 42);
     if external_frontend::configured().unwrap().is_none() || !cfg!(target_pointer_width = "64") {
         return;

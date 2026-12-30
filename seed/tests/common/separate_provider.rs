@@ -26,11 +26,12 @@ pub fn build_with_client_flags(dir: &Path, file: &str, client_flags: &[&str]) {
         let base: serde_json::Value = serde_json::from_slice(&fs::read(&objects).unwrap()).unwrap();
         let compile = |mode: &str| {
             let mut command = Command::new(&frontend.compiler);
+            // Linking a provider also materializes the pinned library.
+            // Inherit the stage runner's compiler heap limit.
             command
                 .current_dir(dir)
                 .arg(mode)
-                .env("CINCH_RC_DEBUG", "0")
-                .env("CINCH_HEAP_LIMIT", "512M");
+                .env("CINCH_RC_DEBUG", "0");
             if mode == "--emit-ir" {
                 command.args(client_flags);
             }
