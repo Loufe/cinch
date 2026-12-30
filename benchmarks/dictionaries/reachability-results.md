@@ -105,6 +105,21 @@ client text grew by 96–160 bytes and its four-worker executable grew by
 throughput interval includes zero. The earlier throughput
 figures from the lost workspace lack a recovered harness for direct comparison.
 
+## Local controls
+
+The direct recursive loop produced the same object file for all four
+builds. All ten links in the generic chain have specialized workers.
+The generic and concrete chain objects differ, but the bytes extracted
+with `llvm-objcopy --dump-section .text` match before relocation.
+
+In the nested test, both compilers reduce the generic loop to the same
+object as direct recursion. Both emit two calls to `alloc.ctor.8` and
+one `rc.drop.obj` in the concrete back edge, reconstructing the nested
+`Wrap` value every iteration. This control measures the same source-level
+work but leaves a substantial optimization opportunity. Its gap to the
+generic loop was already present on main. The concrete edit time increased
+in every paired trial, with a median increase of 21.8%.
+
 ## Candidate and handwritten controls
 
 Rates are millions of operations per second. Intervals use the paired
@@ -119,6 +134,9 @@ uncertain. It cannot establish equivalence.
 | imported 1 | 221.90 | 229.67 | 229.07 | 203.91 | +5.6% [-18.1, +22.6] |
 | imported 2 | 118.94 | 131.34 | 116.92 | 106.37 | -5.9% [-29.7, +10.3] |
 | imported 4 | 104.64 | 108.27 | 109.16 | 94.85 | +2.9% [-8.0, +12.0] |
+| recursive | 125.48 | 142.91 | — | — | -6.6% [-39.8, +12.1] |
+| nested | 89.56 | 19.71 | — | — | +562.6% [+284.9, +676.3] |
+| chain | 82.26 | 85.03 | — | — | -0.2% [-12.0, +16.9] |
 
 ## Medians and sizes
 
@@ -138,6 +156,12 @@ Each cell shows baseline → candidate.
 | imported 2 | mono | 75.48 → 131.34 | 15,624.9 → 19,220.7 | 193.1 → 173.2 | 2,546 → 2,610 | 43,800,152 → 43,800,152 |
 | imported 4 | generic | 69.93 → 104.64 | 18,971.0 → 16,338.4 | 248.4 → 191.3 | 2,978 → 3,138 | 43,800,432 → 43,804,592 |
 | imported 4 | mono | 77.04 → 108.27 | 13,398.8 → 17,313.0 | 195.0 → 236.9 | 2,978 → 3,106 | 43,800,432 → 43,804,528 |
+| recursive | generic | 117.31 → 125.48 | 16,790.3 → 15,207.5 | 210.0 → 162.6 | 386 → 386 | 43,798,880 → 43,798,880 |
+| recursive | mono | 134.86 → 142.91 | 15,064.7 → 16,718.1 | 192.7 → 197.2 | 386 → 386 | 43,798,880 → 43,798,880 |
+| nested | generic | 126.56 → 89.56 | 14,978.8 → 13,310.7 | 170.6 → 184.0 | 386 → 386 | 43,798,880 → 43,798,880 |
+| nested | mono | 22.44 → 19.71 | 13,254.3 → 16,151.9 | 143.2 → 170.0 | 626 → 626 | 43,798,952 → 43,798,952 |
+| chain | generic | 82.40 → 82.26 | 15,615.3 → 13,076.4 | 220.5 → 284.4 | 546 → 546 | 43,799,480 → 43,799,480 |
+| chain | mono | 69.92 → 85.03 | 16,214.3 → 15,109.0 | 180.3 → 209.3 | 546 → 546 | 43,799,416 → 43,799,416 |
 
 ## Paired changes
 
@@ -163,3 +187,9 @@ correlate trials. No correction for multiple comparisons was applied.
 | imported 2 | mono | +78.8% [+55.7, +110.9] | +5.9% [-14.1, +69.3] | -10.3% [-55.7, +34.1] |
 | imported 4 | generic | +43.0% [+26.0, +70.6] | -6.7% [-19.3, +5.9] | -10.9% [-42.2, +116.2] |
 | imported 4 | mono | +35.5% [+19.4, +70.5] | +26.4% [-29.8, +52.5] | -13.1% [-20.1, +81.7] |
+| recursive | generic | +6.5% [-20.6, +31.9] | -0.1% [-25.7, +21.3] | -4.4% [-74.2, +58.4] |
+| recursive | mono | +1.9% [-11.0, +35.4] | +3.5% [-22.2, +54.1] | -14.3% [-75.3, +158.5] |
+| nested | generic | -7.6% [-37.2, +42.7] | +4.0% [-49.6, +17.8] | +14.4% [-57.4, +114.0] |
+| nested | mono | -3.5% [-26.0, +12.0] | -4.6% [-18.2, +36.8] | +21.8% [+4.8, +121.8] |
+| chain | generic | +3.8% [-7.4, +17.5] | -16.4% [-39.1, +35.7] | +3.3% [-42.5, +105.5] |
+| chain | mono | +12.3% [-11.4, +38.1] | +6.1% [-31.2, +15.7] | -1.4% [-25.3, +192.0] |
