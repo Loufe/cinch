@@ -4,7 +4,7 @@ import data/list as list
 import data/bool as bool
 import data/string as string
 import cinch/nominal (GlobalSymbol, process-entry-name)
-import cinch/ast (Module, module-decls, Decl, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
+import cinch/ast (Module, module-decls, decls-of, Decl, DInstance, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
 import cinch/elaboration (CheckedProgram)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -273,7 +273,7 @@ index-bindings-and-anf checked definitions =
       init-own = OwnershipPlan { ..empty-ownership-plan, concurrent = init-concurrent, returns-unique = seed-flags }
       origins = foldl (\acc m -> source-origins-of (module-decls m) acc) [] (checked.surface.modules)
       worker-table = index-definitions-from-anf definitions anf-bundle 0 hash-map/empty
-  in (BindingIndex callable foreigns (collect-function-hints (checked.surface.modules) None) worker-table init-own origins, anf-bundle)
+  in (BindingIndex callable foreigns (index-function-hints (instance-inline-decls checked) (collect-function-hints (checked.surface.modules) None)) worker-table init-own origins, anf-bundle)
 
 index-bindings: CheckedProgram -> list/List CoreDefinition -> BindingIndex
 index-bindings checked definitions = case index-bindings-and-anf checked definitions of
@@ -372,10 +372,49 @@ collect-inline-hints-decls ds acc = case ds of
     collect-inline-hints-decls rest next
   other : rest -> collect-inline-hints-decls rest acc
 
-collect-inline-hints: list/List Module -> HashMap String String -> HashMap String String
-collect-inline-hints modules acc = case modules of
-  [] -> acc
-  m : rest -> collect-inline-hints rest (collect-inline-hints-decls (module-decls m) acc)
+-- A hint on the instance supplies the default, including inherited methods.
+-- Use the checked class slots, never the order of the instance equations.
+method-hint: Span -> String -> Option String -> HashMap String String -> CoreClassMethod -> Option Decl
+method-hint sp name fallback overrides member =
+  let selected = case hash-map/lookup (class-method-name member) overrides of
+        Some hint -> Some hint
+        None -> fallback
+  in case selected of
+    None -> None
+    Some hint -> Some (DInlineHint sp (dictionary-method-symbol name (class-method-slot member)) (Ok hint))
+
+instance-class-methods: String -> list/List CoreInstance -> list/List CoreClass -> list/List CoreClassMethod
+instance-class-methods name instances classes = case find-instance name instances of
+  None -> []
+  Some inst -> case class-owner (scheme-body (inst.scheme)) of
+    None -> []
+    Some owner -> case find-class owner classes of
+      None -> []
+      Some description -> description.methods
+
+-- Project the same private worker names for online PE and LLVM. Only
+-- annotated instances need to look up their checked class description.
+instance-inline-decls: CheckedProgram -> list/List Decl
+instance-inline-decls checked =
+  let typed = checked.elaboration
+      decls = elaboration-declarations typed
+      defaults = collect-inline-hints-decls decls hash-map/empty
+      instances = elaboration-instances typed
+      classes = elaboration-classes typed
+      project = \decl -> case decl of
+        DInstance sp _ name _ _ body ->
+          let overrides = collect-inline-hints-decls (decls-of body) hash-map/empty
+              fallback = hash-map/lookup name defaults
+          in case (fallback, hash-map/is-empty overrides) of
+            (None, True) -> []
+            _ -> list/filter-map (method-hint sp name fallback overrides) (instance-class-methods name instances classes)
+        _ -> []
+  in concat-map project decls
+
+collect-inline-hints: CheckedProgram -> HashMap String String
+collect-inline-hints checked =
+  let hints = foldl (\acc m -> collect-inline-hints-decls (module-decls m) acc) hash-map/empty (checked.surface.modules)
+  in collect-inline-hints-decls (instance-inline-decls checked) hints
 index-foreign-with-isa: list/List CheckedBinding -> ForeignBindings -> Bool -> (ForeignBindings, Bool)
 index-foreign-with-isa bindings index has-isa = case bindings of
   [] -> (index, has-isa)

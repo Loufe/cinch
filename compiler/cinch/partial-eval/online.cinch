@@ -1671,7 +1671,11 @@ pe-app tables env fuel sp ty row-opt f x =
                   Some _ -> rebuilt
                   None ->
                     (case hash-map/lookup (dictionary-method-symbol factory slot) tables.views of
-                      Some d ->
+                      -- A self call through dictionary evidence need not
+                      -- contain a global reference to the worker. Stop on
+                      -- the same method and carrier, but let e.g. Box (Box a)
+                      -- unfold through the same instance at Box a.
+                      Some d | not (list/any (\(name, carrier) -> name == d.name && same-shape carrier vt) (tables.unfolding-methods)) ->
                         let off = pe-max-nat (pe-term-max-id rebuilt + 1) (pe-env-max-id env + 1)
                             self-ev = CEInstance at vt factory inst-actuals sub-ev
                             own-actuals = drop (pe-type-app-arity vt) method-actuals
@@ -1681,9 +1685,11 @@ pe-app tables env fuel sp ty row-opt f x =
                             evs-no-self = sub-evs <> more-evs
                             all-evs = if length-nat (d.givens) == length-nat evs-no-self then evs-no-self else sub-evs <> (self-ev : more-evs)
                         in case pe-static-view sp off d all-actuals all-evs args of
-                          Some unfolded -> pe-term tables env (fuel - 8) unfolded
+                          Some unfolded ->
+                            let nested = PeTables { ..tables, unfolding-methods = (d.name, vt) : (tables.unfolding-methods) }
+                            in pe-term nested env (fuel - 8) unfolded
                           None -> rebuilt
-                      None -> rebuilt))
+                      _ -> rebuilt))
         (CQualifiedUse qsp qty (GlobalSymbol name) qrole actuals evidence, args) | fuel > 8 && (qrole == "value" || qrole == "external") ->
           if pe-raw-global-name name == "data/convert.retype" && length-nat args == 1 then
             (case args of [rx] -> CCast sp ty rx; _ -> rebuilt)

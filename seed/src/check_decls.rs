@@ -7344,6 +7344,7 @@ fn resolve_decl_instances(resolve: &ast::ResolveDecl) -> Result<Vec<ast::InstDec
             target,
             methods: clause.methods.clone(),
             method_sigs: clause.method_sigs.clone(),
+            method_attrs: Vec::new(),
             repr_builders: Vec::new(),
             repr_justifies: Vec::new(),
             repr_specializes: Vec::new(),
@@ -8099,6 +8100,9 @@ impl Checker {
                 | ast::Decl::Equation { .. }
                 | ast::Decl::Foreign(..)
                 | ast::Decl::Static(..) => {}
+                ast::Decl::Instance(inst) => {
+                    self.record_instance_hints(&module, inst, decl_attrs)?;
+                }
                 _ => {
                     self.validate_attr_site(decl_attrs, AttrSite::Decl)?;
                 }
@@ -11246,6 +11250,35 @@ impl Checker {
         Ok(())
     }
 
+    fn record_instance_hints(
+        &mut self,
+        module: &str,
+        inst: &ast::InstDecl,
+        attrs: &[ast::Attribute],
+    ) -> Result<()> {
+        let is_inline = |a: &ast::Attribute| matches!(a.name().as_str(), "inline" | "noinline");
+        let (defaults, other): (Vec<_>, Vec<_>) = attrs.iter().cloned().partition(is_inline);
+        self.validate_attr_site(&other, AttrSite::Decl)?;
+        if defaults.is_empty() && inst.method_attrs.is_empty() {
+            return Ok(());
+        }
+        let owner = format!("{module}.{}", inst_decl_name(inst));
+        let default = self.validate_attr_site(&defaults, AttrSite::FnDecl)?.inline;
+        self.record_fn_hints(&owner, default, None, false, false, None, inst.span)?;
+        for (method, hints) in &inst.method_attrs {
+            if let Some(bad) = hints.iter().find(|a| !is_inline(a)) {
+                return Err(Error::at(
+                    bad.span,
+                    "only inline hints are supported on instance methods",
+                ));
+            }
+            let hint = self.validate_attr_site(hints, AttrSite::FnDecl)?.inline;
+            let unit = format!("{owner}.{}", method.text);
+            self.record_fn_hints(&unit, hint, None, false, false, None, method.span)?;
+        }
+        Ok(())
+    }
+
     /// Validate one attribute list at its attachment position (attribute
     /// annotations specification sections 1.1-1.3) and return what the
     /// position's owner may use: one weight-family value (the wrappers
@@ -12943,8 +12976,19 @@ impl Checker {
             }
             defaults
         });
+        let owner = format!("{module}.{inst_name}");
+        let default_inline = self.fn_hints.get(&owner).and_then(|h| h.inline);
         for (mname, mscheme) in &sig.methods {
-            let gid = GlobalId::new(format!("{module}.{inst_name}.{mname}"));
+            let gid = GlobalId::new(format!("{owner}.{mname}"));
+            // Explicit method hints take precedence, including on a signature
+            // whose implementation comes from the class default.
+            if let Some(hint) = default_inline {
+                self.fn_hints
+                    .entry(gid.as_str().to_owned())
+                    .or_default()
+                    .inline
+                    .get_or_insert(hint);
+            }
             let template = if imported {
                 self.world_methods.get_mut(module).and_then(|methods| methods.remove(gid.as_str()))
             } else {
