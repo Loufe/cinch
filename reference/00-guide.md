@@ -36,6 +36,7 @@ For a complete program, see [Reading a signature in the editor](27-language-serv
 - [05 · Numbers, primitives, symbols, and text](05-numbers-and-primitives.md): choosing unbounded or fixed-width numbers, overflow policies, UTF-8 text, and byte buffers
 - [07 · Modules, signatures, instances, and packages](07-modules-and-packages.md): organizing files into modules, controlling exports, and writing type-class instances
 - [20 · Compiler-provided vocabulary](20-compiler-vocabulary.md): built-in types, values, special forms, and reserved compiler namespaces
+- [34 · Generic conversions and zero-cost coercions](34-generic-conversions.md): `From`, `TryFrom`, `As`, `FromK`/`AsK`, apartness (`s # t`), `Iso`/`Prism` laws, refinement-upgraded narrowing, coherence audits, `ReprInto`/`retype`, `#[role(...)]`, and `deriving (Convert)`
 
 ## Safety, effects, and memory
 - [06 · Refinements, narrowing, and obligations](06-refinements.md): enforcing bounds and invariants at compile time with refinement types
