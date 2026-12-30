@@ -146,3 +146,33 @@ fn guarded_signature_overrides_the_instance_on_a_private_function() {
     assert!(total.contains("Score_Entry$2epoints"), "{total}");
     assert!(!total.contains("Score_Entry$2ebonus"), "{total}");
 }
+
+#[test]
+fn effectful_increment_survives_dictionary_specialization_with_its_hint() {
+    let Some(ir) = release_ir("atomic") else {
+        return;
+    };
+    // Pure unfolding cannot move the update. The specialized loop must
+    // either contain the update or call a statically known inline worker.
+    let loop_body = ir
+        .split("\ndefine ")
+        .find(|f| {
+            f.lines().next().is_some_and(|h| h.contains(".bump$dict")) && f.contains("self.loop:")
+        })
+        .expect("specialized increment loop");
+    assert!(!loop_body.contains("@__apply"), "{loop_body}");
+    let update = if loop_body.contains("Increment_Delta:0") {
+        let worker = body(&ir, "Increment_Delta:0");
+        assert!(
+            worker.lines().next().unwrap().contains(" alwaysinline"),
+            "{worker}"
+        );
+        worker
+    } else {
+        loop_body
+    };
+    assert!(
+        update.contains("atomicFetchAdd") || update.contains("atomicrmw add"),
+        "{update}"
+    );
+}
