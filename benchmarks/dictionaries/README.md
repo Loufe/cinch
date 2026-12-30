@@ -1,5 +1,8 @@
 # Dictionary specialization audit
 
+See [instance inlining measurements](instance-inline-results.md) for a
+comparison of default, forced and disabled inlining in a typed atomic loop.
+
 Baseline `4c816d18e62cb31d48f46189916c0589c2b9cd80` on GitHub main.
 
 | Requirement | Baseline implementation in compiler/cinch |
