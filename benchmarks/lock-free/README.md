@@ -1,4 +1,6 @@
-# Word coordination benchmarks
+# Managed lock-free benchmarks
+
+See the [60-case release measurements and raw samples](results.md).
 
 Run on an otherwise idle Linux host with Clang, Rust and a bootstrapped Cinch
 compiler. Supply a new output directory.
@@ -6,6 +8,8 @@ compiler. Supply a new output directory.
 ```sh
 python3 benchmarks/lock-free/run.py build/bootstrap/stage3 /tmp/word-results
 ```
+
+## Word coordination
 
 This first group contains 20 cases. Each operation runs on one shared cell
 with 1, 2 and 4 workers, and on private cells with 2 and 4 workers. A single
